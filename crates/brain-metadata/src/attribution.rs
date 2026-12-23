@@ -40,12 +40,10 @@ use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
-use brain_core::{
-    ClaimModality, EdgeKindRef, EntityId, EvidenceRef, MemoryId, NodeRef, StatementId,
-};
+use brain_core::{ClaimModality, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId};
 
 use crate::facet::HoldsPredicate;
-use crate::statement::{evidence_overflow_load, statement_get};
+use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::statement::{
@@ -295,13 +293,12 @@ pub fn memory_binding(
 }
 
 /// One holding of a thing: who holds it, whether the claim denies the holding,
-/// its modality, and how many distinct memories cite it.
+/// and its modality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HoldingClaim {
     pub holder: EntityId,
     pub denied: bool,
     pub modality: ClaimModality,
-    pub sources: u32,
 }
 
 /// Each current `brain:holds` claim of the space `scope` whose object is the
@@ -311,9 +308,9 @@ pub struct HoldingClaim {
 /// validity window at `now` is not a holding. It fails
 /// open: a read fault yields no holding.
 ///
-/// - Chat "I took my turtles out for a walk" by Nate, twice, and "Joanna loves
-///   the turtles" → for the turtles `[(Nate, affirmed, actual, 2 sources)]`;
-///   Joanna's attitude is not a holding.
+/// - Ops chat "I moved my build server to rack 4" by Tomasz, twice, and
+///   "Priya restarted the build server" → for the build server
+///   `[(Tomasz, affirmed, actual)]`; Priya's act is not a holding.
 #[must_use]
 pub fn holds_claims(
     rtxn: &redb::ReadTransaction,
@@ -346,30 +343,12 @@ pub fn holds_claims(
             holder,
             denied: statement.polarity.is_denied(),
             modality: statement.modality,
-            sources: citing_memories(rtxn, scope, &statement.evidence),
         };
         if !holdings.contains(&holding) {
             holdings.push(holding);
         }
     }
     holdings
-}
-
-/// Distinct memories `evidence` cites; an unreadable overflow row cites none.
-fn citing_memories(rtxn: &redb::ReadTransaction, scope: RowScope, evidence: &EvidenceRef) -> u32 {
-    let mut memories: Vec<MemoryId> = match evidence {
-        EvidenceRef::Inline(entries) => entries.iter().map(|entry| entry.memory_id).collect(),
-        EvidenceRef::Overflow(id) => evidence_overflow_load(rtxn, scope, *id)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| entry.memory_id)
-            .collect(),
-    };
-    memories.sort_unstable();
-    memories.dedup();
-    u32::try_from(memories.len()).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

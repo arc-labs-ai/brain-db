@@ -8,7 +8,7 @@
 //!
 //! - The holders are the named entities in the subject role: by the asked
 //!   relation's operand directions, else the ones the cue marks as
-//!   possessors (`Nate's screenplay`). The named entities outside that role
+//!   possessors (`Ines's lab report`). The named entities outside that role
 //!   are the premise's things.
 //! - A cue that places no named entity in the subject role asks about named
 //!   entities someone unnamed holds (`my visit to MoMA and the Met`, `the
@@ -35,31 +35,23 @@
 //!   mention binds nobody: naming a holder in a memory is no claim of the
 //!   holder's. When the strongest answering memory supports it, nothing
 //!   contradicts it.
-//! - Contradiction needs corroboration: the named entities' denying bearing
-//!   claims, in at least [`CORROBORATION`] memories, outnumber their
-//!   supporting ones; or nothing supports a holder's premise and another
-//!   subject, and no other, holds claims about exactly the premise's thing
-//!   in at least [`CORROBORATION`] memories. One claim
-//!   of another subject never contradicts, and neither do other subjects'
-//!   claims when several subjects hold them or the premise names no thing
-//!   or no holder.
+//! - The guarantee, over any stored claims: a holder's premise is
+//!   contradicted if and only if a stored claim excludes the holder — the
+//!   holder's own denial outnumbering its support, a holder's single-valued
+//!   property holding another value, or another subject's actual claim of a
+//!   relation the schema declares to hold for one subject per object (a
+//!   relation type of cardinality one-to-one or one-to-many) about the
+//!   premise's thing. Otherwise, without the holder's support, the premise is
+//!   unknown with every other subject holding a bearing claim found — of the
+//!   asked relation, about the premise's thing when it has one, of a holder's
+//!   recorded kind or of none — or without evidence when there is none.
+//!   Absence of the holder's claims, however many memories others fill, is
+//!   never a contradiction.
 //! - A premise the slots give nothing to check by is not judged: no named
 //!   entity; a holder with neither an asked relation nor a thing; or one
 //!   presupposed named entity, no asked relation, that the memories read
 //!   hold as the subject of a claim — a holder whose asked thing the cue does
-//!   not place (`Nate's snakes`).
-//!
-//! - The act holder: when the cue places one agent (a person or an
-//!   organization) in the subject role and every one of at least
-//!   [`CORROBORATION`] answering memories, among the strongest
-//!   [`PREMISE_HITS`], answers the cue only through affirmed live claims of
-//!   one other agent of the holder's kind, while the holder is the subject or
-//!   object of no claim in those memories, the premise is contradicted, found
-//!   that agent (`What movie did Joanna watch?` over Nate's watching). The
-//!   holder in any role of those memories' claims — invited, given, met —
-//!   leaves the judgement as it is, and so do several answering subjects, a
-//!   subject of another kind, a subject the cue names, and memories that
-//!   only rank as candidates without answering the cue.
+//!   not place (`Ines's scanner`).
 //!
 //! Whom a claim binds, and how:
 //! - A claim is evidence only when its subject is an entity bound by a
@@ -68,7 +60,7 @@
 //!   pro-form the composer resolved), or a claim no assertion of the memory
 //!   records a reference for. The verdict lists each claim it rests on with
 //!   that basis, so a caller can require `declared`.
-//! - A fact whose subject no reference resolved ("she adopted the dog",
+//! - A fact whose subject no reference resolved ("she started warfarin",
 //!   nothing naming her) is never evidence. When the memories read hold
 //!   such a fact bearing on the premise and nothing bound decides it, the
 //!   premise is unknown, not without evidence.
@@ -80,39 +72,40 @@
 //!   another entity or number than the cue places contradicts the premise by
 //!   value. A literal is never compared by its words.
 //!
-//! A possessive (`Joanna's turtles`, `Acme's main warehouse`) presupposes
+//! A possessive (`Bob's infusion pump`, `Acme's main warehouse`) presupposes
 //! the thing it names next is the possessor's, whatever relation the cue
 //! asks; it is judged against every live claim of the space about the
 //! thing, read up to [`THING_CLAIM_READS`]. A claim holds the thing for its
-//! subject when the thing is the value of a property of that subject (`Nate
-//! · pets · turtles`, `Nate · brain:holds · turtles`); a claim of any other
-//! relation (loving, feeding, meeting, writing the thing) relates its
-//! subject to the thing without holding it. Each current `brain:holds`
-//! claim also counts the memories citing it. Only entities of the
-//! possessor's recorded kind are its rivals: a story whose subject matter is
-//! turtles keeps no one's pets.
-//! - One rival the only holder contradicts the premise, found that rival,
-//!   when the possessor has no claim about the thing, or when the possessor
-//!   only relates to it and the rival's holding is cited by at least
-//!   [`CORROBORATION`] memories.
-//! - Anything else leaves the judgement as it is: the possessor holding the
-//!   thing, several rival holders, a rival holding cited by one memory while
-//!   the possessor relates to the thing, or only relating claims. A space
-//!   storing no holding claim judges exactly as by property values alone.
-//!   A contested judgement stays contested.
+//! subject when the thing is the value of a property of that subject (`Ana
+//! · devices · pump`), a current `brain:holds` claim, or a relation the
+//! schema declares to hold for one subject per object; a claim of any other
+//! relation (cleaning, repairing, writing about the thing) relates its
+//! subject to the thing without holding it. Only entities of the
+//! possessor's recorded kind are its rivals: a manual whose subject matter
+//! is the pump holds no one's device.
+//! - A holding is many-valued unless the schema declares otherwise: a rival
+//!   holding the thing never excludes the possessor. When the possessor
+//!   holds nothing of it and the judgement found no support, the premise is
+//!   unknown, found the rivals.
+//! - A rival holding the thing under a relation the schema declares to hold
+//!   for one subject per object contradicts the premise, found that rival,
+//!   unless the possessor holds the thing too.
+//! - The possessor holding the thing, or a supported or contradicted
+//!   judgement, leaves the judgement as it is. A contested judgement stays
+//!   contested.
 
 use brain_core::nodes::{DeclaredAgent, ReferenceLabel};
 use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId, StatementId};
-use std::cell::OnceCell;
+use std::cell::RefCell;
 
 use brain_metadata::attribution::{
-    holds_claims, object_claims, AgentKinds, ClaimBinding, ClaimValue, ExtractionState,
-    HoldingClaim, MemoryEvidence, Quantity, SubjectBasis, UnresolvedRelation,
+    holds_claims, object_claims, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim,
+    MemoryEvidence, Quantity, SubjectBasis, UnresolvedRelation,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::facet::HoldsPredicate;
 use brain_metadata::schema::predicate::{files_property, predicate_get, predicate_surface};
-use brain_metadata::RowScope;
+use brain_metadata::{declared_vocabulary, DeclScope, DeclaredVocabulary, RowScope};
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
 use brain_protocol::ops::memory::{
     PremiseBasisWire, PremiseClaimWire, PremiseContradictionWire, PremiseExtractionWire,
@@ -124,10 +117,6 @@ use crate::plan::recall::{RecallSlots, SpelledRelation, TraversalDirection};
 
 /// How many of the strongest answering memories the judgement reads.
 pub const PREMISE_HITS: usize = 3;
-
-/// The fewest memories whose facts must agree before evidence contradicts a
-/// premise.
-pub const CORROBORATION: usize = 2;
 
 /// The confidence at which a memory answers the cue; see the relevance judgement.
 const ANSWERS_CUE: f32 = 0.5;
@@ -155,15 +144,14 @@ pub enum PremiseState {
 /// How evidence contradicts a premise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Contradiction {
-    /// Another subject, and no holder, holds the premise's fact, in at
-    /// least [`CORROBORATION`] memories, or as a possessed thing's sole
-    /// holder.
+    /// Another subject, and no holder, holds the premise's thing under a
+    /// relation the schema declares to hold for one subject per object.
     OtherSubject,
     /// A holder's single-valued property holds another value than the cue
     /// places.
     Value,
-    /// The holders' own claims deny the premise in at least
-    /// [`CORROBORATION`] memories.
+    /// The holders' own claims deny the premise in more memories than
+    /// support it.
     Denied,
 }
 
@@ -180,6 +168,9 @@ pub enum Unknown {
     ExtractionFailed,
     /// A memory read ranking above every settled one could not be read.
     ReadFault,
+    /// No holder holds a claim bearing on the premise and other subjects do,
+    /// under no relation that excludes the holder.
+    OtherHolder,
 }
 
 /// How completely a memory's claims were read.
@@ -349,12 +340,13 @@ pub trait PremiseLexicon {
     /// Whether the cue spells the open predicate whose base form is `name`.
     fn spells(&self, name: &str) -> bool;
 
+    /// Whether a claim of `predicate` holds for at most one subject per
+    /// object, as the schema declares it.
+    fn one_subject_per_object(&self, predicate: PredicateId) -> bool;
+
     /// The coarse kind the space records for `entity` (a person, a place),
     /// when it records one.
     fn kind(&self, entity: EntityId) -> Option<String>;
-
-    /// Whether the space's schema marks the recorded `kind` as an agent's.
-    fn names_agent(&self, kind: &str) -> bool;
 
     /// The space's live claims whose object is `thing`, at most `limit`.
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim>;
@@ -366,14 +358,16 @@ pub trait PremiseLexicon {
 
 /// The premise lexicon of a cue over one read transaction of the space
 /// `scope`, with holdings in force at `read_at`. A read fault reads as nothing
-/// recorded: no spelling, no property, no kind, no agent kind, no claim, no
-/// holding.
+/// recorded: no spelling, no property, no exclusive relation, no kind, no
+/// claim, no holding. Each predicate's exclusivity and each namespace's
+/// declared vocabulary are read once per lexicon.
 pub struct StoredLexicon<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
     cue: &'a str,
     read_at: u64,
-    agents: OnceCell<AgentKinds>,
+    exclusive: RefCell<Vec<(PredicateId, bool)>>,
+    vocabularies: RefCell<Vec<(String, Option<DeclaredVocabulary>)>>,
 }
 
 impl<'a> StoredLexicon<'a> {
@@ -389,8 +383,34 @@ impl<'a> StoredLexicon<'a> {
             scope,
             cue,
             read_at: read_at_unix_nanos,
-            agents: OnceCell::new(),
+            exclusive: RefCell::new(Vec::new()),
+            vocabularies: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Whether the vocabulary the space resolves for the predicate `predicate`
+    /// declares it to hold for one subject per object.
+    fn declares_one_subject_per_object(&self, predicate: PredicateId) -> bool {
+        let Ok(Some(row)) = predicate_get(self.txn, predicate) else {
+            return false;
+        };
+        let mut vocabularies = self.vocabularies.borrow_mut();
+        let at = match vocabularies
+            .iter()
+            .position(|(namespace, _)| *namespace == row.namespace)
+        {
+            Some(at) => at,
+            None => {
+                let scope = DeclScope::space(&row.namespace, self.scope.space_id_bytes);
+                let vocabulary = declared_vocabulary(self.txn, scope).ok().flatten();
+                vocabularies.push((row.namespace.clone(), vocabulary));
+                vocabularies.len() - 1
+            }
+        };
+        vocabularies[at]
+            .1
+            .as_ref()
+            .is_some_and(|vocabulary| vocabulary.one_subject_per_object(&row.name))
     }
 }
 
@@ -415,17 +435,25 @@ impl PremiseLexicon for StoredLexicon<'_> {
         SpelledRelation::find(self.cue, predicate_surface(name)).is_some()
     }
 
+    fn one_subject_per_object(&self, predicate: PredicateId) -> bool {
+        if let Some((_, exclusive)) = self
+            .exclusive
+            .borrow()
+            .iter()
+            .find(|(seen, _)| *seen == predicate)
+        {
+            return *exclusive;
+        }
+        let exclusive = self.declares_one_subject_per_object(predicate);
+        self.exclusive.borrow_mut().push((predicate, exclusive));
+        exclusive
+    }
+
     fn kind(&self, entity: EntityId) -> Option<String> {
         entity_identity_get(self.txn, entity)
             .ok()
             .flatten()
             .and_then(|row| row.kind)
-    }
-
-    fn names_agent(&self, kind: &str) -> bool {
-        self.agents
-            .get_or_init(|| AgentKinds::of_space(self.txn, self.scope).unwrap_or_default())
-            .names_agent(kind)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -452,8 +480,8 @@ impl PremiseLexicon for StoredLexicon<'_> {
 /// A live claim whose subject is a bound entity: its statement, its
 /// subject and how that subject was decided, its predicate, the entity it is
 /// about when its value is one, its typed value, whether its predicate holds
-/// one value at a time, whether it denies what it states, its modality, and
-/// the instant it holds from.
+/// one value at a time, whether it holds for one subject per object, whether
+/// it denies what it states, its modality, and the instant it holds from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Claim {
     statement: StatementId,
@@ -463,6 +491,7 @@ pub struct Claim {
     object: Option<EntityId>,
     value: Value,
     single: bool,
+    exclusive: bool,
     denied: bool,
     modality: ClaimModality,
     since: Option<u64>,
@@ -503,6 +532,7 @@ impl Claim {
             object: binding.value().entity(),
             value: Value::of(binding.value()),
             single: false,
+            exclusive: false,
             denied: binding.denied(),
             modality: binding.modality(),
             since: binding.since(),
@@ -533,7 +563,8 @@ struct Evidence {
 
 impl Evidence {
     /// The evidence `read` holds, with the predicates `lexicon` says hold one
-    /// value at a time and the open predicates the cue spells.
+    /// value at a time or one subject per object, and the open predicates
+    /// the cue spells.
     fn read(read: EvidenceRead, lexicon: &impl PremiseLexicon) -> Self {
         let held = match read {
             Ok(held) => held,
@@ -547,19 +578,21 @@ impl Evidence {
             }
         };
         let mut claims: Vec<Claim> = Vec::new();
-        let mut single: Vec<(PredicateId, bool)> = Vec::new();
+        let mut declared: Vec<(PredicateId, bool, bool)> = Vec::new();
         for binding in held.bound() {
             let Some(mut claim) = Claim::of(binding, held.basis(binding.statement())) else {
                 continue;
             };
-            claim.single = match single.iter().find(|(seen, _)| *seen == claim.predicate) {
-                Some((_, holds)) => *holds,
-                None => {
-                    let holds = lexicon.files_property(claim.predicate);
-                    single.push((claim.predicate, holds));
-                    holds
-                }
-            };
+            (claim.single, claim.exclusive) =
+                match declared.iter().find(|(seen, ..)| *seen == claim.predicate) {
+                    Some((_, single, exclusive)) => (*single, *exclusive),
+                    None => {
+                        let single = lexicon.files_property(claim.predicate);
+                        let exclusive = lexicon.one_subject_per_object(claim.predicate);
+                        declared.push((claim.predicate, single, exclusive));
+                        (single, exclusive)
+                    }
+                };
             if !claims.contains(&claim) {
                 claims.push(claim);
             }
@@ -696,35 +729,39 @@ pub const THING_CLAIM_READS: usize = 128;
 const POSSESSED_GAP: usize = 1;
 
 /// An entity a live claim of the space ties to a possessed thing: whether
-/// some claim holds the thing as the value of one of its properties, the
-/// most memories citing one of its current holdings of the thing (none
-/// when no holding claim is stored), and the kind the space records for it.
+/// some claim holds the thing — as the value of one of its properties, as a
+/// current holding, or under a relation held for one subject per object —
+/// whether one such claim excludes every other holder, and the kind the
+/// space records for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Tie {
     entity: EntityId,
     holds: bool,
-    sources: u32,
+    exclusive: bool,
     kind: Option<String>,
-}
-
-impl Tie {
-    /// Whether at least [`CORROBORATION`] memories cite the holding.
-    fn corroborated(&self) -> bool {
-        usize::try_from(self.sources).unwrap_or(usize::MAX) >= CORROBORATION
-    }
 }
 
 /// A thing the cue presupposes is its possessor's: the named entity it
 /// spells right after a possessor's clitic, at most one word between
-/// (`Joanna's turtles`, `Nate's gaming room`, `Acme's main warehouse`), with
-/// the kind the space records for the possessor and the entities the space's
-/// affirming, non-pending claims about the thing tie to it.
+/// (`Bob's infusion pump`, `Acme's main warehouse`), with the kind the
+/// space records for the possessor and the entities the space's affirming,
+/// non-pending claims about the thing tie to it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Possession {
     possessor: EntityId,
     kind: Option<String>,
     thing: EntityId,
     ties: Vec<Tie>,
+}
+
+/// The entities of a possessor's kind holding its possessed thing instead
+/// of it: those holding it under a relation held for one subject per object,
+/// which exclude the possessor, and those whose holding leaves room for the
+/// possessor's.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Rivals {
+    excluding: Vec<EntityId>,
+    holding: Vec<EntityId>,
 }
 
 impl Possession {
@@ -759,20 +796,27 @@ impl Possession {
 
     /// The entities the space's affirming, non-pending claims about `thing`
     /// tie to it, once each, in first-read order, then the holders of its
-    /// affirming, non-pending holdings no such claim ties.
+    /// affirming, non-pending holdings no such claim ties. An actual claim
+    /// of a relation `lexicon` declares to hold for one subject per object
+    /// holds the thing exclusively.
     fn ties(thing: EntityId, lexicon: &impl PremiseLexicon) -> Vec<Tie> {
         let mut ties: Vec<Tie> = Vec::new();
         for claim in lexicon.claims_about(thing, THING_CLAIM_READS) {
             if claim.subject == thing || claim.denied || !may_bear(&claim) {
                 continue;
             }
-            let holds = lexicon.files_property(claim.predicate);
+            let exclusive =
+                claim.modality.is_actual() && lexicon.one_subject_per_object(claim.predicate);
+            let holds = exclusive || lexicon.files_property(claim.predicate);
             match ties.iter_mut().find(|tie| tie.entity == claim.subject) {
-                Some(tie) => tie.holds |= holds,
+                Some(tie) => {
+                    tie.holds |= holds;
+                    tie.exclusive |= exclusive;
+                }
                 None => ties.push(Tie {
                     entity: claim.subject,
                     holds,
-                    sources: 0,
+                    exclusive,
                     kind: lexicon.kind(claim.subject),
                 }),
             }
@@ -782,14 +826,11 @@ impl Possession {
                 continue;
             }
             match ties.iter_mut().find(|tie| tie.entity == holding.holder) {
-                Some(tie) => {
-                    tie.holds = true;
-                    tie.sources = tie.sources.max(holding.sources);
-                }
+                Some(tie) => tie.holds = true,
                 None => ties.push(Tie {
                     entity: holding.holder,
                     holds: true,
-                    sources: holding.sources,
+                    exclusive: false,
                     kind: lexicon.kind(holding.holder),
                 }),
             }
@@ -797,146 +838,88 @@ impl Possession {
         ties
     }
 
-    /// The rival that alone holds the thing instead of the possessor: when
-    /// the possessor has no claim about it, or only relates to it while at
-    /// least [`CORROBORATION`] memories cite the rival's holding. `None`
-    /// when the possessor holds it, when no rival or several rivals hold it,
-    /// when only relating claims tie anyone to it, or when the possessor
-    /// relates to it and the rival's holding is uncorroborated.
-    fn held_by_rival(&self) -> Option<EntityId> {
-        let mut tied = false;
-        for tie in self.ties.iter().filter(|tie| tie.entity == self.possessor) {
-            if tie.holds {
-                return None;
-            }
-            tied = true;
-        }
-        let mut holders = self.ties.iter().filter(|tie| {
-            tie.holds && tie.entity != self.possessor && tie.kind.is_some() && tie.kind == self.kind
-        });
-        match (holders.next(), holders.next()) {
-            (Some(holder), None) if !tied || holder.corroborated() => Some(holder.entity),
-            _ => None,
-        }
-    }
-}
-
-/// The one agent the cue places in the subject role, with its recorded
-/// kind, and the recorded kinds of the subjects of the answering memories'
-/// claims.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ActHolder {
-    holder: EntityId,
-    kind: String,
-    subjects: Vec<(EntityId, Option<String>)>,
-}
-
-impl ActHolder {
-    /// The act holder of a cue placing `holders` in the subject role, whose
-    /// answering memories are `evidence`: `None` unless exactly one holder
-    /// is placed and the space records an agent kind for it.
-    fn of(
-        holders: &[EntityId],
-        lexicon: &impl PremiseLexicon,
-        evidence: &[Evidence],
-    ) -> Option<Self> {
-        let [holder] = holders else {
-            return None;
-        };
-        let kind = lexicon
-            .kind(*holder)
-            .filter(|kind| lexicon.names_agent(kind))?;
-        let mut subjects: Vec<(EntityId, Option<String>)> = Vec::new();
-        for claim in evidence
+    /// The other entities of the possessor's recorded kind holding the
+    /// thing; none when the possessor holds it.
+    fn rivals(&self) -> Rivals {
+        let mut rivals = Rivals::default();
+        if self
+            .ties
             .iter()
-            .take(PREMISE_HITS)
-            .flat_map(|evidence| &evidence.claims)
+            .any(|tie| tie.entity == self.possessor && tie.holds)
         {
-            if claim.subject != *holder && !subjects.iter().any(|(seen, _)| *seen == claim.subject)
-            {
-                subjects.push((claim.subject, lexicon.kind(claim.subject)));
+            return rivals;
+        }
+        for tie in self.ties.iter().filter(|tie| {
+            tie.holds && tie.entity != self.possessor && tie.kind.is_some() && tie.kind == self.kind
+        }) {
+            if tie.exclusive {
+                rivals.excluding.push(tie.entity);
+            } else {
+                rivals.holding.push(tie.entity);
             }
         }
-        Some(Self {
-            holder: *holder,
-            kind,
-            subjects,
-        })
+        rivals
+    }
+}
+
+/// The kinds the space records for a premise's holders and for the subjects
+/// of the claims read.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Kinds(Vec<(EntityId, Option<String>)>);
+
+impl Kinds {
+    /// The kinds `lexicon` records for `entities`, each once.
+    fn of(entities: impl IntoIterator<Item = EntityId>, lexicon: &impl PremiseLexicon) -> Self {
+        let mut kinds: Vec<(EntityId, Option<String>)> = Vec::new();
+        for entity in entities {
+            if !kinds.iter().any(|(seen, _)| *seen == entity) {
+                kinds.push((entity, lexicon.kind(entity)));
+            }
+        }
+        Self(kinds)
     }
 
-    /// The other agent that alone answers the premise in every one of the
-    /// strongest answering memories, at least [`CORROBORATION`] of them,
-    /// none of whose claims has the holder in any role, with its answering
-    /// claims by their memory's place and their place among its claims.
-    /// `asked` are the entities the cue names, none of which is a rival.
-    fn rival(
-        &self,
-        premise: &HeldPremise<'_>,
-        asked: &[EntityId],
-        evidence: &[Evidence],
-    ) -> Option<(EntityId, Vec<(usize, usize)>)> {
-        let read = &evidence[..evidence.len().min(PREMISE_HITS)];
-        if read.len() < CORROBORATION {
-            return None;
-        }
-        let mut rival: Option<EntityId> = None;
-        let mut claims: Vec<(usize, usize)> = Vec::new();
-        for (memory, evidence) in read.iter().enumerate() {
-            if evidence
-                .claims
-                .iter()
-                .any(|claim| claim.subject == self.holder || claim.object == Some(self.holder))
-            {
-                return None;
-            }
-            let mut answers = false;
-            for (at, claim) in evidence
-                .claims
-                .iter()
-                .enumerate()
-                .filter(|(_, claim)| may_bear(claim) && !claim.denied && premise.bears(claim))
-            {
-                answers = true;
-                claims.push((memory, at));
-                match rival {
-                    None => rival = Some(claim.subject),
-                    Some(subject) if subject == claim.subject => {}
-                    Some(_) => return None,
-                }
-            }
-            if !answers {
-                return None;
-            }
-        }
-        let rival = rival.filter(|rival| !asked.contains(rival))?;
-        self.subjects
+    fn kind(&self, entity: EntityId) -> Option<&str> {
+        self.0
             .iter()
-            .any(|(subject, kind)| *subject == rival && kind.as_deref() == Some(self.kind.as_str()))
-            .then_some((rival, claims))
+            .find(|(seen, _)| *seen == entity)
+            .and_then(|(_, kind)| kind.as_deref())
+    }
+
+    /// Whether `other` may hold what one of `holders` is asked about: the
+    /// space records no kind for one of them, or the same kind for both.
+    fn rival(&self, holders: &[EntityId], other: EntityId) -> bool {
+        let other = self.kind(other);
+        holders
+            .iter()
+            .any(|holder| match (self.kind(*holder), other) {
+                (Some(holder), Some(other)) => holder == other,
+                _ => true,
+            })
     }
 }
 
 /// The checkable elements of a premise: where it places its named entities,
-/// the relation it asks and the things it presupposes are their possessors'.
+/// the relation it asks, the things it presupposes are their possessors' and
+/// the kinds of its holders and of the subjects read.
 struct Elements {
     placement: Placement,
     relation: Vec<PredicateId>,
     possessions: Vec<Possession>,
-    act: Option<ActHolder>,
+    kinds: Kinds,
 }
 
 impl Elements {
-    /// The elements of `cue`, whose slots are `slots`, against `evidence`,
-    /// memories that answer the cue when `answering`. `lexicon` gives where
-    /// the cue spells a predicate the evidence holds, read when the cue's
-    /// relation did not resolve, the space's claims about each possessed
-    /// thing, and the kinds of the act holder and the answering subjects.
+    /// The elements of `cue`, whose slots are `slots`, against `evidence`.
+    /// `lexicon` gives where the cue spells a predicate the evidence holds,
+    /// read when the cue's relation did not resolve, the space's claims about
+    /// each possessed thing, and the kinds of the holders and of the
+    /// evidence's subjects.
     fn of(
         cue: &PremiseCue,
         slots: &RecallSlots,
         lexicon: &impl PremiseLexicon,
         evidence: &[Evidence],
-        answering: bool,
     ) -> Self {
         let (relation, spelled) = match slots.relation() {
             Some(relation) => (relation.senses().to_vec(), false),
@@ -968,44 +951,72 @@ impl Elements {
             },
             None => Placement::Presupposed(cue.asked.clone()),
         };
-        let act = match &placement {
-            Placement::Held { holders, .. } if answering => {
-                ActHolder::of(holders, lexicon, evidence)
-            }
-            _ => None,
+        let kinds = match &placement {
+            Placement::Held { holders, .. } => Kinds::of(
+                holders.iter().copied().chain(
+                    evidence
+                        .iter()
+                        .take(PREMISE_HITS)
+                        .flat_map(|evidence| &evidence.claims)
+                        .map(|claim| claim.subject),
+                ),
+                lexicon,
+            ),
+            Placement::Presupposed(_) => Kinds::default(),
         };
         Self {
             placement,
             relation,
             possessions: Possession::of(slots, lexicon),
-            act,
+            kinds,
         }
     }
 
-    /// `judged` as the premise's possessions leave it: a possessed thing a
-    /// rival alone holds contradicts it, found that holder; any other
-    /// possession leaves it as it is. A contested premise stays contested.
+    /// `judged` as the premise's possessions leave it. A rival holding a
+    /// possessed thing exclusively contradicts it, found those rivals; other
+    /// rivals turn a judgement without support into unknown, found beside
+    /// the other holders it found. A supported, contradicted or contested
+    /// judgement stays as it is.
     fn possessed(&self, judged: Judged) -> Judged {
         if judged.state == PremiseState::Contested {
             return judged;
         }
-        let mut holders: Vec<EntityId> = Vec::new();
-        for holder in self
-            .possessions
-            .iter()
-            .filter_map(Possession::held_by_rival)
-        {
-            if !holders.contains(&holder) {
-                holders.push(holder);
+        let mut rivals = Rivals::default();
+        for found in self.possessions.iter().map(Possession::rivals) {
+            for (into, from) in [
+                (&mut rivals.excluding, found.excluding),
+                (&mut rivals.holding, found.holding),
+            ] {
+                for rival in from {
+                    if !into.contains(&rival) {
+                        into.push(rival);
+                    }
+                }
             }
         }
-        if holders.is_empty() {
-            judged
-        } else {
-            Judged::found(
+        if !rivals.excluding.is_empty() {
+            return Judged::found(
                 PremiseState::Contradicted(Contradiction::OtherSubject),
-                holders,
-            )
+                rivals.excluding,
+            );
+        }
+        if rivals.holding.is_empty() {
+            return judged;
+        }
+        match judged.state {
+            PremiseState::NoEvidence => {
+                Judged::found(PremiseState::Unknown(Unknown::OtherHolder), rivals.holding)
+            }
+            PremiseState::Unknown(Unknown::OtherHolder) => {
+                let mut found = judged.found;
+                for rival in rivals.holding {
+                    if !found.contains(&rival) {
+                        found.push(rival);
+                    }
+                }
+                Judged { found, ..judged }
+            }
+            _ => judged,
         }
     }
 
@@ -1121,6 +1132,17 @@ impl HeldPremise<'_> {
     fn of_thing(&self, claim: &Claim) -> bool {
         self.things.contains(&claim.subject) && self.elements.of_relation(claim)
     }
+
+    /// Whether another subject's bearing `claim` excludes every holder: an
+    /// actual claim of a relation held for one subject per object, about one
+    /// of the premise's things.
+    fn excludes(&self, claim: &Claim) -> bool {
+        claim.exclusive
+            && claim.modality.is_actual()
+            && claim
+                .object
+                .is_some_and(|object| self.things.contains(&object))
+    }
 }
 
 /// The memories, by their place in the evidence, in which each subject holds
@@ -1165,16 +1187,6 @@ impl Holdings {
     fn claims(&self) -> Vec<(usize, usize)> {
         self.claims.clone()
     }
-
-    /// The one subject holding facts, when it holds them in at least
-    /// [`CORROBORATION`] memories: a thing several subjects hold facts about
-    /// names no holder.
-    fn sole_corroborated(&self) -> Option<EntityId> {
-        match self.subjects.as_slice() {
-            [(subject, memories)] if memories.len() >= CORROBORATION => Some(*subject),
-            _ => None,
-        }
-    }
 }
 
 impl PremiseCheck {
@@ -1192,7 +1204,8 @@ impl PremiseCheck {
     /// The holders holding the supporting evidence when supported; the other
     /// subjects holding the premise's thing when contradicted by them, and
     /// none when the holders' own claims deny it; the elements both affirmed
-    /// and denied when contested.
+    /// and denied when contested; the other subjects holding what the cue
+    /// asks when unknown for that reason.
     #[must_use]
     pub fn found(&self) -> &[EntityId] {
         &self.found
@@ -1206,7 +1219,8 @@ impl PremiseCheck {
     }
 
     /// The claims the judgement rests on, each with how its subject was
-    /// decided; empty when it has no evidence or is unknown.
+    /// decided; empty when it has no evidence or is unknown, except the
+    /// other subjects' claims when unknown for that reason.
     #[must_use]
     pub fn claims(&self) -> &[PremiseClaim] {
         &self.claims
@@ -1225,31 +1239,24 @@ impl PremiseCheck {
     /// relation did not resolve, which claims hold a property value and the
     /// entities' kinds. `None` when the premise gives nothing to check by.
     ///
-    /// - "Did Caroline sign up for a pottery class?", Melanie's claims
-    ///   `sign_up_for` the pottery class in two answering memories →
-    ///   contradicted, found Melanie.
-    /// - "What are Nate's plans for his screenplay?", Joanna's claims about
-    ///   the screenplay in two answering memories, none of Nate's →
-    ///   contradicted, found Joanna.
+    /// - "Which drug did Bob receive?", Alice's claims of receiving a drug in
+    ///   every answering memory, none of Bob's → unknown, found Alice.
+    /// - "Is Dr. Lee the primary physician of Bob?", Dr. Kim's claim of a
+    ///   relation the schema declares one physician per patient → contradicted,
+    ///   found Dr. Kim.
+    /// - "Did Bob stop warfarin?", Bob's "I never stopped warfarin" →
+    ///   contradicted by denial.
     /// - "On what date was Yara's child born?", the answering memories
     ///   holding claims of a firstborn only → not judged: the slots name no
     ///   thing and no relation.
-    /// - "How many days passed between my visit to MoMA and the Met?", the
-    ///   speaker's claims of visiting each museum in two answering memories →
-    ///   supported, found both museums.
     /// - "How did I build the routes?", "I never wrote the routes" and "I
     ///   implemented the routes" on one day → contested, found the routes.
     /// - "How did I integrate the login module?", only "I'm trying to
     ///   integrate the login module" held → no evidence.
-    /// - "What do Joanna's turtles eat?", Nate holding the turtles as his
-    ///   pets and Joanna holding no claim about them → contradicted, found
-    ///   Nate; Joanna loving them while Nate keeps them → judged as without
-    ///   the possessive, unless two memories cite Nate's holding them →
-    ///   contradicted, found Nate.
-    /// - "What movie did Joanna watch?", Nate's claims of watching a movie
-    ///   in each of two answering memories that place Joanna in no claim →
-    ///   contradicted, found Nate; "Who invited Nate?" over Joanna's claims
-    ///   of inviting Nate → judged as without the rule.
+    /// - "What firmware does Bob's infusion pump run?", Ward 3 holding the
+    ///   pump as one of its devices and Bob holding no claim about it →
+    ///   unknown, found Ward 3; held under a relation the schema declares one
+    ///   holder per pump → contradicted, found Ward 3.
     #[must_use]
     pub fn of_slots<H>(
         cue: &PremiseCue,
@@ -1266,7 +1273,7 @@ impl PremiseCheck {
             .filter(|(confidence, _)| *confidence >= ANSWERS_CUE)
             .map(|(_, hit)| Evidence::read(claims(hit), lexicon));
         let mut evidence: Vec<Evidence> = answering.by_ref().take(PREMISE_HITS).collect();
-        let elements = Elements::of(cue, slots, lexicon, &evidence, true);
+        let elements = Elements::of(cue, slots, lexicon, &evidence);
         evidence.extend(answering.take(elements.memories_read().saturating_sub(PREMISE_HITS)));
         Self::judge(cue, &elements, &evidence)
     }
@@ -1277,9 +1284,9 @@ impl PremiseCheck {
     /// the cutoff; it is read only when the cue names a resolved entity.
     /// `None` when the premise gives nothing to check by.
     ///
-    /// - "Did Caroline sign up for a pottery class?", Melanie's claims about
-    ///   the pottery class in two candidates → contradicted, found Melanie.
-    /// - "What did Caroline bake?", the same candidates → not judged.
+    /// - "Did Bob receive warfarin?", Alice's claims of receiving warfarin in
+    ///   the candidates → unknown, found Alice.
+    /// - "What did Bob bake?", the same candidates → not judged.
     #[must_use]
     pub fn of_unanswered(
         cue: &PremiseCue,
@@ -1295,7 +1302,7 @@ impl PremiseCheck {
             .take(PREMISE_HITS)
             .map(|read| Evidence::read(read, lexicon))
             .collect();
-        let elements = Elements::of(cue, slots, lexicon, &evidence, false);
+        let elements = Elements::of(cue, slots, lexicon, &evidence);
         Self::judge(cue, &elements, &evidence)
     }
 
@@ -1341,9 +1348,14 @@ impl PremiseCheck {
                 .map_or(PremiseState::NoEvidence, PremiseState::Unknown),
             state => state,
         };
-        let claims = match state {
-            PremiseState::NoEvidence | PremiseState::Unknown(_) => Vec::new(),
-            _ => judged
+        let rests_on = match state {
+            PremiseState::NoEvidence => false,
+            PremiseState::Unknown(why) => why == Unknown::OtherHolder,
+            _ => true,
+        };
+        let claims = match rests_on {
+            false => Vec::new(),
+            true => judged
                 .claims
                 .iter()
                 .filter_map(|(memory, at)| {
@@ -1361,10 +1373,7 @@ impl PremiseCheck {
         Some(Self {
             state,
             asked: cue.asked.clone(),
-            found: match state {
-                PremiseState::NoEvidence | PremiseState::Unknown(_) => Vec::new(),
-                _ => judged.found,
-            },
+            found: if rests_on { judged.found } else { Vec::new() },
             contested: judged
                 .contested
                 .into_iter()
@@ -1402,12 +1411,16 @@ impl PremiseCheck {
 
     /// The judgement of a premise whose holders the cue names. Only a
     /// holder's own claims bear on it; a thing's own claim binds no holder.
-    /// Another subject's claims count against the premise, or as the act
-    /// holder's rival. A holder's single-valued property holding another
-    /// value contradicts it by value when nothing of the holder's supports it.
+    /// A holder's denial outnumbering its support contradicts it, and a
+    /// holder's single-valued property holding another value contradicts it
+    /// by value when nothing of the holder's supports it. Another subject's
+    /// bearing claims contradict it only through a relation held for one
+    /// subject per object; otherwise they leave it unknown, found those
+    /// subjects.
     fn judge_held(cue: &PremiseCue, premise: &HeldPremise<'_>, evidence: &[Evidence]) -> Judged {
         let mut bearings = Bearings::default();
         let mut others = Holdings::default();
+        let mut excluding = Holdings::default();
         let mut other_values: Vec<(usize, usize)> = Vec::new();
         for (memory, evidence) in evidence.iter().take(PREMISE_HITS).enumerate() {
             for (at, claim) in evidence.claims.iter().enumerate() {
@@ -1424,10 +1437,14 @@ impl PremiseCheck {
                     }
                 } else if !premise.of_thing(claim)
                     && !cue.asked.contains(&subject)
+                    && may_bear(claim)
                     && !claim.denied
-                    && !premise.things.is_empty()
                     && premise.bears(claim)
+                    && premise.elements.kinds.rival(premise.holders, subject)
                 {
+                    if premise.excludes(claim) {
+                        excluding.add(subject, (memory, at));
+                    }
                     others.add(subject, (memory, at));
                 }
             }
@@ -1459,7 +1476,7 @@ impl PremiseCheck {
         let supporting = support.memories();
         let denying = denial.memories().len();
         let strongest_supports = supporting.first() == Some(&0);
-        if !strongest_supports && denying >= CORROBORATION && denying > supporting.len() {
+        if !strongest_supports && denying > supporting.len() {
             Judged::rests_on(
                 PremiseState::Contradicted(Contradiction::Denied),
                 Vec::new(),
@@ -1477,22 +1494,17 @@ impl PremiseCheck {
                 Vec::new(),
                 other_values,
             )
-        } else if let Some(holder) = others.sole_corroborated() {
+        } else if !excluding.subjects.is_empty() {
             Judged::rests_on(
                 PremiseState::Contradicted(Contradiction::OtherSubject),
-                vec![holder],
-                others.claims(),
+                excluding.subjects(),
+                excluding.claims(),
             )
-        } else if let Some((holder, claims)) = premise
-            .elements
-            .act
-            .as_ref()
-            .and_then(|act| act.rival(premise, &cue.asked, evidence))
-        {
+        } else if !others.subjects.is_empty() {
             Judged::rests_on(
-                PremiseState::Contradicted(Contradiction::OtherSubject),
-                vec![holder],
-                claims,
+                PremiseState::Unknown(Unknown::OtherHolder),
+                others.subjects(),
+                others.claims(),
             )
         } else {
             Judged::found(PremiseState::NoEvidence, Vec::new())
@@ -1574,7 +1586,7 @@ impl PremiseCheck {
         holding.sort_unstable();
         let denying = denial.memories().len();
         let strongest_holds = holding.first() == Some(&0);
-        if !strongest_holds && denying >= CORROBORATION && denying > holding.len() {
+        if !strongest_holds && denying > holding.len() {
             Judged::rests_on(
                 PremiseState::Contradicted(Contradiction::Denied),
                 Vec::new(),
@@ -1704,6 +1716,7 @@ impl From<&PremiseCheck> for PremiseWire {
                     Unknown::ExtractionPending => PremiseUnknownWire::ExtractionPending,
                     Unknown::ExtractionFailed => PremiseUnknownWire::ExtractionFailed,
                     Unknown::ReadFault => PremiseUnknownWire::ReadFault,
+                    Unknown::OtherHolder => PremiseUnknownWire::OtherHolder,
                 }),
             ),
         };

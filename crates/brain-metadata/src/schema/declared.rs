@@ -638,6 +638,39 @@ impl DeclaredVocabulary {
             .map(|i| &self.relation_types[i])
     }
 
+    /// Whether a claim of the declared predicate `name` holds for at most one
+    /// subject per object: the predicate files a relation type of this
+    /// vocabulary whose cardinality gives each target one source
+    /// (`one-to-one`, `one-to-many`). A claim's subject is the relation's
+    /// source and its object the target. An undeclared predicate, one filing
+    /// no relation, or one filing another namespace's relation type holds
+    /// for any number of subjects.
+    ///
+    /// - `primary_physician_of` filing `one-to-many` `attends` → one physician
+    ///   per patient: true.
+    /// - `prescribed` filing `many-to-many` `prescribes`, or filing no
+    ///   relation → false.
+    #[must_use]
+    pub fn one_subject_per_object(&self, name: &str) -> bool {
+        let Some(relation) = self
+            .predicate(name)
+            .and_then(|predicate| predicate.relation.as_ref())
+        else {
+            return false;
+        };
+        let local = match relation.relation_type.split_once(':') {
+            Some((namespace, local)) if namespace == self.namespace => local,
+            Some(_) => return false,
+            None => relation.relation_type.as_str(),
+        };
+        self.relation_type(local).is_some_and(|relation| {
+            matches!(
+                relation.cardinality,
+                CardinalityAst::OneToOne | CardinalityAst::OneToMany
+            )
+        })
+    }
+
     /// Render the vocabulary as an LLM-prompt block. Deterministic: entries
     /// are emitted in local-name order, predicates before relation types.
     /// Empty string when there is nothing declared.
@@ -1309,5 +1342,75 @@ define entity_type Invoice { attributes {} }
         assert!(DeclaredVocabulary::default()
             .render_prompt_block()
             .is_empty());
+    }
+
+    const CLINIC: &str = r#"
+namespace clinic
+
+define entity_type Physician {}
+define entity_type Patient {}
+define entity_type Drug {}
+
+define relation_type attends {
+    from: clinic:Physician
+    to: clinic:Patient
+    cardinality: one-to-many
+}
+define relation_type prescribes {
+    from: clinic:Physician
+    to: clinic:Drug
+    cardinality: many-to-many
+}
+define relation_type sees_first {
+    from: clinic:Patient
+    to: clinic:Physician
+    cardinality: many-to-one
+}
+define predicate primary_physician_of {
+    kind: Relation
+    subject: Entity<clinic:Physician>
+    object: Entity<clinic:Patient>
+    relation: { relation_type: attends from_role: subject to_role: object }
+    fact_types: [Relationship]
+}
+define predicate prescribed {
+    kind: Relation
+    subject: Entity<clinic:Physician>
+    object: Entity<clinic:Drug>
+    relation: { relation_type: clinic:prescribes from_role: subject to_role: object }
+    fact_types: [Relationship]
+}
+define predicate first_contact {
+    kind: Relation
+    subject: Entity<clinic:Patient>
+    object: Entity<clinic:Physician>
+    relation: { relation_type: sees_first from_role: subject to_role: object }
+    fact_types: [Relationship]
+}
+define predicate noted {
+    kind: Fact
+    subject: Entity<clinic:Physician>
+    object: Value<text>
+}
+"#;
+
+    #[test]
+    fn a_predicate_filing_a_relation_with_one_source_per_target_holds_for_one_subject_per_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        upload(&db, CLINIC);
+        let rtxn = db.begin_read().unwrap();
+        let clinic = declared_vocabulary(&rtxn, DeclScope::base("clinic"))
+            .unwrap()
+            .expect("declared");
+        // One physician per patient.
+        assert!(clinic.one_subject_per_object("primary_physician_of"));
+        // Many physicians prescribe one drug; one patient's first contact is
+        // one physician, who is many patients' first contact.
+        assert!(!clinic.one_subject_per_object("prescribed"));
+        assert!(!clinic.one_subject_per_object("first_contact"));
+        // A predicate filing no relation, or none declared.
+        assert!(!clinic.one_subject_per_object("noted"));
+        assert!(!clinic.one_subject_per_object("attends"));
     }
 }

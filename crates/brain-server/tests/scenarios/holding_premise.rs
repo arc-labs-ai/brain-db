@@ -1,31 +1,32 @@
-//! Stored holdings judge a possessive premise, and the one agent answering a
-//! cue judges the person it names.
+//! Stored holdings and other people's acts leave a premise unknown, never
+//! contradicted: a holding is many-valued, and a ranking holds no fact about
+//! the person the cue names.
 //!
-//! - "What diet do Joanna's turtles have?" while Joanna only feeds the
-//!   turtles and two memories mark them "my turtles" in Nate's turns →
-//!   contradicted, found Nate.
-//! - Joanna marking them hers as well, a rival holding only one memory
-//!   cites, or no holding at all leave the verdict exactly as a space
-//!   without holdings gives it.
-//! - "What movie did Joanna watch?" answered only by Nate's watching in two
-//!   memories that never place Joanna → contradicted, found Nate; Joanna as
-//!   the one Nate invited to watch leaves it uncontradicted.
+//! - "What OS is on Priya's build server?" while two of Tomasz's turns
+//!   mark the build server "my build server" and Priya holds no claim about
+//!   it → unknown, found Tomasz.
+//! - Priya restarting the build server, or marking it hers as well, leaves
+//!   the verdict exactly as a space without holdings gives it.
+//! - "Which service did Priya deploy?" answered only by Tomasz's deploys in
+//!   two memories is never contradicted, and when judged unknown names
+//!   Tomasz; Priya as the one Tomasz asked to deploy is never contradicted.
 
-use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
+use brain_protocol::ops::memory::{PremiseStateWire, PremiseUnknownWire, PremiseWire};
 
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup};
 
-const DIET_CUE: &str = "What diet do Joanna's turtles have?";
-const MOVIE_CUE: &str = "What movie did Joanna watch?";
+const OS_CUE: &str = "What OS is on Priya's build server?";
+const DEPLOY_CUE: &str = "Which service did Priya deploy?";
 
-const FEEDS: &str = "Joanna feeds the turtles at the pond every morning.";
-const LAKE: &str = "I took my turtles to the lake this morning.";
-const GREENS: &str = "My turtles eat leafy greens and insects.";
-const HER_FOOD: &str = "I bought new food for my turtles.";
-const GREETING: &str = "Hi Nate, long time no see!";
-const SCI_FI: &str = "I watched a movie on Friday, a sci-fi movie.";
-const HORROR: &str = "I watched a movie on Sunday, a horror movie.";
-const INVITED: &str = "I invited you to watch a movie on Sunday. I watched a horror movie.";
+const RESTARTED: &str = "Priya restarted the build server this morning.";
+const CHECKLIST: &str = "Priya reviewed the release checklist.";
+const RACK: &str = "I moved my build server to rack 4 this morning.";
+const DEBIAN: &str = "My build server runs Debian 12.";
+const PATCHED: &str = "I patched the kernel on my build server.";
+const GREETING: &str = "Hi Tomasz, good to have you back on call!";
+const BILLING: &str = "I deployed a service on Friday, the billing service.";
+const SEARCH: &str = "I deployed a service on Sunday, the search service.";
+const ASKED: &str = "I asked you to deploy a service on Sunday. I deployed the search service.";
 
 fn person(name: &str) -> Role {
     Role::named(name, Kind::Person)
@@ -35,10 +36,10 @@ fn speaker(quote: &str) -> Role {
     Role::raw(serde_json::json!({"quote": quote, "ref": "speaker"}))
 }
 
-/// The turtles as `quote` describes them, marked the speaker's by `my` when
-/// `marked`.
-fn turtles(quote: &str, my: &str, marked: bool) -> Role {
-    let role = Role::resolved(quote, "turtles", Kind::Thing).class("turtle");
+/// The build server as `quote` describes it, marked the speaker's by `my`
+/// when `marked`.
+fn build_server(quote: &str, my: &str, marked: bool) -> Role {
+    let role = Role::resolved(quote, "build server", Kind::Thing).class("server");
     if marked {
         role.held_by(my, "speaker", None)
     } else {
@@ -46,78 +47,97 @@ fn turtles(quote: &str, my: &str, marked: bool) -> Role {
     }
 }
 
-fn feeds() -> (Memory, Composition) {
+fn restarted() -> (Memory, Composition) {
     (
-        Memory::new(FEEDS).said_on("2022-02-01"),
+        Memory::new(RESTARTED).said_on("2024-03-01"),
         Composition::new()
             .fact(
-                Fact::new("Joanna feeds the turtles", "feed", "give food to")
-                    .subject(person("Joanna"))
-                    .object(Role::resolved("the turtles", "turtles", Kind::Thing).class("turtle")),
+                Fact::new("Priya restarted the build server", "restart", "start again")
+                    .subject(person("Priya"))
+                    .object(
+                        Role::resolved("the build server", "build server", Kind::Thing)
+                            .class("server"),
+                    ),
             )
-            .name("Joanna", Kind::Person)
-            .name("turtles", Kind::Thing)
-            .question("Who feeds the turtles at the pond?", "Joanna")
-            .contrast("Where does Diego live?"),
+            .name("Priya", Kind::Person)
+            .name("build server", Kind::Thing)
+            .question("Who restarted the build server?", "Priya")
+            .contrast("Which rack holds the database?"),
     )
 }
 
-/// Nate's turn taking the turtles to the lake.
-fn lake(marked: bool) -> (Memory, Composition) {
+/// Priya reviewing a checklist: she holds no claim about the build server.
+fn checklist() -> (Memory, Composition) {
     (
-        Memory::new(LAKE)
-            .turn("Nate", "Joanna")
-            .said_on("2022-02-02"),
+        Memory::new(CHECKLIST).said_on("2024-03-01"),
         Composition::new()
             .fact(
-                Fact::new("I took my turtles to the lake", "take", "bring along")
+                Fact::new("Priya reviewed the release checklist", "review", "examine")
+                    .subject(person("Priya"))
+                    .object(Role::literal("the release checklist")),
+            )
+            .name("Priya", Kind::Person)
+            .question("What did Priya review?", "the release checklist")
+            .contrast("Which rack holds the database?"),
+    )
+}
+
+/// Tomasz's turn moving the build server to rack 4.
+fn rack(marked: bool) -> (Memory, Composition) {
+    (
+        Memory::new(RACK)
+            .turn("Tomasz", "Priya")
+            .said_on("2024-03-02"),
+        Composition::new()
+            .fact(
+                Fact::new("I moved my build server to rack 4", "move", "relocate")
                     .subject(speaker("I"))
-                    .object(turtles("my turtles", "my", marked)),
+                    .object(build_server("my build server", "my", marked)),
             )
-            .name("turtles", Kind::Thing)
-            .question("Where did Nate take his turtles?", "to the lake")
-            .contrast("Where does Diego live?"),
+            .name("build server", Kind::Thing)
+            .question("Where did Tomasz move his build server?", "to rack 4")
+            .contrast("Which rack holds the database?"),
     )
 }
 
-/// Nate's turn on what the turtles eat.
-fn greens(marked: bool) -> (Memory, Composition) {
+/// Tomasz's turn on what the build server runs.
+fn debian(marked: bool) -> (Memory, Composition) {
     (
-        Memory::new(GREENS)
-            .turn("Nate", "Joanna")
-            .said_on("2022-02-03"),
+        Memory::new(DEBIAN)
+            .turn("Tomasz", "Priya")
+            .said_on("2024-03-03"),
         Composition::new()
             .fact(
                 Fact::new(
-                    "My turtles eat leafy greens and insects",
-                    "eat",
-                    "consume as food",
+                    "My build server runs Debian 12",
+                    "run",
+                    "execute as its system",
                 )
-                .subject(turtles("My turtles", "My", marked))
-                .object(Role::literal("leafy greens and insects")),
+                .subject(build_server("My build server", "My", marked))
+                .object(Role::literal("Debian 12")),
             )
-            .name("turtles", Kind::Thing)
-            .question("What do Nate's turtles eat?", "leafy greens and insects")
-            .contrast("Where does Diego live?"),
+            .name("build server", Kind::Thing)
+            .question("What does Tomasz's build server run?", "Debian 12")
+            .contrast("Which rack holds the database?"),
     )
 }
 
-/// Joanna's turn buying food for the turtles.
-fn her_food(marked: bool) -> (Memory, Composition) {
+/// Priya's turn patching the build server's kernel.
+fn patched(marked: bool) -> (Memory, Composition) {
     (
-        Memory::new(HER_FOOD)
-            .turn("Joanna", "Nate")
-            .said_on("2022-02-04"),
+        Memory::new(PATCHED)
+            .turn("Priya", "Tomasz")
+            .said_on("2024-03-04"),
         Composition::new()
             .fact(
-                Fact::new("I bought new food for my turtles", "buy", "purchase")
+                Fact::new("I patched the kernel on my build server", "patch", "repair")
                     .subject(speaker("I"))
-                    .object(Role::literal("new food"))
-                    .role("beneficiary", turtles("my turtles", "my", marked)),
+                    .object(Role::literal("the kernel"))
+                    .role("beneficiary", build_server("my build server", "my", marked)),
             )
-            .name("turtles", Kind::Thing)
-            .question("What did Joanna buy for her turtles?", "new food")
-            .contrast("Where does Diego live?"),
+            .name("build server", Kind::Thing)
+            .question("What did Priya patch?", "the kernel")
+            .contrast("Which rack holds the database?"),
     )
 }
 
@@ -135,11 +155,11 @@ fn premise<'a>(recalled: &'a Recalled, cue: &str) -> &'a PremiseWire {
         .unwrap_or_else(|| panic!("{cue:?} is checked: {:?}", recalled.frame.trace))
 }
 
-/// The premise state `DIET_CUE` gets over `writes`.
-async fn diet_verdict(writes: Vec<(Memory, Composition)>) -> Option<PremiseStateWire> {
+/// The premise state `OS_CUE` gets over `writes`.
+async fn os_verdict(writes: Vec<(Memory, Composition)>) -> Option<PremiseStateWire> {
     let mut lab = space(writes).await;
     let state = lab
-        .recall(DIET_CUE)
+        .recall(OS_CUE)
         .await
         .premise()
         .map(|premise| premise.state);
@@ -148,106 +168,118 @@ async fn diet_verdict(writes: Vec<(Memory, Composition)>) -> Option<PremiseState
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rival_holding_two_memories_cite_contradicts_a_possessor_who_only_feeds_the_turtles() {
-    let mut lab = space(vec![feeds(), lake(true), greens(true)]).await;
-    let nate = lab.entity("Nate").await.entity_id;
-    let joanna = lab.entity("Joanna").await.entity_id;
-    let recalled = lab.recall(DIET_CUE).await;
-    let given = premise(&recalled, DIET_CUE);
-    assert_eq!(given.state, PremiseStateWire::Contradicted, "{given:?}");
-    assert!(given.asked.contains(&joanna), "{given:?}");
-    assert_eq!(given.found, [nate], "{given:?}");
+async fn another_persons_holding_leaves_a_possessive_question_unknown_and_names_the_holder() {
+    let mut lab = space(vec![checklist(), rack(true), debian(true)]).await;
+    let tomasz = lab.entity("Tomasz").await.entity_id;
+    let priya = lab.entity("Priya").await.entity_id;
+    let recalled = lab.recall(OS_CUE).await;
+    let given = premise(&recalled, OS_CUE);
+    assert_eq!(given.state, PremiseStateWire::Unknown, "{given:?}");
+    assert_eq!(
+        given.unknown,
+        Some(PremiseUnknownWire::OtherHolder),
+        "{given:?}"
+    );
+    assert_eq!(given.contradiction, None, "{given:?}");
+    assert!(given.asked.contains(&priya), "{given:?}");
+    assert_eq!(given.found, [tomasz], "{given:?}");
     lab.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn without_stored_holdings_the_possessive_verdict_is_unchanged() {
-    let unmarked = diet_verdict(vec![feeds(), lake(false), greens(false)]).await;
+async fn a_possessor_acting_on_a_thing_another_holds_is_judged_as_without_holdings() {
+    let unmarked = os_verdict(vec![restarted(), rack(false), debian(false)]).await;
     assert_eq!(
         unmarked,
         Some(PremiseStateWire::Supported),
-        "feeding and taking the turtles tell no owner from admirer"
+        "restarting and moving the build server tell no owner from operator"
     );
+    let marked = os_verdict(vec![restarted(), rack(true), debian(true)]).await;
+    assert_eq!(marked, unmarked);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rival_holding_one_memory_cites_leaves_the_verdict_as_without_holdings() {
-    let unmarked = diet_verdict(vec![feeds(), lake(false), greens(false)]).await;
-    let once = diet_verdict(vec![feeds(), lake(true), greens(false)]).await;
-    assert_eq!(once, unmarked);
-    assert_ne!(once, Some(PremiseStateWire::Contradicted));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_possessor_who_also_holds_the_turtles_is_never_contradicted_by_a_rival_holding() {
-    let unmarked = diet_verdict(vec![feeds(), lake(false), greens(false), her_food(false)]).await;
-    let both = diet_verdict(vec![feeds(), lake(true), greens(true), her_food(true)]).await;
+async fn a_possessor_who_also_holds_the_thing_is_never_excluded_by_another_holding() {
+    let unmarked = os_verdict(vec![
+        restarted(),
+        rack(false),
+        debian(false),
+        patched(false),
+    ])
+    .await;
+    let both = os_verdict(vec![restarted(), rack(true), debian(true), patched(true)]).await;
     assert_eq!(both, unmarked);
     assert_ne!(both, Some(PremiseStateWire::Contradicted));
 }
 
-/// Nate's turn to Joanna telling he watched `movie`, quoted `quote`, on
+/// Tomasz's turn to Priya telling he deployed `service`, quoted `quote`, on
 /// `day`.
-fn watched(text: &str, quote: &str, movie: &str, day: &'static str) -> (Memory, Composition) {
+fn deployed(text: &str, quote: &str, service: &str, day: &'static str) -> (Memory, Composition) {
     (
-        Memory::new(text).turn("Nate", "Joanna").said_on(day),
+        Memory::new(text).turn("Tomasz", "Priya").said_on(day),
         Composition::new()
             .fact(
-                Fact::new(quote, "watch", "look at a film")
+                Fact::new(quote, "deploy", "release to production")
                     .subject(speaker("I"))
-                    .object(Role::literal(movie)),
+                    .object(Role::literal(service)),
             )
-            .question("What movie did Nate watch?", movie)
-            .contrast("What did Joanna finish?"),
+            .question("Which service did Tomasz deploy?", service)
+            .contrast("Which rack holds the database?"),
     )
 }
 
-/// Nate's turn inviting Joanna, the addressee, to watch a movie with him.
-fn invited() -> (Memory, Composition) {
+/// Tomasz's turn asking Priya, the addressee, to deploy a service.
+fn asked() -> (Memory, Composition) {
     (
-        Memory::new(INVITED)
-            .turn("Nate", "Joanna")
-            .said_on("2022-02-06"),
+        Memory::new(ASKED)
+            .turn("Tomasz", "Priya")
+            .said_on("2024-03-06"),
         Composition::new()
+            .fact(
+                Fact::new("I asked you to deploy a service", "ask", "request")
+                    .subject(speaker("I"))
+                    .object(Role::raw(
+                        serde_json::json!({"quote": "you", "ref": "addressee"}),
+                    )),
+            )
             .fact(
                 Fact::new(
-                    "I invited you to watch a movie",
-                    "invite",
-                    "ask to come along",
+                    "I deployed the search service",
+                    "deploy",
+                    "release to production",
                 )
                 .subject(speaker("I"))
-                .object(Role::raw(
-                    serde_json::json!({"quote": "you", "ref": "addressee"}),
-                )),
+                .object(Role::literal("the search service")),
             )
-            .fact(
-                Fact::new("I watched a horror movie", "watch", "look at a film")
-                    .subject(speaker("I"))
-                    .object(Role::literal("a horror movie")),
-            )
-            .question("What movie did Nate watch?", "a horror movie")
-            .contrast("What did Joanna finish?"),
+            .question("Which service did Tomasz deploy?", "the search service")
+            .contrast("Which rack holds the database?"),
     )
 }
 
-/// Joanna's greeting to Nate: a speech act that states no claim.
+/// Priya's greeting to Tomasz: a speech act that states no claim.
 fn greeting() -> (Memory, Composition) {
     (
         Memory::new(GREETING)
-            .turn("Joanna", "Nate")
-            .said_on("2022-02-01"),
-        Composition::new().contrast("What movie did Nate watch?"),
+            .turn("Priya", "Tomasz")
+            .said_on("2024-03-01"),
+        Composition::new().contrast("Which service did Tomasz deploy?"),
     )
 }
 
-/// Joanna greeting Nate, Nate's turn telling the sci-fi movie he watched,
-/// then `second`. A first name tells little about a movie question, as a
-/// sentence embedder reads it: the two names share one meaning.
-async fn movies(second: (Memory, Composition)) -> Lab {
-    let mut lab = Lab::boot(Setup::default().synonyms(&[("nate", 1), ("joanna", 1)])).await;
+/// Priya greeting Tomasz, Tomasz's turn telling the billing service he
+/// deployed, then `second`. A first name tells little about a deploy
+/// question, as a sentence embedder reads it: the two names share one
+/// meaning.
+async fn deploys(second: (Memory, Composition)) -> Lab {
+    let mut lab = Lab::boot(Setup::default().synonyms(&[("tomasz", 1), ("priya", 1)])).await;
     for (memory, composition) in [
         greeting(),
-        watched(SCI_FI, "I watched a movie", "a sci-fi movie", "2022-02-05"),
+        deployed(
+            BILLING,
+            "I deployed a service",
+            "the billing service",
+            "2024-03-05",
+        ),
         second,
     ] {
         lab.write(&memory, &composition).await.settled();
@@ -256,28 +288,36 @@ async fn movies(second: (Memory, Composition)) -> Lab {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn another_person_alone_answering_what_the_named_person_watched_contradicts_it() {
-    let mut lab = movies(watched(
-        HORROR,
-        "I watched a movie",
-        "a horror movie",
-        "2022-02-06",
+async fn another_person_alone_doing_what_the_cue_asks_never_contradicts_the_named_person() {
+    let mut lab = deploys(deployed(
+        SEARCH,
+        "I deployed a service",
+        "the search service",
+        "2024-03-06",
     ))
     .await;
-    let nate = lab.entity("Nate").await.entity_id;
-    let joanna = lab.entity("Joanna").await.entity_id;
-    let recalled = lab.recall(MOVIE_CUE).await;
-    let given = premise(&recalled, MOVIE_CUE);
-    assert_eq!(given.state, PremiseStateWire::Contradicted, "{given:?}");
-    assert!(given.asked.contains(&joanna), "{given:?}");
-    assert_eq!(given.found, [nate], "{given:?}");
+    let tomasz = lab.entity("Tomasz").await.entity_id;
+    let priya = lab.entity("Priya").await.entity_id;
+    let recalled = lab.recall(DEPLOY_CUE).await;
+    let given = premise(&recalled, DEPLOY_CUE);
+    assert!(given.asked.contains(&priya), "{given:?}");
+    assert_ne!(given.state, PremiseStateWire::Contradicted, "{given:?}");
+    assert_ne!(given.state, PremiseStateWire::Supported, "{given:?}");
+    if given.state == PremiseStateWire::Unknown {
+        assert_eq!(
+            given.unknown,
+            Some(PremiseUnknownWire::OtherHolder),
+            "{given:?}"
+        );
+        assert_eq!(given.found, [tomasz], "{given:?}");
+    }
     lab.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_named_person_invited_to_watch_is_never_contradicted_by_the_one_who_invited_them() {
-    let mut lab = movies(invited()).await;
-    let recalled = lab.recall(MOVIE_CUE).await;
+async fn the_named_person_asked_to_act_is_never_contradicted_by_the_one_who_asked() {
+    let mut lab = deploys(asked()).await;
+    let recalled = lab.recall(DEPLOY_CUE).await;
     if let Some(premise) = recalled.premise() {
         assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
     }

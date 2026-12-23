@@ -1,8 +1,8 @@
 use brain_core::nodes::{DeclaredAgent, ReferenceLabel};
 use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
 use brain_metadata::attribution::{
-    AgentKinds, BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim,
-    MemoryEvidence, Quantity, SubjectBasis, SubjectReferences, UnresolvedFact, UnresolvedRelation,
+    BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim, MemoryEvidence,
+    Quantity, SubjectBasis, SubjectReferences, UnresolvedFact, UnresolvedRelation,
 };
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
 use brain_protocol::ops::memory::{
@@ -11,9 +11,9 @@ use brain_protocol::ops::memory::{
 };
 
 use super::{
-    ActHolder, Claim, Contradiction, Elements, Evidence, Extraction, Placement, Possession,
+    Claim, Contradiction, Elements, Evidence, Extraction, Kinds, Placement, Possession,
     PremiseCheck, PremiseClaim, PremiseCue, PremiseLexicon, PremiseMemory, PremiseState, ReadFault,
-    Tie, Unknown, Unresolved, Value,
+    Rivals, Tie, Unknown, Unresolved, Value,
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
@@ -36,7 +36,6 @@ const MET: u8 = 15;
 const BROOKLYN: u8 = 16;
 const HAVE: u32 = 7;
 const SIGN_UP_FOR: u32 = 9;
-const START_ON: u32 = 10;
 const SEE: u32 = 11;
 const PLAN: u32 = 12;
 const ARRIVE: u32 = 13;
@@ -94,6 +93,7 @@ fn fact(subject: u8, predicate: u32) -> Claim {
         object: None,
         value: Value::Other,
         single: false,
+        exclusive: false,
         denied: false,
         modality: ClaimModality::Actual,
         since: None,
@@ -180,7 +180,7 @@ fn role(holders: &[u8], things: &[u8], relation: Option<u32>) -> Elements {
         },
         relation: relation.map(PredicateId::from).into_iter().collect(),
         possessions: Vec::new(),
-        act: None,
+        kinds: Kinds::default(),
     }
 }
 
@@ -191,7 +191,7 @@ fn unplaced(asked: &[u8], relation: Option<u32>) -> Elements {
         placement: Placement::Presupposed(entities(asked)),
         relation: relation.map(PredicateId::from).into_iter().collect(),
         possessions: Vec::new(),
-        act: None,
+        kinds: Kinds::default(),
     }
 }
 
@@ -243,9 +243,11 @@ fn another_things_claims_in_a_memory_naming_the_possessor_never_contradict_its_p
         PremiseCheck::judge(&cue(&[YARA]), &role(&[YARA], &[], None), &evidence),
         None
     );
+    // The firstborn's arrivals are another subject's acts: unknown, never a
+    // contradiction.
     let born = judged(&cue(&[YARA]), &role(&[YARA], &[], Some(ARRIVE)), &evidence);
-    assert_eq!(born.state(), PremiseState::NoEvidence);
-    assert!(born.found().is_empty());
+    assert_eq!(born.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(born.found(), [entity(FIRSTBORN)]);
 }
 
 #[test]
@@ -270,56 +272,7 @@ fn another_subjects_claims_about_a_thing_the_cue_does_not_name_never_contradict(
 }
 
 #[test]
-fn another_holder_of_exactly_the_possessed_thing_in_two_memories_contradicts_the_premise() {
-    // "What are Nate's plans for his screenplay?"
-    let check = judged(
-        &cue(&[NATE, SCREENPLAY]),
-        &role(&[NATE], &[SCREENPLAY], None),
-        &[
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            memory(vec![about(JOANNA, SEE, SCREENPLAY)]),
-        ],
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(JOANNA)]);
-    assert_eq!(
-        PremiseWire::from(&check).state,
-        PremiseStateWire::Contradicted
-    );
-}
-
-#[test]
-fn another_subjects_claims_on_the_asked_relation_without_recorded_kinds_never_contradict() {
-    // "What did Nate plan?": Joanna's plans for her screenplay, in a space
-    // recording no kind for either of them.
-    let check = judged(
-        &cue(&[NATE]),
-        &role(&[NATE], &[], Some(PLAN)),
-        &[
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-        ],
-    );
-    assert_eq!(check.state(), PremiseState::NoEvidence);
-    assert!(check.found().is_empty());
-}
-
-#[test]
-fn a_single_claim_about_another_subject_never_contradicts() {
-    let check = judged(
-        &cue(&[NATE, SCREENPLAY]),
-        &role(&[NATE], &[SCREENPLAY], None),
-        &[
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            memory(Vec::new()),
-        ],
-    );
-    assert_eq!(check.state(), PremiseState::NoEvidence);
-    assert!(check.found().is_empty());
-}
-
-#[test]
-fn the_holders_claim_about_the_thing_outweighs_another_subjects_corroborated_claims() {
+fn the_holders_claim_about_the_thing_outweighs_another_subjects_claims() {
     let check = judged(
         &cue(&[JOANNA, SCREENPLAY]),
         &role(&[JOANNA], &[SCREENPLAY], None),
@@ -389,33 +342,6 @@ fn named_entities_no_role_tells_apart_are_never_contradicted_by_a_third_subject(
 }
 
 #[test]
-fn an_asked_relation_counts_only_claims_of_that_predicate_about_the_thing() {
-    // "Did Caroline sign up for a pottery class?"
-    let premise = cue(&[CAROLINE, POTTERY_CLASS]);
-    let melanie_signed_up = [
-        memory(vec![
-            about(MELANIE, SIGN_UP_FOR, POTTERY_CLASS),
-            about(CAROLINE, START_ON, POTTERY_CLASS),
-        ]),
-        memory(vec![about(MELANIE, SIGN_UP_FOR, POTTERY_CLASS)]),
-    ];
-    let check = judged(
-        &premise,
-        &role(&[CAROLINE], &[POTTERY_CLASS], Some(SIGN_UP_FOR)),
-        &melanie_signed_up,
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(MELANIE)]);
-    let other_relation = judged(
-        &premise,
-        &role(&[CAROLINE], &[POTTERY_CLASS], Some(START_ON)),
-        &melanie_signed_up,
-    );
-    assert_eq!(other_relation.state(), PremiseState::Supported);
-    assert_eq!(other_relation.found(), [entity(CAROLINE)]);
-}
-
-#[test]
 fn a_claim_held_by_the_thing_itself_is_no_evidence_for_the_holder() {
     let check = judged(
         &cue(&[CAROLINE, POTTERY_CLASS]),
@@ -450,22 +376,6 @@ fn a_things_own_claim_binds_no_possessor() {
     );
     assert_eq!(check.state(), PremiseState::NoEvidence);
     assert!(check.found().is_empty());
-}
-
-#[test]
-fn another_subjects_claims_contradict_though_the_holder_is_named_beside_them() {
-    // "What are Nate's plans for his screenplay?" over two memories in which
-    // Joanna plans for the screenplay, addressing Nate.
-    let check = judged(
-        &cue(&[NATE, SCREENPLAY]),
-        &role(&[NATE], &[SCREENPLAY], None),
-        &[
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-        ],
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(JOANNA)]);
 }
 
 #[test]
@@ -668,7 +578,7 @@ fn a_named_holders_own_affirmation_and_denial_on_one_day_contest_its_premise() {
 fn a_later_claim_ends_the_earlier_opposite_one_and_nothing_is_contested() {
     for (never_at, implemented_at, state) in [
         (5, 9, PremiseState::Supported),
-        (9, 5, PremiseState::NoEvidence),
+        (9, 5, PremiseState::Contradicted(Contradiction::Denied)),
     ] {
         let check = judged(
             &cue(&[ROUTES]),
@@ -838,14 +748,26 @@ fn a_duty_in_force_bears_on_its_premise_and_never_contests_an_act() {
     assert!(unmet.contested().is_empty());
 }
 
-const EAT: u32 = 24;
-const PETS: u32 = 25;
-const LOVE: u32 = 26;
-const FEED: u32 = 27;
-const SUBJECT_MATTER: u32 = 28;
-const STORY: u8 = 21;
-const INSECTS: u8 = 22;
 const PERSON: &str = "person";
+const WARFARIN: u8 = 50;
+const HEPARIN: u8 = 51;
+const DR_LEE: u8 = 52;
+const DR_KIM: u8 = 53;
+const PUMP: u8 = 54;
+const MANUAL: u8 = 55;
+const CAROL: u8 = 56;
+const DAVE: u8 = 57;
+const FIRMWARE: u8 = 58;
+const PHARMACY: u8 = 59;
+const SHIPMENT: u8 = 60;
+const RECEIVE: u32 = 50;
+const PRIMARY_PHYSICIAN_OF: u32 = 51;
+const DEVICES: u32 = 52;
+const CLEAN: u32 = 53;
+const ASSIGNED: u32 = 54;
+const RUN: u32 = 55;
+const COVERS: u32 = 56;
+const STOP: u32 = 57;
 
 /// A space that records nothing about the cue's words, predicates or entities.
 struct Unrecorded;
@@ -863,12 +785,12 @@ impl PremiseLexicon for Unrecorded {
         false
     }
 
-    fn kind(&self, _: EntityId) -> Option<String> {
-        None
+    fn one_subject_per_object(&self, _: PredicateId) -> bool {
+        false
     }
 
-    fn names_agent(&self, _: &str) -> bool {
-        false
+    fn kind(&self, _: EntityId) -> Option<String> {
+        None
     }
 
     fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
@@ -881,12 +803,14 @@ impl PremiseLexicon for Unrecorded {
 }
 
 /// A space holding `claims` and the holdings `held` of each thing, whose
-/// `properties` file property values and whose entities have the recorded
-/// `kinds`.
+/// `properties` file property values, whose `exclusive` predicates hold for
+/// one subject per object, and whose entities have the recorded `kinds`.
+#[derive(Default)]
 struct Recorded {
     claims: Vec<Claim>,
     held: Vec<(u8, HoldingClaim)>,
     properties: Vec<u32>,
+    exclusive: Vec<u32>,
     kinds: Vec<(u8, &'static str)>,
 }
 
@@ -905,16 +829,17 @@ impl PremiseLexicon for Recorded {
         false
     }
 
+    fn one_subject_per_object(&self, predicate: PredicateId) -> bool {
+        self.exclusive
+            .iter()
+            .any(|id| PredicateId::from(*id) == predicate)
+    }
+
     fn kind(&self, id: EntityId) -> Option<String> {
         self.kinds
             .iter()
             .find(|(byte, _)| entity(*byte) == id)
             .map(|(_, kind)| (*kind).to_owned())
-    }
-
-    fn names_agent(&self, kind: &str) -> bool {
-        let system = brain_metadata::system_schema::system_declarations().expect("system schema");
-        AgentKinds::declared(system.schema().as_schema()).names_agent(kind)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -936,13 +861,367 @@ impl PremiseLexicon for Recorded {
     }
 }
 
+/// `claim` of a relation the schema declares to hold for one subject per
+/// object.
+fn exclusive(claim: Claim) -> Claim {
+    Claim {
+        exclusive: true,
+        ..claim
+    }
+}
+
+/// The recorded kinds of `recorded` entities.
+fn kinds(recorded: &[(u8, &str)]) -> Kinds {
+    Kinds(
+        recorded
+            .iter()
+            .map(|(byte, kind)| (entity(*byte), Some((*kind).to_owned())))
+            .collect(),
+    )
+}
+
+/// `holders` in the subject role of `relation`, beside `things`, with the
+/// recorded `kinds` of the holders and the subjects read.
+fn recorded_role(
+    holders: &[u8],
+    things: &[u8],
+    relation: u32,
+    recorded: &[(u8, &str)],
+) -> Elements {
+    Elements {
+        kinds: kinds(recorded),
+        ..role(holders, things, Some(relation))
+    }
+}
+
+/// The statements of every claim in `evidence`, in evidence order.
+fn statements(evidence: &[Evidence]) -> Vec<StatementId> {
+    evidence
+        .iter()
+        .flat_map(|memory| memory.claims.iter().map(|claim| claim.statement))
+        .collect()
+}
+
+/// Clinic notes: Alice received warfarin, then heparin, then warfarin again.
+fn alice_received(memories: usize) -> Vec<Evidence> {
+    [WARFARIN, HEPARIN, WARFARIN]
+        .into_iter()
+        .take(memories)
+        .map(|drug| memory(vec![about(ALICE, RECEIVE, drug)]))
+        .collect()
+}
+
+#[test]
+fn a_patient_with_no_record_of_what_another_patient_received_is_unknown_and_names_that_patient() {
+    // Clinic: "Which drug did Bob receive?" where only Alice's records rank,
+    // however many of the answering memories they fill.
+    let elements = recorded_role(&[BOB], &[], RECEIVE, &[(BOB, PERSON), (ALICE, PERSON)]);
+    for memories in 1..=3 {
+        let evidence = alice_received(memories);
+        let check = judged(&cue(&[BOB]), &elements, &evidence);
+        assert_eq!(
+            check.state(),
+            PremiseState::Unknown(Unknown::OtherHolder),
+            "{memories} memories"
+        );
+        assert_eq!(check.found(), [entity(ALICE)]);
+        assert_eq!(
+            check
+                .claims()
+                .iter()
+                .map(PremiseClaim::statement)
+                .collect::<Vec<_>>(),
+            statements(&evidence)
+        );
+        let wire = PremiseWire::from(&check);
+        assert_eq!(wire.state, PremiseStateWire::Unknown);
+        assert_eq!(wire.unknown, Some(PremiseUnknownWire::OtherHolder));
+        assert_eq!(wire.contradiction, None);
+        assert_eq!(wire.found, vec![entity(ALICE).to_bytes()]);
+        assert_eq!(wire.claims.len(), memories);
+    }
+    // Bob's own record in a lower memory supports the premise.
+    let mut evidence = alice_received(2);
+    evidence.push(memory(vec![about(BOB, RECEIVE, HEPARIN)]));
+    let own = judged(&cue(&[BOB]), &elements, &evidence);
+    assert_eq!(own.state(), PremiseState::Supported);
+    assert_eq!(own.found(), [entity(BOB)]);
+}
+
+#[test]
+fn a_subject_of_another_recorded_kind_is_never_named_another_holder() {
+    // "Which drug did Bob receive?" over the pharmacy receiving a shipment.
+    let evidence = [
+        memory(vec![about(PHARMACY, RECEIVE, SHIPMENT)]),
+        memory(vec![about(PHARMACY, RECEIVE, SHIPMENT)]),
+    ];
+    let organization = judged(
+        &cue(&[BOB]),
+        &recorded_role(
+            &[BOB],
+            &[],
+            RECEIVE,
+            &[(BOB, PERSON), (PHARMACY, "organization")],
+        ),
+        &evidence,
+    );
+    assert_eq!(organization.state(), PremiseState::NoEvidence);
+    assert!(organization.found().is_empty() && organization.claims().is_empty());
+    // A space recording no kind for one of them tells no kinds apart.
+    let unrecorded = judged(&cue(&[BOB]), &role(&[BOB], &[], Some(RECEIVE)), &evidence);
+    assert_eq!(
+        unrecorded.state(),
+        PremiseState::Unknown(Unknown::OtherHolder)
+    );
+    assert_eq!(unrecorded.found(), [entity(PHARMACY)]);
+    // A subject the cue names is never another holder: "Did Bob receive
+    // warfarin with Alice?"
+    let named = judged(
+        &cue(&[BOB, ALICE]),
+        &recorded_role(&[BOB], &[], RECEIVE, &[(BOB, PERSON), (ALICE, PERSON)]),
+        &alice_received(2),
+    );
+    assert_eq!(named.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn another_physicians_claim_of_a_relation_held_once_per_patient_contradicts_the_premise() {
+    // "Is Dr. Lee the primary physician of Bob?" over "Dr. Kim is Bob's
+    // primary physician", a relation the schema declares one-to-many: one
+    // physician per patient.
+    let premise = cue(&[DR_LEE, BOB]);
+    let elements = recorded_role(
+        &[DR_LEE],
+        &[BOB],
+        PRIMARY_PHYSICIAN_OF,
+        &[(DR_LEE, PERSON), (DR_KIM, PERSON)],
+    );
+    let kim = memory(vec![exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB))]);
+    let statement = kim.claims[0].statement;
+    let check = judged(&premise, &elements, &[kim]);
+    assert_eq!(
+        check.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(check.found(), [entity(DR_KIM)]);
+    assert_eq!(
+        check
+            .claims()
+            .iter()
+            .map(PremiseClaim::statement)
+            .collect::<Vec<_>>(),
+        [statement]
+    );
+    let wire = PremiseWire::from(&check);
+    assert_eq!(wire.state, PremiseStateWire::Contradicted);
+    assert_eq!(
+        wire.contradiction,
+        Some(PremiseContradictionWire::OtherSubject)
+    );
+    assert_eq!(wire.unknown, None);
+    assert_eq!(wire.found, vec![entity(DR_KIM).to_bytes()]);
+    // The same claim of a relation held by any number of physicians leaves
+    // the premise unknown.
+    let shared = judged(
+        &premise,
+        &elements,
+        &[memory(vec![about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB)])],
+    );
+    assert_eq!(shared.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(shared.found(), [entity(DR_KIM)]);
+    // Only planned, or about another patient, it excludes nobody.
+    for unbearing in [
+        intended(exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB))),
+        exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, ALICE)),
+    ] {
+        let check = judged(&premise, &elements, &[memory(vec![unbearing])]);
+        assert_eq!(check.state(), PremiseState::NoEvidence, "{unbearing:?}");
+    }
+    // Dr. Lee's own claim supports the premise beside Dr. Kim's.
+    let both = judged(
+        &premise,
+        &elements,
+        &[memory(vec![
+            about(DR_LEE, PRIMARY_PHYSICIAN_OF, BOB),
+            exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB)),
+        ])],
+    );
+    assert_eq!(both.state(), PremiseState::Supported);
+}
+
+#[test]
+fn another_subjects_many_valued_claims_about_the_thing_leave_the_premise_unknown() {
+    // "Did Bob adopt the dog?" over two memories of Alice adopting it: a
+    // household may adopt a dog together, so Alice's adoption excludes
+    // nobody.
+    let first = memory(vec![about(ALICE, ADOPT, DOG)]);
+    let second = memory(vec![about(ALICE, ADOPT, DOG)]);
+    let evidence = [first, second];
+    let check = judged(
+        &cue(&[BOB, DOG]),
+        &role(&[BOB], &[DOG], Some(ADOPT)),
+        &evidence,
+    );
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(check.found(), [entity(ALICE)]);
+    assert!(check
+        .claims()
+        .iter()
+        .all(|claim| claim.subject() == entity(ALICE)));
+    assert_eq!(
+        check
+            .claims()
+            .iter()
+            .map(PremiseClaim::statement)
+            .collect::<Vec<_>>(),
+        statements(&evidence)
+    );
+    // Several other subjects are each named.
+    let several = judged(
+        &cue(&[BOB, DOG]),
+        &role(&[BOB], &[DOG], None),
+        &[
+            memory(vec![about(ALICE, ADOPT, DOG), about(CAROL, CLEAN, DOG)]),
+            memory(vec![about(CAROL, ADOPT, DOG)]),
+        ],
+    );
+    assert_eq!(several.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(several.found(), entities(&[ALICE, CAROL]));
+    // Another subject's claims of another relation bear on nothing.
+    let other_relation = judged(
+        &cue(&[BOB, DOG]),
+        &role(&[BOB], &[DOG], Some(ADOPT)),
+        &[memory(vec![about(ALICE, CLEAN, DOG)])],
+    );
+    assert_eq!(other_relation.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn a_holders_own_explicit_denial_contradicts_the_premise() {
+    // Clinic: "When did Bob stop warfarin?" over "Bob has never stopped
+    // warfarin", while Alice's records rank beside it.
+    let never = memory(vec![denied(about(BOB, STOP, WARFARIN))]);
+    let statement = never.claims[0].statement;
+    let mut evidence = alice_received(1);
+    evidence.push(never);
+    let check = judged(
+        &cue(&[BOB, WARFARIN]),
+        &role(&[BOB], &[WARFARIN], Some(STOP)),
+        &evidence,
+    );
+    assert_eq!(
+        check.state(),
+        PremiseState::Contradicted(Contradiction::Denied)
+    );
+    assert!(check.found().is_empty());
+    assert_eq!(
+        check
+            .claims()
+            .iter()
+            .map(PremiseClaim::statement)
+            .collect::<Vec<_>>(),
+        [statement]
+    );
+    assert_eq!(
+        PremiseWire::from(&check).contradiction,
+        Some(PremiseContradictionWire::Denied)
+    );
+    // The holder's affirmation in the strongest memory is never outweighed.
+    let stopped = judged(
+        &cue(&[BOB, WARFARIN]),
+        &role(&[BOB], &[WARFARIN], Some(STOP)),
+        &[
+            memory(vec![dated(about(BOB, STOP, WARFARIN), 9)]),
+            memory(vec![dated(denied(about(BOB, STOP, WARFARIN)), 5)]),
+        ],
+    );
+    assert_eq!(stopped.state(), PremiseState::Supported);
+}
+
+#[test]
+fn a_question_in_another_language_is_judged_by_its_stored_claims_alone() {
+    // Clínica: "¿Qué medicamento recibió Bob?" sobre "Alice recibió
+    // warfarina" dos veces, y "¿Es la Dra. Lee la médica de cabecera de
+    // Bob?" sobre "La Dra. Kim es la médica de cabecera de Bob", una
+    // relación que el esquema declara de una médica por paciente.
+    let received = judged(
+        &cue(&[BOB]),
+        &recorded_role(&[BOB], &[], RECEIVE, &[(BOB, PERSON), (ALICE, PERSON)]),
+        &[
+            memory(vec![about(ALICE, RECEIVE, WARFARIN)]),
+            memory(vec![about(ALICE, RECEIVE, WARFARIN)]),
+        ],
+    );
+    assert_eq!(
+        received.state(),
+        PremiseState::Unknown(Unknown::OtherHolder)
+    );
+    assert_eq!(received.found(), [entity(ALICE)]);
+    let physician = judged(
+        &cue(&[DR_LEE, BOB]),
+        &role(&[DR_LEE], &[BOB], Some(PRIMARY_PHYSICIAN_OF)),
+        &[memory(vec![exclusive(about(
+            DR_KIM,
+            PRIMARY_PHYSICIAN_OF,
+            BOB,
+        ))])],
+    );
+    assert_eq!(
+        physician.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(physician.found(), [entity(DR_KIM)]);
+}
+
+#[test]
+fn stored_evidence_reads_whether_each_predicate_holds_for_one_subject_per_object() {
+    let lexicon = Recorded {
+        exclusive: vec![PRIMARY_PHYSICIAN_OF],
+        ..Recorded::default()
+    };
+    let evidence = Evidence::read(
+        Ok(settled(vec![
+            about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB),
+            about(ALICE, RECEIVE, WARFARIN),
+        ])),
+        &lexicon,
+    );
+    assert_eq!(
+        evidence
+            .claims
+            .iter()
+            .map(|claim| claim.exclusive)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+}
+
+#[test]
+fn only_a_subject_of_a_holders_recorded_kind_or_of_no_recorded_kind_is_its_rival() {
+    let recorded = kinds(&[(BOB, PERSON), (ALICE, PERSON), (PHARMACY, "organization")]);
+    assert!(recorded.rival(&entities(&[BOB]), entity(ALICE)));
+    assert!(!recorded.rival(&entities(&[BOB]), entity(PHARMACY)));
+    assert!(recorded.rival(&entities(&[BOB]), entity(CAROL)));
+    assert!(recorded.rival(&entities(&[CAROL]), entity(PHARMACY)));
+    assert!(recorded.rival(&entities(&[PHARMACY, BOB]), entity(ALICE)));
+}
+
 /// `entity` tied to a possessed thing, holding it when `holds`, of `kind`.
 fn tie(entity: u8, holds: bool, kind: &str) -> Tie {
     Tie {
         entity: self::entity(entity),
         holds,
-        sources: 0,
+        exclusive: false,
         kind: Some(kind.to_owned()),
+    }
+}
+
+/// `tie` holding its thing under a relation held for one subject per object.
+fn sole(tie: Tie) -> Tie {
+    Tie {
+        holds: true,
+        exclusive: true,
+        ..tie
     }
 }
 
@@ -961,52 +1240,101 @@ fn possessive(possessor: u8, thing: u8, ties: Vec<Tie>) -> Elements {
     }
 }
 
-/// The answering memories of "What do <possessor>'s turtles eat?": the
-/// turtles eat insects.
-fn turtles_eat() -> Vec<Evidence> {
-    vec![memory(vec![about(TURTLES, EAT, INSECTS)])]
+/// The answering memories of "What firmware does <possessor>'s infusion
+/// pump run?": the pump runs its firmware.
+fn pump_runs() -> Vec<Evidence> {
+    vec![memory(vec![about(PUMP, RUN, FIRMWARE)])]
 }
 
 #[test]
-fn a_thing_another_person_alone_holds_contradicts_a_possessive_question_and_names_its_holder() {
-    // "What type of diet do Joanna's turtles have?" when Nate keeps the
-    // turtles as pets and Joanna says nothing of them.
+fn a_thing_another_person_holds_leaves_a_possessive_question_unknown_and_names_the_holder() {
+    // Clinic: "What firmware does Bob's infusion pump run?" when Alice holds
+    // the pump among her devices and Bob holds no claim about it.
     let check = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(JOANNA, TURTLES, vec![tie(NATE, true, PERSON)]),
-        &turtles_eat(),
+        &cue(&[BOB, PUMP]),
+        &possessive(BOB, PUMP, vec![tie(ALICE, true, PERSON)]),
+        &pump_runs(),
     );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(NATE)]);
-    assert_eq!(
-        PremiseWire::from(&check).found,
-        [entity(NATE).to_bytes()].to_vec()
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(check.found(), [entity(ALICE)]);
+    let wire = PremiseWire::from(&check);
+    assert_eq!(wire.unknown, Some(PremiseUnknownWire::OtherHolder));
+    assert_eq!(wire.found, vec![entity(ALICE).to_bytes()]);
+    // Several holders are each named.
+    let several = judged(
+        &cue(&[BOB, PUMP]),
+        &possessive(
+            BOB,
+            PUMP,
+            vec![tie(ALICE, true, PERSON), tie(CAROL, true, PERSON)],
+        ),
+        &pump_runs(),
     );
+    assert_eq!(several.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(several.found(), entities(&[ALICE, CAROL]));
 }
 
 #[test]
-fn loving_or_feeding_a_thing_others_keep_or_love_leaves_the_judgement_as_without_the_possessive() {
-    // "What do Joanna's turtles eat?" when Joanna loves and feeds turtles
-    // that Nate keeps, or that Nate only loves too: tied to them herself,
-    // Joanna is never contradicted, and the claims are judged as they would
-    // be without the possessive.
-    let evidence = [
-        memory(vec![about(JOANNA, LOVE, TURTLES)]),
-        memory(vec![
-            about(JOANNA, FEED, TURTLES),
-            about(TURTLES, EAT, INSECTS),
-        ]),
-    ];
-    let plain = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &role(&[JOANNA], &[TURTLES], None),
-        &evidence,
+fn a_thing_another_person_holds_under_a_relation_held_once_per_thing_contradicts_a_possessive_question(
+) {
+    // The pump is assigned to Alice, and the schema declares one patient per
+    // assigned pump.
+    let check = judged(
+        &cue(&[BOB, PUMP]),
+        &possessive(
+            BOB,
+            PUMP,
+            vec![sole(tie(ALICE, true, PERSON)), tie(CAROL, true, PERSON)],
+        ),
+        &pump_runs(),
     );
+    assert_eq!(
+        check.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(check.found(), [entity(ALICE)]);
+    // Bob relating to the pump, cleaning it, is no holding: still excluded.
+    let cleans = judged(
+        &cue(&[BOB, PUMP]),
+        &possessive(
+            BOB,
+            PUMP,
+            vec![tie(BOB, false, PERSON), sole(tie(ALICE, true, PERSON))],
+        ),
+        &[memory(vec![about(BOB, CLEAN, PUMP)])],
+    );
+    assert_eq!(
+        cleans.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    // Bob holding the pump himself is never contradicted by a rival.
+    let held = judged(
+        &cue(&[BOB, PUMP]),
+        &possessive(
+            BOB,
+            PUMP,
+            vec![tie(BOB, true, PERSON), sole(tie(ALICE, true, PERSON))],
+        ),
+        &[memory(vec![about(BOB, DEVICES, PUMP)])],
+    );
+    assert_eq!(held.state(), PremiseState::Supported);
+    assert_eq!(held.found(), [entity(BOB)]);
+}
+
+#[test]
+fn a_possessor_relating_to_a_thing_another_holds_is_judged_as_without_the_possessive() {
+    // Bob cleans the pump Alice holds among her devices: a holding is
+    // many-valued, so the possessive changes nothing.
+    let evidence = [
+        memory(vec![about(BOB, CLEAN, PUMP)]),
+        memory(vec![about(PUMP, RUN, FIRMWARE)]),
+    ];
+    let plain = judged(&cue(&[BOB, PUMP]), &role(&[BOB], &[PUMP], None), &evidence);
     assert_eq!(plain.state(), PremiseState::Supported);
-    for nate in [tie(NATE, true, PERSON), tie(NATE, false, PERSON)] {
+    for alice in [tie(ALICE, true, PERSON), tie(ALICE, false, PERSON)] {
         let check = judged(
-            &cue(&[JOANNA, TURTLES]),
-            &possessive(JOANNA, TURTLES, vec![tie(JOANNA, false, PERSON), nate]),
+            &cue(&[BOB, PUMP]),
+            &possessive(BOB, PUMP, vec![tie(BOB, false, PERSON), alice]),
             &evidence,
         );
         assert_eq!(check, plain);
@@ -1014,534 +1342,120 @@ fn loving_or_feeding_a_thing_others_keep_or_love_leaves_the_judgement_as_without
 }
 
 #[test]
-fn the_possessor_alone_related_to_the_thing_keeps_the_judgement() {
-    // Joanna loves the turtles and no one else is tied to them: no stored
-    // class tells loving them from keeping them.
-    let check = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(JOANNA, TURTLES, vec![tie(JOANNA, false, PERSON)]),
-        &[memory(vec![about(JOANNA, LOVE, TURTLES)])],
-    );
-    assert_eq!(check.state(), PremiseState::Supported);
-}
-
-#[test]
-fn the_possessor_holding_the_thing_keeps_a_possessive_question_supported() {
-    // "What do Nate's turtles eat?": Nate keeps the turtles and Joanna loves
-    // them.
-    let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &possessive(
-            NATE,
-            TURTLES,
-            vec![tie(JOANNA, false, PERSON), tie(NATE, true, PERSON)],
-        ),
-        &[memory(vec![about(NATE, LOVE, TURTLES)])],
-    );
-    assert_eq!(check.state(), PremiseState::Supported);
-    assert_eq!(check.found(), [entity(NATE)]);
-}
-
-#[test]
-fn two_people_keeping_things_of_one_name_never_contradict_either_possessive() {
-    let both = vec![tie(JOANNA, true, PERSON), tie(NATE, true, PERSON)];
-    for possessor in [JOANNA, NATE] {
+fn a_tie_of_another_kind_or_no_recorded_kind_or_without_a_holding_is_never_a_rival() {
+    // A manual whose subject matter is the pump holds no one's device.
+    for ties in [
+        vec![sole(tie(MANUAL, true, "thing"))],
+        vec![Tie {
+            kind: None,
+            ..sole(tie(ALICE, true, PERSON))
+        }],
+        vec![tie(ALICE, false, PERSON)],
+    ] {
         let check = judged(
-            &cue(&[possessor, TURTLES]),
-            &possessive(possessor, TURTLES, both.clone()),
-            &[memory(vec![about(possessor, LOVE, TURTLES)])],
+            &cue(&[BOB, PUMP]),
+            &possessive(BOB, PUMP, ties.clone()),
+            &pump_runs(),
         );
-        assert_eq!(check.state(), PremiseState::Supported, "{possessor}");
+        assert_eq!(check.state(), PremiseState::NoEvidence, "{ties:?}");
+        assert!(check.found().is_empty());
     }
-    // Two other people keep turtles: whose the asked ones are is unknown.
-    let rivals = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(
-            JOANNA,
-            TURTLES,
-            vec![tie(NATE, true, PERSON), tie(MARIA, true, PERSON)],
-        ),
-        &turtles_eat(),
-    );
-    assert!(!contradicted(&rivals), "{:?}", rivals.state());
 }
 
 #[test]
-fn a_tie_of_another_kind_or_no_recorded_kind_never_contradicts_a_possessive_question() {
-    // A story whose subject matter is turtles keeps no one's pets.
-    let story = judged(
-        &cue(&[NATE, TURTLES]),
-        &possessive(NATE, TURTLES, vec![tie(STORY, true, "thing")]),
-        &turtles_eat(),
-    );
-    assert!(!contradicted(&story), "{:?}", story.state());
-    let unknown = judged(
-        &cue(&[JOANNA, TURTLES]),
+fn a_contested_possessive_premise_stays_contested() {
+    // Bob both holds and never held the pump, nothing ordering the two,
+    // while it is assigned to Alice alone.
+    let check = judged(
+        &cue(&[BOB, PUMP]),
         &possessive(
-            JOANNA,
-            TURTLES,
-            vec![Tie {
-                kind: None,
-                ..tie(NATE, true, PERSON)
-            }],
+            BOB,
+            PUMP,
+            vec![tie(BOB, false, PERSON), sole(tie(ALICE, true, PERSON))],
         ),
-        &turtles_eat(),
+        &[
+            memory(vec![about(BOB, DEVICES, PUMP)]),
+            memory(vec![denied(about(BOB, DEVICES, PUMP))]),
+        ],
     );
-    assert!(!contradicted(&unknown), "{:?}", unknown.state());
-    // Another person only related to the thing contradicts nothing.
-    let related = judged(
-        &cue(&[NATE, TURTLES]),
-        &possessive(NATE, TURTLES, vec![tie(JOANNA, false, PERSON)]),
-        &turtles_eat(),
-    );
-    assert!(!contradicted(&related), "{:?}", related.state());
+    assert_eq!(check.state(), PremiseState::Contested);
+}
+
+/// `holder` holding a thing, affirmed and actual.
+fn holding(holder: u8) -> HoldingClaim {
+    HoldingClaim {
+        holder: entity(holder),
+        denied: false,
+        modality: ClaimModality::Actual,
+    }
 }
 
 #[test]
-fn a_possessions_ties_are_the_affirmed_acts_about_the_thing_and_hold_only_by_a_property() {
+fn a_possessions_ties_hold_by_a_property_a_holding_or_a_relation_held_once_per_thing() {
     let lexicon = Recorded {
         claims: vec![
-            about(NATE, LOVE, TURTLES),
-            about(NATE, PETS, TURTLES),
-            about(JOANNA, LOVE, TURTLES),
-            denied(about(MARIA, PETS, TURTLES)),
-            intended(about(QADIR, PETS, TURTLES)),
-            about(STORY, SUBJECT_MATTER, TURTLES),
-            about(TURTLES, EAT, INSECTS),
+            about(ALICE, CLEAN, PUMP),
+            about(ALICE, DEVICES, PUMP),
+            about(CAROL, ASSIGNED, PUMP),
+            Claim {
+                modality: ClaimModality::Possible,
+                ..about(DAVE, ASSIGNED, PUMP)
+            },
+            denied(about(DR_KIM, ASSIGNED, PUMP)),
+            intended(about(DR_LEE, DEVICES, PUMP)),
+            about(MANUAL, COVERS, PUMP),
+            about(PUMP, RUN, FIRMWARE),
         ],
-        held: Vec::new(),
-        properties: vec![PETS, SUBJECT_MATTER],
-        kinds: vec![(NATE, PERSON), (JOANNA, PERSON), (STORY, "thing")],
+        held: vec![
+            (PUMP, holding(BOB)),
+            (
+                PUMP,
+                HoldingClaim {
+                    denied: true,
+                    ..holding(DR_KIM)
+                },
+            ),
+            (
+                PUMP,
+                HoldingClaim {
+                    modality: ClaimModality::Intended,
+                    ..holding(DR_LEE)
+                },
+            ),
+            (MANUAL, holding(DAVE)),
+        ],
+        properties: vec![DEVICES, COVERS],
+        exclusive: vec![ASSIGNED],
+        kinds: vec![
+            (ALICE, PERSON),
+            (CAROL, PERSON),
+            (BOB, PERSON),
+            (MANUAL, "thing"),
+        ],
     };
-    let ties = Possession::ties(entity(TURTLES), &lexicon);
+    let ties = Possession::ties(entity(PUMP), &lexicon);
     assert_eq!(
         ties,
         [
-            tie(NATE, true, PERSON),
-            tie(JOANNA, false, PERSON),
-            tie(STORY, true, "thing"),
+            tie(ALICE, true, PERSON),
+            sole(tie(CAROL, true, PERSON)),
+            tie(MANUAL, true, "thing"),
+            tie(BOB, true, PERSON),
         ]
     );
     let possession = |possessor: u8| Possession {
         possessor: entity(possessor),
         kind: Some(PERSON.to_owned()),
-        thing: entity(TURTLES),
+        thing: entity(PUMP),
         ties: ties.clone(),
     };
-    assert_eq!(possession(NATE).held_by_rival(), None);
-    assert_eq!(possession(JOANNA).held_by_rival(), None);
-    assert_eq!(possession(CAROLINE).held_by_rival(), Some(entity(NATE)));
-}
-
-#[test]
-fn several_other_subjects_holding_facts_about_the_thing_never_contradict() {
-    // "What are Nate's plans for his screenplay?" when Joanna and Maria both
-    // hold facts about it in two memories each.
-    let check = judged(
-        &cue(&[NATE, SCREENPLAY]),
-        &role(&[NATE], &[SCREENPLAY], None),
-        &[
-            memory(vec![
-                about(JOANNA, PLAN, SCREENPLAY),
-                about(MARIA, SEE, SCREENPLAY),
-            ]),
-            memory(vec![
-                about(JOANNA, SEE, SCREENPLAY),
-                about(MARIA, PLAN, SCREENPLAY),
-            ]),
-        ],
-    );
-    assert_eq!(check.state(), PremiseState::NoEvidence);
-    assert!(check.found().is_empty());
-}
-
-#[test]
-fn a_contested_possessive_premise_stays_contested() {
-    // Nate both has and never had turtles, nothing ordering the two, while
-    // Maria keeps turtles.
-    let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &possessive(
-            NATE,
-            TURTLES,
-            vec![tie(NATE, false, PERSON), tie(MARIA, true, PERSON)],
-        ),
-        &[
-            memory(vec![about(NATE, HAVE, TURTLES)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-        ],
-    );
-    assert_eq!(check.state(), PremiseState::Contested);
-}
-
-/// `holder` holding a thing, affirmed and actual, cited by `sources`
-/// memories.
-fn holding(holder: u8, sources: u32) -> HoldingClaim {
-    HoldingClaim {
-        holder: entity(holder),
-        denied: false,
-        modality: ClaimModality::Actual,
-        sources,
-    }
-}
-
-/// `tie`, its holding cited by `sources` memories.
-fn cited(tie: Tie, sources: u32) -> Tie {
-    Tie { sources, ..tie }
-}
-
-/// The answering memories of "What do Joanna's turtles eat?" in which Joanna
-/// loves and feeds the turtles.
-fn joanna_feeds_turtles() -> Vec<Evidence> {
-    vec![
-        memory(vec![about(JOANNA, LOVE, TURTLES)]),
-        memory(vec![
-            about(JOANNA, FEED, TURTLES),
-            about(TURTLES, EAT, INSECTS),
-        ]),
-    ]
-}
-
-#[test]
-fn a_rival_holding_two_memories_cite_contradicts_a_possessor_who_only_relates_to_the_thing() {
-    // "What do Joanna's turtles eat?" when Joanna feeds the turtles and two
-    // memories say they are Nate's ("my turtles").
-    let check = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(
-            JOANNA,
-            TURTLES,
-            vec![
-                tie(JOANNA, false, PERSON),
-                cited(tie(NATE, true, PERSON), 2),
-            ],
-        ),
-        &joanna_feeds_turtles(),
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(NATE)]);
-}
-
-#[test]
-fn a_rival_holding_one_memory_cites_never_contradicts_a_possessor_related_to_the_thing() {
-    // One memory says "my turtles" by Nate; Joanna feeds them: the holding
-    // is uncorroborated, so the judgement is as without the possessive.
-    let evidence = joanna_feeds_turtles();
-    let plain = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &role(&[JOANNA], &[TURTLES], None),
-        &evidence,
-    );
-    for sources in [0, 1] {
-        let check = judged(
-            &cue(&[JOANNA, TURTLES]),
-            &possessive(
-                JOANNA,
-                TURTLES,
-                vec![
-                    tie(JOANNA, false, PERSON),
-                    cited(tie(NATE, true, PERSON), sources),
-                ],
-            ),
-            &evidence,
-        );
-        assert_eq!(check, plain, "{sources} sources");
-    }
-}
-
-#[test]
-fn a_possessor_holding_the_thing_is_never_contradicted_by_a_corroborated_rival() {
-    // Joanna and Nate both keep turtles, Nate's holding cited five times.
-    let check = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(
-            JOANNA,
-            TURTLES,
-            vec![
-                cited(tie(JOANNA, true, PERSON), 1),
-                cited(tie(NATE, true, PERSON), 5),
-            ],
-        ),
-        &joanna_feeds_turtles(),
-    );
-    assert_eq!(check.state(), PremiseState::Supported);
-}
-
-#[test]
-fn two_corroborated_rival_holders_never_contradict_a_possessor_related_to_the_thing() {
-    let check = judged(
-        &cue(&[JOANNA, TURTLES]),
-        &possessive(
-            JOANNA,
-            TURTLES,
-            vec![
-                tie(JOANNA, false, PERSON),
-                cited(tie(NATE, true, PERSON), 3),
-                cited(tie(MARIA, true, PERSON), 2),
-            ],
-        ),
-        &joanna_feeds_turtles(),
-    );
-    assert_eq!(check.state(), PremiseState::Supported);
-}
-
-#[test]
-fn a_corroborated_rival_holding_leaves_a_contested_possessive_premise_contested() {
-    let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &possessive(
-            NATE,
-            TURTLES,
-            vec![tie(NATE, false, PERSON), cited(tie(MARIA, true, PERSON), 4)],
-        ),
-        &[
-            memory(vec![about(NATE, HAVE, TURTLES)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-        ],
-    );
-    assert_eq!(check.state(), PremiseState::Contested);
-}
-
-#[test]
-fn stored_holdings_tie_their_affirmed_actual_holders_and_count_the_memories_citing_them() {
-    let lexicon = Recorded {
-        claims: vec![about(JOANNA, LOVE, TURTLES), about(NATE, LOVE, TURTLES)],
-        held: vec![
-            (TURTLES, holding(NATE, 1)),
-            (TURTLES, holding(NATE, 3)),
-            (TURTLES, holding(QADIR, 2)),
-            (
-                TURTLES,
-                HoldingClaim {
-                    denied: true,
-                    ..holding(MARIA, 4)
-                },
-            ),
-            (
-                TURTLES,
-                HoldingClaim {
-                    modality: ClaimModality::Intended,
-                    ..holding(CAROLINE, 4)
-                },
-            ),
-            (STORY, holding(JOANNA, 9)),
-        ],
-        properties: Vec::new(),
-        kinds: vec![(NATE, PERSON), (JOANNA, PERSON), (QADIR, PERSON)],
-    };
-    let ties = Possession::ties(entity(TURTLES), &lexicon);
+    assert_eq!(possession(BOB).rivals(), Rivals::default());
     assert_eq!(
-        ties,
-        [
-            tie(JOANNA, false, PERSON),
-            cited(tie(NATE, true, PERSON), 3),
-            cited(tie(QADIR, true, PERSON), 2),
-        ]
-    );
-}
-
-#[test]
-fn a_space_storing_no_holding_ties_a_possessed_thing_as_by_property_values_alone() {
-    let claims = vec![about(NATE, PETS, TURTLES), about(JOANNA, LOVE, TURTLES)];
-    let lexicon = Recorded {
-        claims,
-        held: Vec::new(),
-        properties: vec![PETS],
-        kinds: vec![(NATE, PERSON), (JOANNA, PERSON)],
-    };
-    let possession = Possession {
-        possessor: entity(JOANNA),
-        kind: Some(PERSON.to_owned()),
-        thing: entity(TURTLES),
-        ties: Possession::ties(entity(TURTLES), &lexicon),
-    };
-    assert_eq!(
-        possession.ties,
-        [tie(NATE, true, PERSON), tie(JOANNA, false, PERSON)]
-    );
-    assert_eq!(possession.held_by_rival(), None);
-}
-
-const WATCH: u32 = 29;
-const INVITE: u32 = 30;
-const LITTLE_WOMEN: u8 = 23;
-const PARTY: u8 = 24;
-
-/// The cue's one agent `holder`, a person, and the answering subjects with
-/// their recorded kinds.
-fn act(holder: u8, subjects: &[(u8, &str)]) -> ActHolder {
-    ActHolder {
-        holder: entity(holder),
-        kind: PERSON.to_owned(),
-        subjects: subjects
-            .iter()
-            .map(|(subject, kind)| (entity(*subject), Some((*kind).to_owned())))
-            .collect(),
-    }
-}
-
-/// `holder` in the subject role of `relation`, an agent whose answering
-/// subjects have the recorded `subjects` kinds.
-fn acted(holder: u8, relation: u32, subjects: &[(u8, &str)]) -> Elements {
-    Elements {
-        act: Some(act(holder, subjects)),
-        ..role(&[holder], &[], Some(relation))
-    }
-}
-
-/// Answering memories addressed to Joanna in which Nate watched a movie.
-fn nate_watched(memories: usize) -> Vec<Evidence> {
-    (0..memories)
-        .map(|_| memory(vec![about(NATE, WATCH, LITTLE_WOMEN)]))
-        .collect()
-}
-
-#[test]
-fn another_person_alone_doing_what_the_cue_asks_in_two_answering_memories_contradicts_it() {
-    // "What movie did Joanna recently watch?" over Nate telling Joanna he
-    // watched "Little Women".
-    let check = judged(
-        &cue(&[JOANNA]),
-        &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
-        &nate_watched(2),
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(NATE)]);
-    // An organization the cue places, another organization alone answering.
-    let check = judged(
-        &cue(&[QADIR]),
-        &Elements {
-            act: Some(ActHolder {
-                kind: "Organization".to_owned(),
-                subjects: vec![(entity(COOK), Some("Organization".to_owned()))],
-                ..act(QADIR, &[])
-            }),
-            ..role(&[QADIR], &[], Some(LEAVE_OFF))
-        },
-        &[
-            memory(vec![fact(COOK, LEAVE_OFF)]),
-            memory(vec![fact(COOK, LEAVE_OFF)]),
-        ],
-    );
-    assert!(contradicted(&check), "{:?}", check.state());
-    assert_eq!(check.found(), [entity(COOK)]);
-}
-
-#[test]
-fn one_answering_memory_of_another_person_never_contradicts_the_named_person() {
-    let elements = acted(JOANNA, WATCH, &[(NATE, PERSON)]);
-    let one = judged(&cue(&[JOANNA]), &elements, &nate_watched(1));
-    assert_eq!(one.state(), PremiseState::NoEvidence);
-    // A second answering memory holding no claim that answers the cue.
-    let mut evidence = nate_watched(1);
-    evidence.push(memory(vec![fact(NATE, SEE)]));
-    let unanswered = judged(&cue(&[JOANNA]), &elements, &evidence);
-    assert_eq!(unanswered.state(), PremiseState::NoEvidence);
-}
-
-#[test]
-fn the_named_person_in_any_role_of_the_answering_claims_keeps_the_judgement() {
-    // "Who invited Nate to the party?" over Joanna inviting Nate, twice.
-    let invited = judged(
-        &cue(&[NATE]),
-        &acted(NATE, INVITE, &[(JOANNA, PERSON)]),
-        &[
-            memory(vec![about(JOANNA, INVITE, NATE)]),
-            memory(vec![about(JOANNA, INVITE, NATE)]),
-        ],
-    );
-    assert_eq!(invited.state(), PremiseState::NoEvidence);
-    // Joanna meant to watch it too: she does something in the hit.
-    let mut evidence = nate_watched(2);
-    evidence[1]
-        .claims
-        .push(intended(about(JOANNA, WATCH, LITTLE_WOMEN)));
-    let intends = judged(
-        &cue(&[JOANNA]),
-        &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
-        &evidence,
-    );
-    assert!(!contradicted(&intends), "{:?}", intends.state());
-}
-
-#[test]
-fn several_answering_subjects_or_one_of_another_kind_never_contradict_the_named_person() {
-    let mut evidence = nate_watched(2);
-    evidence[1].claims.push(about(MARIA, WATCH, LITTLE_WOMEN));
-    let several = judged(
-        &cue(&[JOANNA]),
-        &acted(JOANNA, WATCH, &[(NATE, PERSON), (MARIA, PERSON)]),
-        &evidence,
-    );
-    assert_eq!(several.state(), PremiseState::NoEvidence);
-    for subjects in [
-        [(NATE, "thing")].as_slice(),
-        [].as_slice(),
-        [(NATE, "organization")].as_slice(),
-    ] {
-        let other_kind = judged(
-            &cue(&[JOANNA]),
-            &acted(JOANNA, WATCH, subjects),
-            &nate_watched(2),
-        );
-        assert_eq!(other_kind.state(), PremiseState::NoEvidence, "{subjects:?}");
-    }
-    // A subject the cue names is never the rival: "Did Joanna watch it with
-    // Nate?"
-    let named = judged(
-        &cue(&[JOANNA, NATE]),
-        &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
-        &nate_watched(2),
-    );
-    assert!(!contradicted(&named), "{:?}", named.state());
-}
-
-#[test]
-fn the_named_persons_own_answering_claim_supports_the_premise_over_another_persons() {
-    let mut evidence = nate_watched(2);
-    evidence.insert(0, memory(vec![about(JOANNA, WATCH, LITTLE_WOMEN)]));
-    let check = judged(
-        &cue(&[JOANNA]),
-        &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
-        &evidence,
-    );
-    assert_eq!(check.state(), PremiseState::Supported);
-    assert_eq!(check.found(), [entity(JOANNA)]);
-}
-
-#[test]
-fn the_act_holder_is_one_placed_agent_and_its_answering_subjects_kinds() {
-    let lexicon = Recorded {
-        claims: Vec::new(),
-        held: Vec::new(),
-        properties: Vec::new(),
-        kinds: vec![
-            (JOANNA, PERSON),
-            (NATE, PERSON),
-            (STORY, "thing"),
-            (QADIR, "organization"),
-        ],
-    };
-    let evidence = [
-        memory(vec![about(NATE, WATCH, LITTLE_WOMEN), fact(JOANNA, SEE)]),
-        memory(vec![about(STORY, SUBJECT_MATTER, PARTY)]),
-    ];
-    assert_eq!(
-        ActHolder::of(&entities(&[JOANNA]), &lexicon, &evidence),
-        Some(act(JOANNA, &[(NATE, PERSON), (STORY, "thing")]))
-    );
-    assert!(ActHolder::of(&entities(&[QADIR]), &lexicon, &evidence).is_some());
-    assert_eq!(
-        ActHolder::of(&entities(&[STORY]), &lexicon, &evidence),
-        None
-    );
-    assert_eq!(
-        ActHolder::of(&entities(&[MARIA]), &lexicon, &evidence),
-        None
-    );
-    assert_eq!(
-        ActHolder::of(&entities(&[JOANNA, NATE]), &lexicon, &evidence),
-        None
+        possession(DAVE).rivals(),
+        Rivals {
+            excluding: entities(&[CAROL]),
+            holding: entities(&[ALICE, BOB]),
+        }
     );
 }
 
@@ -1590,42 +1504,6 @@ fn unresolved(predicate: u32, object: u8) -> Unresolved {
         spelled: false,
         object: Some(entity(object)),
     }
-}
-
-#[test]
-fn a_holder_swapped_premise_is_contradicted_by_the_other_subject_with_its_claims() {
-    // Conversation: "Did Bob adopt the dog?" over two memories of Alice
-    // adopting it.
-    let first = memory(vec![about(ALICE, ADOPT, DOG)]);
-    let second = memory(vec![about(ALICE, ADOPT, DOG)]);
-    let statements = [first.claims[0].statement, second.claims[0].statement];
-    let check = judged(
-        &cue(&[BOB, DOG]),
-        &role(&[BOB], &[DOG], Some(ADOPT)),
-        &[first, second],
-    );
-    assert_eq!(
-        check.state(),
-        PremiseState::Contradicted(Contradiction::OtherSubject)
-    );
-    assert_eq!(check.found(), [entity(ALICE)]);
-    let rests_on: Vec<StatementId> = check
-        .claims()
-        .iter()
-        .map(|claim| claim.statement())
-        .collect();
-    assert_eq!(rests_on, statements);
-    assert!(check
-        .claims()
-        .iter()
-        .all(|claim| claim.subject() == entity(ALICE)));
-    let wire = PremiseWire::from(&check);
-    assert_eq!(wire.state, PremiseStateWire::Contradicted);
-    assert_eq!(
-        wire.contradiction,
-        Some(PremiseContradictionWire::OtherSubject)
-    );
-    assert_eq!(wire.found, vec![entity(ALICE).to_bytes()]);
 }
 
 #[test]
@@ -1906,4 +1784,115 @@ fn a_single_valued_property_holding_another_value_contradicts_the_premise_by_val
         other.state(),
         PremiseState::Contradicted(Contradiction::Value)
     );
+}
+
+/// The premise guarantee over any stored claims: a held premise is
+/// contradicted exactly when a stored claim excludes the asked holder — the
+/// holder's own denial, or another subject's actual claim of a relation held
+/// for one subject per object about the premise's thing — and otherwise,
+/// without the holder's support, unknown with every other subject holding a
+/// bearing claim found, or without evidence when there is none.
+mod premise_guarantee {
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const HOLDER: u8 = 1;
+    const THING: u8 = 10;
+    const ASKED: u32 = 1;
+
+    /// One generated claim: subject (the holder or one of two others),
+    /// predicate (the asked one or another), object (the thing, another
+    /// entity or none), polarity, whether it is actual or only intended,
+    /// and whether its relation holds for one subject per object.
+    fn claim() -> impl Strategy<Value = Claim> {
+        (
+            prop_oneof![Just(HOLDER), Just(2u8), Just(3u8)],
+            prop_oneof![Just(ASKED), Just(2u32)],
+            prop_oneof![Just(Some(THING)), Just(Some(11u8)), Just(None)],
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(|(subject, predicate, object, denied, actual, exclusive)| {
+                let claim = match object {
+                    Some(object) => about(subject, predicate, object),
+                    None => fact(subject, predicate),
+                };
+                Claim {
+                    denied,
+                    exclusive,
+                    modality: if actual {
+                        ClaimModality::Actual
+                    } else {
+                        ClaimModality::Intended
+                    },
+                    ..claim
+                }
+            })
+    }
+
+    /// Whether `claim` bears on the premise: actual, of the asked relation,
+    /// about the thing.
+    fn bears(claim: &Claim) -> bool {
+        claim.modality.is_actual()
+            && claim.predicate == PredicateId::from(ASKED)
+            && claim.object == Some(entity(THING))
+    }
+
+    proptest! {
+        #[test]
+        fn a_premise_is_contradicted_exactly_when_a_stored_claim_excludes_its_holder(
+            memories in pvec(pvec(claim(), 0..4), 1..=3),
+        ) {
+            let evidence: Vec<Evidence> = memories.into_iter().map(memory).collect();
+            let check = judged(
+                &cue(&[HOLDER, THING]),
+                &role(&[HOLDER], &[THING], Some(ASKED)),
+                &evidence,
+            );
+            let claims: Vec<&Claim> = evidence.iter().flat_map(|m| &m.claims).collect();
+            let holder = entity(HOLDER);
+            let affirms = claims.iter().any(|c| c.subject == holder && bears(c) && !c.denied);
+            let denies = claims.iter().any(|c| c.subject == holder && bears(c) && c.denied);
+            let excluding: Vec<EntityId> = claims
+                .iter()
+                .filter(|c| c.subject != holder && bears(c) && !c.denied && c.exclusive)
+                .map(|c| c.subject)
+                .collect();
+            let mut others: Vec<EntityId> = claims
+                .iter()
+                .filter(|c| c.subject != holder && bears(c) && !c.denied)
+                .map(|c| c.subject)
+                .collect();
+            others.sort_unstable();
+            others.dedup();
+            let state = check.state();
+            match (affirms, denies) {
+                (true, true) => prop_assert_eq!(state, PremiseState::Contested),
+                (true, false) => prop_assert_eq!(state, PremiseState::Supported),
+                (false, true) => prop_assert_eq!(
+                    state,
+                    PremiseState::Contradicted(Contradiction::Denied)
+                ),
+                (false, false) if !excluding.is_empty() => {
+                    prop_assert_eq!(
+                        state,
+                        PremiseState::Contradicted(Contradiction::OtherSubject)
+                    );
+                    for found in check.found() {
+                        prop_assert!(excluding.contains(found));
+                    }
+                }
+                (false, false) if !others.is_empty() => {
+                    prop_assert_eq!(state, PremiseState::Unknown(Unknown::OtherHolder));
+                    let mut found = check.found().to_vec();
+                    found.sort_unstable();
+                    prop_assert_eq!(found, others);
+                }
+                (false, false) => prop_assert_eq!(state, PremiseState::NoEvidence),
+            }
+        }
+    }
 }

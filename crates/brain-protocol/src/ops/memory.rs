@@ -2269,9 +2269,12 @@ pub enum RecallDegradedWire {
 /// entity ids: the entities the cue names against the subjects of the facts
 /// that matched it, with the claims and memories the judgement rests on.
 ///
-/// - "Did Bob adopt the dog?" over two memories of Alice adopting it →
-///   `state=contradicted, contradiction=other_subject, found=[Alice]`, each
-///   of Alice's claims with its subject basis.
+/// - "Did Bob adopt the dog?" over memories of Alice adopting it, none of
+///   Bob's → `state=unknown, unknown=other_holder, found=[Alice]`, each of
+///   Alice's claims with its subject basis.
+/// - "Is Dr. Lee the primary physician of Bob?" over Dr. Kim's claim of a
+///   relation the schema declares one-to-many (one physician per patient) →
+///   `state=contradicted, contradiction=other_subject, found=[Dr. Kim]`.
 /// - "Did Maria start metformin?" over "She started metformin", nothing
 ///   naming her → `state=unknown, unknown=unresolved`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2282,9 +2285,10 @@ pub struct PremiseWire {
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub asked: Vec<WireUuid>,
     /// For `Supported`, the named entities that hold a matching fact; for
-    /// `Contradicted` by another subject, the other subjects that hold the
-    /// fact the cue asks about; for `Contested`, the entities whose facts
-    /// disagree; empty otherwise.
+    /// `Contradicted` by another subject, the other subjects whose claim
+    /// excludes the named one; for `Contested`, the entities whose facts
+    /// disagree; for `Unknown` with `other_holder`, the other subjects that
+    /// hold the fact the cue asks about; empty otherwise.
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub found: Vec<WireUuid>,
     /// What contradicts the premise; present exactly when `state` is
@@ -2296,7 +2300,8 @@ pub struct PremiseWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<PremiseUnknownWire>,
     /// The claims the judgement rests on, each with how its subject was
-    /// decided. Empty for `NoEvidence` and `Unknown`.
+    /// decided. Empty for `NoEvidence` and `Unknown`, except the other
+    /// subjects' claims for `Unknown` with `other_holder`.
     pub claims: Vec<PremiseClaimWire>,
     /// Each memory the judgement read, strongest first.
     pub memories: Vec<PremiseMemoryWire>,
@@ -2310,8 +2315,8 @@ pub enum PremiseStateWire {
     /// A matching fact has a named entity as its subject, bound by a declared
     /// or model-derived resolution.
     Supported = 1,
-    /// Corroborated evidence conflicts with the premise; `contradiction`
-    /// says how.
+    /// A stored claim excludes the premise; `contradiction` says how. The
+    /// absence of the named subject's claims never contradicts it.
     Contradicted = 2,
     /// The memories read are settled and no fact matched the cue. A
     /// commitment (an intent, an arrangement, a duty or a permission) never
@@ -2335,14 +2340,18 @@ pub enum PremiseStateWire {
 )]
 #[repr(u8)]
 pub enum PremiseContradictionWire {
-    /// Another subject, and no named one, holds the fact the cue asks about
-    /// ("Did Bob adopt the dog?" when Alice did); `found` names it.
+    /// Another subject, and no named one, holds the thing the cue asks about
+    /// under a relation the schema declares to hold for one subject per
+    /// object, a relation type of cardinality one-to-one or one-to-many ("Is
+    /// Dr. Lee Bob's primary physician?" when Dr. Kim is, one per patient);
+    /// `found` names it.
     OtherSubject = 1,
     /// The named subject holds the asked relation with another value, and
     /// the relation holds one value at a time ("Is Maria's dose 20 mg?" when
     /// it is 10 mg).
     Value = 2,
-    /// The named subjects' own claims deny the premise.
+    /// The named subjects' own claims deny the premise in more memories than
+    /// affirm it.
     Denied = 3,
 }
 
@@ -2362,6 +2371,10 @@ pub enum PremiseUnknownWire {
     ExtractionFailed = 3,
     /// A memory read ranking above every settled one could not be read.
     ReadFault = 4,
+    /// No named subject holds a matching fact and other subjects do, under
+    /// no relation that excludes the named one ("Did Bob adopt the dog?"
+    /// when Alice did); `found` names them.
+    OtherHolder = 5,
 }
 
 /// One claim a premise judgement rests on.

@@ -1455,7 +1455,6 @@ mod tests {
                 holder: nate,
                 denied: false,
                 modality: ClaimModality::Actual,
-                sources: 2,
             }]
         );
         assert!(holds_claims(&rtxn, other_space(), turtles, holds, NOW, 16).is_empty());

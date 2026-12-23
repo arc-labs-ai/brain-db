@@ -114,8 +114,12 @@ candidate. Every step is a bounded point lookup.
 - **Premise** (`resident_exact_recall_premise.rs`): whether the evidence holds
   what the cue presupposes about its named entities. It reads the live claims
   of the strongest answering memories (`PREMISE_HITS = 3`) and returns
-  `Supported`, `Contradicted`, `NoEvidence`, `Contested` or not judged.
-  Contradiction needs claims in at least `CORROBORATION = 2` memories.
+  `Supported`, `Contradicted`, `NoEvidence`, `Contested`, `Unknown` or not
+  judged. Contradiction needs a stored claim that excludes the named
+  subject: its own denial, its single-valued property holding another value,
+  or another subject's claim of a relation the schema declares to hold for
+  one subject per object. Other subjects holding the asked fact otherwise
+  leave the premise `Unknown` (`other_holder`), found those subjects.
 
 ## What is not on the read path
 
