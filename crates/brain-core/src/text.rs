@@ -8,6 +8,33 @@ use std::{collections::HashSet, ops::Range};
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+/// Whether Unicode 17 classifies the character as default-ignorable, such as
+/// invisible format characters, fillers, and variation selectors.
+#[must_use]
+pub fn is_default_ignorable(ch: char) -> bool {
+    // Unicode 17.0 DerivedCoreProperties.txt, Default_Ignorable_Code_Point.
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Whether an ordered byte span starts and ends between user-perceived
 /// characters. An edge before a combining mark attached to its base or inside
 /// a ZWJ emoji sequence is refused.
@@ -76,6 +103,16 @@ fn cuts_word(text: &str, at: usize, outside: Option<char>, word: fn(char) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_ignorable_characters_are_distinct_from_letters() {
+        for ch in ['\u{200b}', '\u{2060}', '\u{feff}', '\u{e0001}'] {
+            assert!(is_default_ignorable(ch), "U+{:04X}", u32::from(ch));
+        }
+        for ch in ['a', 'é', '마'] {
+            assert!(!is_default_ignorable(ch), "U+{:04X}", u32::from(ch));
+        }
+    }
 
     /// Whether `inner` and `outer` name the same thing at different lengths:
     /// the words of one contain the other's.

@@ -167,12 +167,14 @@ pub enum EntityOpError {
 // Normalization.
 // ---------------------------------------------------------------------------
 
-/// Fold spelling for name tagging and cue detection.
+/// Fold spelling for name tagging and cue detection, removing default-ignorable characters.
 #[must_use]
 pub fn fold_name(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
-    s.nfc()
+    s.chars()
+        .filter(|&ch| !brain_core::is_default_ignorable(ch))
+        .nfc()
         .collect::<String>()
         .trim()
         .to_lowercase()
@@ -3457,6 +3459,14 @@ mod tests {
     use crate::MetadataDb;
     use brain_core::EntityType;
     use tempfile::TempDir;
+
+    #[test]
+    fn fold_name_removes_default_ignorable_characters() {
+        assert_eq!(fold_name("\u{200B}\u{200D}"), "");
+        assert_eq!(fold_name("Ma\u{200B}ria"), fold_name("Maria"));
+        assert_eq!(fold_name("  \u{FEFF}Maria\u{2060}  "), "maria");
+        assert_eq!(fold_name("Mari\u{200B}\u{301}a"), fold_name("María"));
+    }
 
     pub const NOW: u64 = 1_700_000_000_000_000_000;
 

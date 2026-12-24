@@ -233,7 +233,9 @@ impl NormalizedText {
         };
         let mut in_whitespace = false;
         for (start, grapheme) in source.grapheme_indices(true) {
-            let visible = grapheme.chars().filter(|&ch| !ignored_quote_format(ch));
+            let visible = grapheme
+                .chars()
+                .filter(|&ch| !brain_core::is_default_ignorable(ch));
             let end = start + grapheme.len();
             if visible.clone().next().is_none() {
                 continue;
@@ -276,13 +278,6 @@ impl NormalizedText {
         };
         Some(self.segments[start].original.start..self.segments[end].original.end)
     }
-}
-
-fn ignored_quote_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
-    )
 }
 
 fn quote_whitespace(character: char) -> bool {
