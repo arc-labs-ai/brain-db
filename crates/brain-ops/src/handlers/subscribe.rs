@@ -14,10 +14,21 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, SessionId};
 use brain_embed::VECTOR_DIM;
+use brain_metadata::{LinkFailure, LinkStageOutcome, SpaceLinkBatch, SpaceLinkInvalid};
 use brain_protocol::envelope::request::{SubscribeRequest, UnsubscribeRequest};
 use brain_protocol::envelope::response::{
     EdgeEventPayload, EventType, SubscriptionEvent, UnsubscribeResponse,
 };
+use brain_protocol::shared::enums::{
+    StageAutoEdgePayload, StageKind, StageOutcome, StagePayload, StageTemporalEdgePayload,
+};
+use brain_storage::wal::kinds::WalRecordKind;
+use brain_storage::wal::payload::{
+    ExtractionSettlement, SpaceDerivationPayload, SpaceDerivationPayloadError, SpaceLinkPayload,
+    SpaceLinkPayloadError,
+};
+use brain_storage::wal::WalRecord;
+use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
@@ -692,6 +703,265 @@ pub async fn handle_unsubscribe(
 }
 
 // ---------------------------------------------------------------------------
+// Stage-completed change feed derived from commit records.
+// ---------------------------------------------------------------------------
+
+/// The commit a settled stage belongs to. Records naming the same commit
+/// settle the same stages, so the feed delivers each of them once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum StageCommit {
+    /// A link batch of one space generation; a repeat of the batch id carries
+    /// the same body.
+    Link {
+        identity: SpaceIdentity,
+        batch: [u8; 16],
+    },
+    /// The extraction of one memory, placed at the write it derives from.
+    Extraction {
+        identity: SpaceIdentity,
+        origin: u64,
+    },
+}
+
+/// One background stage a commit record settles for one memory.
+///
+/// Its outcome and payload are what the record states in plaintext:
+/// - a link stage carries the edges the record settles for its source, which
+///   apply may write fewer of when an endpoint went stale or a degree cap
+///   holds;
+/// - an extractor stage carries no payload, since its counts are sealed with
+///   the derivation body and measured by apply. A recorded assertion set
+///   reports `Ok`, a terminal settlement `Failed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommittedStage {
+    commit: StageCommit,
+    memory_id: MemoryId,
+    kind: StageKind,
+    outcome: StageOutcome,
+    payload: Option<StagePayload>,
+}
+
+impl CommittedStage {
+    pub fn space(&self) -> brain_core::SpaceId {
+        match self.commit {
+            StageCommit::Link { identity, .. } | StageCommit::Extraction { identity, .. } => {
+                identity.space()
+            }
+        }
+    }
+
+    pub fn memory_id(&self) -> MemoryId {
+        self.memory_id
+    }
+
+    pub fn kind(&self) -> StageKind {
+        self.kind
+    }
+
+    pub fn outcome(&self) -> StageOutcome {
+        self.outcome
+    }
+
+    pub fn payload(&self) -> Option<&StagePayload> {
+        self.payload.as_ref()
+    }
+
+    /// The `StageCompleted` event of this stage, positioned at the LSN of the
+    /// record that commits it.
+    #[must_use]
+    pub fn envelope(&self, lsn: u64, timestamp_unix_nanos: u64) -> EventEnvelope {
+        EventEnvelope {
+            lsn,
+            event_type: EventType::StageCompleted,
+            memory_id: self.memory_id,
+            session_id: SessionId::default(),
+            kind: MemoryKind::Episodic,
+            salience: 0.0,
+            timestamp_unix_nanos,
+            text: None,
+            graph_payload: None,
+            edge_payload: None,
+            stage_kind: Some(self.kind),
+            stage_outcome: Some(self.outcome),
+            stage_payload: self.payload.clone(),
+            space_id: self.space(),
+            vector: None,
+        }
+    }
+
+    fn key(&self) -> (StageCommit, MemoryId, StageKind) {
+        (self.commit, self.memory_id, self.kind)
+    }
+}
+
+/// The wire outcome of a link stage that settles `edges` edges: `Failed` only
+/// for a space too large to index, `Ok` when it settles an edge, `Empty`
+/// otherwise.
+#[must_use]
+pub fn link_stage_outcome(outcome: LinkStageOutcome, edges: u32) -> StageOutcome {
+    match outcome {
+        LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge) => StageOutcome::Failed,
+        _ if edges > 0 => StageOutcome::Ok,
+        _ => StageOutcome::Empty,
+    }
+}
+
+/// A commit record the stage feed cannot read.
+#[derive(Debug, thiserror::Error)]
+pub enum StageFeedError {
+    #[error("space link record at LSN {lsn}: {source}")]
+    Link {
+        lsn: u64,
+        #[source]
+        source: SpaceLinkPayloadError,
+    },
+    #[error("space link body at LSN {lsn}: {source}")]
+    LinkBody {
+        lsn: u64,
+        #[source]
+        source: SpaceLinkInvalid,
+    },
+    #[error("space derivation record at LSN {lsn}: {source}")]
+    Derivation {
+        lsn: u64,
+        #[source]
+        source: SpaceDerivationPayloadError,
+    },
+}
+
+/// The stages `record` commits, in record order: per link source its
+/// similarity stage then its temporal stage, per extraction entry its
+/// extractor stage. Every other record kind, and an authored-graph entry,
+/// commits none.
+pub fn committed_stages(record: &WalRecord) -> Result<Vec<CommittedStage>, StageFeedError> {
+    let lsn = record.lsn.raw();
+    match record.kind {
+        WalRecordKind::SpaceLink => {
+            let payload = SpaceLinkPayload::from_wal_record(record)
+                .map_err(|source| StageFeedError::Link { lsn, source })?;
+            let batch = SpaceLinkBatch::decode(
+                payload.identity(),
+                payload.local_namespace(),
+                payload.batch(),
+                payload.derived_at_unix_nanos(),
+                payload.body(),
+            )
+            .map_err(|source| StageFeedError::LinkBody { lsn, source })?;
+            let commit = StageCommit::Link {
+                identity: payload.identity(),
+                batch: payload.batch(),
+            };
+            let mut stages = Vec::with_capacity(batch.sources().len() * 2);
+            for source in batch.sources() {
+                let similar = u32::try_from(source.similar().len())
+                    .expect("a source names at most MAX_SIMILAR_PER_SOURCE peers");
+                let followed = u32::from(source.followed().is_some());
+                stages.push(CommittedStage {
+                    commit,
+                    memory_id: source.source(),
+                    kind: StageKind::AutoEdge,
+                    outcome: link_stage_outcome(source.auto(), similar),
+                    payload: Some(StagePayload::AutoEdge(StageAutoEdgePayload {
+                        edges_written: similar,
+                    })),
+                });
+                stages.push(CommittedStage {
+                    commit,
+                    memory_id: source.source(),
+                    kind: StageKind::TemporalEdge,
+                    outcome: link_stage_outcome(source.temporal(), followed),
+                    payload: Some(StagePayload::TemporalEdge(StageTemporalEdgePayload {
+                        edges_written: followed,
+                    })),
+                });
+            }
+            Ok(stages)
+        }
+        WalRecordKind::SpaceDerivation => {
+            let payload = SpaceDerivationPayload::from_wal_record(record)
+                .map_err(|source| StageFeedError::Derivation { lsn, source })?;
+            let identity = payload.identity();
+            Ok(payload
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let (memory_id, settlement) = entry.extraction()?;
+                    Some(CommittedStage {
+                        commit: StageCommit::Extraction {
+                            identity,
+                            origin: entry.stamp().origin().lsn(),
+                        },
+                        memory_id,
+                        kind: StageKind::Extractor,
+                        outcome: match settlement {
+                            ExtractionSettlement::Asserted => StageOutcome::Ok,
+                            ExtractionSettlement::Terminal => StageOutcome::Failed,
+                        },
+                        payload: None,
+                    })
+                })
+                .collect())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Replays the stage-completed change feed from commit records read in LSN
+/// order after a resume position.
+///
+/// - Each committed stage is delivered once, at the LSN of the first record
+///   that commits it; a later record repeating the same commit delivers
+///   nothing.
+/// - The events of one record share its LSN and keep record order, so a
+///   resume position is a whole record.
+/// - A record at or below the position was already delivered: it adds no
+///   event, but its stages count as delivered, so a repeat of its commit above
+///   the position stays silent. A reader therefore feeds the WAL from its
+///   retained start.
+///
+/// Holds one key per stage of the records it reads, so its memory is bounded
+/// by the WAL range it reads.
+#[derive(Debug, Default)]
+pub struct StageFeedReplay {
+    position: u64,
+    delivered: HashSet<(StageCommit, MemoryId, StageKind)>,
+}
+
+impl StageFeedReplay {
+    /// A replay that delivers the stages committed above `position`.
+    #[must_use]
+    pub fn after(position: u64) -> Self {
+        Self {
+            position,
+            delivered: HashSet::new(),
+        }
+    }
+
+    /// The LSN of the last record consumed: the position to resume from.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// The events `record` adds to the feed. A record that cannot be read
+    /// leaves the replay as it was.
+    pub fn replay(&mut self, record: &WalRecord) -> Result<Vec<EventEnvelope>, StageFeedError> {
+        let lsn = record.lsn.raw();
+        let stages = committed_stages(record)?;
+        if lsn <= self.position {
+            self.delivered
+                .extend(stages.iter().map(CommittedStage::key));
+            return Ok(Vec::new());
+        }
+        self.position = lsn;
+        Ok(stages
+            .into_iter()
+            .filter(|stage| self.delivered.insert(stage.key()))
+            .map(|stage| stage.envelope(lsn, record.timestamp_ns))
+            .collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Send/Sync guards.
 // ---------------------------------------------------------------------------
 
@@ -920,5 +1190,429 @@ mod session_filter_tests {
     fn relation_edge_event_in_another_session_is_excluded() {
         let filter = filter_for(&[7]);
         assert!(!filter.matches(&envelope(EventType::EdgeAdded, 9, false)));
+    }
+}
+
+#[cfg(test)]
+mod stage_feed_fixture {
+    use brain_core::derivation_order::{DerivationStamp, OriginKey};
+    use brain_core::{MemoryId, NamespaceId, SpaceId};
+    use brain_metadata::{FollowedLink, LinkFailure, LinkStageOutcome, SimilarLink, SourceLinks};
+    use brain_storage::wal::payload::{
+        SpaceDerivationBody, SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+        SpaceLinkPayload,
+    };
+    use brain_storage::wal::{Lsn, WalRecord};
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+    use super::SpaceLinkBatch;
+
+    const NAMESPACE: u32 = 7;
+
+    pub fn identity() -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            SpaceId::from([2; 16]),
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap()
+    }
+
+    pub fn memory(slot: u64) -> MemoryId {
+        MemoryId::pack(NAMESPACE, slot, 1)
+    }
+
+    /// One source of a link batch: its similarity peers, whether it follows a
+    /// predecessor, and whether its space was too large to index.
+    #[derive(Clone, Copy, Debug)]
+    pub struct LinkSource {
+        pub slot: u64,
+        pub peers: u64,
+        pub followed: bool,
+        pub too_large: bool,
+    }
+
+    pub fn link_record(batch: u8, sources: &[LinkSource]) -> WalRecord {
+        let identity = identity();
+        let namespace = NamespaceId::from(NAMESPACE);
+        let sources = sources
+            .iter()
+            .map(|s| {
+                let similar: Vec<_> = (0..s.peers)
+                    .map(|k| SimilarLink::new(memory(1_000_000 + s.slot * 16 + k), 0.5).unwrap())
+                    .collect();
+                let auto = match (s.too_large, similar.is_empty()) {
+                    (true, _) => LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
+                    (false, true) => LinkStageOutcome::Empty,
+                    (false, false) => LinkStageOutcome::Linked,
+                };
+                let followed = s
+                    .followed
+                    .then(|| FollowedLink::new(memory(2_000_000 + s.slot), 0.5).unwrap());
+                let temporal = if followed.is_some() {
+                    LinkStageOutcome::Linked
+                } else {
+                    LinkStageOutcome::Empty
+                };
+                let similar = if s.too_large { Vec::new() } else { similar };
+                SourceLinks::new(memory(s.slot), auto, similar, temporal, followed).unwrap()
+            })
+            .collect();
+        let at = 1_000 + u64::from(batch);
+        let body = SpaceLinkBatch::new(identity, namespace, [batch; 16], at, sources)
+            .unwrap()
+            .encode_body();
+        SpaceLinkPayload::new(identity, namespace, [batch; 16], at, body)
+            .unwrap()
+            .wal_record()
+    }
+
+    /// One extraction entry: the memory's slot, and whether it recorded an
+    /// assertion set (`true`) or a terminal settlement.
+    pub fn derivation_record(entries: &[(u64, bool)], authored: bool) -> WalRecord {
+        let mut built: Vec<_> = entries
+            .iter()
+            .map(|&(slot, asserted)| {
+                let seal = vec![0xA5; 8];
+                SpaceDerivationEntry::new(
+                    SpaceDerivationOrigin::Extraction {
+                        memory_id: memory(slot),
+                    },
+                    DerivationStamp::new(OriginKey::new(slot).unwrap(), 2_000 + slot).unwrap(),
+                    None,
+                    if asserted {
+                        SpaceDerivationBody::AssertionSet(seal)
+                    } else {
+                        SpaceDerivationBody::TerminalSettlement(seal)
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        if authored {
+            built.push(
+                SpaceDerivationEntry::new(
+                    SpaceDerivationOrigin::Request {
+                        request_id: brain_core::RequestId::from([9; 16]),
+                        request_hash: [5; 32],
+                    },
+                    DerivationStamp::new(OriginKey::new(1).unwrap(), 3_000).unwrap(),
+                    None,
+                    SpaceDerivationBody::AuthoredGraph(vec![0x5A; 8]),
+                )
+                .unwrap(),
+            );
+        }
+        SpaceDerivationPayload::new(identity(), NamespaceId::from(NAMESPACE), built)
+            .unwrap()
+            .wal_record()
+    }
+
+    pub fn at(mut record: WalRecord, lsn: u64) -> WalRecord {
+        record.lsn = Lsn(lsn);
+        record
+    }
+}
+
+/// Every stage a commit record settles reaches the feed once, at the LSN of the
+/// first record that commits it, in LSN order; a repeated commit and a record
+/// at or below the resume position deliver nothing.
+#[cfg(test)]
+#[test]
+fn stage_completed_replays_once_per_committed_stage_in_lsn_order() {
+    use stage_feed_fixture::{at, derivation_record, link_record, memory, LinkSource};
+
+    let link = link_record(
+        4,
+        &[
+            LinkSource {
+                slot: 10,
+                peers: 2,
+                followed: true,
+                too_large: false,
+            },
+            LinkSource {
+                slot: 11,
+                peers: 0,
+                followed: false,
+                too_large: true,
+            },
+        ],
+    );
+    let log = vec![
+        at(link.clone(), 3),
+        at(derivation_record(&[(20, true), (21, false)], true), 5),
+        at(link, 7),
+    ];
+    let replay_from = |position: u64| {
+        let mut replay = StageFeedReplay::after(position);
+        let mut events = Vec::new();
+        for record in &log {
+            events.extend(replay.replay(record).unwrap());
+        }
+        (events, replay.position())
+    };
+
+    let (events, position) = replay_from(0);
+    assert_eq!(position, 7);
+    let seen: Vec<_> = events
+        .iter()
+        .map(|e| {
+            (
+                e.lsn,
+                e.memory_id,
+                e.stage_kind.unwrap(),
+                e.stage_outcome.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (3, memory(10), StageKind::AutoEdge, StageOutcome::Ok),
+            (3, memory(10), StageKind::TemporalEdge, StageOutcome::Ok),
+            (3, memory(11), StageKind::AutoEdge, StageOutcome::Failed),
+            (3, memory(11), StageKind::TemporalEdge, StageOutcome::Empty),
+            (5, memory(20), StageKind::Extractor, StageOutcome::Ok),
+            (5, memory(21), StageKind::Extractor, StageOutcome::Failed),
+        ]
+    );
+    assert!(events
+        .iter()
+        .all(|e| e.event_type == EventType::StageCompleted
+            && e.space_id == stage_feed_fixture::identity().space()));
+    assert_eq!(
+        events[0].stage_payload,
+        Some(StagePayload::AutoEdge(StageAutoEdgePayload {
+            edges_written: 2
+        }))
+    );
+    assert_eq!(
+        events[1].stage_payload,
+        Some(StagePayload::TemporalEdge(StageTemporalEdgePayload {
+            edges_written: 1
+        }))
+    );
+    assert_eq!(events[4].stage_payload, None);
+
+    let (resumed, _) = replay_from(3);
+    assert_eq!(
+        resumed
+            .iter()
+            .map(|e| (e.lsn, e.memory_id))
+            .collect::<Vec<_>>(),
+        vec![(5, memory(20)), (5, memory(21))]
+    );
+}
+
+#[cfg(test)]
+mod stage_feed_crash_model {
+    use proptest::prelude::*;
+
+    use super::stage_feed_fixture::{at, derivation_record, link_record, memory, LinkSource};
+    use super::{StageFeedReplay, StageKind, StageOutcome};
+    use brain_core::MemoryId;
+    use brain_storage::wal::WalRecord;
+
+    /// A commit a writer may append, repeat after a crash, or lose.
+    #[derive(Clone, Debug)]
+    pub enum Commit {
+        Link(Vec<LinkSource>),
+        Extraction(Vec<bool>),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Step {
+        /// Append commit `n` (modulo the commit count) to the WAL tail.
+        Append(usize),
+        /// Make the WAL tail durable.
+        Flush,
+        /// Lose the tail that is not durable; the WAL resumes after the
+        /// durable end.
+        Crash,
+    }
+
+    fn slot(commit: usize, item: usize) -> u64 {
+        (commit * 64 + item + 1) as u64
+    }
+
+    pub fn record(commit: usize, spec: &Commit) -> WalRecord {
+        match spec {
+            Commit::Link(sources) => {
+                let sources: Vec<_> = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| LinkSource {
+                        slot: slot(commit, i),
+                        ..*s
+                    })
+                    .collect();
+                link_record(u8::try_from(commit + 1).unwrap(), &sources)
+            }
+            Commit::Extraction(entries) => {
+                let entries: Vec<_> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &asserted)| (slot(commit, i), asserted))
+                    .collect();
+                derivation_record(&entries, false)
+            }
+        }
+    }
+
+    /// The stages a commit settles, stated from the commit itself.
+    pub fn stages(commit: usize, spec: &Commit) -> Vec<(MemoryId, StageKind, StageOutcome)> {
+        match spec {
+            Commit::Link(sources) => sources
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| {
+                    let source = memory(slot(commit, i));
+                    let auto = if s.too_large {
+                        StageOutcome::Failed
+                    } else if s.peers > 0 {
+                        StageOutcome::Ok
+                    } else {
+                        StageOutcome::Empty
+                    };
+                    let temporal = if s.followed {
+                        StageOutcome::Ok
+                    } else {
+                        StageOutcome::Empty
+                    };
+                    [
+                        (source, StageKind::AutoEdge, auto),
+                        (source, StageKind::TemporalEdge, temporal),
+                    ]
+                })
+                .collect(),
+            Commit::Extraction(entries) => entries
+                .iter()
+                .enumerate()
+                .map(|(i, &asserted)| {
+                    let outcome = if asserted {
+                        StageOutcome::Ok
+                    } else {
+                        StageOutcome::Failed
+                    };
+                    (memory(slot(commit, i)), StageKind::Extractor, outcome)
+                })
+                .collect(),
+        }
+    }
+
+    fn arb_commit() -> impl Strategy<Value = Commit> {
+        prop_oneof![
+            proptest::collection::vec(
+                (0u64..4, any::<bool>(), any::<bool>()).prop_map(|(peers, followed, too_large)| {
+                    LinkSource {
+                        slot: 0,
+                        peers,
+                        followed,
+                        too_large,
+                    }
+                }),
+                1..4,
+            )
+            .prop_map(Commit::Link),
+            proptest::collection::vec(any::<bool>(), 1..4).prop_map(Commit::Extraction),
+        ]
+    }
+
+    fn arb_step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            3 => any::<usize>().prop_map(Step::Append),
+            2 => Just(Step::Flush),
+            1 => Just(Step::Crash),
+        ]
+    }
+
+    /// The durable WAL a schedule leaves, each record with the commit it
+    /// carries. The tail still buffered at the end is lost to a final crash.
+    fn durable_log(commits: &[Commit], schedule: &[Step]) -> Vec<(usize, WalRecord)> {
+        let mut durable: Vec<(usize, WalRecord)> = Vec::new();
+        let mut tail: Vec<(usize, WalRecord)> = Vec::new();
+        let mut next_lsn = 1;
+        for step in schedule {
+            match *step {
+                Step::Append(n) => {
+                    let commit = n % commits.len();
+                    tail.push((commit, at(record(commit, &commits[commit]), next_lsn)));
+                    next_lsn += 1;
+                }
+                Step::Flush => durable.append(&mut tail),
+                Step::Crash => {
+                    tail.clear();
+                    next_lsn = durable.last().map_or(1, |(_, r)| r.lsn.raw() + 1);
+                }
+            }
+        }
+        durable
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, .. ProptestConfig::default() })]
+
+        /// Over any interleaving of appends, flushes, crashes and repeated
+        /// commits, replaying the durable WAL delivers each committed stage
+        /// exactly once, at its commit's first durable LSN, in LSN order, and
+        /// nothing for a commit whose every record was lost. A replay resumed
+        /// after any durable record delivers exactly the stages committed
+        /// above it.
+        #[test]
+        fn stage_completed_feed_survives_crash_interleavings(
+            commits in proptest::collection::vec(arb_commit(), 1..6),
+            schedule in proptest::collection::vec(arb_step(), 1..32),
+            resume_at in any::<prop::sample::Index>(),
+        ) {
+            let log = durable_log(&commits, &schedule);
+
+            let mut expected = Vec::new();
+            let mut first_seen = std::collections::HashSet::new();
+            for (commit, record) in &log {
+                if first_seen.insert(*commit) {
+                    for (memory_id, kind, outcome) in stages(*commit, &commits[*commit]) {
+                        expected.push((record.lsn.raw(), memory_id, kind, outcome));
+                    }
+                }
+            }
+
+            let mut replay = StageFeedReplay::after(0);
+            let mut delivered = Vec::new();
+            for (_, record) in &log {
+                for event in replay.replay(record).unwrap() {
+                    delivered.push((
+                        event.lsn,
+                        event.memory_id,
+                        event.stage_kind.unwrap(),
+                        event.stage_outcome.unwrap(),
+                    ));
+                }
+            }
+
+            prop_assert!(delivered.windows(2).all(|w| w[0].0 <= w[1].0));
+            let resume = log.get(resume_at.index(log.len().max(1))).map_or(0, |(_, r)| r.lsn.raw());
+            let mut resumed = StageFeedReplay::after(resume);
+            let mut after_resume = Vec::new();
+            for (_, record) in &log {
+                for event in resumed.replay(record).unwrap() {
+                    after_resume.push((
+                        event.lsn,
+                        event.memory_id,
+                        event.stage_kind.unwrap(),
+                        event.stage_outcome.unwrap(),
+                    ));
+                }
+            }
+            let expected_after: Vec<_> =
+                expected.iter().filter(|e| e.0 > resume).cloned().collect();
+            prop_assert_eq!(after_resume, expected_after);
+            let committed: std::collections::HashSet<MemoryId> = first_seen
+                .iter()
+                .flat_map(|&c| stages(c, &commits[c]).into_iter().map(|(m, _, _)| m))
+                .collect();
+            prop_assert!(delivered.iter().all(|(_, m, _, _)| committed.contains(m)));
+            prop_assert_eq!(delivered, expected);
+        }
     }
 }

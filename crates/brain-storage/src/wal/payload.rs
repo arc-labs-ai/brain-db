@@ -51,8 +51,9 @@ pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
 pub use space_derivation::{
-    SpaceDerivationBody, SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
-    SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVATION_RECORD_BYTES,
+    ExtractionSettlement, SpaceDerivationBody, SpaceDerivationEntry, SpaceDerivationOrigin,
+    SpaceDerivationPayload, SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD,
+    MAX_DERIVATION_RECORD_BYTES,
 };
 pub use space_edit::{
     SchemaActivationRecord, SchemaActivationRecordError, SchemaScanStart,

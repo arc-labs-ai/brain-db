@@ -104,6 +104,16 @@ impl SpaceDerivationBody {
     }
 }
 
+/// How a committed entry settles the background extraction of its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractionSettlement {
+    /// The entry records the memory's extracted assertion set.
+    Asserted,
+    /// The entry records that the extraction ended without one: it failed or
+    /// was abandoned.
+    Terminal,
+}
+
 /// An entry binds a non-empty seal to its extraction or request origin, and
 /// stamps it with its place in write order and its record time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +181,21 @@ impl SpaceDerivationEntry {
     }
     pub fn body(&self) -> &SpaceDerivationBody {
         &self.body
+    }
+    /// The memory whose extraction this entry settles, and how; `None` for an
+    /// authored request, which settles no extraction.
+    pub fn extraction(&self) -> Option<(MemoryId, ExtractionSettlement)> {
+        match (self.origin, &self.body) {
+            (
+                SpaceDerivationOrigin::Extraction { memory_id },
+                SpaceDerivationBody::AssertionSet(_),
+            ) => Some((memory_id, ExtractionSettlement::Asserted)),
+            (
+                SpaceDerivationOrigin::Extraction { memory_id },
+                SpaceDerivationBody::TerminalSettlement(_),
+            ) => Some((memory_id, ExtractionSettlement::Terminal)),
+            _ => None,
+        }
     }
     fn encoded_len(&self) -> usize {
         self.origin.encoded_len()
@@ -356,6 +381,21 @@ impl SpaceDerivationPayload {
         }
         Self::new(identity, namespace, entries)
     }
+    /// Decodes a framed record, refusing another kind, any flag, or a frame
+    /// whose space differs from the payload's identity.
+    pub fn from_wal_record(record: &WalRecord) -> Result<Self, SpaceDerivationPayloadError> {
+        if record.kind != WalRecordKind::SpaceDerivation {
+            return Err(SpaceDerivationPayloadError::WrongKind(record.kind.as_u8()));
+        }
+        if record.flags != 0 {
+            return Err(SpaceDerivationPayloadError::Flags(record.flags));
+        }
+        let payload = Self::decode(&record.payload)?;
+        if payload.identity.space().0.as_u128() as u64 != record.space_id_lo64 {
+            return Err(SpaceDerivationPayloadError::SpaceMismatch);
+        }
+        Ok(payload)
+    }
     #[must_use]
     pub fn wal_record(&self) -> WalRecord {
         WalRecord {
@@ -459,6 +499,12 @@ pub enum SpaceDerivationPayloadError {
     InvalidPresence(u8),
     #[error("space derivation subject is the knowledge base")]
     KnowledgeBaseSubject,
+    #[error("record kind 0x{0:02X} is not a space derivation")]
+    WrongKind(u8),
+    #[error("space derivation record carries flags 0x{0:02X}")]
+    Flags(u8),
+    #[error("space derivation frame names another space than its payload")]
+    SpaceMismatch,
 }
 
 #[cfg(test)]
@@ -609,6 +655,63 @@ mod tests {
         };
         assert_eq!(decoded.kind, WalRecordKind::SpaceDerivation);
         assert_eq!(SpaceDerivationPayload::decode(&decoded.payload).unwrap(), p);
+    }
+
+    #[test]
+    fn space_derivation_from_wal_record_refuses_another_frame() {
+        use SpaceDerivationPayloadError as E;
+        let p = three();
+        let framed = || {
+            let mut record = p.wal_record();
+            record.lsn = Lsn(3);
+            let DecodeOutcome::Record { record, .. } =
+                WalRecord::decode_one(&record.encode()).unwrap()
+            else {
+                panic!("a whole frame decodes to one record");
+            };
+            record
+        };
+        assert_eq!(
+            SpaceDerivationPayload::from_wal_record(&framed()).unwrap(),
+            p
+        );
+
+        let mut record = framed();
+        record.space_id_lo64 ^= 1;
+        assert!(matches!(
+            SpaceDerivationPayload::from_wal_record(&record),
+            Err(E::SpaceMismatch)
+        ));
+        let mut record = framed();
+        record.flags = 1;
+        assert!(matches!(
+            SpaceDerivationPayload::from_wal_record(&record),
+            Err(E::Flags(1))
+        ));
+        let mut record = framed();
+        record.kind = WalRecordKind::SpaceLink;
+        assert!(matches!(
+            SpaceDerivationPayload::from_wal_record(&record),
+            Err(E::WrongKind(0x69))
+        ));
+    }
+
+    #[test]
+    fn space_derivation_entry_names_the_extraction_it_settles() {
+        let p = three();
+        let settled: Vec<_> = p
+            .entries()
+            .iter()
+            .map(SpaceDerivationEntry::extraction)
+            .collect();
+        assert_eq!(
+            settled,
+            vec![
+                Some((MemoryId::pack(7, 9, 1), ExtractionSettlement::Asserted)),
+                None,
+                Some((MemoryId::pack(7, 10, 1), ExtractionSettlement::Terminal)),
+            ]
+        );
     }
 
     #[test]
