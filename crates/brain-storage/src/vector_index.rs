@@ -1,22 +1,22 @@
 //! A generation's on-disk vector index: sealed code chunks in append-only
-//! segments, and one manifest that publishes them.
+//! segments published by a base manifest and its deltas.
 //!
 //! ## What the store guarantees
 //!
 //! **A publication is atomic.** A manifest is written to a staging name,
 //! synced, linked to its published name (a link never replaces an existing
 //! name), and the directory is synced. A crash at any point leaves either the
-//! previous manifest or the new one as the newest published manifest, never a
-//! mix, and the staging file is removed at the next open.
+//! previous view or the new one. A delta's base stays published for as long as
+//! any published delta names it. The next open removes staging files.
 //!
 //! **A chunk is durable before anything names it.** Publishing syncs every
-//! chunk segment the manifest names before the manifest is written.
+//! segment that holds newly added chunks before the manifest is written.
 //!
-//! **Only published bytes are read.** Opening validates the newest manifest's
-//! checksum and binding, checks that each pointer's extent ends inside its
-//! segment, cuts every segment back to its last published chunk, and removes
-//! unnamed segments. Opening reads segment headers and leaves chunk bytes
-//! unread. Each chunk read is checked against the CRC32C its pointer carries.
+//! **Only published bytes are read.** Opening validates the current base and
+//! its deltas, checks the effective chunk extents against their segments, cuts
+//! each segment back to its last live chunk, and removes unnamed segments.
+//! Opening reads segment headers and leaves chunk bytes unread. Each chunk
+//! read is checked against the CRC32C its pointer carries.
 //! Opening is idempotent: a second open finds nothing to repair.
 //!
 //! **An index answers only for the generation it was built from.** The
@@ -36,16 +36,19 @@ mod manifest;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::layout::{memory_ivf_chunk_sequence, memory_ivf_entry, MemoryIvfEntry, SpacePaths};
+use crate::page_source::Extent;
 
 pub use chunks::{
     ChunkError, ChunkPointer, ChunkSegmentWriter, SealedChunk, CHUNK_FRAMING_BYTES,
     CHUNK_POINTER_BYTES,
 };
 pub use manifest::{
-    BindingField, IndexBinding, Manifest, ManifestDraft, ManifestError, MANIFEST_MAGIC,
+    BindingField, IndexBinding, Manifest, ManifestChain, ManifestDraft, ManifestError,
+    ManifestKind, MANIFEST_MAGIC,
 };
 
 /// A refused index operation.
@@ -61,8 +64,6 @@ pub enum VectorIndexError {
         #[source]
         source: ManifestError,
     },
-    #[error("manifest named {named} carries sequence {found}")]
-    ManifestSequence { named: u64, found: u64 },
     #[error("{} is not a name the disk vector index writes", path.display())]
     ForeignEntry { path: PathBuf },
     #[error("the published manifest names chunk segment {segment}, which is absent")]
@@ -75,6 +76,10 @@ pub enum VectorIndexError {
     ForeignManifest,
     #[error("manifest {offered} does not follow the published manifest {published}")]
     StaleSequence { published: u64, offered: u64 },
+    #[error("the current view must be rebased before another delta is published")]
+    RebaseDue,
+    #[error("delta names base {base}, but the published base is {expected:?}")]
+    ForeignBase { base: u64, expected: Option<u64> },
     #[error("manifest {sequence} is already published")]
     Conflict { sequence: u64 },
     #[error("chunk segment sequences are exhausted")]
@@ -92,12 +97,37 @@ enum PublishStep {
     Retired,
 }
 
+/// One manifest file and its complete read extent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRead {
+    sequence: u64,
+    path: PathBuf,
+    extent: Extent,
+}
+
+impl ManifestRead {
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> Extent {
+        self.extent
+    }
+}
+
 /// One generation's on-disk vector index, opened and validated.
 #[derive(Debug)]
 pub struct VectorIndexStore {
     paths: SpacePaths,
     binding: IndexBinding,
-    manifest: Option<Manifest>,
+    chain: Option<ManifestChain>,
     segments: HashMap<u64, File>,
     next_segment: u64,
 }
@@ -106,15 +136,14 @@ impl VectorIndexStore {
     /// Open the index under `paths` for `binding`, repairing what a crash left.
     ///
     /// Creates the index directories when absent. Staging manifests, manifests
-    /// older than the newest, segments the newest manifest does not name and
+    /// older than the current base, segments the effective view does not name and
     /// segment bytes past its last chunk are removed, and every change is
     /// synced before success. An index with no manifest opens empty.
     ///
     /// # Errors
-    /// A newest manifest that is damaged or bound elsewhere, a pointer whose
-    /// extent ends past its segment, a missing or foreign segment, or a name
-    /// the index never writes. The caller then discards the index and rebuilds
-    /// it.
+    /// A missing base, a damaged or foreign manifest in the chain, an invalid
+    /// published extent, a missing or foreign segment, or a name the index
+    /// never writes. The caller then discards the index and rebuilds it.
     pub fn open(paths: SpacePaths, binding: IndexBinding) -> Result<Self, VectorIndexError> {
         create_dir_durable(&paths.memory_ivf_chunks())?;
         let mut manifests = Vec::new();
@@ -131,18 +160,19 @@ impl VectorIndexStore {
                 }
             }
         }
-        let newest = manifests.iter().copied().max();
-        let manifest = newest
-            .map(|sequence| read_manifest(&paths, sequence, &binding))
-            .transpose()?;
-        for sequence in manifests
-            .into_iter()
-            .filter(|sequence| Some(*sequence) != newest)
-        {
-            remove_if_present(&paths.memory_ivf_manifest(sequence))?;
+        manifests.sort_unstable();
+        let chain = open_chain(&paths, &binding, &manifests)?;
+        if let Some(chain) = &chain {
+            let older = manifests.partition_point(|&sequence| sequence < chain.base().sequence());
+            for &sequence in manifests[..older].iter().rev() {
+                remove_if_present(&paths.memory_ivf_manifest(sequence))?;
+            }
         }
 
-        let published = manifest.as_ref().map(by_segment).unwrap_or_default();
+        let published = chain
+            .as_ref()
+            .map(|view| by_segment(view.chunks()))
+            .unwrap_or_default();
         let space = binding.identity().space();
         let mut segments = HashMap::new();
         let mut next_segment = 0_u64;
@@ -176,7 +206,7 @@ impl VectorIndexStore {
         Ok(Self {
             paths,
             binding,
-            manifest,
+            chain,
             segments,
             next_segment,
         })
@@ -194,10 +224,35 @@ impl VectorIndexStore {
         sync_directory(&paths.derived())
     }
 
-    /// The published manifest, or `None` for an index never published.
+    /// The published view, or `None` for an index never published.
     #[must_use]
-    pub const fn manifest(&self) -> Option<&Manifest> {
-        self.manifest.as_ref()
+    pub const fn chain(&self) -> Option<&ManifestChain> {
+        self.chain.as_ref()
+    }
+
+    /// The current base and deltas in sequence order, or an empty plan before
+    /// the first publication. Recall submits one
+    /// [`read_batch`](crate::page_source::PageSource::read_batch) per file in
+    /// one I/O round, polling all reads together, and hands the bytes to
+    /// [`ManifestChain::decode`] in one blocking step.
+    #[must_use]
+    pub fn load_plan(&self) -> Vec<ManifestRead> {
+        let Some(chain) = &self.chain else {
+            return Vec::new();
+        };
+        chain
+            .manifests()
+            .map(|manifest| {
+                let sequence = manifest.sequence();
+                let len =
+                    NonZeroUsize::new(manifest.as_bytes().len()).expect("manifest has a header");
+                ManifestRead {
+                    sequence,
+                    path: self.paths.memory_ivf_manifest(sequence),
+                    extent: Extent::new(0, len).expect("stored manifest length fits a file offset"),
+                }
+            })
+            .collect()
     }
 
     /// What this index is built from.
@@ -223,17 +278,16 @@ impl VectorIndexStore {
         Ok(writer)
     }
 
-    /// Publish `manifest` atomically, replacing the published one.
+    /// Publish a base or a delta atomically.
     ///
-    /// Every named segment's header and published length are checked and the
-    /// segment is synced first. On success the new manifest is the only one
-    /// published.
+    /// Every segment with added chunks is checked and synced first. A base
+    /// retires all older manifests. A delta keeps its base and earlier deltas.
     ///
     /// # Errors
     /// A manifest bound elsewhere, one whose sequence does not follow the
-    /// published one, a pointer whose extent ends past its segment, or an I/O
-    /// failure. After a failure the published manifest is the previous one or
-    /// the new one; the next [`Self::open`] says which.
+    /// published one, an invalid delta, an invalid published extent, or an I/O
+    /// failure. After a failure the published view is the previous one or the
+    /// new one; the next [`Self::open`] says which.
     pub fn publish(&mut self, manifest: Manifest) -> Result<(), VectorIndexError> {
         self.publish_with(manifest, |_| Ok(()))
     }
@@ -247,17 +301,11 @@ impl VectorIndexStore {
             return Err(VectorIndexError::ForeignManifest);
         }
         let sequence = manifest.sequence();
-        if let Some(published) = &self.manifest {
-            if sequence <= published.sequence() {
-                return Err(VectorIndexError::StaleSequence {
-                    published: published.sequence(),
-                    offered: sequence,
-                });
-            }
-        }
+        self.check_publish(&manifest)?;
+        let is_base = manifest.kind() == ManifestKind::Base;
         let space = self.binding.identity().space();
         let mut segments = HashMap::new();
-        for (segment, pointers) in by_segment(&manifest) {
+        for (segment, pointers) in by_segment(manifest.added()) {
             let file = match chunks::open_segment(&self.paths, space, segment, false) {
                 Err(ChunkError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                     return Err(VectorIndexError::MissingSegment { segment });
@@ -295,24 +343,80 @@ impl VectorIndexStore {
         reached(PublishStep::DirectorySynced)?;
 
         remove_if_present(&staging)?;
-        if let Some(previous) = &self.manifest {
-            remove_if_present(&self.paths.memory_ivf_manifest(previous.sequence()))?;
+        if is_base {
+            retire_manifests_before(&self.paths, sequence)?;
         }
         sync_directory(&self.paths.memory_ivf())?;
         reached(PublishStep::Retired)?;
-        self.manifest = Some(manifest);
-        self.segments = segments;
+        let chain = match &mut self.chain {
+            Some(chain) if !is_base => {
+                chain
+                    .apply(manifest)
+                    .expect("checked delta before publishing");
+                chain
+            }
+            slot => {
+                slot.insert(ManifestChain::new(manifest).expect("checked base before publishing"))
+            }
+        };
+        self.segments.retain(|segment, _| {
+            chain
+                .chunks()
+                .binary_search_by_key(segment, |pointer| pointer.segment())
+                .is_ok()
+        });
+        for (segment, file) in segments {
+            self.segments.entry(segment).or_insert(file);
+        }
         Ok(())
     }
 
-    /// The path of a segment named by the published manifest, for the shard
+    fn check_publish(&self, manifest: &Manifest) -> Result<(), VectorIndexError> {
+        match manifest.kind() {
+            ManifestKind::Base => {
+                if let Some(chain) = &self.chain {
+                    if manifest.sequence() <= chain.sequence() {
+                        return Err(VectorIndexError::StaleSequence {
+                            published: chain.sequence(),
+                            offered: manifest.sequence(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            ManifestKind::Delta { base } => {
+                let chain = self.chain.as_ref().ok_or(VectorIndexError::ForeignBase {
+                    base,
+                    expected: None,
+                })?;
+                match chain.next_kind() {
+                    ManifestKind::Base => return Err(VectorIndexError::RebaseDue),
+                    ManifestKind::Delta { base: expected } if base != expected => {
+                        return Err(VectorIndexError::ForeignBase {
+                            base,
+                            expected: Some(expected),
+                        });
+                    }
+                    ManifestKind::Delta { .. } => {}
+                }
+                chain
+                    .check_apply(manifest)
+                    .map_err(|source| VectorIndexError::Manifest {
+                        sequence: manifest.sequence(),
+                        source,
+                    })
+            }
+        }
+    }
+
+    /// The path of a segment named by the published view, for the shard
     /// reader to open as a [`PageFile`](crate::page_source::PageFile).
     ///
     /// Recall reads chunks only through [`ChunkPointer::extent`], a page
     /// source and [`ChunkPointer::accept`].
     ///
     /// # Errors
-    /// [`VectorIndexError::UnpublishedSegment`] if the manifest does not name
+    /// [`VectorIndexError::UnpublishedSegment`] if the view does not name
     /// the segment.
     pub fn segment_path(&self, segment: u64) -> Result<PathBuf, VectorIndexError> {
         if !self.segments.contains_key(&segment) {
@@ -327,7 +431,7 @@ impl VectorIndexStore {
         CompactionInput { store: self }
     }
 
-    /// Remove a chunk segment the published manifest no longer names.
+    /// Remove a chunk segment the published view no longer names.
     ///
     /// Returns whether a file was removed; the directory is synced either way.
     /// The caller retires a segment only after no reader holds a pointer into
@@ -366,13 +470,46 @@ impl CompactionInput<'_> {
     }
 }
 
-/// A manifest's pointers grouped by segment.
-fn by_segment(manifest: &Manifest) -> HashMap<u64, Vec<ChunkPointer>> {
+/// Chunk pointers grouped by segment.
+fn by_segment(chunks: &[ChunkPointer]) -> HashMap<u64, Vec<ChunkPointer>> {
     let mut groups: HashMap<u64, Vec<ChunkPointer>> = HashMap::new();
-    for pointer in manifest.chunks() {
+    for pointer in chunks {
         groups.entry(pointer.segment()).or_default().push(*pointer);
     }
     groups
+}
+
+fn open_chain(
+    paths: &SpacePaths,
+    binding: &IndexBinding,
+    sequences: &[u64],
+) -> Result<Option<ManifestChain>, VectorIndexError> {
+    let Some((&sequence, older)) = sequences.split_last() else {
+        return Ok(None);
+    };
+    let newest = read_manifest(paths, sequence, binding)?;
+    let ManifestKind::Delta { base } = newest.kind() else {
+        return start_chain(newest).map(Some);
+    };
+    let mut chain = start_chain(read_manifest(paths, base, binding)?)?;
+    let first_delta = older.partition_point(|&sequence| sequence <= base);
+    for &sequence in &older[first_delta..] {
+        apply_to_chain(&mut chain, read_manifest(paths, sequence, binding)?)?;
+    }
+    apply_to_chain(&mut chain, newest)?;
+    Ok(Some(chain))
+}
+
+fn start_chain(base: Manifest) -> Result<ManifestChain, VectorIndexError> {
+    let sequence = base.sequence();
+    ManifestChain::new(base).map_err(|source| VectorIndexError::Manifest { sequence, source })
+}
+
+fn apply_to_chain(chain: &mut ManifestChain, delta: Manifest) -> Result<(), VectorIndexError> {
+    let sequence = delta.sequence();
+    chain
+        .apply(delta)
+        .map_err(|source| VectorIndexError::Manifest { sequence, source })
 }
 
 fn read_manifest(
@@ -381,15 +518,24 @@ fn read_manifest(
     binding: &IndexBinding,
 ) -> Result<Manifest, VectorIndexError> {
     let bytes = fs::read(paths.memory_ivf_manifest(sequence))?;
-    let manifest = Manifest::decode(bytes, binding)
-        .map_err(|source| VectorIndexError::Manifest { sequence, source })?;
-    if manifest.sequence() != sequence {
-        return Err(VectorIndexError::ManifestSequence {
-            named: sequence,
-            found: manifest.sequence(),
-        });
+    manifest::decode_named(sequence, bytes, binding)
+        .map_err(|source| VectorIndexError::Manifest { sequence, source })
+}
+
+fn retire_manifests_before(paths: &SpacePaths, sequence: u64) -> io::Result<()> {
+    let mut older = Vec::new();
+    for entry in fs::read_dir(paths.memory_ivf())? {
+        if let MemoryIvfEntry::Manifest(found) = memory_ivf_entry(&entry?.file_name()) {
+            if found < sequence {
+                older.push(found);
+            }
+        }
     }
-    Ok(manifest)
+    older.sort_unstable();
+    for sequence in older.into_iter().rev() {
+        remove_if_present(&paths.memory_ivf_manifest(sequence))?;
+    }
+    Ok(())
 }
 
 fn remove_if_present(path: &Path) -> io::Result<bool> {
@@ -430,7 +576,7 @@ mod tests {
     use crate::namespace_catalog::NamespaceUuid;
     use crate::{GenerationFileIdentity, SpaceIdentity};
     use proptest::prelude::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::FileExt;
 
     struct Fixture {
@@ -465,9 +611,31 @@ mod tests {
         chunks: Vec<ChunkPointer>,
         payload: &[u8],
     ) -> Manifest {
-        ManifestDraft::new(sequence, binding, chunks)
+        ManifestDraft::base(sequence, binding, chunks)
             .unwrap()
             .finish(&[sequence as u8; FRAME_NONCE_BYTES], payload)
+            .unwrap()
+    }
+
+    fn delta(
+        sequence: u64,
+        base: u64,
+        binding: IndexBinding,
+        added: Vec<ChunkPointer>,
+        retired: Vec<ChunkPointer>,
+        payload: &[u8],
+    ) -> Manifest {
+        ManifestDraft::delta(sequence, base, binding, added, retired)
+            .unwrap()
+            .finish(&[sequence as u8; FRAME_NONCE_BYTES], payload)
+            .unwrap()
+    }
+
+    fn write_chunk(store: &mut VectorIndexStore, payload: &[u8]) -> ChunkPointer {
+        store
+            .chunk_writer()
+            .unwrap()
+            .append(&[1; FRAME_NONCE_BYTES], payload)
             .unwrap()
     }
 
@@ -513,7 +681,10 @@ mod tests {
         fs::write(&staging, &second.as_bytes()[..second.as_bytes().len() / 2]).unwrap();
 
         let reopened = fixture.open();
-        assert_eq!(reopened.manifest(), Some(&first));
+        assert_eq!(
+            reopened.chain().unwrap(),
+            &ManifestChain::new(first).unwrap()
+        );
         assert!(!staging.exists());
         assert_eq!(sealed_of(&reopened, chunk), b"codes");
     }
@@ -545,7 +716,7 @@ mod tests {
         drop((store, writer, orphan, torn));
 
         let reopened = fixture.open();
-        assert_eq!(reopened.manifest().unwrap().chunks(), &[published]);
+        assert_eq!(reopened.chain().unwrap().chunks(), &[published]);
         assert_eq!(
             fs::metadata(&segment).unwrap().len(),
             published.end().unwrap()
@@ -694,7 +865,7 @@ mod tests {
                 "{refused:?}"
             );
         }
-        assert!(fixture.open().manifest().is_some());
+        assert!(fixture.open().chain().is_some());
     }
 
     /// A model change also unbinds the index, and a refused index can be
@@ -715,7 +886,7 @@ mod tests {
         assert!(VectorIndexStore::open(fixture.paths.clone(), binding).is_err());
         VectorIndexStore::discard(&fixture.paths).unwrap();
         let empty = VectorIndexStore::open(fixture.paths.clone(), binding).unwrap();
-        assert!(empty.manifest().is_none());
+        assert!(empty.chain().is_none());
     }
 
     /// Publications are ordered: a manifest that does not follow the published
@@ -742,7 +913,10 @@ mod tests {
             Err(VectorIndexError::ForeignManifest)
         ));
         drop(store);
-        assert_eq!(fixture.open().manifest(), Some(&first));
+        assert_eq!(
+            fixture.open().chain().unwrap(),
+            &ManifestChain::new(first).unwrap()
+        );
     }
 
     /// A segment the published manifest names cannot be retired; one it no
@@ -763,13 +937,283 @@ mod tests {
         let mut new = store.chunk_writer().unwrap();
         let new_chunk = new.append(&[2; FRAME_NONCE_BYTES], b"new").unwrap();
         store
-            .publish(manifest(2, fixture.binding, vec![new_chunk], b"p"))
+            .publish(delta(
+                2,
+                1,
+                fixture.binding,
+                vec![new_chunk],
+                vec![old_chunk],
+                b"p",
+            ))
             .unwrap();
+        let path = fixture.paths.memory_ivf_chunk_segment(old.sequence());
+        assert!(path.exists());
         assert!(store.retire_segment(old.sequence()).unwrap());
-        assert!(!fixture
-            .paths
-            .memory_ivf_chunk_segment(old.sequence())
-            .exists());
+        assert!(!path.exists());
+        drop(store);
+        assert_eq!(fixture.open().chain().unwrap().chunks(), &[new_chunk]);
+    }
+
+    #[test]
+    fn a_manifest_delta_names_only_what_changed() {
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let a = write_chunk(&mut store, b"a");
+        let b = write_chunk(&mut store, b"b");
+        let c = write_chunk(&mut store, b"c");
+        let base = manifest(1, fixture.binding, vec![a, b], b"all lists");
+        store.publish(base.clone()).unwrap();
+        let payload = b"changed list";
+        let change = delta(2, 1, fixture.binding, vec![c], vec![a], payload);
+        store.publish(change.clone()).unwrap();
+
+        let stored = fs::read(fixture.paths.memory_ivf_manifest(2)).unwrap();
+        let read = Manifest::decode(stored, &fixture.binding).unwrap();
+        assert_eq!(read.added(), &[c]);
+        assert_eq!(read.retired(), &[a]);
+        let empty_base_bytes = manifest(1, fixture.binding, Vec::new(), b"")
+            .as_bytes()
+            .len();
+        assert_eq!(
+            read.as_bytes().len(),
+            empty_base_bytes + size_of::<u32>() + 2 * CHUNK_POINTER_BYTES + payload.len()
+        );
+        let published = store.chain().unwrap().clone();
+        assert_eq!(published.base(), &base);
+        assert_eq!(published.deltas(), &[change]);
+        assert_eq!(published.chunks(), &[b, c]);
+        drop(store);
+        let reopened = fixture.open();
+        assert_eq!(reopened.chain(), Some(&published));
+        assert!(!fixture.paths.memory_ivf_chunk_segment(a.segment()).exists());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn loading_reads_the_base_and_its_deltas_in_one_batch() {
+        use crate::page_source::{PageFile, PageSource};
+        use futures_lite::future::zip;
+
+        async fn read(file: &PageFile, plan: &ManifestRead) -> (u64, Vec<u8>) {
+            let pages = file.read_batch(&[plan.extent()]).await.unwrap();
+            assert_eq!(pages.len(), 1);
+            (plan.sequence(), pages[0].to_vec())
+        }
+
+        let fixture = fixture();
+        let mut store = fixture.open();
+        assert!(store.load_plan().is_empty());
+        let a = write_chunk(&mut store, b"a");
+        let b = write_chunk(&mut store, b"b");
+        let c = write_chunk(&mut store, b"c");
+        let d = write_chunk(&mut store, b"d");
+        store
+            .publish(manifest(1, fixture.binding, vec![a, b], b"lists"))
+            .unwrap();
+        store
+            .publish(delta(3, 1, fixture.binding, vec![c], vec![], b"c"))
+            .unwrap();
+        store
+            .publish(delta(5, 1, fixture.binding, vec![d], vec![a], b"d"))
+            .unwrap();
+        let plan = store.load_plan();
+        assert_eq!(
+            plan.iter().map(ManifestRead::sequence).collect::<Vec<_>>(),
+            [1, 3, 5]
+        );
+        for (read, manifest) in plan.iter().zip(store.chain().unwrap().manifests()) {
+            assert_eq!(
+                read.path(),
+                fixture.paths.memory_ivf_manifest(manifest.sequence())
+            );
+            assert_eq!(read.extent().offset(), 0);
+            assert_eq!(read.extent().len().get(), manifest.as_bytes().len());
+        }
+        let [base, first, second]: [ManifestRead; 3] = plan.try_into().unwrap();
+        let reads = glommio::LocalExecutorBuilder::default()
+            .name("vector-manifest-read-test")
+            .spawn(move || async move {
+                let (base_file, (first_file, second_file)) = zip(
+                    PageFile::open(base.path()),
+                    zip(PageFile::open(first.path()), PageFile::open(second.path())),
+                )
+                .await;
+                let (base_file, first_file, second_file) = (
+                    base_file.unwrap(),
+                    first_file.unwrap(),
+                    second_file.unwrap(),
+                );
+                let (base, (first, second)) = zip(
+                    read(&base_file, &base),
+                    zip(read(&first_file, &first), read(&second_file, &second)),
+                )
+                .await;
+                base_file.close().await.unwrap();
+                first_file.close().await.unwrap();
+                second_file.close().await.unwrap();
+                vec![second, base, first]
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let published = store.chain().unwrap().clone();
+        drop(store);
+        VectorIndexStore::discard(&fixture.paths).unwrap();
+        assert_eq!(
+            ManifestChain::decode(reads, &fixture.binding).unwrap(),
+            published
+        );
+    }
+
+    #[test]
+    fn a_crash_mid_delta_publish_leaves_the_previous_view() {
+        for step in CRASHES {
+            let fixture = fixture();
+            let mut store = fixture.open();
+            let a = write_chunk(&mut store, b"a");
+            let b = write_chunk(&mut store, b"b");
+            let c = write_chunk(&mut store, b"c");
+            let d = write_chunk(&mut store, b"d");
+            store
+                .publish(manifest(1, fixture.binding, vec![a, b], b"lists"))
+                .unwrap();
+            store
+                .publish(delta(2, 1, fixture.binding, vec![c], vec![], b"c"))
+                .unwrap();
+            let mut expected = store.chain().unwrap().clone();
+            let change = delta(3, 1, fixture.binding, vec![d], vec![a], b"d");
+            assert!(store.publish_with(change.clone(), crash_at(step)).is_err());
+            drop(store);
+            if matches!(
+                step,
+                PublishStep::Linked | PublishStep::DirectorySynced | PublishStep::Retired
+            ) {
+                expected.apply(change).unwrap();
+            }
+
+            let reopened = fixture.open();
+            assert_eq!(reopened.chain(), Some(&expected), "{step:?}");
+            for pointer in expected.chunks() {
+                let _ = sealed_of(&reopened, *pointer);
+            }
+            assert!(fixture.paths.memory_ivf_manifest(1).is_file());
+            assert!(!fixture.paths.memory_ivf_manifest_staging(3).exists());
+        }
+    }
+
+    #[test]
+    fn a_delta_past_the_rebase_point_is_refused() {
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let first = delta(2, 1, fixture.binding, vec![], vec![], b"first");
+        let second = delta(3, 1, fixture.binding, vec![], vec![], b"second");
+        let empty = manifest(1, fixture.binding, vec![], b"");
+        let base_len = first.as_bytes().len() + second.as_bytes().len();
+        let payload = vec![0; base_len - empty.as_bytes().len()];
+        store
+            .publish(manifest(1, fixture.binding, vec![], &payload))
+            .unwrap();
+        for change in [first, second] {
+            assert_eq!(
+                store.chain().unwrap().next_kind(),
+                ManifestKind::Delta { base: 1 }
+            );
+            store.publish(change).unwrap();
+        }
+        let chain = store.chain().unwrap();
+        assert_eq!(chain.delta_bytes(), chain.base_bytes());
+        assert_eq!(chain.next_kind(), ManifestKind::Base);
+        assert!(matches!(
+            store.publish(delta(4, 1, fixture.binding, vec![], vec![], b"next")),
+            Err(VectorIndexError::RebaseDue)
+        ));
+        assert!(!fixture.paths.memory_ivf_manifest_staging(4).exists());
+
+        let base = manifest(4, fixture.binding, vec![], b"rebased");
+        store.publish(base.clone()).unwrap();
+        assert_eq!(store.chain().unwrap(), &ManifestChain::new(base).unwrap());
+        let sequences: Vec<_> = fs::read_dir(fixture.paths.memory_ivf())
+            .unwrap()
+            .filter_map(
+                |entry| match memory_ivf_entry(&entry.unwrap().file_name()) {
+                    MemoryIvfEntry::Manifest(sequence) => Some(sequence),
+                    MemoryIvfEntry::Chunks => None,
+                    other => panic!("unexpected index entry: {other:?}"),
+                },
+            )
+            .collect();
+        assert_eq!(sequences, [4]);
+    }
+
+    #[test]
+    fn a_delta_for_another_base_is_refused() {
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let change = delta(3, 1, fixture.binding, vec![], vec![], b"change");
+        assert!(matches!(
+            store.publish(change.clone()),
+            Err(VectorIndexError::ForeignBase {
+                base: 1,
+                expected: None
+            })
+        ));
+        store
+            .publish(manifest(2, fixture.binding, vec![], b"base"))
+            .unwrap();
+        assert!(matches!(
+            store.publish(change),
+            Err(VectorIndexError::ForeignBase {
+                base: 1,
+                expected: Some(2)
+            })
+        ));
+        assert!(!fixture.paths.memory_ivf_manifest(3).exists());
+        assert!(!fixture.paths.memory_ivf_manifest_staging(3).exists());
+    }
+
+    #[test]
+    fn opening_requires_an_intact_base_and_only_its_own_deltas() {
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let base = manifest(2, fixture.binding, vec![], b"base");
+        store.publish(base.clone()).unwrap();
+        store
+            .publish(delta(5, 2, fixture.binding, vec![], vec![], b"delta"))
+            .unwrap();
+        drop(store);
+        let base_path = fixture.paths.memory_ivf_manifest(2);
+        fs::remove_file(&base_path).unwrap();
+        assert!(VectorIndexStore::open(fixture.paths.clone(), fixture.binding).is_err());
+        let mut damaged = base.as_bytes().to_vec();
+        damaged[0] ^= 1;
+        fs::write(&base_path, damaged).unwrap();
+        assert!(matches!(
+            VectorIndexStore::open(fixture.paths.clone(), fixture.binding),
+            Err(VectorIndexError::Manifest {
+                sequence: 2,
+                source: ManifestError::Checksum,
+            })
+        ));
+        fs::write(&base_path, base.as_bytes()).unwrap();
+
+        let intervening = fixture.paths.memory_ivf_manifest(3);
+        for wrong in [
+            manifest(3, fixture.binding, vec![], b"unrelated base"),
+            delta(3, 1, fixture.binding, vec![], vec![], b"unrelated delta"),
+        ] {
+            fs::write(&intervening, wrong.as_bytes()).unwrap();
+            assert!(matches!(
+                VectorIndexStore::open(fixture.paths.clone(), fixture.binding),
+                Err(VectorIndexError::Manifest {
+                    sequence: 3,
+                    source: ManifestError::ForeignBase { expected: 2, .. },
+                })
+            ));
+            assert!(intervening.is_file());
+        }
+        fs::remove_file(intervening).unwrap();
+        assert_eq!(fixture.open().chain().unwrap().sequence(), 5);
     }
 
     /// Every point at which a publication can be interrupted, in order. The
@@ -789,6 +1233,46 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_chain_holds_exactly_the_chunks_its_manifests_added_and_did_not_retire(
+            changes in prop::collection::vec((any::<bool>(), any::<prop::sample::Index>()), 1..16),
+        ) {
+            let fixture = fixture();
+            let mut store = fixture.open();
+            let mut model = BTreeSet::new();
+            let mut writer = store.chunk_writer().unwrap();
+            store.publish(manifest(1, fixture.binding, vec![], b"empty")).unwrap();
+            for (index, (add, choice)) in changes.into_iter().enumerate() {
+                let sequence = index as u64 + 2;
+                let (added, retired) = if add || model.is_empty() {
+                    let pointer = writer.append(&[sequence as u8; FRAME_NONCE_BYTES], b"chunk").unwrap();
+                    model.insert(pointer);
+                    (vec![pointer], vec![])
+                } else {
+                    let pointer = *model.iter().nth(choice.index(model.len())).unwrap();
+                    model.remove(&pointer);
+                    (vec![], vec![pointer])
+                };
+                let publication = match store.chain().unwrap().next_kind() {
+                    ManifestKind::Base => {
+                        manifest(sequence, fixture.binding, model.iter().rev().copied().collect(), b"base")
+                    }
+                    ManifestKind::Delta { base } => {
+                        delta(sequence, base, fixture.binding, added, retired, b"delta")
+                    }
+                };
+                store.publish(publication).unwrap();
+                let expected: Vec<_> = model.iter().copied().collect();
+                prop_assert_eq!(store.chain().unwrap().chunks(), &expected);
+            }
+            let published = store.chain().unwrap().clone();
+            drop((store, writer));
+            let reopened = fixture.open();
+            prop_assert_eq!(reopened.chain(), Some(&published));
+            let expected: Vec<_> = model.into_iter().collect();
+            prop_assert_eq!(reopened.chain().unwrap().chunks(), &expected);
+        }
+
         /// Whatever chunks two publications name, a crash at any point of the
         /// second leaves exactly the first or exactly the second published,
         /// and every chunk the survivor names reads back as written.
@@ -850,8 +1334,8 @@ mod tests {
             drop((store, writer));
 
             let reopened = fixture.open();
-            let expected = if survives_new { &second } else { &first };
-            prop_assert_eq!(reopened.manifest(), Some(expected));
+            let expected = ManifestChain::new(if survives_new { second } else { first }).unwrap();
+            prop_assert_eq!(reopened.chain(), Some(&expected));
             for pointer in expected.chunks() {
                 prop_assert_eq!(&sealed_of(&reopened, *pointer), &written[pointer]);
             }
