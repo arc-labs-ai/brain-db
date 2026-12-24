@@ -4039,7 +4039,7 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
 }
 
 #[test]
-fn exact_recall_refuses_budget_overflows() {
+fn exact_recall_scans_every_row_at_any_space_size_and_refuses_response_edge_overflows() {
     let fixture = Fixture::new();
     let vector = recall_unit_vector();
     let semantic = RecallFixtureQuery {
@@ -4057,30 +4057,13 @@ fn exact_recall_refuses_budget_overflows() {
         let resident = fixture.open(&published);
         let operation_write = resident.try_write(identity).unwrap();
         let operation = operation_write.resident();
-        let no_keys = |_| panic!("row budget or model exclusion must precede key lookup");
-        if rows == 4096 {
-            let (hits, metrics) = semantic
-                .execute(operation, &semantic.plan(identity), |_| true, no_keys)
-                .unwrap()
-                .into_parts();
-            assert!(hits.is_empty());
-            assert_eq!(metrics.unwrap().semantic().unwrap().rows_visited(), 4096);
-        } else {
-            let plan = semantic.plan(identity);
-            for trace in [false, true] {
-                assert_records_refusal(
-                    operation.execute_exact_recall(
-                        &plan,
-                        QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
-                        semantic.inputs(),
-                        |_| true,
-                        no_keys,
-                        trace,
-                    ),
-                    |error| assert_recall_budget(error, "row", 4096),
-                );
-            }
-        }
+        let no_keys = |_| panic!("model exclusion must precede key lookup");
+        let (hits, metrics) = semantic
+            .execute(operation, &semantic.plan(identity), |_| true, no_keys)
+            .unwrap()
+            .into_parts();
+        assert!(hits.is_empty());
+        assert_eq!(metrics.unwrap().semantic().unwrap().rows_visited(), rows);
     }
 
     let anchor = recall_id(1);
@@ -5096,9 +5079,10 @@ fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
     assert_eq!(counts, vec![(2, 0, 3), (2, 0, 3)]);
 }
 
-/// The semantic row cap and the anchor text allowance precede payload access.
+/// The cue model's exclusion and the anchor text allowance precede payload access, at any
+/// row count.
 #[test]
-fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
+fn generation_search_checks_model_and_text_budgets_before_payload_keys() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let rows: Vec<_> = (1..=4097)
@@ -5115,13 +5099,17 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
         limit: 1,
         ..RecallFixtureQuery::lexical("")
     };
-    assert_recall_refusal(
-        operation_write.resident(),
-        identity,
-        query,
-        |_| panic!("row budget must precede payload keys"),
-        |error| assert_recall_budget(error, "row", 4096),
-    );
+    let (hits, metrics) = query
+        .execute(
+            operation_write.resident(),
+            &query.plan(identity),
+            |_| true,
+            |_| panic!("rows of another model must not open payload keys"),
+        )
+        .unwrap()
+        .into_parts();
+    assert!(hits.is_empty());
+    assert_eq!(metrics.unwrap().semantic().unwrap().rows_visited(), 4097);
 
     const TEXT_CAP: u32 = 8 * 1024 * 1024;
     let published = fixture.publish(4);

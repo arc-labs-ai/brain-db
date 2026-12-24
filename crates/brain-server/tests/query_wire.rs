@@ -195,6 +195,26 @@ fn text_only_query(text: &str) -> QueryRequest {
     }
 }
 
+/// A plan's text with the values of `fields` masked. The time a request has left and
+/// the shard's measured costs move between two plans of the same query; the plan's
+/// operators, paths and budgets do not.
+fn plan_shape(plan: &str, fields: &[&str]) -> String {
+    plan.lines()
+        .map(|line| {
+            line.split(' ')
+                .map(
+                    |token| match fields.iter().find(|field| token.starts_with(**field)) {
+                        Some(field) => format!("{field}*"),
+                        None => token.to_owned(),
+                    },
+                )
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn explain(query: QueryRequest, act_as: Option<ActAs>) -> RequestBody {
     RequestBody::QueryExplain(QueryExplainRequest { query, act_as })
 }
@@ -421,7 +441,14 @@ async fn query_explain_returns_plan_text_without_execution() {
             first_changes = snapshot_file_changes(root, &mut snapshot);
         }
     }
-    assert_eq!(explained[0], explained[1], "EXPLAIN is a pure read");
+    // EXPLAIN records no cost and changes nothing: two plans differ only in the time left.
+    let [first, second] = [&explained[0], &explained[1]].map(|response| {
+        (
+            plan_shape(&response.plan_text, &["share_us="]),
+            response.estimated_cost_ms,
+        )
+    });
+    assert_eq!(first, second, "EXPLAIN is a pure read");
     let response = explained.pop().expect("explained plan");
     let plan = response.plan_text;
     for expected in [
@@ -654,7 +681,7 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         };
         assert!(rows.is_final);
         outcomes.push((
-            plan.plan_text,
+            plan_shape(&plan.plan_text, &["share_us=", "estimate_us=", "cost="]),
             rows.memories
                 .iter()
                 .map(|row| row.memory_id)
