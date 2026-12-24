@@ -178,7 +178,7 @@ A key is also bound to the `base_url` it was first used with, recorded as the ho
 
 ### 17. Precision
 
-The engine stores `f32` and nothing else. The arena slot, `memory_vectors`, the HNSW graph and the `ENCODE_VECTOR_DIRECT` wire contract are all four-byte lanes, and a row arrives as four-byte lanes (§2).
+The engine stores `f32` vectors and nothing else. The sealed rows of a space's vector frames ([08.03 §7a](../08_storage/03_write_path.md)), the RAM ANN's nodes and the `ENCODE_VECTOR_DIRECT` wire contract are all four-byte lanes, and a row arrives as four-byte lanes (§2). The arena slot holds no vector. The disk index's 1-bit RaBitQ codes are derived from those rows and only select candidates; every returned score is computed from the full `f32` row ([09.07 §3](../09_indexing/07_hnsw_pq.md)).
 
 What precision the model ran at is the endpoint's, invisible here, and deliberately not part of the fingerprint: §14 is why.
 

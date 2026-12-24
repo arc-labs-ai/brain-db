@@ -62,7 +62,18 @@ with a lower watermark remains valid, but recovery must replay that tail.
 
 Metadata needs no separate sync step: redb flushes on commit, so every write that the watermark counts is already durable in the metadata file.
 
-The HNSW index is in-memory and is not dumped as part of this sequence — the `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair carries no index step at all. The dump happens after `CHECKPOINT_END`, as part of the same snapshot bundle; see [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md).
+The `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair carries no index step at all:
+
+- **Exact-space indexes** take no part in a checkpoint or a snapshot bundle.
+  The RAM ANN is never persisted. The disk IVF publishes its own manifests
+  (write chunks and fsync, write the manifest and fsync, no-replace rename,
+  fsync the directory) at build completion, after each compaction or split,
+  and when its list tails reach `CHUNK × nlist` bytes
+  ([09.06 §6](../09_indexing/06_persistence.md)). Its recovery reads its own
+  manifest and watermark, not the checkpoint's.
+- **The shard-level memory HNSW** over the namespace store is dumped after
+  `CHECKPOINT_END`, as part of the same snapshot bundle
+  ([09.03 §5](../09_indexing/03_hnsw_lifecycle.md)).
 
 ## 3a. Checkpoints do not pause writes
 
@@ -71,6 +82,8 @@ There is no drain and no write stall. The shard keeps accepting and committing w
 The watermark is what makes a drain unnecessary. A write whose records are in the WAL but whose redb commit has not run sits strictly above the published frontier, so step 3 does not claim it and recovery replays it. A write that commits concurrently with the checkpoint either lands below the clamp (and is claimed, correctly, because it committed) or above it (and is replayed). Both outcomes are consistent with the WAL bundled alongside.
 
 A drain would buy nothing the watermark does not already guarantee, and would cost a stall on every checkpoint.
+
+Vector indexes add no pause either. A disk IVF manifest publish and a checkpoint never wait on each other: the manifest's watermark names the vector placement it covers, and recovery rebuilds codes past it from the frames. A memory-vector record that commits during a checkpoint is in the frames before its pointer commits ([08.03 §7](03_write_path.md)), so whichever side of the clamp it lands on, its vector is recoverable.
 
 If step 2 fails, `CHECKPOINT_END` is not written. The next recovery sees a `CHECKPOINT_BEGIN` with no matching `END` and ignores it; the previous checkpoint stays the recovery target.
 
@@ -293,9 +306,9 @@ For shards with many memories (10M+), the per-checkpoint work scales:
 - Arena msync: proportional to the number of dirty pages. Most pages aren't dirty between checkpoints (only pages of recently-modified slots), so this is bounded.
 - The two WAL appends and the watermark read: constant.
 
-The checkpoint sequence does not scale with memory count. Index persistence does — a graph snapshot for 10M memories is ~30-60 seconds — but it falls outside the `CHECKPOINT_BEGIN`/`CHECKPOINT_END` pair, running after `CHECKPOINT_END` as part of the same snapshot bundle ([09.06](../09_indexing/06_persistence.md)).
+The checkpoint sequence does not scale with memory count, and neither does any exact-space index's part in it, which is none (§3). A large space's disk IVF publishes manifests on its own schedule; each publish writes the chunks sealed since the last one plus a manifest of centroids and list directory (about 2 B per memory), not the whole index ([09.06 §6](../09_indexing/06_persistence.md)).
 
-Operators of large shards may schedule index snapshots during low-traffic windows, or accept the full-rebuild fallback and its longer recovery time.
+The shard-level memory HNSW's graph dump does scale — a graph snapshot for 10M memories is ~30-60 seconds — and runs after `CHECKPOINT_END` as part of the same snapshot bundle ([09.03 §5](../09_indexing/03_hnsw_lifecycle.md)).
 
 ## 14. The reverse: very small shards
 

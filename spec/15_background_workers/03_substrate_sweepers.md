@@ -272,11 +272,15 @@ It does NOT remove:
 
 These dangling references are cleaned up by the edge scrub worker (see [`04_misc_workers.md`](04_misc_workers.md)).
 
-### 24. The HNSW reference
+### 24. The vector index reference
 
-**Reclamation does not touch the HNSW.** The memory's node was tombstoned when the FORGET committed — the writer's `Tombstone(Memory)` side effect — so the semantic lane already excludes it through the tombstone bitmap and pending overlay. Nothing a search returns depends on reclamation having run.
+**Reclamation does not touch any vector index.** The memory left every vector path when the FORGET committed:
 
-The tombstoned node itself is dropped from the graph at the next HNSW maintenance rebuild, which simply omits the tombstoned memories from the new generation ([`02_memory_maintenance.md`](02_memory_maintenance.md) §39).
+- every candidate of every path is re-read from the query's records snapshot, which refuses a forgotten row;
+- an exact space's RAM ANN tombstoned the memory's node, and its disk IVF raised the list's dead count ([09.06 §5](../09_indexing/06_persistence.md));
+- the shard-level HNSW over the namespace store tombstoned the node through the writer's `Tombstone(Memory)` side effect.
+
+Nothing a search returns depends on reclamation having run. Bytes come back later and elsewhere: a RAM ANN drops its tombstoned nodes when it is dropped and rebuilt, a disk IVF list is rewritten by compaction once its dead bytes reach its live bytes, and the shard-level HNSW omits tombstoned memories at its next maintenance rebuild ([`02_memory_maintenance.md`](02_memory_maintenance.md) §39).
 
 ### 25. Batch reclamation
 

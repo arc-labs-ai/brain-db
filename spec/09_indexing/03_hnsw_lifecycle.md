@@ -1,10 +1,33 @@
 # 09.03 HNSW Lifecycle
 
-Persistence and maintenance. The HNSW index is derived state; this file specifies how it is rebuilt on startup, optionally snapshotted for fast restart, and maintained against degradation over time.
+Persistence and maintenance. Every vector index is derived state. The first part states the lifecycle of an exact space's tiers; the rest specifies how the shard-level memory HNSW over the namespace store is rebuilt on startup, snapshotted for fast restart, and maintained.
 
-## Persistence
+## The tiers of an exact space
 
-The HNSW index is never a primary on-disk structure. A graph dump is written on every snapshot cycle and loaded at startup when it verifies, and the rebuild from durable state is always there underneath it. This section specifies both paths and how a restart chooses between them.
+| Event | Exact scan | RAM ANN | Disk IVF |
+|---|---|---|---|
+| Generation becomes resident | nothing to load | `Absent` | `Loading` once planned: the first recall that plans it reads the manifest |
+| Scan dearer than a probe, by more than noise or past its share | runs (`exact` or `exact-bounded`) and sets `ann_wanted` | built in background steps when the rows fit the vector budget | built in background steps when they can never fit, or the budget refuses the RAM ANN |
+| Vector record commits | reads it from the committed pointers | admits the vectors | appends codes to the list tails |
+| Forget, supersede, reclaim | the re-read refuses the row | tombstones the node | raises the list's dead count; compaction at `dead_bytes ≥ live_bytes` |
+| Subject erased | the key is gone; rows fail to open | dropped to `Absent` | chunks under the key fail to open; the domain's cached chunks are dropped |
+| Budget pressure | none | evicted coldest first, else `OverBudget` (retryable) | cached chunks evicted by the budget's CLOCK; the index stays on disk |
+| Restart | nothing to recover | `Absent`, rebuilt on demand | manifest loaded lazily; tail rebuilt from placements past its watermark |
+
+[`06_persistence.md`](06_persistence.md) specifies the disk layout, publish
+protocol, crash recovery and the shared budget; [`02_hnsw_operations.md`](02_hnsw_operations.md)
+R1–R4 specify the RAM ANN's build, admit, probe and retire. Builds, compaction
+and splits run on the shard's build seat; a build step is sized so a
+foreground recall waits at most one step. While a structure is not ready the
+planner serves the space from the paths that are
+([`00_purpose.md §3`](00_purpose.md)), so no build or rebuild blocks a recall.
+
+No exact-space index takes part in a snapshot bundle or a checkpoint
+([08.05 §3](../08_storage/05_checkpointing.md)).
+
+## Persistence of the shard-level memory HNSW
+
+The shard-level HNSW index is never a primary on-disk structure. A graph dump is written on every snapshot cycle and loaded at startup when it verifies, and the rebuild from durable state is always there underneath it. This section specifies both paths and how a restart chooses between them.
 
 ### 1. Why no primary persistence
 
@@ -182,11 +205,11 @@ For large shards where rebuild takes a meaningful fraction of a minute, a "warm"
 
 This is not implemented, and it is not planned. The shard is not registered as serving until its boot rebuild or snapshot load completes; a query routed to a shard that is not there answers `ShardUnavailable`.
 
-Partial-readiness — accepting queries against a half-built index with a "best effort" recall caveat — is a design goal at most. Nothing in the engine can express a degraded-recall answer.
+The shard-level HNSW has no partial readiness. Exact spaces never wait on an index: the planner serves them from the paths that are ready and marks an approximate or partial read on the recall frame (`SemanticApproximate`, `SemanticPartial`; [`00_purpose.md §4`](00_purpose.md)).
 
-## Maintenance
+## Maintenance of the shard-level memory HNSW
 
-The HNSW index degrades over time as memories are added and removed. The maintenance worker monitors quality and rebuilds when needed.
+The shard-level HNSW index degrades over time as memories are added and removed. The maintenance worker monitors quality and rebuilds when needed.
 
 ### 12. Why maintenance
 

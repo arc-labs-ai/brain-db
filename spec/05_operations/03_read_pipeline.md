@@ -388,13 +388,17 @@ stored vector. It excludes the seed, inactive and superseded rows, erased
 subjects, different model fingerprints and peers without a readable vector.
 `same_speaker` compares normalized speaker keys, including absent-to-absent.
 `limit` defaults to 10 and accepts 1–100. `min_score` defaults to 0 and
-accepts 0–1. The exact scan visits at most 4096 rows. The response contains
+accepts 0–1. MEMORY_SIMILAR always runs the exact scan; it never reads a
+vector index. The scan visits at most `[memory] list_visit_budget` rows
+(default 4096), the budget MEMORY_LIST uses, counting rows excluded before
+scoring. The response contains
 the ranked prefix that fits in the response frame. At the first ranked peer
 that exceeds the remaining frame budget, the response ends the prefix.
 `incomplete` is true when the row budget leaves rows unvisited or the frame
 budget omits ranked peers.
 ([Peer eligibility](../../crates/brain-ops/src/handlers/memory_similar.rs#L98),
-[exact vector scan](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L3313).)
+[exact vector scan](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L4805),
+[row budget](../../crates/brain-server/src/shard/space_operations/reads.rs#L524).)
 
 ### MEMORY_SPEAKERS
 

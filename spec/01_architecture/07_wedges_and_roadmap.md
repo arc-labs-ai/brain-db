@@ -146,17 +146,15 @@ The patterns below are the ones with the clearest fit. The design wedges above c
 
 ---
 
-## IVF + Product Quantization on top of HNSW
+## On-disk vector index: IVF + RaBitQ
 
-**Status: not shipped.** HNSW + PQ is *specified* in [`spec/09_indexing/07_hnsw_pq.md`](../09_indexing/07_hnsw_pq.md) and the quantizer, codebook and distance kernels exist in `brain-index`, but no shard wires them and no configuration key turns them on. Nothing in a running deployment is quantized. Pure IVF (no graph) is not specified at all.
+**Status: specified, partly built.** The disk tier is specified in [`spec/09_indexing/06_persistence.md`](../09_indexing/06_persistence.md) and [`07_hnsw_pq.md`](../09_indexing/07_hnsw_pq.md). The RaBitQ codec, the IVF list values (centroid training, nearest-centroid filing, splits with local reassignment), the sealed chunk store with its atomically published manifest, and the batched page reads exist in `brain-index` and `brain-storage`. The per-row sealed vector frame, the build job, the probe, the planner's `ivf` path and its trace fields are not built, so no recall reads the disk tier yet. Product quantization is not part of Brain.
 
-**Pattern.** Pure HNSW is RAM-heavy at billion-vector scale because the index references every full-precision vector. IVF (inverted-file index) partitions the vector space; PQ (product quantization) compresses each vector to ~8-16 bytes. Memory drops roughly 10× with modest recall loss. Pinecone uses this combination at scale.
+**Pattern.** A space whose RAM ANN can never fit the shard's vector budget keeps its index on disk: IVF posting lists of 1-bit RaBitQ codes (152 B per memory) in chunks sealed under each subject's key, resident centroids and list directory (about 2 B per memory), and an exact rerank from each candidate's sealed full vector. A probe costs two batched I/O rounds: the planned lists, then the rerank rows. RaBitQ needs no trained codebook, so codes do not drift as the space grows, and its error bound picks the rerank set. SPANN, SPFresh, LanceDB `IVF_RQ` and Milvus `IVF_RABITQ` use this shape.
 
-**What it enables.** Brain at billion-vector scale without provisioning 1.5 TB of vector RAM. Today's HNSW loads every 384-d vector at full precision (~1.5 KB per vector); at 1M memories that's 1.5 GB, at 1B it's 1.5 TB.
+**What it enables.** Recall over spaces of a million memories and more, where the RAM ANN would need about 4.6 GB per 1M rows. Subject erasure stays a key destruction, because no chunk mixes key domains.
 
-**Why this increment first.** HNSW+PQ would compress the graph payload while keeping full-precision vectors available for re-rank. That is the lower-risk shape: the §09 search interface is unchanged and the two-tier `MainEpoch` model stays intact. Turning it on means wiring it into shard spawn, giving it a configuration key, and gating the recall trade-off in the §19 acceptance suite — none of which exists yet.
-
-**Larger still.** Pure IVF (no HNSW graph) would replace traversal with coarse-cell scan + `nprobe`. HNSW+PQ would resolve the immediate memory pressure at Brain's target scale and below without that change.
+**Path.** The remaining shards of the disk-tier program: per-row sealed frames, the generation's `DiskIvf` with its background build, compaction and splits, the planner's `ivf` path with its measured costs, and the trace and wire fields. A navigation graph over centroids, for spaces beyond about 10M rows, is not specified.
 
 ---
 
@@ -188,7 +186,8 @@ The patterns below are the ones with the clearest fit. The design wedges above c
 
 - Weaviate multi-tenancy architecture — <https://weaviate.io/blog/weaviate-multi-tenancy-architecture-explained>
 - Pinecone serverless architecture — <https://www.pinecone.io/blog/serverless-architecture/>
-- Pinecone IVF + PQ explainer — <https://www.pinecone.io/learn/vector-database/>
+- RaBitQ (Gao & Long) — <https://arxiv.org/abs/2405.12497>
+- SPANN — <https://arxiv.org/abs/2111.08566>
 - CockroachDB design.md — <https://github.com/cockroachdb/cockroach/blob/master/docs/design.md>
 - FoundationDB architecture — <https://apple.github.io/foundationdb/architecture.html>
 

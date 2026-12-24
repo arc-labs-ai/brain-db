@@ -578,9 +578,13 @@ This contrasts with traditional GC pauses in some systems. Brain doesn't have GC
 
 ## 17. Publication is not on the read path
 
-Publication folds the writer's pending entries into the published main graph. It is **not** what makes a write visible: a search merges the pending buffer with the published main, so a freshly-inserted vector is found before any publication happens.
+No index publication decides whether a write is visible.
 
-That is why there is no read-after-write wait and no `consistency` request parameter. Publication is a structure-and-cost concern — it keeps the brute-forced pending set small and the main graph current — and a reader never has to know its cadence.
+**Exact spaces.** A memory enters the semantic lane when its memory-vector record commits: the vector is appended to the space's frames and fsynced, then its pointer commits in redb ([08.03 §7](../08_storage/03_write_path.md)). The exact scan reads the committed pointers of the query's records snapshot. The derived indexes catch up after that commit, with no WAL record and no pending buffer of their own: a building or ready RAM ANN admits the vectors, and a ready disk IVF appends their codes to its list tails, which a probe scores alongside the sealed chunks ([09.06 §5](../09_indexing/06_persistence.md)). An index that has not caught up can only miss a row: every candidate is re-read from the query's snapshot and scored exactly, so no index returns a row the snapshot does not hold. A recall served by an index is marked `SemanticApproximate` ([09.00 §4](../09_indexing/00_purpose.md)).
+
+**The shard-level HNSW.** Over the namespace store, publication folds the writer's pending entries into the published main graph. A search merges the pending buffer with the published main, so a freshly-inserted vector is found before any publication happens.
+
+Neither needs a read-after-write wait or a `consistency` request parameter. A caller that needs every lane of a fresh write waits for the space's settled watermark to pass the write's LSN ([08.03 §9](../08_storage/03_write_path.md)).
 
 ## 18. The publication LSN
 

@@ -1,6 +1,36 @@
 # 09.02 HNSW Operations
 
-Insertion, search, and deletion. The three operations the index supports and how each works.
+Insertion, search, and deletion. The first part specifies them on the RAM ANN of an exact space generation; the rest specifies the shard-level memory HNSW over the namespace store.
+
+## The RAM ANN of an exact space
+
+`MemoryAnn` (`brain-planner` `executor/resident_space_vectors/memory_ann.rs`) holds one `hnsw_rs` graph per resident generation, with the memory parameters of [`01_hnsw_basics.md §15`](01_hnsw_basics.md). Its states are `Absent → Wanted → Building → Ready`, plus `OverBudget`; `Wanted` reads as `Building` to the planner.
+
+### R1. Build
+
+A plan that wants an index (`ann_wanted`) moves it from `Absent` to `Wanted`. After the recall, one builder per generation moves it to `Building` and runs as a background job: each step reads the next `WARM_ROWS_PER_STEP` rows after its cursor over `MEMORIES_TABLE` from one vector snapshot and inserts the active rows that have a usable vector. Inserts take the graph's write lock outside the slot lock, so the generation's frame reader stays free for recalls while the graph grows. The last step leaves the index `Ready`. One INFO line per build reports `nodes`, `build_ms` and the outcome.
+
+### R2. Insert
+
+There is no insert on the ENCODE path: ENCODE acknowledges before its embedding ([08.03 §1](../08_storage/03_write_path.md)). After a memory-vector record commits, the lane admits the batch's vectors into a `Building` or `Ready` index (`MemoryAnn::admit`), skipping ids it already holds. A row the build cursor passed before its vector committed is covered this way. Until it is admitted a committed row can only be missed.
+
+Every node reserves `ann_bytes_per_node` of the shard's vector budget ([`00_purpose.md §6`](00_purpose.md)). A refused reservation first evicts finished indexes of the shard last probed before the refused index began, least recently probed first; when nothing colder remains, the index moves to `OverBudget` and drops its graph and every byte it reserved.
+
+### R3. Probe
+
+A probe returns the ids of up to `ef` nodes nearest the query, nearest first; tombstoned nodes are never returned. The plan sets `ef = ⌈max(limit, ef_search) × nodes ÷ live⌉`, clamped to the node count, so tombstones are paid for by a wider beam; a beam wider than `ef_search_max` is never planned, and the exact scan runs instead.
+
+**The probe never vouches for a row.** Each returned id is re-read from the query's `MEMORIES_TABLE` snapshot (liveness, `admits_row`, model fingerprint, the caller's predicate) and scored from its sealed vector with its subject's key, through the same row routine the exact scan uses. A forgotten, tombstoned, erased or not-yet-visible memory never surfaces. A read with a row predicate, or for a memory state other than current, never probes.
+
+The executor runs a probe only when the plan says `ann` and the pin it planned against holds a graph; the plan and the execution see one pin.
+
+### R4. Retire and invalidate
+
+A retired memory (FORGET, supersession, reclamation) is tombstoned in the index; while the index builds, its id is withheld so no build step inserts it. An invalidation (a restore or a subject erasure) drops the index to `Absent`, so no plaintext of an erased subject stays resident; the next material scan asks for it again. There is no rebuild worker and no tombstone-ratio trigger: a heavily tombstoned index widens its planned beam (R3) until the beam exceeds `ef_search_max`, after which the scan runs.
+
+## The shard-level memory HNSW
+
+The sections below specify the namespace store's per-shard memory HNSW (`SharedHnsw`). No exact-space read or write reaches it.
 
 ## Insertion
 
@@ -12,7 +42,7 @@ The procedure for inserting a memory's vector into the HNSW index.
 fn insert(
     writer: &mut Writer,
     memory_id: MemoryId,
-    vector: &[f32; 384],
+    vector: &[f32; VECTOR_DIM],
 ) -> Result<(), HnswError> {
     // Appends to the pending buffer, keeping the full-precision
     // vector. Re-inserting an id overwrites its buffered vector and
@@ -212,11 +242,11 @@ The greedy walk through upper layers is fast (O(log N) hops); the beam search at
 
 ### 17. Distance computation
 
-For 384-dim normalized vectors, the distance between query q and node v is:
+For normalized vectors of `VECTOR_DIM` lanes, the distance between query q and node v is:
 
 ```
 distance = 1 - dot_product(q, v)
-        = 1 - sum(q[i] * v[i] for i in 0..384)
+        = 1 - sum(q[i] * v[i] for i in 0..VECTOR_DIM)
 ```
 
 The dot product uses SIMD (AVX2 on x86, NEON on ARM):
@@ -284,7 +314,7 @@ For agent queries, scores below ~0.3 are typically too dissimilar to be useful. 
 
 ### 24. The single-space exact-scan lane
 
-Brain has a brute-force lane, and its gate is **the queried space's size, not the index's**. The shared HNSW is per shard and holds every tenant on it; a sparse tenant on a crowded shard is exactly the case a filtered graph walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
+The namespace store's retriever has a brute-force lane, and its gate is **the queried space's size, not the index's**. The shared HNSW is per shard and holds every tenant on it; a sparse tenant on a crowded shard is exactly the case a filtered graph walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
 
 So when a query names exactly one space and the shard's read path is active, the retriever reads that space's live `memory_count` from the `spaces` registry and, if it is at most `SPACE_BRUTEFORCE_MAX = 20_000`, scans only that space:
 
@@ -295,7 +325,7 @@ So when a query names exactly one space and the shard's read path is active, the
 
 Recall on this lane is 1.0 by construction. It falls through to the shared HNSW when the registry row is absent, the count is above the cap, or candidates existed but none resolved to a vector — the last case guarding against a degraded empty answer when the vector store is momentarily behind the timeline index.
 
-The threshold is a compiled constant. There is no config key for it, and per-space HNSW for large spaces is not implemented.
+The threshold is a compiled constant with no config key. Exact spaces have no such threshold: their planner chooses among the exact scan, the RAM ANN and the disk IVF by measured cost ([`00_purpose.md §3`](00_purpose.md)).
 
 ### 25. Search caching
 
@@ -309,7 +339,9 @@ The cue cache (in the embedding layer, [07.03 Caching](../07_embedding/03_cachin
 
 ### 26. There is no "search before commit" race in the index
 
-The HNSW insert happens **before** the client sees the ack, and before the metadata commit. By the time an ENCODE returns, the vector is in the pending buffer and the next search merges it (§09.04 §6). There is no window in which a successful encode is absent from the index, and no client-side retry to perform.
+For a namespace-store write, the HNSW insert happens **before** the client sees the ack. By the time the write returns, the vector is in the pending buffer and the next search merges it (§09.04 §6).
+
+An exact-space ENCODE differs: it acknowledges before its embedding, and its memory enters the semantic lane when its memory-vector record commits ([08.03 §9](../08_storage/03_write_path.md)). An index that has not admitted the row by then can only miss it (R2).
 
 What is not instantaneous is the **lexical** lane. A memory's tantivy entry lands on a group commit, so the fused RECALL answer can shift for about a second after the ack. That is a property of chapter 10's tantivy layout, not of this index — see [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §3.
 

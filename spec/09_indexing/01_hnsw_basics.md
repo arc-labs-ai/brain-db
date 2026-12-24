@@ -2,6 +2,19 @@
 
 A condensed introduction to HNSW and the five knobs that govern its behavior.
 
+## Where HNSW runs
+
+| Index | Scope | Parameters | Persisted |
+|---|---|---|---|
+| RAM ANN (`MemoryAnn`) | one exact space generation's memory vectors | `IndexParams::default()`: the memory defaults below | no; rebuilt on demand ([`06_persistence.md §7`](06_persistence.md)) |
+| Shard-level corpora | the shard's namespace store: memory, entity, statement, HyPE question, statement question | §25 | the memory graph only, in snapshot bundles ([`03_hnsw_lifecycle.md §5`](03_hnsw_lifecycle.md)) |
+
+The RAM ANN is the middle tier of an exact space
+([`00_purpose.md §2`](00_purpose.md)); the planner probes it only when its
+measured probe is cheaper than the exact scan. Above the shard's vector
+budget a space is served by the disk IVF ([`07_hnsw_pq.md`](07_hnsw_pq.md)),
+which is not a graph.
+
 ## HNSW Primer
 
 A condensed introduction to HNSW for the reader who isn't already familiar with the algorithm. The full paper is [Malkov & Yashunin, "Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs"](https://arxiv.org/abs/1603.09320).
@@ -125,7 +138,9 @@ The hnsw_rs implementation stores:
 - A mapping from HNSW-internal ID to MemoryId (and vice versa).
 - For each layer, an array of edge lists.
 
-For an N=1M index with `M=16`, total HNSW graph structure is ~150 MB. The id map adds its own cost: `IdMap` keeps two `HashMap`s — `[u8; 16] → u32` forward and `u32 → [u8; 16]` reverse — so ~40 bytes of payload per memory before hashing overhead. On top of both, `hnsw_rs` stores its own `Vec<f32>` copy of every vector: another 1.5 KB per memory, which dominates the index's footprint.
+For an N=1M index with `M=16`, total HNSW graph structure is ~150 MB. The id map adds its own cost: `IdMap` keeps two `HashMap`s — `[u8; 16] → u32` forward and `u32 → [u8; 16]` reverse — so ~40 bytes of payload per memory before hashing overhead. On top of both, `hnsw_rs` stores its own `Vec<f32>` copy of every vector: 4 KiB per memory at `VECTOR_DIM` 1024, which dominates the index's footprint.
+
+The RAM ANN charges each node `ann_bytes_per_node` = `VECTOR_DIM × 4 + 2·m × 16` against the shard's vector budget: the full-precision vector plus a layer-0 neighbour list of `2·m` entries (id, distance and pointer, rounded to 16 B); upper layers are covered by the rounding. At `m` 16 that is 4,608 B per node, about 4.6 GB at 1M rows, which is why a space that large is served from disk.
 
 ### 11. Insertion order matters (a little)
 
@@ -142,7 +157,7 @@ It's less robust to:
 - Highly clustered data (many near-duplicates) — the M-edge cap may cause the graph to "underconnect" within clusters.
 - Very low-dimensional embeddings (where most points are near-equidistant).
 
-The 384-dim vectors from BGE are well-distributed; HNSW handles them well.
+Embedding-model vectors at `VECTOR_DIM` are typically well-distributed; recall on a given corpus is measured, not assumed ([`07_hnsw_pq.md §8`](07_hnsw_pq.md)).
 
 ### 13. Update support
 
@@ -183,7 +198,7 @@ The five HNSW knobs and their defaults.
 - Higher M → more edges per node → better recall, slower build, more memory.
 - Lower M → fewer edges → faster build, lower recall.
 
-Empirically, M=16 is the sweet spot for 384-dim vectors. The original HNSW paper uses M=12-48 across benchmarks; 16 hits the middle.
+Empirically, M=16 is a common choice for embedding vectors. The original HNSW paper uses M=12-48 across benchmarks; 16 hits the middle.
 
 Memory cost per node: 16 edges × 4 bytes per edge = 64 bytes per non-bottom layer × log2(N) layers + 32 edges × 4 bytes = 128 bytes for the bottom layer.
 
@@ -319,7 +334,7 @@ The bottom layer uses 2M edges per node by convention. This is the convention fr
 
 ### 25. Per-corpus parameters
 
-Brain runs **five** HNSW corpora per shard — memory, entity, statement, HyPE question and statement-question — from byte zero, not on schema upload. Each corpus has different size, query frequency, and recall sensitivity, so the parameters differ by design rather than sharing a single default.
+Each shard's namespace store has **five** HNSW corpora — memory, entity, statement, HyPE question and statement-question — from byte zero, not on schema upload. The RAM ANN of an exact space uses the memory row's parameters. Each corpus has different size, query frequency, and recall sensitivity, so the parameters differ by design rather than sharing a single default.
 
 | Corpus | M | ef_construction | ef_search | capacity_hint | Rationale |
 |---|---|---|---|---|---|
@@ -333,7 +348,7 @@ Every corpus uses `ef_search_max = 500`. The HyPE and statement-question pools r
 
 The entity corpus is typically 100–1000× smaller than the memory corpus, so the cheaper `ef_construction=100` keeps build cost low without meaningfully hurting recall on a sparse graph. The statement corpus carries typed payloads the planner joins on; the higher `M=32` and `ef_search=128` buy recall at a memory cost (~300 MB per 1M statements vs ~150 MB for the memory graph at M=16).
 
-Only the memory HNSW persists a graph. The other four are **in-memory only** and rebuild at startup from durable redb rows — entity from `entity_vectors`, HyPE from `hype_question_vectors`, statement-question from `statement_question_vectors`, and statement by re-seeding `statement_embed_queue` for the `StatementEmbed` worker. See [`06_persistence.md`](06_persistence.md).
+Among the shard-level corpora only the memory HNSW persists a graph. The other four are **in-memory only** and rebuild at startup from durable redb rows — entity from `entity_vectors`, HyPE from `hype_question_vectors`, statement-question from `statement_question_vectors`, and statement by re-seeding `statement_embed_queue` for the `StatementEmbed` worker. See [`06_persistence.md`](06_persistence.md).
 
 ---
 

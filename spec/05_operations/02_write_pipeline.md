@@ -260,7 +260,7 @@ A distinct mechanism from §4 idempotency. Idempotency dedupes by *request ident
 On for every text `ENCODE` unless the request sets `allow_duplicates = true`. On a hit:
 
 - Brain returns the existing `MemoryId` for the matched memory.
-- No new slot is allocated, no WAL record is written, no HNSW node is inserted.
+- No new slot is allocated, no WAL record is written, and no embedding or vector write is queued.
 - `EncodeResponse.was_deduplicated = true`.
 
 On a miss (or with `allow_duplicates = true`): the normal allocation path runs, the new memory's fingerprint is inserted into the per-`(shard, space_id, session_id)` index, and `was_deduplicated = false`.
@@ -273,13 +273,15 @@ Full design: [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substra
 
 After ENCODE, Brain has:
 
-- The sealed vector row in redb.
 - The text (in the `texts` table).
+- The memory in its space's embed queue. Its vector is written later by the
+  memory-vector write: a sealed row in the space's vector frames and a pointer
+  in redb ([08.03 §7](../08_storage/03_write_path.md)).
 - The memory metadata, sealed source context and pending derivation work.
 - Edges (in the edge tables).
 - A WAL record describing the encode.
 
-The text and vector together let Brain serve future queries. The metadata describes what the memory is.
+The text, and the vector once it is written, let Brain serve future queries. The metadata describes what the memory is.
 
 #### Session exchange publication
 
@@ -294,21 +296,21 @@ materialization uses stored metadata and makes no model calls.
 
 ### 6. The "what gets searched" question
 
-After ENCODE, the new memory's vector is **in the semantic index before the ack
-returns**. The HNSW insert runs inside the write submission, before the metadata
-commit and before the ack
-(`crates/brain-ops/src/writer/submit.rs:339-349`), and the index serves the fresh
-vector out of a pending buffer at exact cosine until a later flush folds it into
-the main graph. There is no publication lag and nothing to opt into.
+ENCODE acknowledges **before** its embedding. The ack lists `Embedding` among
+the pending stages; the memory enters the semantic lane when its memory-vector
+record commits ([08.03 §7, §9](../08_storage/03_write_path.md)). From then on
+the exact scan reads it from the committed pointers. A RAM ANN or disk IVF
+that has not admitted it yet can only miss it, never return a stale row,
+because every candidate is re-read and scored exactly
+([09.00 §1](../09_indexing/00_purpose.md)).
 
-**That is not the same as "the next RECALL returns it."** RECALL fuses three
-lanes, and the lexical lane's entry for the new memory rides a group commit —
-whichever of `[index] tantivy_commit_n` (256 writes) or `tantivy_commit_ms`
-(1 s) trips first. Until it lands, the lane contributes nothing for this memory,
-and when it lands it changes how RRF ranks the whole pool. Measured against a
-single ENCODE followed immediately by a RECALL, the fresh memory comes back on
-the **first** call **47 times out of 57**. State that figure; do not promise
-immediate recall visibility.
+**So "the next RECALL returns it" is not promised.** RECALL fuses several
+lanes: the semantic lane holds the memory once its vector commits, and the
+lexical lane once the lexical index's own commit lands. Until a lane holds it,
+that lane contributes nothing for this memory, and when it lands it changes how
+RRF ranks the whole pool. A caller that needs every lane waits for the space's
+settled watermark to pass the write's LSN. No first-call visibility figure has
+been measured.
 
 What is also not yet visible is the rest of what the write **derives**: the
 auto-edge / temporal-edge / extractor stages. Those announce themselves —
@@ -529,7 +531,7 @@ events:
 
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
 |---|---|---|---|
-| `auto_edge` | `AutoEdge` | HNSW k-NN of the new vector → `SimilarTo` edges. | edges (in `graph`) |
+| `auto_edge` | `AutoEdge` | Nearest same-subject memories of the new vector in the generation's resident memory index, kept when the space's similarity calibration judges them related → `SimilarTo` edges. | edges (in `graph`) |
 | `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
 | `extractor` | `Extractor` | Detect, compose and admit a canonical assertion set. The exact-space owner commits it with receipts, projections and settlement. | the knowledge `graph` (nodes + qualified relation edges), plus the `keyword_fields` (analyzed text-index terms) |
 
@@ -764,7 +766,7 @@ After grace:
 - The metadata row, the stored text, the adjacent edges and the write-artifact bundle are deleted.
 - The slot is **retired, not freed.** Slot ids are minted from a monotonic counter and never reused; reclamation records the slot's next version in `SLOT_VERSIONS` so that even after a restart re-seeds the counter from the surviving high-water mark, the reclaimed id cannot be handed out again.
 - The MemoryId is permanently invalid, and no future memory can collide with it.
-- The memory's HNSW node is already excluded (it was tombstoned when the FORGET committed); the node itself is dropped from the graph at the next HNSW maintenance rebuild. Reclamation does not touch the index.
+- The memory is already excluded from every vector path: the re-read of each candidate refuses it, a RAM ANN tombstoned it when the FORGET committed, and a disk IVF counted it dead in its list. Reclamation adds nothing to that; the disk list's bytes are reclaimed by its compaction ([09.06 §5](../09_indexing/06_persistence.md)).
 
 ### 6. The "hard forget" lifecycle
 

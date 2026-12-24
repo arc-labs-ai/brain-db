@@ -6,7 +6,7 @@ The procedure for bringing a shard back to a consistent state after a crash. The
 
 After recovery, the shard's state satisfies:
 
-- All WAL records that were durably written before the crash are reflected in the in-memory state, arena, metadata, and HNSW indexes.
+- All WAL records that were durably written before the crash are reflected in the in-memory state, arena, metadata and vector frames; every derived index either reflects them or is rebuilt from them (§8).
 - All WAL records that weren't durably written are absent from all derived state (as if they never happened).
 - The shard is ready to accept new operations.
 
@@ -22,7 +22,7 @@ After recovery, the shard's state satisfies:
    c. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
    d. For each applied record, write the slot into the arena and call sink.apply.
 5. Rebuild the SlotAllocator from the post-replay arena.
-6. Restore the vector indexes per [09.06 §2 + §6](../09_indexing/06_persistence.md). There are **five** HNSW corpora per shard and they do not recover alike (§8). The memory HNSW tries the most-recent snapshot first and inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb.
+6. Restore the shard-level HNSW corpora (§8). The five corpora do not recover alike. The memory HNSW tries the most-recent snapshot first, inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb. Exact-space vector indexes restore nothing at boot (§8).
 7. Open the WAL for new appends at next_lsn.
 8. Mark the shard ready.
 ```
@@ -175,9 +175,36 @@ a corrupt vector to HNSW: both boot and runtime rebuilds resolve vectors from
 redb. Replay repairs only slots touched by the replay tail; records at or
 below the checkpoint are skipped, so restart is not a complete arena scrub.
 
-## 8. Restoring the HNSW indexes
+## 8. Restoring the vector indexes
 
-A shard carries **five** HNSW corpora, all derived state. See [09.06 Index Persistence & Recovery](../09_indexing/06_persistence.md) for the per-index model. They recover by three different routes, and the difference is operationally visible:
+Every vector index is derived state. The source of truth for a memory's
+vector is its sealed row in the space's vector frames; membership and
+liveness are its `MEMORIES_TABLE` row.
+
+### 8.1 Exact-space indexes
+
+Nothing is restored at boot, and the shard's readiness waits on no vector
+index ([09.06 §7](../09_indexing/06_persistence.md)):
+
+- **Exact scan** — reads the frames; nothing to recover.
+- **RAM ANN** — never persisted. Every generation starts `Absent` and is
+  rebuilt on demand when a plan asks for it.
+- **Disk IVF** — loaded lazily. The first recall that plans it reads the
+  manifest (`Loading`); codes for vector placements past the manifest's
+  watermark are rebuilt into the list tails from the frames, at most one
+  chunk per list. A manifest that fails its CRC or seal, or is bound to other
+  records, generation or model, is refused; the index is `Absent` and rebuilt
+  in the background. A torn chunk segment tail is truncated at open.
+
+Until a structure is ready the planner serves the space from the paths that
+are: the RAM ANN if one fits, otherwise the exact scan bounded by its share
+and marked `SemanticPartial` when it stops early
+([09.00 §3–§4](../09_indexing/00_purpose.md)).
+
+### 8.2 Shard-level HNSW corpora
+
+The shard's namespace store carries **five** HNSW corpora. They recover by
+three different routes, and the difference is operationally visible:
 
 - **Memory HNSW** — prefer a valid graph snapshot, then replay live redb
   entries whose `encoded_at_lsn > snapshot.taken_at_lsn` into the pending
@@ -202,7 +229,7 @@ No restore time has been measured. A snapshot-load is dominated by the on-disk g
 
 ## 9. Recovery time
 
-**No recovery time has been measured.** The design targets are 100K WAL records/second and an HNSW rebuild in the tens of seconds for a million memories ([`00_purpose.md`](00_purpose.md) §5); treat both as what the design aims at.
+**No recovery time has been measured.** The design targets are 100K WAL records/second and a shard-level memory HNSW rebuild in the tens of seconds for a million memories ([`00_purpose.md`](00_purpose.md) §5); treat both as what the design aims at. Exact-space vector indexes add nothing to boot (§8.1).
 
 Recovery time scales with the volume of **un-checkpointed** WAL, so the checkpoint cadence is the lever. A checkpoint happens only as the opening of a snapshot, on `[workers] snapshot_interval_sec` — which the shipped configurations set to 3600 s, the same as the built-in default ([`05_checkpointing.md`](05_checkpointing.md) §4). So an hour of accumulated writes is the replay tail a crash exposes on a shipped deployment. Shortening it means lowering that key and restarting (the scheduler reads an interval once, when the worker's loop starts), or driving `POST /v1/snapshots` on a schedule of your own — and either way it means snapshotting more often, since the two are the same event.
 
