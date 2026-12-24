@@ -58,6 +58,7 @@ pub mod reflink;
 mod space_catalog;
 mod space_generation_io;
 mod space_stage;
+pub mod vector_index;
 pub mod wal;
 
 pub use layout::{

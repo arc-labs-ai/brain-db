@@ -26,6 +26,8 @@
 //!   ns/<uuid>/spaces/<space>/vectors/   (per space — sealed vector segments)
 //!   ns/<uuid>/spaces/<space>/derived/memory_text.tantivy/  (per space — BM25 over memory text)
 //!   ns/<uuid>/spaces/<space>/derived/statements.tantivy/   (per space — BM25 over statement text)
+//!   <generation>/derived/memory_ivf/manifest-<seq>         (per generation — disk vector index manifest)
+//!   <generation>/derived/memory_ivf/chunks/<seq>.chunk     (per generation — its sealed code chunks)
 //!   ns/<uuid>/spaces/<space>/generations/<generation>/     (per space incarnation)
 //! ```
 //!
@@ -145,6 +147,74 @@ pub const STATEMENTS_TANTIVY_DIR: &str = "statements.tantivy";
 /// [`SpacePaths::memory_text_tantivy`] is the single definition of this
 /// directory's location.
 pub const MEMORY_TEXT_TANTIVY_DIR: &str = "memory_text.tantivy";
+
+/// `derived/memory_ivf/` — a generation's on-disk vector index: one published
+/// manifest and the chunk segments it names.
+///
+/// Derived like every other member of `derived/`: it is rebuilt from the
+/// generation's vector segments and rows, so removing it costs a rebuild and
+/// never an answer. [`SpacePaths::memory_ivf`] is the single definition of its
+/// location.
+pub const MEMORY_IVF_DIR: &str = "memory_ivf";
+
+/// `derived/memory_ivf/chunks/` — the disk vector index's append-only chunk
+/// segments.
+pub const MEMORY_IVF_CHUNKS_DIR: &str = "chunks";
+
+const MEMORY_IVF_MANIFEST_PREFIX: &str = "manifest-";
+const MEMORY_IVF_STAGING_SUFFIX: &str = ".staging";
+const MEMORY_IVF_CHUNK_SUFFIX: &str = ".chunk";
+
+/// What one name inside `derived/memory_ivf/` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryIvfEntry {
+    /// A published manifest and its sequence.
+    Manifest(u64),
+    /// A manifest being written and not yet published.
+    Staging(u64),
+    /// The chunk segment directory.
+    Chunks,
+    /// A name this layout never writes.
+    Foreign,
+}
+
+/// Classify a name inside `derived/memory_ivf/`.
+///
+/// Only the exact spelling [`SpacePaths::memory_ivf_manifest`] and
+/// [`SpacePaths::memory_ivf_manifest_staging`] produce is recognised, so two
+/// names can never denote one sequence.
+#[must_use]
+pub fn memory_ivf_entry(name: &std::ffi::OsStr) -> MemoryIvfEntry {
+    let Some(name) = name.to_str() else {
+        return MemoryIvfEntry::Foreign;
+    };
+    // protocol-token: directory name of Brain's data layout
+    if name == MEMORY_IVF_CHUNKS_DIR {
+        return MemoryIvfEntry::Chunks;
+    }
+    let Some(rest) = name.strip_prefix(MEMORY_IVF_MANIFEST_PREFIX) else {
+        return MemoryIvfEntry::Foreign;
+    };
+    if let Some(digits) = rest.strip_suffix(MEMORY_IVF_STAGING_SUFFIX) {
+        return canonical_sequence(digits).map_or(MemoryIvfEntry::Foreign, MemoryIvfEntry::Staging);
+    }
+    canonical_sequence(rest).map_or(MemoryIvfEntry::Foreign, MemoryIvfEntry::Manifest)
+}
+
+/// The sequence a chunk segment's file name carries, if it is one.
+#[must_use]
+pub fn memory_ivf_chunk_sequence(name: &std::ffi::OsStr) -> Option<u64> {
+    canonical_sequence(name.to_str()?.strip_suffix(MEMORY_IVF_CHUNK_SUFFIX)?)
+}
+
+/// A sequence spelled exactly as `{sequence:010}` spells it.
+fn canonical_sequence(digits: &str) -> Option<u64> {
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let sequence = digits.parse::<u64>().ok()?;
+    (format!("{sequence:010}") == digits).then_some(sequence)
+}
 
 /// `llm_cache.redb` — separate redb file for LLM extractor cache.
 pub const LLM_CACHE_DB_FILE: &str = "llm_cache.redb";
@@ -558,6 +628,52 @@ mod tests {
         assert!(
             !p.llm_cache_db().exists(),
             "llm_cache.redb not created here"
+        );
+    }
+
+    /// The disk vector index sits inside the generation's droppable `derived/`
+    /// directory, and every name it writes reads back as the sequence that
+    /// wrote it, while a respelling of that sequence is foreign.
+    #[test]
+    fn disk_index_names_read_back_as_the_sequence_that_wrote_them() {
+        let space = SpacePaths::at("/data/ns", space());
+        assert!(space.memory_ivf().starts_with(space.derived()));
+        assert!(space.memory_ivf_chunks().starts_with(space.memory_ivf()));
+        for sequence in [0, 1, 42, u64::MAX] {
+            let manifest = space.memory_ivf_manifest(sequence);
+            let staging = space.memory_ivf_manifest_staging(sequence);
+            let chunk = space.memory_ivf_chunk_segment(sequence);
+            assert_eq!(
+                memory_ivf_entry(manifest.file_name().unwrap()),
+                MemoryIvfEntry::Manifest(sequence)
+            );
+            assert_eq!(
+                memory_ivf_entry(staging.file_name().unwrap()),
+                MemoryIvfEntry::Staging(sequence)
+            );
+            assert_eq!(
+                memory_ivf_chunk_sequence(chunk.file_name().unwrap()),
+                Some(sequence)
+            );
+        }
+        for foreign in [
+            "manifest-1",
+            "manifest-+000000001",
+            "manifest-0000000001.tmp",
+            "x",
+        ] {
+            assert_eq!(
+                memory_ivf_entry(std::ffi::OsStr::new(foreign)),
+                MemoryIvfEntry::Foreign
+            );
+        }
+        assert_eq!(
+            memory_ivf_entry(std::ffi::OsStr::new(MEMORY_IVF_CHUNKS_DIR)),
+            MemoryIvfEntry::Chunks
+        );
+        assert_eq!(
+            memory_ivf_chunk_sequence(std::ffi::OsStr::new("1.chunk")),
+            None
         );
     }
 
@@ -1036,6 +1152,41 @@ impl SpacePaths {
     #[must_use]
     pub fn statements_tantivy(&self) -> PathBuf {
         self.derived().join(STATEMENTS_TANTIVY_DIR)
+    }
+
+    /// The space's on-disk vector index.
+    #[must_use]
+    pub fn memory_ivf(&self) -> PathBuf {
+        self.derived().join(MEMORY_IVF_DIR)
+    }
+
+    /// The disk vector index's chunk segments.
+    #[must_use]
+    pub fn memory_ivf_chunks(&self) -> PathBuf {
+        self.memory_ivf().join(MEMORY_IVF_CHUNKS_DIR)
+    }
+
+    /// One chunk segment, named for its sequence and zero-padded to ten digits
+    /// so a directory listing is in append order.
+    #[must_use]
+    pub fn memory_ivf_chunk_segment(&self, sequence: u64) -> PathBuf {
+        self.memory_ivf_chunks()
+            .join(format!("{sequence:010}{MEMORY_IVF_CHUNK_SUFFIX}"))
+    }
+
+    /// The published manifest of one sequence.
+    #[must_use]
+    pub fn memory_ivf_manifest(&self, sequence: u64) -> PathBuf {
+        self.memory_ivf()
+            .join(format!("{MEMORY_IVF_MANIFEST_PREFIX}{sequence:010}"))
+    }
+
+    /// Where the manifest of one sequence is written before it is published.
+    #[must_use]
+    pub fn memory_ivf_manifest_staging(&self, sequence: u64) -> PathBuf {
+        self.memory_ivf().join(format!(
+            "{MEMORY_IVF_MANIFEST_PREFIX}{sequence:010}{MEMORY_IVF_STAGING_SUFFIX}"
+        ))
     }
 
     /// Create the space's directories, including every parent.
