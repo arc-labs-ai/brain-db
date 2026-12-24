@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, ops::Range, time::Instant};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use brain_core::{word_ranges, EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
@@ -685,6 +689,119 @@ impl SlotInventory for ScopedRecallInventory<'_> {
     }
 }
 
+/// The plan's authorized scope, cue, subject hint, time constraint, and relation read instant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotRequest {
+    scope: QueryScope,
+    cue: String,
+    subject_hint: String,
+    time: RecallTimeConstraint,
+    at: ReadInstant,
+}
+
+impl SlotRequest {
+    #[must_use]
+    pub fn new(scope: QueryScope, cue: impl Into<String>, at: ReadInstant) -> Self {
+        Self {
+            scope,
+            cue: cue.into(),
+            subject_hint: String::new(),
+            time: RecallTimeConstraint::default(),
+            at,
+        }
+    }
+
+    #[must_use]
+    pub fn with_subject_hint(mut self, hint: impl Into<String>) -> Self {
+        self.subject_hint = hint.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_time(mut self, time: RecallTimeConstraint) -> Self {
+        self.time = time;
+        self
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    #[must_use]
+    pub fn cue(&self) -> &str {
+        &self.cue
+    }
+
+    #[must_use]
+    pub fn subject_hint(&self) -> &str {
+        &self.subject_hint
+    }
+
+    #[must_use]
+    pub fn time(&self) -> RecallTimeConstraint {
+        self.time
+    }
+
+    #[must_use]
+    pub fn at(&self) -> ReadInstant {
+        self.at
+    }
+}
+
+/// A ranked recall binds its request under the inventory allowance at execution.
+/// A query with no cue skips binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SlotBindingPlan {
+    Unbound {
+        request: SlotRequest,
+        estimate: Option<Duration>,
+    },
+    NoCue,
+}
+
+impl SlotBindingPlan {
+    #[must_use]
+    pub fn unbound(request: SlotRequest, estimate: Option<Duration>) -> Self {
+        Self::Unbound { request, estimate }
+    }
+
+    #[must_use]
+    pub fn request(&self) -> Option<&SlotRequest> {
+        match self {
+            Self::Unbound { request, .. } => Some(request),
+            Self::NoCue => None,
+        }
+    }
+
+    /// The shard's measured binding estimate, unknown before the first bind or without a cue.
+    #[must_use]
+    pub fn estimate(&self) -> Option<Duration> {
+        match self {
+            Self::Unbound { estimate, .. } => *estimate,
+            Self::NoCue => None,
+        }
+    }
+
+    /// The inventory probes binding may charge. A query without a cue charges zero.
+    #[must_use]
+    pub fn probes(&self) -> usize {
+        match self {
+            Self::Unbound { .. } => INVENTORY_PROBES,
+            Self::NoCue => 0,
+        }
+    }
+
+    /// The inventory candidates binding may charge. A query without a cue charges zero.
+    #[must_use]
+    pub fn candidates(&self) -> usize {
+        match self {
+            Self::Unbound { .. } => INVENTORY_CANDIDATES,
+            Self::NoCue => 0,
+        }
+    }
+}
+
 /// The cue and hints from the request, with the inventory of its admitted view.
 pub struct RecallSlotInput<'a> {
     scope: QueryScope,
@@ -696,6 +813,14 @@ pub struct RecallSlotInput<'a> {
 }
 
 impl<'a> RecallSlotInput<'a> {
+    /// The input that binds `request` against `inventory`.
+    #[must_use]
+    pub fn from_request(request: &'a SlotRequest, inventory: &'a dyn SlotInventory) -> Self {
+        Self::new(request.scope(), inventory, request.cue(), request.at())
+            .with_subject_hint(request.subject_hint())
+            .with_time(request.time())
+    }
+
     /// The input of a cue read at `at`: a relation binds only through claims
     /// live at that instant.
     #[must_use]
@@ -1612,9 +1737,10 @@ mod tests {
 
     use super::{
         folded_label, joined_spellings, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
-        InventoryMatch, LabelFold, LexicalFold, RecallSlotInput, RecallSlotStatus, SlotInventory,
-        SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
-        INVENTORY_PROBES,
+        InventoryMatch, LabelFold, LexicalFold, ReadInstant, RecallSlotInput, RecallSlotStatus,
+        RecallTimeConstraint, SlotBindingPlan, SlotInventory, SlotRequest, SlotResolution,
+        SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
+        INVENTORY_CANDIDATES, INVENTORY_PROBES,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_core::{EntityId, PredicateId, SpaceId};
@@ -1723,6 +1849,70 @@ mod tests {
             .iter()
             .map(|operand| operand.entity().resolved().copied())
             .collect()
+    }
+
+    #[test]
+    fn a_slot_request_binds_exactly_as_the_input_it_describes() {
+        let scope = scope();
+        let cue = "What class did he sign up for?";
+        let hint = "nate";
+        let at = ReadInstant::at_unix_nanos(1);
+        let bound = BoundQuery::new(
+            scope,
+            Some(cue),
+            None,
+            RowPredicateSummary::Unfiltered,
+            10,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .expect("valid bound query");
+        let inventory = Inventory {
+            probes_per_relation_span: 2,
+        };
+        let request = SlotRequest::new(scope, cue, at);
+        assert_eq!(request.subject_hint(), "");
+        assert_eq!(request.time(), RecallTimeConstraint::default());
+        let request = request.with_subject_hint(hint);
+        let time = RecallTimeConstraint {
+            event_from_unix_nanos: Some(2),
+            record_as_of_unix_nanos: Some(3),
+        };
+        let input = RecallSlotInput::new(scope, &inventory, cue, at).with_subject_hint(hint);
+
+        let slots = RecallSlotInput::from_request(&request, &inventory)
+            .resolve(&bound)
+            .unwrap();
+        assert_eq!(slots, input.resolve(&bound).unwrap());
+        assert_eq!(slots.status(), RecallSlotStatus::Complete);
+        assert_eq!(subjects(&slots), [Some(NATE)]);
+        assert_eq!(
+            slots.relation().map(super::RelationSlot::senses),
+            Some(&[PredicateId::from(SIGN_UP_FOR)][..])
+        );
+
+        let request = request.with_time(time);
+        let slots = RecallSlotInput::from_request(&request, &inventory)
+            .resolve(&bound)
+            .unwrap();
+        assert_eq!(slots, input.with_time(time).resolve(&bound).unwrap());
+        assert_eq!(slots.time(), &SlotResolution::Resolved(time));
+    }
+
+    #[test]
+    fn a_binding_plan_without_a_cue_charges_no_inventory() {
+        let no_cue = SlotBindingPlan::NoCue;
+        assert_eq!(no_cue.probes(), 0);
+        assert_eq!(no_cue.candidates(), 0);
+        assert_eq!(no_cue.request(), None);
+        assert_eq!(no_cue.estimate(), None);
+
+        let request = SlotRequest::new(scope(), LONG_CUE, ReadInstant::at_unix_nanos(1));
+        let estimate = Duration::from_micros(800);
+        let unbound = SlotBindingPlan::unbound(request.clone(), Some(estimate));
+        assert_eq!(unbound.probes(), INVENTORY_PROBES);
+        assert_eq!(unbound.candidates(), INVENTORY_CANDIDATES);
+        assert_eq!(unbound.request(), Some(&request));
+        assert_eq!(unbound.estimate(), Some(estimate));
     }
 
     #[test]

@@ -1,22 +1,68 @@
-//! The shard's measured costs of the memory-vector lane, read by the planner to choose a
-//! lane's access path and written by the executor after every lane it carries out.
+//! The shard's measured costs of slot binding and the memory-vector lane.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
+use brain_core::deadline::StageShare;
 
 use super::adaptive_cost::AdaptiveCost;
 use crate::executor::ResidentSpaceVectors;
 use crate::query::{AnnState, VectorAccessStats, VectorCosts};
 
-/// Adaptive estimates of one shard's memory-vector lane work: one exact-scan row, one index
-/// probe with its exact re-scores. Lock-free and shared by every recall the shard runs.
+/// The shard's adaptive estimate of one slot binding, recorded after every bind stage.
+#[derive(Debug, Default)]
+pub struct BindingCost {
+    bind: AdaptiveCost,
+}
+
+impl BindingCost {
+    pub fn record(&self, elapsed: Duration) {
+        self.bind.record(elapsed);
+    }
+
+    /// The estimate plus its mean absolute deviation, unknown before the first sample.
+    #[must_use]
+    pub fn estimate(&self) -> Option<Duration> {
+        let mean = self.bind.mean()?;
+        Some(mean.saturating_add(self.bind.spread().unwrap_or_default()))
+    }
+}
+
+/// Adaptive estimates for one slot binding, one exact-scan row, and one index probe with its
+/// exact re-scores. Lock-free and shared by every recall the shard runs.
 #[derive(Debug, Default)]
 pub struct VectorAccessCosts {
     exact_row: AdaptiveCost,
     ann_probe: AdaptiveCost,
+    binding: BindingCost,
 }
 
 impl VectorAccessCosts {
+    /// One slot binding that took `elapsed`.
+    pub fn record_bind(&self, elapsed: Duration) {
+        self.binding.record(elapsed);
+    }
+
+    /// The shard's binding estimate.
+    #[must_use]
+    pub fn bind_estimate(&self) -> Option<Duration> {
+        self.binding.estimate()
+    }
+
+    /// Binding's share of the remaining deadline, based on its estimate, the planned
+    /// memory-vector `lane` cost, and `vectors`' own rest estimate. Before binding is measured,
+    /// returns `None` and the first bind runs under the request deadline only.
+    #[must_use]
+    pub fn bind_share(
+        &self,
+        vectors: &ResidentSpaceVectors,
+        lane: Option<Duration>,
+    ) -> Option<StageShare> {
+        let bind = self.bind_estimate()?;
+        let rest = vectors.recall_costs().rest().0;
+        Some(StageShare::of_costs(&[Some(bind), lane, rest]))
+    }
+
     /// What the planner reads to choose the memory-vector lane's path over `vectors`: the
     /// pinned index state, shard-wide row and probe estimates, time left, and probe beam.
     /// The space generation's rest estimate includes its mean absolute deviation. The
@@ -90,6 +136,80 @@ mod tests {
     fn an_unmeasured_shard_reports_no_cost() {
         let costs = VectorAccessCosts::default();
         assert_eq!(stats(&costs, &space(1)).costs(), VectorCosts::default());
+    }
+
+    #[test]
+    fn a_binding_estimate_is_built_from_measured_samples() {
+        let costs = VectorAccessCosts::default();
+        let vectors = space(1);
+        costs.record_exact(Duration::from_micros(400), 10);
+        costs.record_ann(Duration::from_micros(300));
+        vectors.recall_costs().record_rest(Duration::from_millis(2));
+        let vector_costs = stats(&costs, &vectors).costs();
+        let lane = Some(Duration::from_millis(1));
+        assert_eq!(costs.bind_estimate(), None);
+        assert_eq!(costs.bind_share(&vectors, lane), None);
+
+        let first = Duration::from_micros(800);
+        let second = Duration::from_micros(1_200);
+        costs.record_bind(first);
+        assert_eq!(costs.bind_estimate(), Some(first));
+        assert_eq!(stats(&costs, &vectors).costs(), vector_costs);
+        costs.record_bind(second);
+
+        let measured = AdaptiveCost::default();
+        measured.record(first);
+        measured.record(second);
+        let mean = measured.mean().unwrap();
+        let spread = measured.spread().unwrap();
+        let estimate = costs.bind_estimate().unwrap();
+        assert!(estimate > first && estimate < second + spread);
+        assert!(estimate > mean);
+        assert_eq!(estimate, mean + spread);
+        assert_eq!(stats(&costs, &vectors).costs(), vector_costs);
+    }
+
+    #[test]
+    fn the_bind_share_reserves_the_rest_of_its_own_space() {
+        let costs = VectorAccessCosts::default();
+        let large = space(1);
+        let small = space(2);
+        for bind in [Duration::from_micros(800), Duration::from_millis(1)] {
+            costs.record_bind(bind);
+        }
+        let lane = Some(Duration::from_millis(4));
+        let remaining = Duration::from_secs(2);
+        let share =
+            |vectors: &ResidentSpaceVectors| costs.bind_share(vectors, lane).unwrap().of(remaining);
+        for rest in [Duration::from_micros(1_800), Duration::from_micros(2_200)] {
+            small.recall_costs().record_rest(rest);
+        }
+        let small_before = share(&small);
+
+        for rest in [Duration::from_millis(950), Duration::from_millis(1_050)] {
+            large.recall_costs().record_rest(rest);
+        }
+        let small_after = share(&small);
+        let large_share = share(&large);
+        assert!(large_share < small_after);
+        assert_eq!(small_before, small_after);
+
+        for vectors in [&large, &small] {
+            let rest = vectors.recall_costs().rest().0;
+            let expected = StageShare::of_costs(&[costs.bind_estimate(), lane, rest]);
+            assert_eq!(share(vectors), expected.of(remaining));
+        }
+    }
+
+    #[test]
+    fn a_bind_share_with_an_unmeasured_stage_splits_the_remainder_equally() {
+        let costs = VectorAccessCosts::default();
+        let vectors = space(1);
+        costs.record_bind(Duration::from_micros(800));
+        vectors.recall_costs().record_rest(Duration::from_millis(2));
+        let remaining = Duration::from_secs(2);
+        let share = costs.bind_share(&vectors, None).unwrap();
+        assert_eq!(share.of(remaining), remaining / 3);
     }
 
     #[test]
