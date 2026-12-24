@@ -641,11 +641,9 @@ fn return_classes(
 /// their object re-pointed and the by-object-entity index rewritten
 /// (no version bump). A self-referential row gets both.
 ///
-/// Version bump discipline: every member of a supersession chain shares
-/// the merged subject, so the whole chain is re-routed. Bumping each
-/// member by `+1` would collide in the version-keyed chain table, so the
-/// chain is shifted by a uniform delta (its current max version) — this
-/// preserves ordering AND leaves every version unique.
+/// Every chain entry, including a retained entry for a reclaimed row,
+/// shifts by the same delta (the current maximum version). This preserves
+/// chain order and keeps the shifted keys disjoint from the old keys.
 ///
 /// Every re-keyed cell is then re-resolved
 /// ([`crate::statement::cell_resettle`]), so a single-valued cell that now
@@ -714,26 +712,42 @@ fn reroute_statements(
         }
     }
 
-    // Phase C — per-chain version-shift delta (subject-changed rows only).
+    // Phase C — shift every entry in each affected subject chain.
     let mut chain_delta: BTreeMap<[u8; 16], u32> = BTreeMap::new();
     {
-        let t = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+        let mut chain = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
         for (subj, _obj, m) in &rows {
             if !*subj {
                 continue;
             }
-            if chain_delta.contains_key(&m.chain_root_bytes) {
+            let root = m.chain_root_bytes;
+            let std::collections::btree_map::Entry::Vacant(delta) = chain_delta.entry(root) else {
                 continue;
+            };
+            let lo = (ns, ag, root, 0);
+            let Some(max_version) = chain
+                .range(lo..=(ns, ag, root, u32::MAX))?
+                .next_back()
+                .transpose()?
+                .map(|(key, _)| key.value().3)
+            else {
+                continue;
+            };
+            let mut upper = std::ops::Bound::Included((ns, ag, root, max_version));
+            loop {
+                let entry = chain
+                    .range((std::ops::Bound::Included(lo), upper))?
+                    .next_back()
+                    .transpose()?
+                    .map(|(key, id)| (key.value(), id.value()));
+                let Some((key, id)) = entry else {
+                    break;
+                };
+                chain.remove(&key)?;
+                chain.insert(&(ns, ag, root, key.3.saturating_add(max_version)), &id)?;
+                upper = std::ops::Bound::Excluded(key);
             }
-            let lo = (ns, ag, m.chain_root_bytes, 0u32);
-            let hi = (ns, ag, m.chain_root_bytes, u32::MAX);
-            let mut max = 0u32;
-            for entry in t.range(lo..=hi)? {
-                let (k, _) = entry?;
-                let (.., ver) = k.value();
-                max = max.max(ver);
-            }
-            chain_delta.insert(m.chain_root_bytes, max);
+            delta.insert(max_version);
         }
     }
 
@@ -747,7 +761,6 @@ fn reroute_statements(
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-    let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     for (subj, obj, mut m) in rows {
         let old_version = m.version;
         let mut new_version = old_version;
@@ -808,14 +821,6 @@ fn reroute_statements(
             )?;
             recelled.insert(m.predicate_id);
 
-            if new_version != old_version {
-                cht.remove(&(ns, ag, m.chain_root_bytes, old_version))?;
-                cht.insert(
-                    &(ns, ag, m.chain_root_bytes, new_version),
-                    &m.statement_id_bytes,
-                )?;
-            }
-
             m.subject_entity_bytes = survivor_bytes;
             m.version = new_version;
         }
@@ -837,7 +842,7 @@ fn reroute_statements(
     // contest on the merged-away subject makes `statements_contesting` answer
     // nothing for the survivor while its rows read `Contested`, so the cell
     // read answers `EMPTY` for a contested cell.
-    drop((st, bys, bysi, byo, cht));
+    drop((st, bys, bysi, byo));
     let mut contests: Vec<ContestReroute> = Vec::new();
     for predicate_id in &recelled {
         let Some(moved) = crate::statement::contest_resubject(

@@ -6,7 +6,7 @@
 
 use brain_core::Statement;
 use brain_core::{EntityId, MemoryId, PredicateId, SessionId, StatementId, StatementKind};
-use redb::{ReadTransaction, ReadableTable};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 
 use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
@@ -61,6 +61,19 @@ pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 // Read paths.
 // ---------------------------------------------------------------------------
 
+type StatementChainKey = (u32, [u8; 16], [u8; 16], u32);
+
+/// An id anchors a chain if the scoped index contains any entry keyed by that id.
+fn is_chain_root(
+    chain_table: &ReadOnlyTable<StatementChainKey, [u8; 16]>,
+    scope: RowScope,
+    anchor: [u8; 16],
+) -> Result<bool, StatementOpError> {
+    let lo = (scope.namespace_id, scope.space_id_bytes, anchor, 0u32);
+    let hi = (scope.namespace_id, scope.space_id_bytes, anchor, u32::MAX);
+    Ok(chain_table.range(lo..=hi)?.next().transpose()?.is_some())
+}
+
 /// Walk a supersession chain in version ascending order. Anchor may
 /// be the chain root id or any member of the chain.
 ///
@@ -71,15 +84,9 @@ pub fn statement_history(
     scope: RowScope,
     anchor: StatementId,
 ) -> Result<Vec<Statement>, StatementOpError> {
-    // Probe: is anchor itself a chain_root? If yes the prefix scan
-    // at (scope, anchor, *) hits version=1.
     let chain_table = rtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     let anchor_bytes = anchor.to_bytes();
-    let is_chain_root = chain_table
-        .get(&(scope.namespace_id, scope.space_id_bytes, anchor_bytes, 1u32))?
-        .is_some();
-
-    let chain_root_bytes = if is_chain_root {
+    let chain_root_bytes = if is_chain_root(&chain_table, scope, anchor_bytes)? {
         anchor_bytes
     } else {
         // Load anchor and follow `chain_root`.
@@ -174,10 +181,7 @@ impl StatementHistoryPage {
                 return Err(StatementOpError::NotFound(anchor));
             }
             row.chain_root_bytes
-        } else if chain_table
-            .get(&(scope.namespace_id, scope.space_id_bytes, anchor_bytes, 1u32))?
-            .is_some()
-        {
+        } else if is_chain_root(&chain_table, scope, anchor_bytes)? {
             anchor_bytes
         } else {
             return Err(StatementOpError::NotFound(anchor));
