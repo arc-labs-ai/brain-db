@@ -248,6 +248,7 @@ pub struct StatsImage {
     entries: Entries,
     census: MemoryCensus,
     tombstone: Option<TombstoneContribution>,
+    tombstoned_at: Option<u64>,
     lifecycle: Option<LifecycleEntry>,
 }
 
@@ -366,6 +367,7 @@ impl StatsImage {
             memory_id: row.memory_id_bytes,
             entries,
             tombstone,
+            tombstoned_at: row.tombstoned_at_unix_nanos,
             lifecycle: LifecycleEntry::of(row, tombstone.is_some()),
             census: if row.is_active() {
                 MemoryCensus {
@@ -396,6 +398,10 @@ impl StatsImage {
 
     pub const fn entries(&self) -> &Entries {
         &self.entries
+    }
+
+    pub const fn tombstoned_at(&self) -> Option<u64> {
+        self.tombstoned_at
     }
 
     pub const fn lifecycle(&self) -> Option<LifecycleEntry> {
@@ -487,6 +493,7 @@ impl JournalEntry {
         // The journal replays bitmap banks. Lifecycle changes commit with the records.
         let bitmap_image = |mut image: StatsImage| {
             image.lifecycle = None;
+            image.tombstoned_at = None;
             image.memory_id = [0; 16];
             image
         };
@@ -626,6 +633,7 @@ impl JournalEntry {
             memory_id: [0; 16],
             entries,
             tombstone,
+            tombstoned_at: None,
             lifecycle: None,
             census: MemoryCensus {
                 rows,

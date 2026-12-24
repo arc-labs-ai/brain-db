@@ -21,6 +21,7 @@ mod header;
 mod image;
 mod lifecycle;
 mod provider;
+mod reclaim_due;
 mod reconcile;
 mod state;
 mod store;
@@ -43,6 +44,7 @@ pub use lifecycle::{
     LifecycleTimelinePosition, LifecycleTimelineWalk, MemoryLifecycleState,
 };
 pub use provider::{RedbSpaceStats, SpaceCounts, StatsAnswer, StatsProvider};
+pub use reclaim_due::{oldest_tombstone, reclaim_due};
 pub use reconcile::{
     reconcile_space_stats, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
     StatsRebuildWriter, StatsReconcile,
