@@ -304,17 +304,26 @@ impl CommitPolicy {
 }
 
 /// The longest a text indexer waits between two retries of a deferred writer
-/// checkout; retries back off from 25 ms by doubling up to it.
-const CHECKOUT_RETRY_CAP: Duration = Duration::from_secs(1);
+/// checkout: the pool's release bound. Every holder of an idle writer sees a
+/// release request within that bound, so retries spaced further apart would
+/// leave a returned writer unclaimed for the difference, and retries closer
+/// together than it find nothing new once the delays have doubled up to it.
+#[must_use]
+pub fn checkout_retry_cap(writers: &brain_index::WriterPermits) -> Duration {
+    writers.release_bound()
+}
 
-/// How long a stopping indexer keeps retrying deferred writer checkouts: one
-/// writer release bound, within which a holder of an idle writer sees the
-/// stopping indexer's request and gives a writer back, then one retry delay
-/// cap, within which the stopping indexer's next retry finds it. The stopping
-/// indexer's own commit interval does not shorten it.
+/// How long a stopping indexer keeps retrying deferred writer checkouts, and
+/// how long a running indexer retries a transient checkout failure before it
+/// requires a rebuild: one writer release bound, within which a holder of an
+/// idle writer sees the request and gives a writer back, then one retry delay
+/// cap, within which the next retry finds it. The indexer's own commit
+/// interval does not shorten it.
 #[must_use]
 pub fn shutdown_retry_window(writers: &brain_index::WriterPermits) -> Duration {
-    writers.release_bound().saturating_add(CHECKOUT_RETRY_CAP)
+    writers
+        .release_bound()
+        .saturating_add(checkout_retry_cap(writers))
 }
 
 /// How long shard teardown waits for a text indexer's final commit before it

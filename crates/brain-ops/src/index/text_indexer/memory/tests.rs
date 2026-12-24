@@ -1376,15 +1376,18 @@ fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_withdrawn_open_retries_the_checkout_instead_of_requiring_a_rebuild() {
-    use super::PendingCheckout;
+    use super::{CheckoutSchedule, PendingCheckout};
     use crate::index::text_indexer::writers::CheckoutError;
 
+    let schedule =
+        CheckoutSchedule::for_pool(&brain_index::WriterPermits::new(1, Duration::from_secs(1)));
     let space = SpaceAddress::new(NS, home_space());
     let mut checkout = PendingCheckout::Ready;
     checkout.failed(
         space,
         None,
         CheckoutError::from(brain_index::LexicalOpenError::Withdrawn { space }),
+        schedule,
     );
     assert!(
         matches!(checkout, PendingCheckout::Retry { attempts: 1, .. }),
@@ -1399,6 +1402,81 @@ fn a_withdrawn_open_retries_the_checkout_instead_of_requiring_a_rebuild() {
             space,
             reason: "no generation".into(),
         }),
+        schedule,
     );
     assert!(matches!(refused, PendingCheckout::RebuildRequired(_)));
+}
+
+/// Deferred-checkout retries double from the timer resolution up to the
+/// pool's release bound, so a slower pool retries more slowly and never
+/// further apart than its holders release.
+#[cfg(target_os = "linux")]
+#[test]
+fn checkout_retries_double_up_to_the_pools_release_bound() {
+    use super::{CheckoutSchedule, CHECKOUT_RETRY_BASE};
+
+    for bound in [
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    ] {
+        let pool = brain_index::WriterPermits::new(1, bound);
+        let schedule = CheckoutSchedule::for_pool(&pool);
+        assert_eq!(schedule.delay(0), CHECKOUT_RETRY_BASE);
+        assert_eq!(schedule.delay(1), CHECKOUT_RETRY_BASE * 2);
+        assert_eq!(schedule.delay(u32::MAX), bound, "release bound {bound:?}");
+        let mut waited = Duration::ZERO;
+        for attempt in 0..64 {
+            let delay = schedule.delay(attempt);
+            assert!(delay <= bound);
+            assert!(
+                delay <= waited + CHECKOUT_RETRY_BASE,
+                "a retry never lags the time already waited by more than one first step: attempt {attempt}"
+            );
+            waited += delay;
+        }
+    }
+}
+
+/// A transient checkout failure is retried for one shutdown retry window from
+/// the first failure and then requires a rebuild; waiting for a free writer
+/// does not use up that window.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_transient_checkout_failure_requires_a_rebuild_once_the_retry_window_passes() {
+    use std::time::Instant;
+
+    use super::{CheckoutSchedule, PendingCheckout};
+    use crate::index::text_indexer::writers::CheckoutError;
+
+    let pool = brain_index::WriterPermits::new(1, Duration::from_secs(1));
+    let schedule = CheckoutSchedule::for_pool(&pool);
+    let window = crate::index::text_indexer::shutdown_retry_window(&pool);
+    let space = SpaceAddress::new(NS, home_space());
+    let withdrawn = || CheckoutError::from(brain_index::LexicalOpenError::Withdrawn { space });
+    let now = Instant::now();
+
+    let mut within = PendingCheckout::Retry {
+        attempts: 3,
+        at: now,
+        failing_since: Some(now),
+    };
+    within.failed(space, None, withdrawn(), schedule);
+    assert!(matches!(within, PendingCheckout::Retry { attempts: 4, .. }));
+
+    let mut waited_for_a_writer = PendingCheckout::Retry {
+        attempts: 40,
+        at: now,
+        failing_since: None,
+    };
+    waited_for_a_writer.failed(space, None, withdrawn(), schedule);
+    assert!(matches!(waited_for_a_writer, PendingCheckout::Retry { .. }));
+
+    let mut spent = PendingCheckout::Retry {
+        attempts: 3,
+        at: now,
+        failing_since: Some(now - window),
+    };
+    spent.failed(space, None, withdrawn(), schedule);
+    assert!(matches!(spent, PendingCheckout::RebuildRequired(_)));
 }

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use super::{shutdown_retry_window, teardown_flush_wait, CHECKOUT_RETRY_CAP};
+use super::{checkout_retry_cap, shutdown_retry_window, teardown_flush_wait};
 
 const BOUNDS: [Duration; 6] = [
     Duration::ZERO,
@@ -23,9 +23,22 @@ fn a_stopping_indexer_retries_for_one_release_bound_and_one_retry_delay() {
         let writers = brain_index::WriterPermits::new(1, bound);
         assert_eq!(
             shutdown_retry_window(&writers),
-            bound + CHECKOUT_RETRY_CAP,
+            bound + checkout_retry_cap(&writers),
             "release bound {bound:?}"
         );
+    }
+}
+
+#[test]
+fn the_checkout_retry_cap_is_the_pools_release_bound() {
+    for bound in BOUNDS {
+        let writers = brain_index::WriterPermits::new(1, bound);
+        assert_eq!(
+            checkout_retry_cap(&writers),
+            bound,
+            "release bound {bound:?}"
+        );
+        assert_eq!(shutdown_retry_window(&writers), bound.saturating_mul(2));
     }
 }
 

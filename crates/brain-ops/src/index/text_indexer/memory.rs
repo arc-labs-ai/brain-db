@@ -601,10 +601,41 @@ struct MemoryWriterFields {
     handle: brain_index::IndexHandle,
 }
 
+/// The first deferred-checkout retry delay: one millisecond, the resolution
+/// of the indexer's timers, so the first retry comes at the first instant the
+/// schedule can name. Delays double from it, which keeps a retry's lag behind
+/// a returned writer no longer than the time already waited plus this first
+/// step, at the cost of one failed attempt per doubling up to the cap.
 #[cfg(target_os = "linux")]
-const CHECKOUT_RETRIES: u32 = 8;
+const CHECKOUT_RETRY_BASE: Duration = Duration::from_millis(1);
+
+/// The deferred-checkout retry schedule a writer pool implies: delays double
+/// from [`CHECKOUT_RETRY_BASE`] up to the pool's release bound, and a transient
+/// checkout failure is retried for one shutdown retry window before the
+/// space requires a rebuild.
 #[cfg(target_os = "linux")]
-const CHECKOUT_RETRY_BASE_MS: u64 = 25;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckoutSchedule {
+    cap: Duration,
+    window: Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl CheckoutSchedule {
+    fn for_pool(writers: &brain_index::WriterPermits) -> Self {
+        Self {
+            cap: super::checkout_retry_cap(writers).max(CHECKOUT_RETRY_BASE),
+            window: super::shutdown_retry_window(writers),
+        }
+    }
+
+    /// The delay before retry number `attempt`, counted from zero.
+    fn delay(self, attempt: u32) -> Duration {
+        CHECKOUT_RETRY_BASE
+            .saturating_mul(2_u32.saturating_pow(attempt))
+            .min(self.cap)
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -614,6 +645,9 @@ enum PendingCheckout {
     Retry {
         attempts: u32,
         at: Instant,
+        /// When the first transient checkout failure of this run was seen;
+        /// `None` while the batch has only waited for a free writer.
+        failing_since: Option<Instant>,
     },
     RebuildRequired(RepairBackoff),
     Repairing,
@@ -621,14 +655,22 @@ enum PendingCheckout {
 
 #[cfg(target_os = "linux")]
 impl PendingCheckout {
-    fn defer_for_permit(&mut self) {
-        let attempts = match self {
-            Self::Retry { attempts, .. } => *attempts,
-            _ => 0,
+    /// No writer was free. The request to release one is out, so the batch
+    /// waits for it on the doubling schedule and never requires a rebuild
+    /// for want of a writer.
+    fn defer_for_permit(&mut self, schedule: CheckoutSchedule) {
+        let (attempts, failing_since) = match self {
+            Self::Retry {
+                attempts,
+                failing_since,
+                ..
+            } => (*attempts, *failing_since),
+            _ => (0, None),
         };
         *self = Self::Retry {
-            attempts,
-            at: Instant::now() + Duration::from_millis(CHECKOUT_RETRY_BASE_MS),
+            attempts: attempts.saturating_add(1),
+            at: Instant::now() + schedule.delay(attempts),
+            failing_since,
         };
     }
 
@@ -653,23 +695,30 @@ impl PendingCheckout {
         space: SpaceAddress,
         head: Option<&MemoryLexicalBatch>,
         error: super::writers::CheckoutError,
+        schedule: CheckoutSchedule,
     ) {
         use super::writers::CheckoutError;
 
-        let attempts = match self {
-            Self::Retry { attempts, .. } => *attempts,
-            _ => 0,
+        let now = Instant::now();
+        let (attempts, failing_since) = match self {
+            Self::Retry {
+                attempts,
+                failing_since,
+                ..
+            } => (*attempts, failing_since.unwrap_or(now)),
+            _ => (0, now),
         };
         let transient = matches!(
             error,
             CheckoutError::CustodyUnavailable(_) | CheckoutError::Withdrawn(_)
         );
-        if transient && attempts < CHECKOUT_RETRIES {
-            let delay_ms = (CHECKOUT_RETRY_BASE_MS << attempts)
-                .min(super::CHECKOUT_RETRY_CAP.as_millis() as u64);
+        if transient && now.saturating_duration_since(failing_since) < schedule.window {
+            let delay = schedule.delay(attempts);
+            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
             *self = Self::Retry {
-                attempts: attempts + 1,
-                at: Instant::now() + Duration::from_millis(delay_ms),
+                attempts: attempts.saturating_add(1),
+                at: now + delay,
+                failing_since: Some(failing_since),
             };
             tracing::debug!(
                 target: "brain_ops::text_indexer",
@@ -998,9 +1047,8 @@ async fn run_loop(
                 }
             }
             NextOp::Disconnected | NextOp::Shutdown => {
-                let retry_budget = super::CHECKOUT_RETRY_CAP * CHECKOUT_RETRIES;
-                let retry_until = Instant::now()
-                    + retry_budget.min(super::shutdown_retry_window(writers.indexes().writers()));
+                let retry_until =
+                    Instant::now() + super::shutdown_retry_window(writers.indexes().writers());
                 if let Some(flight) = repair_flight.take() {
                     let ack = flight.ack.try_recv().unwrap_or(MemoryRepairAck::Retry);
                     settle_repair(&mut pending, &mut pending_total, flight, ack);
@@ -1323,6 +1371,7 @@ async fn flush_space(
                             space,
                             head.and_then(MemoryTextOp::stamped_batch),
                             error.into(),
+                            CheckoutSchedule::for_pool(writers.indexes().writers()),
                         );
                         return true;
                     }
@@ -1346,7 +1395,9 @@ async fn flush_space(
             return true;
         }
         super::Checkout::NoPermit => {
-            batch.checkout.defer_for_permit();
+            batch
+                .checkout
+                .defer_for_permit(CheckoutSchedule::for_pool(writers.indexes().writers()));
             tracing::debug!(
                 target: "brain_ops::text_indexer",
                 namespace = space.namespace().raw(),
@@ -1356,9 +1407,12 @@ async fn flush_space(
             return true;
         }
         super::Checkout::Failed(error) => {
-            batch
-                .checkout
-                .failed(space, head.and_then(MemoryTextOp::stamped_batch), error);
+            batch.checkout.failed(
+                space,
+                head.and_then(MemoryTextOp::stamped_batch),
+                error,
+                CheckoutSchedule::for_pool(writers.indexes().writers()),
+            );
             return true;
         }
         super::Checkout::Ready(open) => *open,
