@@ -1,20 +1,17 @@
-//! A confident head of the answered-question lane keeps a place on the page.
+//! Confident heads of the answered-question lane keep places on the page.
 //!
 //! Rank fusion adds every lane's vote, so a memory that one precise lane
 //! ranks first but the broad passage lanes rank low can fall below the page.
 //! The answered-question lane matches the cue against questions the memory
 //! was written to answer, and its score is the cue's cosine to the closest
 //! one: the cosine the relevance judgement reads against the space's question
-//! scale. A head of that lane ([`QUESTION_HEADS`] places deep) whose cosine
-//! that scale judges answering (confidence at least one half) is reserved a
-//! place: when weighing left it below the page, it takes the page's last
-//! place, and the lowest page hit that is not a reserved head moves to just
-//! below the page. At most
-//! [`RESERVED_PLACES`] hits are placed this way, in lane rank order; a head
-//! already on the page uses no reserved place. Without a measured question
-//! scale nothing is reserved and the page is the fused order. A memory
-//! weighing removed (forgotten, refused, below the salience floor, withheld
-//! behind its summary) is never brought back.
+//! scale. Every head that the scale judges answering (confidence at least
+//! one half) is eligible. Heads below the page are placed at its end in lane
+//! rank order while the page keeps one lane place. Each displaces the lowest
+//! page hit that is not reserved, which moves to just below the page. A head
+//! already on the page stays on the page. Without a measured question scale
+//! no heads are reserved. A memory weighing removed (forgotten, refused,
+//! below the salience floor, withheld behind its summary) is never brought back.
 //!
 //! A graph walk's complete, kind-matching answer path reserves places the
 //! same way, ahead of the question heads: the first admitted evidence memory
@@ -29,11 +26,6 @@ use brain_index::{RankedItem, RankedItemId};
 use super::relevance::CosineScale;
 use crate::retrieval::fusion::FusedItem;
 
-/// How deep in the answered-question lane a head may be reserved.
-pub const QUESTION_HEADS: usize = 2;
-/// The most hits one page holds by reservation.
-pub const RESERVED_PLACES: usize = 1;
-
 /// The walk's answer memories, then the answered-question lane's confident
 /// heads, in lane rank order.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -43,16 +35,16 @@ pub struct PageReservation {
 }
 
 impl PageReservation {
-    /// The heads of `ranked` (the answered-question lane, scored by the cue's
-    /// question cosine, ranked from one) at most [`QUESTION_HEADS`] deep whose
-    /// cosine `scale` judges answering, in rank order; none without a scale.
+    /// Every head of `ranked` (the answered-question lane) whose cosine
+    /// `scale` judges answering, in rank order. No heads are reserved without
+    /// a scale.
     pub fn of_question_lane(ranked: &[RankedItem], scale: Option<&CosineScale>) -> Self {
         let Some(scale) = scale else {
             return Self::default();
         };
         let mut heads: Vec<(u32, MemoryId)> = ranked
             .iter()
-            .filter(|item| item.rank as usize <= QUESTION_HEADS && scale.answers(item.score))
+            .filter(|item| scale.answers(item.score))
             .filter_map(|item| match item.id {
                 RankedItemId::Memory(id) => Some((item.rank, id)),
                 _ => None,
@@ -105,33 +97,22 @@ impl PageReservation {
     }
 
     /// Places the reserved memories that `ranks` holds below its first
-    /// `limit` at the end of the page: walk memories first, then at most
-    /// [`RESERVED_PLACES`] question heads; the reserved memories already on
-    /// the page and those placed number at most one fewer than the page
-    /// holds. Each placed memory displaces the lowest page hit that is not
-    /// itself reserved, which moves, in its order, to just below the page.
+    /// `limit` at the end of the page, with walk memories first and then
+    /// answering question heads in lane rank order. The page budget leaves
+    /// one lane place and counts reserved memories already on the page.
+    /// Each placed memory displaces the lowest page hit that is not itself
+    /// reserved, which moves, in its order, to just below the page.
     /// Returns the memories placed.
     pub fn place(&self, ranks: &mut Vec<FusedItem>, limit: usize) -> Vec<MemoryId> {
         let page = limit.min(ranks.len());
         let room = page.saturating_sub(1);
         let mut held = Vec::new();
         let mut below: Vec<(usize, MemoryId)> = Vec::new();
-        let mut heads_below = 0;
-        let reserved = self
-            .walk
-            .iter()
-            .map(|memory| (*memory, true))
-            .chain(self.heads.iter().map(|memory| (*memory, false)));
-        for (memory, walked) in reserved {
+        for &memory in self.walk.iter().chain(&self.heads) {
             let target = RankedItemId::Memory(memory);
             match ranks.iter().position(|item| item.id == target) {
                 Some(at) if at < page => held.push(at),
-                Some(at)
-                    if below.len() < room
-                        && (walked || heads_below < RESERVED_PLACES)
-                        && below.iter().all(|&(placed, _)| placed != at) =>
-                {
-                    heads_below += usize::from(!walked);
+                Some(at) if below.len() < room && below.iter().all(|&(placed, _)| placed != at) => {
                     below.push((at, memory));
                 }
                 _ => {}
