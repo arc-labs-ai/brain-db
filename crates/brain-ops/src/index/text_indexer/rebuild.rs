@@ -326,6 +326,7 @@ fn rebuild_with(
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
     let mut writer = index.writer_with_num_threads(1, super::writer_heap::bytes())?;
+    writer.set_merge_policy(super::merge_policy::policy());
     let (rows, payload) = populate(&mut writer, &index)?;
     let mut prepared = writer.prepare_commit()?;
     prepared.set_payload(&payload);

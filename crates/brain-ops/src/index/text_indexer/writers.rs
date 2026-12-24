@@ -56,7 +56,8 @@ impl From<CheckoutError> for String {
 
 /// Build the group-commit `IndexWriter` shared by both indexers: one writer
 /// thread, on the heap [`super::writer_heap::bytes`] holds for every lexical
-/// writer in this process. The caller holds a writer permit.
+/// writer in this process, merging under [`super::merge_policy::policy`]. The
+/// caller holds a writer permit.
 fn build_indexer_writer(
     indexes: &LexicalIndexes,
     space: SpaceAddress,
@@ -64,10 +65,12 @@ fn build_indexer_writer(
     lexical: &SpaceLexical,
 ) -> Result<tantivy::IndexWriter, CheckoutError> {
     let handle = admit_handle(indexes, space, scope, lexical)?;
-    handle
+    let writer = handle
         .index
         .writer_with_num_threads(1, super::writer_heap::bytes())
-        .map_err(CheckoutError::Writer)
+        .map_err(CheckoutError::Writer)?;
+    writer.set_merge_policy(super::merge_policy::policy());
+    Ok(writer)
 }
 
 fn scope_handle(lexical: &SpaceLexical, scope: LexicalScope) -> &IndexHandle {

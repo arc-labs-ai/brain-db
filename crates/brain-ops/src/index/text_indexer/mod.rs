@@ -27,6 +27,7 @@
 #[cfg(all(test, target_os = "linux"))]
 mod erase;
 pub mod memory;
+pub mod merge_policy;
 pub mod rebuild;
 pub mod statement;
 mod updates;
