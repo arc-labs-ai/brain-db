@@ -501,6 +501,7 @@ impl BindingRepair {
 /// The projection check that kept an extracted fact from filing a claim.
 /// Each refusal is counted, so no extracted fact is left out silently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClaimRefusal {
     /// Content held inside a frame an agent holds (what someone says,
     /// believes, wants or asks), and no self-report.

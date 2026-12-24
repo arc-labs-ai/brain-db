@@ -11,10 +11,32 @@ use serde::{Deserialize, Serialize};
 /// Distinct from a memory's said-at: the said-at is when the source was
 /// said, the occurred time is when what it says happened.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "OccurredTimeRepr")]
 pub struct OccurredTime {
     start_unix_nanos: i64,
     end_unix_nanos: Option<i64>,
     approximate: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "OccurredTime")]
+struct OccurredTimeRepr {
+    start_unix_nanos: i64,
+    end_unix_nanos: Option<i64>,
+    approximate: bool,
+}
+
+impl TryFrom<OccurredTimeRepr> for OccurredTime {
+    type Error = &'static str;
+
+    fn try_from(value: OccurredTimeRepr) -> Result<Self, Self::Error> {
+        Self::new(
+            value.start_unix_nanos,
+            value.end_unix_nanos,
+            value.approximate,
+        )
+        .ok_or("occurred time end must be after start")
+    }
 }
 
 impl OccurredTime {

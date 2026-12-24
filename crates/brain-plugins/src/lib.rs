@@ -29,11 +29,13 @@
 //!
 //! # Failure isolation
 //!
-//! Every plugin call this registry makes is wrapped in
-//! `std::panic::catch_unwind`. Errors and panics are logged via
-//! `tracing::warn!` and translated into [`PluginError::Failed`] /
-//! [`PluginError::Panicked`]; the registry returns the items as they
-//! stand and reports the failure in its outcome row (fail-open).
+//! The registry runs every plugin hook (`initialize`, `shutdown`, `enrich`,
+//! and `fetch`) inside [`brain_core::contain`]. A panic becomes
+//! [`PluginError::Panicked`] even under the server's abort hook. A panicking
+//! initializer leaves the plugin unregistered. A shutdown panic is logged
+//! and every remaining plugin is still shut down. Enricher failures are
+//! logged and reported in the outcome row, and the chain continues with the
+//! items as the failing plugin left them.
 //!
 //! # Example
 //!

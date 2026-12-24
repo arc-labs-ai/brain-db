@@ -1,10 +1,10 @@
 //! Panic containment for computations over untrusted input.
 //!
-//! A panic inside [`contain`] ends only that computation: the caller gets a
-//! [`ContainedPanic`] naming where it happened and its thread keeps serving.
-//! Once [`abort_on_uncontained_panics`] has run, a panic anywhere else still
-//! reports and ends the process, so shared state is never left half-updated
-//! by an unwind nobody catches.
+//! [`contain`] silently turns a panic into a [`ContainedPanic`] with its site.
+//! [`forward_panics`] reports a panic and returns its original payload so the
+//! caller can resume unwinding. The innermost boundary decides how to report.
+//! Once [`abort_on_uncontained_panics`] has run, a panic outside both boundaries
+//! reports and ends the process.
 
 use std::cell::Cell;
 use std::fmt;
@@ -14,6 +14,7 @@ use std::sync::Once;
 
 thread_local! {
     static CONTAINED_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static BOUNDARY_KIND: Cell<BoundaryKind> = const { Cell::new(BoundaryKind::Silent) };
     static LAST_SITE: Cell<Option<PanicSite>> = const { Cell::new(None) };
 }
 
@@ -68,16 +69,24 @@ impl ContainedPanic {
 /// the caller reports the [`ContainedPanic`].
 pub fn contain<T>(work: impl FnOnce() -> T) -> Result<T, ContainedPanic> {
     install_hook();
-    let _scope = ContainedScope::enter();
+    let _scope = ContainedScope::enter(BoundaryKind::Silent);
     panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
+        let site = LAST_SITE.with(Cell::take);
         drop(payload);
-        ContainedPanic {
-            site: LAST_SITE.with(Cell::take),
-        }
+        ContainedPanic { site }
     })
 }
 
-/// Makes every panic outside [`contain`] report and then abort the process.
+/// Runs `work`, reporting a panic and returning its original payload so the
+/// caller can resume unwinding. The shared-state requirements of [`contain`]
+/// also apply here.
+pub fn forward_panics<T>(work: impl FnOnce() -> T) -> std::thread::Result<T> {
+    install_hook();
+    let _scope = ContainedScope::enter(BoundaryKind::Forward);
+    panic::catch_unwind(AssertUnwindSafe(work))
+}
+
+/// Makes every panic outside a containment boundary report and abort the process.
 /// The server binary calls this once, before it starts any thread.
 pub fn abort_on_uncontained_panics() {
     ABORT_UNCONTAINED.store(true, Ordering::Release);
@@ -89,12 +98,17 @@ fn install_hook() {
         let report = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             if CONTAINED_DEPTH.with(Cell::get) > 0 {
-                let site = info.location().map(|location| PanicSite {
-                    file: location.file().into(),
-                    line: location.line(),
-                    column: location.column(),
-                });
-                LAST_SITE.with(|last| last.set(site));
+                match BOUNDARY_KIND.with(Cell::get) {
+                    BoundaryKind::Silent => {
+                        let site = info.location().map(|location| PanicSite {
+                            file: location.file().into(),
+                            line: location.line(),
+                            column: location.column(),
+                        });
+                        LAST_SITE.with(|last| last.set(site));
+                    }
+                    BoundaryKind::Forward => report(info),
+                }
                 return;
             }
             report(info);
@@ -105,19 +119,29 @@ fn install_hook() {
     });
 }
 
-/// Marks this thread as inside [`contain`] for as long as it lives, including
-/// while a panic unwinds through it.
-struct ContainedScope;
+#[derive(Clone, Copy)]
+enum BoundaryKind {
+    Silent,
+    Forward,
+}
+
+/// Restores the enclosing panic boundary when the scope ends.
+struct ContainedScope {
+    previous_kind: BoundaryKind,
+}
 
 impl ContainedScope {
-    fn enter() -> Self {
+    fn enter(kind: BoundaryKind) -> Self {
         CONTAINED_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Self
+        Self {
+            previous_kind: BOUNDARY_KIND.with(|current| current.replace(kind)),
+        }
     }
 }
 
 impl Drop for ContainedScope {
     fn drop(&mut self) {
+        BOUNDARY_KIND.with(|current| current.set(self.previous_kind));
         CONTAINED_DEPTH.with(|depth| depth.set(depth.get() - 1));
     }
 }
@@ -149,5 +173,26 @@ mod tests {
             CONTAINED_DEPTH.with(Cell::get)
         });
         assert_eq!(outer, Ok(1));
+    }
+
+    #[test]
+    fn forwarding_returns_the_original_payload_and_restores_the_boundary() {
+        let (payload, depth, kind) = contain(|| {
+            let result: std::thread::Result<()> = forward_panics(|| panic!("forwarded fault"));
+            (
+                result,
+                CONTAINED_DEPTH.with(Cell::get),
+                BOUNDARY_KIND.with(Cell::get),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            payload.unwrap_err().downcast_ref::<&str>(),
+            Some(&"forwarded fault")
+        );
+        assert_eq!(depth, 1);
+        assert!(matches!(kind, BoundaryKind::Silent));
+        assert_eq!(CONTAINED_DEPTH.with(Cell::get), 0);
+        assert_eq!(forward_panics(|| 7).unwrap(), 7);
     }
 }

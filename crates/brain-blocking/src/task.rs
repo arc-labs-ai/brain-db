@@ -1,10 +1,12 @@
 //! One offloaded job and the future that resolves to its result.
 
 use std::future::Future;
-use std::panic::{self, AssertUnwindSafe};
+use std::panic;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
+
+use brain_core::forward_panics;
 
 use crate::pool::{Job, Shared, Submitted};
 
@@ -80,7 +82,7 @@ impl<R: Send + 'static> Blocking<R> {
         let slot = Arc::new(Slot::new());
         let finished = Arc::clone(&slot);
         let job: Job = Box::new(move || {
-            finished.finish(panic::catch_unwind(AssertUnwindSafe(job)));
+            finished.finish(forward_panics(job));
         });
         let mut blocking = Self {
             shared,
@@ -121,5 +123,67 @@ impl<R> Drop for Blocking<R> {
         if let Some(waiter) = self.waiter.take() {
             self.shared.abandon(waiter);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Pool;
+    use brain_core::bounds::BlockingLanes;
+    use std::panic::AssertUnwindSafe;
+    use std::process::Command;
+    use std::task::Wake;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_blocking_panic_is_reported_once_and_re_raised_with_its_payload() {
+        const CHILD_CASE: &str = "BRAIN_BLOCKING_TASK_CHILD_CASE";
+        const CASE: &str = concat!(
+            module_path!(),
+            "::a_blocking_panic_is_reported_once_and_re_raised_with_its_payload"
+        );
+        const MESSAGE: &str = "blocking job payload";
+
+        if std::env::var(CHILD_CASE).is_ok_and(|case| case == CASE) {
+            struct Unpark(thread::Thread);
+
+            impl Wake for Unpark {
+                fn wake(self: Arc<Self>) {
+                    self.0.unpark();
+                }
+            }
+
+            brain_core::abort_on_uncontained_panics();
+            let pool = Pool::new(BlockingLanes::for_machine(Some(2), 1), "blk-payload");
+            let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut job = pool.spawn::<_, ()>(|| panic::panic_any(MESSAGE));
+                let waker = Waker::from(Arc::new(Unpark(thread::current())));
+                let mut cx = Context::from_waker(&waker);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Poll::Ready(()) = Pin::new(&mut job).poll(&mut cx) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the blocking job never finished");
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+            }))
+            .expect_err("the awaiter re-raises the job's panic");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&MESSAGE));
+            return;
+        }
+
+        let test = CASE.split_once("::").expect("the test has a crate path").1;
+        let output = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_CASE, CASE)
+            .output()
+            .expect("the child test process starts");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stderr}", output.status);
+        assert_eq!(stderr.matches(MESSAGE).count(), 1, "{stderr}");
+        assert!(stderr.contains("task.rs:"), "{stderr}");
     }
 }

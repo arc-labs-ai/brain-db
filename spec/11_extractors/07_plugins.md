@@ -35,7 +35,8 @@ pub trait RecallPlugin: Send + Sync {
     fn plugin_name(&self) -> &'static str;
     /// Called once at registry build time. An error blocks registration.
     fn initialize(&self, config: &serde_json::Value) -> PluginResult<()>;
-    /// Optional; called on shard shutdown. Errors are logged, not fatal.
+    /// Optional; called on shard shutdown. Errors and panics are logged.
+    /// Every remaining plugin is still shut down.
     fn shutdown(&self) -> PluginResult<()> { Ok(()) }
 }
 
@@ -118,21 +119,17 @@ decides whether it is usable.
 
 ## 5. Panic-safe dispatch
 
-Every `enrich` and every `fetch` call is wrapped in
-`std::panic::catch_unwind`. A panicking plugin has its panic caught at the
-dispatch boundary, converted to `PluginError::Panicked { plugin_id, message }`,
-and logged at `warn`. The batch continues **fail-open**: the pipeline proceeds
-with the items as the plugin left them, un-enriched and with no rollback. The
-registry returns one `EnricherOutcome { plugin_id, result }` per registered
-enricher, successful or not, in registration order, so a caller can attribute
-metrics and audit rows without re-resolving the order.
+The registry runs every `initialize`, `shutdown`, `enrich`, and `fetch` hook
+inside `brain_core::contain`. A panic becomes
+`PluginError::Panicked { plugin_id, message }` even under the server's abort
+hook. A panicking initializer returns that error and leaves the plugin
+unregistered. A shutdown panic is logged at WARN and every remaining plugin
+is still shut down. A fetch panic is logged at WARN and returned to the caller.
 
-A returned `Err` is treated the same way as a panic: logged at `warn`, recorded
-in that plugin's outcome, and the batch carries on.
-
-Plugins are third-party code; Brain's correctness guarantees do not extend to
-"a buggy third-party plugin will not crash a shard". Catching the panic keeps
-the shard's other work alive while making the failure visible.
+Enricher errors and panics are logged at WARN and recorded in the plugin's
+outcome. The batch continues **fail-open** with the items as the failing
+plugin left them. The registry returns one `EnricherOutcome { plugin_id, result }`
+per registered enricher in registration order.
 
 Two ceilings bound a dispatch, both truncate-and-warn rather than refuse.
 `MAX_ENRICHER_BATCH_ITEMS = 10_000` caps the item vector an enricher may leave

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_core::contain;
 use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tracing::{Instrument, Span};
 
@@ -36,6 +37,12 @@ impl Scheduler {
 
     pub async fn wait_until_idle(&self, timeout: Duration) {
         self.active.wait_until_idle(timeout).await;
+    }
+
+    #[cfg(test)]
+    pub fn with_test_model(mut self, model: impl ExtractionModel + 'static) -> Self {
+        self.model = Arc::new(Mutex::new(ModelState::Loaded(Box::new(model))));
+        self
     }
 
     pub fn submit(
@@ -76,7 +83,11 @@ impl Scheduler {
                     let _active = active;
                     span.in_scope(|| {
                         let batch_progress = BatchProgress::new(progress);
-                        let result = worker.run_batch(model, request, &batch_progress);
+                        let result = contain(|| worker.run_batch(model, request, &batch_progress))
+                            .unwrap_or_else(|panic| {
+                                tracing::warn!(error = %panic, "extraction worker batch panicked");
+                                Err(Failure::internal())
+                            });
                         reply(send, Response::new(batch_id, result));
                     })
                 });

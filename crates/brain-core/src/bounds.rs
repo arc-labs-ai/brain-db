@@ -608,7 +608,7 @@ pub struct MachineBounds {
     /// Workers the glommio-to-tokio bridge runs.
     pub bridge_worker_threads: usize,
     /// Threads this process's runtime tiers run at once: one executor per
-    /// shard plus every runtime's workers.
+    /// shard plus every runtime's workers, capped at `usize::MAX`.
     pub runtime_threads_total: usize,
     /// Blocking threads this process's shard pools can run at once: every
     /// shard at its ceiling.
@@ -645,10 +645,12 @@ impl MachineBounds {
     }
 
     /// Bytes shared by provider payloads and namespace-sweep preparation.
-    /// The exact-space reservation leaves at least half for this shared pool.
+    /// The pool receives what remains after the exact-space reservation.
     #[must_use]
     pub fn derivation_provider_budget_bytes(&self) -> u64 {
-        let exact_space_bytes = self.derivation_preparation_bytes * self.shards.max(1) as u64;
+        let exact_space_bytes = self
+            .derivation_preparation_bytes
+            .saturating_mul(self.shards.max(1) as u64);
         self.derivation_budget_bytes
             .saturating_sub(exact_space_bytes)
     }
@@ -918,6 +920,13 @@ pub fn dispatch_permits_for(
 #[must_use]
 pub fn runtime_thread_floor_total(shards: usize) -> usize {
     shards.saturating_add(3 * MIN_RUNTIME_THREADS_PER_TIER)
+}
+
+fn runtime_thread_total(shards: usize, connection: usize, provider: usize, bridge: usize) -> usize {
+    shards
+        .saturating_add(connection)
+        .saturating_add(provider)
+        .saturating_add(bridge)
 }
 
 /// One unit's slice of a process-wide share, never below `floor`.
@@ -1207,10 +1216,12 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         conn_worker_threads,
         provider_worker_threads,
         bridge_worker_threads,
-        runtime_threads_total: shards
-            + conn_worker_threads
-            + provider_worker_threads
-            + bridge_worker_threads,
+        runtime_threads_total: runtime_thread_total(
+            shards,
+            conn_worker_threads,
+            provider_worker_threads,
+            bridge_worker_threads,
+        ),
         blocking_threads_total: shards.saturating_mul(blocking_lanes.ceiling()),
     }
 }
@@ -1274,10 +1285,12 @@ pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
             lanes,
         });
     }
-    let tiers = bounds.shards
-        + bounds.conn_worker_threads
-        + bounds.provider_worker_threads
-        + bounds.bridge_worker_threads;
+    let tiers = runtime_thread_total(
+        bounds.shards,
+        bounds.conn_worker_threads,
+        bounds.provider_worker_threads,
+        bounds.bridge_worker_threads,
+    );
     if bounds.runtime_threads_total != tiers {
         return Err(Violation::ThreadTotalDisagreesWithTiers {
             total: bounds.runtime_threads_total,

@@ -28,6 +28,7 @@ impl StageClock {
     }
 
     /// Mark a stage at the time it ended on the worker serving the request.
+    /// An end before the previous mark records zero without moving the clock back.
     pub fn mark_at(&self, stage: Stage, now: Instant) {
         let index = stage as usize;
         let bit = 1 << index;
@@ -36,7 +37,9 @@ impl StageClock {
             self.twice.set(self.twice.get().saturating_add(1));
             return;
         }
-        let previous = self.last.replace(now);
+        let previous = self.last.get();
+        let now = now.max(previous);
+        self.last.set(now);
         let elapsed_us = now.duration_since(self.start).as_micros()
             - previous.duration_since(self.start).as_micros();
         self.us[index].set(u32::try_from(elapsed_us).unwrap_or(u32::MAX));

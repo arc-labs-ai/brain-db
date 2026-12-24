@@ -26,13 +26,28 @@ pub enum MemoryKind {
 /// minimum a memory hit must clear to stay in the candidate set — never as
 /// a term in the ranking score.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "SalienceRepr")]
 pub struct Salience(f32);
 
+#[derive(Deserialize)]
+#[serde(rename = "Salience")]
+struct SalienceRepr(f32);
+
+impl From<SalienceRepr> for Salience {
+    fn from(value: SalienceRepr) -> Self {
+        Self::new(value.0)
+    }
+}
+
 impl Salience {
-    /// Construct a salience score, clamping to `[0.0, 1.0]`.
+    /// Construct a salience score, clamping to `[0.0, 1.0]` and treating NaN as zero.
     #[must_use]
     pub fn new(value: f32) -> Self {
-        Self(value.clamp(0.0, 1.0))
+        Self(if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        })
     }
 
     #[must_use]

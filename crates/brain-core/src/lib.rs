@@ -58,7 +58,9 @@ pub mod truth;
 pub mod worker_defaults;
 pub mod worker_state;
 
-pub use fault_containment::{abort_on_uncontained_panics, contain, ContainedPanic, PanicSite};
+pub use fault_containment::{
+    abort_on_uncontained_panics, contain, forward_panics, ContainedPanic, PanicSite,
+};
 pub use leading_zero_lanes::LeadingZeroLanes;
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};

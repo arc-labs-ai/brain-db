@@ -1299,6 +1299,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
     }
 
     /// Open a directly wrapped payload key under the admitted generation root.
+    ///
+    /// # Errors
+    /// Returns [`KeystoreError::SpaceKeyDestroyed`] for a purged root or [`KeystoreError::UnknownSpaceKey`] for an unminted root.
     pub fn unwrap_generation_payload(
         &self,
         ring: &KeyRing,
@@ -1311,6 +1314,12 @@ impl<R: WriteOnceReplica> Keystore<R> {
             None => KeyId::space_payload_key(names.namespace(), names.space()),
         };
         let root = KeyId::space_key(names.namespace(), names.space());
+        if let Some(t) = self.state.tombstones.get(&root) {
+            return Err(KeystoreError::SpaceKeyDestroyed {
+                key_id: root,
+                seq: t.seq,
+            });
+        }
         let entry = self
             .state
             .space_keys
@@ -1430,15 +1439,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
     ) -> Result<Rotated, KeystoreError> {
         self.persistence.require_ready()?;
         let key_id = KeyId::space_key(namespace, space);
-        let from_generation = self
-            .state
-            .space_keys
-            .get(&key_id)
-            .ok_or(KeystoreError::UnknownSpaceKey { key_id })?
-            .generation;
+        let (old, from_generation) = self.open_space_key(ring, namespace, key_id)?;
         let to_generation = from_generation + 1;
 
-        let old = self.space_key(ring, namespace, key_id)?;
         let new = SpaceKey::generate()?;
 
         let children = self.wrappings_beneath(key_id);
@@ -1645,15 +1648,8 @@ impl<R: WriteOnceReplica> Keystore<R> {
 
         let (parent_id, generation, wrapping) = match parent {
             Parent::Space(id) => {
-                let generation = self
-                    .state
-                    .space_keys
-                    .get(&id)
-                    .ok_or(KeystoreError::UnknownSpaceKey { key_id: id })?
-                    .generation;
-                let wrapping = self
-                    .space_key(ring, namespace, id)?
-                    .wrapping_ring(generation)?;
+                let (space_key, generation) = self.open_space_key(ring, namespace, id)?;
+                let wrapping = space_key.wrapping_ring(generation)?;
                 (id, generation, wrapping)
             }
             Parent::DataKey(id) => {
@@ -1749,6 +1745,16 @@ impl<R: WriteOnceReplica> Keystore<R> {
         namespace: &str,
         key_id: KeyId,
     ) -> Result<SpaceKey, KeystoreError> {
+        self.open_space_key(ring, namespace, key_id)
+            .map(|(key, _)| key)
+    }
+
+    fn open_space_key(
+        &self,
+        ring: &KeyRing,
+        namespace: &str,
+        key_id: KeyId,
+    ) -> Result<(SpaceKey, u32), KeystoreError> {
         self.persistence.require_ready()?;
         if let Some(t) = self.state.tombstones.get(&key_id) {
             return Err(KeystoreError::SpaceKeyDestroyed { key_id, seq: t.seq });
@@ -1768,7 +1774,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 space_key_binding(namespace, &space_slot(key_id, entry.generation)),
             )?
         };
-        Ok(SpaceKey::from_unwrapped(material)?)
+        Ok((SpaceKey::from_unwrapped(material)?, entry.generation))
     }
 
     /// The space key a wrapped slot's chain roots at, for the enumerations a
@@ -3999,6 +4005,53 @@ mod tests {
             0
         );
         assert_eq!(ks.space_key_generation(NS, SPACE), Some(2));
+    }
+
+    #[test]
+    fn rotating_a_purged_space_cites_its_purge_record_without_reindexing() {
+        let f = Fixture::new();
+        let (mut ks, _, _) = f.with_one_key();
+        let purged = ks.destroy_space_key(&f.signer, NS, SPACE, T0).unwrap();
+        let purge_seq = purged.space_key.evidence.logged().unwrap().record.seq;
+        let mut reindex = Reindexer::default();
+
+        let error = ks
+            .rotate_space_key(&f.ring, NS, SPACE, &mut reindex)
+            .unwrap_err();
+        assert_eq!(reindex.calls, 0);
+        assert!(
+            matches!(error, KeystoreError::SpaceKeyDestroyed { key_id, seq }
+                if key_id == KeyId::space_key(NS, SPACE) && seq == purge_seq),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unwrapping_a_purged_generation_payload_cites_its_purge_record() {
+        let f = Fixture::new();
+        let mut ks =
+            Keystore::create_generation(&f.path(), Arc::clone(&f.replica), f.verifier()).unwrap();
+        let names = GenerationKeyNames::new(
+            "00000000-0000-0000-0000-000000000001",
+            "space/00000000-0000-0000-0000-000000000002/00000000-0000-0000-0000-000000000003",
+        )
+        .unwrap();
+        let proof = ks.mint_generation_root(&f.ring, &names).unwrap();
+        ks.admit_generation_payload(&f.ring, &names, proof.binding(), None)
+            .unwrap();
+        let purged = ks
+            .destroy_space_key(&f.signer, names.namespace(), names.space(), T0)
+            .unwrap();
+        let purge_seq = purged.space_key.evidence.logged().unwrap().record.seq;
+
+        let error = ks
+            .unwrap_generation_payload(&f.ring, &names, proof.binding(), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, KeystoreError::SpaceKeyDestroyed { key_id, seq }
+                if key_id == proof.key_id() && seq == purge_seq),
+            "{error}"
+        );
     }
 
     #[test]

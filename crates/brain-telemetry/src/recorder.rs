@@ -28,7 +28,7 @@ impl StageHistogram {
     fn record(&mut self, us: u64) {
         let bucket = (63 - (us | 1).leading_zeros()).min(31) as usize;
         self.buckets[bucket] += 1;
-        self.sum_us += us;
+        self.sum_us = self.sum_us.saturating_add(us);
     }
 }
 

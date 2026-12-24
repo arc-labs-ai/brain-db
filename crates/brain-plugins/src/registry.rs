@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use brain_core::SpaceId;
+use brain_core::{contain, SpaceId};
 use brain_extractors::enricher_hook::{EnricherHook, EnricherHookOutcome};
 use brain_extractors::framework::item::ExtractedItem;
 
@@ -62,9 +62,8 @@ impl PluginRegistry {
         }
     }
 
-    /// Register an enricher. Calls `initialize(config)`; if that
-    /// errors, the plugin is rejected and the registry is left
-    /// unchanged.
+    /// Register an enricher after successful initialization.
+    /// Initialization errors and panics reject registration.
     ///
     /// Enrichers execute in registration order, so order matters when
     /// one plugin depends on the side effects of another.
@@ -77,7 +76,7 @@ impl PluginRegistry {
         if self.enrichers.iter().any(|p| p.plugin_id() == id) {
             return Err(PluginError::DuplicateId { plugin_id: id });
         }
-        plugin.initialize(config)?;
+        call_plugin(id, || plugin.initialize(config))?;
         tracing::info!(plugin_id = %id, name = %plugin.plugin_name(), "enricher registered");
         self.enrichers.push(plugin);
         Ok(())
@@ -85,6 +84,7 @@ impl PluginRegistry {
 
     /// Register a connector. Connectors are keyed by `plugin_id` so
     /// callers can route to a specific one.
+    /// Initialization errors and panics reject registration.
     pub fn register_connector(
         &mut self,
         plugin: Arc<dyn ConnectorPlugin>,
@@ -94,7 +94,7 @@ impl PluginRegistry {
         if self.connectors.contains_key(id) {
             return Err(PluginError::DuplicateId { plugin_id: id });
         }
-        plugin.initialize(config)?;
+        call_plugin(id, || plugin.initialize(config))?;
         tracing::info!(plugin_id = %id, name = %plugin.plugin_name(), "connector registered");
         self.connectors.insert(id.to_string(), plugin);
         Ok(())
@@ -128,32 +128,24 @@ impl PluginRegistry {
                 now_unix_nanos,
             };
 
-            // Panic catcher — plugins are third-party code; a panic
-            // here must not poison the writer's executor. The pipeline
-            // continues with un-enriched items (fail-open).
-            let result =
-                std::panic::catch_unwind(AssertUnwindSafe(|| plugin.enrich(per_plugin_input)));
-
-            let outcome = match result {
-                Ok(Ok(out)) => Ok(out),
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        plugin_id = %plugin_id,
-                        error = %e,
-                        "enricher returned error; pipeline continues fail-open"
-                    );
-                    Err(e)
-                }
-                Err(panic) => {
-                    let message = panic_message(&panic);
+            let result = call_plugin(plugin_id, || plugin.enrich(per_plugin_input));
+            match &result {
+                Err(PluginError::Panicked { message, .. }) => {
                     tracing::warn!(
                         plugin_id = %plugin_id,
                         message = %message,
                         "enricher panicked; pipeline continues fail-open"
                     );
-                    Err(PluginError::Panicked { plugin_id, message })
                 }
-            };
+                Err(e) => {
+                    tracing::warn!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "enricher returned error; pipeline continues fail-open"
+                    );
+                }
+                Ok(_) => {}
+            }
 
             // Enforce the per-batch ceiling after every plugin so the
             // cumulative enricher chain cannot grow the vector without
@@ -171,10 +163,7 @@ impl PluginRegistry {
                 items.truncate(MAX_ENRICHER_BATCH_ITEMS);
             }
 
-            outcomes.push(EnricherOutcome {
-                plugin_id,
-                result: outcome,
-            });
+            outcomes.push(EnricherOutcome { plugin_id, result });
         }
 
         outcomes
@@ -200,9 +189,8 @@ impl PluginRegistry {
             .ok_or_else(|| PluginError::ConnectorNotFound { id: id.to_string() })?;
         let plugin_id = plugin.plugin_id();
         let max_items = req.max_items;
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| plugin.fetch(req)));
-        match result {
-            Ok(Ok(mut resp)) => {
+        match call_plugin(plugin_id, || plugin.fetch(req)) {
+            Ok(mut resp) => {
                 let cap = max_items as usize;
                 if resp.items.len() > cap {
                     let dropped = resp.items.len() - cap;
@@ -216,15 +204,15 @@ impl PluginRegistry {
                 }
                 Ok(resp)
             }
-            Ok(Err(e)) => Err(e),
-            Err(panic) => {
-                let message = panic_message(&panic);
-                tracing::warn!(
-                    plugin_id = %plugin_id,
-                    message = %message,
-                    "connector panicked"
-                );
-                Err(PluginError::Panicked { plugin_id, message })
+            Err(e) => {
+                if let PluginError::Panicked { message, .. } = &e {
+                    tracing::warn!(
+                        plugin_id = %plugin_id,
+                        message = %message,
+                        "connector panicked"
+                    );
+                }
+                Err(e)
             }
         }
     }
@@ -259,11 +247,11 @@ impl PluginRegistry {
         self.connectors.len()
     }
 
-    /// Call `shutdown` on every registered plugin. Errors are logged
-    /// but do not propagate.
+    /// Call `shutdown` on every registered plugin, logging errors and
+    /// panics and continuing with the remaining plugins.
     pub fn shutdown_all(&self) {
         for plugin in &self.enrichers {
-            if let Err(e) = plugin.shutdown() {
+            if let Err(e) = call_plugin(plugin.plugin_id(), || plugin.shutdown()) {
                 tracing::warn!(
                     plugin_id = %plugin.plugin_id(),
                     error = %e,
@@ -272,7 +260,7 @@ impl PluginRegistry {
             }
         }
         for plugin in self.connectors.values() {
-            if let Err(e) = plugin.shutdown() {
+            if let Err(e) = call_plugin(plugin.plugin_id(), || plugin.shutdown()) {
                 tracing::warn!(
                     plugin_id = %plugin.plugin_id(),
                     error = %e,
@@ -281,6 +269,24 @@ impl PluginRegistry {
             }
         }
     }
+}
+
+fn call_plugin<T>(
+    plugin_id: &'static str,
+    call: impl FnOnce() -> PluginResult<T>,
+) -> PluginResult<T> {
+    contain(|| {
+        std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|payload| {
+            PluginError::Panicked {
+                plugin_id,
+                message: panic_message(&payload),
+            }
+        })?
+    })
+    .map_err(|panic| PluginError::Panicked {
+        plugin_id,
+        message: panic.to_string(),
+    })?
 }
 
 /// Bridge to the pipeline's `EnricherHook` trait. Letting the

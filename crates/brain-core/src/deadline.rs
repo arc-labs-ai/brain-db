@@ -61,12 +61,15 @@ pub struct RequestDeadline {
 
 impl RequestDeadline {
     /// The deadline of a request received at `now`: `client` from then when
-    /// the client sent one, else `service` from then.
+    /// the client sent one, else `service` from then. A budget beyond the
+    /// clock range is capped at the longest representable stage budget.
     #[must_use]
     pub fn resolve(now: Instant, client: Option<Duration>, service: ServiceDeadline) -> Self {
         let budget = client.unwrap_or(service.duration());
         Self {
-            expires_at: now.checked_add(budget).unwrap_or(now),
+            expires_at: now
+                .checked_add(budget)
+                .unwrap_or_else(|| stage_budget_ceiling(now)),
         }
     }
 
@@ -118,6 +121,25 @@ impl RequestDeadline {
             .and_then(|sent| sent.checked_add(attempt))
             .is_some_and(|ends| ends <= self.expires_at)
     }
+}
+
+fn stage_budget_ceiling(now: Instant) -> Instant {
+    let mut upper = Duration::from_nanos(u64::MAX);
+    if let Some(instant) = now.checked_add(upper) {
+        return instant;
+    }
+    let mut lower = Duration::ZERO;
+    let mut latest = now;
+    while upper - lower > Duration::from_nanos(1) {
+        let midpoint = lower + (upper - lower) / 2;
+        if let Some(instant) = now.checked_add(midpoint) {
+            lower = midpoint;
+            latest = instant;
+        } else {
+            upper = midpoint;
+        }
+    }
+    latest
 }
 
 /// A stage's part of the time that remains: its cost against its own cost
