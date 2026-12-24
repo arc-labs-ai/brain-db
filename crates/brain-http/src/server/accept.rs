@@ -70,6 +70,7 @@ pub async fn run(
 
         tokio::select! {
             biased;
+            // A shutdown fired between passes takes priority over accepting.
             () = shutdown.wait() => {
                 debug!(addr = %local_addr, "brain-http shutdown signalled");
                 break;

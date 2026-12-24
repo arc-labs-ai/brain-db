@@ -2,7 +2,7 @@
 //!
 //! [`ShutdownSignal`] is observed by the accept loop and by long-
 //! running handlers. It wraps [`tokio::sync::Notify`] so multiple
-//! awaiters are notified at once.
+//! awaiters are notified at once and later waiters observe shutdown.
 //!
 //! The signal only stops the accept loop. Draining in-flight
 //! connections is [`crate::server::accept::run`]'s own
@@ -12,6 +12,7 @@
 //! handle triggers shutdown; the signal is cloned into the accept
 //! loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
@@ -21,26 +22,32 @@ use tokio::sync::Notify;
 /// [`ShutdownHandle::shutdown`] to fire it.
 #[must_use]
 pub fn channel() -> (ShutdownHandle, ShutdownSignal) {
-    let notify = Arc::new(Notify::new());
+    let state = Arc::new(ShutdownState::default());
     (
         ShutdownHandle {
-            notify: notify.clone(),
+            state: Arc::clone(&state),
         },
-        ShutdownSignal { notify },
+        ShutdownSignal { state },
     )
+}
+
+#[derive(Default)]
+struct ShutdownState {
+    fired: AtomicBool,
+    notify: Notify,
 }
 
 /// Trigger graceful shutdown. Constructed by [`channel`]; passed to
 /// whoever owns the lifecycle (typically `main` or a test).
 pub struct ShutdownHandle {
-    notify: Arc<Notify>,
+    state: Arc<ShutdownState>,
 }
 
 impl ShutdownHandle {
     /// Signal the accept loop to stop and queued connections to drain.
-    /// Idempotent — subsequent calls have no additional effect.
     pub fn shutdown(self) {
-        self.notify.notify_waiters();
+        self.state.fired.store(true, Ordering::Release);
+        self.state.notify.notify_waiters();
     }
 }
 
@@ -49,23 +56,48 @@ impl ShutdownHandle {
 /// closing its event sender). Cheap to clone.
 #[derive(Clone)]
 pub struct ShutdownSignal {
-    notify: Arc<Notify>,
+    state: Arc<ShutdownState>,
 }
 
 impl ShutdownSignal {
-    /// Returns once `ShutdownHandle::shutdown()` is called.
+    /// Returns once `ShutdownHandle::shutdown()` is called, including
+    /// when shutdown precedes the wait.
     ///
     /// Cancel-safe — drops cleanly if the surrounding future is
     /// aborted.
     pub async fn wait(&self) {
-        self.notify.notified().await;
+        let notified = self.state.notify.notified();
+        tokio::pin!(notified);
+        if !notified.as_mut().enable() && !self.state.fired.load(Ordering::Acquire) {
+            notified.await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     use std::time::Duration;
+
+    #[test]
+    fn shutdown_before_first_wait_is_ready() {
+        let (handle, signal) = channel();
+        handle.shutdown();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pin!(signal.wait()).poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn shutdown_between_waits_is_ready() {
+        let (handle, signal) = channel();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pin!(signal.wait()).poll(&mut cx).is_pending());
+        handle.shutdown();
+        assert!(pin!(signal.wait()).poll(&mut cx).is_ready());
+    }
 
     #[tokio::test]
     async fn signal_fires_on_handle_shutdown() {
