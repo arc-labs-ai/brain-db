@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::{PlacementState, PublishedSpaceRecords, SpacePlacements, SpaceSummaries};
-use brain_ops::OpError;
+use brain_ops::{BackpressureCause, OpError};
 
 use super::errors::unavailable;
 use super::registry::{JobClass, SlotKey};
@@ -17,13 +17,27 @@ pub struct HistoryExpiry {
     budget: NonZeroUsize,
 }
 
+/// Busy or draining lanes, residency still held by an earlier draining
+/// generation, and overload defer expiry until the next sweep.
+fn skip_background_space(error: &OpError) -> bool {
+    matches!(
+        error,
+        OpError::Overloaded(_)
+            | OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::Busy | BackpressureCause::ResidencyFull,
+                ..
+            }
+    )
+}
+
 impl SpaceOperations {
     /// Expire one page in the active generation. A missing or retiring space
     /// has no history eligible for maintenance, and neither has a space whose
     /// storage failed its repair check: that space refuses every operation,
     /// its fault was reported when it was recorded, and its history waits.
     /// A closed generation whose summary holds no expired history is left
-    /// closed: a pass opens only the spaces it has work in.
+    /// closed: a pass opens only the spaces it has work in. A space that
+    /// cannot admit maintenance is left for the next sweep.
     pub async fn expire_history(
         self: &Arc<Self>,
         namespace: NamespaceId,
@@ -49,6 +63,7 @@ impl SpaceOperations {
             .await
         {
             Err(OpError::NotFound { what: "space", .. }) => Ok(0),
+            Err(error) if skip_background_space(&error) => Ok(0),
             Err(OpError::SpaceRepairFaulted { detail }) => {
                 tracing::debug!(
                     namespace = namespace.raw(),
@@ -173,6 +188,110 @@ mod tests {
         owner
             .submit(key, RecordsEdit::new(edit), JobClass::Foreground, None)
             .await
+            .unwrap();
+    }
+
+    #[test]
+    fn history_expiry_skips_a_draining_generation_until_reopen() {
+        let (root, keys, caller) = published_encode_fixture();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let shard_root = root.path().join("0");
+                    let paths = ShardPaths::at(&shard_root);
+                    let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+                    let retention = HistoryRetention::new(
+                        NonZeroU32::new(100).unwrap(),
+                        NonZeroU64::new(10).unwrap(),
+                    );
+                    let (wal, drain) = channel_wal_sink();
+                    let machine = brain_core::bounds::active();
+                    let owner = Arc::new(
+                        SpaceOperations::with_bounds(
+                            stores,
+                            Some(keys),
+                            wal.clone(),
+                            RedbCommittedWatermark::new(),
+                            super::super::RegistryBounds::for_shard(
+                                machine,
+                                machine.requests_per_shard,
+                            )
+                            .with_service_deadline(Duration::from_secs(2)),
+                            None,
+                            Default::default(),
+                            super::super::stats_rebuild::test_executor(),
+                            None,
+                        )
+                        .unwrap()
+                        .with_history_retention(retention)
+                        .unwrap(),
+                    );
+                    let key = owner.slot_key(&caller).await.unwrap();
+                    let namespace = key.namespace();
+                    let memory = MemoryId::pack(namespace.raw(), 1, 1);
+                    let published = owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap();
+                    edit_records(&owner, key, move |ctx| {
+                        ctx.records()
+                            .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+                                append_history(
+                                    &txn,
+                                    memory,
+                                    1,
+                                    1,
+                                    &[HistoryEvent {
+                                        change: HistoryChange::Stored,
+                                        by_memory: None,
+                                        actor: None,
+                                    }],
+                                    retention,
+                                )
+                                .unwrap();
+                                txn.commit().unwrap();
+                                Ok(())
+                            })
+                    })
+                    .await;
+
+                    let read = published.records().try_read(published.identity()).unwrap();
+                    drop(published);
+                    while !owner.registry.evict_idle() {
+                        glommio::timer::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(owner.registry.resident(key).is_none());
+
+                    let budget = NonZeroUsize::MIN;
+                    let expire = || owner.expire_history(namespace, key.space(), 20, budget);
+                    assert_eq!(expire().await.unwrap(), 0);
+                    assert!(owner.registry.resident(key).is_none());
+                    read.with_scoped_snapshot(unavailable, |txn, _| {
+                        let snapshot = HistorySnapshot::open(txn, retention, 0).unwrap();
+                        let page = snapshot.page(memory, None, budget).unwrap();
+                        assert_eq!(page.items.len(), 1);
+                        assert!(page.truncated_before.is_none());
+                        Ok(())
+                    })
+                    .unwrap();
+                    drop(read);
+
+                    assert_eq!(expire().await.unwrap(), 1);
+                    assert!(owner.registry.resident(key).is_some());
+                    owner.close().await;
+                    let received = drain.try_recv().map(|message| message.records.len());
+                    assert!(
+                        matches!(received, Err(flume::TryRecvError::Empty)),
+                        "expected an empty WAL channel, received {received:?} (Ok counts WAL records)"
+                    );
+                    Ok(())
+                })
+                .await
+                .expect("history expiry fixture timed out");
+            })
+            .unwrap()
+            .join()
             .unwrap();
     }
 
