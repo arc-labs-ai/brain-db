@@ -304,19 +304,36 @@ impl Client {
         panic!("opcode {opcode} stayed Overloaded through {ADMISSION_ATTEMPTS} attempts");
     }
 
+    /// One request whose deadline is `timeout_ms` from its send, and its
+    /// answer, whatever it is.
+    pub async fn call_within(
+        &mut self,
+        req: RequestBody,
+        timeout_ms: std::num::NonZeroU32,
+    ) -> (u16, ResponseBody) {
+        let mut payload = Vec::new();
+        brain_protocol::envelope::RequestEnvelope {
+            timeout_ms: Some(timeout_ms),
+            ..Default::default()
+        }
+        .encode_into(&mut payload)
+        .expect("encode the request envelope");
+        payload.extend(req.encode());
+        self.exchange_payload(req.opcode().as_u16(), payload).await
+    }
+
     /// One request and its answer, whatever it is.
     async fn exchange(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        let payload = crate::support_harness::operation_payload(&req, None);
+        self.exchange_payload(req.opcode().as_u16(), payload).await
+    }
+
+    async fn exchange_payload(&mut self, opcode: u16, payload: Vec<u8>) -> (u16, ResponseBody) {
         let stream_id = self.next_stream;
         self.next_stream += 2;
-        let opcode = req.opcode().as_u16();
         send_frame(
             &mut self.stream,
-            Frame::new(
-                opcode,
-                FLAG_EOS,
-                stream_id,
-                crate::support_harness::operation_payload(&req, None),
-            ),
+            Frame::new(opcode, FLAG_EOS, stream_id, payload),
         )
         .await;
         let resp = read_one_frame(&mut self.stream).await;

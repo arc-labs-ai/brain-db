@@ -638,6 +638,7 @@ async fn metrics_emits_space_registry_series() {
         "entity_vectors",
         "statement_vectors",
         "hype_vectors",
+        "memory_ann",
     ] {
         expected.push(format!(
             "brain_space_footprint_bytes{{shard=\"0\",structure=\"{structure}\"}} 0"

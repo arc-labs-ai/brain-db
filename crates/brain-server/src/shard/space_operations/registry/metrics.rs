@@ -348,17 +348,18 @@ pub struct SpaceFootprint {
     memories: u64,
     unmeasured_spaces: u64,
     /// By [`SpaceFootprint::STRUCTURES`].
-    bytes: [u64; 4],
+    bytes: [u64; 5],
 }
 
 impl SpaceFootprint {
     /// Each measured structure's `structure` label: the warm memory, entity,
-    /// statement and answered-question vector sets.
-    const STRUCTURES: [&'static str; 4] = [
+    /// statement and answered-question vector sets, and the memory ANN index.
+    const STRUCTURES: [&'static str; 5] = [
         "memory_vectors",
         "entity_vectors",
         "statement_vectors",
         "hype_vectors",
+        "memory_ann",
     ];
 
     /// One space's footprint from its warm vector sets. A space whose memory
@@ -373,6 +374,7 @@ impl SpaceFootprint {
                 wide(vectors.entity_bytes()),
                 wide(vectors.statement_bytes()),
                 wide(vectors.hype_bytes()),
+                wide(vectors.memory_ann_bytes()),
             ],
         }
     }
@@ -399,8 +401,8 @@ impl SpaceFootprint {
     }
 
     /// Heap bytes by structure, each with its `structure` label.
-    pub fn bytes(&self) -> [(&'static str, u64); 4] {
-        [0, 1, 2, 3].map(|index| (Self::STRUCTURES[index], self.bytes[index]))
+    pub fn bytes(&self) -> [(&'static str, u64); 5] {
+        [0, 1, 2, 3, 4].map(|index| (Self::STRUCTURES[index], self.bytes[index]))
     }
 
     /// Heap bytes of every structure.

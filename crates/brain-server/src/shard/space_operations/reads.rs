@@ -21,7 +21,7 @@ use brain_metadata::{
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::capabilities::space_schema_namespaces;
 use brain_ops::handlers::cursor::event_cursor;
-use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome};
+use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome, MemoryVectorAccess};
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_planner::executor::{
     HypeAdmission, QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
@@ -41,7 +41,7 @@ use redb::ReadableTable;
 use zeroize::Zeroizing;
 
 use super::errors::unavailable;
-use super::registry::{EventCursor, JobClass};
+use super::registry::{EventCursor, JobClass, PublishedRead};
 use super::{now_unix_nanos, require_scope, RecallCredential, SlotRead, SpaceOperations};
 
 pub struct RecallCancellation {
@@ -475,7 +475,7 @@ impl SpaceOperations {
         self: &Arc<Self>,
         caller: &RequestCaller,
         deadline: &QueryDeadline,
-    ) -> Result<SlotRead, OpError> {
+    ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let deadline_at = deadline.expires_at();
         let result = futures_lite::future::or(
@@ -489,7 +489,6 @@ impl SpaceOperations {
                         Some(deadline),
                     )
                     .await
-                    .map(|(_, read)| read)
             },
             async {
                 glommio::timer::sleep(deadline_at.saturating_duration_since(Instant::now())).await;
@@ -520,7 +519,7 @@ impl SpaceOperations {
         let query = brain_ops::NativeSpaceRead::memory_similar(&caller, query)?;
         let cancellation = RecallCancellation::new();
         let deadline = QueryDeadline::new(deadline_at, cancellation.token());
-        let read = self.admit_query_read(&caller, &deadline).await?;
+        let (_, read) = self.admit_query_read(&caller, &deadline).await?;
         let grace = self.forget_grace;
         let scan_rows = self.list_visit_budget.0.get() as u64;
         blocking_storage(move || {
@@ -565,7 +564,10 @@ impl SpaceOperations {
         require_scope(&caller)?;
         let cancellation = RecallCancellation::new();
         let deadline = QueryDeadline::new(deadline_at, cancellation.token());
-        let read = self.admit_query_read(&caller, &deadline).await?;
+        let (published, read) = self.admit_query_read(&caller, &deadline).await?;
+        let vectors = Arc::clone(published.vectors());
+        drop(published);
+        let costs = Arc::clone(&self.vector_costs);
         let span = tracing::Span::current();
         brain_blocking::spawn(move || {
             span.in_scope(|| {
@@ -573,7 +575,7 @@ impl SpaceOperations {
                 let result = brain_ops::handlers::query::handle_query_explain(
                     request,
                     read.records(),
-                    None,
+                    Some(MemoryVectorAccess::new(&vectors, &costs)),
                     deadline_at,
                     |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
                 );
@@ -806,6 +808,8 @@ impl SpaceOperations {
         } else {
             query
         };
+        let query = query.with_memory_access(published.vectors(), &self.vector_costs);
+        let memory_vectors = Arc::clone(published.vectors());
         let span = tracing::Span::current();
         let execute_started = Instant::now();
         let (result, stages) = brain_blocking::spawn(move || {
@@ -855,6 +859,8 @@ impl SpaceOperations {
         for (stage, end) in stages.ends() {
             clock.mark_at(stage, end);
         }
+        self.start_memory_ann_build(key, &memory_vectors);
+        drop(memory_vectors);
         let response = result?;
         self.recall_accesses
             .record(key, identity, &response.memories);

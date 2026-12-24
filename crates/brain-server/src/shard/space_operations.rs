@@ -45,6 +45,7 @@ use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::context::StoreGate;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::executor::{AnnBudget, VectorAccessCosts};
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
@@ -91,6 +92,7 @@ mod flow;
 mod history_expiry;
 mod hype_entities;
 mod lexical_recovery;
+mod memory_ann_build;
 mod memory_vectors;
 mod payload_keys;
 mod reads;
@@ -199,6 +201,13 @@ pub struct SpaceOperations {
     forget_grace: ForgetGrace,
     list_visit_budget: ListVisitBudget,
     recall_stages: recall_stages::RecallStageCosts,
+    /// The measured costs of the memory-vector lane, one record per shard:
+    /// every recall the shard plans reads them and every lane it carries
+    /// out adds to them.
+    vector_costs: Arc<VectorAccessCosts>,
+    /// The bytes every memory ANN index of the shard's resident generations
+    /// may hold together.
+    ann_budget: Arc<AnnBudget>,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
@@ -515,6 +524,10 @@ impl SpaceOperations {
                 crate::config::MemoryConfig::default().list_visit_budget(),
             ),
             recall_stages: recall_stages::RecallStageCosts::default(),
+            vector_costs: Arc::default(),
+            ann_budget: AnnBudget::new(
+                brain_core::bounds::active().space_graph_cache_bytes_per_store,
+            ),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
             #[cfg(test)]
@@ -551,6 +564,14 @@ impl SpaceOperations {
     #[cfg(feature = "wal-crash-test-hooks")]
     pub fn with_wal_sync_marker(mut self, marker: Option<PathBuf>) -> Self {
         self.wal_sync_marker = marker;
+        self
+    }
+
+    /// The bytes the shard's memory ANN indexes may hold together: the
+    /// shard's share of the machine's space-graph memory
+    /// (`MachineBounds::space_graph_cache_bytes_per_store`).
+    pub fn with_ann_budget(mut self, bytes: u64) -> Self {
+        self.ann_budget = AnnBudget::new(bytes);
         self
     }
 

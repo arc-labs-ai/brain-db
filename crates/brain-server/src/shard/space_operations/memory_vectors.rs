@@ -10,8 +10,9 @@ use brain_core::{MemoryId, RequestId, VECTOR_DIM};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
     check_space_memory_vectors, commit_space_memory_vectors, memory_embed_queue, MemoryVectorEntry,
-    SealedSpaceMemoryVectors, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
-    SpaceEntityVectorsOutcome, SpaceMemoryVectors, SpaceMemoryVectorsApplied, SpaceWork,
+    MemoryVectorSettlement, SealedSpaceMemoryVectors, SpaceEntityVectorsCorruption,
+    SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceMemoryVectors,
+    SpaceMemoryVectorsApplied, SpaceWork,
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
@@ -112,6 +113,9 @@ impl PendingMemoryVectors {
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
+                ctx.vectors()
+                    .memory_ann()
+                    .admit(stored_vectors(&applied, &self.record));
                 (
                     Effect::Applied {
                         lsn,
@@ -274,6 +278,23 @@ fn meaning_text(
         Some(source) => Some(source.meaning_text(&text).into_owned()),
         None => Some(text),
     }
+}
+
+/// The vectors a committed record stored, each with its memory: the rows a
+/// building or ready memory index of the generation must hold. Settlements
+/// follow the record's entry order.
+fn stored_vectors<'r>(
+    applied: &'r SpaceMemoryVectorsApplied,
+    record: &'r SealedSpaceMemoryVectors,
+) -> impl Iterator<Item = (MemoryId, &'r [f32; VECTOR_DIM])> {
+    applied
+        .settlements()
+        .iter()
+        .zip(record.record().entries())
+        .filter(|((memory, settlement), entry)| {
+            *settlement == MemoryVectorSettlement::Stored && *memory == entry.memory()
+        })
+        .filter_map(|(_, entry)| entry.vector().map(|vector| (entry.memory(), vector)))
 }
 
 fn memory_vectors_error(error: SpaceEntityVectorsError) -> OpError {
