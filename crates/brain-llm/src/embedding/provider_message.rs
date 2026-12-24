@@ -293,3 +293,6 @@ mod tests {
         assert!(provider_message(&body, "x", &[]).len() <= MESSAGE_CAP);
     }
 }
+
+#[cfg(test)]
+mod exact_cap_tests;
