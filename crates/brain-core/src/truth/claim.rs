@@ -303,11 +303,9 @@ impl Currency {
         matches!(self, Self::Voided)
     }
 
-    /// Resolve two states that could both apply to one claim.
+    /// Fold the planner's `empty_reason` states, preferring a non-evidence state.
     ///
-    /// The evidence states lose: a claim that was already displaced stays
-    /// displaced, because `Unsupported` exists to say that a claim which *was*
-    /// current no longer has grounds.
+    /// A forget tombstone stores `Unsupported`.
     #[must_use]
     pub fn precedence(self, other: Self) -> Self {
         match (self.is_evidence_state(), other.is_evidence_state()) {

@@ -47,7 +47,6 @@ use crate::evidence_reclaim::{rescore_after_removal, rescore_restored_evidence};
 use crate::relation::ops::{relation_before_image, relation_tombstone, RelationOpError};
 use crate::space_history::{HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement};
 use crate::statement::resolve::settle_contest_after_withdrawal;
-use crate::statement::tombstone::restored_currency;
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
@@ -67,6 +66,8 @@ use crate::tables::statement::{
     EvidenceEntryRow, EvidenceOverflow, OpenStatementRows, StatementMetadata,
     EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
 };
+
+mod restore;
 
 /// How long a soft FORGET stays reversible, in Unix timestamp nanoseconds.
 /// A restore within this window brings back the memory and reverses its cascade.
@@ -1073,6 +1074,18 @@ fn revert_statement(
         return Ok(());
     };
     let scope = row.scope();
+    let was_tombstoned = row.is_tombstoned();
+    let restoration = if was_tombstoned
+        && row.tombstone_reason == stmt_tombstone_reason::SOURCE_MEMORY_FORGOTTEN
+    {
+        Some(restore::restored_currency(
+            wtxn,
+            &row,
+            rec.prior_is_current != 0,
+        )?)
+    } else {
+        None
+    };
 
     // 1. Reconstruct the evidence list = current surviving evidence + the
     //    dropped entry (idempotent: skip the add if already present).
@@ -1148,12 +1161,10 @@ fn revert_statement(
     }
 
     // 4. Only source-forget tombstones are reversible through evidence restore.
-    let was_tombstoned = row.is_tombstoned();
-    let untomb =
-        was_tombstoned && row.tombstone_reason == stmt_tombstone_reason::SOURCE_MEMORY_FORGOTTEN;
+    let untomb = restoration.is_some();
     let mut rejoined_contest = false;
-    if untomb {
-        let currency = restored_currency(wtxn, &row, rec.prior_is_current != 0)?;
+    if let Some(restoration) = restoration {
+        let currency = restoration.apply(&mut row);
         row.tombstoned = 0;
         row.tombstoned_at_unix_nanos = None;
         row.tombstone_reason = stmt_tombstone_reason::NOT_TOMBSTONED;

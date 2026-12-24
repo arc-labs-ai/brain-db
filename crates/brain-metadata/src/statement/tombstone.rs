@@ -4,19 +4,15 @@
 
 use crate::StatementWriteTransaction;
 use brain_core::{
-    Currency, EntityId, EvidenceOverflowId, EvidenceRef, PredicateId, StatementId, StatementObject,
-    TombstoneReason,
+    Currency, EvidenceOverflowId, EvidenceRef, StatementId, StatementObject, TombstoneReason,
 };
 use redb::ReadableTable;
 
 use crate::evidence_reclaim::read_statement_evidence_entries_w;
-use crate::tables::contradiction::{
-    contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
-};
 use crate::tables::statement::{
-    cell_index_key, decode_object, object_index_key_of, occurred_index_key_of, subject_kind_byte,
-    OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
+    decode_object, object_index_key_of, occurred_index_key_of, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_OCCURRED_TABLE,
 };
 
 use super::resolve::settle_contest_after_withdrawal;
@@ -158,60 +154,6 @@ pub fn statement_tombstone(
     // is validated against the statement row before it reaches a reader, and
     // the boot rebuild drops a row whose statement is gone or retired.
     Ok(())
-}
-
-/// Currency of a claim whose evidence is restored. A displaced claim with a
-/// recorded successor remains `Superseded`. A named member of a pending contest
-/// rejoins as `Contested`. A named member of a closed contest returns as
-/// `Current` if the cell has no current claim, or `Superseded` with no
-/// `superseded_by` if the cell already has a current claim. A claim outside
-/// those cases returns as `Current` if it was current before the forget and
-/// `Superseded` otherwise.
-pub fn restored_currency(
-    wtxn: &StatementWriteTransaction,
-    row: &StatementMetadata,
-    prior_is_current: bool,
-) -> Result<Currency, StatementOpError> {
-    if row.superseded_by_bytes.is_some() {
-        return Ok(Currency::Superseded);
-    }
-    if row.subject_kind == subject_kind_byte::ENTITY {
-        let scope = row.scope();
-        let subject = EntityId::from_bytes(row.subject_entity_bytes);
-        let predicate = PredicateId(row.predicate_id);
-        let key = contest_index_key(scope, subject, predicate);
-        let contest = wtxn
-            .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
-            .get(&key)?
-            .map(|entry| entry.value());
-        if let Some(contest) = contest {
-            if contest
-                .contradicting_statement_ids
-                .contains(&row.statement_id_bytes)
-            {
-                if contest.outcome == contradiction_outcome::PENDING {
-                    return Ok(Currency::Contested);
-                }
-                let current_key =
-                    |id| cell_index_key(scope, row.subject_entity_bytes, row.predicate_id, 1, id);
-                let cell = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
-                if cell
-                    .range(current_key([0; 16])..=current_key([0xff; 16]))?
-                    .next()
-                    .transpose()?
-                    .is_some()
-                {
-                    return Ok(Currency::Superseded);
-                }
-                return Ok(Currency::Current);
-            }
-        }
-    }
-    Ok(if prior_is_current {
-        Currency::Current
-    } else {
-        Currency::Superseded
-    })
 }
 
 pub fn withdraw_reverse_coverage(
