@@ -30,6 +30,7 @@
 //! ([`ProviderLimiter`]): the window grows while requests succeed and
 //! callers wait, and shrinks on the provider's capacity refusals. A request
 //! that cannot be admitted before its timeout is refused as rate limited.
+//! The admission wait and the provider round trip share the request's timeout.
 //!
 //! It does not draw on [`crate::admission`]. That budget governs what
 //! *derivation* holds, and it is backed by the durable extraction queue, so
@@ -51,6 +52,8 @@ use crate::error::LlmError;
 use crate::provider_http::run_on_provider_runtime;
 use crate::providers::limiter::{LimitPermit, ProviderLimiter, Throttle};
 use crate::resolver::CredentialScope;
+
+use super::provider_message::provider_message;
 
 /// Largest magnitude a correctly decoded embedding row may have before
 /// normalisation, and the reciprocal of the smallest.
@@ -189,8 +192,7 @@ impl EmbedAdmission {
     }
 }
 
-/// The window refused or could not admit a request in time: the caller
-/// backs off as it would for the provider's own rate limit.
+/// Map admission refusals to the same classes as provider refusals.
 fn admission_refused(provider: &'static str, error: &LlmError) -> EmbedError {
     match error {
         LlmError::Overloaded { retry_after_ms } | LlmError::RateLimit { retry_after_ms } => {
@@ -199,14 +201,21 @@ fn admission_refused(provider: &'static str, error: &LlmError) -> EmbedError {
                 retry_after_ms: *retry_after_ms,
             }
         }
-        LlmError::QuotaExhausted => EmbedError::ProviderRateLimit {
-            provider,
-            retry_after_ms: 0,
-        },
+        LlmError::QuotaExhausted => spend_cap(provider, "provider spend quota exhausted".into()),
         other => EmbedError::ProviderTransport {
             provider,
             detail: format!("embedding admission: {other}"),
         },
+    }
+}
+
+/// A spend cap lasts until an operator acts or the billing period turns.
+/// Report it as a permanent provider error (HTTP 402) for any upstream status.
+fn spend_cap(provider: &'static str, message: String) -> EmbedError {
+    EmbedError::ProviderError {
+        provider,
+        status: 402,
+        message,
     }
 }
 
@@ -303,7 +312,7 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
     /// One request: shape it, send it, and turn what came back into rows.
     async fn round_trip(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
         let name = self.provider.provider();
-        let request = EmbedHttpRequest {
+        let mut request = EmbedHttpRequest {
             url: self.provider.url(),
             api_key: self.provider.api_key().to_owned(),
             body: self.provider.body(texts)?,
@@ -313,17 +322,24 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
             return Err(EmbedError::ProviderAuth { provider: name });
         }
         let permit = match &self.admission {
-            Some(admission) => Some(
-                admission
+            Some(admission) => {
+                let started = Instant::now();
+                let permit = admission
                     .enter(name, request.body.len(), request.timeout)
-                    .await?,
-            ),
+                    .await?;
+                request.timeout = request.timeout.saturating_sub(started.elapsed());
+                if request.timeout.is_zero() {
+                    return Err(EmbedError::ProviderTimeout { provider: name });
+                }
+                Some(permit)
+            }
             None => None,
         };
         let response = self.transport.post(request).await?;
+        let signal = response.signal();
+        let throttle = Throttle::classify(response.status, &signal, &response.body);
         if let Some(permit) = &permit {
-            let signal = response.signal();
-            match Throttle::classify(response.status, &signal, &response.body) {
+            match throttle {
                 Some(throttle) => {
                     // The caller decides whether and when to resend.
                     let _resend_at = permit.throttled(throttle, &signal);
@@ -333,20 +349,28 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
             }
         }
         drop(permit);
+        if throttle == Some(Throttle::SpendCap) {
+            return Err(spend_cap(
+                name,
+                provider_message(&response.body, self.provider.api_key(), texts),
+            ));
+        }
         match response.status {
             200..=299 => {}
             401 | 403 => return Err(EmbedError::ProviderAuth { provider: name }),
             429 => {
                 return Err(EmbedError::ProviderRateLimit {
                     provider: name,
-                    retry_after_ms: response.retry_after_ms,
+                    retry_after_ms: signal.retry_after().map_or(0, |wait| {
+                        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+                    }),
                 })
             }
             status => {
                 return Err(EmbedError::ProviderError {
                     provider: name,
                     status,
-                    message: String::from_utf8_lossy(&response.body).into_owned(),
+                    message: provider_message(&response.body, self.provider.api_key(), texts),
                 })
             }
         }
@@ -950,20 +974,41 @@ mod tests {
     }
 
     #[test]
-    fn another_status_keeps_the_providers_own_message() {
+    fn another_status_keeps_the_status_and_returns_a_safe_message() {
         let (d, _t) = dispatcher(
             FakeProvider::new(),
-            vec![ScriptedTransport::status(500, 0, "upstream exploded")],
+            vec![ScriptedTransport::status(
+                500,
+                0,
+                r#"{"error":{"message":"upstream exploded"}}"#,
+            )],
         );
-        let err = block_on(d.embed("x")).expect_err("refused");
+        let err = block_on(d.embed("tenant text")).expect_err("refused");
         match err {
             EmbedError::ProviderError {
                 status, message, ..
             } => {
                 assert_eq!(status, 500);
-                assert!(message.contains("upstream exploded"));
+                assert_eq!(message, "upstream exploded");
             }
             other => panic!("got {other}"),
+        }
+    }
+
+    #[test]
+    fn an_upstream_unavailable_status_with_a_spend_cap_is_permanent() {
+        for status in [503, 529] {
+            let (d, _t) = dispatcher(
+                FakeProvider::new(),
+                vec![ScriptedTransport::status(
+                    status,
+                    0,
+                    r#"{"error":{"code":"billing_not_active"}}"#,
+                )],
+            );
+            let err = block_on(d.embed("x")).expect_err("spend capped");
+            assert!(err.is_permanent(), "HTTP {status}: {err}");
+            assert!(matches!(err, EmbedError::ProviderError { status: 402, .. }));
         }
     }
 

@@ -3,20 +3,25 @@
 //! A worker defers one space, or its whole pass, after the owner answers
 //! that it cannot take the work now. Three answers defer a space:
 //!
-//! - a full write queue defers it until the owner's retry hint;
+//! - a full write queue defers it until the owner's retry hint, or for
+//!   [`FAULT_BACKOFF_BASE_MS`] when the hint is zero;
 //! - an owner fault defers it by [`FAULT_BACKOFF_BASE_MS`], doubled for each
 //!   further consecutive fault, up to [`FAULT_BACKOFF_MAX_MS`];
 //! - an answer that will not change soon (a permanent failure, a missing
 //!   credential) holds it for a fixed delay the worker names.
 //!
-//! A full queue and a hold neither add to nor reset the fault count; only
-//! [`SpaceBackoff::forget`], after the space's work succeeds, resets it.
+//! Phase deferrals keep the later deadline. Phase hints have a 1 ms minimum,
+//! and a zero provider hint uses [`FAULT_BACKOFF_BASE_MS`].
+//!
+//! A full queue and a hold leave the fault count alone. Fault history survives
+//! due-time eviction within its own capacity. [`SpaceBackoff::forget`] clears
+//! both records after the space's work succeeds.
 
 use std::collections::HashMap;
 
 use super::space_derivation::SpaceDerivationTarget;
 
-/// The most spaces whose backoff one worker remembers.
+/// The maximum number of entries in each per-worker backoff map.
 pub const SPACE_BACKOFF_CAPACITY: usize = 4096;
 
 /// The delay after a space's first consecutive owner fault.
@@ -30,13 +35,16 @@ pub const NO_CREDENTIAL_RETRY_MS: u32 = 15 * 60_000;
 
 /// When a space, or the whole pass, may next reach the owner.
 ///
-/// Holds at most [`SPACE_BACKOFF_CAPACITY`] spaces. A space added at capacity
-/// first drops every expired entry, then the entry due soonest.
+/// Each map holds up to [`SPACE_BACKOFF_CAPACITY`] entries. Adding a due time
+/// at capacity drops expired entries first and drops the soonest due entry if
+/// still full. Fault history holds only positive counts. Adding a fault count
+/// at capacity evicts one of the entries with the lowest count.
 #[derive(Default)]
 pub struct SpaceBackoff {
     phase_due_unix_nanos: u64,
     provider_due_unix_nanos: u64,
-    spaces: HashMap<SpaceDerivationTarget, SpaceDue>,
+    spaces: HashMap<SpaceDerivationTarget, u64>,
+    fault_counts: HashMap<SpaceDerivationTarget, u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +52,6 @@ pub enum ProviderAdmission {
     Held,
     Probe,
     Open,
-}
-
-#[derive(Clone, Copy)]
-struct SpaceDue {
-    at_unix_nanos: u64,
-    /// Consecutive owner faults.
-    faults: u32,
 }
 
 impl SpaceBackoff {
@@ -62,15 +63,16 @@ impl SpaceBackoff {
     pub fn next_due(&self, now: u64) -> Option<u64> {
         self.spaces
             .values()
-            .map(|due| due.at_unix_nanos)
+            .copied()
             .chain([self.phase_due_unix_nanos, self.provider_due_unix_nanos])
             .filter(|&due| due > now)
             .min()
     }
 
-    /// Holds back the whole pass for the owner's retry hint.
+    /// Extends the whole pass's deferral to the owner's retry deadline.
     pub fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, u64::from(retry_after_ms));
+        let due = due_after(now, u64::from(retry_after_ms));
+        self.phase_due_unix_nanos = self.phase_due_unix_nanos.max(due);
     }
 
     /// After a hold, a single probe can restore provider capacity.
@@ -83,12 +85,7 @@ impl SpaceBackoff {
     }
 
     pub fn provider_throttled(&mut self, now: u64, retry_after_ms: u64) {
-        let delay = if retry_after_ms == 0 {
-            u64::from(FAULT_BACKOFF_BASE_MS)
-        } else {
-            retry_after_ms
-        };
-        let due = due_after(now, delay);
+        let due = due_after_retry_hint(now, retry_after_ms);
         self.provider_due_unix_nanos = self.provider_due_unix_nanos.max(due);
     }
 
@@ -103,68 +100,83 @@ impl SpaceBackoff {
 
     /// Whether `target` may be reached at `now`.
     pub fn space_due(&self, target: SpaceDerivationTarget, now: u64) -> bool {
-        self.spaces
-            .get(&target)
-            .is_none_or(|due| due.at_unix_nanos <= now)
+        self.spaces.get(&target).is_none_or(|&due| due <= now)
     }
 
     /// Defers `target` for the owner's full-queue retry hint.
     pub fn queue_full(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
-        let faults = self.faults(target);
-        self.insert(
+        self.insert_due(
             target,
-            due_after(now, u64::from(retry_after_ms)),
-            faults,
+            due_after_retry_hint(now, u64::from(retry_after_ms)),
             now,
         );
     }
 
     /// Records an owner fault and returns the delay it imposes.
     pub fn fault(&mut self, target: SpaceDerivationTarget, now: u64) -> u32 {
-        let faults = self.faults(target).saturating_add(1);
+        let faults = self.record_fault(target);
         let delay_ms = fault_delay_ms(faults);
-        self.insert(target, due_after(now, u64::from(delay_ms)), faults, now);
+        self.insert_due(target, due_after(now, u64::from(delay_ms)), now);
         delay_ms
     }
 
     /// Defers `target` for `delay_ms` and returns it.
     pub fn hold(&mut self, target: SpaceDerivationTarget, now: u64, delay_ms: u32) -> u32 {
-        let faults = self.faults(target);
-        self.insert(target, due_after(now, u64::from(delay_ms)), faults, now);
+        self.insert_due(target, due_after(now, u64::from(delay_ms)), now);
         delay_ms
     }
 
     /// Clears `target`'s delay and its fault count.
     pub fn forget(&mut self, target: SpaceDerivationTarget) {
         self.spaces.remove(&target);
+        self.fault_counts.remove(&target);
     }
 
-    fn faults(&self, target: SpaceDerivationTarget) -> u32 {
-        self.spaces.get(&target).map_or(0, |due| due.faults)
+    fn record_fault(&mut self, target: SpaceDerivationTarget) -> u32 {
+        if let Some(count) = self.fault_counts.get_mut(&target) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if self.fault_counts.len() >= SPACE_BACKOFF_CAPACITY {
+            let lowest = self
+                .fault_counts
+                .iter()
+                .min_by_key(|(_, count)| **count)
+                .map(|(space, _)| *space);
+            if let Some(lowest) = lowest {
+                self.fault_counts.remove(&lowest);
+            }
+        }
+        self.fault_counts.insert(target, 1);
+        1
     }
 
-    fn insert(&mut self, target: SpaceDerivationTarget, at: u64, faults: u32, now: u64) {
+    fn insert_due(&mut self, target: SpaceDerivationTarget, at: u64, now: u64) {
         if !self.spaces.contains_key(&target) && self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
-            self.spaces.retain(|_, due| due.at_unix_nanos > now);
+            self.spaces.retain(|_, due| *due > now);
             if self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
                 let soonest = self
                     .spaces
                     .iter()
-                    .min_by_key(|(_, due)| due.at_unix_nanos)
+                    .min_by_key(|(_, due)| **due)
                     .map(|(space, _)| *space);
                 if let Some(soonest) = soonest {
                     self.spaces.remove(&soonest);
                 }
             }
         }
-        self.spaces.insert(
-            target,
-            SpaceDue {
-                at_unix_nanos: at,
-                faults,
-            },
-        );
+        self.spaces.insert(target, at);
     }
+}
+
+/// A zero retry hint uses the base fault delay.
+fn due_after_retry_hint(now: u64, retry_after_ms: u64) -> u64 {
+    let delay = if retry_after_ms == 0 {
+        u64::from(FAULT_BACKOFF_BASE_MS)
+    } else {
+        retry_after_ms
+    };
+    due_after(now, delay)
 }
 
 /// The delay after the `faults`th consecutive fault, `faults >= 1`.
@@ -222,6 +234,24 @@ mod tests {
         assert!(!backoff.space_due(space(0), NOW + 60_000 * MS - 1));
         assert!(backoff.space_due(space(0), NOW + 60_000 * MS));
         assert_eq!(fault_delay_ms(u32::MAX), FAULT_BACKOFF_MAX_MS);
+    }
+
+    #[test]
+    fn fault_history_stays_bounded_and_keeps_the_highest_counts() {
+        let mut backoff = SpaceBackoff::default();
+        let repeated_fault = space(0);
+        for _ in 0..3 {
+            backoff.fault(repeated_fault, NOW);
+        }
+
+        for i in 1..=SPACE_BACKOFF_CAPACITY as u64 {
+            backoff.fault(space(i), NOW);
+        }
+        assert_eq!(backoff.fault_counts.len(), SPACE_BACKOFF_CAPACITY);
+        assert_eq!(backoff.fault(repeated_fault, NOW), 8_000);
+
+        backoff.forget(repeated_fault);
+        assert!(!backoff.fault_counts.contains_key(&repeated_fault));
     }
 
     #[test]

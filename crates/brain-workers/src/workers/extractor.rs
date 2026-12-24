@@ -117,8 +117,9 @@ use brain_metadata::tables::edge::{
 };
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::extractor_audit::{
-    pipeline_status, record_extracted, tier_status, transient_budget_spent, ExtractorItemCounts,
-    ExtractorPipelineAuditEntry, TransientRetryBudget,
+    apply_attempts, clear_apply_attempts, pipeline_status, record_apply_failure, record_extracted,
+    tier_status, transient_budget_spent, ApplyAttemptKey, ApplyAttemptScope, ApplyAttempts,
+    ExtractorItemCounts, ExtractorPipelineAuditEntry, TransientRetryBudget,
 };
 use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE};
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
@@ -2626,7 +2627,15 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                         SpaceVerdict::Settle(Box::new(member))
                     })
             }
-            None => Box::pin(derive_space_member(self, target, &input)).await,
+            None => {
+                Box::pin(derive_space_member(
+                    self,
+                    target,
+                    &input,
+                    SpaceAttemptKind::Initial,
+                ))
+                .await
+            }
         };
         let ordered = OrderedTiming::new(
             self.port,
@@ -2721,7 +2730,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             if self.ctx.is_shutdown() {
                 return Ok(SpaceProgress::Blocked);
             }
-            commit_stale_batch(self.worker, self.port, lane.target, ids, report).await?;
+            commit_stale_batch(self.worker, self.ctx, self.port, lane.target, ids, report).await?;
         }
         let mut scheduler = CommitScheduler::new(None);
         let mut running: FuturesUnordered<
@@ -2953,10 +2962,61 @@ impl SpaceStageTimeouts {
     }
 }
 
+async fn load_apply_attempts(
+    ctx: &WorkerContext,
+    key: ApplyAttemptKey,
+) -> Result<Option<ApplyAttempts>, SpaceDerivationPortError> {
+    let store = Arc::clone(ctx.ops.executor.stores.shared());
+    let span = tracing::Span::current();
+    brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let txn = store.read_txn().map_err(apply_audit_unavailable)?;
+            apply_attempts(&txn, key).map_err(apply_audit_unavailable)
+        })
+    })
+    .await
+}
+
+fn apply_audit_unavailable(error: impl std::fmt::Display) -> SpaceDerivationPortError {
+    SpaceDerivationPortError::Unavailable(format!("extractor apply audit: {error}"))
+}
+
+async fn persist_apply_failure(
+    ctx: &WorkerContext,
+    scope: ApplyAttemptScope,
+    receipt: DerivationReceipt,
+    now: u64,
+    max: u32,
+    terminal: bool,
+) -> Result<(DerivationReceipt, u32, bool), SpaceDerivationPortError> {
+    let store = Arc::clone(ctx.ops.executor.stores.shared());
+    let span = tracing::Span::current();
+    brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let mut txn = store.write_txn().map_err(apply_audit_unavailable)?;
+            txn.set_durability(redb::Durability::Immediate)
+                .map_err(apply_audit_unavailable)?;
+            let (attempts, abandon) =
+                record_apply_failure(&txn, scope, &receipt, now, max, terminal)
+                    .map_err(apply_audit_unavailable)?;
+            txn.commit().map_err(apply_audit_unavailable)?;
+            Ok((receipt, attempts, abandon))
+        })
+    })
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpaceAttemptKind {
+    Initial,
+    Restatement,
+}
+
 async fn derive_space_member(
     cycle: &SpaceCycle<'_, impl Fn() -> u64>,
     target: SpaceDerivationTarget,
     input: &ActiveDerivationInput,
+    kind: SpaceAttemptKind,
 ) -> SpaceVerdict {
     let SpaceCycle {
         worker,
@@ -2979,6 +3039,36 @@ async fn derive_space_member(
         return member.map_or_else(SpaceVerdict::Fault, |member| {
             SpaceVerdict::Settle(Box::new(member))
         });
+    }
+
+    let scope = ApplyAttemptScope::new(target.namespace(), target.space(), input.attempt());
+    let max = worker.retry_policy.max_apply_attempts_per_memory;
+    if kind == SpaceAttemptKind::Initial {
+        let key = ApplyAttemptKey::new(target.namespace(), target.space(), input.memory_id());
+        match load_apply_attempts(ctx, key).await {
+            Ok(Some(row)) => {
+                let mut retries = worker.space_retries.lock();
+                if row.matches(scope) {
+                    match row.abandonment() {
+                        Ok(Some(receipt)) => {
+                            return retries
+                                .plan_abandonment(target, input, receipt, now())
+                                .map_or_else(SpaceVerdict::Fault, |member| {
+                                    SpaceVerdict::Settle(Box::new(member))
+                                });
+                        }
+                        Ok(None) => {}
+                        Err(error) => return SpaceVerdict::Fault(apply_audit_unavailable(error)),
+                    }
+                    retries.track_apply_attempts(target, input, 0);
+                } else {
+                    // The superseded row is still owned by this memory until settlement.
+                    retries.track_apply_attempts(target, input, 0);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return SpaceVerdict::Fault(error),
+        }
     }
 
     let attempt_timing = StageAttempt::new();
@@ -3075,20 +3165,24 @@ async fn derive_space_member(
             SpaceDerivationMember::new(input, findings, composed)
                 .map(|member| member.with_usage(brain_metadata::DerivationUsage::reported(usage)))
         }
-        Some(Err(failure)) if !failure.is_deferred() => {
+        Some(Err(failure)) if kind == SpaceAttemptKind::Initial && !failure.is_deferred() => {
+            let terminal = failure.is_terminal();
+            let receipt = match failed_attempt(failure) {
+                Ok(receipt) => receipt,
+                Err(error) => return SpaceVerdict::Fault(error),
+            };
+            let now = now();
+            let (receipt, attempts, abandon) =
+                match persist_apply_failure(ctx, scope, receipt, now, max, terminal).await {
+                    Ok(saved) => saved,
+                    Err(error) => return SpaceVerdict::Fault(error),
+                };
             let mut retries = worker.space_retries.lock();
-            if !failure.is_terminal()
-                && !retries.charge(
-                    target,
-                    input,
-                    now(),
-                    worker.retry_policy.max_apply_attempts_per_memory,
-                )
-            {
+            if !abandon {
+                retries.pace(target, input, now, attempts);
                 return SpaceVerdict::BackingOff;
             }
-            failed_attempt(failure)
-                .and_then(|receipt| retries.plan_abandonment(target, input, receipt, now()))
+            retries.plan_abandonment(target, input, receipt, now)
         }
         _ => return SpaceVerdict::Deferred,
     };
@@ -3383,6 +3477,7 @@ impl Drop for OrderedTiming<'_> {
 
 async fn commit_stale_batch(
     worker: &ExtractorWorker,
+    ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
     ids: &[MemoryId],
@@ -3391,29 +3486,29 @@ async fn commit_stale_batch(
     report.batches += 1;
     let outcomes = port.commit_stale(target, ids.to_vec()).await?;
     report.deferred += ids.len().saturating_sub(outcomes.len());
+    let mut refusal = None;
+    let mut cleanup = SettledApplyAttempts::default();
     for (&id, outcome) in ids.iter().zip(outcomes) {
         match outcome {
             DerivationMemberOutcome::Committed(committed) => {
-                settle_committed(worker, target, id, None, &committed, report).await;
+                settle_committed(worker, target, id, None, &committed, report);
+                cleanup.record(worker, target, id, true);
             }
             DerivationMemberOutcome::Stale => {
-                worker.space_retries.lock().remove(target, id);
+                cleanup.record(worker, target, id, true);
                 report.deferred += 1;
             }
             DerivationMemberOutcome::Refused(reason) => {
                 report.deferred += 1;
-                warn!(
-                    target: "brain_workers::extractor",
-                    memory_id = %format_args!("{:032x}", u128::from(id)),
-                    space = %target.space().0,
-                    %reason,
-                    "stale extraction settlement refused",
-                );
+                refusal.get_or_insert(reason);
             }
             DerivationMemberOutcome::HeldBack { .. } => report.deferred += 1,
         }
     }
-    Ok(())
+    cleanup.clear(ctx).await;
+    refusal.map_or(Ok(()), |reason| {
+        Err(SpaceDerivationPortError::Refused(reason))
+    })
 }
 
 /// Settle completed attempts even after the cycle stops admitting new work,
@@ -3700,7 +3795,13 @@ async fn recompose<'a, F: Fn() -> u64>(
     fresh: ActiveDerivationInput,
 ) -> SpaceSettle<'a> {
     let fresh = Rc::new(fresh);
-    let verdict = Box::pin(derive_space_member(cycle, target, &fresh)).await;
+    let verdict = Box::pin(derive_space_member(
+        cycle,
+        target,
+        &fresh,
+        SpaceAttemptKind::Restatement,
+    ))
+    .await;
     let second = match verdict {
         SpaceVerdict::Settle(member) => match (settle.1.stages(), member.stages()) {
             (
@@ -3817,25 +3918,33 @@ async fn commit_space_round<'a>(
                     error,
                     SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_)
                 ) {
-                    let mut retries = worker.space_retries.lock();
                     let now = now();
+                    let max = worker.retry_policy.max_apply_attempts_per_memory;
                     report.backing_off += pending.len();
                     for (input, receipt, _) in pending {
                         match receipt {
-                            CommitReceipt::Failed(_) => retries
+                            CommitReceipt::Failed(_) => worker
+                                .space_retries
+                                .lock()
                                 .member_mut(target, input.memory_id())
                                 .defer_abandonment(now),
                             CommitReceipt::Rollback(receipt) => {
-                                if retries.charge(
-                                    target,
-                                    &input,
-                                    now,
-                                    worker.retry_policy.max_apply_attempts_per_memory,
-                                ) {
+                                let scope = ApplyAttemptScope::new(
+                                    target.namespace(),
+                                    target.space(),
+                                    input.attempt(),
+                                );
+                                let (receipt, attempts, abandon) =
+                                    persist_apply_failure(ctx, scope, receipt, now, max, false)
+                                        .await?;
+                                let mut retries = worker.space_retries.lock();
+                                if abandon {
                                     retries.plan_abandonment(target, &input, receipt, now)?;
                                     retries
                                         .member_mut(target, input.memory_id())
                                         .defer_abandonment(now);
+                                } else {
+                                    retries.pace(target, &input, now, attempts);
                                 }
                             }
                         }
@@ -3864,6 +3973,16 @@ async fn commit_space_round<'a>(
             };
             timing.finish(at, outcome);
         }
+        let mut cleanup = SettledApplyAttempts::default();
+        for ((input, _, _), outcome) in pending.iter().zip(&outcomes) {
+            if matches!(
+                outcome,
+                DerivationMemberOutcome::Committed(_) | DerivationMemberOutcome::Stale
+            ) {
+                cleanup.record(worker, target, input.memory_id(), false);
+            }
+        }
+        cleanup.clear(ctx).await;
         for ((input, receipt, timing), outcome) in pending.into_iter().zip(outcomes) {
             let id = input.memory_id();
             match outcome {
@@ -3875,8 +3994,7 @@ async fn commit_space_round<'a>(
                         receipt.failed_reason(),
                         &committed,
                         report,
-                    )
-                    .await;
+                    );
                 }
                 DerivationMemberOutcome::Stale => {
                     debug!(
@@ -3885,7 +4003,6 @@ async fn commit_space_round<'a>(
                         space = %target.space().0,
                         "exact-space derivation member is stale; it reloads next cycle",
                     );
-                    worker.space_retries.lock().remove(target, id);
                     report.deferred += 1;
                     report.stale += 1;
                 }
@@ -3905,14 +4022,34 @@ async fn commit_space_round<'a>(
                         "exact-space derivation commit refused",
                     );
                     let now = now();
-                    let mut retries = worker.space_retries.lock();
                     match receipt {
                         CommitReceipt::Failed(_) => {
-                            retries.member_mut(target, id).defer_abandonment(now);
+                            worker
+                                .space_retries
+                                .lock()
+                                .member_mut(target, id)
+                                .defer_abandonment(now);
                             report.backing_off += 1;
                         }
                         CommitReceipt::Rollback(receipt) => {
-                            let failed = retries.plan_abandonment(target, &input, receipt, now)?;
+                            let scope = ApplyAttemptScope::new(
+                                target.namespace(),
+                                target.space(),
+                                input.attempt(),
+                            );
+                            let (receipt, _, _) = persist_apply_failure(
+                                ctx,
+                                scope,
+                                receipt,
+                                now,
+                                worker.retry_policy.max_apply_attempts_per_memory,
+                                true,
+                            )
+                            .await?;
+                            let failed = worker
+                                .space_retries
+                                .lock()
+                                .plan_abandonment(target, &input, receipt, now)?;
                             round.push((input, failed, timing));
                         }
                     }
@@ -3951,7 +4088,77 @@ fn failed_attempt_reason(receipt: &DerivationReceipt) -> &'static str {
     }
 }
 
-async fn settle_committed(
+#[derive(Default)]
+struct SettledApplyAttempts {
+    known: Vec<ApplyAttemptKey>,
+    unprobed: Vec<ApplyAttemptKey>,
+}
+
+impl SettledApplyAttempts {
+    fn record(
+        &mut self,
+        worker: &ExtractorWorker,
+        target: SpaceDerivationTarget,
+        id: MemoryId,
+        stale_batch: bool,
+    ) {
+        let retry = worker.space_retries.lock().remove(target, id);
+        let key = || ApplyAttemptKey::new(target.namespace(), target.space(), id);
+        if matches!(
+            retry,
+            Some(SpaceRetry::Ladder { .. } | SpaceRetry::PendingAbandonment { .. })
+        ) {
+            self.known.push(key());
+        } else if stale_batch {
+            // A stale-only input has no attempt context to probe during derivation.
+            self.unprobed.push(key());
+        }
+    }
+
+    async fn clear(self, ctx: &WorkerContext) {
+        let Self {
+            mut known,
+            unprobed,
+        } = self;
+        let count = known.len() + unprobed.len();
+        if count == 0 {
+            return;
+        }
+        let store = Arc::clone(ctx.ops.executor.stores.shared());
+        let span = tracing::Span::current();
+        let result = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                if !unprobed.is_empty() {
+                    let txn = store.read_txn().map_err(apply_audit_unavailable)?;
+                    for key in unprobed {
+                        if apply_attempts(&txn, key)
+                            .map_err(apply_audit_unavailable)?
+                            .is_some()
+                        {
+                            known.push(key);
+                        }
+                    }
+                }
+                if known.is_empty() {
+                    return Ok(());
+                }
+                let mut txn = store.write_txn().map_err(apply_audit_unavailable)?;
+                txn.set_durability(redb::Durability::Immediate)
+                    .map_err(apply_audit_unavailable)?;
+                clear_apply_attempts(&txn, known).map_err(apply_audit_unavailable)?;
+                txn.commit().map_err(apply_audit_unavailable)
+            })
+        })
+        .await;
+        if let Err(error) = result {
+            // Settlement remains effective. A later fence can replace the row or a later
+            // settlement can remove it.
+            warn!(count, %error, "settled extractor apply attempts could not be cleared");
+        }
+    }
+}
+
+fn settle_committed(
     worker: &ExtractorWorker,
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
@@ -3961,7 +4168,6 @@ async fn settle_committed(
 ) {
     let counts = committed.counts();
     space_metrics::record_committed(&worker.metrics, counts, committed.objects().objects());
-    worker.space_retries.lock().remove(target, memory_id);
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
     if abandoning.is_some() {
@@ -4589,7 +4795,7 @@ const SPACE_RETRY_ORDINARY_CAPACITY: usize =
 /// revisited, so age is what reclaims it.
 const APPLY_FAILURE_STATE_TTL_NANOS: u64 = 3_600_000_000_000;
 
-/// Reservations, charged ladders and pending abandonments share one capacity.
+/// Reservations, retry pacing and pending abandonments share one capacity.
 #[derive(Default)]
 struct SpaceRetries {
     targets: BTreeMap<SpaceDerivationTarget, BTreeMap<MemoryId, SpaceRetry>>,
@@ -4623,7 +4829,6 @@ enum SpaceRetry {
     Reserved,
     Ladder {
         fence: AttemptFence,
-        attempts: u32,
         due: u64,
     },
     PendingAbandonment {
@@ -4647,18 +4852,6 @@ impl SpaceRetry {
             Self::Reserved => None,
             Self::Ladder { fence, .. } | Self::PendingAbandonment { fence, .. } => Some(*fence),
         }
-    }
-
-    fn next_attempt(&self, now: u64) -> (u32, u64) {
-        let attempts = match self {
-            Self::Reserved => 1,
-            Self::Ladder { attempts, .. } => attempts.saturating_add(1),
-            Self::PendingAbandonment { .. } => unreachable!("terminal members only abandon"),
-        };
-        (
-            attempts,
-            now.saturating_add(apply_retry_backoff_nanos(attempts)),
-        )
     }
 
     fn defer_abandonment(&mut self, now: u64) {
@@ -4749,31 +4942,41 @@ impl SpaceRetries {
         Ok(member)
     }
 
-    fn charge(
+    fn pace(
         &mut self,
         target: SpaceDerivationTarget,
         input: &ActiveDerivationInput,
         now: u64,
-        max: u32,
-    ) -> bool {
-        let member = self.member_mut(target, input.memory_id());
-        let (attempts, due) = member.next_attempt(now);
-        *member = SpaceRetry::Ladder {
-            fence: AttemptFence::of(input),
-            attempts,
-            due,
-        };
-        attempts >= max
+        attempts: u32,
+    ) {
+        self.track_apply_attempts(
+            target,
+            input,
+            now.saturating_add(apply_retry_backoff_nanos(attempts)),
+        );
     }
 
-    fn remove(&mut self, target: SpaceDerivationTarget, id: MemoryId) {
-        if let Some(members) = self.targets.get_mut(&target) {
-            self.len -= usize::from(members.remove(&id).is_some());
-            if members.is_empty() {
-                self.targets.remove(&target);
-                self.scan_after.remove(&target);
-            }
+    fn track_apply_attempts(
+        &mut self,
+        target: SpaceDerivationTarget,
+        input: &ActiveDerivationInput,
+        due: u64,
+    ) {
+        *self.member_mut(target, input.memory_id()) = SpaceRetry::Ladder {
+            fence: AttemptFence::of(input),
+            due,
+        };
+    }
+
+    fn remove(&mut self, target: SpaceDerivationTarget, id: MemoryId) -> Option<SpaceRetry> {
+        let members = self.targets.get_mut(&target)?;
+        let retry = members.remove(&id)?;
+        self.len -= 1;
+        if members.is_empty() {
+            self.targets.remove(&target);
+            self.scan_after.remove(&target);
         }
+        Some(retry)
     }
 
     fn forget_target(&mut self, target: SpaceDerivationTarget) {
@@ -17673,6 +17876,44 @@ define kind audit_entry {
             });
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
             assert_eq!(env.detector.runs.get(), 3);
+        }
+
+        #[test]
+        fn a_settled_member_clears_its_durable_apply_attempts() {
+            use brain_metadata::tables::extractor_audit::{apply_attempts, ApplyAttemptKey};
+
+            let env = setup_with_failures(Some(ComposeFailure::Unavailable), 1, 0);
+            let target = target();
+            let memory = input(1);
+            let id = memory.memory_id();
+            let key = ApplyAttemptKey::new(target.namespace(), target.space(), id);
+            let port = FakePort::new(env.running.clone(), vec![(target, vec![memory])]);
+            let store = env.ctx.ops.executor.stores.shared();
+            let has_attempts = || {
+                let txn = store.read_txn().unwrap();
+                apply_attempts(&txn, key).unwrap().is_some()
+            };
+
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, || 0).await;
+                assert_eq!((first.settled, first.backing_off), (0, 1));
+                assert!(
+                    has_attempts(),
+                    "composition failure must persist an attempt"
+                );
+
+                let due = env
+                    .worker
+                    .space_retries
+                    .lock()
+                    .get(target, id)
+                    .unwrap()
+                    .due();
+                let retry = run_phase(&env, &port, || due).await;
+                assert_eq!((retry.settled, retry.abandoned), (1, 0));
+                assert_eq!(port.commits(), vec![(id, None, 2)]);
+                assert!(!has_attempts(), "settlement must clear the durable attempt");
+            });
         }
 
         #[test]

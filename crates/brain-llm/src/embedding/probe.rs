@@ -49,6 +49,8 @@ use crate::embedding::openai::OpenAiEmbeddings;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
 use crate::providers::limiter::Throttle;
 
+use super::provider_message::provider_message;
+
 /// Largest magnitude a correctly decoded row may have, and the reciprocal of
 /// the smallest.
 ///
@@ -208,7 +210,7 @@ async fn one_answer<P: EmbeddingProvider>(
             return Err(AnswerFailure::Rejected(format!(
                 "`{name}` answered HTTP {status} to an embeddings request for model `{}`: {}",
                 provider.model(),
-                String::from_utf8_lossy(&response.body)
+                provider_message(&response.body, provider.api_key(), inputs)
             )));
         }
     }

@@ -61,6 +61,7 @@ impl HttpRequest {
 
 enum Reply {
     Http(u16),
+    Models(&'static str),
     Redirect(String),
     DropConnection,
     TlsAlert,
@@ -81,9 +82,10 @@ impl Reply {
             return None;
         }
         let request = HttpRequest::read(stream);
-        let (status, extra) = match self {
-            Self::Http(status) => (status, String::new()),
-            Self::Redirect(url) => (307, format!("Location: {url}\r\n")),
+        let (status, extra, body) = match self {
+            Self::Http(status) => (status, String::new(), PROVIDER_BODY),
+            Self::Models(body) => (200, String::new(), body),
+            Self::Redirect(url) => (307, format!("Location: {url}\r\n"), PROVIDER_BODY),
             Self::DropConnection => return Some(request),
             Self::Stall => {
                 assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the probe must cancel");
@@ -93,8 +95,8 @@ impl Reply {
         };
         write!(
             stream,
-            "HTTP/1.1 {status} Response\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{PROVIDER_BODY}",
-            PROVIDER_BODY.len()
+            "HTTP/1.1 {status} Response\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         )
         .unwrap();
         Some(request)
@@ -176,7 +178,29 @@ fn stored_credential_verify_reports_every_typed_outcome() {
     redirect.set_nonblocking(true).unwrap();
     let location = format!("http://{}/capture", redirect.local_addr().unwrap());
     for (scheme, replies, expected) in [
-        ("http", vec![Reply::Http(200)], VerifyOutcome::Ok),
+        (
+            "http",
+            vec![Reply::Models(r#"{"data":[{"id":"gpt-4.1-mini"}]}"#)],
+            VerifyOutcome::Ok,
+        ),
+        (
+            "http",
+            vec![Reply::Http(404), Reply::Http(400)],
+            VerifyOutcome::NotFound,
+        ),
+        (
+            "http",
+            vec![
+                Reply::Models(r#"{"data":[{"id":"other"}],"has_more":true}"#),
+                Reply::Http(200),
+            ],
+            VerifyOutcome::Ok,
+        ),
+        (
+            "http",
+            vec![Reply::Http(200), Reply::Http(404)],
+            VerifyOutcome::NotFound,
+        ),
         ("http", vec![Reply::Http(401)], VerifyOutcome::Unauthorized),
         ("http", vec![Reply::Http(403)], VerifyOutcome::Unauthorized),
         (
@@ -198,6 +222,7 @@ fn stored_credential_verify_reports_every_typed_outcome() {
         ("http", vec![Reply::Stall], VerifyOutcome::Timeout),
         ("http", vec![Reply::Http(429)], VerifyOutcome::RateLimited),
     ] {
+        let expected_requests = replies.len();
         let (response, requests) = verify_against(scheme, "openai", replies);
         assert_eq!(response.outcome, expected);
         assert_eq!(response.detail.is_none(), expected == VerifyOutcome::Ok);
@@ -209,7 +234,8 @@ fn stored_credential_verify_reports_every_typed_outcome() {
         if let Some(request) = requests.first() {
             assert_eq!(request.line.trim_end(), "GET /inference/v1/models HTTP/1.1");
         }
-        if expected == VerifyOutcome::NotFound {
+        if expected == VerifyOutcome::NotFound || expected_requests == 2 {
+            assert_eq!(requests.len(), 2);
             let request = &requests[1];
             assert_eq!(
                 request.line.trim_end(),

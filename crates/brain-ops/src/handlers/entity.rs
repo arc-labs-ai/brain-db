@@ -370,6 +370,7 @@ fn distinct_survivors(
 /// survivor an accepted merge folded that entity into. A spelling that is
 /// merely similar, such as a strict prefix or a subset of a name's words,
 /// resolves nothing: the trigram tier only lists its entities as candidates.
+/// A shared alias with multiple live matches is ambiguous at tier 1.
 ///
 /// A candidate no lexical tier matches answers NotFound. The embedding tier
 /// needs the candidate's embedding and the create fallback writes, so
@@ -667,28 +668,11 @@ fn resolve_surface(
             .map_err(OpError::from)?;
             ids = distinct_survivors(rtxn, keys, alias_hits)?;
         }
-        return Ok(Some(match ids.as_slice() {
-            [id] => EntityResolveResponse {
-                outcome: ResolutionOutcomeWire::Resolved,
-                tier: 1,
-                confidence: 1.0,
-                resolved_entity: id.to_bytes(),
-                candidate_ids: Vec::new(),
-                audit_id: [0; 16],
-            },
-            [] => resolve_not_found(),
-            many => EntityResolveResponse {
-                outcome: ResolutionOutcomeWire::Ambiguous,
-                tier: 1,
-                confidence: 1.0,
-                resolved_entity: [0; 16],
-                candidate_ids: many.iter().map(|id| id.to_bytes()).collect(),
-                audit_id: [0; 16],
-            },
-        }));
+        return Ok(Some(
+            exact_resolve_response(&ids).unwrap_or_else(resolve_not_found),
+        ));
     }
     let type_id = EntityTypeId(req.entity_type_hint);
-    let candidate_norm = brain_metadata::entity::ops::normalize_name(&req.candidate_name);
 
     // Tier 1: exact identity-tag match — the keyed digest of
     // `(type, normalised name)`, which is where the uniqueness constraint
@@ -714,20 +698,14 @@ fn resolve_surface(
     let alias_hits = entity_lookup_by_alias(rtxn, keys, scope, type_id, &req.candidate_name)
         .map_err(OpError::from)?;
     let alias_hits = distinct_survivors(rtxn, keys, alias_hits)?;
-    if alias_hits.len() == 1 {
-        return Ok(Some(EntityResolveResponse {
-            outcome: ResolutionOutcomeWire::Resolved,
-            tier: 1,
-            confidence: 1.0,
-            resolved_entity: alias_hits[0].to_bytes(),
-            candidate_ids: Vec::new(),
-            audit_id: [0; 16],
-        }));
+    if let Some(response) = exact_resolve_response(&alias_hits) {
+        return Ok(Some(response));
     }
 
     // Tier 2: names whose spelling is close to the candidate's. Spelling
     // similarity alone never identifies a referent, so they are only listed
     // as candidates.
+    let candidate_norm = brain_metadata::entity::ops::normalize_name(&req.candidate_name);
     let candidate_trigrams = extract_trigrams(&candidate_norm);
     let trigram_candidates = candidates_for_query(rtxn, scope, type_id, &candidate_norm)
         .map_err(|e| OpError::Internal(format!("trigram lookup: {e}")))?;
@@ -761,6 +739,28 @@ fn resolve_surface(
         candidate_ids: scored.iter().map(|(id, _)| id.to_bytes()).collect(),
         audit_id: [0; 16],
     }))
+}
+
+fn exact_resolve_response(ids: &[EntityId]) -> Option<EntityResolveResponse> {
+    match ids {
+        [] => None,
+        [id] => Some(EntityResolveResponse {
+            outcome: ResolutionOutcomeWire::Resolved,
+            tier: 1,
+            confidence: 1.0,
+            resolved_entity: id.to_bytes(),
+            candidate_ids: Vec::new(),
+            audit_id: [0; 16],
+        }),
+        many => Some(EntityResolveResponse {
+            outcome: ResolutionOutcomeWire::Ambiguous,
+            tier: 1,
+            confidence: 1.0,
+            resolved_entity: [0; 16],
+            candidate_ids: many.iter().map(|id| id.to_bytes()).collect(),
+            audit_id: [0; 16],
+        }),
+    }
 }
 
 /// Confidence of a candidate that names an entity exactly once its leading

@@ -7,8 +7,23 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{StatusCode, Url};
 
 use crate::egress::{self, EgressDenied};
-use crate::provider_http::run_on_provider_runtime;
+use crate::provider_http::{run_on_provider_runtime, ReadIdle, PROVIDER_READ_IDLE};
 use crate::CheckedBaseUrl;
+use crate::LlmError;
+
+const MODEL_LIST_BODY_LIMIT: usize = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct ModelList {
+    data: Vec<ListedModel>,
+    #[serde(default)]
+    has_more: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedModel {
+    id: String,
+}
 
 /// The provider HTTP dialect used by a saved chat credential.
 #[derive(Clone, Copy)]
@@ -89,7 +104,8 @@ impl CredentialProbeOutcome {
             200..=299 => Self::Ok,
             300..=399 => Self::RefusedByPolicy,
             401 | 403 => Self::Unauthorized,
-            404 | 405 => Self::NotFound,
+            // Providers can report an unknown or unentitled model as a bad request.
+            400 | 404 | 405 => Self::NotFound,
             408 | 504 => Self::Timeout,
             429 => Self::RateLimited,
             _ => Self::Unreachable,
@@ -121,8 +137,9 @@ impl CredentialProbeOutcome {
     }
 }
 
-/// Check the provider's models endpoint and try one completion if the models
-/// route returns 404 or 405. One deadline covers admission and both requests.
+/// Check the requested model against the provider list. Try one completion
+/// when the list is inconclusive or the models route returns 404 or 405.
+/// One deadline covers admission and both requests.
 pub async fn probe_chat_credential(
     base: CheckedBaseUrl,
     dialect: ChatProbeDialect,
@@ -138,15 +155,36 @@ pub async fn probe_chat_credential(
             .map_err(|_| CredentialProbeOutcome::RefusedByPolicy)?;
         let _origin = egress::reserve_origin(&models_url).await;
         let http = egress::client();
-        let status = http
+        let response = http
             .get(models_url)
             .headers(headers.clone())
             .send()
             .await
-            .map_err(|error| CredentialProbeOutcome::from_transport(&error))?
-            .status();
+            .map_err(|error| CredentialProbeOutcome::from_transport(&error))?;
+        let status = response.status();
 
-        if !matches!(
+        if status.is_success() {
+            match ReadIdle::new(PROVIDER_READ_IDLE)
+                .body(response, MODEL_LIST_BODY_LIMIT)
+                .await
+            {
+                Ok(body) => {
+                    if let Ok(list) = serde_json::from_slice::<ModelList>(&body) {
+                        if list.data.iter().any(|entry| entry.id == model) {
+                            return Ok(CredentialProbeOutcome::Ok);
+                        }
+                        if list.has_more != Some(true) {
+                            return Ok(CredentialProbeOutcome::NotFound);
+                        }
+                    }
+                }
+                Err(LlmError::OutputDecodeFailed { .. }) => {
+                    // A list that exceeds the body limit cannot establish absence.
+                }
+                Err(LlmError::Timeout) => return Err(CredentialProbeOutcome::Timeout),
+                Err(_) => return Err(CredentialProbeOutcome::Unreachable),
+            }
+        } else if !matches!(
             status,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
         ) {

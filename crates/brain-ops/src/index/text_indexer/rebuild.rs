@@ -11,7 +11,7 @@ use brain_index::tantivy_shard::{create_fresh, EncryptedDirectory, LexicalCovera
 use brain_index::{
     build_analyzer, memory_text_schema, statements_schema, IndexStatus, LexicalDirs,
     LexicalGenerationIdentity, LexicalOpenError, LexicalScope, SpaceAddress, SpaceLexical,
-    BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX,
+    WriterPermit, WriterPermits, BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX,
 };
 use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
@@ -24,6 +24,9 @@ use super::memory::{IndexerError, MemoryDocument, MemoryDocumentFields, ReindexE
 use super::statement::{self, StatementFields, StatementPublicationError};
 
 const COMMIT_CHUNK: usize = 1024;
+// A rebuild gives idle lexical writers up to three seconds to return a shard slot.
+const WRITER_WAIT_LIMIT: Duration = Duration::from_secs(3);
+const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The owning shard repairs this exact generation and acknowledges its committed memory frontier.
 #[cfg(target_os = "linux")]
@@ -79,6 +82,8 @@ pub struct RebuildReport {
 
 #[derive(Debug, Error)]
 pub enum RebuildError {
+    #[error("the shard lexical writer pool has no free permit after {waited:?}")]
+    WriterUnavailable { waited: Duration },
     #[error("io: {0}")]
     Io(#[from] io::Error),
     #[error("tantivy: {0}")]
@@ -194,10 +199,12 @@ fn require_records_owner(
 /// Rebuild the memory text of one admitted generation.
 pub fn rebuild_memory_text(
     dirs: &dyn LexicalDirs,
+    writers: &WriterPermits,
     source: &RebuildSnapshot<'_>,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
         dirs,
+        writers,
         source,
         memory_text_schema(),
         LexicalScope::MemoryText,
@@ -267,10 +274,12 @@ fn iterate_memories(
 /// Rebuild canonical fact and derived document text of one admitted generation.
 pub fn rebuild_statements(
     dirs: &dyn LexicalDirs,
+    writers: &WriterPermits,
     source: &RebuildSnapshot<'_>,
 ) -> Result<RebuildReport, RebuildError> {
     rebuild_with(
         dirs,
+        writers,
         source,
         statements_schema(),
         LexicalScope::StatementText,
@@ -303,14 +312,32 @@ pub fn rebuild_statements(
     )
 }
 
+fn acquire_writer_permit(writers: &WriterPermits) -> Result<WriterPermit, RebuildError> {
+    let started = Instant::now();
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= WRITER_WAIT_LIMIT {
+            return Err(RebuildError::WriterUnavailable { waited: elapsed });
+        }
+        if let Some(permit) = writers.try_acquire() {
+            return Ok(permit);
+        }
+        writers.request_release();
+        std::thread::sleep(WRITER_RETRY_INTERVAL.min(WRITER_WAIT_LIMIT - elapsed));
+    }
+}
+
 fn rebuild_with(
     dirs: &dyn LexicalDirs,
+    writers: &WriterPermits,
     source: &RebuildSnapshot<'_>,
     schema: tantivy::schema::Schema,
     scope: LexicalScope,
     populate: impl FnOnce(&mut IndexWriter, &Index) -> Result<(u64, String), RebuildError>,
 ) -> Result<RebuildReport, RebuildError> {
     let started = Instant::now();
+    // The rebuild holds a shard permit for as long as its writer lives.
+    let permit = acquire_writer_permit(writers)?;
     let space = source.address();
     let identity = source.identity;
     drop(SpaceLexical::open_generation(dirs, space, identity)?);
@@ -332,6 +359,7 @@ fn rebuild_with(
     prepared.set_payload(&payload);
     prepared.commit()?;
     writer.wait_merging_threads()?;
+    drop(permit);
     index.directory().sync_directory()?;
     drop(index);
 

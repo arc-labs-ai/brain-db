@@ -436,13 +436,12 @@ impl OpenAIClient {
                 };
                 let payload: OpenAIResponseBody = match observed {
                     Some(body) => decode_probe_envelope(&body).map_err(|e| e.to_string()),
-                    None if call.diagnostics.is_some() => {
+                    None => {
                         let bytes = READ_IDLE
                             .observed_body(resp, RESPONSE_LIMIT, call.diagnostics.as_ref())
                             .await?;
                         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
                     }
-                    None => resp.json().await.map_err(|e| e.to_string()),
                 }
                 .map_err(|e| LlmError::OutputDecodeFailed {
                     reason: format!("openai response JSON decode: {e}"),

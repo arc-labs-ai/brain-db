@@ -58,10 +58,9 @@
 //! or as a decimal JSON array, and either is read. A row in neither shape is
 //! refused as a decode failure rather than read as an empty vector.
 //!
-//! Rows are ordered by `index`, which the decode sorts on rather than
-//! assuming: the caller's row `i` is the vector for the caller's text `i`, and
-//! a response that arrived in another order would otherwise store each
-//! memory's vector against its neighbour.
+//! The response must contain each index from zero to the row count minus one
+//! exactly once. Rows are returned in index order so row `i` corresponds to
+//! input `i`.
 //!
 //! The lanes are returned as served. The width a deployment stores is refused
 //! by the caller, which names the width asked for and the width answered: at
@@ -215,6 +214,7 @@ impl EmbeddingProvider for OpenAiEmbeddings {
     /// One row per `data` entry, ordered by the endpoint's own `index`, with
     /// the lanes exactly as served in either encoding. A payload this client
     /// cannot read is a refusal, never an empty or partial row.
+    /// A response is refused unless every index in `0..rows` occurs exactly once.
     fn decode(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, EmbedError> {
         self.decode_metered(body).map(|(rows, _)| rows)
     }
@@ -230,6 +230,17 @@ impl EmbeddingProvider for OpenAiEmbeddings {
         let prompt_tokens = payload.usage.map(|usage| usage.prompt_tokens);
         let mut data = payload.data;
         data.sort_unstable_by_key(|row| row.index);
+        for (expected, row) in data.iter().enumerate() {
+            if row.index != expected {
+                return Err(EmbedError::ProviderDecode {
+                    provider: PROVIDER_OPENAI,
+                    detail: format!(
+                        "embedding row index: expected {expected}, got {}",
+                        row.index
+                    ),
+                });
+            }
+        }
         let rows = data
             .into_iter()
             .map(|row| match row.embedding {

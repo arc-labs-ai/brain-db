@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    OpError, TxnAuthority, TxnBuffer, TxnFinalAbort, TxnFinalCommit, TxnFinalResponse, TxnState,
+    OpError, TxnAuthority, TxnBuffer, TxnFinalAbort, TxnFinalCommit, TxnFinalRefusal,
+    TxnFinalResponse, TxnState,
 };
 
 const TERMINAL_RETENTION: Duration = Duration::from_secs(30);
@@ -136,7 +137,12 @@ impl TxnEntry {
         self.require_state(TxnState::Active)?;
         let ops = self.buffer.as_ref().map(TxnBuffer::ops_count).unwrap_or(0);
         let deadline = Self::deadline_after(now, TERMINAL_RETENTION);
-        self.record_abort(ops, deadline);
+        self.record_abort(
+            TxnFinalResponse::Abort(TxnFinalAbort {
+                operations_discarded: ops,
+            }),
+            deadline,
+        );
         Ok(ops)
     }
 
@@ -149,19 +155,17 @@ impl TxnEntry {
         Ok(())
     }
 
-    pub fn abort_commit(&mut self, operations_discarded: u32, now: Instant) -> Result<(), OpError> {
+    pub fn refuse_commit(&mut self, refusal: TxnFinalRefusal, now: Instant) -> Result<(), OpError> {
         self.require_state(TxnState::Committing)?;
         let deadline = Self::deadline_after(now, TERMINAL_RETENTION);
-        self.record_abort(operations_discarded, deadline);
+        self.record_abort(TxnFinalResponse::Refused(refusal), deadline);
         Ok(())
     }
 
-    fn record_abort(&mut self, operations_discarded: u32, deadline: Instant) {
+    fn record_abort(&mut self, response: TxnFinalResponse, deadline: Instant) {
         self.state = TxnState::Aborted;
         self.buffer = None;
-        self.final_response = Some(TxnFinalResponse::Abort(TxnFinalAbort {
-            operations_discarded,
-        }));
+        self.final_response = Some(response);
         self.deadline = deadline;
     }
 
@@ -278,7 +282,7 @@ mod tests {
             let mut entry = TxnEntry::begin(start, 7, 300, [1; 16], authority());
             if committing {
                 entry.mark_committing().unwrap();
-                entry.abort_commit(0, horizon).unwrap();
+                entry.refuse_commit(size_refusal(0), horizon).unwrap();
             } else {
                 entry.abort(horizon).unwrap();
             }
@@ -473,12 +477,21 @@ mod tests {
             }
             TxnState::Aborted => {
                 entry.mark_committing().unwrap();
-                entry.abort_commit(3, Instant::now()).unwrap();
+                entry
+                    .refuse_commit(size_refusal(3), Instant::now())
+                    .unwrap();
             }
             TxnState::Expired => entry.expire().unwrap(),
         }
         assert_eq!(entry.state(), state);
         entry
+    }
+
+    fn size_refusal(operations_discarded: u32) -> TxnFinalRefusal {
+        TxnFinalRefusal {
+            operations_discarded,
+            refusal: super::super::TxnSizeRefusal::WalPayloadTooLarge { bytes: 2, limit: 1 },
+        }
     }
 
     type Transition = fn(&mut TxnEntry) -> Result<(), OpError>;
@@ -500,8 +513,8 @@ mod tests {
                 entry.abort(Instant::now()).map(drop)
             }),
             ("expire", TxnState::Active, TxnEntry::expire),
-            ("abort_commit", TxnState::Committing, |entry| {
-                entry.abort_commit(7, Instant::now())
+            ("refuse_commit", TxnState::Committing, |entry| {
+                entry.refuse_commit(size_refusal(7), Instant::now())
             }),
             (
                 "restore_active_after_refusal",

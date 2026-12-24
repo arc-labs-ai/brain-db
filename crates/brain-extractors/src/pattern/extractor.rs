@@ -3,9 +3,9 @@
 //! Projects schema-authored regex matches over the utterance to the configured
 //! extractor's target.
 
+use brain_core::ExtractorKind;
 use brain_core::{ExtractorId, Memory};
-use brain_core::{ExtractorKind, StatementKind};
-use brain_protocol::schema::{ExtractorTarget, StatementKindAst};
+use brain_protocol::schema::ExtractorTarget;
 use regex::{Regex, RegexBuilder};
 
 use crate::framework::extractor::{
@@ -113,7 +113,7 @@ impl PatternExtractor {
             }
             ExtractorTarget::Statement { kind } => {
                 Some(ExtractedItem::StatementMention(StatementMention {
-                    kind: statement_kind_byte(*kind),
+                    kind: StatementMention::kind_byte(*kind),
                     subject_text: None,
                     // Pattern statements leave the predicate qname unset.
                     predicate_qname: String::new(),
@@ -222,21 +222,6 @@ fn compile_error(index: usize, e: regex::Error) -> ExtractorError {
     }
 }
 
-fn statement_kind_byte(k: StatementKindAst) -> u8 {
-    match k {
-        StatementKindAst::Fact => StatementKind::Fact.as_u8(),
-        StatementKindAst::Preference => StatementKind::Preference.as_u8(),
-        StatementKindAst::Event => StatementKind::Event.as_u8(),
-        StatementKindAst::Attribute => StatementKind::Attribute.as_u8(),
-        StatementKindAst::Relation => StatementKind::Relation.as_u8(),
-        StatementKindAst::Directive => StatementKind::Directive.as_u8(),
-        // `Any` carries no specific kind. Storage-side maps Any to "no constraint";
-        // emitted statements default to Fact discriminant so downstream
-        // resolution has something concrete to write.
-        StatementKindAst::Any => StatementKind::Fact.as_u8(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -245,7 +230,8 @@ fn statement_kind_byte(k: StatementKindAst) -> u8 {
 mod tests {
     use super::*;
     use crate::framework::registry::ExtractorRegistry;
-    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId};
+    use brain_core::{MemoryId, MemoryKind, Salience, SessionId, SpaceId, StatementKind};
+    use brain_protocol::schema::StatementKindAst;
 
     fn build(target: ExtractorTarget, patterns: &[&str], confidence: f32) -> PatternExtractor {
         let raw: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
@@ -491,7 +477,7 @@ mod tests {
             panic!("expected StatementMention");
         };
         assert_eq!(m.object_text.as_deref(), Some("ship phase 20"));
-        assert_eq!(m.kind, StatementKind::Fact.as_u8());
+        assert_eq!(m.kind, StatementKind::Fact.as_u8() + 1);
         // Predicate inference is deferred.
         assert!(m.predicate_qname.is_empty());
     }

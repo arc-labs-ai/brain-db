@@ -658,7 +658,7 @@ impl LlmExtractor {
                                 project_role_claim(value, turn, id)
                             }
                             // protocol-token: extractor output schema name
-                            "statements" => project_statement_open(value, id)
+                            "statements" => project_statement(value, StatementKindAst::Fact, id)
                                 .ok_or(CandidateRefusal::InvalidShape),
                             // protocol-token: extractor output schema name
                             "relations" => project_relation_open(value, id)
@@ -713,15 +713,13 @@ impl LlmExtractor {
             ExtractorTarget::Entity { entity_type } => {
                 project_entity(v, entity_type, self.id.raw())
             }
-            ExtractorTarget::Statement { kind } => {
-                project_statement(v, kind_to_byte(*kind), self.id.raw())
-            }
+            ExtractorTarget::Statement { kind } => project_statement(v, *kind, self.id.raw()),
             ExtractorTarget::Relation { relation_type } => {
                 project_relation(v, relation_type, self.id.raw())
             }
             ExtractorTarget::EntityOrStatement => {
                 if v.get("predicate").is_some() {
-                    project_statement(v, 1, self.id.raw())
+                    project_statement(v, StatementKindAst::Fact, self.id.raw())
                 } else {
                     project_named_entity(v, self.id.raw())
                 }
@@ -1390,36 +1388,17 @@ pub fn find_unfilled_placeholder(s: &str) -> Option<String> {
     None
 }
 
-fn kind_to_byte(k: StatementKindAst) -> u8 {
-    // Wire convention is the `brain_core` kind byte + 1.
-    match k {
-        StatementKindAst::Fact => 1,
-        StatementKindAst::Preference => 2,
-        StatementKindAst::Event => 3,
-        StatementKindAst::Attribute => 4,
-        StatementKindAst::Relation => 5,
-        StatementKindAst::Directive => 6,
-        // `Any` only appears in query AST; extractors targeting
-        // `Any` default to Fact (1).
-        StatementKindAst::Any => 1,
+/// Recognize the built-in statement kind names in model output.
+fn kind_from_name(name: &str) -> Option<StatementKindAst> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "attribute" => Some(StatementKindAst::Attribute), // protocol-token: extractor output schema name
+        "relation" => Some(StatementKindAst::Relation), // protocol-token: extractor output schema name
+        "preference" => Some(StatementKindAst::Preference), // protocol-token: extractor output schema name
+        "event" => Some(StatementKindAst::Event), // protocol-token: extractor output schema name
+        "directive" => Some(StatementKindAst::Directive), // protocol-token: extractor output schema name
+        "fact" => Some(StatementKindAst::Fact), // protocol-token: extractor output schema name
+        _ => None,
     }
-}
-
-/// Map a kind NAME emitted by the LLM (case-insensitive, trimmed) to the
-/// `StatementMention` wire byte (`brain_core` kind byte + 1). Any unknown
-/// name falls back to `Fact` (1), the catch-all kind.
-fn kind_from_name(s: &str) -> u8 {
-    use brain_core::StatementKind;
-    let core = match s.trim().to_ascii_lowercase().as_str() {
-        "attribute" => StatementKind::Attribute, // protocol-token: extractor output schema name
-        "relation" => StatementKind::Relation,   // protocol-token: extractor output schema name
-        "preference" => StatementKind::Preference, // protocol-token: extractor output schema name
-        "event" => StatementKind::Event,         // protocol-token: extractor output schema name
-        "directive" => StatementKind::Directive, // protocol-token: extractor output schema name
-        "fact" => StatementKind::Fact,           // protocol-token: extractor output schema name
-        _ => StatementKind::Fact,
-    };
-    core.as_u8() + 1
 }
 
 fn read_str(v: &Value, key: &str) -> Option<String> {
@@ -1529,7 +1508,11 @@ fn project_entity(v: &Value, entity_type: &str, extractor_id: u32) -> Option<Ext
     }))
 }
 
-fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<ExtractedItem> {
+fn project_statement(
+    v: &Value,
+    declared_kind: StatementKindAst,
+    extractor_id: u32,
+) -> Option<ExtractedItem> {
     let predicate = read_str(v, "predicate").filter(|text| !text.trim().is_empty())?;
     let subject = read_str(v, "subject").filter(|text| !text.trim().is_empty());
     let object = read_object(v).filter(|text| !text.trim().is_empty());
@@ -1540,8 +1523,13 @@ fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<Extracted
     if retract && read_conf_explicit(v).is_none() {
         return None;
     }
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_str)
+        .and_then(kind_from_name)
+        .unwrap_or(declared_kind);
     Some(ExtractedItem::StatementMention(StatementMention {
-        kind,
+        kind: StatementMention::kind_byte(kind),
         subject_text: subject,
         predicate_qname: predicate,
         object_text: object,
@@ -1557,13 +1545,6 @@ fn project_statement(v: &Value, kind: u8, extractor_id: u32) -> Option<Extracted
         subject_is_self: read_subject_is_self(v),
         retract,
     }))
-}
-
-fn project_statement_open(v: &Value, extractor_id: u32) -> Option<ExtractedItem> {
-    let kind = read_str(v, "kind")
-        .map(|kind| kind_from_name(&kind))
-        .unwrap_or_else(|| brain_core::StatementKind::Fact.as_u8() + 1);
-    project_statement(v, kind, extractor_id)
 }
 
 fn append_turn_speaker(body: &mut String, speaker: Option<&str>) {
@@ -1585,7 +1566,7 @@ fn project_role_claim(
     use brain_metadata::{CandidateRefusal, ClaimRoles, QualifiedName, SourceSpan, TimePrecision};
 
     let Some(ExtractedItem::StatementMention(mut claim)) =
-        project_statement_open(candidate, extractor_id)
+        project_statement(candidate, StatementKindAst::Fact, extractor_id)
     else {
         return Err(CandidateRefusal::InvalidRole);
     };
@@ -1853,17 +1834,19 @@ impl LlmExtractor {
                     );
                 }
                 if let Some(response_blob) = read.into_hit() {
-                    return match decode_cached(&response_blob) {
+                    match decode_cached(&response_blob) {
                         Ok(parsed) => {
                             self.project_turn(&parsed, text, projection);
-                            ExtractionResult::success(Vec::new(), started, started)
+                            return ExtractionResult::success(Vec::new(), started, started);
                         }
-                        Err(e) => ExtractionResult::failure(
-                            format!("cache decode failed: {e}"),
-                            started,
-                            started,
+                        Err(_) => tracing::debug!(
+                            target: "brain_extractors::llm",
+                            extractor_id = extractor_id_raw,
+                            memory_id = %format_args!("{:032x}", mem.id.raw()),
+                            reason = "unreadable response",
+                            "llm cache miss",
                         ),
-                    };
+                    }
                 }
             }
 

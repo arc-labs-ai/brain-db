@@ -78,6 +78,40 @@ pub struct TxnFinalAbort {
 pub enum TxnFinalResponse {
     Commit(TxnFinalCommit),
     Abort(TxnFinalAbort),
+    Refused(TxnFinalRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxnFinalRefusal {
+    operations_discarded: u32,
+    refusal: TxnSizeRefusal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnSizeRefusal {
+    TooManyOperations { ops: u32, cap: u32 },
+    WalPayloadTooLarge { bytes: usize, limit: u32 },
+}
+
+impl TxnSizeRefusal {
+    pub fn from_error(error: &OpError) -> Option<Self> {
+        match *error {
+            OpError::TransactionTooLarge { ops, cap } => Some(Self::TooManyOperations { ops, cap }),
+            OpError::TransactionWalPayloadTooLarge { bytes, limit } => {
+                Some(Self::WalPayloadTooLarge { bytes, limit })
+            }
+            _ => None,
+        }
+    }
+
+    fn error(self) -> OpError {
+        match self {
+            Self::TooManyOperations { ops, cap } => OpError::TransactionTooLarge { ops, cap },
+            Self::WalPayloadTooLarge { bytes, limit } => {
+                OpError::TransactionWalPayloadTooLarge { bytes, limit }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -867,6 +901,14 @@ mod entries {
                 {
                     return Err(OpError::TxnNotFound);
                 }
+                if matches!(
+                    stored.entry.state(),
+                    TxnState::Committed | TxnState::Aborted | TxnState::Expired
+                ) {
+                    return Err(OpError::InvalidRequest(
+                        "transaction already finished".into(),
+                    ));
+                }
                 return Ok(Admission {
                     timeout_seconds: stored.entry.timeout_seconds(),
                     started_at_unix_nanos: stored.entry.started_at_unix_nanos(),
@@ -1073,6 +1115,30 @@ impl TxnStore {
         txn_id: TxnId,
         request: &TxnRequestScope,
     ) -> Result<TxnAuthority, OpError> {
+        self.with_request_entry(txn_id, request, |entry, now| {
+            entry.touch_active(now)?;
+            Ok(entry.authority().clone())
+        })
+    }
+
+    /// Abort or replay an abort for the transaction's opening caller.
+    /// ABORT only discards buffered work and can run after the space retires.
+    pub fn abort_for_request(
+        &self,
+        txn_id: TxnId,
+        request: &TxnRequestScope,
+    ) -> Result<TxnAbortResponse, OpError> {
+        self.with_request_entry(txn_id, request, |entry, now| {
+            Self::abort_entry(txn_id, entry, now)
+        })
+    }
+
+    fn with_request_entry<R>(
+        &self,
+        txn_id: TxnId,
+        request: &TxnRequestScope,
+        f: impl FnOnce(&mut TxnEntry, Instant) -> Result<R, OpError>,
+    ) -> Result<R, OpError> {
         let mut entries = self.entries.lock();
         let now = self.clock.monotonic_now();
         entries.sweep(now);
@@ -1081,9 +1147,7 @@ impl TxnStore {
             {
                 return Err(OpError::TxnNotFound);
             }
-            let authority = entry.authority().clone();
-            entry.touch_active(now)?;
-            Ok(authority)
+            f(entry, now)
         })
     }
 
@@ -1249,12 +1313,16 @@ impl TxnStore {
             {
                 return Err(OpError::TxnNotFound);
             }
-            if let Some(TxnFinalResponse::Commit(committed)) = entry.final_response() {
-                return Ok(ScopedCommitClaim::Replay(TxnCommitResponse {
-                    txn_id,
-                    committed_at_unix_nanos: committed.committed_at_unix_nanos,
-                    operations_applied: committed.operations_applied,
-                }));
+            match entry.final_response() {
+                Some(TxnFinalResponse::Commit(committed)) => {
+                    return Ok(ScopedCommitClaim::Replay(TxnCommitResponse {
+                        txn_id,
+                        committed_at_unix_nanos: committed.committed_at_unix_nanos,
+                        operations_applied: committed.operations_applied,
+                    }));
+                }
+                Some(TxnFinalResponse::Refused(refused)) => return Err(refused.refusal.error()),
+                _ => {}
             }
             let buffer = entry.mark_committing()?;
             Ok(ScopedCommitClaim::Claimed {
@@ -1305,13 +1373,13 @@ impl TxnStore {
         })
     }
 
-    /// Terminally abort a scoped commit after a definite non-retryable
-    /// refusal. The taken buffer is dropped with the transaction.
-    pub fn abort_scoped_commit(
+    /// End a scoped commit and retain its size refusal for replay.
+    pub fn refuse_scoped_commit(
         &self,
         txn_id: TxnId,
         authority: &TxnAuthority,
         operations_discarded: u32,
+        refusal: TxnSizeRefusal,
     ) -> Result<(), OpError> {
         let mut entries = self.entries.lock();
         let now = self.clock.monotonic_now();
@@ -1321,7 +1389,13 @@ impl TxnStore {
             {
                 return Err(OpError::TxnNotFound);
             }
-            entry.abort_commit(operations_discarded, now)
+            entry.refuse_commit(
+                TxnFinalRefusal {
+                    operations_discarded,
+                    refusal,
+                },
+                now,
+            )
         })
     }
 
@@ -1332,25 +1406,24 @@ impl TxnStore {
         txn_id: TxnId,
         authority: &TxnAuthority,
     ) -> Result<TxnAbortResponse, OpError> {
-        let mut entries = self.entries.lock();
-        let now = self.clock.monotonic_now();
-        entries.sweep(now);
-        entries.update(txn_id, |entry| {
-            if entry.authority() != authority || entry.connection_id() != authority.connection_id()
-            {
-                return Err(OpError::TxnNotFound);
-            }
-            if let Some(TxnFinalResponse::Abort(aborted)) = entry.final_response() {
-                return Ok(TxnAbortResponse {
-                    txn_id,
-                    operations_discarded: aborted.operations_discarded,
-                });
-            }
-            let operations_discarded = entry.abort(now)?;
-            Ok(TxnAbortResponse {
-                txn_id,
-                operations_discarded,
-            })
+        self.with_scoped_entry(txn_id, authority, |entry, now| {
+            Self::abort_entry(txn_id, entry, now)
+        })
+    }
+
+    fn abort_entry(
+        txn_id: TxnId,
+        entry: &mut TxnEntry,
+        now: Instant,
+    ) -> Result<TxnAbortResponse, OpError> {
+        let operations_discarded = match entry.final_response() {
+            Some(TxnFinalResponse::Abort(aborted)) => aborted.operations_discarded,
+            Some(TxnFinalResponse::Refused(refused)) => refused.operations_discarded,
+            _ => entry.abort(now)?,
+        };
+        Ok(TxnAbortResponse {
+            txn_id,
+            operations_discarded,
         })
     }
 
@@ -1832,7 +1905,14 @@ mod tests {
             panic!("abort fixture commit must be claimed");
         };
         drop(buffer);
-        store.abort_scoped_commit(abort_id, &authority, 0).unwrap();
+        store
+            .refuse_scoped_commit(
+                abort_id,
+                &authority,
+                0,
+                TxnSizeRefusal::WalPayloadTooLarge { bytes: 2, limit: 1 },
+            )
+            .unwrap();
         assert_eq!(
             store.abort_scoped(abort_id, &authority).unwrap(),
             TxnAbortResponse {
@@ -1840,6 +1920,89 @@ mod tests {
                 operations_discarded: 0,
             }
         );
+    }
+
+    #[test]
+    fn txn_scoped_size_refusal_replays_and_ends_transaction() {
+        let authority = scoped_authority(31, 32, [33; 16]);
+        let request = TxnRequestScope::new(
+            authority.namespace,
+            authority.space,
+            authority.space_string.clone(),
+            authority.subject,
+            authority.tier,
+            authority.connection_id,
+        )
+        .unwrap();
+        let txn_id = [0xCA; 16];
+        for error in [
+            OpError::TransactionTooLarge {
+                ops: 1001,
+                cap: 1000,
+            },
+            OpError::TransactionWalPayloadTooLarge {
+                bytes: 17_000_000,
+                limit: 16_777_216,
+            },
+        ] {
+            let store = TxnStore::new();
+            store
+                .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+                .unwrap();
+            store
+                .with_scoped_buffer(txn_id, &authority, |buffer| {
+                    fill_buffer(buffer, 3);
+                    Ok(())
+                })
+                .unwrap();
+            let ScopedCommitClaim::Claimed { buffer, .. } =
+                store.claim_scoped_for_commit(txn_id, &authority).unwrap()
+            else {
+                panic!("commit must claim the active buffer");
+            };
+            let refusal = TxnSizeRefusal::from_error(&error).unwrap();
+            store
+                .refuse_scoped_commit(txn_id, &authority, buffer.ops_count(), refusal)
+                .unwrap();
+            drop(buffer);
+
+            match (error, store.claim_scoped_for_commit(txn_id, &authority)) {
+                (
+                    OpError::TransactionTooLarge { ops, cap },
+                    Err(OpError::TransactionTooLarge {
+                        ops: replay_ops,
+                        cap: replay_cap,
+                    }),
+                ) => assert_eq!((replay_ops, replay_cap), (ops, cap)),
+                (
+                    OpError::TransactionWalPayloadTooLarge { bytes, limit },
+                    Err(OpError::TransactionWalPayloadTooLarge {
+                        bytes: replay_bytes,
+                        limit: replay_limit,
+                    }),
+                ) => assert_eq!((replay_bytes, replay_limit), (bytes, limit)),
+                _ => panic!("commit must replay the original size refusal"),
+            }
+            let expected = TxnAbortResponse {
+                txn_id,
+                operations_discarded: 3,
+            };
+            assert_eq!(store.abort_for_request(txn_id, &request).unwrap(), expected);
+            assert_eq!(store.abort_scoped(txn_id, &authority).unwrap(), expected);
+
+            let memory_id = MemoryId::pack(authority.namespace().raw(), 7, 2);
+            assert!(matches!(
+                store.admit_scoped_encode(
+                    txn_id,
+                    &authority,
+                    scoped_buffered_encode(&authority, memory_id, [0xCB; 16], [0xCC; 32]),
+                ),
+                Err(OpError::TxnExpired)
+            ));
+            assert!(store
+                .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+                .is_err());
+        }
     }
 
     #[test]

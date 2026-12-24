@@ -729,6 +729,9 @@ async fn wait_next<T: 'static>(
 }
 
 #[cfg(target_os = "linux")]
+const IDLE_WRITER_RELEASE_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
 async fn run_loop(
     mut writers: super::SpaceWriters<StatementFields>,
     rx: Receiver<StatementTextOp>,
@@ -744,6 +747,11 @@ async fn run_loop(
     loop {
         let deadline = last_commit + policy.interval;
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = if writers.indexes().writers().available() == 0 {
+            remaining.min(IDLE_WRITER_RELEASE_INTERVAL)
+        } else {
+            remaining
+        };
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
             NextOp::Op(StatementTextOp::CloseSpace {
@@ -780,6 +788,7 @@ async fn run_loop(
                 }
             }
             NextOp::Disconnected | NextOp::Shutdown => {
+                writers.release_idle();
                 // Drain what is still queued before the final commit —
                 // see the matching arm in [`super::memory`].
                 while let Ok(op) = rx.try_recv() {
@@ -798,16 +807,27 @@ async fn run_loop(
                     pending.entry(space).or_default().push(op);
                     pending_total += 1;
                 }
-                let _ = flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await;
+                if flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await
+                    && pending_total > 0
+                {
+                    warn!(
+                        target: "brain_ops::text_indexer",
+                        pending = pending_total,
+                        "statement text publications remain uncommitted at shutdown",
+                    );
+                }
                 return;
             }
             NextOp::DeadlineHit => {
+                writers.release_idle();
+                if Instant::now() < deadline {
+                    continue;
+                }
                 if pending_total > 0
                     && !flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await
                 {
                     return;
                 }
-                writers.release_idle();
                 last_commit = Instant::now();
             }
             NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {

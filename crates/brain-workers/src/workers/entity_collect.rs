@@ -94,19 +94,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EntityId, MemoryId};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::entity::ENTITIES_TABLE;
+use brain_metadata::tables::entity_collect_cursor;
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, citations_for_mention_bounds, mentions_of_entity_bounds,
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
-    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
-    RELATIONS_BY_SUBJECT_TABLE,
+    MentionByMemoryKey, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
+    ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
 };
-use brain_metadata::tables::memory::{restore_deadline, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{restore_deadline, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject};
 use brain_metadata::{
     entity_collect_orphaned, entity_forget_grace_expire, subject_erase_phase1_live_store,
@@ -397,29 +399,51 @@ pub fn erasure_phase1_resume_pass(
 // Pass 1 — FORGET grace expiry.
 // ---------------------------------------------------------------------------
 
-/// A forgotten memory with archived entity rows waiting on its window.
-struct GraceCandidate {
-    scope: RowScope,
-    memory: MemoryId,
-    /// Distinct entities this memory mentioned.
-    entities: Vec<EntityId>,
+type ScopeKey = (u32, [u8; 16]);
+type MemoryGroup = (u32, [u8; 16], [u8; 16]);
+
+/// Maximum memory groups examined per candidate slot.
+const GRACE_SCAN_STEPS_PER_CANDIDATE: usize = 16;
+
+fn first_mention(group: MemoryGroup) -> MentionByMemoryKey {
+    (group.0, group.1, group.2, [0; 16], 0, [0; 16])
 }
 
-/// Every memory that still holds an archived entity mention, bounded at
-/// `limit` distinct memories. Order is the index's, which is scope then
-/// memory id, so a pass that hits the bound resumes where it stopped only
-/// in the sense that the rows it already expired are no longer candidates.
-///
-/// The candidate source is the by-memory mention index rather than the
-/// memory table, because that index is the only place that carries both
-/// the owning scope and the memory, and because it survives the memory
-/// row: [`crate::workers::slot_reclaim`] deletes a tombstoned memory row
-/// at the same grace expiry, and a pass keyed on the row would silently
-/// skip every memory that lost the race.
+fn last_mention(group: MemoryGroup) -> MentionByMemoryKey {
+    (
+        group.0,
+        group.1,
+        group.2,
+        [u8::MAX; 16],
+        u64::MAX,
+        [u8::MAX; 16],
+    )
+}
+
+fn cursor_error(error: impl std::fmt::Display) -> WorkerError {
+    WorkerError::Ops(format!("entity collect cursor: {error}"))
+}
+
+/// A bounded candidate batch and the cursor positions before and after its scan.
+struct GracePage {
+    candidates: Vec<MemoryGroup>,
+    start: Option<MemoryGroup>,
+    next: Option<MemoryGroup>,
+}
+
+/// Page through the by-memory mention index, whose archived entries survive
+/// memory-row reclamation, selecting up to `limit` past-grace or row-less memories.
+/// In-grace memories count as deferred and leave candidate slots available.
+/// Each pass examines at most `limit * GRACE_SCAN_STEPS_PER_CANDIDATE` memory
+/// groups after the saved cursor. Reaching the end restarts the next pass at
+/// the beginning of the index.
 fn grace_candidates(
     metadata: &MetadataDb,
+    now: u64,
+    grace: u64,
     limit: usize,
-) -> Result<Vec<GraceCandidate>, WorkerError> {
+    report: &mut GracePassReport,
+) -> Result<GracePage, WorkerError> {
     let rtxn = metadata
         .read_txn()
         .map_err(|e| WorkerError::Ops(format!("entity collect grace rtxn: {e}")))?;
@@ -429,27 +453,87 @@ fn grace_candidates(
     let citations = rtxn
         .open_table(ENTITY_MENTION_CITATIONS_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations: {e}")))?;
-    let spellings = rtxn
+    let memories = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open memories: {e}")))?;
+    let mut cursor = entity_collect_cursor::read_grace(&rtxn)
+        .map_err(cursor_error)?
+        .map(|(scope, memory)| {
+            (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory.to_be_bytes(),
+            )
+        });
+    let start = cursor;
+    let mut candidates = Vec::new();
+    for _ in 0..limit.saturating_mul(GRACE_SCAN_STEPS_PER_CANDIDATE) {
+        let lower = cursor.map_or(Unbounded, |group| Excluded(last_mention(group)));
+        let Some(entry) = by_memory
+            .range((lower, Unbounded))
+            .map_err(|e| WorkerError::Ops(format!("seek entity_mentions_by_memory: {e}")))?
+            .next()
+        else {
+            cursor = None;
+            break;
+        };
+        let (key, _) = entry.map_err(|e| WorkerError::Ops(format!("mention index row: {e}")))?;
+        let key = key.value();
+        let group = (key.0, key.1, key.2);
+        cursor = Some(group);
+        // FORGET archives a memory's mentions together.
+        let citation = citations
+            .get(&citation_key_of_by_memory(key))
+            .map_err(|e| WorkerError::Ops(format!("citation get: {e}")))?
+            .ok_or_else(|| WorkerError::Ops("missing citation for memory index".into()))?;
+        if !citation.value().is_archived() {
+            continue;
+        }
+        if grace_has_closed(&memories, group.2, now, grace)? {
+            candidates.push(group);
+            if candidates.len() == limit {
+                break;
+            }
+        } else {
+            report.deferred_in_grace += 1;
+        }
+    }
+    Ok(GracePage {
+        candidates,
+        start,
+        next: cursor,
+    })
+}
+
+/// Find the entities with archived citations for the candidate memory.
+fn grace_candidate_entities(
+    wtxn: &redb::WriteTransaction,
+    group: MemoryGroup,
+) -> Result<BTreeSet<EntityId>, WorkerError> {
+    let by_memory = wtxn
+        .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_memory: {e}")))?;
+    let citations = wtxn
+        .open_table(ENTITY_MENTION_CITATIONS_TABLE)
+        .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations: {e}")))?;
+    let spellings = wtxn
         .open_table(ENTITY_MENTIONS_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions: {e}")))?;
-    let by_session = rtxn
+    let by_session = wtxn
         .open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mention_citations_by_session: {e}")))?;
-    let by_subject = rtxn
+    let by_subject = wtxn
         .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entity_mentions_by_subject: {e}")))?;
 
-    // Keyed on (namespace, space, memory) so one memory's mentions fold
-    // into one candidate however many entities it named.
-    let mut found: BTreeMap<(u32, [u8; 16], [u8; 16]), GraceCandidate> = BTreeMap::new();
+    let mut entities = BTreeSet::new();
     for entry in by_memory
-        .iter()
-        .map_err(|e| WorkerError::Ops(format!("iter entity_mentions_by_memory: {e}")))?
+        .range(first_mention(group)..=last_mention(group))
+        .map_err(|e| WorkerError::Ops(format!("range entity_mentions_by_memory: {e}")))?
     {
         let (k, _) = entry.map_err(|e| WorkerError::Ops(format!("mention index row: {e}")))?;
         let key = k.value();
         let (namespace_id, space_id_bytes, memory_bytes, entity_bytes, _, _) = key;
-        let group = (namespace_id, space_id_bytes, memory_bytes);
         let citation_key = citation_key_of_by_memory(key);
         let citation = citations
             .get(&citation_key)
@@ -482,25 +566,11 @@ fn grace_candidates(
         {
             return Err(WorkerError::Ops("missing stable subject index".into()));
         }
-        let archived = citation.is_archived();
-        // The cap bounds returned candidates, not scanned mention rows.
-        // FORGET archives all mentions of a memory together; completeness
-        // of the entity list requires this uniform archival, since live
-        // mentions seen before admission are skipped.
-        if !found.contains_key(&group) && (!archived || found.len() >= limit) {
-            continue;
-        }
-        let candidate = found.entry(group).or_insert_with(|| GraceCandidate {
-            scope: RowScope::from_bytes(namespace_id, space_id_bytes),
-            memory: MemoryId::from_be_bytes(memory_bytes),
-            entities: Vec::new(),
-        });
-        let entity = EntityId::from(entity_bytes);
-        if !candidate.entities.contains(&entity) {
-            candidate.entities.push(entity);
+        if citation.is_archived() {
+            entities.insert(EntityId::from(entity_bytes));
         }
     }
-    Ok(found.into_values().collect())
+    Ok(entities)
 }
 
 /// Whether this memory's grace window has closed.
@@ -509,19 +579,13 @@ fn grace_candidates(
 /// its window close already — slot reclamation removes it at the same
 /// expiry — so its archived mentions are past restoring and expire now.
 fn grace_has_closed(
-    metadata: &MetadataDb,
-    memory: MemoryId,
+    table: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    memory: [u8; 16],
     now_unix_nanos: u64,
     grace_nanos: u64,
 ) -> Result<bool, WorkerError> {
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| WorkerError::Ops(format!("entity collect memory rtxn: {e}")))?;
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| WorkerError::Ops(format!("open memories: {e}")))?;
     let row = table
-        .get(&memory.to_be_bytes())
+        .get(&memory)
         .map_err(|e| WorkerError::Ops(format!("memories get: {e}")))?
         .map(|g| g.value());
     match row {
@@ -634,7 +698,8 @@ fn residency_of(
 /// Expire every forgotten memory in `metadata` whose grace window has
 /// closed, and collect the entity rows that then qualify.
 ///
-/// Bounded at `limit` memories per call. Idempotent: an expired memory's
+/// Examines a bounded page of memory groups and expires at most `limit`.
+/// Idempotent: an expired memory's
 /// archived rows are gone, so it is no longer a candidate.
 ///
 /// # Errors
@@ -651,18 +716,29 @@ pub fn forget_grace_expire_pass(
     if limit == 0 || metadata.entity_keys().is_err() {
         return Ok(report);
     }
-    for candidate in grace_candidates(metadata, limit)? {
-        if !grace_has_closed(metadata, candidate.memory, now_unix_nanos, grace_nanos)? {
-            report.deferred_in_grace += 1;
-            continue;
-        }
+    let page = grace_candidates(metadata, now_unix_nanos, grace_nanos, limit, &mut report)?;
+    for group in page.candidates {
         let wtxn = metadata
             .write_txn()
             .map_err(|e| WorkerError::Ops(format!("entity collect grace wtxn: {e}")))?;
+        {
+            let memories = wtxn
+                .open_table(MEMORIES_TABLE)
+                .map_err(|e| WorkerError::Ops(format!("open memories: {e}")))?;
+            if !grace_has_closed(&memories, group.2, now_unix_nanos, grace_nanos)? {
+                report.deferred_in_grace += 1;
+                continue;
+            }
+        }
+        let entities = grace_candidate_entities(&wtxn, group)?;
+        if entities.is_empty() {
+            continue;
+        }
+        let scope = RowScope::from_bytes(group.0, group.1);
         let keys = metadata
             .entity_keys()
             .map_err(|e| WorkerError::Ops(format!("entity keys: {e}")))?;
-        let pass = entity_forget_grace_expire(&wtxn, keys, candidate.scope, candidate.memory)
+        let pass = entity_forget_grace_expire(&wtxn, keys, scope, MemoryId::from_be_bytes(group.2))
             .map_err(|e| WorkerError::Ops(format!("grace expire: {e}")))?;
         report.memories_expired += 1;
         report.deleted_mentions += pass.deleted_mentions;
@@ -675,11 +751,11 @@ pub fn forget_grace_expire_pass(
         // those by residency: the archived-only half is the residency
         // rule being honoured, and counting it is the only way to tell
         // that apart from there being no such row.
-        for entity in &candidate.entities {
+        for entity in &entities {
             if pass.collected.contains(entity) || pass.kept_unnamed.contains(entity) {
                 continue;
             }
-            match residency_of(&wtxn, candidate.scope, *entity)? {
+            match residency_of(&wtxn, scope, *entity)? {
                 Residency::ArchivedOnly => report.kept_named_archived += 1,
                 Residency::Live => report.kept_named_live += 1,
                 // Named by nothing yet neither collected nor kept: the
@@ -690,6 +766,17 @@ pub fn forget_grace_expire_pass(
         }
         wtxn.commit()
             .map_err(|e| WorkerError::Ops(format!("entity collect grace commit: {e}")))?;
+    }
+    if page.start != page.next {
+        let wtxn = metadata.write_txn().map_err(cursor_error)?;
+        let next = page.next.map(|(namespace, space, memory)| {
+            (
+                RowScope::from_bytes(namespace, space),
+                MemoryId::from_be_bytes(memory),
+            )
+        });
+        entity_collect_cursor::write_grace(&wtxn, next).map_err(cursor_error)?;
+        wtxn.commit().map_err(cursor_error)?;
     }
     Ok(report)
 }
@@ -707,16 +794,27 @@ fn checkpoint_subject(scope: RowScope) -> CheckpointSubject {
     }
 }
 
+fn start_phase2(
+    metadata: &MetadataDb,
+    subject: &CheckpointSubject,
+    now: u64,
+) -> Result<(), WorkerError> {
+    let wtxn = metadata
+        .write_txn()
+        .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint wtxn: {e}")))?;
+    worker_checkpoints::mark_started(&wtxn, WORKER_ID, subject, now)
+        .map_err(|e| WorkerError::Ops(format!("phase2 mark started: {e}")))?;
+    wtxn.commit()
+        .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint commit: {e}")))
+}
+
 /// Scopes in `metadata` holding at least one `ORPHANED` entity row, and
 /// how many each holds.
-fn orphaned_scopes(metadata: &MetadataDb) -> Result<BTreeMap<(u32, [u8; 16]), usize>, WorkerError> {
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| WorkerError::Ops(format!("entity collect phase2 rtxn: {e}")))?;
+fn orphaned_scopes(rtxn: &redb::ReadTransaction) -> Result<BTreeMap<ScopeKey, usize>, WorkerError> {
     let table = rtxn
         .open_table(ENTITIES_TABLE)
         .map_err(|e| WorkerError::Ops(format!("open entities: {e}")))?;
-    let mut out: BTreeMap<(u32, [u8; 16]), usize> = BTreeMap::new();
+    let mut out: BTreeMap<ScopeKey, usize> = BTreeMap::new();
     for entry in table
         .iter()
         .map_err(|e| WorkerError::Ops(format!("iter entities: {e}")))?
@@ -743,6 +841,7 @@ fn orphaned_scopes(metadata: &MetadataDb) -> Result<BTreeMap<(u32, [u8; 16]), us
 /// anchor across restarts, and it is written into the same store as the
 /// rows it is about so it survives a per-namespace store split.
 ///
+/// Each pass resumes after the last scope visited and wraps in scope order.
 /// A scope that finishes is marked `Completed`. A scope whose window has
 /// closed with collectable rows still outstanding is marked `Failed`
 /// with the reason, its `attempts` counter is the number of deadlines it
@@ -761,9 +860,24 @@ pub fn erasure_phase2_pass(
     if limit == 0 {
         return Ok(report);
     }
-    for ((namespace_id, space_id_bytes), orphaned) in
-        orphaned_scopes(metadata)?.into_iter().take(limit)
+    let (scopes, cursor) = {
+        let rtxn = metadata
+            .read_txn()
+            .map_err(|e| WorkerError::Ops(format!("entity collect phase2 rtxn: {e}")))?;
+        let cursor = entity_collect_cursor::read_phase2(&rtxn)
+            .map_err(cursor_error)?
+            .map(|scope| (scope.namespace_id, scope.space_id_bytes));
+        (orphaned_scopes(&rtxn)?, cursor)
+    };
+    let lower = cursor.map_or(Unbounded, Excluded);
+    let upper = cursor.map_or(Unbounded, Included);
+    let mut last_visited = None;
+    for (&(namespace_id, space_id_bytes), &orphaned) in scopes
+        .range((lower, Unbounded))
+        .chain(scopes.range((Unbounded, upper)))
+        .take(limit.min(scopes.len()))
     {
+        last_visited = Some((namespace_id, space_id_bytes));
         let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
         let subject = checkpoint_subject(scope);
         report.scopes_visited += 1;
@@ -779,23 +893,10 @@ pub fn erasure_phase2_pass(
             worker_checkpoints::get(&rtxn, WORKER_ID, &subject)
                 .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint get: {e}")))?
         };
-        let (observed_at, misses) = match &existing {
-            Some(row) if !row.is_completed() => (row.started_at_unix_nanos, row.attempts),
-            _ => {
-                let wtxn = metadata
-                    .write_txn()
-                    .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint wtxn: {e}")))?;
-                worker_checkpoints::mark_started(&wtxn, WORKER_ID, &subject, now_unix_nanos)
-                    .map_err(|e| WorkerError::Ops(format!("phase2 mark started: {e}")))?;
-                wtxn.commit()
-                    .map_err(|e| WorkerError::Ops(format!("phase2 checkpoint commit: {e}")))?;
-                (now_unix_nanos, existing.map_or(0, |r| r.attempts))
-            }
-        };
-        let overdue_by = now_unix_nanos
-            .saturating_sub(observed_at)
-            .saturating_sub(deadline_nanos);
-
+        let completed = existing.as_ref().is_some_and(|row| row.is_completed());
+        if existing.is_none() {
+            start_phase2(metadata, &subject, now_unix_nanos)?;
+        }
         // Collect. A store with no key source cannot answer what is
         // still readable, so the pass does not run there — and that is
         // the condition the deadline exists to surface, not one to hide.
@@ -808,6 +909,22 @@ pub fn erasure_phase2_pass(
                 match entity_collect_orphaned(&wtxn, keys, scope) {
                     Err(e) => Err(format!("collect orphaned: {e}")),
                     Ok(collected) => {
+                        if completed
+                            && collected.collected.is_empty()
+                            && collected.kept_unnamed.len() >= orphaned
+                        {
+                            report.kept_cited += collected.kept_unnamed.len();
+                            continue;
+                        }
+                        if completed {
+                            worker_checkpoints::mark_started(
+                                &wtxn,
+                                WORKER_ID,
+                                &subject,
+                                now_unix_nanos,
+                            )
+                            .map_err(|e| WorkerError::Ops(format!("phase2 mark started: {e}")))?;
+                        }
                         wtxn.commit()
                             .map_err(|err| WorkerError::Ops(format!("phase2 commit: {err}")))?;
                         Ok(collected)
@@ -815,6 +932,18 @@ pub fn erasure_phase2_pass(
                 }
             }
         };
+
+        if completed && outcome.is_err() {
+            start_phase2(metadata, &subject, now_unix_nanos)?;
+        }
+        let observed_at = existing
+            .as_ref()
+            .filter(|_| !completed)
+            .map_or(now_unix_nanos, |row| row.started_at_unix_nanos);
+        let misses = existing.as_ref().map_or(0, |row| row.attempts);
+        let overdue_by = now_unix_nanos
+            .saturating_sub(observed_at)
+            .saturating_sub(deadline_nanos);
 
         match outcome {
             Ok(collected) => {
@@ -860,6 +989,12 @@ pub fn erasure_phase2_pass(
                 }
             }
         }
+    }
+    if let Some(scope) = last_visited.filter(|scope| Some(*scope) != cursor) {
+        let wtxn = metadata.write_txn().map_err(cursor_error)?;
+        entity_collect_cursor::write_phase2(&wtxn, Some(RowScope::from_bytes(scope.0, scope.1)))
+            .map_err(cursor_error)?;
+        wtxn.commit().map_err(cursor_error)?;
     }
     Ok(report)
 }
@@ -1217,6 +1352,87 @@ mod tests {
             erasure_phase2_pass(&db, 0, 0, 0).unwrap(),
             Phase2Report::default(),
         );
+    }
+
+    #[test]
+    fn grace_scan_resumes_after_the_budgeted_page() {
+        const NOW: u64 = 100;
+        const GRACE: u64 = 50;
+        let budget = GRACE_SCAN_STEPS_PER_CANDIDATE;
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::from([0xab; 16]);
+        let scope = RowScope::new(namespace, space);
+
+        for recent in [budget + 1, budget + 4] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
+            keys.admit_subject(FIXTURE_SUBJECT, [0x42; 32]);
+            let db = brain_metadata::test_support::open_fixture_store(
+                directory.path().join("m.redb"),
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            )
+            .with_entity_keys(Arc::new(keys));
+            let keys = db.entity_keys().unwrap();
+            let expired = EntityId::new();
+            let write = db.write_txn().unwrap();
+            for index in 1..=recent + 1 {
+                let memory = MemoryId::from_raw(index as u128);
+                let (entity, forgotten_at) = if index <= recent {
+                    (EntityId::new(), NOW - 1)
+                } else {
+                    (expired, NOW - GRACE - 1)
+                };
+                let mut row = MemoryMetadata::new_active(
+                    memory,
+                    namespace,
+                    space,
+                    SessionId::NONE,
+                    index as u64,
+                    0,
+                    None,
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    1.0,
+                    16,
+                    1,
+                );
+                row.forgot_at_unix_nanos = Some(forgotten_at);
+                row.tombstoned_at_unix_nanos = Some(forgotten_at);
+                entity_put(
+                    &write,
+                    keys,
+                    scope,
+                    entity,
+                    EntityType::PERSON_ID,
+                    &MentionWrite::named(
+                        FIXTURE_SUBJECT,
+                        SessionId::NONE,
+                        memory,
+                        1,
+                        format!("person {index}"),
+                    ),
+                )
+                .unwrap();
+                entity_forget_memory(&write, keys, scope, memory).unwrap();
+                write
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(&memory.to_be_bytes(), &row)
+                    .unwrap();
+            }
+            write.commit().unwrap();
+
+            let first = forget_grace_expire_pass(&db, NOW, GRACE, 1).unwrap();
+            assert_eq!(first.deferred_in_grace, budget);
+            assert_eq!(first.memories_expired, 0);
+            let second = forget_grace_expire_pass(&db, NOW, GRACE, 1).unwrap();
+            assert_eq!(second.memories_expired, 1, "the second pass must resume");
+            assert_eq!(second.deferred_in_grace, recent - budget);
+            assert!(entity_identity_get(&db.read_txn().unwrap(), expired)
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

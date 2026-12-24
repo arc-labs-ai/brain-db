@@ -63,12 +63,13 @@ fn fresh_shard_with_dirs() -> (
     std::sync::Arc<brain_index::LexicalIndexes>,
     brain_index::IndexHandle,
 ) {
-    fresh_shard_with_spaces(&[])
+    fresh_shard_with_spaces(&[], brain_core::bounds::active().text_writers_per_shard)
 }
 
 /// A fresh shard whose lexical registry holds the home space and `others`.
 fn fresh_shard_with_spaces(
     others: &[SpaceAddress],
+    writer_permits: usize,
 ) -> (
     TempDir,
     std::sync::Arc<crate::index::text_indexer::ShardLexicalDirs>,
@@ -88,7 +89,7 @@ fn fresh_shard_with_spaces(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
     );
-    let indexes = crate::index::text_indexer::lexical_indexes(dirs.clone());
+    let indexes = crate::index::text_indexer::lexical_indexes_sized(dirs.clone(), writer_permits);
     let handle = indexes
         .get(home())
         .expect("get lexical space")
@@ -531,8 +532,8 @@ fn a_statement_stays_in_its_space_and_leaves_with_it() {
     })
 }
 
-/// Four memory-text spaces written to leave every writer permit of the shard
-/// parked in the memory indexer's pool. A statement update arriving then still
+/// One memory-text space per writer permit of the shard, written to leave every
+/// permit parked in the memory indexer's pool. A statement update arriving then still
 /// becomes searchable: the memory indexer gives up an idle writer when the
 /// statement indexer is waiting for a permit.
 #[test]
@@ -544,15 +545,16 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
         use brain_core::{MemoryId, MemoryKind};
 
         // One registered memory-text space per writer permit of the shard.
-        let memory_spaces: Vec<SpaceId> = (0..brain_index::DEFAULT_WRITER_PERMITS)
+        let writer_permits = brain_core::bounds::active().text_writers_per_shard;
+        let memory_spaces: Vec<SpaceId> = (0..writer_permits)
             .map(|n| SpaceId::from([0x10 + n as u8; 16]))
             .collect();
         let addresses: Vec<SpaceAddress> = memory_spaces
             .iter()
             .map(|&space| SpaceAddress::new(NS, space))
             .collect();
-        let (_dir, _dirs, indexes, handle) = fresh_shard_with_spaces(&addresses);
-        assert_eq!(indexes.writers().total(), memory_spaces.len());
+        let (_dir, _dirs, indexes, handle) = fresh_shard_with_spaces(&addresses, writer_permits);
+        assert_eq!(indexes.writers().total(), writer_permits);
         let policy = CommitPolicy::new(1, Duration::from_millis(40));
 
         let (memory, memory_rx) = MemoryTextDispatcher::default_channel();
@@ -638,6 +640,108 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
     })
 }
 
+#[test]
+fn memory_shutdown_flush_commits_once_idle_statement_writers_yield() {
+    run_in_glommio(|| async {
+        use crate::index::text_indexer::memory::{
+            run_memory_text_indexer, MemoryTextDispatcher, MemoryTextOp,
+        };
+        use brain_core::{MemoryId, MemoryKind};
+        use brain_index::LexicalDirs as _;
+        use tracing::Instrument as _;
+
+        let writer_permits = brain_core::bounds::active().text_writers_per_shard;
+        let statement_spaces: Vec<_> = (0..writer_permits)
+            .map(|n| SpaceAddress::new(NS, SpaceId::from([0x10 + n as u8; 16])))
+            .collect();
+        let (_dir, dirs, indexes, _) = fresh_shard_with_spaces(&statement_spaces, writer_permits);
+        let interval = Duration::from_secs(60);
+        let (statements, statement_task) =
+            spawn_drain(indexes.clone(), CommitPolicy::new(1, interval));
+        for (n, &space) in statement_spaces.iter().enumerate() {
+            let document = CanonicalFactDocument {
+                scope: RowScope::new(NS, space.space()),
+                document: SpaceStatementDocument {
+                    space: space.space(),
+                    id: StatementId::from([n as u8; 16]),
+                    subject_name: "Farah".into(),
+                    predicate_id: 1,
+                    predicate_name: "collects".into(),
+                    object_text: "astrolabes".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.8,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+                sources: Vec::new(),
+            };
+            let identity = dirs
+                .generation(space)
+                .expect("resolve statement space generation")
+                .expect("registered statement space");
+            glommio::timer::timeout(Duration::from_secs(5), async {
+                statements
+                    .publish_tracked_documents(
+                        space,
+                        identity,
+                        super::StatementTextBatch::new(vec![document], Vec::new()),
+                    )
+                    .await
+                    .expect("statement publication is searchable");
+                Ok(())
+            })
+            .await
+            .expect("statement publication finishes within the test deadline");
+        }
+
+        let (memory, memory_rx) = MemoryTextDispatcher::default_channel();
+        let (memory_stop_tx, memory_stop_rx) = flume::bounded(1);
+        let (_memory_control_tx, memory_control_rx) = flume::bounded(1);
+        let memory_task = glommio::spawn_local(
+            run_memory_text_indexer(
+                indexes.clone(),
+                memory_rx,
+                CommitPolicy::new(usize::MAX, interval),
+                memory_stop_rx,
+                memory_control_rx,
+            )
+            .in_current_span(),
+        );
+
+        assert_eq!(indexes.writers().available(), 0);
+        memory
+            .dispatch(MemoryTextOp::Upsert {
+                id: MemoryId::pack(NS.raw(), 1, 1),
+                text: "shutdownpayload".into(),
+                speaker: None,
+                described: Vec::new(),
+                space: home_space(),
+                kind: MemoryKind::Episodic,
+                ingested_at: 0,
+                session: 0,
+            })
+            .await
+            .expect("memory indexer accepts publication");
+        memory_stop_tx.send(()).expect("signal memory shutdown");
+        glommio::timer::timeout(Duration::from_millis(4_750), async move {
+            memory_task.await;
+            Ok(())
+        })
+        .await
+        .expect("memory indexer finishes within the shard join budget");
+
+        let lexical = indexes.get(home()).expect("open memory space");
+        assert_eq!(
+            count_hits_on_field(&lexical.memory_text.index, "text", "shutdownpayload"),
+            1,
+            "final memory flush commits while the statement indexer is still running",
+        );
+
+        drop(statements);
+        statement_task.await;
+    })
+}
+
 /// Shard placement that withdraws the home generation from the registry
 /// while an open of the home space is admitting its scopes, the window
 /// between an open's start and its insert.
@@ -703,7 +807,7 @@ fn a_batch_whose_checkout_is_withdrawn_is_requeued_and_indexed() {
         let indexes = std::sync::Arc::new(brain_index::LexicalIndexes::new(
             withdrawing.clone(),
             brain_index::DEFAULT_RESIDENT_SPACES,
-            brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
+            brain_index::WriterPermits::new(4),
         ));
         withdrawing
             .registry

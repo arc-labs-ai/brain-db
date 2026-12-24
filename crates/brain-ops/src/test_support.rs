@@ -83,15 +83,16 @@ pub fn reindex_memory_lexical_for_tests(
     read: &ResidentSpaceRead,
     keys: &GenerationReadKeys,
 ) -> Arc<dyn LexicalRetriever> {
+    let indexes = lexical_indexes(dirs);
     read.with_scoped_snapshot(
         |error| panic!("fixture records snapshot: {error}"),
         |txn, scope| {
             let source = RebuildSnapshot::new(read.identity(), scope, txn, keys)?;
-            rebuild_memory_text(dirs.as_ref(), &source)
+            rebuild_memory_text(indexes.dirs().as_ref(), indexes.writers(), &source)
         },
     )
     .expect("fixture memory lexical rebuild");
-    tantivy_for_tests(dirs)
+    Arc::new(TantivyLexicalRetriever::new(indexes))
 }
 
 /// Create generation custody for a fixture that writes lexical records directly.

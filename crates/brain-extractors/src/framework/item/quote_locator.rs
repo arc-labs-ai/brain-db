@@ -2,6 +2,7 @@ use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 use brain_core::{nodes::assertion_derivation::ComposeReason, time::Span};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 pub struct QuoteLocator<'a> {
     source: &'a str,
@@ -54,18 +55,22 @@ impl<'a> QuoteLocator<'a> {
             let offset = scope.start() as usize;
             if let Some(hit) = choose(
                 self.source,
-                occurrences(text, quote).map(|span| span.start + offset..span.end + offset),
+                exact_occurrences(self.source, text, quote, offset),
                 false,
             )? {
                 return Ok(hit);
             }
         }
         let needle = NormalizedText::new(trimmed);
+        let needle = needle.text.trim_matches(' ');
+        if needle.is_empty() {
+            return Err(ComposeReason::QuoteNotFound);
+        }
         let normalized = self
             .normalized
             .get_or_init(|| NormalizedText::new(self.source));
         for &scope in scopes {
-            let matches = occurrences(&normalized.text, &needle.text)
+            let matches = occurrences(&normalized.text, needle)
                 .filter_map(|span| normalized.original(span))
                 .filter(|span| {
                     scope.start() as usize <= span.start && span.end <= scope.end() as usize
@@ -118,17 +123,46 @@ impl SharedRoleQuotes {
         }
         let text = fact.slice(locator.source).ok()?;
         let offset = fact.start() as usize;
-        let mut found = occurrences(text, quote);
+        let mut found = exact_occurrences(locator.source, text, quote, offset);
         let hit = found.by_ref().nth(share.taken)?;
         if share.taken + 1 + found.count() != share.roles {
             return None;
         }
-        let start = u32::try_from(hit.start + offset).ok()?;
-        let end = u32::try_from(hit.end + offset).ok()?;
+        let (Ok(start), Ok(end)) = (u32::try_from(hit.start), u32::try_from(hit.end)) else {
+            return None;
+        };
         let span = Span::new(start, end).ok()?;
         share.taken += 1;
         Some(span)
     }
+}
+
+// Grapheme checks receive the entire citation source from byte zero, with match
+// endpoints on UTF-8 character boundaries, so the cursor needs no other chunk.
+fn exact_occurrences<'a>(
+    source: &'a str,
+    text: &'a str,
+    needle: &'a str,
+    offset: usize,
+) -> impl Iterator<Item = Range<usize>> + 'a {
+    occurrences(text, needle).filter_map(move |hit| {
+        let start = offset + hit.start;
+        let end = offset + hit.end;
+        if !GraphemeCursor::new(start, source.len(), true)
+            .is_boundary(source, 0)
+            .expect("complete source")
+        {
+            return None;
+        }
+        let mut cursor = GraphemeCursor::new(end, source.len(), true);
+        if cursor.is_boundary(source, 0).expect("complete source") {
+            return Some(start..end);
+        }
+        let cluster_end = cursor.next_boundary(source, 0).expect("complete source")?;
+        (cluster_end <= offset + text.len()
+            && source[end..cluster_end].chars().all(is_combining_mark))
+        .then_some(start..cluster_end)
+    })
 }
 
 fn occurrences<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
@@ -182,50 +216,73 @@ fn stands_alone(source: &str, range: &Range<usize>) -> bool {
 
 struct NormalizedText {
     text: String,
-    boundaries: Vec<(usize, usize)>,
+    segments: Vec<NormalizedSegment>,
+}
+
+struct NormalizedSegment {
+    start: usize,
+    end: usize,
+    original: Range<usize>,
 }
 
 impl NormalizedText {
     fn new(source: &str) -> Self {
         let mut result = Self {
             text: String::with_capacity(source.len()),
-            boundaries: vec![(0, 0)],
+            segments: Vec::new(),
         };
-        let mut chars = source.char_indices().peekable();
-        while let Some((start, first)) = chars.next() {
-            let whitespace = quote_whitespace(first);
-            while chars.peek().is_some_and(|&(_, next)| {
-                if whitespace {
-                    quote_whitespace(next)
-                } else {
-                    is_combining_mark(next)
-                }
-            }) {
-                chars.next();
+        let mut in_whitespace = false;
+        for (start, grapheme) in source.grapheme_indices(true) {
+            let visible = grapheme.chars().filter(|&ch| !ignored_quote_format(ch));
+            let end = start + grapheme.len();
+            if visible.clone().next().is_none() {
+                continue;
             }
-            let end = chars.peek().map_or(source.len(), |&(offset, _)| offset);
+            let whitespace = visible.clone().all(quote_whitespace);
+            if whitespace && in_whitespace {
+                if let Some(segment) = result.segments.last_mut() {
+                    segment.original.end = end;
+                }
+                continue;
+            }
+            let normalized_start = result.text.len();
             if whitespace {
                 result.text.push(' ');
             } else {
-                result
-                    .text
-                    .extend(source[start..end].chars().map(fold_quotes).nfd());
+                result.text.extend(visible.map(fold_quotes).nfd());
             }
-            result.boundaries.push((result.text.len(), end));
+            result.segments.push(NormalizedSegment {
+                start: normalized_start,
+                end: result.text.len(),
+                original: start..end,
+            });
+            in_whitespace = whitespace;
         }
         result
     }
 
     fn original(&self, range: Range<usize>) -> Option<Range<usize>> {
-        let boundary = |position| {
-            let index = self
-                .boundaries
-                .binary_search_by_key(&position, |&(normalized, _)| normalized)
-                .ok()?;
-            Some(self.boundaries[index].1)
+        let Ok(start) = self
+            .segments
+            .binary_search_by_key(&range.start, |segment| segment.start)
+        else {
+            return None;
         };
-        Some(boundary(range.start)?..boundary(range.end)?)
+        let Ok(end) = self
+            .segments
+            .binary_search_by_key(&range.end, |segment| segment.end)
+        else {
+            return None;
+        };
+        Some(self.segments[start].original.start..self.segments[end].original.end)
     }
+}
+
+fn ignored_quote_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'
+    )
 }
 
 fn quote_whitespace(character: char) -> bool {
@@ -343,5 +400,86 @@ mod tests {
             .unwrap();
         assert!(!quote.normalized());
         assert_eq!(quote.span().start() as usize, text.find('"').unwrap());
+    }
+
+    fn on_boundary(text: &str, at: usize) -> bool {
+        at == text.len() || text.grapheme_indices(true).any(|(start, _)| start == at)
+    }
+
+    #[test]
+    fn quote_starting_with_a_combining_mark_never_cites_mid_grapheme() {
+        let text = "Ana visited Cafe\u{301} Rouge.";
+        let scope = Span::new(0, text.len() as u32).unwrap();
+        match QuoteLocator::new(text).locate("\u{301} Rouge", &[scope]) {
+            Ok(hit) => {
+                let (s, e) = (hit.span().start() as usize, hit.span().end() as usize);
+                assert!(on_boundary(text, s) && on_boundary(text, e), "{s}..{e}");
+            }
+            Err(reason) => assert_eq!(reason, ComposeReason::QuoteNotFound),
+        }
+    }
+
+    #[test]
+    fn a_combining_mark_outside_the_scope_cannot_extend_a_quote() {
+        let text = "Cafe\u{301} x";
+        let located = QuoteLocator::new(text).locate("Cafe", &[Span::new(0, 4).unwrap()]);
+        assert!(matches!(located, Err(ComposeReason::QuoteNotFound)));
+    }
+
+    #[test]
+    fn every_substring_quote_cites_whole_graphemes_and_never_panics() {
+        let sources = [
+            "team 👨\u{200D}👩\u{200D}👧 rocks",
+            "flags 🇫🇷🇩🇪 here",
+            "line\r\nnext",
+            "한국어 \u{1100}\u{1161}\u{11A8} x",
+            "Cafe\u{301}\u{0327} and नमस्ते ok",
+            "وصل أحمد\u{200F} إلى\u{061C} البيت",
+            "a\u{200B}\u{FEFF} b \u{2060}c",
+            "\u{0301}lead",
+        ];
+        for text in sources {
+            let scope = Span::new(0, text.len() as u32).unwrap();
+            let locator = QuoteLocator::new(text);
+            let cuts: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            for &a in &cuts {
+                for &b in &cuts {
+                    if b <= a {
+                        continue;
+                    }
+                    let quote = &text[a..b];
+                    if let Ok(hit) = locator.locate(quote, &[scope]) {
+                        let (s, e) = (hit.span().start() as usize, hit.span().end() as usize);
+                        assert!(
+                            on_boundary(text, s) && on_boundary(text, e),
+                            "{text:?} quote {quote:?} cites {s}..{e} {:?}",
+                            &text[s..e]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn roles_sharing_a_quote_each_cite_their_whole_graphemes() {
+        let text = "Cafe\u{301} met Cafe\u{301}.";
+        let locator = QuoteLocator::new(text);
+        let fact = Span::new(0, text.len() as u32).unwrap();
+        let mut shared = SharedRoleQuotes::new(["Cafe", "Cafe"]);
+
+        assert_eq!(
+            shared.next_occurrence(&locator, "Cafe", fact),
+            Some(Span::new(0, 6).unwrap())
+        );
+        assert_eq!(
+            shared.next_occurrence(&locator, "Cafe", fact),
+            Some(Span::new(11, 17).unwrap())
+        );
+        assert_eq!(shared.next_occurrence(&locator, "Cafe", fact), None);
     }
 }

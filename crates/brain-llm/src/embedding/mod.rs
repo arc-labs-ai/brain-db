@@ -45,6 +45,7 @@ pub mod endpoint;
 pub mod identity;
 pub mod openai;
 pub mod probe;
+mod provider_message;
 pub mod request_limits;
 mod tenant;
 pub mod transport;

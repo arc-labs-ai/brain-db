@@ -66,7 +66,21 @@ struct RunningBackfill {
     completed: u64,
     failed: u64,
     skipped_already_completed: u64,
+    consecutive_faults: u32,
     cancelled: bool,
+}
+
+impl RunningBackfill {
+    /// A run ends after more than `MAX_ATTEMPTS_PER_ITEM` consecutive step faults.
+    /// It counts one failed item and the next queued request runs on the next cycle.
+    fn record_fault(&mut self) -> bool {
+        self.consecutive_faults += 1;
+        if self.consecutive_faults > MAX_ATTEMPTS_PER_ITEM {
+            self.failed += 1;
+            return true;
+        }
+        false
+    }
 }
 
 impl BackfillWorker {
@@ -89,21 +103,19 @@ impl BackfillWorker {
     /// Submit a backfill request. Returns the request id. The
     /// worker picks it up on its next tick.
     ///
-    /// Idempotent by request id: submitting a `BackfillId` that is
-    /// already in flight (the current run) or already queued (pending)
-    /// is a no-op — the id is returned but nothing is enqueued a second
-    /// time. This keeps the admin fan-out safe (one id is submitted to
-    /// every shard, and a retry of that fan-out never double-queues a
-    /// run) without ever blocking a genuine resume: once a run has
-    /// finalised and left `current`, re-submitting its id enqueues a
-    /// fresh pass that resumes from the durable checkpoints.
+    /// Submitting an id that is queued or running without cancellation
+    /// returns the id without adding another request. A resubmission
+    /// after cancellation queues a fresh pass that resumes from durable
+    /// checkpoints once the current run finalises.
     pub fn submit(&self, request: BackfillRequest) -> BackfillId {
         let id = request.request_id;
         // Lock order matches `dequeue_if_idle` (current before pending)
         // so the two can never deadlock.
         let current = self.state.current.lock();
         let mut pending = self.state.pending.lock();
-        let already_present = current.as_ref().is_some_and(|r| r.request.request_id == id)
+        let already_present = current
+            .as_ref()
+            .is_some_and(|r| r.request.request_id == id && !r.cancelled)
             || pending.iter().any(|r| r.request_id == id);
         if !already_present {
             pending.push_back(request);
@@ -166,6 +178,7 @@ impl BackfillWorker {
             completed: 0,
             failed: 0,
             skipped_already_completed: 0,
+            consecutive_faults: 0,
             cancelled: false,
         });
         Some(req)
@@ -195,13 +208,11 @@ impl BackfillWorker {
         };
 
         let result = self.visit_batch(ctx, &req).await;
-        if self
-            .state
-            .current
-            .lock()
-            .as_ref()
-            .is_some_and(|run| run.cancelled)
-        {
+        let should_finalise = self.state.current.lock().as_mut().is_some_and(|run| {
+            let exhausted = result.is_err() && run.record_fault();
+            run.cancelled || exhausted
+        });
+        if should_finalise {
             self.finalise_run();
         }
         self.publish_progress();
@@ -260,6 +271,7 @@ impl BackfillWorker {
                 let visit = self.owner.backfill_next(namespace, space, step).await?;
                 let mut current = self.state.current.lock();
                 let run = current.as_mut().expect("backfill run is active");
+                run.consecutive_faults = 0;
                 if let Some(visit) = visit {
                     run.completed += visit.pairs.completed;
                     run.failed += visit.pairs.failed;
@@ -288,6 +300,7 @@ impl BackfillWorker {
                     .map(|space| (resume.namespace(), space, None));
                 let mut current = self.state.current.lock();
                 let run = current.as_mut().expect("backfill run is active");
+                run.consecutive_faults = 0;
                 run.placement = Some(resume);
                 run.active = active;
             }
@@ -393,6 +406,7 @@ mod tests {
     struct FakeOwner {
         calls: RefCell<Vec<(SpaceId, Option<MemoryId>)>>,
         refuse_once: Cell<bool>,
+        refuse_always: Cell<bool>,
         before_reply: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
@@ -417,7 +431,10 @@ mod tests {
                     .into_iter()
                     .map(MemoryId::from_raw)
                     .find(|&id| step.after.is_none_or(|after| id > after) && id <= step.last);
-                if candidate == Some(MemoryId::from_raw(11)) && self.refuse_once.replace(false) {
+                if self.refuse_always.get()
+                    || (candidate == Some(MemoryId::from_raw(11))
+                        && self.refuse_once.replace(false))
+                {
                     return Err(WorkerError::Ops("owner refused backfill".into()));
                 }
                 if let Some(callback) = self.before_reply.borrow_mut().take() {
@@ -658,6 +675,70 @@ mod tests {
         let expected = [(1, 9), (1, 10), (1, 10), (1, 11), (2, 9), (2, 10), (2, 12)]
             .map(|(space, after)| (SpaceId::from([space; 16]), Some(MemoryId::from_raw(after))));
         assert_eq!(owner.calls.borrow().as_slice(), &expected);
+    }
+
+    #[tokio::test]
+    async fn backfill_owner_faults_end_run_at_attempt_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let (worker, ctx, owner) = fixture(root.path(), [1]);
+        owner.refuse_always.set(true);
+        let stuck = worker.submit(dry_run_request());
+        let next = worker.submit(dry_run_request());
+
+        for attempt in 1..=MAX_ATTEMPTS_PER_ITEM + 1 {
+            assert!(matches!(
+                worker.run_cycle(&ctx).await,
+                Err(WorkerError::Ops(message)) if message == "owner refused backfill"
+            ));
+            let progress = worker.progress();
+            assert_eq!(progress.request_id, Some(stuck));
+            assert_eq!(progress.running, attempt <= MAX_ATTEMPTS_PER_ITEM);
+            assert_eq!(progress.failed, u64::from(attempt > MAX_ATTEMPTS_PER_ITEM));
+        }
+        assert_eq!(
+            owner.calls.borrow().len(),
+            (MAX_ATTEMPTS_PER_ITEM + 1) as usize
+        );
+
+        owner.refuse_always.set(false);
+        assert!(worker.run_cycle(&ctx).await.unwrap() > 0);
+        assert_eq!(worker.progress().request_id, Some(next));
+    }
+
+    #[tokio::test]
+    async fn backfill_discovery_faults_end_run_at_attempt_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let (worker, ctx, owner) = fixture(root.path(), [1]);
+        let catalog = ctx.ops.executor.stores.catalog();
+        let namespace = *catalog
+            .snapshot()
+            .keys()
+            .find(|&&namespace| namespace != NamespaceId::SYSTEM)
+            .unwrap();
+        let control = catalog.lookup(namespace).unwrap().metadata_db();
+        let backup = control.with_extension("backup");
+        std::fs::rename(&control, &backup).unwrap();
+        std::fs::create_dir(&control).unwrap();
+
+        let stuck = worker.submit(dry_run_request());
+        let next = worker.submit(dry_run_request());
+        for attempt in 1..=MAX_ATTEMPTS_PER_ITEM + 1 {
+            assert!(matches!(
+                worker.run_cycle(&ctx).await,
+                Err(WorkerError::Ops(message))
+                    if message == "placement scan: namespace control path is not a file"
+            ));
+            let progress = worker.progress();
+            assert_eq!(progress.request_id, Some(stuck));
+            assert_eq!(progress.running, attempt <= MAX_ATTEMPTS_PER_ITEM);
+            assert_eq!(progress.failed, u64::from(attempt > MAX_ATTEMPTS_PER_ITEM));
+        }
+        assert!(owner.calls.borrow().is_empty());
+
+        std::fs::remove_dir(&control).unwrap();
+        std::fs::rename(&backup, &control).unwrap();
+        assert!(worker.run_cycle(&ctx).await.unwrap() > 0);
+        assert_eq!(worker.progress().request_id, Some(next));
     }
 
     #[tokio::test]

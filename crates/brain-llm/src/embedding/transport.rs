@@ -16,8 +16,16 @@ use std::time::Duration;
 use brain_embed::EmbedError;
 
 use crate::embedding::endpoint::AuthScheme;
-use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
+use crate::provider_http::{
+    parse_retry_after, run_on_provider_runtime, ReadIdle, PROVIDER_READ_IDLE,
+};
 use crate::providers::limiter::RateSignal;
+use crate::LlmError;
+
+/// Largest accepted embeddings body. This admits a full 2,048-input answer
+/// with 1,024 decimal lanes or 2,048 base64-encoded lanes per row. Bytes past
+/// the cap are refused before they are appended to the response buffer.
+const EMBED_RESPONSE_LIMIT: usize = 48 * 1024 * 1024;
 
 /// One POST to a provider's embeddings endpoint.
 ///
@@ -203,14 +211,20 @@ impl EmbedTransport for ReqwestTransport {
                 // Embeddings are framed in OpenAI's shape, and so are the
                 // rate-limit headers of the endpoints that serve them.
                 let rate = RateSignal::openai(response.headers(), std::time::SystemTime::now());
-                let body = response
-                    .bytes()
+                let body = ReadIdle::new(PROVIDER_READ_IDLE)
+                    .body(response, EMBED_RESPONSE_LIMIT)
                     .await
-                    .map_err(|e| EmbedError::ProviderTransport {
-                        provider,
-                        detail: e.to_string(),
-                    })?
-                    .to_vec();
+                    .map_err(|error| match error {
+                        LlmError::Timeout => EmbedError::ProviderTimeout { provider },
+                        LlmError::OutputDecodeFailed { reason } => EmbedError::ProviderDecode {
+                            provider,
+                            detail: reason,
+                        },
+                        error => EmbedError::ProviderTransport {
+                            provider,
+                            detail: error.to_string(),
+                        },
+                    })?;
                 Ok(EmbedHttpResponse::new(status, retry_after_ms, body).with_rate(rate))
             },
             move || EmbedError::ProviderTimeout { provider },
@@ -325,7 +339,10 @@ mod client_rules {
     ///
     /// A loopback HTTP endpoint is a development destination, so the process
     /// runs under the development egress policy.
-    async fn redirecting_server(watch: &'static str) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    async fn redirecting_server(
+        watch: &'static str,
+        success_body: Bytes,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         crate::egress::enable_test_development();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -336,9 +353,11 @@ mod client_rules {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let conn_log = Arc::clone(&server_log);
+                let success_body = success_body.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |req: Request<Incoming>| {
                         let req_log = Arc::clone(&conn_log);
+                        let success_body = success_body.clone();
                         async move {
                             let path = req.uri().path().to_owned();
                             let header = req
@@ -357,7 +376,7 @@ mod client_rules {
                             } else {
                                 Response::builder()
                                     .status(200)
-                                    .body(Full::new(Bytes::from_static(b"{\"data\":[]}")))
+                                    .body(Full::new(success_body))
                             };
                             Ok::<_, Infallible>(response.expect("a response"))
                         }
@@ -376,7 +395,8 @@ mod client_rules {
     /// a host no operator declared and no safety rule checked.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_redirect_is_not_followed() {
-        let (base, log) = redirecting_server("authorization").await;
+        let (base, log) =
+            redirecting_server("authorization", Bytes::from_static(b"{\"data\":[]}")).await;
         let transport = ReqwestTransport::new("openai", AuthScheme::BEARER);
         let response = transport
             .post(EmbedHttpRequest {
@@ -407,7 +427,7 @@ mod client_rules {
     /// family that wants another one is a value rather than a second transport.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_credential_goes_in_the_header_the_scheme_names() {
-        let (base, log) = redirecting_server("api-key").await;
+        let (base, log) = redirecting_server("api-key", Bytes::from_static(b"{\"data\":[]}")).await;
         let transport = ReqwestTransport::new(
             "openai",
             AuthScheme {
@@ -427,5 +447,41 @@ mod client_rules {
 
         let seen = log.lock().expect("the request log").clone();
         assert_eq!(seen[0].header.as_deref(), Some("sk-leaky-value"));
+    }
+
+    async fn post_with_response_size(
+        size: usize,
+        api_key: &str,
+    ) -> Result<EmbedHttpResponse, EmbedError> {
+        let (base, _) = redirecting_server("authorization", Bytes::from(vec![b'x'; size])).await;
+        ReqwestTransport::new("openai", AuthScheme::BEARER)
+            .post(EmbedHttpRequest {
+                url: format!("{base}/moved/embeddings"),
+                api_key: api_key.into(),
+                body: b"{}".to_vec(),
+                timeout: Duration::from_secs(10),
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_batch_answer_above_the_chat_cap_is_read_whole() {
+        let size = 24 * 1024 * 1024;
+        let response = post_with_response_size(size, "sk-loopback-only")
+            .await
+            .expect("the full embeddings body is accepted");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), size);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_past_the_embeddings_cap_is_refused() {
+        let api_key = "sk-loopback-only";
+        let refused_size = 48 * 1024 * 1024 + 1;
+        let Err(error) = post_with_response_size(refused_size, api_key).await else {
+            panic!("the oversized embeddings body was accepted");
+        };
+        assert!(matches!(error, EmbedError::ProviderDecode { .. }));
+        assert!(!error.to_string().contains(api_key));
     }
 }

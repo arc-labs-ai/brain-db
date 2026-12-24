@@ -12,7 +12,7 @@ use brain_metadata::schema::qnames::PredicateQnames;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::statement::list::statement_has_live_citation;
 use brain_metadata::statement::{
-    evidence_overflow_load, statement_get, statement_history_page, statement_list_page,
+    evidence_overflow_load, statement_get, statement_list_page, StatementHistoryPage,
     StatementListCursor, StatementListFilter, StatementOpError, StatementPageExtra,
 };
 use brain_metadata::tables::entity_mention::EntityKeys;
@@ -118,20 +118,18 @@ pub fn statement_history_in(
     // so echoing one back with a different toggle is rejected (`stale_cursor`).
     let resume = decode_history_cursor(&req.cursor, scope, req.include_tombstoned)?;
     let first_page = resume.is_none();
-    let after_version = resume.map(|(_, v)| v);
+    let after_statement_id = resume.map(|(_, id)| id);
 
     let (items_storage, chain_root, total, next_cursor) = {
-        // Tenant wall (unconditional): never surface another tenant's
-        // supersession chain via a foreign anchor id.
-        if !statement_row_in_scope(rtxn, scope, anchor) {
-            return Err(OpError::NotFound {
-                what: "statement",
-                detail: format!("{anchor:?}"),
-            });
-        }
-
-        let page = statement_history_page(rtxn, scope, anchor, after_version, req.limit as usize)
-            .map_err(OpError::from)?;
+        let page = StatementHistoryPage::read(
+            rtxn,
+            scope,
+            anchor,
+            after_statement_id,
+            req.limit as usize,
+            req.include_tombstoned,
+        )
+        .map_err(OpError::from)?;
 
         // A resumed cursor must name the same chain the anchor resolves to — a
         // cursor minted for one anchor cannot be replayed against another chain.
@@ -157,14 +155,11 @@ pub fn statement_history_in(
         let mut captions = EntityCaptions::new(keys, scope);
         let mut items = Vec::with_capacity(page.rows.len());
         for s in &page.rows {
-            if !req.include_tombstoned && s.tombstoned {
-                continue;
-            }
             items.push(project_view(rtxn, scope, &mut qnames, &mut captions, s)?);
         }
-        let next = match (page.has_more, page.last_version) {
-            (true, Some(v)) => {
-                encode_history_cursor(scope, req.include_tombstoned, page.chain_root, v)
+        let next = match (page.has_more, page.last_statement_id) {
+            (true, Some(id)) => {
+                encode_history_cursor(scope, req.include_tombstoned, page.chain_root, id)
             }
             _ => Vec::new(),
         };
@@ -181,33 +176,32 @@ pub fn statement_history_in(
 }
 
 // History pagination cursor: `[ns(4) | space(16) | include_tombstoned(1) |
-// chain_root(16) | last_version(4)]`. Keyset is the immutable chain `version`;
-// the toggle byte is the stale-cursor guard (a toggled request can't resume a
-// filtered tiling without gap/dup). Bound to the caller's tenant scope.
-const HISTORY_CURSOR_LEN: usize = 4 + 16 + 1 + 16 + 4;
+// chain_root(16) | last_statement_id(16)]`.
+// The cursor is bound to the caller's scope and tombstone filter.
+const HISTORY_CURSOR_LEN: usize = 4 + 16 + 1 + 16 + 16;
 
 fn encode_history_cursor(
     scope: brain_metadata::RowScope,
     include_tombstoned: bool,
     chain_root: [u8; 16],
-    last_version: u32,
+    last_statement_id: StatementId,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(HISTORY_CURSOR_LEN);
     out.extend_from_slice(&scope.namespace_id.to_le_bytes());
     out.extend_from_slice(&scope.space_id_bytes);
     out.push(u8::from(include_tombstoned));
     out.extend_from_slice(&chain_root);
-    out.extend_from_slice(&last_version.to_le_bytes());
+    out.extend_from_slice(&last_statement_id.to_bytes());
     out
 }
 
-/// Decode a history cursor to `(chain_root, last_version)`. Empty ⇒ first page
+/// Decode a history cursor to `(chain_root, last_statement_id)`. Empty ⇒ first page
 /// (`None`). Verifies tenant scope and the `include_tombstoned` toggle.
 fn decode_history_cursor(
     cursor: &[u8],
     scope: brain_metadata::RowScope,
     include_tombstoned: bool,
-) -> Result<Option<([u8; 16], u32)>, OpError> {
+) -> Result<Option<([u8; 16], StatementId)>, OpError> {
     if cursor.is_empty() {
         return Ok(None);
     }
@@ -228,9 +222,9 @@ fn decode_history_cursor(
     }
     let mut root = [0u8; 16];
     root.copy_from_slice(&cursor[21..37]);
-    let mut ver = [0u8; 4];
-    ver.copy_from_slice(&cursor[37..41]);
-    Ok(Some((root, u32::from_le_bytes(ver))))
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&cursor[37..]);
+    Ok(Some((root, StatementId::from_bytes(id))))
 }
 
 /// the scope's statements matching the request's filters.
@@ -716,7 +710,7 @@ fn project_view(
 mod cursor_tests {
     use super::{
         decode_history_cursor, decode_statement_cursor, encode_history_cursor,
-        encode_statement_cursor, StatementListCursor,
+        encode_statement_cursor, StatementId, StatementListCursor,
     };
     use brain_metadata::RowScope;
 
@@ -732,11 +726,12 @@ mod cursor_tests {
     }
 
     #[test]
-    fn round_trips_chain_root_and_version() {
+    fn round_trips_chain_root_and_statement_id() {
         let root = [0xAB; 16];
-        let c = encode_history_cursor(scope(), false, root, 42);
+        let id = StatementId::from_bytes([0xCD; 16]);
+        let c = encode_history_cursor(scope(), false, root, id);
         let got = decode_history_cursor(&c, scope(), false).unwrap();
-        assert_eq!(got, Some((root, 42)));
+        assert_eq!(got, Some((root, id)));
     }
 
     #[test]
@@ -746,13 +741,13 @@ mod cursor_tests {
 
     #[test]
     fn toggled_include_tombstoned_is_stale() {
-        let c = encode_history_cursor(scope(), false, [1; 16], 3);
+        let c = encode_history_cursor(scope(), false, [1; 16], StatementId::from_bytes([3; 16]));
         assert!(decode_history_cursor(&c, scope(), true).is_err());
     }
 
     #[test]
     fn foreign_tenant_cursor_rejected() {
-        let c = encode_history_cursor(scope(), false, [1; 16], 3);
+        let c = encode_history_cursor(scope(), false, [1; 16], StatementId::from_bytes([3; 16]));
         let other = RowScope::from_bytes(2, [7u8; 16]);
         assert!(decode_history_cursor(&c, other, false).is_err());
         let other_space = RowScope::from_bytes(1, [9u8; 16]);
@@ -762,7 +757,7 @@ mod cursor_tests {
     #[test]
     fn malformed_cursor_rejected() {
         assert!(decode_history_cursor(&[1, 2, 3], scope(), false).is_err());
-        let c = encode_history_cursor(scope(), false, [1; 16], 3);
+        let c = encode_history_cursor(scope(), false, [1; 16], StatementId::from_bytes([3; 16]));
         assert!(decode_history_cursor(&c[..c.len() - 1], scope(), false).is_err());
     }
 }

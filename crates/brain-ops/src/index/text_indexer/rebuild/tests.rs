@@ -131,8 +131,9 @@ fn rebuild_memory_text(
     address: brain_index::SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
+    let writers = brain_index::WriterPermits::new(1);
     dirs.snapshot(address, metadata, |snapshot| {
-        super::rebuild_memory_text(&**dirs, snapshot)
+        super::rebuild_memory_text(&**dirs, &writers, snapshot)
     })
 }
 
@@ -141,8 +142,9 @@ fn rebuild_statements(
     address: brain_index::SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
+    let writers = brain_index::WriterPermits::new(1);
     dirs.snapshot(address, metadata, |snapshot| {
-        super::rebuild_statements(&**dirs, snapshot)
+        super::rebuild_statements(&**dirs, &writers, snapshot)
     })
 }
 
@@ -359,6 +361,34 @@ fn count_text_hits(index: &Index, field_name: &str, query_text: &str) -> usize {
 // ---------------------------------------------------------------------------
 // Memory text rebuild — content-complete from MEMORIES_TABLE + TEXTS_TABLE.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn rebuild_holds_its_permit_while_populating_the_writer() {
+    let dir = TempDir::new().unwrap();
+    let metadata = fresh_metadata(dir.path());
+    let dirs = lexical_dirs(&dir);
+    let writers = brain_index::WriterPermits::new(1);
+    dirs.snapshot(home(), &metadata, |source| {
+        super::rebuild_with(
+            &*dirs,
+            &writers,
+            source,
+            brain_index::memory_text_schema(),
+            LexicalScope::MemoryText,
+            |_, _| {
+                assert_eq!(writers.available(), 0);
+                Ok((
+                    0,
+                    source
+                        .coverage(0)?
+                        .payload(source.identity, LexicalScope::MemoryText),
+                ))
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(writers.available(), 1);
+}
 
 #[test]
 fn rebuild_memory_text_empty_db_yields_empty_index() {

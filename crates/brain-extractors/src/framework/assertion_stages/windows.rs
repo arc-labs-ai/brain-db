@@ -63,8 +63,38 @@ pub fn contains(scope: Span, span: Span) -> bool {
     span.start() >= scope.start() && span.end() <= scope.end()
 }
 
+/// Estimates `ceil(ascii_bytes / 4)` over the whole window plus one token per
+/// non-ASCII code point.
+#[derive(Clone, Copy, Default)]
+struct TokenEstimate {
+    ascii_bytes: usize,
+    non_ascii_chars: usize,
+}
+
+impl TokenEstimate {
+    fn including(mut self, text: &str) -> Self {
+        if text.is_ascii() {
+            self.ascii_bytes += text.len();
+        } else {
+            for ch in text.chars() {
+                if ch.is_ascii() {
+                    self.ascii_bytes += 1;
+                } else {
+                    self.non_ascii_chars += 1;
+                }
+            }
+        }
+        self
+    }
+
+    fn tokens(self) -> usize {
+        self.ascii_bytes.div_ceil(4) + self.non_ascii_chars
+    }
+}
+
+/// Groups whole sentences within the estimated budget. An oversized sentence stays intact.
 pub fn plan(text: &str, limits: ComposeWindowLimits) -> Result<Vec<Span>, ComposeFailure> {
-    if text.len().div_ceil(4) <= limits.tokens {
+    if TokenEstimate::default().including(text).tokens() <= limits.tokens {
         return Ok(Vec::new());
     }
     let mut windows = Vec::new();
@@ -74,18 +104,19 @@ pub fn plan(text: &str, limits: ComposeWindowLimits) -> Result<Vec<Span>, Compos
     };
     let mut start = 0;
     let mut end = first.end();
-    let mut bytes = end as usize;
+    let mut estimate = TokenEstimate::default().including(&text[..end as usize]);
     for sentence in sentences {
-        let proposed_bytes = bytes + (sentence.end() - end) as usize;
-        if proposed_bytes.div_ceil(4) > limits.tokens {
+        let proposed = estimate.including(&text[end as usize..sentence.end() as usize]);
+        if proposed.tokens() > limits.tokens {
             if windows.len() == limits.max_windows {
                 return Err(ComposeFailure::LimitExceeded);
             }
             windows.push(Span::new(start, end).expect("nonempty window"));
             start = sentence.start();
-            bytes = (sentence.end() - start) as usize;
+            estimate =
+                TokenEstimate::default().including(&text[start as usize..sentence.end() as usize]);
         } else {
-            bytes = proposed_bytes;
+            estimate = proposed;
         }
         end = sentence.end();
     }

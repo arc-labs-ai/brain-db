@@ -191,13 +191,27 @@ impl LexicalDirs for ShardLexicalDirs {
     }
 }
 
-/// A registry using the supplied shard address resolver.
+/// A registry whose writer pool grants the machine bounds' `text_writers_per_shard`
+/// heaps — the same installed table `writer_heap::bytes()` reads the heap per writer
+/// from. Processes that have never installed bounds use
+/// `MachineBounds::default()`.
 #[must_use]
 pub fn lexical_indexes(dirs: Arc<ShardLexicalDirs>) -> Arc<brain_index::LexicalIndexes> {
+    lexical_indexes_sized(dirs, brain_core::bounds::active().text_writers_per_shard)
+}
+
+/// The pool grants at most `writers` writer heaps at once across every space
+/// and both scopes. A shard passes its machine bounds' `text_writers_per_shard`,
+/// the count of heaps reserved by its memory budget.
+#[must_use]
+pub fn lexical_indexes_sized(
+    dirs: Arc<ShardLexicalDirs>,
+    writers: usize,
+) -> Arc<brain_index::LexicalIndexes> {
     Arc::new(brain_index::LexicalIndexes::new(
         dirs,
         brain_index::DEFAULT_RESIDENT_SPACES,
-        brain_index::WriterPermits::new(brain_index::DEFAULT_WRITER_PERMITS),
+        brain_index::WriterPermits::new(writers),
     ))
 }
 

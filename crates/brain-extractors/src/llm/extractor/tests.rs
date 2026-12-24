@@ -1305,6 +1305,40 @@ fn judge_supersedes_returns_supersede_verdict() {
 }
 
 #[test]
+fn typed_statement_uses_declared_kind_unless_the_item_names_a_built_in() {
+    use brain_core::StatementKind;
+
+    let extractor = LlmExtractor::degraded(
+        ExtractorId::from(2),
+        "test:event".into(),
+        ExtractorTarget::Statement {
+            kind: StatementKindAst::Event,
+        },
+        0.0,
+        "no API key",
+    );
+
+    for (name, expected) in [
+        (None, StatementKind::Event),
+        (Some("habit"), StatementKind::Event),
+        (Some("preference"), StatementKind::Preference),
+    ] {
+        let mut item = serde_json::json!({
+            "predicate": "test:attends",
+            "subject": "Ada",
+            "object": "a workshop",
+        });
+        if let Some(name) = name {
+            item["kind"] = Value::from(name);
+        }
+        let Some(ExtractedItem::StatementMention(mention)) = extractor.project_one(&item) else {
+            panic!("expected a statement mention for kind {name:?}");
+        };
+        assert_eq!(mention.kind, expected.as_u8() + 1, "kind {name:?}");
+    }
+}
+
+#[test]
 fn judge_supersedes_degraded_extractor_errors() {
     let ext = LlmExtractor::degraded(
         ExtractorId::from(2),

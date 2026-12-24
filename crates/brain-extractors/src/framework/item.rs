@@ -5,6 +5,8 @@
 //! the resolver can fail gracefully if the registry doesn't have
 //! the target type yet.
 
+use brain_core::StatementKind;
+use brain_protocol::schema::StatementKindAst;
 use serde::{Deserialize, Serialize};
 
 /// Sum type covering all per-mention output kinds.
@@ -120,6 +122,22 @@ pub struct StatementMention {
     /// of creating a new row. The LLM sets this from meaning, not a keyword
     /// list.
     pub retract: bool,
+}
+
+impl StatementMention {
+    /// Encode a mention kind as the core byte plus one, with Any emitted as Fact.
+    #[must_use]
+    pub fn kind_byte(kind: StatementKindAst) -> u8 {
+        let kind = match kind {
+            StatementKindAst::Fact | StatementKindAst::Any => StatementKind::Fact,
+            StatementKindAst::Preference => StatementKind::Preference,
+            StatementKindAst::Event => StatementKind::Event,
+            StatementKindAst::Attribute => StatementKind::Attribute,
+            StatementKindAst::Relation => StatementKind::Relation,
+            StatementKindAst::Directive => StatementKind::Directive,
+        };
+        kind.as_u8() + 1
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -263,6 +263,10 @@ pub enum OpError {
     #[error("transaction too large: {ops} ops exceeds cap of {cap}")]
     TransactionTooLarge { ops: u32, cap: u32 },
 
+    /// The encoded transaction payload exceeds the limit for one WAL record.
+    #[error("transaction too large: {bytes} bytes exceeds WAL payload limit of {limit} bytes")]
+    TransactionWalPayloadTooLarge { bytes: usize, limit: u32 },
+
     /// Schema-strict mode: STATEMENT_CREATE / QUERY referenced a
     /// predicate qname that the active schema version doesn't
     /// declare. Schemaless deployments never raise this — unknown
@@ -419,10 +423,8 @@ pub enum ErrorCode {
     TxnExpired,
     /// Txn id never existed on this server.
     TxnNotFound,
-    /// Buffered transaction would exceed the per-transaction op cap
-    /// (1000 ops). Distinct from `Conflict` so the
-    /// client can report a domain-specific recovery hint ("split into
-    /// multiple transactions").
+    /// A transaction exceeds the operation cap or the byte limit for one
+    /// WAL record. The client can split the work into multiple transactions.
     TransactionTooLarge,
     /// Schema-strict mode rejected the request because the predicate
     /// qname isn't in the active schema's vocabulary.
@@ -527,13 +529,20 @@ impl OpError {
     }
 
     /// How long a client should wait before retrying, in milliseconds: the
-    /// space's own estimate for space backpressure, the default hint for any
-    /// other Overloaded answer, and `None` for every error that is not
-    /// Overloaded.
+    /// space's estimate for write backpressure, the provider's wait for rate
+    /// limits (capped at `u32::MAX`), and the default hint for throttles
+    /// without a stated wait and other overloads. All other errors return `None`.
     #[must_use]
     pub fn retry_after_ms(&self) -> Option<u32> {
         match self {
             Self::SpaceWriteBackpressure { retry_after_ms, .. } => Some(retry_after_ms.get()),
+            Self::ExecError(ExecError::EmbedFailed(EmbedError::ProviderRateLimit {
+                retry_after_ms,
+                ..
+            })) => {
+                let wait_ms = u32::try_from(*retry_after_ms).unwrap_or(u32::MAX);
+                Some(NonZeroU32::new(wait_ms).map_or(DEFAULT_RETRY_AFTER_MS, NonZeroU32::get))
+            }
             other if other.error_code() == ErrorCode::Overloaded => Some(DEFAULT_RETRY_AFTER_MS),
             _ => None,
         }
@@ -578,7 +587,9 @@ impl OpError {
             Self::RecallInterrupted(QueryInterrupted::Cancelled) => ErrorCode::Cancelled,
             Self::TxnExpired => ErrorCode::TxnExpired,
             Self::TxnNotFound => ErrorCode::TxnNotFound,
-            Self::TransactionTooLarge { .. } => ErrorCode::TransactionTooLarge,
+            Self::TransactionTooLarge { .. } | Self::TransactionWalPayloadTooLarge { .. } => {
+                ErrorCode::TransactionTooLarge
+            }
             Self::PredicateNotInSchema { .. } => ErrorCode::PredicateNotInSchema,
             Self::RelationTypeNotInSchema { .. } => ErrorCode::RelationTypeNotInSchema,
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
@@ -603,6 +614,9 @@ impl OpError {
                 PlanError::Unsupported(_) => ErrorCode::InvalidRequest,
             },
             Self::ExecError(e) => match e {
+                ExecError::EmbedFailed(
+                    EmbedError::ProviderRateLimit { .. } | EmbedError::ProviderTimeout { .. },
+                ) => ErrorCode::Overloaded,
                 ExecError::ReasoningBudget
                 | ExecError::ReasoningInterrupted(_)
                 | ExecError::EmbedFailed(_)
@@ -688,6 +702,7 @@ impl OpError {
             | Self::NamespaceTxnQuota { .. }
             | Self::TooManyMemories
             | Self::TransactionTooLarge { .. }
+            | Self::TransactionWalPayloadTooLarge { .. }
             | Self::PredicateNotInSchema { .. }
             | Self::SchemaConflict { .. }
             | Self::RelationTypeNotInSchema { .. }
@@ -728,6 +743,40 @@ mod tests {
     use brain_core::MemoryId;
     use brain_metadata::statement::StatementOpError;
     use brain_planner::ExecError;
+
+    #[test]
+    fn transaction_too_large_error_contract() {
+        let error = OpError::TransactionWalPayloadTooLarge {
+            bytes: 16_777_300,
+            limit: 16_777_216,
+        };
+        assert_eq!(error.error_code(), ErrorCode::TransactionTooLarge);
+        assert_eq!(error.retry_after_ms(), None);
+        let message = error.to_string();
+        assert!(message.contains("16777300"), "{message}");
+        assert!(message.contains("16777216"), "{message}");
+
+        assert_eq!(
+            OpError::TransactionTooLarge {
+                ops: 1001,
+                cap: 1000,
+            }
+            .to_string(),
+            "transaction too large: 1001 ops exceeds cap of 1000"
+        );
+    }
+
+    #[test]
+    fn provider_rate_limit_retry_hint_defaults_and_saturates() {
+        for (retry_after_ms, expected_wait_ms) in [(0, 1000), (u64::from(u32::MAX) + 1, u32::MAX)] {
+            let error = OpError::ExecError(ExecError::EmbedFailed(EmbedError::ProviderRateLimit {
+                provider: "test",
+                retry_after_ms,
+            }));
+            assert_eq!(error.error_code(), ErrorCode::Overloaded);
+            assert_eq!(error.retry_after_ms(), Some(expected_wait_ms));
+        }
+    }
 
     #[test]
     fn memories_lifecycle_error_reasons() {
