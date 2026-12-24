@@ -567,7 +567,8 @@ fn refusal(
             Ok(answer.respond(None, Vec::new()))
         }
         SpaceSchemaError::Refused(error @ SpaceSchemaRefusal::VersionMismatch { .. })
-        | SpaceSchemaError::Refused(error @ SpaceSchemaRefusal::VocabularyInUse { .. }) => {
+        | SpaceSchemaError::Refused(error @ SpaceSchemaRefusal::VocabularyInUse { .. })
+        | SpaceSchemaError::Refused(error @ SpaceSchemaRefusal::AdoptionViolated { .. }) => {
             Err(OpError::Conflict(error.to_string()))
         }
         SpaceSchemaError::Refused(SpaceSchemaRefusal::DeclarationConflict { kind, name }) => {

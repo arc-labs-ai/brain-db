@@ -56,7 +56,7 @@ use super::cell::{
     restore_evidence, retire, store_confidence,
 };
 use super::row_write::{close_validity, reopen_validity};
-use super::StatementOpError;
+use super::{RecordView, StatementOpError};
 
 // ---------------------------------------------------------------------------
 // Stored-state bytes.
@@ -324,7 +324,8 @@ pub fn cell_resettle(
     let mut by_kind: std::collections::BTreeMap<u8, Vec<Statement>> =
         std::collections::BTreeMap::new();
     for m in cell_rows(wtxn, scope, subject, predicate)? {
-        let standing = m.is_current() || contesting.contains(&m.statement_id_bytes);
+        let standing = m.is_current()
+            || (RecordView::Present.contested(&m) && contesting.contains(&m.statement_id_bytes));
         if !standing || m.is_tombstoned() {
             continue;
         }
@@ -1113,7 +1114,7 @@ pub fn contest_names(
         .contains(&statement.to_bytes()))
 }
 
-/// The claims contesting `(subject, predicate)`, in the order they joined.
+/// The live claims contesting `(subject, predicate)`, in the order they joined.
 ///
 /// This is the read a contested cell answers from: once a contest voids every
 /// row's currency, the cell index can no longer enumerate them under its
@@ -1144,6 +1145,9 @@ pub fn contest_claims(
         let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
             continue;
         };
+        if m.scope() != scope || !RecordView::Present.contested(&m) {
+            continue;
+        }
         out.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
     }
     Ok(out)
@@ -1188,17 +1192,53 @@ pub fn contest_resolve(
             now_unix_nanos,
         )?;
     }
-    {
-        let key = contest_index_key(scope, subject, predicate);
-        let mut t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
-        let existing: Option<ContradictionAudit> = t.get(&key)?.map(|g| g.value());
-        if let Some(mut row) = existing {
-            row.outcome = contradiction_outcome::RESOLVED;
-            row.resolved_at_unix_nanos = Some(now_unix_nanos);
-            t.insert(&key, &row)?;
+    close_contest(wtxn, scope, subject, predicate, now_unix_nanos)?;
+    restore_current(wtxn, scope, survivor, now_unix_nanos)
+}
+
+/// Close a pending contest once the withdrawal of a member leaves fewer than
+/// two live contestants. A sole survivor returns to the current index.
+/// Call after storing the withdrawal, with the withdrawn row's prior state.
+pub fn settle_contest_after_withdrawal(
+    wtxn: &StatementWriteTransaction,
+    before: &StatementMetadata,
+    now_unix_nanos: u64,
+) -> Result<(), StatementOpError> {
+    if !RecordView::Present.contested(before) || before.subject_kind != subject_kind_byte::ENTITY {
+        return Ok(());
+    }
+    let scope = before.scope();
+    let subject = EntityId::from_bytes(before.subject_entity_bytes);
+    let predicate = brain_core::PredicateId(before.predicate_id);
+    if !contest_names(wtxn, scope, subject, predicate, before.statement_id())? {
+        return Ok(());
+    }
+    let claims = contest_claims(wtxn, scope, subject, predicate)?;
+    if claims.len() < 2 {
+        close_contest(wtxn, scope, subject, predicate, now_unix_nanos)?;
+        if let [survivor] = claims.as_slice() {
+            restore_current(wtxn, scope, survivor.id, now_unix_nanos)?;
         }
     }
-    restore_current(wtxn, scope, survivor, now_unix_nanos)
+    Ok(())
+}
+
+fn close_contest(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+    now_unix_nanos: u64,
+) -> Result<(), StatementOpError> {
+    let key = contest_index_key(scope, subject, predicate);
+    let mut t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+    let existing: Option<ContradictionAudit> = t.get(&key)?.map(|g| g.value());
+    if let Some(mut row) = existing {
+        row.outcome = contradiction_outcome::RESOLVED;
+        row.resolved_at_unix_nanos = Some(now_unix_nanos);
+        t.insert(&key, &row)?;
+    }
+    Ok(())
 }
 
 /// Return a claim to the current index only after its cell has no open dispute.
@@ -1216,7 +1256,7 @@ fn restore_current(
     if scope != m.scope() {
         return Err(StatementOpError::NotFound(id));
     }
-    if m.is_current() {
+    if !RecordView::Present.contested(&m) {
         return Ok(());
     }
     if m.subject_kind == subject_kind_byte::ENTITY
@@ -1264,8 +1304,8 @@ fn restore_current(
 /// `(namespace, space)` prefix is the tenant wall, so a caller never receives
 /// another tenant's subject or predicate ids.
 ///
-/// Each row's claim list is pruned to the claims that still exist and are not
-/// tombstoned, and a row left with fewer than two is closed. That is a
+/// Each row's claim list is pruned to its live contestants, and a row left
+/// with fewer than two is closed. That is a
 /// liveness prune over ids, not a re-decision: nothing here re-reads the
 /// objects and asks whether the cell still disagrees, because a contest is
 /// left by an operation.
@@ -1293,7 +1333,7 @@ pub fn contest_list_open(
                 let Some(m): Option<StatementMetadata> = st.get(id)?.map(|g| g.value()) else {
                     continue;
                 };
-                if m.is_tombstoned() {
+                if m.scope() != scope || !RecordView::Present.contested(&m) {
                     continue;
                 }
                 live.push(*id);

@@ -250,8 +250,7 @@ struct Edge {
     directed_from: EntityId,
 }
 
-/// One node's admitted edges, and whether a directional read hit its row cap
-/// so more edges may exist than were read.
+/// One node's admitted edges, and whether a directional read omitted rows.
 struct Expansion {
     edges: Vec<Edge>,
     capped: bool,
@@ -303,8 +302,8 @@ fn expand(
             want_type,
             config.qualified,
         )?;
-        capped |= rows.len() >= DEFAULT_LIST_LIMIT;
-        for r in rows {
+        capped |= rows.len() > DEFAULT_LIST_LIMIT;
+        for r in rows.into_iter().take(DEFAULT_LIST_LIMIT) {
             if !config.filter.admits(&r) {
                 continue;
             }

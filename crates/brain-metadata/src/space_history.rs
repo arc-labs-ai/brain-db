@@ -770,6 +770,7 @@ pub struct HistorySnapshot {
     sections: ReadOnlyTable<SectionKey, ()>,
     state: ReadOnlyTable<u128, &'static [u8]>,
     cutoff: u64,
+    max_entries: NonZeroU32,
 }
 
 impl HistorySnapshot {
@@ -784,16 +785,16 @@ impl HistorySnapshot {
             sections: txn.open_table(SECTIONS)?,
             state: txn.open_table(STATE)?,
             cutoff: retention.cutoff(now),
+            max_entries: retention.max_entries_per_memory(),
         })
     }
 
-    fn trim_position(&self, id: u128) -> Result<Option<Stamp>, HistoryStoreError> {
-        let persisted = self
+    fn trim_position(&self, id: u128) -> Result<(Option<Stamp>, usize), HistoryStoreError> {
+        let state = self
             .state
             .get(id)?
             .map(|state| decode_state(state.value()))
-            .transpose()?
-            .and_then(|state| state.2);
+            .transpose()?;
         let first = id.to_be_bytes();
         let cutoff = entry_key((id, (self.cutoff, 0, 0, 0)));
         let expired = self
@@ -803,7 +804,30 @@ impl HistorySnapshot {
             .transpose()?
             .map(|(key, _)| decode_entry_key(key.value()).map(|(_, stamp)| stamp))
             .transpose()?;
-        Ok(persisted.max(expired))
+        let floor = state.and_then(|state| state.2).max(expired);
+        let cap = self.max_entries.get() as usize;
+        if !state.is_some_and(|state| state.1 > self.max_entries.get()) {
+            return Ok((floor, 0));
+        }
+
+        // Keep the newest entries across all event kinds and use the first
+        // excluded position as the shared floor for reads.
+        let last = entry_key((id, LAST));
+        let mut newest = self
+            .entries
+            .range(first.as_slice()..=last.as_slice())?
+            .rev();
+        let mut visited = 0;
+        for row in newest.by_ref().take(cap) {
+            row?;
+            visited += 1;
+        }
+        let (key, _) = newest
+            .next()
+            .transpose()?
+            .ok_or(HistoryStoreError::InconsistentIndex)?;
+        let (_, count_floor) = decode_entry_key(key.value())?;
+        Ok((floor.max(Some(count_floor)), visited + 1))
     }
 
     pub fn page(
@@ -863,7 +887,7 @@ impl HistorySnapshot {
         decode: impl Fn(&[u8], V::SelfType<'_>) -> Result<HistoryEvent, HistoryStoreError>,
     ) -> Result<(HistoryPage, usize), HistoryStoreError> {
         let id = memory.raw();
-        let trimmed = self.trim_position(id)?;
+        let (trimmed, mut visited) = self.trim_position(id)?;
         let first = id.to_be_bytes();
         let resume = trimmed
             .max(after.map(|position| position.0))
@@ -878,7 +902,6 @@ impl HistorySnapshot {
             next: None,
             truncated_before: trimmed.map(HistoryPosition),
         };
-        let mut visited = 0;
         for row in table.range((lower, Included(last.as_slice())))? {
             let (key, value) = row?;
             let (_, stamp) = decode_entry_key(key.value())?;
@@ -899,6 +922,7 @@ impl HistorySnapshot {
     pub fn require_as_of(&self, memory: MemoryId, as_of: u64) -> Result<(), HistoryStoreError> {
         if let Some(floor) = self
             .trim_position(memory.raw())?
+            .0
             .filter(|floor| as_of < floor.0)
         {
             return Err(HistoryStoreError::Trimmed(HistoryPosition(floor)));
@@ -1134,6 +1158,24 @@ mod tests {
                     assert_eq!(page.next, next);
                     cursor = next;
                 }
+                let lowered =
+                    HistoryRetention::new(NonZeroU32::new(2).unwrap(), retention.max_age_nanos());
+                let snapshot = HistorySnapshot::open(&read, lowered, 11).unwrap();
+                let (page, visits) = snapshot
+                    .timeline_page_with_work(memory, None, NonZeroUsize::new(2).unwrap())
+                    .unwrap();
+                assert_eq!(visits, 5);
+                assert_eq!(
+                    page.truncated_before,
+                    Some(HistoryPosition::new(
+                        2,
+                        2,
+                        (1 << 16) + hidden_count as u32 - 1
+                    ))
+                );
+                assert_eq!(page.items[0].position, forgotten);
+                assert_eq!(page.items[1].position, restored);
+                assert_eq!(page.next, None);
             }
 
             let txn = db.begin_write().unwrap();

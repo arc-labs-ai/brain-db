@@ -12,7 +12,7 @@ use redb::ReadableTable;
 
 use crate::db::MetadataDb;
 use crate::evidence_reclaim::{
-    read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
+    read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_removal,
 };
 use crate::reclaim_counts::{drop_session_memory, drop_space_memory};
 use crate::space_stats::{record_transition, StatsBudget, StatsImage};
@@ -41,9 +41,9 @@ use super::{
 impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
     /// The row removal and retirement commit together; repeated application is safe.
-    /// Citing statements end in the state the FORGET cascade would leave them in,
-    /// regardless of which runs first. In a space records store the memory also
-    /// leaves its shared related groups, as a hard FORGET leaves them.
+    /// Apply the evidence-removal scoring and retirement rules at the WAL
+    /// timestamp. In a space records store the memory also leaves its shared
+    /// related groups.
     ///
     /// Removes the vector pointer; an absent pointer is a no-op. This does not
     /// reclaim frame bytes: the frame retains the row's sealed vector until
@@ -218,9 +218,10 @@ fn purge_adjacent_edges(
     Ok(())
 }
 
-/// Citing statements end in the state the FORGET cascade would leave them in,
-/// regardless of which runs first: surviving evidence determines confidence,
-/// exhausted evidence tombstones the claim, and the evidence index agrees.
+/// Remove the memory’s citations and their index entries. The confidence score
+/// reflects the surviving evidence at reclaim time. When only metadata-free
+/// citations survive, freeze the prior aggregate if it carried confidence.
+/// Exhausted evidence tombstones the claim.
 /// Cross-scope hits leave the foreign statement and its index entry untouched.
 fn strip_evidence_rows(
     wtxn: &StatementWriteTransaction,
@@ -271,12 +272,15 @@ fn strip_evidence_rows(
                 }
                 wtxn.set_statement_evidence(&row, key, false)
                     .map_err(transient)?;
-                if remove_evidence_memory(wtxn, &mut row, id).map_err(transient)? {
+                if let Some(prior_evidence) =
+                    remove_evidence_memory(wtxn, &mut row, id).map_err(transient)?
+                {
                     let surviving =
                         read_statement_evidence_entries_w(wtxn, &row).map_err(transient)?;
-                    evidence_effects.push(rescore_after_evidence_removal(
+                    evidence_effects.push(rescore_after_removal(
                         &mut row,
                         &surviving,
+                        &prior_evidence,
                         at_unix_nanos,
                     ));
                     statements
@@ -748,6 +752,54 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_freezes_the_prior_aggregate_when_only_wire_evidence_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let [extractor, wire] = [
+            EvidenceEntry::from_parts(
+                mid(1, 1),
+                SourceGroup::from_group_id(1),
+                0.7,
+                TS,
+                ExtractorId::from(1),
+            ),
+            EvidenceEntry::from_parts(
+                mid(2, 1),
+                SourceGroup::from_group_id(1),
+                0.0,
+                0,
+                ExtractorId::from(0),
+            ),
+        ];
+        let prior = [extractor, wire];
+        let original = seed_evidence_claim(&db, prior.to_vec());
+        let lsn = 86_400_000_000_000;
+        let expected = aggregate_confidence(
+            &prior,
+            TS + lsn,
+            StatementKind::Fact,
+            &ConfidenceConfig::standard(),
+        );
+        assert_ne!(original.confidence, expected);
+
+        reclaim(&db, lsn, extractor.memory_id);
+
+        let rtxn = db.read_txn().unwrap();
+        let statements = rtxn.open_statement_rows().unwrap();
+        let row = statements
+            .get(&original.statement_id_bytes)
+            .unwrap()
+            .unwrap()
+            .value();
+        assert!(!row.is_tombstoned());
+        assert_eq!(
+            row.evidence_inline.as_slice(),
+            &[EvidenceEntryRow::from_entry(&wire)]
+        );
+        assert_eq!(row.confidence, expected);
+    }
+
+    #[test]
     fn reclaim_releases_overflow_when_remaining_evidence_fits_inline() {
         assert_reclaimed_evidence(9);
     }
@@ -904,11 +956,20 @@ mod tests {
             let original = seed_evidence_claim(&db, entries.clone());
             let mut row = original.clone();
             let wtxn = db.write_txn().unwrap();
-            assert!(!remove_evidence_memory(&wtxn, &mut row, mid(999, 1)).unwrap());
+            assert_eq!(
+                remove_evidence_memory(&wtxn, &mut row, mid(999, 1)).unwrap(),
+                None
+            );
             assert_eq!(row, original);
-            assert!(remove_evidence_memory(&wtxn, &mut row, victim).unwrap());
+            assert_eq!(
+                remove_evidence_memory(&wtxn, &mut row, victim).unwrap(),
+                Some(entries.clone())
+            );
             let after = row.clone();
-            assert!(!remove_evidence_memory(&wtxn, &mut row, victim).unwrap());
+            assert_eq!(
+                remove_evidence_memory(&wtxn, &mut row, victim).unwrap(),
+                None
+            );
             assert_eq!(row, after);
             let claim = statement_from_metadata(&row).unwrap();
             assert_eq!(

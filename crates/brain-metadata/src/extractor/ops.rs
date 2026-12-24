@@ -11,6 +11,7 @@ use brain_protocol::schema::validator::validate_schema_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::scope_merge::merge_page;
+use crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE;
 use crate::tables::extractor::{
     ExtractorDefinition, EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE,
 };
@@ -186,19 +187,11 @@ pub fn extractor_intern(
 
 /// Allocate the next `ExtractorId`, advancing the persisted high-water mark.
 ///
-/// An id is never reused. A schema replace removes an extractor's row but not
-/// the audit rows written against it: those still carry the number, so
-/// handing the same number to the next extractor registered would silently
-/// recredit every past extraction to a different extractor. The mark only
-/// rises, so a dropped id is retired for the life of the store.
-///
-/// The mark is a single row because `EXTRACTORS_TABLE` is keyed on the bare
-/// id — one id space serves every namespace and space in the store.
-///
-/// With no mark stored the store predates the table, and the highest live id
-/// is the correct starting point: numbering then continues above the
-/// extractors already on disk instead of restarting at 1 and colliding with
-/// them.
+/// The store-wide mark advances in the same transaction as the registry insert.
+/// If the mark is absent, allocation starts above both the highest live id
+/// and the highest id still credited by an audit row.
+/// The mark only rises, so a dropped extractor's id stays retired for the
+/// life of the store and is never reused.
 fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     let stored: Option<u32> = wtxn
         .open_table(EXTRACTOR_ID_HIGH_WATER_TABLE)?
@@ -207,16 +200,15 @@ fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
     let high_water: u32 = match stored {
         Some(mark) => mark,
         None => {
-            let t = wtxn.open_table(EXTRACTORS_TABLE)?;
-            let mut max: u32 = 0;
-            for entry in t.iter()? {
-                let (k, _) = entry?;
-                let id = k.value();
-                if id > max {
-                    max = id;
-                }
-            }
-            max
+            let live_max = wtxn
+                .open_table(EXTRACTORS_TABLE)?
+                .last()?
+                .map_or(0, |(key, _)| key.value());
+            let audit_max = wtxn
+                .open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?
+                .last()?
+                .map_or(0, |(key, _)| key.value().0);
+            live_max.max(audit_max)
         }
     };
     let next = high_water

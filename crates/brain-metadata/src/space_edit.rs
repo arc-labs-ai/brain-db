@@ -832,6 +832,7 @@ fn apply_op(
             if claims.is_empty() {
                 return Err(SpaceEditRefusal::NoOpenContest.into());
             }
+            contest_resolve(txn, scope, *subject, *predicate, *survivor, at)?;
             let superseded_count = u32::try_from(claims.len() - 1).unwrap_or(u32::MAX);
             for claim in &claims {
                 if claim.id != *survivor {
@@ -843,7 +844,6 @@ fn apply_op(
                     )?;
                 }
             }
-            contest_resolve(txn, scope, *subject, *predicate, *survivor, at)?;
             Ok(SpaceEditAnswer::ConflictResolved {
                 survivor: *survivor,
                 superseded_count,

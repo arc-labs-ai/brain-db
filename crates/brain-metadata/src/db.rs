@@ -521,7 +521,7 @@ pub enum MetadataDbError {
     #[error("redb metadata commit: {0}")]
     Commit(#[from] redb::CommitError),
 
-    /// System-schema seed failed at `MetadataDb::open`.
+    /// Metadata open could not seed or reconcile the embedded system schema.
     #[error("system schema seed: {0}")]
     SystemSchemaSeed(#[from] SystemSchemaError),
 

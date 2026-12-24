@@ -1,7 +1,7 @@
 use brain_core::{
-    Cardinality, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryKind, NamespaceId,
-    PredicateId, Relation, RelationId, SessionId, SourceGroup, Statement, StatementKind,
-    StatementObject, StatementValue, SubjectRef, TrustTier,
+    aggregate_confidence, Cardinality, ConfidenceConfig, Entity, EntityId, EntityType, EvidenceRef,
+    ExtractorId, MemoryKind, NamespaceId, PredicateId, Relation, RelationId, SessionId,
+    SourceGroup, Statement, StatementKind, StatementObject, StatementValue, SubjectRef, TrustTier,
 };
 
 use super::*;
@@ -362,6 +362,73 @@ fn space_forget_transition_follows_the_prior_state_and_mode() {
     ] {
         assert_eq!(SpaceForgetTransition::of(state, hard), None);
     }
+}
+
+#[test]
+fn withdrawal_freezes_the_prior_aggregate_when_only_wire_evidence_survives() {
+    let (_dir, db) = open_db();
+    let source = memory(1);
+    let survivor = memory(2);
+    seed_memories(&db, &[source, survivor]);
+    let subject = entity(&db, "Priya", source);
+    let predicate = predicate(&db);
+    let writer = brain_core::WriterChannel::first_party(1);
+    let extractor = EvidenceEntry::from_parts(
+        source,
+        writer.source_group(),
+        0.7,
+        NOW,
+        ExtractorId::from(1),
+    );
+    let wire = EvidenceEntry::from_parts(
+        survivor,
+        writer.source_group(),
+        0.0,
+        0,
+        ExtractorId::from(0),
+    );
+    let prior = [extractor, wire];
+    let claim = Statement::new_root(
+        StatementId::new(),
+        StatementKind::Fact,
+        SubjectRef::Entity(subject),
+        predicate,
+        StatementObject::Value(StatementValue::Text(HISTORY_OBJECT.into())),
+        brain_core::Polarity::Affirmed,
+        TrustTier::Observed,
+        writer,
+        0.9,
+        EvidenceRef::inline_from_slice(&prior),
+        ExtractorId::from(1),
+        NOW,
+        1,
+    );
+    let wtxn = db.statement_write_txn().unwrap();
+    statement_create(&wtxn, scope(), SessionId::NONE, &claim, NOW).unwrap();
+    wtxn.commit().unwrap();
+
+    let at = NOW + 86_400_000_000_000;
+    let expected = aggregate_confidence(
+        &prior,
+        at,
+        StatementKind::Fact,
+        &ConfidenceConfig::standard(),
+    );
+    assert_ne!(statement_row(&db, claim.id).confidence, expected);
+    let wtxn = db.statement_write_txn().unwrap();
+    let outcome = AssertionProjectionSource::new(scope(), source)
+        .withdraw_statement(&wtxn, claim.id, writer, at)
+        .unwrap();
+    assert!(matches!(outcome, StatementWithdrawal::EvidenceDropped));
+    wtxn.commit().unwrap();
+
+    let row = statement_row(&db, claim.id);
+    assert!(!row.is_tombstoned());
+    assert_eq!(
+        row.evidence_inline.as_slice(),
+        &[EvidenceEntryRow::from_entry(&wire)]
+    );
+    assert_eq!(row.confidence, expected);
 }
 
 #[test]

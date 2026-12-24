@@ -6,9 +6,10 @@
 //! 1. Drop `memory_id` from the statement's evidence — inline buffer
 //!    on the row when small, the overflow row when the list spilled.
 //! 2. Recompute `confidence` over the surviving evidence by noisy-OR,
-//!    `1 - prod(1 - c_i * decay(age_i, kind))`. Surviving evidence that
-//!    carries no per-entry confidence (`confidence_milli == 0`) leaves
-//!    the statement at the confidence its writer set.
+//!    `1 - prod(1 - c_i * decay(age_i, kind))`. When only metadata-free
+//!    evidence survives, freeze the prior evidence aggregate at the forget
+//!    instant. If the prior evidence also lacked per-entry confidence, keep
+//!    the stored confidence.
 //! 3. A statement stands while it holds at least one evidence entry. When
 //!    the list becomes empty its confidence is `0.0`, the row is tombstoned
 //!    with reason `SourceMemoryForgotten` and the orphaned overflow row is
@@ -37,17 +38,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::StatementWriteTransaction;
-use brain_core::{
-    aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
-    INLINE_EVIDENCE_CAP,
-};
 use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId, RelationTypeId};
+use brain_core::{EvidenceEntry, EvidenceOverflowId, INLINE_EVIDENCE_CAP};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, WriteTransaction};
 
-use crate::evidence_reclaim::rescore_after_evidence_removal;
+use crate::evidence_reclaim::{rescore_after_removal, rescore_restored_evidence};
 use crate::relation::ops::{relation_before_image, relation_tombstone, RelationOpError};
 use crate::space_history::{HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement};
+use crate::statement::resolve::settle_contest_after_withdrawal;
+use crate::statement::tombstone::restored_currency;
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
@@ -383,7 +383,8 @@ fn cascade_affected_statements(
             wtxn.set_statement_evidence(&row, memory_bytes, false)?;
             let entries: Vec<EvidenceEntry> =
                 remaining.iter().map(EvidenceEntryRow::to_entry).collect();
-            let effects = rescore_after_evidence_removal(&mut row, &entries, now_unix_nanos);
+            let effects =
+                rescore_after_removal(&mut row, &entries, &before.evidence, now_unix_nanos);
             let will_tombstone = effects.will_tombstone();
             let source = MemoryId::from_be_bytes(memory_bytes);
             if will_tombstone {
@@ -988,15 +989,13 @@ pub enum CascadeRevertError {
 /// 2. Re-add the `STATEMENTS_BY_EVIDENCE` / `RELATION_BY_EVIDENCE`
 ///    reverse-index row.
 /// 3. Recompute statement confidence by noisy-OR over the restored
-///    evidence and re-key its predicate bucket. Restored evidence with
-///    no per-entry confidence (`confidence_milli == 0`) leaves the
-///    confidence where the forward cascade left it.
-/// 4. If the forward cascade tombstoned the row (`outcome == Tombstoned`)
-///    **and** it is still tombstoned for `SourceMemoryForgotten`
-///    (statements) / not superseded elsewhere (relations), clear the
-///    tombstone and re-activate its indexes. A row tombstoned for any
-///    other reason is left tombstoned — the guard that keeps a revert
-///    from resurrecting a row the user deleted for a different reason.
+///    evidence and re-key its predicate bucket. If restored citations carry
+///    no per-entry confidence, keep the live confidence or recover it from
+///    the undo record when the claim had no live evidence.
+/// 4. Clear source-forget tombstones and re-index statements according to
+///    their restored currency. A restored contestant rejoins its pending
+///    contest, or becomes current when it is the sole live member.
+///    Relations can return when they have not been superseded elsewhere.
 /// 5. Delete the consumed undo row, so a second revert run over the same
 ///    memory is a structural no-op (idempotent crash-safe replay).
 ///
@@ -1074,7 +1073,6 @@ fn revert_statement(
         return Ok(());
     };
     let scope = row.scope();
-    let kind = StatementKind::from_u8(row.kind);
 
     // 1. Reconstruct the evidence list = current surviving evidence + the
     //    dropped entry (idempotent: skip the add if already present).
@@ -1084,6 +1082,7 @@ fn revert_statement(
     } else {
         row.evidence_inline.clone()
     };
+    let had_no_evidence = entries.is_empty();
     // Restore once per `(source_group, memory_id)`: another credential's
     // citation of the same memory does not replace the dropped entry.
     let evidence_missing = !entries.iter().any(|e| {
@@ -1118,19 +1117,13 @@ fn revert_statement(
     // 3. Recompute confidence over the restored evidence.
     let core_entries: Vec<EvidenceEntry> = entries.iter().map(EvidenceEntryRow::to_entry).collect();
     let old_conf = row.confidence;
-    // Restored evidence that cites memory ids without per-entry confidence
-    // has no aggregate to derive, so the statement keeps the confidence its
-    // writer set.
-    let new_conf = if core_entries.iter().any(|e| e.confidence_milli > 0) {
-        aggregate_confidence(
-            &core_entries,
-            now_unix_nanos,
-            kind,
-            &ConfidenceConfig::standard(),
-        )
+    let unscored_confidence = if had_no_evidence {
+        rec.prior_confidence
     } else {
         old_conf
     };
+    let new_conf =
+        rescore_restored_evidence(&row, &core_entries, unscored_confidence, now_unix_nanos);
     row.confidence = new_conf;
 
     // Store the evidence back onto the row — inline when it fits, else an
@@ -1154,29 +1147,23 @@ fn revert_statement(
         row.evidence_overflow_id_bytes = Some(oid.to_bytes());
     }
 
-    // 4. Un-tombstone iff the forward cascade tombstoned it AND it is
-    //    still tombstoned for exactly `SourceMemoryForgotten`. Never
-    //    resurrect a row the user deleted for another reason.
+    // 4. Only source-forget tombstones are reversible through evidence restore.
     let was_tombstoned = row.is_tombstoned();
     let untomb =
         was_tombstoned && row.tombstone_reason == stmt_tombstone_reason::SOURCE_MEMORY_FORGOTTEN;
+    let mut rejoined_contest = false;
     if untomb {
+        let currency = restored_currency(wtxn, &row, rec.prior_is_current != 0)?;
         row.tombstoned = 0;
         row.tombstoned_at_unix_nanos = None;
         row.tombstone_reason = stmt_tombstone_reason::NOT_TOMBSTONED;
-        row.record_invalidated_at_unix_nanos = None;
-        row.is_current = rec.prior_is_current;
-        // The forward cascade moved a CURRENT claim to `Unsupported` — its
-        // evidence was all gone. Restoring the evidence restores the state,
-        // or the row would come back believed-and-unsupported at once. A
-        // claim that was already displaced kept its own state through the
-        // cascade (**I7**: the evidence states lose), so there is nothing to
-        // put back.
-        if rec.prior_is_current != 0 {
-            row.currency =
-                crate::statement::resolve::currency_to_byte(brain_core::Currency::Current);
-            row.state_since_unix_nanos = now_unix_nanos;
+        if currency != brain_core::Currency::Superseded {
+            row.record_invalidated_at_unix_nanos = None;
         }
+        row.is_current = u8::from(currency == brain_core::Currency::Current);
+        row.currency = crate::statement::currency_to_byte(currency);
+        row.state_since_unix_nanos = now_unix_nanos;
+        rejoined_contest = currency == brain_core::Currency::Contested;
     }
 
     {
@@ -1186,7 +1173,7 @@ fn revert_statement(
 
     if untomb {
         // Re-activate the indexes `statement_tombstone` tore down.
-        if rec.prior_is_current != 0 {
+        if row.is_current != 0 {
             flip_by_subject_to_current(
                 wtxn,
                 scope,
@@ -1195,15 +1182,17 @@ fn revert_statement(
                 row.predicate_id,
                 &dep_bytes,
             )?;
+            add_to_predicate_index(
+                wtxn,
+                scope,
+                row.predicate_id,
+                row.kind,
+                new_conf,
+                &dep_bytes,
+            )?;
+        } else if rejoined_contest {
+            settle_contest_after_withdrawal(wtxn, &row, now_unix_nanos)?;
         }
-        add_to_predicate_index(
-            wtxn,
-            scope,
-            row.predicate_id,
-            row.kind,
-            new_conf,
-            &dep_bytes,
-        )?;
         if let Some(key) = occurred_index_key_of(&row) {
             wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?
                 .insert(key, ())?;
@@ -2503,12 +2492,8 @@ pub mod statement_cascade_overflow_tests {
         assert!(row.is_tombstoned() && withdrawn.is_tombstoned());
     }
 
-    /// **I7**: where two stored states could both apply, the evidence state
-    /// loses. A claim that was already displaced stays displaced, because
-    /// `Unsupported` says that a claim which *was* current no longer has
-    /// grounds.
     #[test]
-    fn a_superseded_claim_keeps_its_state_when_its_last_evidence_is_forgotten() {
+    fn restore_returns_an_unsupported_displaced_claim_to_superseded() {
         let (_dir, mut db) = open_db();
         let subj = make_subject(&mut db, "ada-precedence");
         let pred = intern_pred(&mut db, "knows_precedence");
@@ -2548,16 +2533,31 @@ pub mod statement_cascade_overflow_tests {
         }
 
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 2, None).unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 2, soft_undo()).unwrap();
         wtxn.commit().unwrap();
 
         let row = statement_row(&db, stmt);
         assert_eq!(
-            crate::statement::resolve::currency_from_byte(row.currency).unwrap(),
-            brain_core::Currency::Superseded,
-            "the evidence state loses to a state the claim already held"
+            crate::statement::currency_from_byte(row.currency).unwrap(),
+            brain_core::Currency::Unsupported,
         );
-        assert_eq!(row.state_since_unix_nanos, NOW + 1);
+        assert_eq!(row.state_since_unix_nanos, NOW + 2);
+        assert!(row.is_tombstoned());
+        let superseded_by = row.superseded_by_bytes.expect("superseding claim");
+
+        let wtxn = db.statement_write_txn().unwrap();
+        cascade_revert_forget(&wtxn, test_scope(), memory_ids[0], NOW + 3, 100).unwrap();
+        wtxn.commit().unwrap();
+
+        let row = statement_row(&db, stmt);
+        assert_eq!(
+            crate::statement::currency_from_byte(row.currency).unwrap(),
+            brain_core::Currency::Superseded,
+        );
+        assert_eq!(row.state_since_unix_nanos, NOW + 3);
+        assert_eq!(row.superseded_by_bytes, Some(superseded_by));
+        assert_eq!(row.is_current, 0);
+        assert!(!row.is_tombstoned());
     }
 
     fn evidence_row_present(db: &MetadataDb, mem: MemoryId, stmt: StatementId) -> bool {
@@ -2848,13 +2848,260 @@ mod tests {
     use crate::tables::statement::{confidence_bucket, STATEMENTS_BY_PREDICATE_TABLE};
     use crate::{DeclScope, MetadataDb};
     use brain_core::{
-        ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup,
-        Statement, StatementId, StatementObject, StatementValue, SubjectRef, TrustTier,
-        WriterChannel,
+        aggregate_confidence, ConfidenceConfig, ExtractorId, MemoryKind, NamespaceId, Polarity,
+        PredicateId, SessionId, SourceGroup, Statement, StatementId, StatementKind,
+        StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
     use brain_storage::wal::payload::ReclaimPayload;
 
     const NOW: u64 = 1_700_000_000_000_000_000;
+
+    struct ForgottenContest {
+        _dir: tempfile::TempDir,
+        db: MetadataDb,
+        scope: RowScope,
+        subject: brain_core::EntityId,
+        predicate: PredicateId,
+        forgotten: StatementId,
+        other: StatementId,
+        memory: MemoryId,
+        other_memory: MemoryId,
+    }
+
+    impl ForgottenContest {
+        fn new() -> Self {
+            use super::statement_cascade_overflow_tests::count_fixture;
+            use crate::statement::{contest_names, currency_from_byte, statement_get};
+
+            let (_dir, db, _, memories, forgotten) = count_fixture(1);
+            let scope = statement_row(&db, forgotten).scope();
+            let existing = statement_get(&db.read_txn().unwrap(), forgotten)
+                .unwrap()
+                .unwrap();
+            let SubjectRef::Entity(subject) = existing.subject else {
+                panic!("expected an entity claim");
+            };
+            let predicate = existing.predicate;
+            let wtxn = db.statement_write_txn().unwrap();
+            let other = Statement::new_root(
+                StatementId::new(),
+                StatementKind::Fact,
+                existing.subject,
+                predicate,
+                existing.object,
+                Polarity::Denied,
+                TrustTier::Observed,
+                WriterChannel::first_party(1),
+                0.9,
+                pack_evidence_ids(
+                    &wtxn,
+                    scope,
+                    vec![memories[1]],
+                    SourceGroup::from_group_id(2),
+                    0.9,
+                    NOW,
+                    ExtractorId::from(0),
+                )
+                .unwrap(),
+                ExtractorId::from(0),
+                NOW,
+                1,
+            );
+            assert_eq!(
+                statement_create(&wtxn, scope, SessionId::NONE, &other, NOW).unwrap(),
+                other.id,
+            );
+            assert!(contest_names(&wtxn, scope, subject, predicate, forgotten).unwrap());
+            let memory = memories[0];
+            cascade_forget_to_statements(
+                &wtxn,
+                memory,
+                100,
+                NOW + 1,
+                Some(UndoWriteCtx {
+                    grace_expiry_unix_nanos: NOW + 100,
+                }),
+            )
+            .unwrap();
+            assert!(contest_names(&wtxn, scope, subject, predicate, forgotten).unwrap());
+            wtxn.commit().unwrap();
+
+            let row = statement_row(&db, forgotten);
+            assert!(row.is_tombstoned());
+            assert_eq!(
+                currency_from_byte(row.currency),
+                Some(brain_core::Currency::Unsupported)
+            );
+            assert_eq!(
+                currency_from_byte(statement_row(&db, other.id).currency),
+                Some(brain_core::Currency::Contested),
+            );
+            Self {
+                _dir,
+                db,
+                scope,
+                subject,
+                predicate,
+                forgotten,
+                other: other.id,
+                memory,
+                other_memory: memories[1],
+            }
+        }
+
+        fn forget_other(&self) {
+            let wtxn = self.db.statement_write_txn().unwrap();
+            cascade_forget_to_statements(
+                &wtxn,
+                self.other_memory,
+                100,
+                NOW + 2,
+                Some(UndoWriteCtx {
+                    grace_expiry_unix_nanos: NOW + 100,
+                }),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        fn restore(&self, currency: brain_core::Currency, current: &[StatementId]) {
+            let wtxn = self.db.statement_write_txn().unwrap();
+            cascade_revert_forget(&wtxn, self.scope, self.memory, NOW + 3, 100).unwrap();
+            wtxn.commit().unwrap();
+            self.assert_restored(self.forgotten, currency, current, NOW + 4);
+        }
+
+        fn assert_restored(
+            &self,
+            id: StatementId,
+            currency: brain_core::Currency,
+            current: &[StatementId],
+            now: u64,
+        ) {
+            use crate::statement::{currency_from_byte, statement_cell_read};
+            let row = statement_row(&self.db, id);
+            assert!(!row.is_tombstoned());
+            assert_eq!(currency_from_byte(row.currency), Some(currency));
+            assert_eq!(row.is_current != 0, current.contains(&id));
+            let rtxn = self.db.read_txn().unwrap();
+            let read =
+                statement_cell_read(&rtxn, self.scope, self.subject, self.predicate, 0).unwrap();
+            assert_eq!(
+                read.current(now).map(|claim| claim.id).collect::<Vec<_>>(),
+                current
+            );
+        }
+    }
+
+    #[test]
+    fn restored_contestant_settles_pending_contest_when_it_is_the_only_live_member() {
+        use crate::statement::{contest_names, currency_from_byte};
+        use brain_core::Currency;
+
+        let contest = ForgottenContest::new();
+        contest.forget_other();
+        for id in [contest.forgotten, contest.other] {
+            let row = statement_row(&contest.db, id);
+            assert!(row.is_tombstoned());
+            assert_eq!(
+                currency_from_byte(row.currency),
+                Some(Currency::Unsupported)
+            );
+        }
+
+        let wtxn = contest.db.statement_write_txn().unwrap();
+        assert!(contest_names(
+            &wtxn,
+            contest.scope,
+            contest.subject,
+            contest.predicate,
+            contest.forgotten
+        )
+        .unwrap());
+        drop(wtxn);
+
+        contest.restore(Currency::Current, &[contest.forgotten]);
+        let wtxn = contest.db.statement_write_txn().unwrap();
+        assert!(!contest_names(
+            &wtxn,
+            contest.scope,
+            contest.subject,
+            contest.predicate,
+            contest.forgotten
+        )
+        .unwrap());
+        cascade_revert_forget(&wtxn, contest.scope, contest.other_memory, NOW + 4, 100).unwrap();
+        wtxn.commit().unwrap();
+        contest.assert_restored(
+            contest.other,
+            Currency::Superseded,
+            &[contest.forgotten],
+            NOW + 5,
+        );
+        assert!(statement_row(&contest.db, contest.other)
+            .superseded_by_bytes
+            .is_none());
+    }
+
+    #[test]
+    fn restored_contestant_rejoins_a_pending_contest() {
+        use crate::statement::{contest_claims, contest_names};
+        let contest = ForgottenContest::new();
+        contest.restore(brain_core::Currency::Contested, &[]);
+        let wtxn = contest.db.statement_write_txn().unwrap();
+        assert!(contest_names(
+            &wtxn,
+            contest.scope,
+            contest.subject,
+            contest.predicate,
+            contest.forgotten
+        )
+        .unwrap());
+        let claims =
+            contest_claims(&wtxn, contest.scope, contest.subject, contest.predicate).unwrap();
+        assert_eq!(claims.len(), 2);
+    }
+
+    #[test]
+    fn restored_contestant_becomes_current_after_the_other_is_withdrawn() {
+        use crate::statement::{contest_names, statement_tombstone};
+        let contest = ForgottenContest::new();
+        let wtxn = contest.db.statement_write_txn().unwrap();
+        statement_tombstone(
+            &wtxn,
+            contest.other,
+            brain_core::TombstoneReason::Retract,
+            NOW + 2,
+        )
+        .unwrap();
+        assert!(!contest_names(
+            &wtxn,
+            contest.scope,
+            contest.subject,
+            contest.predicate,
+            contest.forgotten
+        )
+        .unwrap());
+        wtxn.commit().unwrap();
+        contest.restore(brain_core::Currency::Current, &[contest.forgotten]);
+    }
+
+    #[test]
+    fn restored_contestant_stays_non_current_after_the_other_wins() {
+        let contest = ForgottenContest::new();
+        let wtxn = contest.db.statement_write_txn().unwrap();
+        crate::statement::contest_resolve(
+            &wtxn,
+            contest.scope,
+            contest.subject,
+            contest.predicate,
+            contest.other,
+            NOW + 2,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        contest.restore(brain_core::Currency::Superseded, &[contest.other]);
+    }
 
     fn create_event(
         wtxn: &StatementWriteTransaction,

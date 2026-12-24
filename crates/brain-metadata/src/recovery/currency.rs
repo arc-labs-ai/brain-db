@@ -28,7 +28,9 @@ use redb::{ReadableTable, WriteTransaction};
 use crate::statement::crud::{
     add_to_predicate_index, cell_index_set_current, remove_from_predicate_index,
 };
-use crate::statement::resolve::{currency_to_byte, tier_from_byte, tier_to_byte};
+use crate::statement::resolve::{
+    currency_to_byte, settle_contest_after_withdrawal, tier_from_byte, tier_to_byte,
+};
 use crate::statement::StatementOpError;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{OpenStatementRows, StatementMetadata, STATEMENTS_BY_SUBJECT_TABLE};
@@ -85,7 +87,8 @@ pub enum RetierOutcome {
 /// **Then the void.** The target's interval collapses to `[valid_from,
 /// valid_from)`, which is reportable at no `world_t` at all, the
 /// never-valid marker is set, and the row leaves the cell index's current
-/// prefix and the predicate index.
+/// prefix and the predicate index. A pending contest with fewer than two
+/// live contestants settles.
 ///
 /// `displaced` and `caused_end_unix_nanos` come from the caller, never from
 /// a scan here: the WAL record carries them, and the void's own first step
@@ -104,8 +107,8 @@ pub fn void_statement(
     now_unix_nanos: u64,
 ) -> Result<VoidOutcome, StatementOpError> {
     let target_bytes = id.to_bytes();
-    let target = load_in_scope(wtxn, scope, target_bytes)?.ok_or(StatementOpError::NotFound(id))?;
-    if target.flags & RETROACTIVELY_VOIDED != 0 {
+    let before = load_in_scope(wtxn, scope, target_bytes)?.ok_or(StatementOpError::NotFound(id))?;
+    if before.flags & RETROACTIVELY_VOIDED != 0 {
         return Ok(VoidOutcome::AlreadyVoided);
     }
 
@@ -157,6 +160,8 @@ pub fn void_statement(
             &target_bytes,
         )?;
     }
+
+    settle_contest_after_withdrawal(wtxn, &before, now_unix_nanos)?;
 
     Ok(VoidOutcome::Voided {
         reverted_valid_to_count,

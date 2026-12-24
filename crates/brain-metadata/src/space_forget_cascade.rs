@@ -62,7 +62,7 @@ use crate::entity::ops::{
     entity_identity_get_inside_wtxn, entity_merged_from_inside_wtxn, entity_withdraw_kind_votes,
     EntityOpError, MERGE_REDIRECT_MAX_HOPS,
 };
-use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
+use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{relation_before_image, relation_tombstone, relation_withdraw_origin};
 use crate::space_assertion::AssertionProjection;
@@ -456,9 +456,9 @@ fn drop_statement_evidence(
     if row.scope() != scope {
         return Err(SpaceDerivationCorruption::WrongOwner.into());
     }
-    let (withdrawn, evidence): (Vec<_>, Vec<_>) = read_statement_evidence_entries_w(txn, &row)?
-        .into_iter()
-        .partition(withdrawn);
+    let prior_evidence = read_statement_evidence_entries_w(txn, &row)?;
+    let (withdrawn, evidence): (Vec<_>, Vec<_>) =
+        prior_evidence.iter().copied().partition(withdrawn);
     if withdrawn.is_empty() {
         return Ok(StatementWithdrawal::Untouched);
     }
@@ -486,7 +486,7 @@ fn drop_statement_evidence(
         crate::space_occurrence::forget_event_fact(txn, id, Some(memory))
             .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
     }
-    let rescored = rescore_after_evidence_removal(&mut row, &evidence, at);
+    let rescored = rescore_after_removal(&mut row, &evidence, &prior_evidence, at);
     let prior = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
     let packed = pack_evidence_entries(txn, scope, evidence, at)?;
     match &packed {

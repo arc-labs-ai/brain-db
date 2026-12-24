@@ -67,7 +67,7 @@ use brain_core::{
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use smallvec::SmallVec;
 
-use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
+use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_restored_evidence};
 use crate::tables::entity_mention::{
     mentions_of_memory_bounds, MentionByMemoryKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
 };
@@ -237,11 +237,22 @@ fn restore_contributors(
     if entries.len() == before {
         return Ok(());
     }
-    let effects = rescore_after_evidence_removal(&mut row, &entries, at);
+    let old_confidence = row.confidence;
+    row.confidence = rescore_restored_evidence(&row, &entries, old_confidence, at);
     super::cell::restore_evidence(txn, &mut row, entries, &prior, at)?;
     rows.put_graph_row(&id_bytes, &row)?;
     drop(rows);
-    effects.finish(txn)?;
+    if old_confidence != row.confidence {
+        super::rekey_predicate_index(
+            txn,
+            scope,
+            row.predicate_id,
+            row.kind,
+            old_confidence,
+            row.confidence,
+            &id_bytes,
+        )?;
+    }
     Ok(())
 }
 

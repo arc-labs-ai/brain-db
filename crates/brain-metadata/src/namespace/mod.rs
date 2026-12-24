@@ -174,7 +174,9 @@ pub fn namespace_intern_or_get(
 
 /// Record that `id` names `name` in this store, under the id the deployment
 /// allocated. Idempotent for the same binding. Refuses an id or a name the
-/// store already binds otherwise, and the reserved system namespace.
+/// store already binds otherwise and refuses new bindings under the reserved
+/// system namespace id. A recorded user id raises the allocation cursor in
+/// the same transaction if it exceeds the current mark.
 pub fn namespace_record(
     wtxn: &WriteTransaction,
     id: NamespaceId,
@@ -184,28 +186,42 @@ pub fn namespace_record(
     let by_name = namespace_lookup_by_name_wtxn(wtxn, name)?;
     let by_id = namespace_name_wtxn(wtxn, id)?;
     match (by_name, by_id) {
-        (Some(bound), Some(bound_name)) if bound == id && bound_name == name => Ok(()),
-        (None, None) if !id.is_system() => write_namespace_row(wtxn, id, name, now_unix_nanos),
-        _ => Err(NamespaceOpError::BindingConflict {
-            id,
-            name: name.to_owned(),
-        }),
+        (Some(bound), Some(bound_name)) if bound == id && bound_name == name => {
+            if id.is_system() {
+                return Ok(());
+            }
+        }
+        (None, None) if !id.is_system() => write_namespace_row(wtxn, id, name, now_unix_nanos)?,
+        _ => {
+            return Err(NamespaceOpError::BindingConflict {
+                id,
+                name: name.to_owned(),
+            });
+        }
     }
+    let mut cursor = wtxn.open_table(NAMESPACE_ID_CURSOR_TABLE)?;
+    let stored = cursor.get(&())?.map(|value| value.value());
+    let mark = match stored {
+        Some(mark) => mark,
+        None => namespace_registry_max(wtxn)?,
+    };
+    let high_water = mark.max(id.raw());
+    if stored != Some(high_water) {
+        cursor.insert(&(), &high_water)?;
+    }
+    Ok(())
 }
 
 fn namespace_next_id(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
-    let next = next_u32(
-        wtxn,
-        NAMESPACE_ID_CURSOR_TABLE,
-        |wtxn| -> Result<u32, NamespaceOpError> {
-            Ok(wtxn
-                .open_table(NAMESPACES_TABLE)?
-                .last()?
-                .map(|(key, _)| key.value())
-                .unwrap_or(0))
-        },
-    )?;
+    let next = next_u32(wtxn, NAMESPACE_ID_CURSOR_TABLE, namespace_registry_max)?;
     Ok(next.expect("NamespaceId space exhausted"))
+}
+
+fn namespace_registry_max(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
+    Ok(wtxn
+        .open_table(NAMESPACES_TABLE)?
+        .last()?
+        .map_or(0, |(key, _)| key.value()))
 }
 
 fn write_namespace_row(

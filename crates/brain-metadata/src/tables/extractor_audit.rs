@@ -17,7 +17,12 @@
 //! per-memory dispatch outcome the worker decided to commit.
 
 use crate::impl_redb_rkyv_value;
+use brain_core::nodes::assertion_derivation::{DerivationAttemptContext, DerivationReceipt};
 use brain_core::MemoryId;
+use brain_core::{NamespaceId, SpaceId};
+use brain_storage::wal::payload::{
+    decode_failed_derivation_receipt, encode_failed_derivation_receipt, AssertionSetCodecError,
+};
 use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
 };
@@ -336,6 +341,9 @@ pub enum ExtractorPipelineAuditError {
 
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+
+    #[error("invalid apply failure receipt: {0}")]
+    ApplyReceipt(#[from] AssertionSetCodecError),
 }
 
 /// Whether a failed audit `entry` is a retryable transient LLM failure.
@@ -428,6 +436,155 @@ pub fn record_extracted(
     Ok(())
 }
 
+/// One exact-space identity owns at most one apply retry record.
+const EXTRACTOR_APPLY_ATTEMPTS_TABLE: TableDefinition<'static, [u8; 36], ApplyAttempts> =
+    TableDefinition::new("extractor_apply_attempts");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyAttemptKey([u8; 36]);
+
+impl ApplyAttemptKey {
+    pub fn new(namespace: NamespaceId, space: SpaceId, memory: MemoryId) -> Self {
+        let mut key = [0; 36];
+        key[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+        key[4..20].copy_from_slice(space.0.as_bytes());
+        key[20..].copy_from_slice(&memory.to_be_bytes());
+        Self(key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyAttemptScope {
+    key: ApplyAttemptKey,
+    fence: ApplyAttemptFence,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+struct ApplyAttemptFence {
+    generation: u64,
+    source_revision: u64,
+    schema: [u8; 32],
+}
+
+impl ApplyAttemptScope {
+    pub fn new(namespace: NamespaceId, space: SpaceId, attempt: &DerivationAttemptContext) -> Self {
+        Self {
+            key: ApplyAttemptKey::new(namespace, space, attempt.key().memory_id()),
+            fence: ApplyAttemptFence {
+                generation: attempt.key().generation().get(),
+                source_revision: attempt.source_revision(),
+                schema: *attempt.schema_generation_id().as_bytes(),
+            },
+        }
+    }
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug)]
+pub struct ApplyAttempts {
+    fence: ApplyAttemptFence,
+    attempts: u32,
+    failed_at_unix_nanos: u64,
+    state: ApplyAttemptState,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug)]
+enum ApplyAttemptState {
+    Retrying,
+    Abandoning { receipt: Vec<u8> },
+}
+
+impl_redb_rkyv_value!(ApplyAttempts, "brain_metadata::ApplyAttempts");
+
+impl ApplyAttempts {
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub fn failed_at_unix_nanos(&self) -> u64 {
+        self.failed_at_unix_nanos
+    }
+
+    pub fn matches(&self, scope: ApplyAttemptScope) -> bool {
+        self.fence == scope.fence
+    }
+
+    pub fn abandonment(&self) -> Result<Option<DerivationReceipt>, ExtractorPipelineAuditError> {
+        match &self.state {
+            ApplyAttemptState::Retrying => Ok(None),
+            ApplyAttemptState::Abandoning { receipt } => {
+                Ok(Some(decode_failed_derivation_receipt(
+                    receipt,
+                    crate::space_derivation::ASSERTION_LIMITS,
+                )?))
+            }
+        }
+    }
+}
+
+/// Read the current row by identity, including rows left by a superseded fence.
+pub fn apply_attempts(
+    rtxn: &ReadTransaction,
+    key: ApplyAttemptKey,
+) -> Result<Option<ApplyAttempts>, ExtractorPipelineAuditError> {
+    let table = match rtxn.open_table(EXTRACTOR_APPLY_ATTEMPTS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let row = table.get(key.0)?.map(|row| row.value());
+    Ok(row)
+}
+
+/// Charge a failed apply against its current source and schema.
+pub fn record_apply_failure(
+    wtxn: &WriteTransaction,
+    scope: ApplyAttemptScope,
+    receipt: &DerivationReceipt,
+    now: u64,
+    max: u32,
+    terminal: bool,
+) -> Result<(u32, bool), ExtractorPipelineAuditError> {
+    let mut table = wtxn.open_table(EXTRACTOR_APPLY_ATTEMPTS_TABLE)?;
+    let attempts = table
+        .get(scope.key.0)?
+        .map(|row| row.value())
+        .filter(|row| row.matches(scope))
+        .map_or(1, |row| row.attempts.saturating_add(1));
+    let abandon = terminal || attempts >= max;
+    let state = if abandon {
+        ApplyAttemptState::Abandoning {
+            receipt: encode_failed_derivation_receipt(
+                receipt,
+                crate::space_derivation::ASSERTION_LIMITS,
+            )?,
+        }
+    } else {
+        ApplyAttemptState::Retrying
+    };
+    table.insert(
+        scope.key.0,
+        &ApplyAttempts {
+            fence: scope.fence,
+            attempts,
+            failed_at_unix_nanos: now,
+            state,
+        },
+    )?;
+    Ok((attempts, abandon))
+}
+
+/// Remove the retry records for settled identities in the caller's transaction.
+pub fn clear_apply_attempts(
+    wtxn: &WriteTransaction,
+    keys: impl IntoIterator<Item = ApplyAttemptKey>,
+) -> Result<(), ExtractorPipelineAuditError> {
+    let mut table = wtxn.open_table(EXTRACTOR_APPLY_ATTEMPTS_TABLE)?;
+    for key in keys {
+        table.remove(key.0)?;
+    }
+    Ok(())
+}
+
 /// Total number of pipeline audit rows present in the shard.
 ///
 /// No production call site: nothing reports this count.
@@ -448,6 +605,90 @@ mod tests {
 
     fn db(dir: &TempDir) -> MetadataDb {
         MetadataDb::open(dir.path().join("metadata.redb")).expect("open")
+    }
+
+    fn scope(space: u8) -> ApplyAttemptScope {
+        ApplyAttemptScope {
+            key: ApplyAttemptKey::new(
+                NamespaceId::from(7),
+                SpaceId::from([space; 16]),
+                MemoryId::pack(7, 1, 1),
+            ),
+            fence: ApplyAttemptFence {
+                generation: 1,
+                source_revision: 1,
+                schema: [0; 32],
+            },
+        }
+    }
+
+    fn charge(db: &MetadataDb, scope: ApplyAttemptScope, max: u32) -> (u32, bool) {
+        use brain_core::nodes::assertion_derivation::{DetectFailure, StageState};
+
+        let receipt = DerivationReceipt::new(
+            StageState::Failed(DetectFailure::Deadline),
+            StageState::NotRun,
+            StageState::NotRun,
+        )
+        .unwrap();
+        let txn = db.write_txn().unwrap();
+        let verdict = record_apply_failure(&txn, scope, &receipt, 42, max, false).unwrap();
+        txn.commit().unwrap();
+        verdict
+    }
+
+    #[test]
+    fn apply_attempts_are_counted_per_space() {
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let first = scope(1);
+        let second = scope(2);
+        assert_eq!(charge(&db, first, 2), (1, false));
+        assert_eq!(charge(&db, second, 2), (1, false));
+        assert_eq!(charge(&db, first, 2), (2, true));
+        let txn = db.read_txn().unwrap();
+        let abandoned = apply_attempts(&txn, first.key).unwrap().unwrap();
+        let retrying = apply_attempts(&txn, second.key).unwrap().unwrap();
+        assert_eq!(abandoned.attempts(), 2);
+        assert!(abandoned.abandonment().unwrap().is_some());
+        assert_eq!(retrying.attempts(), 1);
+        assert!(retrying.abandonment().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_source_revision_restarts_the_count() {
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let old = scope(1);
+        assert_eq!(charge(&db, old, 2), (1, false));
+        assert_eq!(charge(&db, old, 2), (2, true));
+        let mut new = old;
+        new.fence.source_revision += 1;
+        assert_eq!(charge(&db, new, 2), (1, false));
+        let txn = db.read_txn().unwrap();
+        let row = apply_attempts(&txn, new.key).unwrap().unwrap();
+        assert!(row.matches(new));
+        assert!(row.abandonment().unwrap().is_none());
+        assert_eq!(row.failed_at_unix_nanos(), 42);
+    }
+
+    #[test]
+    fn cleared_attempts_read_as_absent() {
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let settled = [scope(1), scope(2)];
+        let pending = scope(3);
+        for scope in settled.into_iter().chain([pending]) {
+            assert_eq!(charge(&db, scope, 1), (1, true));
+        }
+        let txn = db.write_txn().unwrap();
+        clear_apply_attempts(&txn, settled.map(|scope| scope.key)).unwrap();
+        txn.commit().unwrap();
+        let txn = db.read_txn().unwrap();
+        for scope in settled {
+            assert!(apply_attempts(&txn, scope.key).unwrap().is_none());
+        }
+        assert!(apply_attempts(&txn, pending.key).unwrap().is_some());
     }
 
     fn make_entry(memory_id: MemoryId) -> ExtractorPipelineAuditEntry {

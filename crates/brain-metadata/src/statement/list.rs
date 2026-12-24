@@ -120,17 +120,17 @@ pub fn statement_history(
     Ok(out)
 }
 
-/// One page of a keyset-paginated supersession-chain history walk.
+/// One page of a supersession-chain history walk.
 #[derive(Debug)]
 pub struct StatementHistoryPage {
-    /// This page's chain entries, `version` ascending.
+    /// This page's matching chain entries, `version` ascending.
     pub rows: Vec<Statement>,
-    /// True iff a further present entry exists past this page — exact, so a
+    /// True iff a further matching entry exists past this page — exact, so a
     /// short page never hides a full next one.
     pub has_more: bool,
-    /// The `version` of the last row on this page — the keyset resume point
-    /// for the next request. `None` when the page is empty.
-    pub last_version: Option<u32>,
+    /// The statement id of the last row on this page.
+    /// `None` when the page is empty.
+    pub last_statement_id: Option<StatementId>,
     /// The full chain length (count of present entries across every version),
     /// independent of the page window.
     pub total: u32,
@@ -139,45 +139,50 @@ pub struct StatementHistoryPage {
     pub chain_root: [u8; 16],
 }
 
-/// Paginated variant of [`statement_history`]: walk the supersession chain
-/// keyset-style, resuming strictly past `after_version` and returning at most
-/// `limit` entries.
-///
-/// The keyset is the chain's **immutable `version`** number (the 4th component
-/// of the `STATEMENT_CHAIN_TABLE` key), so the exhaustive-tiling contract holds
-/// under concurrent appends: following the cursor to exhaustion yields every
-/// present version exactly once. `has_more` is exact — it peeks one entry past
-/// the page. A present-but-undecodable chain row is corruption, not absence, and
-/// fails stop (invariant #7), exactly as [`statement_history`] does.
+/// Paginated variant of [`statement_history`] in ascending chain order.
+/// A cursor resumes after its statement’s chain entry, including an entry
+/// whose statement row has been reclaimed.
+/// A present page row that fails to decode is corruption (invariant #7).
 pub fn statement_history_page(
     rtxn: &ReadTransaction,
     scope: RowScope,
     anchor: StatementId,
-    after_version: Option<u32>,
+    after_statement_id: Option<StatementId>,
     limit: usize,
 ) -> Result<StatementHistoryPage, StatementOpError> {
-    let chain_table = rtxn.open_table(STATEMENT_CHAIN_TABLE)?;
-    let anchor_bytes = anchor.to_bytes();
-    let is_chain_root = chain_table
-        .get(&(scope.namespace_id, scope.space_id_bytes, anchor_bytes, 1u32))?
-        .is_some();
-    let chain_root_bytes = if is_chain_root {
-        anchor_bytes
-    } else {
+    StatementHistoryPage::read(rtxn, scope, anchor, after_statement_id, limit, true)
+}
+
+impl StatementHistoryPage {
+    /// Page a scoped chain, applying tombstone visibility before the page limit.
+    /// The total includes every present chain row.
+    pub fn read(
+        rtxn: &ReadTransaction,
+        scope: RowScope,
+        anchor: StatementId,
+        after_statement_id: Option<StatementId>,
+        limit: usize,
+        include_tombstoned: bool,
+    ) -> Result<Self, StatementOpError> {
+        let chain_table = rtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+        let anchor_bytes = anchor.to_bytes();
         let s_table = rtxn.open_statement_rows()?;
-        let row: Option<StatementMetadata> = s_table.get(&anchor_bytes)?.map(|g| g.value());
-        let Some(m) = row else {
+        let chain_root_bytes = if let Some(row) = s_table.get(&anchor_bytes)? {
+            let row = row.value();
+            if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes
+            {
+                return Err(StatementOpError::NotFound(anchor));
+            }
+            row.chain_root_bytes
+        } else if chain_table
+            .get(&(scope.namespace_id, scope.space_id_bytes, anchor_bytes, 1u32))?
+            .is_some()
+        {
+            anchor_bytes
+        } else {
             return Err(StatementOpError::NotFound(anchor));
         };
-        m.chain_root_bytes
-    };
 
-    let s_table = rtxn.open_statement_rows()?;
-
-    // Full chain length: count present entries across every version. Cheap for
-    // a typical short chain; independent of the page window.
-    let mut total: u32 = 0;
-    {
         let lo = (
             scope.namespace_id,
             scope.space_id_bytes,
@@ -190,58 +195,49 @@ pub fn statement_history_page(
             chain_root_bytes,
             u32::MAX,
         );
+
+        let mut total: u32 = 0;
+        let mut rows = Vec::new();
+        let mut last_statement_id = None;
+        let mut pending = after_statement_id.map(StatementId::to_bytes);
+        let mut has_more = false;
         for entry in chain_table.range(lo..=hi)? {
             let (_, v) = entry?;
-            if s_table.get(&v.value())?.is_some() {
-                total = total.saturating_add(1);
+            let id = v.value();
+            let after_cursor = pending.is_none();
+            if pending == Some(id) {
+                pending = None;
             }
+            let Some(row) = s_table.get(&id)? else {
+                continue;
+            };
+            total = total.saturating_add(1);
+            if !after_cursor {
+                continue;
+            }
+            if has_more {
+                continue;
+            }
+            let row = row.value();
+            if !include_tombstoned && row.is_tombstoned() {
+                continue;
+            }
+            if rows.len() == limit {
+                has_more = true;
+                continue;
+            }
+            rows.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
+            last_statement_id = Some(StatementId::from_bytes(id));
         }
+
+        Ok(Self {
+            rows,
+            has_more,
+            last_statement_id,
+            total,
+            chain_root: chain_root_bytes,
+        })
     }
-
-    // Page walk: seek strictly past `after_version`.
-    let start = after_version.map_or(0u32, |v| v.saturating_add(1));
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        chain_root_bytes,
-        start,
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        chain_root_bytes,
-        u32::MAX,
-    );
-
-    let mut rows: Vec<Statement> = Vec::new();
-    let mut last_version: Option<u32> = None;
-    let mut has_more = false;
-    for entry in chain_table.range(lo..=hi)? {
-        let (k, v) = entry?;
-        let version = k.value().3;
-        let sid_bytes = v.value();
-        let Some(m) = s_table.get(&sid_bytes)?.map(|g| g.value()) else {
-            // Genuine absence (retracted / never materialized): skip.
-            continue;
-        };
-        if rows.len() == limit {
-            // A further present entry exists → the page is full and more remain.
-            has_more = true;
-            break;
-        }
-        // A PRESENT-but-undecodable row is corruption — fail stop (invariant #7).
-        let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
-        rows.push(s);
-        last_version = Some(version);
-    }
-
-    Ok(StatementHistoryPage {
-        rows,
-        has_more,
-        last_version,
-        total,
-        chain_root: chain_root_bytes,
-    })
 }
 
 /// The claims contesting `(subject, predicate)`, or an empty vector when the
@@ -1438,10 +1434,10 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        // Page at limit 2, following next_cursor (last_version) to exhaustion.
+        // Page at limit 2, following the last statement id to exhaustion.
         let mut versions: Vec<u32> = Vec::new();
         let mut ids: Vec<[u8; 16]> = Vec::new();
-        let mut after: Option<u32> = None;
+        let mut after = None;
         let mut pages = 0;
         loop {
             let rtxn = db.read_txn().unwrap();
@@ -1457,7 +1453,7 @@ mod tests {
             }
             pages += 1;
             assert!(pages <= 10, "cursor must terminate");
-            match (page.has_more, page.last_version) {
+            match (page.has_more, page.last_statement_id) {
                 (true, Some(v)) => after = Some(v),
                 _ => break,
             }
@@ -1476,12 +1472,12 @@ mod tests {
         let subj = make_entity(&db, "s");
         let pred = intern_cumulative_pred(&db, "p");
         let root = create(&db, &fact(subj, pred, make_entity(&db, "o"), 0.9));
-        // after_version past the only version → empty page, has_more false.
+        // Resuming after the final statement yields an empty page.
         let rtxn = db.read_txn().unwrap();
-        let page = statement_history_page(&rtxn, test_scope(), root, Some(99), 10).unwrap();
+        let page = statement_history_page(&rtxn, test_scope(), root, Some(root), 10).unwrap();
         assert!(page.rows.is_empty());
         assert!(!page.has_more);
-        assert_eq!(page.last_version, None);
+        assert_eq!(page.last_statement_id, None);
         assert_eq!(page.total, 1);
     }
 

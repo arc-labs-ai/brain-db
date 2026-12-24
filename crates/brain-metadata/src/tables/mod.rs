@@ -16,6 +16,7 @@ pub mod counter_reconcile_cursor;
 pub mod edge;
 pub mod entity;
 pub mod entity_class;
+pub mod entity_collect_cursor;
 pub mod entity_mention;
 pub mod entity_type;
 pub mod extraction_queue;
@@ -377,6 +378,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(TEXTS_TABLE)?;
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
+    entity_collect_cursor::materialize(wtxn)?;
     crate::space_edit::materialize_space_edit_receipts(wtxn)?;
     crate::space_txn_receipt::materialize_space_txn_receipts(wtxn)?;
     crate::space_claim::materialize_space_claim_receipts(wtxn)?;

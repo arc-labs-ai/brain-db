@@ -1120,7 +1120,7 @@ fn archived_first_citation_resighted_by_live_memory_live_and_replayed() {
         MentionView {
             canonical: Some("Alice"),
             aliases: &[],
-            created: Some(2),
+            created: Some(1),
             updated: Some(2),
             attributes: b"",
         },

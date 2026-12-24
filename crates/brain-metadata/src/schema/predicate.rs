@@ -8,17 +8,20 @@
 use std::collections::{HashMap, HashSet};
 
 use brain_core::PredicateId;
-use brain_core::{Predicate, StatementKind};
+use brain_core::{Predicate, StatementKind, StatementObject};
 use brain_protocol::schema::validator::validate_predicate_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
+use crate::tables::entity::EntityMetadata;
 use crate::tables::predicate::{
     PredicateDefinition, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
     PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::scope::{space_chain, DeclScope, SPACE_BASE};
-use crate::tables::statement::STATEMENTS_BY_PREDICATE_ID_TABLE;
+use crate::tables::statement::{
+    decode_object, StatementMetadata, STATEMENTS_BY_PREDICATE_ID_TABLE,
+};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -105,6 +108,31 @@ impl From<u8> for ObjectConstraint {
             entity_type_id: 0,
         }
     }
+}
+
+/// Whether a stored statement satisfies the declared kind and object constraints.
+pub fn statement_conforms(
+    entities: &impl ReadableTable<[u8; 16], EntityMetadata>,
+    kind: Option<StatementKind>,
+    object: ObjectConstraint,
+    row: &StatementMetadata,
+) -> Result<bool, PredicateOpError> {
+    if kind.is_some_and(|kind| Some(kind) != row.kind())
+        || (object.object_type_byte != 0 && object.object_type_byte != row.object_discriminant)
+    {
+        return Ok(false);
+    }
+    if object.entity_type_id == 0 {
+        return Ok(true);
+    }
+    let Some(StatementObject::Entity(id)) = decode_object(&row.object_blob) else {
+        return Ok(false);
+    };
+    let entity = entities.get(id.to_bytes())?;
+    Ok(entity.is_some_and(|entity| {
+        let entity = entity.value();
+        entity.scope() == row.scope() && entity.entity_type_id == object.entity_type_id
+    }))
 }
 
 /// One predicate declaration an incoming schema document re-states, resolved
@@ -795,9 +823,8 @@ pub fn predicate_intern_with_subject(
     //    return existing id.
     // 2. Row's origin is `ImplicitFromWrite` → adopt it: upgrade
     //    to `SchemaDeclared` at this schema_version with the new
-    //    constraints. This is the schemaless-to-strict transition
-    //    that lets a deployment add a schema after open-vocabulary
-    //    use without losing data or rewriting predicate ids.
+    //    constraints. A space schema upload refuses rows that
+    //    violate the declaration before adopting the predicate.
     // 3. Constraints diverge AND the existing row is schema-
     //    declared → genuine conflict, error.
     let probed: Option<(u32, PredicateDefinition)> = {
@@ -869,9 +896,8 @@ pub fn predicate_intern_with_subject(
             return Ok(PredicateId::from(id_raw));
         }
 
-        // Schemaless adoption path: rewrite the row with the new
-        // constraints, preserving the existing id so any in-flight
-        // statements that reference it stay valid.
+        // Preserve the predicate id when adopting an implicit binding.
+        // Space schema uploads refuse violating statements before adoption.
         if !row.origin().is_schema_declared() {
             let pred = Predicate {
                 id: PredicateId::from(id_raw),
@@ -1901,8 +1927,16 @@ pub fn predicate_reclaim_orphans(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::space_stats::StatementWriteTransaction;
     use crate::tables::contradiction::{contradiction_outcome, ContradictionAudit};
+    use crate::tables::entity::ENTITIES_TABLE;
     use crate::tables::fresh_db;
+    use crate::tables::scope::RowScope;
+    use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
+    use brain_core::{
+        EntityId, EntityTypeId, EvidenceRef, ExtractorId, Polarity, Statement, StatementId,
+        SubjectRef, TrustTier, WriterChannel,
+    };
     use redb::ReadableDatabase;
 
     const T0: u64 = 1_700_000_000_000_000_000;
@@ -1922,6 +1956,80 @@ mod tests {
 
     const SPACE_A: [u8; 16] = [0xA1; 16];
     const SPACE_B: [u8; 16] = [0xB2; 16];
+
+    fn stored_entity_statement_conforms(kind: StatementKind, object: ObjectConstraint) -> bool {
+        let (_dir, db) = open_db();
+        let scope = RowScope::from_bytes(7, SPACE_A);
+        let entity = EntityId::new();
+        let predicate = coin_at(&db, SPACE_A, "example", "related_to");
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(entity),
+            predicate,
+            StatementObject::Entity(entity),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let row = metadata_from_statement(&statement, scope);
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        txn.open_table(ENTITIES_TABLE)
+            .unwrap()
+            .insert(
+                entity.to_bytes(),
+                EntityMetadata::new_identity(entity, scope, EntityTypeId::from(1), [1; 32]),
+            )
+            .unwrap();
+        txn.open_statement_rows_mut()
+            .unwrap()
+            .put_graph_row(&row.statement_id_bytes, &row)
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        let entities = txn.open_table(ENTITIES_TABLE).unwrap();
+        let rows = txn.open_statement_rows().unwrap();
+        let stored = rows.get(row.statement_id_bytes).unwrap().unwrap().value();
+        statement_conforms(&entities, Some(kind), object, &stored).unwrap()
+    }
+
+    #[test]
+    fn a_row_of_another_kind_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Preference,
+            ObjectConstraint::entity(1),
+        ));
+    }
+
+    #[test]
+    fn a_row_with_another_object_variant_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::from(3),
+        ));
+    }
+
+    #[test]
+    fn a_row_with_another_entity_type_does_not_conform() {
+        assert!(!stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::entity(2),
+        ));
+    }
+
+    #[test]
+    fn a_row_matching_all_constraints_conforms() {
+        assert!(stored_entity_statement_conforms(
+            StatementKind::Fact,
+            ObjectConstraint::entity(1),
+        ));
+    }
 
     fn open_at(
         db: &redb::Database,

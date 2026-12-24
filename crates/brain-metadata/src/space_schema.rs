@@ -29,17 +29,26 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::db::SPACE_RECORDS_OWNER_TABLE as OWNER_TABLE;
-use crate::schema::apply::{apply_space_schema_definitions, SchemaApplyError};
+use crate::entity::types::entity_type_lookup;
+use crate::schema::apply::{
+    apply_space_schema_definitions, declared_object_entity_type, object_type_constraint_byte,
+    SchemaApplyError,
+};
+use crate::schema::predicate::{statement_conforms, ObjectConstraint};
 use crate::statement::StatementOpError;
 use crate::system_schema::{system_declarations, SystemDeclarationError, SYSTEM_SCHEMA_NAMESPACE};
+use crate::tables::entity::ENTITIES_TABLE;
+use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
 use crate::tables::memory::MEMORIES_BY_SCOPE_TABLE;
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
 use crate::tables::relation::RELATION_METADATA_TABLE;
 use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
-use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
+use crate::tables::scope::{DeclScope, RowScope, TypeScope, SPACE_BASE};
 use crate::tables::space::{space_key, SpaceActivity, SPACES_TABLE};
-use crate::tables::statement::OpenStatementRows;
+use crate::tables::statement::{
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_PREDICATE_ID_TABLE,
+};
 use crate::MetadataDb;
 
 pub use active::{
@@ -97,6 +106,11 @@ pub enum SpaceSchemaRefusal {
     DeclarationConflict { kind: &'static str, name: String },
     #[error("{kind} {name:?} still has referencing rows")]
     VocabularyInUse { kind: &'static str, name: String },
+    #[error("predicate {predicate:?} cannot adopt statement {}: it violates the declaration", .statement.0)]
+    AdoptionViolated {
+        predicate: String,
+        statement: StatementId,
+    },
 }
 
 /// Stored schema data is corrupt when a receipt is inconsistent with its key,
@@ -459,7 +473,14 @@ pub fn prepare_schema_activation(
     let activation = current.prepare(request.expected_version, overlay.as_ref(), limits, scan)?;
     let snapshot = activation.snapshot();
     if activation.rebuild().is_some() {
-        check_vocabulary(txn, scope, request.mode.kind(), &current.snapshot, snapshot)?;
+        check_vocabulary(
+            txn,
+            scope,
+            request.mode.kind(),
+            &current.snapshot,
+            snapshot,
+            &declarations,
+        )?;
     }
     let scan = scan.filter(|_| activation.rebuild().is_some());
     let record = seal_activation(request, &declarations, snapshot, scan)?;
@@ -535,6 +556,7 @@ pub fn apply_schema_activation(
             request.mode.kind(),
             &current.snapshot,
             snapshot,
+            &declarations,
         )?;
         publish_registry(&txn, scope, &request, overlay.as_ref(), &retired)?;
         txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
@@ -893,6 +915,7 @@ fn check_vocabulary<'a>(
     mode: SpaceSchemaModeKind,
     prior: &'a ActiveSchemaSnapshot,
     next: &ActiveSchemaSnapshot,
+    declarations: &SpaceSchemaDecls,
 ) -> Result<RetiredVocabulary<'a>, SpaceSchemaError> {
     let mut retired = RetiredVocabulary::default();
     let next: BTreeMap<_, _> = next
@@ -932,6 +955,9 @@ fn check_vocabulary<'a>(
         }
     }
 
+    drop(predicates);
+    check_predicate_adoptions(txn, scope, declarations)?;
+
     let projections = txn.open_table(PROJECTIONS)?;
     if !retired.predicates.is_empty() {
         for row in txn.open_statement_rows()?.iter()? {
@@ -962,6 +988,90 @@ fn check_vocabulary<'a>(
         }
     }
     Ok(retired)
+}
+
+fn check_predicate_adoptions(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    declarations: &SpaceSchemaDecls,
+) -> Result<(), SpaceSchemaError> {
+    let bindings = txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+    let predicates = txn.open_table(PREDICATES_TABLE)?;
+    let index = txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+    let entities = txn.open_table(ENTITIES_TABLE)?;
+    let rows = txn.open_statement_rows()?;
+    for declaration in declarations.predicates() {
+        let name = declaration.name().as_str();
+        let Some(id) = bindings.get((scope.space_id_bytes, name))? else {
+            continue;
+        };
+        let id = id.value();
+        let predicate = predicates
+            .get(id)?
+            .ok_or(SpaceSchemaError::UnknownPredicate(PredicateId::from(id)))?;
+        if predicate.value().origin().is_schema_declared() {
+            continue;
+        }
+        let object = adoption_object_constraint(txn, scope, declarations, declaration)?;
+        let check = |row: &StatementMetadata| -> Result<(), SpaceSchemaError> {
+            if let Some(object) = object {
+                if statement_conforms(&entities, declaration.kind(), object, row)? {
+                    return Ok(());
+                }
+            }
+            Err(SpaceSchemaRefusal::AdoptionViolated {
+                predicate: name.to_owned(),
+                statement: StatementId::from(row.statement_id_bytes),
+            }
+            .into())
+        };
+        let start = (scope.namespace_id, scope.space_id_bytes, id, [0; 16]);
+        let end = (scope.namespace_id, scope.space_id_bytes, id, [u8::MAX; 16]);
+        for entry in index.range(start..=end)? {
+            let (key, _) = entry?;
+            if let Some(row) = rows.get(key.value().3)? {
+                check(&row.value())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A newly declared entity type with no exact binding has no existing instances.
+fn adoption_object_constraint(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    declarations: &SpaceSchemaDecls,
+    declaration: &PredicateDecl,
+) -> Result<Option<ObjectConstraint>, SpaceSchemaError> {
+    let object = &declaration.definition().object;
+    let Some(name) = declared_object_entity_type(object) else {
+        return Ok(Some(ObjectConstraint::from(object_type_constraint_byte(
+            object,
+        ))));
+    };
+    let namespace = declaration.name().namespace();
+    let (owner, local) = name.split_once(':').unwrap_or((namespace, name));
+    if owner == namespace
+        && declarations
+            .entity_types()
+            .any(|name| name.local_name() == local)
+    {
+        let types = txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        let id = types.get((scope.namespace_id, scope.space_id_bytes, local))?;
+        return Ok(id.map(|id| ObjectConstraint::entity(id.value())));
+    }
+    let type_scope = if owner == SYSTEM_SCHEMA_NAMESPACE {
+        TypeScope::base(NamespaceId::SYSTEM.raw())
+    } else {
+        TypeScope::space(scope.namespace_id, scope.space_id_bytes)
+    };
+    let entity_type = entity_type_lookup(txn, type_scope, local)
+        .map_err(SchemaApplyError::from)?
+        .filter(|entity| !name.contains(':') || entity.namespace_id == type_scope.namespace_id());
+    Ok(Some(ObjectConstraint::entity(
+        entity_type.map_or(0, |entity| entity.id().raw()),
+    )))
 }
 
 fn declaration_key(item: &SchemaItem) -> (&'static str, &str) {

@@ -24,9 +24,11 @@ use crate::tables::statement::{
 };
 
 use super::cell_log::{self, CellLogEntry, CellOrder};
-use super::resolve::{contest_audit_id, contest_record, currency_to_byte, CellEnding};
+use super::resolve::{
+    contest_audit_id, contest_record, currency_byte, currency_to_byte, CellEnding,
+};
 use super::row_write::{close_validity, flip_by_subject_to_noncurrent, insert_new_statement};
-use super::StatementOpError;
+use super::{RecordView, StatementOpError};
 
 mod refold;
 pub use refold::CellWithdrawn;
@@ -578,8 +580,7 @@ fn settle(
 /// Callers can pass that ID back after a restore. A write into a cell with a
 /// pending contest joins it and preserves its ID.
 ///
-/// The ending names the contest the claim is in and every other claim that
-/// contest names, including claims a widened contest already held.
+/// The ending names the contest and its other live contestants.
 fn insert_contesting(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -611,14 +612,22 @@ fn insert_contesting(
             .map(|g| g.value());
         found.ok_or(StatementOpError::DecodeFailed)?
     };
+    let statements = wtxn.open_statement_rows()?;
+    let mut with = Vec::new();
+    for id in &open.contradicting_statement_ids {
+        if *id == row.id.to_bytes() {
+            continue;
+        }
+        let Some(claim) = statements.get(id)?.map(|guard| guard.value()) else {
+            continue;
+        };
+        if claim.scope() == scope && RecordView::Present.contested(&claim) {
+            with.push(claim.statement_id());
+        }
+    }
     Ok(CellEnding::Contested {
         conflict_id: open.audit_id(),
-        with: open
-            .contradicting_statement_ids
-            .iter()
-            .map(|id| StatementId::from_bytes(*id))
-            .filter(|id| *id != row.id)
-            .collect(),
+        with,
     })
 }
 
@@ -672,6 +681,9 @@ pub fn retire(
     };
     if scope != m.scope() {
         return Err(StatementOpError::NotFound(id));
+    }
+    if m.currency == currency_byte::RETRACTED {
+        return Ok(());
     }
     let was_current = m.is_current();
 

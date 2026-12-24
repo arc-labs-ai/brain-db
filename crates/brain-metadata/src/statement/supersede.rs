@@ -19,6 +19,7 @@ use redb::{ReadTransaction, ReadableTable};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{OpenStatementRows, StatementMetadata};
 
+use super::resolve::currency_byte;
 use super::row_write::{
     flip_by_subject_to_noncurrent, insert_new_statement, recompute_confidence_from_evidence,
     validate_statement_shape,
@@ -67,6 +68,11 @@ pub fn statement_supersede(
     }
 
     // Pre-conditions.
+    if old.currency == currency_byte::CONTESTED {
+        return Err(StatementOpError::InvalidArgument(
+            "a contested statement requires conflict resolution",
+        ));
+    }
     if old.is_tombstoned() {
         return Err(StatementOpError::AlreadyTombstoned(old_id));
     }

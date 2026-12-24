@@ -1,17 +1,22 @@
 //! Default extraction configuration and generic graph vocabulary.
 
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use brain_protocol::schema::{
     parse_schema, render_schema_verified, validate_system_schema, ExtractorField, ParseError,
     SchemaItem, ValidatedSchema, ValidationErrors,
 };
-use redb::{Database, WriteTransaction};
+use redb::{Database, ReadableTable, WriteTransaction};
 
-use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
+use crate::schema::apply::{apply_schema_definitions, resolve_redeclarations, SchemaApplyError};
 use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
 use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
-use crate::tables::scope::DeclScope;
+use crate::tables::predicate::{
+    decode_kind_constraint, encode_kind_constraint, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
+};
+use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
+use crate::tables::scope::{DeclScope, SPACE_BASE};
 
 /// Embedded detector, extractor and generic graph declarations.
 pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
@@ -94,6 +99,58 @@ pub fn system_declarations() -> Result<Arc<SystemDeclarations>, SystemDeclaratio
     SYSTEM.get_or_init(SystemDeclarations::load).clone()
 }
 
+/// A system vocabulary row identified by its qualified name and registry ID.
+#[derive(Debug)]
+pub struct SystemItem {
+    qname: String,
+    id: u32,
+}
+
+impl SystemItem {
+    pub fn qname(&self) -> &str {
+        &self.qname
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn check_field<T: fmt::Display + PartialEq>(
+        &self,
+        field: &'static str,
+        stored: T,
+        embedded: T,
+    ) -> Result<(), SystemSchemaError> {
+        if stored == embedded {
+            return Ok(());
+        }
+        Err(self.incompatible(field, stored, embedded))
+    }
+
+    fn incompatible(
+        &self,
+        field: &'static str,
+        stored: impl fmt::Display,
+        embedded: impl fmt::Display,
+    ) -> SystemSchemaError {
+        SystemSchemaError::Incompatible {
+            item: SystemItem {
+                qname: self.qname.clone(),
+                id: self.id,
+            },
+            field,
+            stored: stored.to_string(),
+            embedded: embedded.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for SystemItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (id {})", self.qname, self.id)
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum SystemSchemaError {
     #[error(transparent)]
@@ -117,7 +174,19 @@ pub enum SystemSchemaError {
     #[error("system extractor reconciliation: {0}")]
     ExtractorReconcile(#[from] crate::extractor::ops::ExtractorOpError),
 
-    /// A stored `brain:` vocabulary definition conflicts with the embedded schema.
+    #[error(
+        "{item}: field {field} is {stored} in storage and {embedded} in the embedded seed; the data dir was written by an incompatible build"
+    )]
+    Incompatible {
+        item: SystemItem,
+        field: &'static str,
+        stored: String,
+        embedded: String,
+    },
+
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+
     #[error("reconciliation of embedded system schema failed: {0}")]
     Reconcile(#[from] SchemaApplyError),
 }
@@ -190,6 +259,7 @@ fn reconcile_system_schema(
     schema_version: u32,
     now_unix_nanos: u64,
 ) -> Result<(), SystemSchemaError> {
+    check_system_vocabulary(wtxn, validated, now_unix_nanos)?;
     reconcile_system_extractors(wtxn, validated, schema_version)?;
     // SPACE_BASE, always: the built-ins belong to the system namespace as a
     // whole and must be visible from every space in every tenant. An
@@ -202,6 +272,109 @@ fn reconcile_system_schema(
         now_unix_nanos,
     )?;
     Ok(())
+}
+
+/// Declared identity constraints must match before registry projections are
+/// reconciled. Undeclared rows can be adopted, and mutable fields restamped.
+fn check_system_vocabulary(
+    wtxn: &WriteTransaction,
+    validated: &ValidatedSchema,
+    now_unix_nanos: u64,
+) -> Result<(), SystemSchemaError> {
+    let declarations = resolve_redeclarations(wtxn, validated, SPACE_BASE, now_unix_nanos)?;
+    let mut predicates = declarations.predicates.into_iter();
+    let mut relations = declarations.relation_types.into_iter();
+    let predicate_index = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+    let predicate_rows = wtxn.open_table(PREDICATES_TABLE)?;
+    let relation_index = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)?;
+    let relation_rows = wtxn.open_table(RELATION_TYPES_TABLE)?;
+
+    for declaration in &validated.as_schema().items {
+        match declaration {
+            SchemaItem::Predicate(_) => {
+                let embedded = predicates.next().expect("resolved predicate declaration");
+                let qname = format!("{SYSTEM_SCHEMA_NAMESPACE}:{}", embedded.name);
+                let Some(id) = predicate_index.get(&(SPACE_BASE, qname.as_str()))? else {
+                    continue;
+                };
+                let id = id.value();
+                let row = predicate_rows
+                    .get(&id)?
+                    .expect("predicate index points to a row")
+                    .value();
+                if !row.origin().is_schema_declared() {
+                    continue;
+                }
+
+                let item = SystemItem { qname, id };
+                let kind = encode_kind_constraint(embedded.kind_constraint);
+                if row.kind_constraint != kind {
+                    return Err(item.incompatible(
+                        "kind",
+                        kind_constraint_name(row.kind_constraint),
+                        kind_constraint_name(kind),
+                    ));
+                }
+                item.check_field(
+                    "object",
+                    row.object_type_constraint_byte,
+                    embedded.object_constraint.object_type_byte,
+                )?;
+                item.check_field(
+                    "object entity type",
+                    row.object_entity_type_id,
+                    embedded.object_constraint.entity_type_id,
+                )?;
+                item.check_field(
+                    "subject entity type",
+                    row.subject_entity_type_id,
+                    embedded.subject_entity_type_id,
+                )?;
+                item.check_field("stateful", row.is_stateful, embedded.is_stateful)?;
+            }
+            SchemaItem::RelationType(_) => {
+                let embedded = relations
+                    .next()
+                    .expect("resolved relation type declaration");
+                let qname = format!("{SYSTEM_SCHEMA_NAMESPACE}:{}", embedded.name);
+                let Some(id) = relation_index.get(&(SPACE_BASE, qname.as_str()))? else {
+                    continue;
+                };
+                let id = id.value();
+                let row = relation_rows
+                    .get(&id)?
+                    .expect("relation type index points to a row")
+                    .value();
+                if !row.origin().is_schema_declared() {
+                    continue;
+                }
+
+                let item = SystemItem { qname, id };
+                item.check_field("cardinality", row.cardinality, embedded.cardinality.as_u8())?;
+                item.check_field("symmetric", row.is_symmetric != 0, embedded.is_symmetric)?;
+                item.check_field(
+                    "from",
+                    row.from_entity_type_id,
+                    embedded.from_type.map_or(0, brain_core::EntityTypeId::raw),
+                )?;
+                item.check_field(
+                    "to",
+                    row.to_entity_type_id,
+                    embedded.to_type.map_or(0, brain_core::EntityTypeId::raw),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn kind_constraint_name(byte: u8) -> String {
+    match decode_kind_constraint(byte) {
+        Some(kind) => format!("{kind:?}"),
+        None if byte == 0 => "Any".into(),
+        None => format!("unknown kind ({byte})"),
+    }
 }
 
 /// Restore the compiled definitions while preserving the extractor IDs

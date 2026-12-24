@@ -1,5 +1,5 @@
 //! Removing one memory's citations from a statement when the memory is
-//! reclaimed or forgotten, and the re-score and tombstone that follow.
+//! reclaimed, forgotten, or withdrawn, and the re-score and tombstone that follow.
 
 use crate::StatementWriteTransaction;
 use brain_core::{
@@ -83,28 +83,62 @@ impl EvidenceRemovalEffects {
     }
 }
 
-/// Re-score surviving evidence with the FORGET confidence policy. Metadata-free
-/// survivors preserve the writer's confidence. A statement stands while it
-/// holds at least one evidence entry: exhausted evidence forces zero and
-/// tombstones the statement when the deferred effects finish.
-pub fn rescore_after_evidence_removal(
+/// Score restored citations at the restore instant. A metadata-free set
+/// keeps the supplied fallback confidence.
+pub fn rescore_restored_evidence(
+    row: &StatementMetadata,
+    restored: &[EvidenceEntry],
+    unscored_confidence: f32,
+    at_unix_nanos: u64,
+) -> f32 {
+    score_evidence(row, restored, &[], unscored_confidence, at_unix_nanos)
+}
+
+fn score_evidence(
+    row: &StatementMetadata,
+    evidence: &[EvidenceEntry],
+    prior_evidence: &[EvidenceEntry],
+    unscored_confidence: f32,
+    at_unix_nanos: u64,
+) -> f32 {
+    if evidence.is_empty() {
+        return 0.0;
+    }
+    let scoring_evidence = if evidence.iter().any(|entry| entry.confidence_milli > 0) {
+        evidence
+    } else if prior_evidence
+        .iter()
+        .any(|entry| entry.confidence_milli > 0)
+    {
+        prior_evidence
+    } else {
+        return unscored_confidence;
+    };
+    aggregate_confidence(
+        scoring_evidence,
+        at_unix_nanos,
+        StatementKind::from_u8(row.kind),
+        &ConfidenceConfig::standard(),
+    )
+}
+
+/// Re-score at the removal instant. When only metadata-free evidence survives,
+/// freeze the prior aggregate if it carried confidence. Empty evidence forces
+/// zero and tombstones the statement when the deferred effects finish.
+pub fn rescore_after_removal(
     row: &mut StatementMetadata,
     surviving: &[EvidenceEntry],
+    prior_evidence: &[EvidenceEntry],
     at_unix_nanos: u64,
 ) -> EvidenceRemovalEffects {
     let old_confidence = row.confidence;
-    row.confidence = if surviving.is_empty() {
-        0.0
-    } else if surviving.iter().any(|entry| entry.confidence_milli > 0) {
-        aggregate_confidence(
-            surviving,
-            at_unix_nanos,
-            StatementKind::from_u8(row.kind),
-            &ConfidenceConfig::standard(),
-        )
-    } else {
-        old_confidence
-    };
+    row.confidence = score_evidence(
+        row,
+        surviving,
+        prior_evidence,
+        old_confidence,
+        at_unix_nanos,
+    );
     EvidenceRemovalEffects {
         scope: row.scope(),
         predicate_id: row.predicate_id,
@@ -118,7 +152,8 @@ pub fn rescore_after_evidence_removal(
 }
 
 /// Remove every citation of one memory, preserving all other evidence entries.
-/// An uncited memory leaves the statement and its overflow row unchanged.
+/// Return the pre-removal evidence, or None if the memory was uncited and
+/// the statement and its overflow row were unchanged.
 /// Orphaned overflow rows are released. The caller must persist the rescored row
 /// before finishing any tombstone, and remove the memory's evidence-index entry
 /// in the same transaction.
@@ -126,15 +161,18 @@ pub fn remove_evidence_memory(
     wtxn: &WriteTransaction,
     statement: &mut StatementMetadata,
     memory_id: MemoryId,
-) -> Result<bool, StatementOpError> {
+) -> Result<Option<Vec<EvidenceEntry>>, StatementOpError> {
     let prior_overflow = statement.evidence_overflow_id_bytes;
     let scope = statement.scope();
-    let mut entries = read_statement_evidence_entries_w(wtxn, statement)?;
-    let prior_len = entries.len();
-    entries.retain(|entry| entry.memory_id != memory_id);
-    if entries.len() == prior_len {
-        return Ok(false);
+    let prior = read_statement_evidence_entries_w(wtxn, statement)?;
+    if !prior.iter().any(|entry| entry.memory_id == memory_id) {
+        return Ok(None);
     }
+    let entries = prior
+        .iter()
+        .copied()
+        .filter(|entry| entry.memory_id != memory_id)
+        .collect();
 
     let reference = pack_evidence_entries(wtxn, scope, entries, statement.extracted_at_unix_nanos)?;
     match reference {
@@ -154,18 +192,18 @@ pub fn remove_evidence_memory(
             &EvidenceRef::Overflow(EvidenceOverflowId::from(bytes)),
         )?;
     }
-    Ok(true)
+    Ok(Some(prior))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rescore_after_evidence_removal;
+    use super::rescore_after_removal;
     use crate::tables::scope::RowScope;
     use crate::tables::statement::metadata_from_statement;
     use brain_core::{
-        EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, Polarity, PredicateId, SourceGroup,
-        Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
-        TrustTier, WriterChannel,
+        aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+        Polarity, PredicateId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
+        StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
     use proptest::prelude::*;
 
@@ -210,11 +248,49 @@ mod tests {
                     )
                 })
                 .collect();
-            let effects = rescore_after_evidence_removal(&mut row, &entries, 2_000_000);
+            let effects = rescore_after_removal(&mut row, &entries, &entries, 2_000_000);
             prop_assert_eq!(effects.will_tombstone(), entries.is_empty());
             if entries.is_empty() {
                 prop_assert_eq!(row.confidence, 0.0);
             }
+        }
+
+        #[test]
+        fn metadata_free_survivors_freeze_the_prior_aggregate_independent_of_stored_confidence(
+            stored in 0.0f32..=1.0,
+            confidence_milli in 1u16..=1000,
+            at in 1_000_000_000u64..=u64::MAX,
+        ) {
+            let wire = EvidenceEntry::from_parts(
+                MemoryId::from_raw(10),
+                SourceGroup::from_group_id(1),
+                0.0,
+                0,
+                ExtractorId::from(0),
+            );
+            let extractor = EvidenceEntry {
+                memory_id: MemoryId::from_raw(11),
+                confidence_milli,
+                extractor_id: ExtractorId::from(1),
+                ..wire
+            };
+            let prior = [wire, extractor];
+            let expected = aggregate_confidence(
+                &prior,
+                at,
+                StatementKind::Fact,
+                &ConfidenceConfig::standard(),
+            );
+            let mut row = claim(stored);
+            let effects = rescore_after_removal(&mut row, &[wire], &prior, at);
+            prop_assert!(!effects.will_tombstone());
+            prop_assert_eq!(row.confidence, expected);
+
+            let mut row = claim(stored);
+            let other_wire = EvidenceEntry { confidence_milli: 0, ..extractor };
+            let effects = rescore_after_removal(&mut row, &[wire], &[wire, other_wire], at);
+            prop_assert!(!effects.will_tombstone());
+            prop_assert_eq!(row.confidence, stored);
         }
     }
 }
