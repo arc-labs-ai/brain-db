@@ -28,6 +28,7 @@ mod space_access;
 mod space_store_budget;
 pub mod stance;
 mod statement_vector_codec;
+mod vector_access_costs;
 pub mod writer;
 
 pub use context::{
@@ -56,8 +57,8 @@ pub use resident_space_records::{
     ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallReadPolicy, RecalledWalk,
     RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot,
     ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, ResidentSpaceWrite, StampedEncode, WalkCompletion, WalkDepth, WalkPath,
-    WalkReport, WalkStop, WeighingAccount,
+    ResidentSpaceUse, ResidentSpaceWrite, StampedEncode, VectorLaneOutcome, WalkCompletion,
+    WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBudget, AnnBuildStep, AnnGraph,
@@ -90,6 +91,7 @@ pub use statement_vector_codec::{
     quantize, reduce, score as statement_vector_score, QuantizedVector, ReducedVector,
     StatementVectorWidth, StatementVectorWidthError,
 };
+pub use vector_access_costs::VectorAccessCosts;
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,
     WriterHandle,

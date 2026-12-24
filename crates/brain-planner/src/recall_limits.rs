@@ -1,6 +1,5 @@
 use crate::query::VECTOR_CANDIDATES;
 
-pub const SCAN_ROWS: u64 = 4096;
 pub const LEXICAL_CANDIDATES: u64 = 65_536;
 /// Maximum number of memories requested by one recall.
 pub const MAX_RECALL_RESULTS: u32 = 1000;
@@ -177,6 +176,10 @@ fn redistribute(initial: [u64; 3], demand: [u64; 3], total: u64) -> [u64; 3] {
     allowed
 }
 
+/// Posting probes one structured recall's reverse lane may spend; it materializes a quarter
+/// as many candidates, and those come out of the lexical lane's fusion depth.
+pub const REVERSE_PROBES: u64 = 4096;
+
 /// Independent reserve for posting probes and candidate materialization.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReverseWorkBudget {
@@ -188,8 +191,8 @@ impl ReverseWorkBudget {
     #[must_use]
     pub const fn reserve() -> Self {
         Self {
-            probes: SCAN_ROWS,
-            candidates: SCAN_ROWS / 4,
+            probes: REVERSE_PROBES,
+            candidates: REVERSE_PROBES / 4,
         }
     }
 

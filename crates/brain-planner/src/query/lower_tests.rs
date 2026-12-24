@@ -686,19 +686,20 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
             ),
         ] {
             for claim in [None, Some(&claim)] {
-                let unplanned = lowered_past_any_cost(
+                let unplanned = planned(
                     &bound,
                     &logical,
                     claim,
                     observed(rows, rows, LexicalState::Ready),
-                );
+                )
+                .unwrap();
                 assert_eq!(
                     vector_leaf(unplanned.pipeline().unwrap()),
                     (VectorAccess::unplanned(), Estimate::Exact(rows))
                 );
                 let with_access =
                     observed(rows, rows, LexicalState::Ready).with_vector_access(stats);
-                let chosen = lowered_past_any_cost(&bound, &logical, claim, with_access);
+                let chosen = planned(&bound, &logical, claim, with_access).unwrap();
                 assert_eq!(
                     vector_leaf(chosen.pipeline().unwrap()),
                     (
@@ -721,23 +722,6 @@ fn a_vector_lane_without_known_rows_is_unplanned() {
     );
 }
 
-/// Lowers under a cost budget no estimate exceeds, so only lowering itself can refuse.
-fn lowered_past_any_cost(
-    bound: &BoundQuery,
-    logical: &LogicalPlan,
-    claim: Option<&ClaimLookup>,
-    stats: SpaceStats,
-) -> ExactRecallPlan {
-    let config = PlannerConfig {
-        cost_budget_ms: f32::INFINITY,
-        ..PlannerConfig::default()
-    };
-    let context = SpacePlanContext::new(&config, stats, recall_envelope());
-    PhysicalPlan::lower_exact_recall_planned(bound, logical, claim, &context)
-        .unwrap()
-        .into_plan()
-}
-
 fn vector_leaf(plan: &PhysicalPlan) -> (VectorAccess, Estimate) {
     let vectors: Vec<_> = leaf_estimates(plan)
         .into_iter()
@@ -755,7 +739,7 @@ fn vector_leaf(plan: &PhysicalPlan) -> (VectorAccess, Estimate) {
 #[test]
 fn planned_scan_leaves_carry_exact_estimates() {
     let bound = bound(3, Some(384));
-    for (rows, vector_rows) in [(0, 0), (10, 7), (4_105, 4_096)] {
+    for (rows, vector_rows) in [(0, 0), (10, 7), (1_000_009, 1_000_000)] {
         let plan = planned(
             &bound,
             &recall(&bound, true),
@@ -898,7 +882,7 @@ fn planned_lowering_stores_the_admitted_estimate() {
 #[test]
 fn planned_lowering_refuses_plans_over_the_cost_budget() {
     let bound = bound(3, Some(384));
-    let stats = observed(4_096, 4_096, LexicalState::Ready);
+    let stats = observed(1_000_000, 1_000_000, LexicalState::Ready);
     let admitted_config = PlannerConfig::default();
     let admitted = SpacePlanContext::new(&admitted_config, stats, recall_envelope());
     let estimate =

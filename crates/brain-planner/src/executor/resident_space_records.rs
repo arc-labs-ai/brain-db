@@ -6,8 +6,8 @@ mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
-    HitRowSource, PathEdge, RecallEvidence, RecallLaneMetrics, RecalledWalk, WalkCompletion,
-    WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    HitRowSource, PathEdge, RecallEvidence, RecallLaneMetrics, RecalledWalk, VectorLaneOutcome,
+    WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
@@ -87,7 +87,9 @@ use brain_storage::{
 use parking_lot::Mutex;
 use redb::{ReadableTable, ReadableTableMetadata};
 
-use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
+use crate::query::{
+    LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorAccessStats, VectorResidency,
+};
 use crate::recall_limits::ReverseWorkBudget;
 
 use self::exact_recall::RecallTxnOverlay;
@@ -672,6 +674,20 @@ impl RecordsPhaseSnapshot<'_> {
             &redb::ReadTransaction,
         ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
     ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        self.recall_stats(cue_postings, 0, None)
+    }
+
+    /// [`Self::stats_with`] for a recall that also reads `pending_rows` rows of its
+    /// transaction's own encodes, and that plans its memory-vector lane from `vector_access`
+    /// when the caller pinned the space's vector access.
+    fn recall_stats(
+        &self,
+        cue_postings: impl FnOnce(
+            &redb::ReadTransaction,
+        ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
+        pending_rows: u64,
+        vector_access: Option<VectorAccessStats>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         let frontier = self.frontier()?;
         let edges = table_len(self.txn.open_table(EDGES_TABLE))?;
         let claims = table_len(brain_metadata::space_stats::statement_snapshot(self.txn))?;
@@ -680,7 +696,7 @@ impl RecordsPhaseSnapshot<'_> {
             Err(LexicalPostingsError::KeyAbsent) => LexicalState::Absent,
             Err(error) => return Err(error.into()),
         };
-        let rows = frontier.memory_rows();
+        let rows = frontier.memory_rows().saturating_add(pending_rows);
         let mut counts = SpaceCounts::new(rows, rows, edges, claims)?;
         if lexical == LexicalState::Ready {
             if let Some(postings) = cue_postings(self.txn)? {
@@ -688,13 +704,11 @@ impl RecordsPhaseSnapshot<'_> {
             }
         }
         let applied_lsn = Lsn(frontier.applied_lsn());
-        Ok(SpaceStats::observed(
-            counts,
-            lexical,
-            VectorResidency::OnDisk,
-            applied_lsn,
-            0,
-        )?)
+        let stats = SpaceStats::observed(counts, lexical, VectorResidency::OnDisk, applied_lsn, 0)?;
+        Ok(match vector_access {
+            Some(access) => stats.with_vector_access(access),
+            None => stats,
+        })
     }
 
     #[cfg(test)]
