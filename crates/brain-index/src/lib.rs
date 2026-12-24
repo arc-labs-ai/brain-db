@@ -66,7 +66,9 @@ pub use hype_hnsw::{
 };
 pub use idmap::{IdMap, IdMapError};
 pub use ivf::{
-    lists_for, squared_distance, Centroids, Insertion, IvfError, IvfLists, ListId, Move, Split,
+    lists_for,
+    maintain::{Band, Boundary, ListSummary, Recentred, SplitPlan},
+    squared_distance, Centroids, IvfError, ListId, Move,
 };
 pub use lexical_cipher::{
     LexicalCipher, LexicalCipherError, LexicalFileBinding, LexicalFileRecord,
