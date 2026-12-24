@@ -1130,9 +1130,15 @@ impl SpaceRecovery {
                 return Err(scope("WAL space placement differs from its pending repair"));
             }
         }
+        let generation = identity.generation();
         let pin = selected
             .pin()
-            .map_err(scope)?
+            .map_err(|error| {
+                scope(format!(
+                    "space replay at lsn {} could not pin generation {generation}: {error}",
+                    lsn.raw()
+                ))
+            })?
             .with_statement_maintainers(control.statement_maintainers())
             .with_forget_grace(stores.shared().forget_grace())
             .with_history_retention(stores.shared().history_retention());
@@ -1142,7 +1148,12 @@ impl SpaceRecovery {
             self.cache_bytes,
             stores.shared().checkpoint_durability().clone(),
         )
-        .map_err(unavailable)?;
+        .map_err(|error| {
+            unavailable(format!(
+                "space replay at lsn {} could not open generation {generation}: {error}",
+                lsn.raw()
+            ))
+        })?;
         if repaired {
             self.records_repairs.borrow_mut().insert(identity);
         }

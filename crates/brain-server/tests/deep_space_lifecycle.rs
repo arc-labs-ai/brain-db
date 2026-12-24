@@ -1200,7 +1200,6 @@ mod sessions {
     /// a deleted generation, replayed on the next boot, must not provision a
     /// session in the space that now holds the name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "bug: a restart after delete, recreate and a successor write refuses to boot: Recovery SinkError ScopeMismatch(\"generation member is missing\")"]
     async fn a_restart_replays_no_session_of_a_deleted_space_into_its_successor() {
         let data_dir = tempfile::tempdir().expect("isolated data directory");
         let server = boot(data_dir.path()).await;

@@ -733,16 +733,16 @@ impl RemovedGeneration {
     }
 }
 
-/// Removes a retired generation's final and staged roots, then the space
-/// directories they leave empty, and fsyncs every parent whose entries can
-/// have changed. Call only after the generation's root key is destroyed and
-/// while the space's retirement excludes a re-create of the same space.
+/// Removes a retired generation's final and staged roots after its root key
+/// is destroyed, and fsyncs every parent whose entries can have changed.
+/// Both generation parents and the space directory stay in place while either
+/// parent contains an entry.
 ///
 /// An absent entry is already removed, so a rerun after an interruption
 /// completes the removal and repeats the parent fsyncs. A symlinked or
 /// non-directory root or ancestor is refused before anything is removed.
-/// Other entries in the space directory, such as another generation, keep
-/// that directory in place. Entries inside a root are unlinked, never followed.
+/// Other entries in the space directory keep that directory in place.
+/// Entries inside a root are unlinked, never followed.
 pub fn remove_retired_generation(paths: &SpaceGenerationPaths) -> io::Result<RemovedGeneration> {
     remove_generation(paths).map_err(|error| match error {
         GenerationIoError::Io(error) => error,
@@ -805,13 +805,26 @@ fn remove_generation(paths: &SpaceGenerationPaths) -> Result<RemovedGeneration, 
         }
         parent.sync()?;
     }
-    for (parent_name, parent, _, _) in &locations {
-        if parent.is_some() {
-            remove_if_empty(&space, parent_name)?;
+    let mut parents_empty = true;
+    for (_, parent, _, _) in &locations {
+        if let Some(parent) = parent {
+            if fs::read_dir(parent.anchor())?.next().transpose()?.is_some() {
+                parents_empty = false;
+                break;
+            }
+        }
+    }
+    if parents_empty {
+        for (parent_name, parent, _, _) in &locations {
+            if parent.is_some() {
+                remove_if_empty(&space, parent_name)?;
+            }
         }
     }
     space.sync()?;
-    remove_if_empty(&spaces, member_name(space_path)?)?;
+    if parents_empty {
+        remove_if_empty(&spaces, member_name(space_path)?)?;
+    }
     spaces.sync()?;
     Ok(removed)
 }
@@ -1296,7 +1309,7 @@ mod tests {
         let removed = remove_retired_generation(&retired).unwrap();
         assert_eq!(removed.files(), 4);
         assert!(!retired.root().exists());
-        assert!(!retired.staged_root().parent().unwrap().exists());
+        assert!(retired.staged_root().parent().unwrap().is_dir());
         assert_eq!(tree(sibling.root()), sibling_before);
         assert_eq!(tree(other_namespace.namespace_root()), namespace_before);
         assert_eq!(
@@ -1309,6 +1322,53 @@ mod tests {
             fs::read(space.join("unrelated")).unwrap(),
             b"unrelated contents"
         );
+    }
+
+    #[test]
+    fn retirement_replay_preserves_the_published_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = paths(dir.path(), 1, 3);
+        let successor = paths(dir.path(), 1, 4);
+        published(&retired);
+        remove_retired_generation(&retired).unwrap();
+        let expected = staged(&successor);
+        publish_space_generation(&successor, expected).unwrap();
+
+        remove_retired_generation(&retired).unwrap();
+
+        let pin = PinnedSpaceGeneration::open_published(&successor, expected).unwrap();
+        assert_eq!(pin.identity(), successor.identity());
+        assert!(successor.staged_root().parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn retirement_of_the_last_generation_removes_the_space_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = paths(dir.path(), 1, 3);
+        published(&retired);
+        let space = retired.root().parent().unwrap().parent().unwrap();
+
+        remove_retired_generation(&retired).unwrap();
+
+        assert!(!space.exists());
+    }
+
+    #[test]
+    fn retirement_preserves_the_staged_successor_until_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = paths(dir.path(), 1, 3);
+        let successor = paths(dir.path(), 1, 4);
+        published(&retired);
+        let expected = staged(&successor);
+
+        remove_retired_generation(&retired).unwrap();
+
+        let GenerationPublication::Published(pin) =
+            publish_space_generation(&successor, expected).unwrap()
+        else {
+            panic!("the staged successor must publish");
+        };
+        assert_eq!(pin.file_identity(), expected);
     }
 
     #[test]
