@@ -12,6 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ use brain_core::SpaceId;
 use crate::frames::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use crate::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
 use crate::layout::SpacePaths;
+use crate::page_source::Extent;
 
 /// Bytes of framing before a chunk's sealed bytes: its nonce and its length
 /// prefix, the framing a vector segment uses.
@@ -48,10 +50,6 @@ pub enum ChunkError {
     },
     #[error("chunk segment {expected} carries the header of segment {found}")]
     ForeignSequence { expected: u64, found: u64 },
-    #[error("chunk segment {segment} framing at {offset} runs past byte {end}")]
-    FramingTruncated { segment: u64, offset: u64, end: u64 },
-    #[error("chunk at segment {segment} offset {offset} is not a chunk boundary")]
-    NotChunkBoundary { segment: u64, offset: u64 },
     #[error("chunk at segment {segment} offset {offset} has {found} sealed bytes; its pointer names {expected}")]
     LengthMismatch {
         segment: u64,
@@ -84,6 +82,10 @@ pub enum ChunkError {
 }
 
 /// Where one chunk is and what its framed bytes hash to.
+///
+/// The sealed manifest directory owns each chunk's key domain (the subject
+/// or space whose key sealed it) and, for a level-0 chunk, its in-chunk list
+/// index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkPointer {
     segment: u64,
@@ -118,6 +120,17 @@ impl ChunkPointer {
         CHUNK_FRAMING_BYTES as u64 + self.sealed_len as u64
     }
 
+    /// The bytes one [`PageSource::read_batch`](crate::page_source::PageSource::read_batch)
+    /// extent returns for this chunk. Pass the returned bytes to [`Self::accept`].
+    pub fn extent(self) -> Result<Extent, ChunkError> {
+        let overflow = || ChunkError::OffsetOverflow {
+            segment: self.segment,
+        };
+        let framed = usize::try_from(self.framed_len()).map_err(|_| overflow())?;
+        let len = NonZeroUsize::new(framed).expect("chunk framing is nonempty");
+        Extent::new(self.offset, len).map_err(|_| overflow())
+    }
+
     /// The first byte past the chunk, or `None` when it is not addressable.
     #[must_use]
     pub const fn end(self) -> Option<u64> {
@@ -137,8 +150,8 @@ impl ChunkPointer {
 
     /// Read a pointer back from a manifest's chunk table.
     ///
-    /// Any bit pattern is a pointer; whether it names a published chunk is
-    /// decided when the manifest is opened against its segments.
+    /// Segment bounds are checked when the manifest opens. A chunk's bytes
+    /// are checked by [`Self::accept`] when read.
     #[must_use]
     pub fn from_bytes(raw: &[u8; CHUNK_POINTER_BYTES]) -> Self {
         let u64_at = |at: usize| {
@@ -363,18 +376,13 @@ pub fn open_segment(
     Ok(file)
 }
 
-/// Check that every pointer of one segment names a whole chunk of its framing.
-///
-/// `pointers` are this segment's pointers sorted by offset. The framing is
-/// walked from the header to the end of the last pointer; every pointer must
-/// start a chunk and carry that chunk's sealed length. Bytes past the last
-/// pointer are not read. Returns that end, the segment's published length.
-pub fn validate_published(
-    file: &File,
+/// Return the highest published end in a segment, including its header.
+/// Refuse any pointer whose end overflows or exceeds the segment's length.
+pub fn published_end(
     sequence: u64,
     pointers: &[ChunkPointer],
+    length: u64,
 ) -> Result<u64, ChunkError> {
-    let length = file.metadata()?.len();
     let mut published = SEGMENT_HEADER_BYTES as u64;
     for pointer in pointers {
         let end = pointer
@@ -388,49 +396,6 @@ pub fn validate_published(
             offset: published,
             length,
         });
-    }
-    let mut offset = SEGMENT_HEADER_BYTES as u64;
-    let mut pending = pointers.iter().peekable();
-    while let Some(pointer) = pending.peek() {
-        let mut framing = [0; CHUNK_FRAMING_BYTES];
-        let framing_end = offset
-            .checked_add(CHUNK_FRAMING_BYTES as u64)
-            .filter(|end| *end <= published)
-            .ok_or(ChunkError::FramingTruncated {
-                segment: sequence,
-                offset,
-                end: published,
-            })?;
-        file.read_exact_at(&mut framing, offset)?;
-        let mut length_prefix = [0; FRAME_LEN_BYTES];
-        length_prefix.copy_from_slice(&framing[FRAME_NONCE_BYTES..]);
-        let sealed_len = u32::from_le_bytes(length_prefix);
-        let next = framing_end
-            .checked_add(u64::from(sealed_len))
-            .filter(|end| *end <= published)
-            .ok_or(ChunkError::FramingTruncated {
-                segment: sequence,
-                offset,
-                end: published,
-            })?;
-        if pointer.offset < offset {
-            return Err(ChunkError::NotChunkBoundary {
-                segment: sequence,
-                offset: pointer.offset,
-            });
-        }
-        if pointer.offset == offset {
-            if pointer.sealed_len != sealed_len {
-                return Err(ChunkError::LengthMismatch {
-                    segment: sequence,
-                    offset,
-                    expected: pointer.sealed_len,
-                    found: sealed_len,
-                });
-            }
-            pending.next();
-        }
-        offset = next;
     }
     Ok(published)
 }
@@ -454,12 +419,10 @@ pub fn read_chunk<'b>(
     pointer: ChunkPointer,
     buffer: &'b mut Vec<u8>,
 ) -> Result<SealedChunk<'b>, ChunkError> {
-    let framed = usize::try_from(pointer.framed_len()).map_err(|_| ChunkError::OffsetOverflow {
-        segment: pointer.segment,
-    })?;
+    let extent = pointer.extent()?;
     buffer.clear();
-    buffer.resize(framed, 0);
-    match file.read_exact_at(buffer, pointer.offset) {
+    buffer.resize(extent.len().get(), 0);
+    match file.read_exact_at(buffer, extent.offset()) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
             return Err(ChunkError::OutsideSegment {
@@ -489,5 +452,29 @@ mod tests {
         };
         assert_eq!(ChunkPointer::from_bytes(&pointer.to_bytes()), pointer);
         assert_eq!(pointer.framed_len(), CHUNK_FRAMING_BYTES as u64 + 300);
+    }
+
+    #[test]
+    fn a_published_end_past_the_segment_is_refused() {
+        let pointer = ChunkPointer {
+            segment: 7,
+            offset: SEGMENT_HEADER_BYTES as u64,
+            sealed_len: 1,
+            crc32c: 0,
+        };
+        let end = pointer.end().unwrap();
+        assert_eq!(
+            published_end(pointer.segment(), &[pointer], end).unwrap(),
+            end
+        );
+        let length = end - 1;
+        assert!(matches!(
+            published_end(pointer.segment(), &[pointer], length),
+            Err(ChunkError::OutsideSegment {
+                segment: 7,
+                offset,
+                length: found,
+            }) if offset == end && found == length
+        ));
     }
 }

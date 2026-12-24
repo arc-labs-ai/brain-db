@@ -13,11 +13,11 @@
 //! chunk segment the manifest names before the manifest is written.
 //!
 //! **Only published bytes are read.** Opening validates the newest manifest's
-//! checksum and binding, checks every chunk pointer against its segment's
-//! framing, cuts every segment back to its last published chunk, and removes
-//! segments no manifest names. Each chunk read is checked against the CRC32C
-//! its pointer carries. Opening is idempotent: a second open finds nothing to
-//! repair.
+//! checksum and binding, checks that each pointer's extent ends inside its
+//! segment, cuts every segment back to its last published chunk, and removes
+//! unnamed segments. Opening reads segment headers and leaves chunk bytes
+//! unread. Each chunk read is checked against the CRC32C its pointer carries.
+//! Opening is idempotent: a second open finds nothing to repair.
 //!
 //! **An index answers only for the generation it was built from.** The
 //! manifest binds namespace, space, generation, the records file identity and
@@ -33,7 +33,7 @@
 mod chunks;
 mod manifest;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -98,7 +98,7 @@ pub struct VectorIndexStore {
     paths: SpacePaths,
     binding: IndexBinding,
     manifest: Option<Manifest>,
-    segments: BTreeMap<u64, File>,
+    segments: HashMap<u64, File>,
     next_segment: u64,
 }
 
@@ -111,10 +111,10 @@ impl VectorIndexStore {
     /// synced before success. An index with no manifest opens empty.
     ///
     /// # Errors
-    /// A newest manifest that is damaged or bound elsewhere, a pointer that
-    /// does not name a chunk of its segment, a missing or foreign segment, or a
-    /// name the index never writes. The caller then discards the index and
-    /// rebuilds it.
+    /// A newest manifest that is damaged or bound elsewhere, a pointer whose
+    /// extent ends past its segment, a missing or foreign segment, or a name
+    /// the index never writes. The caller then discards the index and rebuilds
+    /// it.
     pub fn open(paths: SpacePaths, binding: IndexBinding) -> Result<Self, VectorIndexError> {
         create_dir_durable(&paths.memory_ivf_chunks())?;
         let mut manifests = Vec::new();
@@ -144,7 +144,7 @@ impl VectorIndexStore {
 
         let published = manifest.as_ref().map(by_segment).unwrap_or_default();
         let space = binding.identity().space();
-        let mut segments = BTreeMap::new();
+        let mut segments = HashMap::new();
         let mut next_segment = 0_u64;
         for entry in fs::read_dir(paths.memory_ivf_chunks())? {
             let entry = entry?;
@@ -158,7 +158,7 @@ impl VectorIndexStore {
             );
             if let Some(pointers) = published.get(&sequence) {
                 let file = chunks::open_segment(&paths, space, sequence, true)?;
-                let end = chunks::validate_published(&file, sequence, pointers)?;
+                let end = chunks::published_end(sequence, pointers, file.metadata()?.len())?;
                 chunks::truncate_to(&file, end)?;
                 segments.insert(sequence, file);
             } else {
@@ -225,14 +225,15 @@ impl VectorIndexStore {
 
     /// Publish `manifest` atomically, replacing the published one.
     ///
-    /// Every segment the manifest names is validated against its pointers and
-    /// synced first. On success the new manifest is the only one published.
+    /// Every named segment's header and published length are checked and the
+    /// segment is synced first. On success the new manifest is the only one
+    /// published.
     ///
     /// # Errors
     /// A manifest bound elsewhere, one whose sequence does not follow the
-    /// published one, a pointer that names no chunk, or an I/O failure. After a
-    /// failure the published manifest is the previous one or the new one; the
-    /// next [`Self::open`] says which.
+    /// published one, a pointer whose extent ends past its segment, or an I/O
+    /// failure. After a failure the published manifest is the previous one or
+    /// the new one; the next [`Self::open`] says which.
     pub fn publish(&mut self, manifest: Manifest) -> Result<(), VectorIndexError> {
         self.publish_with(manifest, |_| Ok(()))
     }
@@ -255,7 +256,7 @@ impl VectorIndexStore {
             }
         }
         let space = self.binding.identity().space();
-        let mut segments = BTreeMap::new();
+        let mut segments = HashMap::new();
         for (segment, pointers) in by_segment(&manifest) {
             let file = match chunks::open_segment(&self.paths, space, segment, false) {
                 Err(ChunkError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -263,7 +264,7 @@ impl VectorIndexStore {
                 }
                 opened => opened?,
             };
-            chunks::validate_published(&file, segment, &pointers)?;
+            chunks::published_end(segment, &pointers, file.metadata()?.len())?;
             file.sync_all()?;
             segments.insert(segment, file);
         }
@@ -304,26 +305,26 @@ impl VectorIndexStore {
         Ok(())
     }
 
-    /// Read one published chunk into `buffer` and check it against its pointer.
+    /// The path of a segment named by the published manifest, for the shard
+    /// reader to open as a [`PageFile`](crate::page_source::PageFile).
     ///
-    /// The buffer is reused across reads, so a probe allocates once per lane.
+    /// Recall reads chunks only through [`ChunkPointer::extent`], a page
+    /// source and [`ChunkPointer::accept`].
     ///
     /// # Errors
-    /// A pointer into a segment the published manifest does not name, a chunk
-    /// past its segment's end, or framed bytes that fail the pointer's CRC32C
-    /// or carry another length.
-    pub fn read_chunk<'b>(
-        &self,
-        pointer: ChunkPointer,
-        buffer: &'b mut Vec<u8>,
-    ) -> Result<SealedChunk<'b>, VectorIndexError> {
-        let file =
-            self.segments
-                .get(&pointer.segment())
-                .ok_or(VectorIndexError::UnpublishedSegment {
-                    segment: pointer.segment(),
-                })?;
-        Ok(chunks::read_chunk(file, pointer, buffer)?)
+    /// [`VectorIndexError::UnpublishedSegment`] if the manifest does not name
+    /// the segment.
+    pub fn segment_path(&self, segment: u64) -> Result<PathBuf, VectorIndexError> {
+        if !self.segments.contains_key(&segment) {
+            return Err(VectorIndexError::UnpublishedSegment { segment });
+        }
+        Ok(self.paths.memory_ivf_chunk_segment(segment))
+    }
+
+    /// The build seat's sequential input for compaction and rebuild.
+    #[must_use]
+    pub fn compaction_input(&self) -> CompactionInput<'_> {
+        CompactionInput { store: self }
     }
 
     /// Remove a chunk segment the published manifest no longer names.
@@ -341,14 +342,35 @@ impl VectorIndexStore {
     }
 }
 
-/// A manifest's pointers grouped by segment, each group sorted by offset.
-fn by_segment(manifest: &Manifest) -> BTreeMap<u64, Vec<ChunkPointer>> {
-    let mut groups: BTreeMap<u64, Vec<ChunkPointer>> = BTreeMap::new();
+/// The build seat's sequential input for compaction and rebuild. Recall reads
+/// chunks through [`ChunkPointer::extent`] and a page source.
+pub struct CompactionInput<'s> {
+    store: &'s VectorIndexStore,
+}
+
+impl CompactionInput<'_> {
+    /// Read a chunk with a blocking pread into the reusable `buffer` and check
+    /// it against its pointer. For compaction and rebuild only.
+    pub fn read_chunk<'b>(
+        &self,
+        pointer: ChunkPointer,
+        buffer: &'b mut Vec<u8>,
+    ) -> Result<SealedChunk<'b>, VectorIndexError> {
+        let segment = pointer.segment();
+        let file = self
+            .store
+            .segments
+            .get(&segment)
+            .ok_or(VectorIndexError::UnpublishedSegment { segment })?;
+        Ok(chunks::read_chunk(file, pointer, buffer)?)
+    }
+}
+
+/// A manifest's pointers grouped by segment.
+fn by_segment(manifest: &Manifest) -> HashMap<u64, Vec<ChunkPointer>> {
+    let mut groups: HashMap<u64, Vec<ChunkPointer>> = HashMap::new();
     for pointer in manifest.chunks() {
         groups.entry(pointer.segment()).or_default().push(*pointer);
-    }
-    for pointers in groups.values_mut() {
-        pointers.sort_unstable_by_key(|pointer| pointer.offset());
     }
     groups
 }
@@ -404,10 +426,12 @@ fn create_dir_durable(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frames::FRAME_NONCE_BYTES;
+    use crate::frames::{FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
     use crate::namespace_catalog::NamespaceUuid;
     use crate::{GenerationFileIdentity, SpaceIdentity};
     use proptest::prelude::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::FileExt;
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -450,6 +474,7 @@ mod tests {
     fn sealed_of(store: &VectorIndexStore, pointer: ChunkPointer) -> Vec<u8> {
         let mut buffer = Vec::new();
         store
+            .compaction_input()
             .read_chunk(pointer, &mut buffer)
             .unwrap()
             .sealed()
@@ -528,7 +553,10 @@ mod tests {
         assert!(!orphan_path.exists());
         assert_eq!(sealed_of(&reopened, published), b"published");
         let mut buffer = Vec::new();
-        assert!(reopened.read_chunk(unpublished, &mut buffer).is_err());
+        assert!(reopened
+            .compaction_input()
+            .read_chunk(unpublished, &mut buffer)
+            .is_err());
         drop(reopened);
 
         // Recovery is idempotent: a second open changes nothing.
@@ -538,6 +566,94 @@ mod tests {
             published.end().unwrap()
         );
         assert_eq!(sealed_of(&again, published), b"published");
+    }
+
+    #[test]
+    fn opening_an_index_reads_no_chunk_it_does_not_serve() {
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let mut writer = store.chunk_writer().unwrap();
+        let payloads = [b"first", b"other", b"third"];
+        let [first, middle, last] =
+            payloads.map(|sealed| writer.append(&[1; FRAME_NONCE_BYTES], sealed).unwrap());
+        store
+            .publish(manifest(
+                1,
+                fixture.binding,
+                vec![first, middle, last],
+                b"p",
+            ))
+            .unwrap();
+        let path = store.segment_path(middle.segment()).unwrap();
+        drop((store, writer));
+
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all_at(
+            &[u8::MAX; FRAME_LEN_BYTES + 1],
+            middle.offset() + FRAME_NONCE_BYTES as u64,
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+
+        let reopened = fixture.open();
+        assert_eq!(sealed_of(&reopened, first), payloads[0]);
+        assert_eq!(sealed_of(&reopened, last), payloads[2]);
+        let mut buffer = Vec::new();
+        assert!(matches!(
+            reopened.compaction_input().read_chunk(middle, &mut buffer),
+            Err(VectorIndexError::Chunk(ChunkError::Checksum { segment, offset }))
+                if segment == middle.segment() && offset == middle.offset()
+        ));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_chunk_read_through_its_extent_is_checked_against_its_pointer() {
+        use crate::page_source::{PageFile, PageSource};
+
+        let fixture = fixture();
+        let mut store = fixture.open();
+        let mut writer = store.chunk_writer().unwrap();
+        let payloads = [b"first", b"other"];
+        let pointers =
+            payloads.map(|sealed| writer.append(&[1; FRAME_NONCE_BYTES], sealed).unwrap());
+        store
+            .publish(manifest(1, fixture.binding, pointers.to_vec(), b"p"))
+            .unwrap();
+        let path = store.segment_path(pointers[0].segment()).unwrap();
+        let unpublished = store.chunk_writer().unwrap().sequence();
+        assert!(matches!(
+            store.segment_path(unpublished),
+            Err(VectorIndexError::UnpublishedSegment { segment }) if segment == unpublished
+        ));
+
+        glommio::LocalExecutorBuilder::default()
+            .name("vector-index-read-test")
+            .spawn(move || async move {
+                let reader = PageFile::open(&path).await.unwrap();
+                let extents = pointers.map(|pointer| pointer.extent().unwrap());
+                let pages = reader.read_batch(&extents).await.unwrap();
+                assert_eq!(pages.len(), pointers.len());
+                for ((pointer, sealed), page) in pointers.into_iter().zip(payloads).zip(&pages) {
+                    assert_eq!(pointer.accept(page).unwrap().sealed(), sealed);
+                }
+
+                let mut damaged = pages[0].to_vec();
+                damaged[CHUNK_FRAMING_BYTES] ^= 1;
+                assert!(matches!(
+                    pointers[0].accept(&damaged),
+                    Err(ChunkError::Checksum { .. })
+                ));
+                assert!(matches!(
+                    pointers[0].accept(&pages[1]),
+                    Err(ChunkError::Checksum { .. })
+                ));
+                drop(pages);
+                reader.close().await.unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// An index answers only for the generation, records file and model it was
@@ -741,11 +857,10 @@ mod tests {
             }
         }
 
-        /// A single damaged byte anywhere in a published chunk is caught:
-        /// either opening refuses the index or reading the chunk refuses it,
-        /// and no damaged chunk is ever handed back.
+        /// A single damaged byte anywhere in a published chunk is caught when
+        /// the chunk is read. The index still opens.
         #[test]
-        fn a_chunk_with_a_corrupt_byte_refuses_to_open(
+        fn a_chunk_with_a_corrupt_byte_is_refused_when_read(
             sealed in prop::collection::vec(any::<u8>(), 1..256),
             at in any::<prop::sample::Index>(),
             flip in 1..=u8::MAX,
@@ -764,10 +879,15 @@ mod tests {
             bytes[position] ^= flip;
             fs::write(&segment, &bytes).unwrap();
 
-            if let Ok(reopened) = VectorIndexStore::open(fixture.paths.clone(), fixture.binding) {
-                let mut buffer = Vec::new();
-                prop_assert!(reopened.read_chunk(pointer, &mut buffer).is_err());
-            }
+            let reopened = fixture.open();
+            let input = reopened.compaction_input();
+            let mut buffer = Vec::new();
+            let refused = input.read_chunk(pointer, &mut buffer);
+            let checksum_refused = matches!(
+                refused,
+                Err(VectorIndexError::Chunk(ChunkError::Checksum { .. }))
+            );
+            prop_assert!(checksum_refused, "a damaged chunk must fail its checksum: {:?}", refused);
         }
 
         /// A single damaged byte anywhere in the published manifest refuses
