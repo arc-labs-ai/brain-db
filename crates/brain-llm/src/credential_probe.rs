@@ -138,7 +138,7 @@ impl CredentialProbeOutcome {
 }
 
 /// Check the requested model against the provider list. Try one completion
-/// when the list is inconclusive or the models route returns 404 or 405.
+/// when the list is inconclusive or the models route returns 400, 404, or 405.
 /// One deadline covers admission and both requests.
 pub async fn probe_chat_credential(
     base: CheckedBaseUrl,
@@ -186,7 +186,7 @@ pub async fn probe_chat_credential(
             }
         } else if !matches!(
             status,
-            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
         ) {
             return Ok(CredentialProbeOutcome::from_status(status));
         }

@@ -1445,6 +1445,45 @@ mod credentials {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn models_bad_request_can_be_followed_by_successful_completion() {
+        setup();
+        let stub = routes(400, 200).await;
+        assert_eq!(probe(&stub, KEY).await, CredentialProbeOutcome::Ok);
+        let sent = stub.seen();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].path, "/v1/chat/completions");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn models_bad_request_leaves_completion_bad_request_to_decide() {
+        setup();
+        let stub = routes(400, 400).await;
+        assert_eq!(probe(&stub, KEY).await, CredentialProbeOutcome::NotFound);
+        let sent = stub.seen();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].path, "/v1/chat/completions");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_models_list_falls_back_to_completion() {
+        setup();
+        let mut list = String::from(r#"{"data":[{"id":"gpt-wanted"}]}"#);
+        list.push_str(&" ".repeat(1024 * 1024 + 1 - list.len()));
+        let stub = stub::serve(move |_, seen| match seen.path.as_str() {
+            "/v1/models" => json(200, &[], &list),
+            _ => json(401, &[], r#"{"error":{"message":"unauthorized"}}"#),
+        })
+        .await;
+        assert_eq!(
+            probe(&stub, KEY).await,
+            CredentialProbeOutcome::Unauthorized
+        );
+        let sent = stub.seen();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].path, "/v1/chat/completions");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_status_maps_to_its_outcome() {
         setup();
         for (models, completion, expected, requests) in [
