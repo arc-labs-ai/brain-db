@@ -1,9 +1,7 @@
 //! Graceful shutdown helpers.
 //!
-//! By the time these helpers run, the Tokio runtime has already
-//! observed the shared `ShutdownSignal` and both the connection
-//! listener and the admin server have exited their accept loops.
-//! What remains is to:
+//! After the native listener closes, its connections drain within the Tokio
+//! runtime while shards are still serving requests. After the runtime exits:
 //!
 //! 1. Drop every `ShardHandle` clone so each shard's
 //!    `flume::Receiver<ShardRequest>` returns `Err` → the shard's
@@ -22,7 +20,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::{debug, error};
+use tracing::{debug, error, info, warn};
+
+use crate::network::connection::gate::ConnectionGate;
 
 use crate::shard::{ShardHandle, ShardJoiner};
 
@@ -31,6 +31,60 @@ use crate::shard::{ShardHandle, ShardJoiner};
 /// arena msync is best-effort. 30s is comfortable for a clean exit
 /// and forgiving on a heavily-loaded shard.
 pub const DEFAULT_SHARD_DRAIN_BUDGET: Duration = Duration::from_secs(30);
+
+/// Process-wide native connection drain counts and elapsed time.
+pub struct ConnectionDrainReport {
+    at_signal: usize,
+    remaining: usize,
+    elapsed_ms: u64,
+}
+
+impl ConnectionDrainReport {
+    pub fn at_signal(&self) -> usize {
+        self.at_signal
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms
+    }
+
+    fn log(&self) {
+        let Self {
+            at_signal,
+            remaining,
+            elapsed_ms,
+        } = *self;
+        if remaining == 0 {
+            info!(at_signal, remaining, elapsed_ms, "connections drained");
+        } else {
+            warn!(
+                at_signal,
+                remaining, elapsed_ms, "connection drain budget exhausted"
+            );
+        }
+    }
+}
+
+/// Waits for admitted connections after the native listener stops accepting.
+pub async fn drain_connections(gate: &ConnectionGate, budget: Duration) -> ConnectionDrainReport {
+    let started = Instant::now();
+    let at_signal = gate.live_total();
+    let remaining = match tokio::time::timeout(budget, gate.drained()).await {
+        Ok(()) => 0,
+        Err(_) => gate.live_total(),
+    };
+    let report = ConnectionDrainReport {
+        at_signal,
+        remaining,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+    report.log();
+    report
+}
 
 /// Drop every `ShardHandle` clone, then `join()` each
 /// `ShardJoiner` with a per-shard timeout. The total wall-clock

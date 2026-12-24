@@ -311,6 +311,84 @@ mod boot {
     use super::*;
 
     #[test]
+    fn a_signalled_server_drains_its_connections_before_its_shards() {
+        use std::io::Write;
+        use std::net::{SocketAddr, TcpStream};
+
+        let deployment = Deployment::new(Some(1));
+        let mut brain = Brain::spawn(&deployment, &[]);
+        let ready = brain
+            .wait_for_message("brain-server ready", READY_BUDGET)
+            .unwrap_or_else(|| panic!("server did not become ready\n{}", brain.transcript()));
+        let address = |field: &str| -> SocketAddr {
+            ready["fields"][field]
+                .as_str()
+                .expect("ready log has a listener address")
+                .parse()
+                .expect("listener socket address")
+        };
+        let _connection = TcpStream::connect_timeout(&address("data_addr"), READY_BUDGET)
+            .expect("connect to data");
+
+        let metrics_addr = address("metrics_addr");
+        let io_budget = Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut metrics = TcpStream::connect_timeout(&metrics_addr, io_budget)
+                .expect("connect to metrics listener");
+            metrics
+                .set_read_timeout(Some(io_budget))
+                .expect("read timeout");
+            metrics
+                .set_write_timeout(Some(io_budget))
+                .expect("write timeout");
+            metrics
+                .write_all(b"GET /metrics HTTP/1.0\r\n\r\n")
+                .expect("request metrics");
+            let mut response = String::new();
+            metrics.read_to_string(&mut response).expect("read metrics");
+            if response
+                .lines()
+                .any(|line| line == "brain_connections_active 1")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native connection was never admitted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let exit = brain.terminate(EXIT_BUDGET).unwrap_or_else(|| {
+            panic!(
+                "server did not stop within {EXIT_BUDGET:?}\n{}",
+                brain.transcript()
+            )
+        });
+        assert_eq!(exit.code(), Some(0), "{}", brain.transcript());
+
+        let drained = brain.messages("connections drained");
+        assert_eq!(drained.len(), 1, "{}", brain.transcript());
+        let fields = &drained[0]["fields"];
+        assert!(fields["at_signal"].is_u64());
+        assert_eq!(fields["remaining"].as_u64(), Some(0));
+        assert!(fields["elapsed_ms"].is_u64());
+
+        let drain_index = brain
+            .seen
+            .iter()
+            .position(|line| json_with_message(line, "connections drained").is_some())
+            .expect("connection drain logged");
+        let stop_index = brain
+            .seen
+            .iter()
+            .position(|line| json_with_message(line, "brain-server stopped").is_some())
+            .expect("server stop logged");
+        assert!(drain_index < stop_index, "{}", brain.transcript());
+    }
+
+    #[test]
     fn one_failing_shard_refuses_the_boot_and_names_it() {
         let deployment = Deployment::new(Some(2));
 

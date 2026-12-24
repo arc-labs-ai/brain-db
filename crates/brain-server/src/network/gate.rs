@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 /// Shared admission state. Cheap to clone — every clone shares one set of
 /// counters, so the gate can be held by the accept loop and read elsewhere.
@@ -36,6 +37,15 @@ struct GateInner {
     total: AtomicUsize,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     rejected: AtomicU64,
+    drained: Notify,
+}
+
+impl GateInner {
+    fn release_global(&self) {
+        if self.total.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
 }
 
 impl ConnectionGate {
@@ -49,6 +59,7 @@ impl ConnectionGate {
                 total: AtomicUsize::new(0),
                 per_ip: Mutex::new(HashMap::new()),
                 rejected: AtomicU64::new(0),
+                drained: Notify::new(),
             }),
         }
     }
@@ -68,7 +79,7 @@ impl ConnectionGate {
             let count = map.entry(ip).or_insert(0);
             if self.inner.max_per_ip != 0 && *count >= self.inner.max_per_ip {
                 drop(map);
-                self.release_global();
+                self.inner.release_global();
                 self.inner.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -103,14 +114,19 @@ impl ConnectionGate {
         }
     }
 
-    fn release_global(&self) {
-        self.inner.total.fetch_sub(1, Ordering::Relaxed);
+    /// Waits until no connections remain. Call after admission has stopped
+    /// to ensure the gate stays drained.
+    pub async fn drained(&self) {
+        loop {
+            let mut wake = std::pin::pin!(self.inner.drained.notified());
+            wake.as_mut().enable();
+            if self.live_total() == 0 {
+                return;
+            }
+            wake.await;
+        }
     }
 
-    // Observability surface for the admission gate. Exercised by the unit tests;
-    // wiring these into the admin `/metrics` exposition (a
-    // `brain_connections_rejected_total` counter + a live-connections gauge) is
-    // the follow-up that consumes them from non-test code.
     /// Count of live admitted connections, process-wide.
     pub fn live_total(&self) -> usize {
         self.inner.total.load(Ordering::Relaxed)
@@ -138,14 +154,16 @@ pub struct AdmissionGuard {
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
-        self.inner.total.fetch_sub(1, Ordering::Relaxed);
-        let mut map = self.inner.per_ip.lock();
-        if let Some(count) = map.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&self.ip);
+        {
+            let mut map = self.inner.per_ip.lock();
+            if let Some(count) = map.get_mut(&self.ip) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&self.ip);
+                }
             }
         }
+        self.inner.release_global();
     }
 }
 

@@ -14,11 +14,61 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use brain_server::bootstrap::shutdown;
+use brain_server::network::connection::gate::ConnectionGate;
 use brain_server::shard;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
-use shutdown::{graceful_shutdown_shards, DEFAULT_SHARD_DRAIN_BUDGET};
+use shutdown::{drain_connections, graceful_shutdown_shards, DEFAULT_SHARD_DRAIN_BUDGET};
+
+#[tokio::test]
+async fn drain_connections_returns_immediately_for_empty_gate() {
+    let gate = ConnectionGate::new(1, 1);
+    let report = tokio::time::timeout(
+        Duration::from_secs(1),
+        drain_connections(&gate, Duration::from_secs(5)),
+    )
+    .await
+    .expect("empty gate drains immediately");
+    assert_eq!(report.at_signal(), 0);
+    assert_eq!(report.remaining(), 0);
+}
+
+#[tokio::test]
+async fn drain_connections_reports_a_guard_held_past_the_budget() {
+    let gate = ConnectionGate::new(1, 1);
+    let _guard = gate.try_admit([127, 0, 0, 1].into()).expect("admit");
+    let report = tokio::time::timeout(
+        Duration::from_secs(1),
+        drain_connections(&gate, Duration::from_millis(200)),
+    )
+    .await
+    .expect("held connection drain returns at the budget");
+    assert_eq!(report.at_signal(), 1);
+    assert_eq!(report.remaining(), 1);
+    assert!(report.elapsed_ms() >= 200);
+}
+
+#[tokio::test]
+async fn drain_connections_wakes_when_the_last_guard_drops() {
+    let gate = ConnectionGate::new(1, 1);
+    let guard = gate.try_admit([127, 0, 0, 1].into()).expect("admit");
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(guard);
+    };
+    let (report, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drain_connections(&gate, Duration::from_secs(5)),
+        ),
+        release,
+    );
+    let report = report.expect("last guard wakes the drain before its budget expires");
+    assert_eq!(report.at_signal(), 1);
+    assert_eq!(report.remaining(), 0);
+    assert!(report.elapsed_ms() >= 100);
+}
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {

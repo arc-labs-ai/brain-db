@@ -1105,6 +1105,7 @@ mod linux_main {
             };
 
             let data_tls = tls.is_some();
+            let connection_budget = limits.shutdown_budget();
             let listener = ConnectionListener::new(
                 cfg.server.listen_addr,
                 tls,
@@ -1122,14 +1123,13 @@ mod linux_main {
                 }
             };
             let data_addr = bound.local_addr();
+            let connection_gate = bound.connection_gate();
             tracing::info!(role = "data", addr = %data_addr, tls = data_tls, "listener bound");
 
-            // Spawn the listener as a JoinHandle so we
-            // can `await` it deterministically, then drain the admin
-            // server with a bounded budget. Both servers observe the
-            // same `ShutdownSignal` clone, so a single SIGINT/SIGTERM
-            // brings them both down.
-            let listener_handle = tokio::spawn(async move { bound.serve().await });
+            // The native accept loop must finish before the connection drain begins.
+            let listener_handle = tokio::spawn(tracing::Instrument::in_current_span(async move {
+                bound.serve().await
+            }));
 
             if !shutdown.is_requested() {
                 progress.enter(BootPhase::Serving);
@@ -1162,21 +1162,19 @@ mod linux_main {
                 }
             };
 
-            // Bounded wait for both HTTP listeners to observe the same
-            // signal and exit. 2s is generous — the accept loop's
-            // shutdown arm resolves immediately.
-            let admin_rc = drain_http_listener(
-                "admin server",
-                admin_handle,
-                std::time::Duration::from_secs(2),
-            )
-            .await;
-            let public_rc = drain_http_listener(
-                "metrics server",
-                public_handle,
-                std::time::Duration::from_secs(2),
-            )
-            .await;
+            let (_connections, admin_rc, public_rc) = tokio::join!(
+                crate::shutdown::drain_connections(&connection_gate, connection_budget),
+                drain_http_listener(
+                    "admin server",
+                    admin_handle,
+                    std::time::Duration::from_secs(2),
+                ),
+                drain_http_listener(
+                    "metrics server",
+                    public_handle,
+                    std::time::Duration::from_secs(2),
+                ),
+            );
 
             let rc = [serve_rc, admin_rc, public_rc]
                 .into_iter()
