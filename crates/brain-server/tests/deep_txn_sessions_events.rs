@@ -44,6 +44,8 @@ mod fixture;
 mod crash;
 #[path = "deep_txn_sessions_events/events.rs"]
 mod events;
+#[path = "deep_txn_sessions_events/forget_obligations.rs"]
+mod forget_obligations;
 #[path = "deep_txn_sessions_events/session.rs"]
 mod session;
 #[path = "deep_txn_sessions_events/txn.rs"]

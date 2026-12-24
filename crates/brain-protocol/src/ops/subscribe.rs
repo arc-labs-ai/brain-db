@@ -257,6 +257,8 @@ pub struct DerivationUsage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LifecycleObligation {
     pub stage: LifecycleStage,
+    /// The item the obligation covers; sixteen zero bytes once that item is a
+    /// hard-forgotten memory.
     #[serde(with = "crate::cbor::byte_array16")]
     pub item: WireUuid,
     pub token: u64,

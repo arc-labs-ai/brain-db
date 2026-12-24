@@ -303,6 +303,22 @@ impl Obligation {
     fn key(self, root: RootKey) -> ObligationKey {
         (root, self.stage as u8, self.item, self.token)
     }
+
+    /// The same obligation with [`MemoryId::NULL`](brain_core::MemoryId::NULL) as its item when
+    /// its item is a hard-forgotten memory; its stage and token are kept.
+    fn redact_erased_memory(
+        self,
+        is_erased: &mut impl FnMut([u8; 16]) -> Result<bool, SettlementError>,
+    ) -> Result<Self, SettlementError> {
+        Ok(if is_erased(self.item)? {
+            Self {
+                item: brain_core::MemoryId::NULL.to_be_bytes(),
+                ..self
+            }
+        } else {
+            self
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -572,6 +588,34 @@ impl WriteEvent {
             {
                 Ok(Self::Redacted { ordinal })
             }
+            Self::Queued(obligation) => Ok(Self::Queued(
+                obligation.redact_erased_memory(&mut is_erased)?,
+            )),
+            Self::Started(obligation) => Ok(Self::Started(
+                obligation.redact_erased_memory(&mut is_erased)?,
+            )),
+            Self::Retrying(obligation) => Ok(Self::Retrying(
+                obligation.redact_erased_memory(&mut is_erased)?,
+            )),
+            Self::Skipped(obligation) => Ok(Self::Skipped(
+                obligation.redact_erased_memory(&mut is_erased)?,
+            )),
+            Self::Completed {
+                obligation,
+                count,
+                extracted,
+            } => Ok(Self::Completed {
+                obligation: obligation.redact_erased_memory(&mut is_erased)?,
+                count,
+                extracted,
+            }),
+            Self::Replaced {
+                obligation,
+                replacement,
+            } => Ok(Self::Replaced {
+                obligation: obligation.redact_erased_memory(&mut is_erased)?,
+                replacement: replacement.redact_erased_memory(&mut is_erased)?,
+            }),
             _ => Ok(self),
         }
     }
