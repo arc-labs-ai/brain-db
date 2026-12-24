@@ -30,3 +30,7 @@ pub use vector_access::{
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod lower_tests;
+
+#[cfg(test)]
+#[path = "lower_reserve_tests.rs"]
+mod lower_reserve_tests;

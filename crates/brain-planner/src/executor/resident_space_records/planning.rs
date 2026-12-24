@@ -8,6 +8,8 @@ use parking_lot::{Mutex, RwLock};
 use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
 
 #[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
 mod tests;
 
 /// O(1) planning statistics of one resident generation, published after each commit.

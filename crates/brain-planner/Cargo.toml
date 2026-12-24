@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "vsa_ops"
 harness = false
+
+[[bench]]
+name = "plan_recall"
+harness = false

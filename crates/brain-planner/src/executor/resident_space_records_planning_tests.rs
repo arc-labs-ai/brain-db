@@ -1,5 +1,7 @@
 use brain_core::{EdgeOrigin, MemoryKind, TrustTier};
-use brain_metadata::tables::lexical_postings::LEXICAL_POSTINGS_TABLE;
+use brain_metadata::tables::lexical_postings::{
+    restore_memory, soft_forget_memory, LEXICAL_POSTINGS_TABLE,
+};
 use brain_metadata::{
     ensure_lexical_key, remove_lexical_postings, InMemoryEntityKeys, SpacePlacements,
 };
@@ -467,4 +469,41 @@ fn the_term_summary_build_job_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<TermSummaryBuildJob>();
     assert_send::<FinishedTermSummary>();
+}
+
+#[test]
+fn a_restore_discards_the_term_summary() {
+    // The archive revision the forget records and the restore checks.
+    const REVISION: u64 = 1;
+    let fixture = Fixture::new();
+    fixture.add_memories(&[1, 2]);
+    fixture.commit_filing(1, "river", None);
+    fixture.commit_filing(2, "river", None);
+    let txn = fixture.db.write_txn().unwrap();
+    soft_forget_memory(&txn, memory(1), REVISION).unwrap();
+    txn.commit().unwrap();
+    let planning = fixture.open_planning();
+    fixture.build(&planning);
+    assert_eq!(
+        planning.stats("river", &Words).unwrap().lexical_postings(),
+        Some(1)
+    );
+
+    let txn = fixture.db.write_txn().unwrap();
+    restore_memory(&txn, memory(1), REVISION).unwrap();
+    drop(txn);
+    fixture.refresh(&planning, None);
+    assert_eq!(planning.state(), TermSummaryState::Ready);
+
+    let txn = fixture.db.write_txn().unwrap();
+    restore_memory(&txn, memory(1), REVISION).unwrap();
+    txn.commit().unwrap();
+    fixture.refresh(&planning, None);
+
+    assert_eq!(planning.state(), TermSummaryState::Wanted);
+    assert!(planning.serving().is_none());
+    assert_eq!(
+        planning.stats("river", &Words).unwrap().lexical_postings(),
+        Some(planning.counts().rows().min(LEXICAL_CANDIDATES))
+    );
 }

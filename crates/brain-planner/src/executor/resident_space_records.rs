@@ -15,8 +15,9 @@ mod postings;
 pub use postings::ProcessLexicalAnalyzer;
 
 mod planning;
-pub use self::planning::{BuildTicket, TermSummaryInstall, TermSummaryState};
-use self::planning::{PlanningCounts, SpacePlanning};
+pub use self::planning::{
+    BuildTicket, PlanningCounts, SpacePlanning, TermSummaryInstall, TermSummaryState,
+};
 
 #[cfg(test)]
 #[path = "resident_space_records_planning_tests.rs"]
