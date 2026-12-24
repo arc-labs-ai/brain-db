@@ -73,7 +73,7 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::{read_calibration, SimilarityCalibrationError, MAX_SIMILAR_TO_DEGREE};
 use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Level};
 
 use super::cycle_deadline::CycleDeadline;
 use super::space_backoff::{SpaceBackoff, NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
@@ -710,6 +710,17 @@ impl FaultCause {
     }
 }
 
+/// A repeat of the known reason logs at DEBUG, a first transient provider failure at INFO, and any other first failure at WARN.
+fn fault_level(reason: ConsolidationFailure, known: Option<ConsolidationFailure>) -> Level {
+    if known == Some(reason) {
+        Level::DEBUG
+    } else if reason.is_transient_provider() {
+        Level::INFO
+    } else {
+        Level::WARN
+    }
+}
+
 /// The spaces whose consolidation is failing, and the reason each last
 /// failed with.
 #[derive(Default)]
@@ -734,8 +745,8 @@ impl FailingSpaces {
                     FaultCause::Summary { attempts, .. } => (*attempts, None),
                     FaultCause::Owner(error) => (0, Some(error.as_str())),
                 };
-                if known == Some(reason) {
-                    debug!(
+                match fault_level(reason, known) {
+                    Level::DEBUG => debug!(
                         target: "brain_workers::space_consolidation",
                         namespace = target.namespace().raw(),
                         space = %target.space().0,
@@ -744,9 +755,8 @@ impl FailingSpaces {
                         owner_error = owner,
                         retry_after_ms,
                         "space consolidation step failed again",
-                    );
-                } else {
-                    warn!(
+                    ),
+                    Level::INFO => info!(
                         target: "brain_workers::space_consolidation",
                         namespace = target.namespace().raw(),
                         space = %target.space().0,
@@ -755,7 +765,17 @@ impl FailingSpaces {
                         owner_error = owner,
                         retry_after_ms,
                         "space consolidation step failed; the queue and its hint are kept",
-                    );
+                    ),
+                    _ => warn!(
+                        target: "brain_workers::space_consolidation",
+                        namespace = target.namespace().raw(),
+                        space = %target.space().0,
+                        reason = reason.as_str(),
+                        attempts,
+                        owner_error = owner,
+                        retry_after_ms,
+                        "space consolidation step failed; the queue and its hint are kept",
+                    ),
                 }
             }
             SpaceHealth::Abandoned {
@@ -1273,3 +1293,32 @@ impl Worker for SpaceConsolidationWorker {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fault_level_tests {
+    use super::*;
+
+    #[test]
+    fn a_transient_provider_failure_logs_info_and_any_other_first_failure_warns() {
+        for reason in ConsolidationFailure::ALL {
+            let first_level = match reason {
+                ConsolidationFailure::ProviderThrottled
+                | ConsolidationFailure::ProviderUnavailable => Level::INFO,
+                _ => Level::WARN,
+            };
+            assert_eq!(fault_level(reason, None), first_level, "{reason}");
+            for known in ConsolidationFailure::ALL {
+                let expected = if reason == known {
+                    Level::DEBUG
+                } else {
+                    first_level
+                };
+                assert_eq!(
+                    fault_level(reason, Some(known)),
+                    expected,
+                    "{reason} after {known}"
+                );
+            }
+        }
+    }
+}

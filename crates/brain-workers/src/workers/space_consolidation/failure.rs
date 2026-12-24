@@ -92,6 +92,11 @@ impl ConsolidationFailure {
         )
     }
 
+    /// Whether the provider deferred the request through throttling or unavailability.
+    pub const fn is_transient_provider(self) -> bool {
+        matches!(self, Self::ProviderThrottled | Self::ProviderUnavailable)
+    }
+
     const fn index(self) -> usize {
         match self {
             Self::ProviderRejected => 0,
