@@ -372,6 +372,54 @@ fn replay_coverage_requires_the_active_analyzer_fingerprint() {
 }
 
 #[test]
+fn committed_coverage_distinguishes_a_never_committed_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    let startup = SpaceLexical::open(&dirs, home()).expect("open for commit");
+    let handle = &startup.lexical.memory_text;
+    let identity = handle.identity();
+    let scope = LexicalScope::MemoryText;
+    assert_eq!(
+        LexicalCoverage::committed(&handle.index, identity, scope).expect("read fresh coverage"),
+        None
+    );
+    assert_eq!(
+        LexicalCoverage::load(&handle.index, identity, scope).expect("load fresh coverage"),
+        LexicalCoverage::Unavailable
+    );
+
+    let mut writer = handle
+        .index
+        .writer_with_num_threads::<TantivyDocument>(
+            1,
+            brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES as usize,
+        )
+        .expect("writer");
+    let coverage = LexicalCoverage::Complete(7);
+    let payload = coverage.payload(identity, scope);
+    let mut commit = writer.prepare_commit().expect("prepare matching commit");
+    commit.set_payload(&payload);
+    commit.commit().expect("commit matching stamp");
+    assert_eq!(
+        LexicalCoverage::committed(&handle.index, identity, scope).expect("read matching coverage"),
+        Some(coverage)
+    );
+
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload).expect("parse commit stamp");
+    let byte = &mut payload["analyzer_fingerprint"][0];
+    *byte = serde_json::Value::from(byte.as_u64().expect("fingerprint byte") ^ 1);
+    let mut commit = writer.prepare_commit().expect("prepare mismatched commit");
+    commit.set_payload(&payload.to_string());
+    commit.commit().expect("commit mismatched stamp");
+    assert_eq!(
+        LexicalCoverage::committed(&handle.index, identity, scope)
+            .expect("read mismatched coverage"),
+        Some(LexicalCoverage::Unavailable)
+    );
+}
+
+#[test]
 fn lexical_language_mismatch_requires_rebuild() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());

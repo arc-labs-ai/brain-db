@@ -625,7 +625,20 @@ impl LexicalCoverage {
         identity: LexicalGenerationIdentity,
         scope: LexicalScope,
     ) -> tantivy::Result<Self> {
-        Ok(Self::from_meta(&index.load_metas()?, identity, scope))
+        Ok(Self::committed(index, identity, scope)?.unwrap_or(Self::Unavailable))
+    }
+
+    /// Read committed coverage, with no value for an index without a commit payload.
+    pub fn committed(
+        index: &Index,
+        identity: LexicalGenerationIdentity,
+        scope: LexicalScope,
+    ) -> tantivy::Result<Option<Self>> {
+        let meta = index.load_metas()?;
+        Ok(meta
+            .payload
+            .as_ref()
+            .map(|_| Self::from_meta(&meta, identity, scope)))
     }
 
     fn from_meta(

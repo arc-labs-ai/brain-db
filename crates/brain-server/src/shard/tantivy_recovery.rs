@@ -656,7 +656,7 @@ impl GenerationLexical {
                     .map_or(0, |row| row.value().saturating_sub(1));
                 let handle = &opened.lexical.memory_text;
                 let path = recovery.dirs.dir(space, handle.scope)?;
-                let coverage = LexicalCoverage::load(&handle.index, physical, handle.scope)
+                let coverage = LexicalCoverage::committed(&handle.index, physical, handle.scope)
                     .map_err(|source| LexicalOpenError::Open {
                         space,
                         scope: handle.scope,
@@ -928,10 +928,14 @@ fn rebuild_error(error: RebuildError) -> RecoveryError {
     }
 }
 
-fn coverage_rebuild_cause(coverage: LexicalCoverage, records_lsn: u64) -> Option<RebuildCause> {
+fn coverage_rebuild_cause(
+    coverage: Option<LexicalCoverage>,
+    records_lsn: u64,
+) -> Option<RebuildCause> {
     let index_lsn = match coverage {
-        LexicalCoverage::Complete(index_lsn) if index_lsn < records_lsn => Some(index_lsn),
-        LexicalCoverage::Unavailable if records_lsn > 0 => None,
+        Some(LexicalCoverage::Complete(index_lsn)) if index_lsn < records_lsn => Some(index_lsn),
+        Some(LexicalCoverage::Unavailable) if records_lsn > 0 => None,
+        None if records_lsn > 0 => return Some(RebuildCause::Missing),
         _ => return None,
     };
     Some(RebuildCause::CoverageBehindRecords {
@@ -1083,12 +1087,25 @@ mod coverage_tests {
     #[test]
     fn unavailable_coverage_requires_rebuild_for_committed_records() {
         assert!(matches!(
-            coverage_rebuild_cause(LexicalCoverage::Unavailable, 1),
+            coverage_rebuild_cause(Some(LexicalCoverage::Unavailable), 1),
             Some(RebuildCause::CoverageBehindRecords {
                 index_lsn: None,
                 records_lsn: 1,
             })
         ));
-        assert!(coverage_rebuild_cause(LexicalCoverage::Unavailable, 0).is_none());
+        assert!(coverage_rebuild_cause(Some(LexicalCoverage::Unavailable), 0).is_none());
+    }
+
+    #[test]
+    fn uncommitted_coverage_requires_initialization_for_committed_records() {
+        assert!(matches!(
+            coverage_rebuild_cause(None, 1),
+            Some(RebuildCause::Missing)
+        ));
+    }
+
+    #[test]
+    fn uncommitted_coverage_needs_no_rebuild_without_committed_records() {
+        assert!(coverage_rebuild_cause(None, 0).is_none());
     }
 }

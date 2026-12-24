@@ -6,7 +6,7 @@ use brain_core::{NamespaceId, SpaceId};
 use brain_index::tantivy_shard::LexicalCoverage;
 use brain_index::{LexicalGenerationIdentity, SpaceAddress};
 
-use super::{Admission, MemoryTextCoverage};
+use super::{Admission, CoverageBase, MemoryTextCoverage};
 use crate::index::text_indexer::memory::MemoryLexicalBatch;
 
 const SPACE: [u8; 16] = [7; 16];
@@ -24,8 +24,9 @@ enum Expected {
     Gap,
 }
 
-fn expected(coverage: LexicalCoverage, previous: u64, through: u64) -> Expected {
-    match coverage {
+/// An index that never committed decides like one whose coverage is unavailable.
+fn expected(committed: Option<LexicalCoverage>, previous: u64, through: u64) -> Expected {
+    match committed.unwrap_or(LexicalCoverage::Unavailable) {
         LexicalCoverage::Complete(lsn) if through <= lsn => Expected::Covered,
         LexicalCoverage::Complete(lsn) if previous <= lsn => Expected::Extends(lsn),
         LexicalCoverage::Unavailable if previous == 0 => Expected::Extends(0),
@@ -33,8 +34,15 @@ fn expected(coverage: LexicalCoverage, previous: u64, through: u64) -> Expected 
     }
 }
 
-fn coverages() -> impl Iterator<Item = LexicalCoverage> {
-    std::iter::once(LexicalCoverage::Unavailable).chain((0..6).map(LexicalCoverage::Complete))
+/// A gap on a never-committed index establishes the replay base; any other gap is a fault.
+fn expected_base(committed: Option<LexicalCoverage>) -> CoverageBase {
+    committed.map_or(CoverageBase::Uncommitted, CoverageBase::Committed)
+}
+
+fn coverages() -> impl Iterator<Item = Option<LexicalCoverage>> {
+    [None, Some(LexicalCoverage::Unavailable)]
+        .into_iter()
+        .chain((0..6).map(|lsn| Some(LexicalCoverage::Complete(lsn))))
 }
 
 #[test]
@@ -45,8 +53,29 @@ fn every_interval_is_covered_extended_or_a_gap_against_the_committed_coverage() 
                 let mut coverage = MemoryTextCoverage::new(committed);
                 let admission = coverage.admit(&batch(previous, through));
                 match (expected(committed, previous, through), admission) {
-                    (Expected::Covered, Admission::Covered)
-                    | (Expected::Gap, Admission::Gap { .. }) => {
+                    (Expected::Covered, Admission::Covered) => {
+                        assert_eq!(
+                            coverage.owed(),
+                            None,
+                            "{committed:?} ({previous}, {through}] must owe no commit"
+                        );
+                    }
+                    (
+                        Expected::Gap,
+                        Admission::Gap {
+                            previous: expected_previous,
+                            base,
+                        },
+                    ) => {
+                        assert_eq!(
+                            expected_previous, previous,
+                            "{committed:?} ({previous}, {through}] gap names its previous LSN"
+                        );
+                        assert_eq!(
+                            base,
+                            expected_base(committed),
+                            "{committed:?} ({previous}, {through}] gap reports its base"
+                        );
                         assert_eq!(
                             coverage.owed(),
                             None,
@@ -73,16 +102,16 @@ fn every_interval_is_covered_extended_or_a_gap_against_the_committed_coverage() 
 
 #[test]
 fn a_gap_names_the_lsn_the_batch_expected_to_follow() {
-    let mut coverage = MemoryTextCoverage::new(LexicalCoverage::Complete(3));
+    let mut coverage = MemoryTextCoverage::new(Some(LexicalCoverage::Complete(3)));
     assert!(matches!(
         coverage.admit(&batch(5, 9)),
-        Admission::Gap { previous: 5 }
+        Admission::Gap { previous: 5, .. }
     ));
 }
 
 #[test]
 fn batches_in_one_flush_chain_on_the_coverage_the_flush_already_owes() {
-    let mut coverage = MemoryTextCoverage::new(LexicalCoverage::Complete(2));
+    let mut coverage = MemoryTextCoverage::new(Some(LexicalCoverage::Complete(2)));
     assert!(matches!(
         coverage.admit(&batch(2, 4)),
         Admission::Extends { already_applied: 2 }
@@ -94,14 +123,14 @@ fn batches_in_one_flush_chain_on_the_coverage_the_flush_already_owes() {
     ));
     assert!(matches!(
         coverage.admit(&batch(7, 8)),
-        Admission::Gap { previous: 7 }
+        Admission::Gap { previous: 7, .. }
     ));
     assert_eq!(coverage.owed(), Some(LexicalCoverage::Complete(6)));
 }
 
 #[test]
 fn a_flush_whose_only_batch_is_empty_still_owes_the_advanced_coverage() {
-    let mut coverage = MemoryTextCoverage::new(LexicalCoverage::Complete(1));
+    let mut coverage = MemoryTextCoverage::new(Some(LexicalCoverage::Complete(1)));
     assert!(matches!(
         coverage.admit(&batch(1, 3)),
         Admission::Extends { already_applied: 1 }
@@ -112,7 +141,7 @@ fn a_flush_whose_only_batch_is_empty_still_owes_the_advanced_coverage() {
 #[test]
 fn an_unstamped_change_or_a_failed_document_owes_unavailable_and_breaks_the_chain() {
     for fault in [MemoryTextCoverage::unstamped, MemoryTextCoverage::failed] {
-        let mut coverage = MemoryTextCoverage::new(LexicalCoverage::Complete(4));
+        let mut coverage = MemoryTextCoverage::new(Some(LexicalCoverage::Complete(4)));
         assert!(matches!(
             coverage.admit(&batch(4, 5)),
             Admission::Extends { already_applied: 4 }
@@ -121,7 +150,7 @@ fn an_unstamped_change_or_a_failed_document_owes_unavailable_and_breaks_the_chai
         assert_eq!(coverage.owed(), Some(LexicalCoverage::Unavailable));
         assert!(matches!(
             coverage.admit(&batch(5, 6)),
-            Admission::Gap { previous: 5 }
+            Admission::Gap { previous: 5, .. }
         ));
         assert_eq!(coverage.owed(), Some(LexicalCoverage::Unavailable));
         assert!(matches!(
@@ -129,4 +158,33 @@ fn an_unstamped_change_or_a_failed_document_owes_unavailable_and_breaks_the_chai
             Admission::Extends { already_applied: 0 }
         ));
     }
+}
+
+#[test]
+fn uncommitted_index_gap_after_an_extension_is_a_fault() {
+    let mut coverage = MemoryTextCoverage::new(None);
+    assert!(matches!(
+        coverage.admit(&batch(0, 3)),
+        Admission::Extends { already_applied: 0 }
+    ));
+    assert!(matches!(
+        coverage.admit(&batch(5, 6)),
+        Admission::Gap {
+            previous: 5,
+            base: CoverageBase::Committed(LexicalCoverage::Complete(3)),
+        }
+    ));
+}
+
+#[test]
+fn uncommitted_index_gap_after_an_unstamped_op_is_a_fault() {
+    let mut coverage = MemoryTextCoverage::new(None);
+    coverage.unstamped();
+    assert!(matches!(
+        coverage.admit(&batch(5, 6)),
+        Admission::Gap {
+            previous: 5,
+            base: CoverageBase::Committed(LexicalCoverage::Unavailable),
+        }
+    ));
 }

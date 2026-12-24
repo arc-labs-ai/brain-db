@@ -1049,10 +1049,22 @@ async fn run_loop(
                         break;
                     }
                 }
-                if pending_total > 0 {
+                let mut awaiting_rebuild = 0;
+                let mut publications = pending_total;
+                for batch in pending.values() {
+                    if matches!(
+                        batch.checkout,
+                        PendingCheckout::RebuildRequired(_) | PendingCheckout::Repairing
+                    ) {
+                        awaiting_rebuild += 1;
+                        publications -= batch.ops.len();
+                    }
+                }
+                if publications > 0 || awaiting_rebuild > 0 {
                     warn!(
                         target: "brain_ops::text_indexer",
-                        pending = pending_total,
+                        pending = publications,
+                        awaiting_rebuild,
                         "memory text publications remain uncommitted at shutdown",
                     );
                 }
@@ -1550,7 +1562,7 @@ fn flush_documents(
     ops: Vec<MemoryTextOp>,
 ) -> Result<Option<Vec<MemoryTextOp>>, TantivyError> {
     let identity = open.fields.handle.identity();
-    let mut coverage = MemoryTextCoverage::new(LexicalCoverage::load(
+    let mut coverage = MemoryTextCoverage::new(LexicalCoverage::committed(
         open.writer.index(),
         identity,
         brain_index::LexicalScope::MemoryText,
@@ -1567,14 +1579,8 @@ fn flush_documents(
                 let already_applied = match coverage.admit(&batch) {
                     Admission::Covered => continue,
                     Admission::Extends { already_applied } => already_applied,
-                    Admission::Gap { previous } => {
-                        warn!(
-                            target: "brain_ops::text_indexer",
-                            space = %batch.space,
-                            previous_wal_lsn = previous,
-                            through_wal_lsn = batch.through,
-                            "memory text coverage gap requires a rebuild",
-                        );
+                    Admission::Gap { previous, base } => {
+                        base.log_gap(previous, &batch);
                         deferred = Some(
                             std::iter::once(MemoryTextOp::ApplyBatch(batch))
                                 .chain(ops)
