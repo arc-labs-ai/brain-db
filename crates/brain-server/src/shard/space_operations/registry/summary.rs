@@ -80,9 +80,9 @@ mod tests {
     use brain_ops::writer::channel_wal_sink;
     use brain_ops::RedbCommittedWatermark;
     use brain_planner::executor::context::NamespaceStores;
-    use brain_planner::executor::{ResidentSpaceRecordsError, SpaceAccessError};
     use brain_storage::ShardPaths;
 
+    use crate::shard::space_operations::writes::RecordsEdit;
     use crate::shard::space_operations::{
         errors::unavailable, published_encode_fixture, JobClass, SpaceOperations,
     };
@@ -114,62 +114,59 @@ mod tests {
                         .unwrap();
                     let identity = published.identity();
                     let scope = RowScope::new(key.namespace(), key.space());
-                    let mut write = None;
-                    for _ in 0..2_000 {
-                        match published.records().try_write(identity) {
-                            Ok(permit) => {
-                                write = Some(permit);
-                                break;
-                            }
-                            Err(ResidentSpaceRecordsError::Access(
-                                SpaceAccessError::WriterHeld,
-                            )) => {
-                                glommio::timer::sleep(Duration::from_millis(1)).await;
-                            }
-                            Err(error) => panic!("write permit: {error:?}"),
-                        }
-                    }
-                    write
-                        .expect("the open job released its write permit")
-                        .resident()
-                        .commit_with_records(published.placement(), unavailable, |_, txn| {
-                            for (slot, instant, hard) in [(1, 50, true), (2, 30, false)] {
-                                let id = MemoryId::pack(scope.namespace().raw(), slot, 1);
-                                let mut row = MemoryMetadata::new_active(
-                                    id,
-                                    scope.namespace(),
-                                    scope.space(),
-                                    SessionId(0),
-                                    slot,
-                                    1,
-                                    None,
-                                    TrustTier::Observed,
-                                    MemoryKind::Episodic,
-                                    [0; 16],
-                                    0.5,
-                                    4,
-                                    0,
-                                );
-                                row.flags &= !flags::ACTIVE;
-                                row.tombstoned_at_unix_nanos = Some(instant);
-                                if hard {
-                                    row.flags |= flags::HARD_FORGOTTEN;
-                                }
-                                txn.open_table(MEMORIES_TABLE)
-                                    .unwrap()
-                                    .insert(row.memory_id_bytes, &row)
-                                    .unwrap();
-                                record_transition(
-                                    &txn,
-                                    &StatsBudget::PER_SPACE,
-                                    None,
-                                    Some(StatsImage::of(&row)),
+                    owner
+                        .submit(
+                            key,
+                            RecordsEdit::new(move |ctx| {
+                                ctx.records().commit_with_records(
+                                    ctx.placement(),
+                                    unavailable,
+                                    |_, txn| {
+                                        for (slot, instant, hard) in [(1, 50, true), (2, 30, false)]
+                                        {
+                                            let id =
+                                                MemoryId::pack(scope.namespace().raw(), slot, 1);
+                                            let mut row = MemoryMetadata::new_active(
+                                                id,
+                                                scope.namespace(),
+                                                scope.space(),
+                                                SessionId(0),
+                                                slot,
+                                                1,
+                                                None,
+                                                TrustTier::Observed,
+                                                MemoryKind::Episodic,
+                                                [0; 16],
+                                                0.5,
+                                                4,
+                                                0,
+                                            );
+                                            row.flags &= !flags::ACTIVE;
+                                            row.tombstoned_at_unix_nanos = Some(instant);
+                                            if hard {
+                                                row.flags |= flags::HARD_FORGOTTEN;
+                                            }
+                                            txn.open_table(MEMORIES_TABLE)
+                                                .unwrap()
+                                                .insert(row.memory_id_bytes, &row)
+                                                .unwrap();
+                                            record_transition(
+                                                &txn,
+                                                &StatsBudget::PER_SPACE,
+                                                None,
+                                                Some(StatsImage::of(&row)),
+                                            )
+                                            .unwrap();
+                                        }
+                                        txn.commit().unwrap();
+                                        Ok(())
+                                    },
                                 )
-                                .unwrap();
-                            }
-                            txn.commit().unwrap();
-                            Ok(())
-                        })
+                            }),
+                            JobClass::Foreground,
+                            None,
+                        )
+                        .await
                         .unwrap();
 
                     let mut sibling_caller = caller;
