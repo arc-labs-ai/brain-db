@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use brain_metadata::BuildStep;
 use brain_planner::executor::{TermSummaryInstall, TermSummaryState};
 use brain_storage::NamespaceUuid;
@@ -53,11 +55,11 @@ async fn erase(
     assert_eq!(erasure.memories(), 1);
 }
 
-async fn ready(owner: &SpaceOperations, read: &SlotRead) {
+async fn ready(owner: &Arc<SpaceOperations>, read: &SlotRead) {
     // Matches the memory ANN fixture's one-second polling budget.
     for _ in 0..1_000 {
         if read.records().term_summary_state() == TermSummaryState::Ready {
-            if let Some(_seat) = owner.term_summary_builds.admit(read.records().identity()) {
+            if let Some(_seat) = owner.admit_term_summary_build(read.records().identity()) {
                 return;
             }
         }
@@ -88,8 +90,7 @@ fn a_wanted_term_summary_is_built_in_the_background_and_serves_planning() {
         );
         assert!(owner.term_summary_builds.build_threads().is_empty());
         assert!(owner
-            .term_summary_builds
-            .admit(read.records().identity())
+            .admit_term_summary_build(read.records().identity())
             .is_some());
         let before = read.records().planning_stats("Springfield").unwrap();
         assert_eq!(
@@ -219,8 +220,43 @@ fn term_summary_builds_never_run_on_the_shard_executor() {
 }
 
 #[test]
+fn a_build_turned_away_at_the_seat_limit_runs_once_a_seat_frees() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 2, 2).await;
+        let (key, read) = published(&fixture, &owner);
+        read.records().planning_stats("Springfield").unwrap();
+
+        let namespace = NamespaceUuid::allocate();
+        let seats: Vec<_> = (0..owner.term_summary_builds.limit().get())
+            .map(|_| {
+                let identity =
+                    SpaceIdentity::new(namespace, key.space(), uuid::Uuid::new_v4()).unwrap();
+                owner.admit_term_summary_build(identity).unwrap()
+            })
+            .collect();
+
+        owner.start_term_summary_build(key);
+        glommio::timer::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            read.records().term_summary_state(),
+            TermSummaryState::Wanted
+        );
+        assert_eq!(owner.term_summary_builds.pending_len(), 1);
+
+        drop(seats);
+        ready(&owner, &read).await;
+        assert_eq!(owner.term_summary_builds.pending_len(), 0);
+        drop(read);
+        owner.close().await;
+    });
+}
+
+#[test]
 fn a_shard_runs_at_most_its_build_limit_at_once_and_one_per_generation() {
-    let builds = Arc::new(TermSummaryBuilds::new());
+    let builds = Arc::new(TermSummaryBuilds::new(NonZeroUsize::MIN));
     let namespace = NamespaceUuid::allocate();
     let space = SpaceId(uuid::Uuid::new_v4());
     let next_generation = || SpaceIdentity::new(namespace, space, uuid::Uuid::new_v4()).unwrap();
@@ -238,4 +274,38 @@ fn a_shard_runs_at_most_its_build_limit_at_once_and_one_per_generation() {
     assert!(builds.admit(extra).is_some());
     drop(others);
     assert!(builds.admit(first).is_some());
+}
+
+#[test]
+fn pending_builds_hold_each_generation_once_and_never_more_than_the_resident_bound() {
+    let builds = Arc::new(TermSummaryBuilds::new(NonZeroUsize::new(2).unwrap()));
+    let namespace = NamespaceUuid::allocate();
+    let entry = || {
+        let space = SpaceId(uuid::Uuid::new_v4());
+        let key = SlotKey::new(NamespaceId(1), space).unwrap();
+        let identity = SpaceIdentity::new(namespace, space, uuid::Uuid::new_v4()).unwrap();
+        (key, identity)
+    };
+    let (first_key, first) = entry();
+    let (second_key, second) = entry();
+    let (third_key, third) = entry();
+
+    builds.queue(first_key, first, |_, _| true);
+    builds.queue(first_key, first, |_, _| true);
+    assert_eq!(builds.pending_len(), 1);
+    builds.queue(second_key, second, |_, _| true);
+    assert_eq!(builds.pending_len(), 2);
+    builds.queue(third_key, third, |_, _| true);
+    assert_eq!(builds.pending_len(), 2);
+    builds.queue(third_key, third, |_, identity| identity != first);
+    assert_eq!(builds.pending_len(), 2);
+
+    let mut seats: Vec<_> = (0..builds.limit().get())
+        .map(|_| builds.admit(entry().1).unwrap())
+        .collect();
+    assert_eq!(builds.take_next(), None);
+    drop(seats.pop().unwrap());
+    assert_eq!(builds.take_next(), Some(second_key));
+    assert_eq!(builds.take_next(), Some(third_key));
+    assert_eq!(builds.take_next(), None);
 }

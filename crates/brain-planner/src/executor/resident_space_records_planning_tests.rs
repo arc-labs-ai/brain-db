@@ -1,13 +1,16 @@
 use brain_core::{EdgeOrigin, MemoryKind, TrustTier};
 use brain_metadata::tables::lexical_postings::LEXICAL_POSTINGS_TABLE;
-use brain_metadata::{ensure_lexical_key, remove_lexical_postings, InMemoryEntityKeys};
+use brain_metadata::{
+    ensure_lexical_key, remove_lexical_postings, InMemoryEntityKeys, SpacePlacements,
+};
 use brain_storage::recovery::MetadataSink;
 use brain_storage::wal::payload::{LinkPayload, WalPayload};
-use brain_storage::NamespaceUuid;
+use brain_storage::{NamespacePaths, NamespaceUuid};
 use redb::{MultimapTableHandle, TableDefinition, WriteTransaction};
 use tempfile::TempDir;
 
 use super::*;
+use crate::executor::resident_space_vectors::fixture::{axis, Generation, Memory};
 use crate::recall_limits::LEXICAL_CANDIDATES;
 
 const NAMESPACE: NamespaceId = NamespaceId(7);
@@ -169,6 +172,71 @@ fn memory(slot: SlotIndex) -> MemoryId {
 fn finish(mut job: TermSummaryBuildJob) -> FinishedTermSummary {
     while job.step(NonZeroUsize::MIN).unwrap() == BuildStep::More {}
     job.finish().unwrap()
+}
+
+fn resident_with_placement() -> (ResidentSpaceRecords, TempDir, SpacePlacement) {
+    let (records, dir) = Generation::resident(&[Memory::new(1, axis(0))], "river");
+    let identity = records.identity();
+    let namespace = NamespacePaths::at(dir.path(), identity.namespace());
+    let control = MetadataDb::open(namespace.metadata_db()).unwrap();
+    let placement = SpacePlacements::new(control.db(), identity.namespace(), NonZeroU64::MIN)
+        .unwrap()
+        .lookup(identity.space())
+        .unwrap()
+        .unwrap();
+    (records, dir, placement)
+}
+
+#[test]
+fn dropping_a_writer_reads_nothing_from_the_store() {
+    let (records, _dir, placement) = resident_with_placement();
+    let writer = records.try_write(records.identity()).unwrap();
+    let before_commit = planning_count_reads_on_this_thread();
+    writer
+        .resident()
+        .commit_usage(placement, std::convert::identity, |txn| {
+            txn.commit().map_err(MetadataDbError::from)?;
+            Ok(())
+        })
+        .unwrap();
+    let before_drop = planning_count_reads_on_this_thread();
+    assert!(before_drop > before_commit);
+
+    // This thread stands for the shard executor: dropping the writer reads no store on any thread.
+    drop(writer);
+    assert_eq!(planning_count_reads_on_this_thread(), before_drop);
+}
+
+#[test]
+fn planning_counts_converge_after_a_commit_that_fails_after_writing() {
+    let (records, _dir, placement) = resident_with_placement();
+    let identity = records.identity();
+    let before = records.try_read(identity).unwrap().planning_counts();
+    let writer = records.try_write(identity).unwrap();
+    let result = writer.resident().commit_usage(
+        placement,
+        |_| "writer refused",
+        |txn| {
+            txn.open_table(NEXT_LSN_TABLE)
+                .unwrap()
+                .insert((), before.applied_lsn() + 2)
+                .unwrap();
+            txn.commit().unwrap();
+            Err::<(), _>("failed after commit")
+        },
+    );
+    assert_eq!(result, Err("failed after commit"));
+    drop(writer);
+
+    let read = records.try_read(identity).unwrap();
+    let fresh = read
+        .with_phase_snapshot(std::convert::identity, |snapshot| {
+            snapshot.planning_counts()
+        })
+        .unwrap();
+    assert_eq!(fresh.applied_lsn(), before.applied_lsn() + 1);
+    assert_ne!(fresh, before);
+    assert_eq!(read.planning_counts(), fresh);
 }
 
 #[test]

@@ -501,7 +501,9 @@ impl SpaceOperations {
             registry: Arc::new(registry),
             stats: hooks,
             lexical_publisher,
-            term_summary_builds: Arc::new(term_summary_build::TermSummaryBuilds::new()),
+            term_summary_builds: Arc::new(term_summary_build::TermSummaryBuilds::new(
+                bounds.max_resident(),
+            )),
             wal,
             watermark,
             lexical: LexicalUpdates::default(),

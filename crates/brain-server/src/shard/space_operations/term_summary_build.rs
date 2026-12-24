@@ -1,8 +1,10 @@
 //! Builds a resident generation's term summary on the blocking pool.
 //! The write lane pins the snapshot and settles the build ticket. The
-//! scan owns the snapshot between those lane jobs.
+//! scan owns the snapshot between those lane jobs. A shard runs at most its
+//! build limit at once and one build per generation. Refused builds wait in
+//! the pending set until a seat frees.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -26,29 +28,53 @@ use super::{LaneJob, OpError, SpaceOperations};
 const STEP_KEYS: NonZeroUsize = NonZeroUsize::new(WARM_ROWS_PER_STEP).unwrap();
 
 /// The term-summary builds a shard runs: at most one per resident generation
-/// and at most `limit` at once.
+/// and at most `limit` at once. A refused build waits in the pending set until
+/// a seat frees.
 pub struct TermSummaryBuilds {
     running: Mutex<HashSet<SpaceIdentity>>,
+    pending: Mutex<PendingBuilds>,
     limit: NonZeroUsize,
     #[cfg(test)]
     build_threads: Mutex<Vec<std::thread::ThreadId>>,
 }
 
+struct PendingBuilds {
+    order: VecDeque<(SlotKey, SpaceIdentity)>,
+    queued: HashSet<SpaceIdentity>,
+    bound: NonZeroUsize,
+}
+
 impl TermSummaryBuilds {
-    pub fn new() -> Self {
+    pub fn new(max_resident: NonZeroUsize) -> Self {
         // Background builds use half the lanes a shard keeps however idle it
         // is, with a minimum of one. Foreground staging and recalls keep the rest.
         let limit = NonZeroUsize::new(brain_core::bounds::active().blocking_lanes().min() / 2)
             .unwrap_or(NonZeroUsize::MIN);
         Self {
             running: Mutex::new(HashSet::with_capacity(limit.get())),
+            // A pending build names a resident generation, at most one per
+            // generation, so the set is bounded by the shard's resident capacity.
+            pending: Mutex::new(PendingBuilds {
+                order: VecDeque::new(),
+                queued: HashSet::new(),
+                bound: max_resident,
+            }),
             limit,
             #[cfg(test)]
             build_threads: Mutex::new(Vec::new()),
         }
     }
 
+    #[cfg(test)]
     pub fn admit(self: &Arc<Self>, space: SpaceIdentity) -> Option<BuildSeat> {
+        self.admit_with_owner(space, Weak::new())
+    }
+
+    fn admit_with_owner(
+        self: &Arc<Self>,
+        space: SpaceIdentity,
+        owner: Weak<SpaceOperations>,
+    ) -> Option<BuildSeat> {
         let mut running = self.running.lock();
         if running.len() == self.limit.get() || !running.insert(space) {
             return None;
@@ -56,7 +82,61 @@ impl TermSummaryBuilds {
         Some(BuildSeat {
             builds: Arc::clone(self),
             space,
+            owner,
         })
+    }
+
+    pub fn queue(
+        &self,
+        key: SlotKey,
+        identity: SpaceIdentity,
+        is_resident: impl Fn(SlotKey, SpaceIdentity) -> bool,
+    ) {
+        let mut pending = self.pending.lock();
+        let PendingBuilds {
+            order,
+            queued,
+            bound,
+        } = &mut *pending;
+        if queued.contains(&identity) {
+            return;
+        }
+        if order.len() == bound.get() {
+            order.retain(|&(key, identity)| {
+                let resident = is_resident(key, identity);
+                if !resident {
+                    queued.remove(&identity);
+                }
+                resident
+            });
+            if order.len() == bound.get() {
+                tracing::debug!(
+                    pending = order.len(),
+                    max_resident = bound.get(),
+                    "term summary build not queued"
+                );
+                return;
+            }
+        }
+        queued.insert(identity);
+        order.push_back((key, identity));
+    }
+
+    pub fn take_next(&self) -> Option<SlotKey> {
+        // Taking from the queue always locks running before pending.
+        let running = self.running.lock();
+        if running.len() == self.limit.get() {
+            return None;
+        }
+        let mut pending = self.pending.lock();
+        let (key, identity) = pending.order.pop_front()?;
+        pending.queued.remove(&identity);
+        Some(key)
+    }
+
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().order.len()
     }
 
     #[cfg(test)]
@@ -73,17 +153,37 @@ impl TermSummaryBuilds {
 pub struct BuildSeat {
     builds: Arc<TermSummaryBuilds>,
     space: SpaceIdentity,
+    owner: Weak<SpaceOperations>,
 }
 
 impl Drop for BuildSeat {
     fn drop(&mut self) {
         self.builds.running.lock().remove(&self.space);
+        if let Some(owner) = self.owner.upgrade() {
+            owner.drain_term_summary_builds();
+        }
     }
 }
 
 impl SpaceOperations {
-    /// Start the resident generation's wanted term summary when the shard has a
-    /// free build seat. A later recall or write retries a refused admission.
+    pub fn admit_term_summary_build(self: &Arc<Self>, space: SpaceIdentity) -> Option<BuildSeat> {
+        self.term_summary_builds
+            .admit_with_owner(space, Arc::downgrade(self))
+    }
+
+    fn drain_term_summary_builds(self: &Arc<Self>) {
+        // A request that requeues for single flight waits for another seat release.
+        let pending = self.term_summary_builds.pending.lock().order.len();
+        for _ in 0..pending {
+            let Some(key) = self.term_summary_builds.take_next() else {
+                break;
+            };
+            self.start_term_summary_build(key);
+        }
+    }
+
+    /// Start the wanted summary or queue its resident generation when all seats
+    /// are occupied or the generation already has a build in flight.
     pub fn start_term_summary_build(self: &Arc<Self>, key: SlotKey) {
         let Some(published) = self.registry.resident(key) else {
             return;
@@ -91,10 +191,16 @@ impl SpaceOperations {
         if !published.records().term_summary_wanted() {
             return;
         }
-        let Some(seat) = self.term_summary_builds.admit(published.identity()) else {
+        let Some(build) = TermSummaryBuild::for_generation(self, key, published.records()) else {
             return;
         };
-        let Some(build) = TermSummaryBuild::for_generation(self, key, published.records()) else {
+        let Some(seat) = self.admit_term_summary_build(published.identity()) else {
+            self.term_summary_builds
+                .queue(key, published.identity(), |key, identity| {
+                    self.registry
+                        .resident(key)
+                        .is_some_and(|read| read.identity() == identity)
+                });
             return;
         };
         let span = tracing::debug_span!(
