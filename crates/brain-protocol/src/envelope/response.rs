@@ -1092,6 +1092,7 @@ mod tests {
                 total_latency_ms: 4.75,
                 plan_micros: Some(31),
                 plan_stats_micros: Some(12),
+                plan_bind_micros: Some(9),
                 fusion: None,
                 space_reads: Vec::new(),
                 assembly: RecallTraceAssembly {

@@ -1119,12 +1119,15 @@ impl ResidentRecall {
         self
     }
 
+    /// Plans the recall; `binding` receives the time spent binding the cue's subject slots
+    /// against the space's inventory.
     fn plan(
         &self,
         identity: brain_storage::SpaceIdentity,
         deadline: &QueryDeadline,
         stats: SpaceStats,
         admitted: Option<&ResidentRecallRead<'_>>,
+        binding: &std::cell::Cell<Option<Duration>>,
     ) -> Result<PlannedRecall, OpError> {
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
@@ -1142,14 +1145,17 @@ impl ResidentRecall {
         let planned = match admitted {
             Some(read) => read
                 .with_inventory(|inventory| {
+                    let started = Instant::now();
                     let slots = self.subject_slot_input(bound.scope(), inventory);
-                    PhysicalPlan::lower_exact_recall_planned_with_inventory(
+                    let planned = PhysicalPlan::lower_exact_recall_planned_with_inventory(
                         &bound,
                         &logical,
                         lookup.as_ref(),
                         &context,
                         &slots,
-                    )
+                    );
+                    binding.set(Some(started.elapsed()));
+                    planned
                 })
                 .map_err(|error| match error {
                     ScopedRecallLoweringError::Plan(error) => OpError::from(error),
@@ -1359,6 +1365,7 @@ impl ResidentRecall {
         }
         let fusion_k = std::cell::Cell::new(None);
         let planned_vector = std::cell::Cell::new(None);
+        let binding = std::cell::Cell::new(None);
         let mut output = resident.plan_and_execute_recall(
             deadline.clone(),
             inputs,
@@ -1375,7 +1382,7 @@ impl ResidentRecall {
             req.trace,
             (
                 |stats, admitted| {
-                    let planned = self.plan(identity, &deadline, stats, admitted);
+                    let planned = self.plan(identity, &deadline, stats, admitted, &binding);
                     if let Ok(planned) = &planned {
                         let pipeline = planned.plan().pipeline();
                         fusion_k.set(pipeline.and_then(PhysicalPlan::fusion_k));
@@ -1403,6 +1410,7 @@ impl ResidentRecall {
             planned: planned_vector.get(),
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
             planning: output.planning(),
+            binding: binding.get(),
         };
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
@@ -1641,6 +1649,8 @@ struct VectorRead {
     planned: Option<VectorAccess>,
     outcome: Option<VectorReadOutcome>,
     planning: Option<RecallPlanning>,
+    /// The part of planning spent binding the cue's subject slots.
+    binding: Option<Duration>,
 }
 
 /// What the memory-vector lane carried out, as the frame and its trace report it.
@@ -2156,6 +2166,7 @@ fn resident_recall_trace(
         plan_stats_micros: vector
             .planning
             .map(|planning| micros(planning.statistics())),
+        plan_bind_micros: vector.binding.map(micros),
         fusion,
         assembly: RecallTraceAssembly {
             graph_only: memory_ids_wire(stages.graph_only),
@@ -3562,6 +3573,7 @@ pub mod tests {
                 elapsed: Duration::from_micros(450),
             }),
             planning: None,
+            binding: None,
         };
         let trace = resident_recall_trace(Some(stages), space, cue_embed, vector, ids, &answer);
         let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();
@@ -4575,7 +4587,13 @@ pub mod tests {
 
         let stats = resident_recall_stats(&permit, "needle", recall_test_space_key).unwrap();
         let needle = passage_recall("needle")
-            .plan(permit.identity(), &deadline, stats, None)
+            .plan(
+                permit.identity(),
+                &deadline,
+                stats,
+                None,
+                &std::cell::Cell::new(None),
+            )
             .unwrap();
         let (_, unfiltered) = exact_resident_recall_plan(
             &passage_recall("needle").request,

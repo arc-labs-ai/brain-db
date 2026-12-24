@@ -51,6 +51,8 @@ pub struct VectorCosts {
     exact_row: Option<Duration>,
     ann_probe: Option<Duration>,
     rest: Option<Duration>,
+    /// How far one recall's rest of execution typically strays from another's.
+    rest_spread: Option<Duration>,
 }
 
 impl VectorCosts {
@@ -66,7 +68,22 @@ impl VectorCosts {
             exact_row,
             ann_probe,
             rest,
+            rest_spread: None,
         }
+    }
+
+    /// The same costs with the rest of execution straying `spread` from recall to recall.
+    #[must_use]
+    pub const fn with_rest_spread(self, spread: Duration) -> Self {
+        Self {
+            rest_spread: Some(spread),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn rest_spread(&self) -> Option<Duration> {
+        self.rest_spread
     }
 
     #[must_use]
@@ -231,10 +248,11 @@ impl VectorAccess {
     /// what the rest of the recall's measured execution leaves of it.
     ///
     /// A scan asks for the index (when the space has none, or one refused for budget) only
-    /// when a probe is estimated cheaper and the scan is a material part of the recall: dearer
-    /// than the rest of the recall's execution, or than its own share. An index cannot save a
-    /// recall more than the scan costs, so a space whose scan is a minor part of its recalls
-    /// stays exact and leaves the shard's index memory to the spaces that need it.
+    /// when a probe is estimated cheaper and the saving is material: the scan does not fit
+    /// its share, or the probe saves more than the rest of a recall strays from one recall to
+    /// the next. A saving within that spread is not one a caller can observe, so a space whose
+    /// scan is that cheap stays exact and leaves the shard's index memory to the spaces that
+    /// need it.
     #[must_use]
     pub fn plan(rows: u64, stats: &VectorAccessStats, limit: NonZeroUsize) -> Self {
         let costs = stats.costs;
@@ -261,11 +279,15 @@ impl VectorAccess {
                 };
             }
         }
-        let material = exact > exact_share || costs.rest.is_some_and(|rest| exact > rest);
+        let probe = probe_estimate(costs, unwidened_beam(stats, limit));
+        let material = exact > exact_share
+            || costs
+                .rest_spread
+                .is_none_or(|spread| exact.saturating_sub(probe) > spread);
         let wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
             && !stats.filtered
             && material
-            && probe_estimate(costs, unwidened_beam(stats, limit)) < exact;
+            && probe < exact;
         Self {
             path: if exact <= exact_share {
                 VectorPath::Exact
@@ -462,7 +484,11 @@ mod tests {
                 let exact = exact.unwrap();
                 prop_assert!(probe < exact);
                 prop_assert!(
-                    exact > exact_share || stats.costs().rest().is_some_and(|rest| exact > rest)
+                    exact > exact_share
+                        || stats
+                            .costs()
+                            .rest_spread()
+                            .is_none_or(|spread| exact - probe > spread)
                 );
             }
         }
@@ -596,16 +622,17 @@ mod tests {
             VectorCosts::new(
                 Some(Duration::from_micros(5)),
                 None,
-                Some(Duration::from_millis(10)),
-            ),
+                Some(Duration::from_millis(100)),
+            )
+            .with_rest_spread(Duration::from_millis(2)),
             Duration::from_secs(30),
             NonZeroUsize::new(64).unwrap(),
         );
-        // 50 ms of scan against 10 ms for the rest of the recall.
+        // A probe saves about 50 ms of a 100 ms recall that strays 2 ms between recalls.
         let large = VectorAccess::plan(10_000, &stats, NonZeroUsize::MIN);
         assert_eq!(large.path(), VectorPath::Exact);
         assert!(large.ann_wanted());
-        // 0.5 ms of scan is a minor part of a 10 ms recall: the space stays exact.
+        // A probe would save under 0.2 ms, within the recall's 2 ms spread: the space stays exact.
         let small = VectorAccess::plan(100, &stats, NonZeroUsize::MIN);
         assert_eq!(small.path(), VectorPath::Exact);
         assert!(!small.ann_wanted());

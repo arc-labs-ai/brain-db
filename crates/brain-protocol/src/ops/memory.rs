@@ -2822,6 +2822,10 @@ pub struct RecallTrace {
     /// The part of `plan_micros` spent reading the space's statistics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_stats_micros: Option<u64>,
+    /// The part of `plan_micros` spent binding the cue's subject slots against the space's
+    /// inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_bind_micros: Option<u64>,
     /// Full-detail mode only: per-fused-item score breakdown by
     /// contributing lane. `None` when trace detail wasn't requested or
     /// fusion produced nothing.

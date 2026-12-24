@@ -65,6 +65,12 @@ impl AdaptiveCost {
         }
     }
 
+    /// The mean absolute deviation from the estimate.
+    fn spread(&self) -> Option<Duration> {
+        self.mean()
+            .map(|_| Duration::from_nanos(self.deviation.load(Ordering::Acquire)))
+    }
+
     /// The estimate plus its mean absolute deviation.
     fn upper(&self) -> Option<Duration> {
         self.mean().map(|mean| {
@@ -81,14 +87,19 @@ impl AdaptiveCost {
 impl VectorAccessCosts {
     /// The estimates so far; a cost never observed is `None`. The rest of execution is its
     /// estimate plus its mean absolute deviation: the time a lane stopping at its share must
-    /// leave so the rest of a typical recall still fits the deadline.
+    /// leave so the rest of a typical recall still fits the deadline. The deviation is also
+    /// the rest's spread from recall to recall.
     #[must_use]
     pub fn costs(&self) -> VectorCosts {
-        VectorCosts::new(
+        let costs = VectorCosts::new(
             self.exact_row.mean(),
             self.ann_probe.mean(),
             self.rest.upper(),
-        )
+        );
+        match self.rest.spread() {
+            Some(spread) => costs.with_rest_spread(spread),
+            None => costs,
+        }
     }
 
     /// What the planner reads to choose the memory-vector lane's path over `vectors`: the
