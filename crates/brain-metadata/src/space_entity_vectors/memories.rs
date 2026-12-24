@@ -440,7 +440,7 @@ pub enum MemoryVectorSettlement {
     /// The vector became the memory's frame; its links are queued.
     Stored,
     /// The memory left the space, or its key is gone: it leaves the queue
-    /// without a vector.
+    /// without a vector, and its links are never queued.
     Withdrawn,
     /// The memory was not queued (an earlier record settled it).
     NotQueued,
@@ -615,7 +615,9 @@ fn settle_memory(
 }
 
 /// Complete (stored) or skip (withdrawn) the `Embedding` obligation of the
-/// write that admitted `memory`, when it is still open.
+/// write that admitted `memory`, when it is still open. A withdrawn memory
+/// is never queued for links, so its open `AutoEdges` and `TemporalEdges`
+/// obligations are skipped with its embedding and its write still settles.
 fn settle_embedding(
     txn: &WriteTransaction,
     memory: MemoryId,
@@ -660,7 +662,26 @@ fn settle_embedding(
             )
             .map_err(error)
         }
-        MemoryVectorSettlement::Withdrawn | MemoryVectorSettlement::NotQueued => apply_transition(
+        MemoryVectorSettlement::Withdrawn => {
+            apply_transition(
+                txn,
+                Transition::new(start, root, ProgressChange::Skip(obligation)).with_event_time(at),
+            )
+            .map_err(error)?;
+            for (step, stage) in (1..).zip([Stage::AutoEdges, Stage::TemporalEdges]) {
+                let links = memory_obligation(root, memory, stage);
+                if obligation_is_open(txn, root, links).map_err(error)? {
+                    apply_transition(
+                        txn,
+                        Transition::new(start.step(step), root, ProgressChange::Skip(links))
+                            .with_event_time(at),
+                    )
+                    .map_err(error)?;
+                }
+            }
+            Ok(())
+        }
+        MemoryVectorSettlement::NotQueued => apply_transition(
             txn,
             Transition::new(start, root, ProgressChange::Skip(obligation)).with_event_time(at),
         )

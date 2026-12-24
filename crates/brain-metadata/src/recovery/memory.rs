@@ -4787,6 +4787,90 @@ mod tests {
         }
 
         #[test]
+        fn a_memory_that_leaves_the_space_before_its_vector_skips_its_link_stages() {
+            use crate::space_settlement::{read_pipeline, PipelineStageState, Stage, WriteKey};
+            use crate::tables::memory::{flags, MEMORIES_TABLE};
+            use crate::{
+                commit_space_memory_vectors, link_queue, memory_embed_queue, MemoryVectorEntry,
+                MemoryVectorSettlement, SpaceMemoryVectors,
+            };
+
+            const AT: u64 = 1_700_000_000_000_003_000;
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let id = memory(9);
+            let sealed =
+                seal_encode_payloads(Some(&keys), scope, id, None, "forgotten early", &[]).unwrap();
+            let mut body = fingerprint_test_body(id, NAMESPACE, identity.space(), 14, [0; 32]);
+            body.deduplicate = false;
+            body.content_hash = None;
+            body.sealed_text = sealed.sealed_text;
+            body.text_len = sealed.text_len;
+            body.created_at_unix_nanos = AT;
+            let payload = SpaceEncodePayload::new(identity, body.request_id, body).unwrap();
+            assert!(payload.effects().embeds_later());
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &payload, &keys)
+                .unwrap();
+            let stages = || {
+                let read = db.read_txn().unwrap();
+                let write = WriteKey::for_memory(&read, id).unwrap().unwrap();
+                let pipeline = read_pipeline(&read, write).unwrap().unwrap();
+                [Stage::Embedding, Stage::AutoEdges, Stage::TemporalEdges]
+                    .map(|stage| pipeline.stage(stage).map(|stage| stage.state()))
+            };
+            assert_eq!(stages(), [Some(PipelineStageState::Queued); 3]);
+
+            // The memory leaves the space while it waits for its vector.
+            let txn = db.write_txn().unwrap();
+            {
+                let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+                row.flags &= !flags::ACTIVE;
+                memories.insert(id.to_be_bytes(), row).unwrap();
+            }
+            txn.commit().unwrap();
+
+            let record = SpaceMemoryVectors::new(
+                identity,
+                NAMESPACE,
+                [3; 16],
+                AT + 1,
+                vec![MemoryVectorEntry::withdrawn(id)],
+            )
+            .unwrap()
+            .seal(&keys)
+            .unwrap();
+            let frames = crate::memory_frames::MemoryFrameSink::new(
+                pin.generation().frame_paths().unwrap(),
+                pin.identity().space(),
+            );
+            let applied = commit_space_memory_vectors(
+                db.write_txn().unwrap(),
+                &record,
+                &keys,
+                &frames,
+                Lsn(43),
+            )
+            .unwrap();
+            assert_eq!(
+                applied.settlements(),
+                [(id, MemoryVectorSettlement::Withdrawn)]
+            );
+            {
+                let read = db.read_txn().unwrap();
+                assert!(memory_embed_queue(&read, 8).unwrap().is_empty());
+                assert!(link_queue(&read, 8).unwrap().is_empty());
+            }
+            assert_eq!(
+                stages(),
+                [Some(PipelineStageState::Skipped); 3],
+                "no stage of the write waits for links that are never queued"
+            );
+        }
+
+        #[test]
         fn memories_journal_write_identity() {
             use crate::space_settlement::WriteKey;
 
