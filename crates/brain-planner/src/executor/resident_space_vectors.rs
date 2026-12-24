@@ -48,6 +48,7 @@ use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 mod disk_ivf;
 mod hype;
 mod memory_ann;
+mod recall_costs;
 mod statements;
 mod warm_readiness;
 
@@ -61,6 +62,9 @@ pub use disk_ivf::{
     L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused, ManifestOpener, ManifestPayload,
     PayloadError, PayloadRefusal, PinnedBytes, ViewBudget, ViewLoadError,
 };
+
+use recall_costs::SpaceRecallCosts;
+
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
 pub use memory_ann::{
     ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, AnnStepRead, MemoryAnn, PinnedAnn,
@@ -585,6 +589,7 @@ pub struct ResidentSpaceVectors {
     hype: ResidentHypeVectors,
     memory_ann: MemoryAnn,
     disk_ivf: DiskIvf,
+    recall_costs: SpaceRecallCosts,
 }
 
 impl ResidentSpaceVectors {
@@ -607,6 +612,7 @@ impl ResidentSpaceVectors {
             memory_ann: MemoryAnn::new(identity, IndexParams::default())
                 .expect("the default index parameters are in range"),
             disk_ivf: DiskIvf::new(),
+            recall_costs: SpaceRecallCosts::default(),
         })
     }
 
@@ -636,6 +642,11 @@ impl ResidentSpaceVectors {
     /// The generation's published disk-tier memory index.
     pub fn disk_ivf(&self) -> &DiskIvf {
         &self.disk_ivf
+    }
+
+    /// The generation's measured recall costs outside the memory-vector lane.
+    pub fn recall_costs(&self) -> &SpaceRecallCosts {
+        &self.recall_costs
     }
 
     /// Whether `set` is ready for a recall; `None` while a change holds it.
@@ -1125,6 +1136,118 @@ pub mod fixture {
                 frames,
                 next_lsn: Mutex::new(2),
             }
+        }
+
+        /// Publish a generation with sealed vectors and open its resident records.
+        pub fn resident(
+            memories: &[Memory],
+            text: &str,
+        ) -> (crate::executor::ResidentSpaceRecords, tempfile::TempDir) {
+            use std::num::NonZeroU64;
+            use std::sync::Arc;
+
+            use brain_crypto::{
+                generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica,
+            };
+            use brain_metadata::{
+                test_support::write_memory_text, GenerationKeyState, GenerationRootKeys,
+                PublishedSpaceRecords, SpacePlacements, SpaceProvisionOutcome,
+                SpacePublicationContinuation, StagedSpaceRegistration,
+            };
+            use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
+
+            use crate::executor::{ResidentSpaceRecords, SpaceReadCapacity};
+
+            let dir = tempfile::tempdir().unwrap();
+            let catalog =
+                NamespaceCatalog::reconcile(dir.path(), &[(NAMESPACE.raw(), "fixture".into())])
+                    .unwrap();
+            let namespace = catalog.lookup(NAMESPACE).unwrap();
+            std::fs::create_dir_all(namespace.root()).unwrap();
+            let control = MetadataDb::open(namespace.metadata_db()).unwrap();
+            let placement_limit = NonZeroU64::MIN;
+            SpacePlacements::new(control.db(), namespace.uuid(), placement_limit)
+                .unwrap()
+                .initialize()
+                .unwrap();
+            let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+            let signer = LogSigner::generate().unwrap();
+            let mut custody = GenerationKeystore::create(
+                &dir.path().join("custody"),
+                Arc::new(MemoryReplica::new()),
+                signer.verifier(),
+            )
+            .unwrap();
+            let store = SlotStoreBounds::default();
+            let placement = {
+                let mut publication = SpacePublicationContinuation::new(
+                    &control,
+                    &catalog,
+                    NAMESPACE,
+                    &mut custody,
+                    &ring,
+                    store.page_cache_bytes(),
+                    placement_limit,
+                )
+                .unwrap();
+                let registration = StagedSpaceRegistration::new(
+                    namespace.uuid(),
+                    space(),
+                    [4; 16],
+                    AT,
+                    "fixture".into(),
+                    None,
+                )
+                .unwrap();
+                let SpaceProvisionOutcome::Published(receipt) =
+                    publication.provision_first(registration).unwrap()
+                else {
+                    panic!("fresh fixture must publish its generation");
+                };
+                publication
+                    .active_after_publication(receipt)
+                    .unwrap()
+                    .placement()
+            };
+
+            let identity = placement.intent().identity();
+            let paths = SpaceGenerationPaths::new(dir.path(), &namespace, identity).unwrap();
+            let GenerationKeyState::Live(key) =
+                GenerationRootKeys::new(identity, &mut custody, &ring)
+                    .unwrap()
+                    .lookup_existing()
+                    .unwrap()
+            else {
+                panic!("published fixture must hold a generation key");
+            };
+            let (db, pin) = PublishedSpaceRecords::pin(&paths, placement, key)
+                .unwrap()
+                .open_clean_pinned(store.page_cache_bytes())
+                .unwrap();
+            let generation = Self {
+                _dir: dir,
+                identity,
+                db,
+                frames: pin.generation().frame_paths().unwrap(),
+                next_lsn: Mutex::new(2),
+            };
+            generation.add(memories);
+            let txn = generation.db.write_txn().unwrap();
+            for memory in memories {
+                write_memory_text(&txn, id(memory.slot), text);
+            }
+            txn.commit().unwrap();
+            let Self { db, _dir, .. } = generation;
+            drop(db);
+            let resident = ResidentSpaceRecords::open_with_readers(
+                pin,
+                NAMESPACE,
+                &catalog,
+                store,
+                SpaceReadCapacity::DEFAULT,
+            )
+            .unwrap();
+            (resident, _dir)
         }
 
         fn scope(&self) -> RowScope {

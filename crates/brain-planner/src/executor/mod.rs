@@ -5,6 +5,7 @@
 //! ForgetOutcome that wire handlers use for outcome classification.
 //! Writes are owned by `brain_ops::RealWriterHandle::submit(Write)`.
 
+mod adaptive_cost;
 pub mod analogical;
 pub mod claim_text;
 pub mod context;

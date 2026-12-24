@@ -1,10 +1,10 @@
 //! The access path of a recall's memory-vector lane, chosen at plan time from the space's
-//! statistics, the shard's measured costs and the time the request has left.
+//! statistics, measured costs and the time the request has left.
 //!
 //! A space is never refused because it grew. The plan takes the cheaper path by estimate: the
 //! space's approximate nearest-neighbour index when one is ready and its probe is estimated
 //! cheaper than the exact scan, otherwise the exact scan. A scan estimated dearer than a probe
-//! asks for the index, so later recalls of a growing space probe instead of scanning. The
+//! can ask for the index when that probe would save a material amount of time. The
 //! lane's share of the deadline is only an upper bound: a scan that does not fit it stops at
 //! its end, reporting the read incomplete. The executor carries out the planned path.
 
@@ -44,8 +44,8 @@ impl AnnState {
     }
 }
 
-/// Measured running means of the shard's memory-vector lane work; `None` before the first
-/// observation of that work.
+/// The shard's measured row and probe costs and the space generation's measured rest of
+/// execution. Each estimate is absent until observed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VectorCosts {
     exact_row: Option<Duration>,
@@ -57,7 +57,7 @@ pub struct VectorCosts {
 
 impl VectorCosts {
     /// `exact_row` is one exact-scan row, `ann_probe` one index probe with its exact
-    /// re-scores, and `rest` the recall execution that follows the lane.
+    /// re-scores, and `rest` the space's estimate plus deviation for execution outside the lane.
     #[must_use]
     pub const fn new(
         exact_row: Option<Duration>,
@@ -72,7 +72,7 @@ impl VectorCosts {
         }
     }
 
-    /// The same costs with the rest of execution straying `spread` from recall to recall.
+    /// The same costs with the space's measured rest deviation from at least two recalls.
     #[must_use]
     pub const fn with_rest_spread(self, spread: Duration) -> Self {
         Self {
@@ -245,14 +245,13 @@ impl VectorAccess {
     /// inverse of its live ratio, so the tombstoned nodes it skips still leave the beam it
     /// asked for; a read whose admitted rows are not the index's rows, or a beam wider than the
     /// index runs, is never probed. Otherwise the scan runs, within its share of the time left:
-    /// what the rest of the recall's measured execution leaves of it.
+    /// subtract the space generation's measured rest, or divide the remaining time between
+    /// the lane and the rest while the rest is unmeasured.
     ///
     /// A scan asks for the index (when the space has none, or one refused for budget) only
     /// when a probe is estimated cheaper and the saving is material: the scan does not fit
-    /// its share, or the probe saves more than the rest of a recall strays from one recall to
-    /// the next. A saving within that spread is not one a caller can observe, so a space whose
-    /// scan is that cheap stays exact and leaves the shard's index memory to the spaces that
-    /// need it.
+    /// its share, or the probe saves more than the space generation's measured rest spread.
+    /// Until two rest samples are measured, only a scan exceeding its share qualifies.
     #[must_use]
     pub fn plan(rows: u64, stats: &VectorAccessStats, limit: NonZeroUsize) -> Self {
         let costs = stats.costs;
@@ -283,7 +282,7 @@ impl VectorAccess {
         let material = exact > exact_share
             || costs
                 .rest_spread
-                .is_none_or(|spread| exact.saturating_sub(probe) > spread);
+                .is_some_and(|spread| exact.saturating_sub(probe) > spread);
         let wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
             && !stats.filtered
             && material
@@ -375,14 +374,12 @@ fn scaled(per_row: Duration, rows: u64) -> Duration {
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
-/// The lane's part of `time_left`, measured from plan time: what the rest of the recall's
-/// measured execution leaves, so a lane that stops at its share leaves the rest the time it
-/// needs. While the rest is unmeasured, the lane's cost against its cost plus the rest's,
-/// split equally while both are unmeasured.
+/// The time left at plan time after reserving the space generation's measured rest.
+/// While the rest is unmeasured, split the time between the lane and the rest.
 fn share_of(lane: Option<Duration>, rest: Option<Duration>, time_left: Duration) -> Duration {
     match rest {
         Some(rest) => time_left.saturating_sub(rest),
-        None => StageShare::of_costs(&[lane, rest]).of(time_left),
+        None => StageShare::of_costs(&[lane, None]).of(time_left),
     }
 }
 
@@ -488,7 +485,7 @@ mod tests {
                         || stats
                             .costs()
                             .rest_spread()
-                            .is_none_or(|spread| exact - probe > spread)
+                            .is_some_and(|spread| exact - probe > spread)
                 );
             }
         }

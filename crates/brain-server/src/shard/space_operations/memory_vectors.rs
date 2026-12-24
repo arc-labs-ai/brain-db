@@ -286,7 +286,7 @@ fn meaning_text(
 fn stored_vectors<'r>(
     applied: &'r SpaceMemoryVectorsApplied,
     record: &'r SealedSpaceMemoryVectors,
-) -> impl Iterator<Item = (MemoryId, &'r [f32; VECTOR_DIM])> {
+) -> impl Iterator<Item = (MemoryId, &'r [f32; VECTOR_DIM])> + Clone {
     applied
         .settlements()
         .iter()

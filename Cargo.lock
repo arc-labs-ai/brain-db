@@ -588,6 +588,7 @@ name = "brain-planner"
 version = "0.4.3"
 dependencies = [
  "brain-core",
+ "brain-crypto",
  "brain-embed",
  "brain-index",
  "brain-metadata",

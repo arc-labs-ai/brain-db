@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::bounds::SlotStoreBounds;
-use brain_core::{MemoryId, VECTOR_DIM};
+use brain_core::{MemoryId, SpaceId, VECTOR_DIM};
 use brain_index::IndexParams;
 use brain_metadata::memory_frames::GenerationFrameReader;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::RowScope;
 use brain_storage::frames::SegmentHandles;
+use brain_storage::SpaceIdentity;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
@@ -20,17 +21,18 @@ use super::{
     admits_vector_row, exact_vector_score, run_vector_path, ExactRecallInputs, RecallPipeline,
     VectorPathPlan, VectorPathRun, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
 };
+use crate::config::PlannerConfig;
 use crate::executor::resident_space_vectors::fixture::{
     axis, id, keys, random, space, toward, Generation, Memory, MODEL, NAMESPACE,
 };
 use crate::executor::{
-    AnnBudget, AnnBuildStep, AnnGraph, MemoryAnn, QueryExecutionError, ResidentSpaceVectors,
-    VectorAccessCosts,
+    AnnBudget, AnnBuildStep, AnnGraph, MemoryAnn, QueryDeadline, QueryExecutionError,
+    ResidentSpaceVectors, VectorAccessCosts,
 };
 use crate::query::{
-    AccessStrategy, AnnState, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, QueryBudget,
-    QueryScope, RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorCosts,
-    VectorPath,
+    AccessStrategy, AnnState, AnnTopK, BoundQuery, Estimate, Hydrate, Limit, LogicalPlan,
+    OperatorBudget, PhysicalPlan, QueryBudget, QueryScope, RowPredicateSummary, SpacePlanContext,
+    UnaryOperator, VectorAccess, VectorAccessStats, VectorCosts, VectorPath, EXACT_RECALL_BUDGET,
 };
 
 /// The narrowest accepted graph, so debug builds insert quickly.
@@ -258,6 +260,88 @@ fn an_index_path_executes_only_over_the_index_it_was_planned_on() {
         Duration::ZERO,
     );
     assert_eq!(ids(&run).first().copied(), Some(id(1)));
+}
+
+#[test]
+fn a_small_space_recall_completes_its_semantic_lane_after_large_recalls_on_the_shard() {
+    let rows = 100;
+    let cue = "fixture";
+    let query = axis(1);
+    let memories: Vec<_> = (1..=rows).map(|slot| Memory::new(slot, query)).collect();
+    let (records, _dir) = Generation::resident(&memories, cue);
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let store = SlotStoreBounds::default();
+    let small = ResidentSpaceVectors::new(identity, store);
+    let large_identity = SpaceIdentity::new(
+        identity.namespace(),
+        SpaceId::from([9; 16]),
+        identity.generation(),
+    )
+    .unwrap();
+    let large = ResidentSpaceVectors::new(large_identity, store);
+    let costs = VectorAccessCosts::default();
+    // The 50k-row scan costs about 12 µs per row and has about one second of other work.
+    let large_rows = 50_000;
+    costs.record_exact(
+        Duration::from_micros(12) * large_rows,
+        u64::from(large_rows),
+    );
+    for rest in [Duration::from_millis(950), Duration::from_millis(1050)] {
+        large.recall_costs().record_rest(rest);
+    }
+    let large_rest = large.recall_costs().rest();
+    assert!(large_rest.0.unwrap() >= Duration::from_secs(1));
+
+    let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(1), Arc::default());
+    let scope = QueryScope::from_authorized(identity);
+    let limit = NonZeroUsize::MIN.get();
+    let bound = BoundQuery::new(
+        scope,
+        Some(cue),
+        Some(VECTOR_DIM),
+        RowPredicateSummary::Unfiltered,
+        limit,
+        deadline.expires_at(),
+    )
+    .unwrap();
+    let semantic = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, limit).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(semantic, limit).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let inputs =
+        ExactRecallInputs::new(cue, Some((MODEL, &query)), 0.0).with_memory_access(&small, &costs);
+    let config = PlannerConfig::default();
+    let answer = read
+        .plan_and_execute_recall(
+            deadline,
+            inputs,
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            (
+                |stats, _| {
+                    let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+                    Ok(
+                        PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context)
+                            .unwrap(),
+                    )
+                },
+                |error| error,
+            ),
+        )
+        .unwrap();
+
+    let lane = answer
+        .vector_outcome()
+        .expect("the recall ran its semantic lane");
+    assert_eq!(lane.path(), VectorPath::Exact);
+    assert_eq!(lane.rows_visited(), rows);
+    assert_eq!(lane.rows_scored(), rows);
+    // A complete exact lane carries no semantic degraded marker.
+    assert!(lane.complete());
+    assert_eq!(answer.into_parts().0.len(), limit);
+    assert!(small.recall_costs().rest().0.is_some());
+    assert_eq!(large.recall_costs().rest(), large_rest);
 }
 
 #[test]

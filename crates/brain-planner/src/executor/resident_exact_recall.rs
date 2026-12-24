@@ -351,7 +351,7 @@ struct MemoryAccess<'a> {
 
 impl MemoryAccess<'_> {
     /// What the planner reads to choose the memory-vector lane's path: the pinned index
-    /// state, the shard's measured costs, and the time the request has left now.
+    /// state, the shard's lane costs, the space's rest, and the time the request has left.
     fn stats(&self, deadline: &QueryDeadline) -> VectorAccessStats {
         let now = Instant::now();
         *self.planned_at.lock() = Some(now);
@@ -374,7 +374,8 @@ impl MemoryAccess<'_> {
                 .record_exact(outcome.elapsed, outcome.rows_visited),
             VectorPath::Ann { .. } => self.costs.record_ann(outcome.elapsed),
         }
-        self.costs
+        self.vectors
+            .recall_costs()
             .record_rest(execute.saturating_sub(outcome.elapsed));
     }
 }
