@@ -573,6 +573,7 @@ impl SpaceOperations {
                 let result = brain_ops::handlers::query::handle_query_explain(
                     request,
                     read.records(),
+                    None,
                     deadline_at,
                     |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
                 );

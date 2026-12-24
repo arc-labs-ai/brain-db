@@ -348,15 +348,12 @@ impl MemoryAccess<'_> {
     /// What the planner reads to choose the memory-vector lane's path: the pinned index
     /// state, the shard's measured costs, and the time the request has left now.
     fn stats(&self, deadline: &QueryDeadline) -> VectorAccessStats {
-        let ef_search = NonZeroUsize::new(self.vectors.memory_ann().params().ef_search)
-            .unwrap_or(NonZeroUsize::MIN);
-        VectorAccessStats::new(
+        self.costs.access_stats(
+            self.vectors,
             self.pin.state(),
-            self.costs.costs(),
             deadline
                 .expires_at()
                 .saturating_duration_since(Instant::now()),
-            ef_search,
         )
     }
 

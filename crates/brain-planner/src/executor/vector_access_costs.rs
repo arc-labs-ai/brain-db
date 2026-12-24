@@ -1,11 +1,13 @@
 //! The shard's measured costs of the memory-vector lane, read by the planner to choose a
 //! lane's access path and written by the executor after every lane it carries out.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use brain_core::deadline::MeasuredCost;
 
-use crate::query::VectorCosts;
+use crate::executor::ResidentSpaceVectors;
+use crate::query::{AnnState, VectorAccessStats, VectorCosts};
 
 /// Running means of one shard's memory-vector lane work: one exact-scan row, one index
 /// probe with its exact re-scores, and the recall execution after the lane. Lock-free; one
@@ -26,6 +28,21 @@ impl VectorAccessCosts {
             self.ann_probe.mean(),
             self.rest.mean(),
         )
+    }
+
+    /// What the planner reads to choose the memory-vector lane's path over `vectors`: the
+    /// index state `ann` pinned for the read, these measured costs, the time the request has
+    /// left, and the beam the space's index parameters ask of a probe.
+    #[must_use]
+    pub fn access_stats(
+        &self,
+        vectors: &ResidentSpaceVectors,
+        ann: AnnState,
+        time_left: Duration,
+    ) -> VectorAccessStats {
+        let ef_search =
+            NonZeroUsize::new(vectors.memory_ann().params().ef_search).unwrap_or(NonZeroUsize::MIN);
+        VectorAccessStats::new(ann, self.costs(), time_left, ef_search)
     }
 
     /// One exact scan that visited `rows` rows in `elapsed`; a scan that visited no row

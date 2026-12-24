@@ -28,14 +28,14 @@ use brain_planner::executor::{
     ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
     RecallLaneMetrics, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
     ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
-    StatementVectorAdmission, StatementVectorWidth, WeighingAccount,
+    StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, WeighingAccount,
 };
 use brain_planner::plan::recall::{SaidAtWindow, ScopedRecallLoweringError};
 use brain_planner::query::{
     AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
     LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget, OperatorMetrics,
     PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan, SpacePlanContext,
-    SpaceStats, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    SpaceStats, VectorAccessStats, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -714,6 +714,9 @@ pub struct ResidentRecall {
     /// The space's answered questions, kept when the question lane was
     /// admitted; a passage recall measures its relevance populations from them.
     answered_questions: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
+    /// The space's memory vectors and the shard's measured lane costs; without them the
+    /// memory-vector lane is planned as an exact scan to the request deadline.
+    memory_access: Option<(Arc<ResidentSpaceVectors>, Arc<VectorAccessCosts>)>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
     /// When preparation began; a served recall's latency runs from here.
@@ -777,6 +780,32 @@ fn resident_recall_binding(
         })
         .transpose()?;
     Ok((bound, logical, lookup))
+}
+
+/// The space's memory vectors and the shard's measured memory-vector lane costs, from which
+/// QUERY_EXPLAIN plans the lane's access path as RECALL does.
+#[derive(Clone, Copy)]
+pub struct MemoryVectorAccess<'a> {
+    vectors: &'a ResidentSpaceVectors,
+    costs: &'a VectorAccessCosts,
+}
+
+impl<'a> MemoryVectorAccess<'a> {
+    #[must_use]
+    pub fn new(vectors: &'a ResidentSpaceVectors, costs: &'a VectorAccessCosts) -> Self {
+        Self { vectors, costs }
+    }
+
+    /// The lane's planning statistics now: the index state pinned at this call, the
+    /// measured costs and the time left before `deadline`.
+    #[must_use]
+    pub fn stats(self, deadline: Instant) -> VectorAccessStats {
+        self.costs.access_stats(
+            self.vectors,
+            self.vectors.memory_ann().pin().state(),
+            deadline.saturating_duration_since(Instant::now()),
+        )
+    }
 }
 
 /// Inspect exact passage RECALL against the generation's statistics: the plan shows
@@ -977,6 +1006,7 @@ impl ResidentRecall {
             occurrence_names: None,
             statement_vectors: None,
             answered_questions: None,
+            memory_access: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
             started,
@@ -1066,6 +1096,18 @@ impl ResidentRecall {
             }
             admission => Ok((self, admission)),
         }
+    }
+
+    /// Plans the memory-vector lane from the index state of `vectors` and the shard's
+    /// measured `costs`, and records what the lane it carried out cost into `costs`.
+    #[must_use]
+    pub fn with_memory_access(
+        mut self,
+        vectors: &Arc<ResidentSpaceVectors>,
+        costs: &Arc<VectorAccessCosts>,
+    ) -> Self {
+        self.memory_access = Some((Arc::clone(vectors), Arc::clone(costs)));
+        self
     }
 
     pub fn with_trace_identity(mut self, build: &'static str, request: ServerRequestId) -> Self {
@@ -1284,6 +1326,9 @@ impl ResidentRecall {
         }
         if let Some((build, request)) = self.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
+        }
+        if let Some((vectors, costs)) = &self.memory_access {
+            inputs = inputs.with_memory_access(vectors, costs);
         }
         if req.state == MemoryListStateWire::Forgotten {
             inputs = inputs.with_restorable_tombstones();
@@ -3802,6 +3847,7 @@ pub mod tests {
             occurrence_names: None,
             statement_vectors: None,
             answered_questions: None,
+            memory_access: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
@@ -3891,6 +3937,7 @@ pub mod tests {
             occurrence_names: None,
             statement_vectors: None,
             answered_questions: None,
+            memory_access: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
@@ -4284,6 +4331,7 @@ pub mod tests {
         let explained = crate::handlers::query::handle_query_explain(
             explain_request("needle"),
             &permit,
+            None,
             deadline.expires_at(),
             recall_test_space_key,
         )
