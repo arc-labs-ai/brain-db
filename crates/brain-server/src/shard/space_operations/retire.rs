@@ -60,6 +60,25 @@ impl RetireJob {
     }
 }
 
+#[cfg(test)]
+impl RetireJob {
+    /// A delete of `space` admitted under `request_id`, and the receiver its
+    /// caller waits on.
+    pub fn waiting(
+        space: &str,
+        request_id: RequestId,
+    ) -> (Self, flume::Receiver<Result<SpaceDeleteResponse, OpError>>) {
+        let (reply, answer) = LaneReply::channel();
+        let job = Self {
+            space: space.to_owned(),
+            request_id,
+            request_digest: [0; 32],
+            reply,
+        };
+        (job, answer)
+    }
+}
+
 /// A delete staged under the space's writer, waiting for its record to
 /// sync. Its slot is `Retiring`, and so is its placement.
 struct StagedRetire {

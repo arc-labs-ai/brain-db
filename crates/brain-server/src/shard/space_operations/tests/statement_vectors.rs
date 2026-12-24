@@ -503,7 +503,8 @@ fn statement_visibility_ack_queues_behind_a_client_write_holding_the_space() {
             vec![seeded.stored]
         );
 
-        // A client write arriving behind the acknowledgement is served after it.
+        // A client write arriving behind the acknowledgement starts ahead of
+        // it: its record reaches the log while the acknowledgement waits.
         let behind = create_organization(&fixture, &owner, concept, [7; 16], "Initech");
         assert_eq!(
             admissions.recv_async().await,
@@ -511,6 +512,16 @@ fn statement_visibility_ack_queues_behind_a_client_write_holding_the_space() {
         );
         deliver(held_record, &owner, Lsn(seeded.next_lsn));
         holding.await.unwrap();
+        let behind_record = tokio::select! {
+            biased;
+            warm = &mut warm => panic!(
+                "the visibility acknowledgement finished ahead of the client write behind it: \
+                 {warm:?}"
+            ),
+            record = drain.recv_async() => record.unwrap(),
+        };
+        deliver(behind_record, &owner, Lsn(seeded.next_lsn + 1));
+        behind.await.unwrap();
         warm.await.unwrap();
         assert!(derivation::awaiting_visibility(&fixture, &owner)
             .await
@@ -520,12 +531,6 @@ fn statement_visibility_ack_queues_behind_a_client_write_holding_the_space() {
             pending - 1,
             "the ENCODE waiting on the stored vector's visibility completes its stage"
         );
-        deliver(
-            drain.recv_async().await.unwrap(),
-            &owner,
-            Lsn(seeded.next_lsn + 1),
-        );
-        behind.await.unwrap();
         assert!(matches!(
             admissions.try_recv(),
             Err(flume::TryRecvError::Empty)

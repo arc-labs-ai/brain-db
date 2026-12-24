@@ -2497,6 +2497,12 @@ impl LaneWork for LaneJob {
             group.absorb(next);
         }
     }
+
+    /// A client write may start ahead of a waiting background job. A space
+    /// delete and the rebuild steps keep their admission place behind it.
+    fn precedes_waiting_background(&self) -> bool {
+        matches!(self, Self::Write(_))
+    }
 }
 
 /// A write staged for the log: its record, what applies it, and the work it
