@@ -19,6 +19,8 @@ pub mod confidence_sweep;
 pub mod counter_reconcile;
 mod cycle_deadline;
 pub mod decay;
+#[cfg(test)]
+mod deep_space_backoff;
 pub mod edge_scrub;
 pub mod entity_collect;
 pub mod entity_gc;

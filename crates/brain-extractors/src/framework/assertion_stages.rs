@@ -21,6 +21,8 @@ use brain_core::time::Span;
 use brain_core::MemoryId;
 use brain_llm::client::{ProviderCallDetail, ProviderCallDiagnostics};
 
+#[cfg(test)]
+mod deep_compose_window;
 mod pipeline;
 mod windows;
 pub use pipeline::{

@@ -26,6 +26,12 @@ mod checkpoint_progress;
 pub mod compaction;
 pub mod counting_backend;
 pub mod db;
+#[cfg(test)]
+mod deep_concurrency_limits_metadata;
+#[cfg(test)]
+mod deep_graph_cells;
+#[cfg(test)]
+mod deep_id_allocation;
 pub mod entity;
 pub mod erasure_receipt;
 mod evidence_reclaim;

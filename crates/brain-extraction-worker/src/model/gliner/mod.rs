@@ -1,4 +1,6 @@
 mod admission;
+#[cfg(test)]
+mod deep_extraction_worker;
 mod spans;
 mod windows;
 
