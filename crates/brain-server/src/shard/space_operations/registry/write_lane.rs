@@ -1,4 +1,4 @@
-//! One space's write lane: the FIFO that orders every write to a resident
+//! One space's write lane: the queue that orders every write to a resident
 //! space.
 //!
 //! A lane admits any number of foreground writes, each holding a
@@ -10,8 +10,15 @@
 //! and is answered [`BackpressureCause::QueueFull`] with a retry estimate
 //! taken from the lane's measured service time, as is a caller that finds
 //! the line full. Every refusal a caller receives is counted under the
-//! refused job's class. Jobs start strictly in admission order on the
-//! lane's driver. Consecutive jobs
+//! refused job's class. Jobs start in admission order within each class on
+//! the lane's driver. A background job the driver reaches yields to the
+//! foreground jobs admitted behind it that [may
+//! precede](LaneWork::precedes_waiting_background) it, for a share of the
+//! lane derived from both classes' measured service times (see
+//! `SeatCounts::background_turns`); it then starts before any later job,
+//! so background work always progresses and a client write waits behind at
+//! most one background job. A foreground job that may not precede it runs
+//! behind it, as do jobs admitted before it. Consecutive jobs
 //! that [join](LaneWork::joins) run as one group: the driver hands the
 //! group's head every job that joins it, in admission order, so the group
 //! shares one WAL append and one sync. A job whose deadline
@@ -120,6 +127,13 @@ pub trait LaneWork: Send + 'static {
     {
         let _ = next;
     }
+
+    /// Whether this foreground job may start ahead of a background job
+    /// admitted before it. A job that must run behind every job the lane
+    /// already holds keeps the default, which keeps its admission place.
+    fn precedes_waiting_background(&self) -> bool {
+        false
+    }
 }
 
 /// Whether the submitter must start the lane's driver.
@@ -199,6 +213,31 @@ struct LaneJob<J> {
     reservation: Option<WriteReservation>,
 }
 
+impl<J> LaneJob<J> {
+    /// Whether the job may still start: neither started nor answered.
+    fn turn_open(&self) -> bool {
+        self.turn.0.load(Ordering::Acquire) == JobTurn::WAITING
+    }
+}
+
+/// A background job the driver reached, waiting aside while later
+/// foreground groups start ahead of it.
+struct WaitingBackground<J> {
+    job: LaneJob<J>,
+    /// Foreground groups that may still start ahead of it.
+    turns: usize,
+}
+
+impl<J> WaitingBackground<J> {
+    fn spent(&self) -> bool {
+        self.turns == 0
+    }
+
+    fn into_job(self) -> LaneJob<J> {
+        self.job
+    }
+}
+
 /// What a started group holds for each of its jobs until the group is
 /// answered.
 struct Seat {
@@ -218,6 +257,9 @@ struct SeatCounts {
     seat_waiters: NonZeroUsize,
     /// Time from a group's start to its answer.
     service: Ewma,
+    /// The same, per class of the group's head job, indexed like
+    /// [`JobClass::ALL`].
+    class_service: [Ewma; JobClass::ALL.len()],
     metrics: Arc<RegistryMetrics>,
     /// Notified whenever the background seat is freed, so a caller waiting
     /// for the lane to go idle sees a seat freed outside the lane's driver.
@@ -272,6 +314,28 @@ impl SeatCounts {
         line.held = false;
         drop(line);
         self.idle.notify();
+    }
+
+    fn class_service(&self, class: JobClass) -> &Ewma {
+        match class {
+            JobClass::Foreground => &self.class_service[0],
+            JobClass::Background => &self.class_service[1],
+        }
+    }
+
+    /// Foreground groups a waiting background job lets start ahead of it.
+    /// While both classes wait, the lane's service time is shared equally
+    /// between them (1 / [`JobClass::ALL`] each), so a background job yields
+    /// for as many foreground groups as fit in its own measured service
+    /// time: ⌈S_background / S_foreground⌉, at least one. Until both classes
+    /// have a measured service time, the job keeps its admission place.
+    fn background_turns(&self) -> usize {
+        let background = self.class_service(JobClass::Background).micros();
+        let foreground = self.class_service(JobClass::Foreground).micros();
+        if background == 0 || foreground == 0 {
+            return 0;
+        }
+        usize::try_from(background.div_ceil(foreground)).unwrap_or(usize::MAX)
     }
 
     /// Jobs admitted and not yet answered, both classes; a background seat
@@ -435,6 +499,8 @@ impl Drop for SeatTicket {
 pub struct LaneSeats {
     counts: Arc<SeatCounts>,
     started: Instant,
+    /// The class of the group's head job.
+    class: JobClass,
     seats: Vec<Seat>,
 }
 
@@ -442,6 +508,7 @@ impl Drop for LaneSeats {
     fn drop(&mut self) {
         let service = self.started.elapsed();
         self.counts.service.record(service);
+        self.counts.class_service(self.class).record(service);
         for seat in self.seats.drain(..) {
             self.counts.metrics.write_served(
                 self.started.saturating_duration_since(seat.admitted_at),
@@ -540,6 +607,7 @@ impl<J: LaneWork> WriteLane<J> {
                 background: Mutex::new(SeatLine::default()),
                 seat_waiters,
                 service: Ewma::default(),
+                class_service: Default::default(),
                 metrics,
                 idle,
             }),
@@ -680,51 +748,97 @@ impl<J: LaneWork> WriteLane<J> {
         self.drive_with(SerialRunner(run)).await;
     }
 
-    /// Start admitted jobs in admission order through `runner` until the
-    /// lane is empty and the runner has settled every group. Each started
-    /// job takes into its group every job queued right behind it that
-    /// [joins](LaneWork::joins) it; the group's seats and reservations are
-    /// freed once the runner has answered every job in it. Before it starts
-    /// a group, and whenever the lane is empty, the driver settles whatever
-    /// the runner can settle. Exactly one driver runs per lane: start it
-    /// only on [`LaneAdmission::StartDriver`].
+    /// Start admitted jobs through `runner` until the lane is empty and the
+    /// runner has settled every group. Jobs start in admission order, except
+    /// that a background job the driver reaches waits aside while up to
+    /// `SeatCounts::background_turns` groups of later foreground jobs that
+    /// [may precede it](LaneWork::precedes_waiting_background) start; it
+    /// starts as soon as its turns are spent, the lane holds no other job,
+    /// or a later job may not precede it. Each started job takes into its
+    /// group every job queued right behind it that [joins](LaneWork::joins)
+    /// it; the group's seats and reservations are freed once the runner has
+    /// answered every job in it. Before it starts a group, and whenever the
+    /// lane is empty, the driver settles whatever the runner can settle.
+    /// Exactly one driver runs per lane: start it only on
+    /// [`LaneAdmission::StartDriver`].
     pub async fn drive_with<R: LaneRunner<J>>(&self, mut runner: R) {
         let mut next: Option<LaneJob<J>> = None;
+        let mut waiting: Option<WaitingBackground<J>> = None;
         loop {
             if runner.settleable() {
                 runner.settle().await;
                 continue;
             }
-            let job = match next.take() {
-                Some(job) => job,
-                None => match self.rx.try_recv() {
-                    Ok(job) => job,
-                    Err(_) if runner.unsettled() => {
-                        let arrived = futures_lite::future::or(
-                            async {
-                                runner.until_settleable().await;
-                                None
-                            },
-                            async { self.rx.recv_async().await.ok() },
-                        )
-                        .await;
-                        match arrived {
-                            Some(job) => job,
+            // A waiting background job whose turns are spent starts before
+            // any later job, and one the lane has nothing else for starts
+            // at once; either way it does not wait aside again.
+            let spent = waiting
+                .take_if(|aside| aside.spent())
+                .map(WaitingBackground::into_job);
+            let (job, reached) = match spent {
+                Some(job) => (job, true),
+                None => match next.take() {
+                    Some(job) => (job, false),
+                    None => match self.rx.try_recv() {
+                        Ok(job) => (job, false),
+                        Err(_) if waiting.is_some() => match waiting.take() {
+                            Some(aside) => (aside.into_job(), true),
                             None => continue,
+                        },
+                        Err(_) if runner.unsettled() => {
+                            let arrived = futures_lite::future::or(
+                                async {
+                                    runner.until_settleable().await;
+                                    None
+                                },
+                                async { self.rx.recv_async().await.ok() },
+                            )
+                            .await;
+                            match arrived {
+                                Some(job) => (job, false),
+                                None => continue,
+                            }
                         }
-                    }
-                    Err(_) => {
-                        self.running.store(false, Ordering::SeqCst);
-                        // A job sent after the empty receive but before
-                        // `running` was cleared found the driver still
-                        // running; reclaim the lane for it unless its
-                        // submitter already started a new driver.
-                        if self.rx.is_empty() || self.running.swap(true, Ordering::SeqCst) {
-                            return;
+                        Err(_) => {
+                            self.running.store(false, Ordering::SeqCst);
+                            // A job sent after the empty receive but before
+                            // `running` was cleared found the driver still
+                            // running; reclaim the lane for it unless its
+                            // submitter already started a new driver.
+                            if self.rx.is_empty() || self.running.swap(true, Ordering::SeqCst) {
+                                return;
+                            }
+                            continue;
                         }
+                    },
+                },
+            };
+            let job = match (reached, job.class, waiting.take()) {
+                (true, _, aside) => {
+                    waiting = aside;
+                    job
+                }
+                (false, JobClass::Background, None) => {
+                    let turns = self.counts.background_turns();
+                    if turns > 0 {
+                        waiting = Some(WaitingBackground { job, turns });
                         continue;
                     }
-                },
+                    job
+                }
+                (false, JobClass::Foreground, Some(aside))
+                    if aside.job.turn_open() && job.work.precedes_waiting_background() =>
+                {
+                    waiting = Some(aside);
+                    job
+                }
+                (false, _, Some(aside)) => {
+                    // The job behind may not precede the waiting background
+                    // job, or that job was already answered: it starts first.
+                    next = Some(job);
+                    aside.into_job()
+                }
+                (false, _, None) => job,
             };
             let started = Instant::now();
             let Some(LaneJob {
@@ -742,8 +856,14 @@ impl<J: LaneWork> WriteLane<J> {
                 admitted_at,
                 _reservation: reservation,
             }];
-            while let Ok(queued) = self.rx.try_recv() {
-                if !work.joins(&queued.work) {
+            // A job already held for the next turn is ahead of every queued
+            // job, so the group takes none of them past it.
+            while next.is_none() {
+                let Ok(queued) = self.rx.try_recv() else {
+                    break;
+                };
+                let passes = waiting.is_none() || queued.work.precedes_waiting_background();
+                if !passes || !work.joins(&queued.work) {
                     next = Some(queued);
                     break;
                 }
@@ -756,9 +876,13 @@ impl<J: LaneWork> WriteLane<J> {
                     });
                 }
             }
+            if let Some(aside) = waiting.as_mut() {
+                aside.turns = aside.turns.saturating_sub(1);
+            }
             let seats = LaneSeats {
                 counts: Arc::clone(&self.counts),
                 started,
+                class,
                 seats,
             };
             runner.start(work, seats).await;
@@ -854,11 +978,14 @@ mod tests {
     use super::*;
 
     /// A job that joins the group ahead of it when both are `groupable`; a
-    /// group runs as its head, carrying every joined job behind it.
+    /// group runs as its head, carrying every joined job behind it. A
+    /// foreground job `precedes` a waiting background job when it may start
+    /// ahead of it.
     struct FakeJob {
         id: u32,
         reply: flume::Sender<Result<u32, OpError>>,
         groupable: bool,
+        precedes: bool,
         joined: Vec<FakeJob>,
     }
 
@@ -873,6 +1000,10 @@ mod tests {
 
         fn join(&mut self, next: Self) {
             self.joined.push(next);
+        }
+
+        fn precedes_waiting_background(&self) -> bool {
+            self.precedes
         }
     }
 
@@ -917,6 +1048,7 @@ mod tests {
                 id,
                 reply,
                 groupable: false,
+                precedes: true,
                 joined: Vec::new(),
             },
             observer,
@@ -1620,5 +1752,279 @@ mod tests {
                 .0,
             LaneAdmission::StartDriver
         );
+    }
+
+    /// Seed each class's measured service time, as a lane that served both
+    /// classes would hold it.
+    fn measured(lane: &WriteLane<FakeJob>, foreground_us: u64, background_us: u64) {
+        lane.counts
+            .class_service(JobClass::Foreground)
+            .record(Duration::from_micros(foreground_us));
+        lane.counts
+            .class_service(JobClass::Background)
+            .record(Duration::from_micros(background_us));
+    }
+
+    #[test]
+    fn background_turns_share_the_lane_equally_by_measured_service_time() {
+        let (unmeasured, _) = lane();
+        assert_eq!(
+            unmeasured.counts.background_turns(),
+            0,
+            "an unmeasured lane keeps admission order"
+        );
+        let cases = [(1_000, 3_000, 3), (1_000, 2_500, 3), (1_000, 100, 1)];
+        for (foreground_us, background_us, turns) in cases {
+            let (lane, _) = lane();
+            measured(&lane, foreground_us, background_us);
+            assert_eq!(lane.counts.background_turns(), turns);
+        }
+    }
+
+    #[test]
+    fn a_foreground_write_waits_behind_at_most_one_background_job() {
+        let (lane, _) = lane();
+        measured(&lane, 1_000, 3_000);
+        let background = submit(&lane, 0, JobClass::Background);
+        let foreground: Vec<_> = (1..=4)
+            .map(|id| submit(&lane, id, JobClass::Foreground))
+            .collect();
+        assert_eq!(
+            drain(&lane),
+            vec![1, 2, 3, 0, 4],
+            "three later foreground writes start ahead of the background job, \
+             which then starts before the fourth"
+        );
+        assert_eq!(background.recv().unwrap().unwrap(), 0);
+        for (id, observer) in (1..=4).zip(foreground) {
+            assert_eq!(observer.recv().unwrap().unwrap(), id);
+        }
+
+        let _background = submit(&lane, 5, JobClass::Background);
+        let (barrier, _barrier_observer) = job(6);
+        let barrier = FakeJob {
+            precedes: false,
+            ..barrier
+        };
+        let _admission = lane
+            .try_submit(barrier, JobSeat::Foreground(None), later())
+            .unwrap();
+        let _after = submit(&lane, 7, JobClass::Foreground);
+        assert_eq!(
+            drain(&lane),
+            vec![5, 6, 7],
+            "a write that may not precede the background job runs behind it"
+        );
+        assert!(lane.is_idle());
+    }
+
+    /// One arrival step: foreground jobs as (may precede, groupable), and
+    /// whether a background job arrives.
+    type Arrivals = (Vec<(bool, bool)>, bool);
+
+    /// A group as the driver started it, with the turns a background job
+    /// waiting at that moment was given.
+    struct Started {
+        ids: Vec<u32>,
+        turns: usize,
+    }
+
+    /// A job as admitted: its class, whether it may precede a waiting
+    /// background job, and how many groups had started before it.
+    struct Admitted {
+        class: JobClass,
+        precedes: bool,
+        after_groups: usize,
+    }
+
+    /// Drives a lane through scripted arrivals: each started group is
+    /// answered at once, then the next step arrives. Background arrivals
+    /// wait for the lane's seat and are admitted once it is free.
+    struct Script<'a> {
+        lane: &'a WriteLane<FakeJob>,
+        steps: std::vec::IntoIter<Arrivals>,
+        pending_background: usize,
+        admitted: Vec<Admitted>,
+        started: Vec<Started>,
+    }
+
+    impl Script<'_> {
+        fn admit(&mut self, seat: JobSeat, precedes: bool, groupable: bool) {
+            let class = seat.class();
+            let id = u32::try_from(self.admitted.len()).unwrap();
+            let (work, _observer) = job(id);
+            let work = FakeJob {
+                precedes,
+                groupable,
+                ..work
+            };
+            self.admitted.push(Admitted {
+                class,
+                precedes,
+                after_groups: self.started.len(),
+            });
+            let _admission = self.lane.try_submit(work, seat, later()).unwrap();
+        }
+
+        fn arrive(&mut self) {
+            if let Some((foreground, background)) = self.steps.next() {
+                for (precedes, groupable) in foreground {
+                    self.admit(JobSeat::Foreground(None), precedes, groupable);
+                }
+                self.pending_background += usize::from(background);
+            }
+            if self.pending_background > 0 {
+                match self.lane.request_background_seat() {
+                    Ok(SeatRequest::Seated(seat)) => {
+                        self.pending_background -= 1;
+                        self.admit(JobSeat::Background(seat), false, false);
+                    }
+                    Ok(SeatRequest::Queued(_)) => {}
+                    Err(refusal) => panic!("an empty seat line refused: {refusal:?}"),
+                }
+            }
+        }
+
+        fn done(&self) -> bool {
+            self.steps.len() == 0 && self.pending_background == 0
+        }
+    }
+
+    impl LaneRunner<FakeJob> for &mut Script<'_> {
+        async fn start(&mut self, job: FakeJob, seats: LaneSeats) {
+            let mut ids = vec![job.id];
+            ids.extend(job.joined.iter().map(|joined| joined.id));
+            self.started.push(Started {
+                ids,
+                turns: self.lane.counts.background_turns(),
+            });
+            answer(&job.reply, Ok(job.id));
+            for joined in &job.joined {
+                answer(&joined.reply, Ok(joined.id));
+            }
+            drop(seats);
+            self.arrive();
+        }
+
+        fn unsettled(&self) -> bool {
+            false
+        }
+
+        fn settleable(&mut self) -> bool {
+            false
+        }
+
+        fn until_settleable(&mut self) -> impl Future<Output = ()> {
+            std::future::pending()
+        }
+
+        fn settle(&mut self) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn every_arrival_order_keeps_class_order_and_bounds_each_class_wait(
+            steps in proptest::collection::vec(
+                (
+                    proptest::collection::vec(
+                        (proptest::bool::weighted(0.8), proptest::bool::ANY),
+                        0..4,
+                    ),
+                    proptest::bool::ANY,
+                ),
+                1..24,
+            ),
+            foreground_us in 1u64..5_000,
+            background_us in 1u64..20_000,
+        ) {
+            let (lane, _) = lane();
+            measured(&lane, foreground_us, background_us);
+            let mut script = Script {
+                lane: &lane,
+                steps: steps.into_iter(),
+                pending_background: 0,
+                admitted: Vec::new(),
+                started: Vec::new(),
+            };
+            script.arrive();
+            loop {
+                block_on(lane.drive_with(&mut script));
+                if script.done() {
+                    break;
+                }
+                script.arrive();
+            }
+            proptest::prop_assert!(lane.is_idle());
+
+            let admitted = &script.admitted;
+            let started = &script.started;
+            let group_of: Vec<usize> = {
+                let mut group_of = vec![usize::MAX; admitted.len()];
+                for (group, start) in started.iter().enumerate() {
+                    for &id in &start.ids {
+                        proptest::prop_assert_eq!(group_of[id as usize], usize::MAX, "ran twice");
+                        group_of[id as usize] = group;
+                    }
+                }
+                group_of
+            };
+            proptest::prop_assert!(
+                group_of.iter().all(|&group| group != usize::MAX),
+                "every admitted job runs"
+            );
+            let head_class = |group: usize| admitted[started[group].ids[0] as usize].class;
+
+            for class in JobClass::ALL {
+                let order: Vec<u32> = started
+                    .iter()
+                    .flat_map(|start| start.ids.iter().copied())
+                    .filter(|&id| admitted[id as usize].class == class)
+                    .collect();
+                proptest::prop_assert!(
+                    order.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{:?} jobs start in admission order: {:?}", class, order
+                );
+            }
+
+            for (id, job) in admitted.iter().enumerate() {
+                let ran = group_of[id];
+                match job.class {
+                    JobClass::Foreground => {
+                        let ahead = (job.after_groups..ran)
+                            .filter(|&group| head_class(group) == JobClass::Background)
+                            .count();
+                        proptest::prop_assert!(
+                            ahead <= 1,
+                            "foreground job {} waited behind {} background jobs", id, ahead
+                        );
+                    }
+                    JobClass::Background => {
+                        let passers: Vec<usize> = (job.after_groups..ran)
+                            .filter(|&group| {
+                                started[group].ids.iter().all(|&later| later as usize > id)
+                            })
+                            .collect();
+                        for &group in &passers {
+                            proptest::prop_assert!(
+                                started[group].ids.iter().all(|&later| {
+                                    let later = &admitted[later as usize];
+                                    later.class == JobClass::Foreground && later.precedes
+                                }),
+                                "only foreground jobs that may precede it start ahead"
+                            );
+                        }
+                        if let Some(&first) = passers.first() {
+                            proptest::prop_assert!(
+                                passers.len() <= started[first].turns,
+                                "background job {} let {} groups ahead, share {}",
+                                id, passers.len(), started[first].turns
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
