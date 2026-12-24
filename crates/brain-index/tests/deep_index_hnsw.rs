@@ -301,9 +301,25 @@ mod vector_domain {
         [0.0; VECTOR_DIM]
     }
 
-    /// Every lane squares to f32 zero, so its norm underflows.
+    /// Every lane squares to f32 zero; its direction is still the all-equal
+    /// direction, which a norm taken in f64 finds.
     fn underflowing() -> Vector {
         [1e-30; VECTOR_DIM]
+    }
+
+    /// A vector of any finite non-zero scale scores as its direction does at
+    /// an ordinary scale.
+    fn assert_scores_as_its_direction(hits: &[(MemoryId, f32)], id: MemoryId, query: &Vector) {
+        let want = brain_index::cosine(query, &[1.0; VECTOR_DIM]).unwrap();
+        let got = hits
+            .iter()
+            .find(|(hit, _)| *hit == id)
+            .map(|(_, score)| *score)
+            .expect("a vector with a direction is found");
+        assert!(
+            (got - want).abs() < 1e-5,
+            "score {got} vs its direction's {want}"
+        );
     }
 
     fn assert_never_outranks_a_genuine_match(hits: &[(MemoryId, f32)], degenerate: &[MemoryId]) {
@@ -323,21 +339,25 @@ mod vector_domain {
     }
 
     #[test]
-    fn a_pending_zero_or_underflowing_vector_never_outranks_a_genuine_match() {
+    fn a_pending_zero_vector_never_outranks_a_genuine_match_and_an_underflowing_one_scores_as_its_direction(
+    ) {
         let (reader, mut writer) = SharedHnsw::from_index(graded_index(IndexParams::default(), 10));
         writer.insert(mid(100), &zero()).unwrap();
         writer.insert(mid(101), &underflowing()).unwrap();
         let hits = reader.search_active(&graded(0), 12, None);
-        assert_never_outranks_a_genuine_match(&hits, &[mid(100), mid(101)]);
+        assert_never_outranks_a_genuine_match(&hits, &[mid(100)]);
+        assert_scores_as_its_direction(&hits, mid(101), &graded(0));
     }
 
     #[test]
-    fn a_published_zero_or_underflowing_vector_never_outranks_a_genuine_match() {
+    fn a_published_zero_vector_never_outranks_a_genuine_match_and_an_underflowing_one_scores_as_its_direction(
+    ) {
         let mut idx = graded_index(IndexParams::default(), 10);
         idx.insert(mid(100), &zero()).unwrap();
         idx.insert(mid(101), &underflowing()).unwrap();
         let hits = idx.search_all(&graded(0), 12, None);
-        assert_never_outranks_a_genuine_match(&hits, &[mid(100), mid(101)]);
+        assert_never_outranks_a_genuine_match(&hits, &[mid(100)]);
+        assert_scores_as_its_direction(&hits, mid(101), &graded(0));
     }
 
     #[test]
