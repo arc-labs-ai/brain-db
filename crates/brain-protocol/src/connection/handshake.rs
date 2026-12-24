@@ -138,7 +138,7 @@ pub struct WelcomePayload {
     /// Free-form server identifier (≤ 256 bytes).
     pub server_id: String,
     /// 16 cryptographically-random bytes; per-connection identifier
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub connection_id: [u8; 16],
     /// Mutually-supported feature flags (intersection of client and
     /// server `HelloCapabilities`).
@@ -175,7 +175,7 @@ pub struct AuthPayload {
 pub struct AuthOkPayload {
     /// Server-assigned space_id. The client learns its identity here — it is
     /// derived from the presented credential, never claimed by the client.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: WireUuid,
     /// The name the key binds its space by: the string `space_id` derives
     /// from in `namespace`, and the same string a delegated request names as
@@ -297,6 +297,8 @@ impl AuthOkPayload {
 
 #[cfg(test)]
 mod tests {
+    use ciborium::Value;
+
     use super::*;
 
     fn sample_uuid(seed: u8) -> WireUuid {
@@ -339,9 +341,8 @@ mod tests {
 
     // ---- WELCOME -----------------------------------------------------------
 
-    #[test]
-    fn welcome_payload_round_trips() {
-        let original = WelcomePayload {
+    fn welcome_fixture() -> WelcomePayload {
+        WelcomePayload {
             server_id: "brain-server/0.5.0".into(),
             connection_id: sample_session_id(2),
             capabilities: streaming_caps(),
@@ -351,7 +352,12 @@ mod tests {
                 idle_timeout_seconds: 300,
                 auth_methods: vec![AuthMethod::Token, AuthMethod::Mtls],
             },
-        };
+        }
+    }
+
+    #[test]
+    fn welcome_payload_round_trips() {
+        let original = welcome_fixture();
         let bytes = original.encode();
         let decoded = WelcomePayload::decode(&bytes).expect("welcome round-trip");
         assert_eq!(decoded, original);
@@ -382,9 +388,8 @@ mod tests {
 
     // ---- AUTH_OK -----------------------------------------------------------
 
-    #[test]
-    fn auth_ok_payload_round_trips() {
-        let original = AuthOkPayload {
+    fn auth_ok_fixture() -> AuthOkPayload {
+        AuthOkPayload {
             space_id: sample_uuid(7),
             space_name: Some("01a26961-64f5-7c00-bb01-0def32cfc36b".to_string()),
             bound_shard_id: 3,
@@ -400,8 +405,68 @@ mod tests {
             },
             namespace: "acme".to_string(),
             server_time_unix_nanos: 1_700_000_000_000_000_000,
-        };
+        }
+    }
+
+    #[test]
+    fn auth_ok_payload_round_trips() {
+        let original = auth_ok_fixture();
         assert_eq!(AuthOkPayload::decode(&original.encode()).unwrap(), original);
+    }
+
+    #[test]
+    fn handshake_response_ids_require_exactly_16_bytes() {
+        let welcome = welcome_fixture();
+        assert_strict_response_id(
+            "connection_id",
+            welcome.encode(),
+            WelcomePayload::decode,
+            WelcomePayload::encode,
+        );
+        let auth_ok = auth_ok_fixture();
+        assert_strict_response_id(
+            "space_id",
+            auth_ok.encode(),
+            AuthOkPayload::decode,
+            AuthOkPayload::encode,
+        );
+    }
+
+    fn assert_strict_response_id<T: std::fmt::Debug>(
+        field: &str,
+        bytes: Vec<u8>,
+        decode: fn(&[u8]) -> Result<T, ProtocolError>,
+        encode: fn(&T) -> Vec<u8>,
+    ) {
+        let decoded = decode(&bytes)
+            .unwrap_or_else(|err| panic!("{field}: valid body failed to decode: {err}"));
+        assert_eq!(encode(&decoded), bytes, "{field}: round-trip changed bytes");
+
+        for (case, replacement) in [
+            (
+                "integer array",
+                Value::Array(vec![Value::Integer(1.into()); 16]),
+            ),
+            ("15-byte string", Value::Bytes(vec![1; 15])),
+            ("17-byte string", Value::Bytes(vec![1; 17])),
+        ] {
+            let mut body: Value = ciborium::from_reader(bytes.as_slice())
+                .unwrap_or_else(|err| panic!("{field}: invalid CBOR fixture: {err}"));
+            let Value::Map(entries) = &mut body else {
+                panic!("{field}: expected a CBOR map");
+            };
+            let (_, value) = entries
+                .iter_mut()
+                .find(|(key, _)| key.as_text() == Some(field))
+                .unwrap_or_else(|| panic!("{field}: missing from CBOR map"));
+            *value = replacement;
+            let altered = to_cbor_bytes(&body);
+            let result = decode(&altered);
+            assert!(
+                matches!(result, Err(ProtocolError::MalformedPayload(_))),
+                "{field}: expected MalformedPayload for {case}, got {result:?}"
+            );
+        }
     }
 
     #[test]

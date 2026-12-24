@@ -29,9 +29,9 @@ pub fn deserialize_created_at<'de, D: Deserializer<'de>>(
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "EncodeGraphEdge")]
 struct EncodeGraphEdgeFields {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     source: [u8; 16],
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     target: [u8; 16],
     predicate: String,
     kind: String,
@@ -188,6 +188,61 @@ mod tests {
 
     use super::*;
     use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
+
+    #[test]
+    fn encode_graph_edge_ids_require_exactly_16_bytes() {
+        use ciborium::Value;
+
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use crate::ProtocolError;
+
+        let edge = EncodeGraphEdge {
+            source: [1; 16],
+            target: [2; 16],
+            predicate: "similar_to".into(),
+            kind: "similar_to".into(),
+            confidence: 1.0,
+            event_at_unix_nanos: None,
+            polarity: None,
+            modality: None,
+        };
+        let bytes = to_cbor_bytes(&edge);
+        for field in ["source", "target"] {
+            let decoded = from_cbor_bytes::<EncodeGraphEdge>(&bytes)
+                .unwrap_or_else(|err| panic!("{field}: valid body failed to decode: {err}"));
+            assert_eq!(
+                to_cbor_bytes(&decoded),
+                bytes,
+                "{field}: round-trip changed bytes"
+            );
+
+            for (case, replacement) in [
+                (
+                    "integer array",
+                    Value::Array(vec![Value::Integer(1.into()); 16]),
+                ),
+                ("15-byte string", Value::Bytes(vec![1; 15])),
+                ("17-byte string", Value::Bytes(vec![1; 17])),
+            ] {
+                let mut body: Value = ciborium::from_reader(bytes.as_slice())
+                    .unwrap_or_else(|err| panic!("{field}: invalid CBOR fixture: {err}"));
+                let Value::Map(entries) = &mut body else {
+                    panic!("{field}: expected a CBOR map");
+                };
+                let (_, value) = entries
+                    .iter_mut()
+                    .find(|(key, _)| key.as_text() == Some(field))
+                    .unwrap_or_else(|| panic!("{field}: missing from CBOR map"));
+                *value = replacement;
+                let altered = to_cbor_bytes(&body);
+                let result = from_cbor_bytes::<EncodeGraphEdge>(&altered);
+                assert!(
+                    matches!(result, Err(ProtocolError::MalformedPayload(_))),
+                    "{field}: expected MalformedPayload for {case}, got {result:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn memory_id_round_trips_via_wire() {
