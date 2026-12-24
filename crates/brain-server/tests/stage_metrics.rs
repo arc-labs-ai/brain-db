@@ -499,13 +499,25 @@ async fn space_list_p99(client: &mut Client) -> Duration {
     samples[(samples.len() * 99).div_ceil(100) - 1]
 }
 
-async fn median_space_list_p99(client: &mut Client) -> Duration {
-    let mut windows = [Duration::ZERO; 3];
+// Each phase samples three equal-sized p99 windows. The stalled median is
+// compared with the pooled baseline median plus the baseline's observed spread.
+const SPACE_LIST_P99_WINDOWS_PER_PHASE: usize = 3;
+
+async fn space_list_p99_windows(
+    client: &mut Client,
+) -> [Duration; SPACE_LIST_P99_WINDOWS_PER_PHASE] {
+    let mut windows = [Duration::ZERO; SPACE_LIST_P99_WINDOWS_PER_PHASE];
     for window in &mut windows {
         *window = space_list_p99(client).await;
     }
+    windows
+}
+
+fn sort_and_median(windows: &mut [Duration]) -> Duration {
     windows.sort_unstable();
-    windows[windows.len() / 2]
+    let lower = windows[(windows.len() - 1) / 2];
+    let upper = windows[windows.len() / 2];
+    lower + (upper - lower) / 2
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -516,7 +528,7 @@ async fn stalled_collector_does_not_slow_requests() {
     let mut client = Client::connect(&server, &server.token).await;
     client.create_space().await;
     let _warmup = space_list_p99(&mut client).await;
-    let before = median_space_list_p99(&mut client).await;
+    let before = space_list_p99_windows(&mut client).await;
 
     let scrape_socket = TcpSocket::new_v4().expect("scrape socket");
     scrape_socket
@@ -567,34 +579,45 @@ async fn stalled_collector_does_not_slow_requests() {
     assert_eq!(&request, b"POST ");
 
     let mut discard = tokio::io::sink();
-    let during = tokio::select! {
+    let during_windows = tokio::select! {
         biased;
         result = tokio::io::copy(&mut stalled, &mut discard) => {
             panic!("collector connection closed during the latency sample: {result:?}");
         }
         result = tokio::time::timeout(
             Duration::from_millis(1500),
-            median_space_list_p99(&mut client),
+            space_list_p99_windows(&mut client),
         ) => result.expect("requests complete while the exporter awaits a response"),
     };
     drop((stalled, slow_scrape));
     trigger.signal();
     exporter.await.expect("exporter task");
-    let after = median_space_list_p99(&mut client).await;
-    let baseline = before.max(after);
-    let limit = baseline + baseline / 4 + Duration::from_micros(200);
+    let after = space_list_p99_windows(&mut client).await;
+    let mut sorted_during = during_windows;
+    let during = sort_and_median(&mut sorted_during);
+    let mut baseline = [before, after];
+    let baseline = baseline.as_flattened_mut();
+    let baseline_median = sort_and_median(baseline);
+    let spread = baseline[baseline.len() - 1] - baseline[0];
+    // A stalled exporter adds no latency beyond the run-to-run spread the
+    // stall-free windows themselves show.
+    let limit = baseline_median + spread;
     drop(client);
     server.stop().await;
 
     println!(
-        "before_p99_us={} stalled_p99_us={} after_p99_us={}",
-        before.as_micros(),
+        "before_p99_us={:?} stalled_p99_us={:?} after_p99_us={:?} \
+         stalled_median_us={} baseline_median_us={} limit_us={}",
+        before.map(|window| window.as_micros()),
+        during_windows.map(|window| window.as_micros()),
+        after.map(|window| window.as_micros()),
         during.as_micros(),
-        after.as_micros(),
+        baseline_median.as_micros(),
+        limit.as_micros(),
     );
     assert!(
         during <= limit,
-        "baseline={baseline:?}, limit={limit:?}, stalled={during:?}"
+        "stalled p99 {during:?} exceeded the measured limit {limit:?}"
     );
 }
 
