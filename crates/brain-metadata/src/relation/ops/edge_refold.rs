@@ -15,6 +15,7 @@
 //! unlinked and tombstoned.
 
 use brain_core::derivation_order::{ClaimOrigin, OriginKey};
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{
     canonical_pair, EdgeKindRef, EntityId, MemoryId, NodeRef, RelationId, RelationTypeId,
 };
@@ -482,12 +483,16 @@ fn supersede(steps: &mut [Step], j: usize, k: usize) {
         );
         (new.from_bytes, new.to_bytes) = (a.to_bytes(), b.to_bytes());
     }
-    let extracted_at = new.extracted_at_unix_nanos;
+    let successor_start = new
+        .valid_from_unix_nanos
+        .unwrap_or(new.extracted_at_unix_nanos);
     steps[k].state = new;
     let replaced = &mut steps[j].state;
     replaced.superseded_by_bytes = Some(steps[k].id.to_bytes());
     if replaced.valid_to_unix_nanos.is_none() {
-        replaced.valid_to_unix_nanos = Some(extracted_at);
+        replaced.valid_to_unix_nanos = ValidityInterval::open_from(replaced.valid_from_unix_nanos)
+            .closed_by(successor_start)
+            .to();
     }
     replaced.is_current = 0;
 }

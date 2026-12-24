@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::RelationId;
 use redb::{ReadableTable, WriteTransaction};
 
@@ -11,6 +12,8 @@ use super::{
 use crate::tables::merge::RelationSettlement;
 
 /// Move a current relation off its slot and record the diff for unmerge.
+/// With `closed_at`, the holder's start, an open window closes by
+/// [`ValidityInterval::closed_by`], so it never ends before its own start.
 pub fn relation_settle_in_place(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -38,7 +41,12 @@ pub fn relation_settle_in_place(
         return Err(RelationOpError::EndpointMismatch);
     }
 
-    let valid_to_after = row.valid_to_unix_nanos.or(closed_at);
+    let valid_to_after = match (row.valid_to_unix_nanos, closed_at) {
+        (None, Some(holder_start)) => ValidityInterval::open_from(row.valid_from_unix_nanos)
+            .closed_by(holder_start)
+            .to(),
+        (valid_to, _) => valid_to,
+    };
     let settlement = RelationSettlement::new(
         loser.to_bytes(),
         holder.to_bytes(),
@@ -58,8 +66,8 @@ pub fn relation_settle_in_place(
 /// Relations in force at `at_unix_nanos` outrank dated plans, then later starts
 /// (`valid_from` or `extracted_at`), later extraction times, and greater ID bytes
 /// take precedence, in that order. Settle each losing member against the highest-ranked
-/// kept member sharing a slot, closing `valid_to` at the holder's start unless both
-/// name the same target.
+/// kept member sharing a slot, closing an open `valid_to` at the later of the holder's
+/// start and the member's own start unless both name the same target.
 pub fn relation_settle_merged_slots(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -304,7 +312,47 @@ mod tests {
 
         let settlements = slot.settle(&[plan]);
         assert_eq!(settlements.len(), 1);
-        slot.assert_settled(&settlements[0], plan, holder, Some(90));
+        slot.assert_settled(&settlements[0], plan, holder, Some(110));
+    }
+
+    #[test]
+    fn merged_slot_loser_starting_before_holder_ends_at_holder_start() {
+        let slot = MergedSlot::new(Cardinality::ManyToOne);
+        let from = EntityId::new();
+        let loser = slot.insert(RelationId::new(), from, EntityId::new(), 80, 1);
+        let holder = slot.insert(RelationId::new(), from, EntityId::new(), 90, 2);
+
+        let settlements = slot.settle(&[loser]);
+        assert_eq!(settlements.len(), 1);
+        slot.assert_settled(&settlements[0], loser, holder, Some(90));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn merged_slot_loser_never_ends_before_it_starts(
+            starts in proptest::array::uniform2(0u64..200),
+            extracted in proptest::array::uniform2(1u64..4),
+        ) {
+            let slot = MergedSlot::new(Cardinality::ManyToOne);
+            let from = EntityId::new();
+            let ids = [
+                slot.insert(RelationId::new(), from, EntityId::new(), starts[0], extracted[0]),
+                slot.insert(RelationId::new(), from, EntityId::new(), starts[1], extracted[1]),
+            ];
+            let settlements = slot.settle(&ids);
+            proptest::prop_assert_eq!(settlements.len(), 1);
+            let loser = RelationId::from(settlements[0].relation_id_bytes());
+            let holder = RelationId::from(settlements[0].holder_bytes());
+            let (loser_row, holder_row) = (row(&slot.txn, loser), row(&slot.txn, holder));
+            let (own_start, holder_start) =
+                (loser_row.valid_from_unix_nanos.unwrap(), holder_row.valid_from_unix_nanos.unwrap());
+            proptest::prop_assert_eq!(
+                loser_row.valid_to_unix_nanos,
+                Some(own_start.max(holder_start))
+            );
+        }
     }
 
     #[test]

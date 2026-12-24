@@ -3463,6 +3463,7 @@ mod tests {
         // An explicit supersede keeps the retired relation's endpoints.
         let mut new_p = sample_relation_link(2, 2, 3, ty);
         new_p.extracted_at_unix_nanos = TS + 1_000;
+        new_p.valid_from_unix_nanos = Some(TS + 1_000);
         new_p.supersedes = Some(old_id);
         new_p.chain_root = old_id;
         let new_id = new_p.relation_id;

@@ -12,6 +12,7 @@ use crate::StatementWriteTransaction;
 use std::future::Future;
 use std::pin::Pin;
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{EntityId, PredicateId, StatementId, StatementKind};
 use brain_core::{Statement, SubjectRef};
 use redb::{ReadTransaction, ReadableTable};
@@ -167,13 +168,16 @@ pub fn statement_supersede(
     // The displaced claim's world-time end comes from the winner's
     // `valid_from`, never from its record time, or "when did X stop being
     // true" always answers "when we were told otherwise". A claim with no
-    // declared start became true no later than it was recorded.
+    // declared start became true no later than it was recorded. The
+    // displaced claim never ends before its own start.
     if old.kind != StatementKind::Event.as_u8() && old.valid_to_unix_nanos.is_none() {
-        old.valid_to_unix_nanos = Some(
-            new_to_insert
-                .valid_from_unix_nanos
-                .unwrap_or(new_to_insert.extracted_at_unix_nanos),
-        );
+        old.valid_to_unix_nanos = ValidityInterval::open_from(old.valid_from_unix_nanos)
+            .closed_by(
+                new_to_insert
+                    .valid_from_unix_nanos
+                    .unwrap_or(new_to_insert.extracted_at_unix_nanos),
+            )
+            .to();
     }
     // Record-time invalidation: the substrate stops believing the prior
     // row at supersession wall-clock. Callers that pass `0` ("did not

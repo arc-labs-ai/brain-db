@@ -2348,6 +2348,56 @@ mod tests {
         assert_eq!(g1.valid_to_unix_nanos, Some(123_000_000));
     }
 
+    /// Supersedes a claim that starts at `old_start` with one that starts at
+    /// `new_start`, and returns the superseded claim's window.
+    fn superseded_claim_window(
+        old_start: Option<u64>,
+        new_start: Option<u64>,
+    ) -> (Option<u64>, Option<u64>) {
+        let (_dir, mut db) = open_db();
+        let subj = make_entity(&mut db, "priya");
+        let obj = make_entity(&mut db, "x");
+        let pred = intern_fact_entity_pred(&mut db, "based_in");
+        let mut f1 = fresh_fact(subj, pred, obj);
+        f1.valid_from_unix_nanos = old_start;
+        let wtxn = db.statement_write_txn().unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
+        wtxn.commit().unwrap();
+
+        let mut f2 = fresh_fact(subj, pred, obj);
+        f2.valid_from_unix_nanos = new_start;
+        let wtxn = db.statement_write_txn().unwrap();
+        statement_supersede(
+            &wtxn,
+            test_scope(),
+            brain_core::SessionId::NONE,
+            f1.id,
+            &f2,
+            T0 + 500,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let g1 = statement_get(&rtxn, f1.id).unwrap().unwrap();
+        (g1.valid_from_unix_nanos, g1.valid_to_unix_nanos)
+    }
+
+    #[test]
+    fn superseded_claim_starting_after_its_successor_ends_at_its_own_start() {
+        assert_eq!(
+            superseded_claim_window(Some(T0 + 200), Some(T0 + 100)),
+            (Some(T0 + 200), Some(T0 + 200))
+        );
+    }
+
+    #[test]
+    fn superseded_claim_ends_where_its_successor_starts() {
+        assert_eq!(
+            superseded_claim_window(Some(T0), Some(T0 + 100)),
+            (Some(T0), Some(T0 + 100))
+        );
+    }
+
     #[test]
     fn supersede_event_rejected() {
         let (_dir, mut db) = open_db();

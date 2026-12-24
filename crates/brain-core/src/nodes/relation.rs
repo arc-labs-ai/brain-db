@@ -416,6 +416,33 @@ impl ValidityInterval {
         Ok(Self { from, to })
     }
 
+    /// A window that starts at `from` (open when `None`) and has not ended.
+    #[must_use]
+    pub const fn open_from(from: Option<u64>) -> Self {
+        Self { from, to: None }
+    }
+
+    /// This window as it stands once a successor whose window starts at
+    /// `successor_start` displaces it.
+    ///
+    /// A window that already ends keeps its end. An open window ends at the
+    /// later of `successor_start` and its own start, so a closed window never
+    /// ends before it starts: a window displaced by a successor that began
+    /// earlier ends at its own start, the single instant `from` (see
+    /// [`ValidityFilter`]). A successor with no stated start starts when it
+    /// was recorded; callers pass `valid_from` or else `extracted_at`.
+    #[must_use]
+    pub fn closed_by(self, successor_start: u64) -> Self {
+        let to = self.to.unwrap_or_else(|| {
+            self.from
+                .map_or(successor_start, |from| from.max(successor_start))
+        });
+        Self {
+            from: self.from,
+            to: Some(to),
+        }
+    }
+
     /// Returns the start in Unix nanoseconds, or `None` for an open start.
     #[must_use]
     pub fn from(&self) -> Option<u64> {
@@ -763,6 +790,54 @@ mod tests {
         ] {
             let interval = ValidityInterval::new(from, to).unwrap();
             assert_eq!((interval.from(), interval.to()), (from, to));
+        }
+    }
+
+    #[test]
+    fn closing_a_window_keeps_a_recorded_end() {
+        let interval = ValidityInterval::new(Some(10), Some(20)).unwrap();
+        assert_eq!(interval.closed_by(5), interval);
+        assert_eq!(interval.closed_by(30), interval);
+    }
+
+    #[test]
+    fn closing_a_later_starting_window_ends_it_at_its_own_start() {
+        let closed = ValidityInterval::open_from(Some(110)).closed_by(90);
+        assert_eq!((closed.from(), closed.to()), (Some(110), Some(110)));
+        assert!(ValidityFilter::AsOf(110).admits(closed.from(), closed.to()));
+        assert!(!ValidityFilter::AsOf(111).admits(closed.from(), closed.to()));
+    }
+
+    #[test]
+    fn closing_an_earlier_starting_window_ends_it_at_the_successor_start() {
+        let closed = ValidityInterval::open_from(Some(80)).closed_by(90);
+        assert_eq!((closed.from(), closed.to()), (Some(80), Some(90)));
+        let open_start = ValidityInterval::open_from(None).closed_by(90);
+        assert_eq!((open_start.from(), open_start.to()), (None, Some(90)));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_closed_window_never_ends_before_it_starts(
+            from in proptest::option::of(proptest::num::u64::ANY),
+            to in proptest::option::of(proptest::num::u64::ANY),
+            successor_start in proptest::num::u64::ANY,
+        ) {
+            let Ok(interval) = ValidityInterval::new(from, to) else {
+                return Ok(());
+            };
+            let closed = interval.closed_by(successor_start);
+            let end = closed.to().expect("a closed window has an end");
+            proptest::prop_assert_eq!(closed.from(), from);
+            proptest::prop_assert!(from.is_none_or(|from| from <= end));
+            proptest::prop_assert!(ValidityInterval::new(closed.from(), closed.to()).is_ok());
+            match to {
+                Some(to) => proptest::prop_assert_eq!(end, to),
+                None => proptest::prop_assert_eq!(
+                    end,
+                    from.map_or(successor_start, |from| from.max(successor_start))
+                ),
+            }
         }
     }
 

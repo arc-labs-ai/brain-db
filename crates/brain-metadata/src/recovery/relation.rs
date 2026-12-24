@@ -816,6 +816,7 @@ mod tests {
 
         let mut new = sample_relation_link(51, SessionId::from(31), ty);
         new.extracted_at_unix_nanos = TS + 1;
+        new.valid_from_unix_nanos = Some(TS + 1);
         new.supersedes = Some(old_id);
         new.chain_root = old_id;
         let new_id = new.relation_id;
@@ -841,7 +842,7 @@ mod tests {
         assert_eq!(
             old_meta.valid_to_unix_nanos,
             Some(TS + 1),
-            "the retired row keeps the timestamp of the supersession that retired it",
+            "the retired row ends where the relation that retired it starts",
         );
         assert_eq!(new_meta.version, 2, "the chain does not advance twice");
         assert_eq!(

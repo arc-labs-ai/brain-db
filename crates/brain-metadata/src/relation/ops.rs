@@ -9,7 +9,8 @@
 //!   to [`RELATION_METADATA_TABLE`] (the sidecar) + 0..N rows to
 //!   [`RELATION_BY_EVIDENCE_TABLE`].
 //! - `relation_supersede` updates the old sidecar (`is_current = 0`,
-//!   `superseded_by = new_id`, `valid_to = now`) and inserts the new
+//!   `superseded_by = new_id`, an open `valid_to` closed by
+//!   [`ValidityInterval::closed_by`] at the new relation's start) and inserts the new
 //!   relation. The edge row of the superseded relation stays — the
 //!   sidecar carries history.
 //! - `relation_tombstone` flips the sidecar `tombstoned` bit; the
@@ -29,6 +30,7 @@
 
 use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
@@ -1259,8 +1261,16 @@ fn supersede_relation(
 
     let before = relation_before_image(old_id, &old)?;
     old.superseded_by_bytes = Some(new_to_insert.id.to_bytes());
+    // The successor starts at its stated `valid_from`, else when it was
+    // recorded; the superseded window never ends before its own start.
     if old.valid_to_unix_nanos.is_none() {
-        old.valid_to_unix_nanos = Some(new_to_insert.extracted_at_unix_nanos);
+        old.valid_to_unix_nanos = ValidityInterval::open_from(old.valid_from_unix_nanos)
+            .closed_by(
+                new_to_insert
+                    .valid_from_unix_nanos
+                    .unwrap_or(new_to_insert.extracted_at_unix_nanos),
+            )
+            .to();
     }
     old.is_current = 0;
 
@@ -2662,6 +2672,66 @@ mod tests {
         assert_eq!(successor.chain_root, old.id);
         assert_eq!(successor.version, 2);
         assert_eq!(successor.is_symmetric, symmetric);
+    }
+
+    /// Supersedes a relation that starts at `old_start` with one that starts
+    /// at `new_start` and was recorded at `new_extracted_at`, and returns
+    /// the superseded relation's window.
+    fn superseded_window(
+        old_start: Option<u64>,
+        new_start: Option<u64>,
+        new_extracted_at: u64,
+    ) -> (Option<u64>, Option<u64>) {
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let ty = intern_type(&mut db, "located_in", Cardinality::ManyToMany, false);
+        let mut old = fresh_rel(ty, from, to, false);
+        old.valid_from_unix_nanos = old_start;
+        create_in_session(&mut db, brain_core::SessionId::NONE, &old);
+        let mut replacement = fresh_rel(ty, from, to, false);
+        replacement.valid_from_unix_nanos = new_start;
+        replacement.extracted_at_unix_nanos = new_extracted_at;
+
+        let wtxn = db.write_txn().unwrap();
+        relation_supersede(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::NONE,
+            old.id,
+            &replacement,
+            new_extracted_at,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        relation_get(&rtxn, old.id)
+            .unwrap()
+            .unwrap()
+            .validity_bounds()
+    }
+
+    #[test]
+    fn superseded_relation_starting_after_its_successor_ends_at_its_own_start() {
+        const T: u64 = 1_700_000_000_000_000_000;
+        assert_eq!(
+            superseded_window(Some(T + 200), Some(T + 100), T + 500),
+            (Some(T + 200), Some(T + 200))
+        );
+    }
+
+    #[test]
+    fn superseded_relation_ends_where_its_successor_starts() {
+        const T: u64 = 1_700_000_000_000_000_000;
+        assert_eq!(
+            superseded_window(Some(T), Some(T + 100), T + 500),
+            (Some(T), Some(T + 100))
+        );
+        assert_eq!(
+            superseded_window(None, None, T + 500),
+            (None, Some(T + 500))
+        );
     }
 
     #[test]
