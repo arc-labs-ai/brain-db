@@ -7,8 +7,11 @@ const MESSAGE_CAP: usize = brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES
 
 const REDACTED: &str = "[redacted]";
 
-/// Extract the message from the complete JSON envelope. For plain text, cap
-/// the raw bytes at a UTF-8 boundary before lossy decoding and treat an
+/// Extract the decoded message from a JSON envelope and use a fixed diagnostic
+/// when it has no string message. A body that fails JSON parsing and contains
+/// a backslash within the relay cap gets a fixed diagnostic to suppress
+/// potentially escaped tenant data. For other plain text, cap the raw
+/// bytes at a UTF-8 boundary before lossy decoding and treat an
 /// exact-cap body as potentially incomplete. Cap the decoded message at a
 /// character boundary, then redact full matches and any cut-off suffix on
 /// that final text. Only redaction expansion is capped afterward.
@@ -16,19 +19,21 @@ pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
     if body.is_empty() {
         return "provider refused the embedding request".into();
     }
-    let json = match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(value) => value,
-        // A non-JSON body is the provider's plain-text message.
-        Err(_) => serde_json::Value::Null,
-    };
+    let json = serde_json::from_slice::<serde_json::Value>(body);
     let fallback;
-    let (message, raw_was_cut) = match json["error"]["message"]
-        .as_str()
-        .or_else(|| json["message"].as_str())
-    {
-        Some(message) => (message, false),
-        None => {
+    let (message, raw_was_cut) = match &json {
+        Ok(value) => {
+            let message = value["error"]["message"]
+                .as_str()
+                .or_else(|| value["message"].as_str())
+                .unwrap_or("provider returned a JSON error without a message");
+            (message, false)
+        }
+        Err(_) => {
             let mut end = body.len().min(MESSAGE_CAP);
+            if body[..end].contains(&b'\\') {
+                return "provider returned a malformed JSON error".into();
+            }
             while end > 0 && body.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) {
                 end -= 1;
             }
@@ -158,6 +163,77 @@ mod tests {
             provider_message(b"abababa!", "aba", &["bab"]),
             "[redacted]!"
         );
+    }
+
+    #[test]
+    fn redacts_escaped_inputs_across_provider_body_formats() {
+        for (input, escaped) in [
+            ("tenant\ntext", r"tenant\ntext"),
+            ("tenant\"text", r#"tenant\"text"#),
+            ("tenant\\text", r"tenant\\text"),
+            ("tenant\u{0001}text", r"tenant\u0001text"),
+            ("tenantétext", r"tenant\u00e9text"),
+        ] {
+            let key = "sample-key";
+            let no_message = format!(r#"{{"detail":[{{"input":"{escaped}","key":"{key}"}}]}}"#);
+            assert_eq!(
+                provider_message(no_message.as_bytes(), key, &[input]),
+                "provider returned a JSON error without a message"
+            );
+
+            let json = format!(r#"{{"message":"bad input {escaped} ({key})"}}"#);
+            let plain = format!("bad input {input} ({key})");
+            for (body, expected) in [
+                (json, "bad input [redacted] ([redacted])"),
+                (
+                    plain,
+                    if input.contains('\\') {
+                        "provider returned a malformed JSON error"
+                    } else {
+                        "bad input [redacted] ([redacted])"
+                    },
+                ),
+            ] {
+                assert_eq!(provider_message(body.as_bytes(), key, &[input]), expected);
+            }
+        }
+
+        assert_eq!(
+            provider_message(b"null", "", &[]),
+            "provider returned a JSON error without a message"
+        );
+    }
+
+    #[test]
+    fn suppresses_escaped_inputs_in_malformed_json_envelopes() {
+        for (input, escaped) in [
+            ("tenant\ntext", r"tenant\ntext"),
+            ("tenant\"text", r#"tenant\"text"#),
+            ("tenant\\text", r"tenant\\text"),
+            ("tenant\u{0001}text", r"tenant\u0001text"),
+            ("tenantétext", r"tenant\u00e9text"),
+            ("tenant/text", r"tenant\/text"),
+        ] {
+            let truncated = format!(r#"{{"detail":[{{"input":"{escaped}"}}"#);
+            for body in [
+                format!("{truncated}]}} trailing"),
+                format!("\u{feff}{truncated}]}}"),
+                truncated,
+            ] {
+                let message = provider_message(body.as_bytes(), "sample-key", &[input]);
+                assert_eq!(message, "provider returned a malformed JSON error");
+                assert!(!message.contains("tenant"));
+            }
+        }
+    }
+
+    #[test]
+    fn suppresses_an_escape_split_by_the_relay_cap() {
+        let padding = ".".repeat(MESSAGE_CAP - r"tenant\".len());
+        let body = format!(r"{padding}tenant\ntext");
+        let message = provider_message(body.as_bytes(), "sample-key", &["tenant\ntext"]);
+        assert_eq!(message, "provider returned a malformed JSON error");
+        assert!(!message.contains("tenant"));
     }
 
     #[test]
