@@ -684,7 +684,12 @@ impl RecordsPhaseSnapshot<'_> {
     }
 
     pub fn planning_counts(&self) -> Result<PlanningCounts, ResidentSpaceRecordsError> {
-        let frontier = self.frontier()?;
+        let next_lsn = self
+            .txn
+            .open_table(NEXT_LSN_TABLE)?
+            .get(())?
+            .map_or(0, |value| value.value());
+        let memory_rows = table_len(self.txn.open_table(MEMORIES_TABLE))?;
         let edges = table_len(self.txn.open_table(EDGES_TABLE))?;
         let claims = table_len(brain_metadata::space_stats::statement_snapshot(self.txn))?;
         let lexical = match require_lexical_key(self.txn) {
@@ -693,11 +698,11 @@ impl RecordsPhaseSnapshot<'_> {
             Err(error) => return Err(error.into()),
         };
         Ok(PlanningCounts::new(
-            frontier.memory_rows(),
+            memory_rows,
             edges,
             claims,
             lexical,
-            frontier.applied_lsn(),
+            next_lsn.saturating_sub(1),
             indexed_documents(self.txn)?,
             postings_totals(self.txn)?,
         ))
