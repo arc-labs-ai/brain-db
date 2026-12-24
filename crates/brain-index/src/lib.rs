@@ -78,8 +78,8 @@ pub use persistence::{
     ParsedDerivedBody, SnapshotError, SourceDigest,
 };
 pub use rabitq::{
-    rerank_candidates, CodeBits, DistanceBounds, RabitqCode, RabitqEncoder, RabitqError,
-    RabitqQuery, Rotation,
+    CodeBits, CodeBlock, CodeFactors, CodeView, DistanceBounds, ListQuery, RabitqCode,
+    RabitqEncoder, RabitqError, RabitqQuery, RerankSet, RotatedCentroid, Rotation, BLOCK_CODES,
 };
 pub use rebuild::RebuildReport;
 pub use semantic_retriever::{

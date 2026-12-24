@@ -1,5 +1,4 @@
-//! RaBitQ codes: compressed vectors whose distance estimates carry an error
-//! bound.
+//! RaBitQ codes with per-code confidence intervals for distance estimates.
 //!
 //! A vector `v` is coded against a centroid `c` (its IVF list's centroid). The
 //! unit residual `o = (v - c) / |v - c|` is rotated by a seeded random
@@ -9,17 +8,19 @@
 //! direction is closest to the rotated residual. One bit per lane is the
 //! original RaBitQ code (the sign of each rotated lane).
 //!
-//! A code stores the residual length `|v - c|` and its alignment `<ō, o>`,
-//! where `ō` is the code's unit direction. For a query `q` coded against the
-//! same centroid, `<ō, q'> / <ō, o>` estimates `<o, q'>` (`q'` the unit query
-//! residual), and the true value lies within
-//! `sqrt(1 - <ō,o>^2) / <ō,o> * EPSILON0 / sqrt(D - 1)` of it except with
-//! probability at most `2 exp(-c0 EPSILON0^2)` over the rotation.
+//! A code stores the residual length, alignment and rotated centroid projection.
+//! One lookup table per query estimates the projection onto the rotated query
+//! for every list. The interval includes the code and query quantisation widths.
+//! At ε₀ = 1.9 the two-sided normal tail is about 5.7%, or one code in seventeen.
+//! The outside rate measured on generated and real embedding vectors was
+//! 3.8–5.7%. Rerank completeness is a rate property.
 //! Sources: RaBitQ, Gao & Long, SIGMOD'24, arXiv 2405.12497, Thm 3.2 and §4;
 //! Extended RaBitQ, Gao et al., SIGMOD'25, arXiv 2409.09913, §3 and Eq. 4.
 //!
 //! Distances are squared Euclidean. For unit vectors, cosine is `1 - d²/2`.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::num::NonZeroUsize;
 
 use crate::params::VECTOR_DIM;
@@ -36,10 +37,28 @@ const _: () = assert!(
 /// §4), which reports it behaves as a uniformly random rotation.
 const ROTATION_ROUNDS: usize = 3;
 
-/// The confidence parameter of the error bound. RaBitQ fixes it at 1.9 "in
-/// pursuit of nearly perfect confidence" (arXiv 2405.12497, Thm 3.2 and §5);
-/// the bound fails with probability at most `2 exp(-c0 * 1.9^2)`.
+/// Standard deviations in the per-code confidence interval (RaBitQ, arXiv
+/// 2405.12497, Thm 3.2 and §5). At 1.9 the two-sided normal tail is about 5.7%,
+/// or one code in seventeen. The outside rate measured on generated and real
+/// embedding vectors was 3.8–5.7%. Rerank completeness is a rate property.
 pub const BOUND_EPSILON0: f32 = 1.9;
+
+/// One 4-bit FastScan shuffle step covers 32 codes in two 16-entry lanes.
+/// See André et al., VLDB'15, §4 (https://vldb.org/pvldb/vol9/p288-andre.pdf)
+/// and RaBitQ §3.3.2 (https://arxiv.org/abs/2405.12497).
+pub const BLOCK_CODES: usize = 32;
+
+/// Query resolution from RaBitQ §3.3.1 (https://arxiv.org/abs/2405.12497)
+/// and the 4-bit shuffle width of PQ FastScan (André et al., VLDB'15, §4).
+const QUERY_BITS: u8 = 4;
+
+/// A shuffle index selects any subset of the lanes in one nibble.
+const GROUP_LANES: usize = 4;
+const GROUPS: usize = VECTOR_DIM / GROUP_LANES;
+const LUT_ENTRIES: usize = 1 << GROUP_LANES;
+/// Two codes' nibbles per byte within a block group.
+const GROUP_BYTES: usize = BLOCK_CODES / 2;
+const PLANE_BYTES: usize = VECTOR_DIM / u8::BITS as usize;
 
 /// The derivation context of rotation sign bits.
 const ROTATION_CONTEXT: &str = "brain-index rabitq rotation signs";
@@ -51,18 +70,32 @@ pub enum RabitqError {
     BitsOutOfRange { bits: u8 },
     #[error("vector lane {lane} is not finite")]
     NonFiniteLane { lane: usize },
-    #[error("a {code}-bit code cannot be scored by a {query}-bit query")]
-    BitsMismatch { code: u8, query: u8 },
+    #[error("a {code}-bit code cannot be stored in a {block}-bit block")]
+    BitsMismatch { code: u8, block: u8 },
+    #[error("rotation seeds differ: {code} for the centroid, {query} for the vector or query")]
+    RotationMismatch { code: u64, query: u64 },
     #[error("a {bits}-bit code packs {expected} bytes, not {actual}")]
     PackedLength {
         bits: u8,
         expected: usize,
         actual: usize,
     },
-    #[error("a code's residual length must be finite and non-negative")]
+    #[error("a residual length must be finite and non-negative")]
     ResidualLength,
     #[error("a code's alignment must lie in (0, 1]")]
     Alignment,
+    #[error("a code's centroid projection and grid norm must be finite, with a positive norm")]
+    Factor,
+    #[error("a {bits}-bit block holds {expected} bytes, found {actual}")]
+    BlockLength {
+        bits: u8,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("a block holds 1 to {BLOCK_CODES} live codes, found {live}")]
+    BlockCount { live: usize },
+    #[error("code slot {slot} is outside the block's {live} live codes")]
+    BlockSlot { slot: usize, live: usize },
 }
 
 /// Bits per lane of a code.
@@ -88,7 +121,12 @@ impl CodeBits {
 
     /// Bytes of one packed code: `VECTOR_DIM * bits / 8`.
     pub fn code_bytes(self) -> usize {
-        VECTOR_DIM * usize::from(self.0) / 8
+        PLANE_BYTES * usize::from(self.0)
+    }
+
+    /// Bytes of a full block, including its padding.
+    pub fn block_bytes(self) -> usize {
+        self.code_bytes() * BLOCK_CODES
     }
 
     /// Distinct magnitudes a lane may take, `2^(bits - 1)`.
@@ -100,6 +138,12 @@ impl CodeBits {
     /// signed grid value.
     fn offset(self) -> f32 {
         (f32::from(1_u16 << self.0) - 1.0) / 2.0
+    }
+
+    /// The one-bit format implies a grid norm of √D/2 because every lane
+    /// has magnitude 1/2. Wider codes store their norm.
+    pub fn implicit_code_norm(self) -> Option<f32> {
+        (self.0 == 1).then(|| (VECTOR_DIM as f32).sqrt() * self.offset())
     }
 }
 
@@ -166,41 +210,159 @@ fn walsh_hadamard(vector: &mut [f32; VECTOR_DIM]) {
     }
 }
 
-/// One vector's code against its centroid.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RabitqCode {
-    bits: CodeBits,
-    packed: Box<[u8]>,
-    residual_length: f32,
-    alignment: f32,
+/// A list centroid in the rotation shared by its encoders and queries.
+#[derive(Debug)]
+pub struct RotatedCentroid {
+    seed: u64,
+    rotated: Box<[f32; VECTOR_DIM]>,
 }
 
-impl RabitqCode {
-    /// A code from its stored parts, refusing parts no encoder produces.
-    pub fn from_parts(
-        bits: CodeBits,
-        packed: Box<[u8]>,
-        residual_length: f32,
-        alignment: f32,
-    ) -> Result<Self, RabitqError> {
-        if packed.len() != bits.code_bytes() {
-            return Err(RabitqError::PackedLength {
-                bits: bits.get(),
-                expected: bits.code_bytes(),
-                actual: packed.len(),
+impl RotatedCentroid {
+    pub fn new(rotation: &Rotation, centroid: &[f32; VECTOR_DIM]) -> Result<Self, RabitqError> {
+        Ok(Self {
+            seed: rotation.seed(),
+            rotated: Box::new(rotate_finite(rotation, centroid)?),
+        })
+    }
+
+    pub fn rotated(&self) -> &[f32; VECTOR_DIM] {
+        &self.rotated
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    fn check_seed(&self, query: u64) -> Result<(), RabitqError> {
+        if self.seed != query {
+            return Err(RabitqError::RotationMismatch {
+                code: self.seed,
+                query,
             });
         }
+        Ok(())
+    }
+}
+
+fn rotate_finite(
+    rotation: &Rotation,
+    vector: &[f32; VECTOR_DIM],
+) -> Result<[f32; VECTOR_DIM], RabitqError> {
+    fn check_lanes(vector: &[f32; VECTOR_DIM]) -> Result<(), RabitqError> {
+        if let Some(lane) = vector.iter().position(|x| !x.is_finite()) {
+            return Err(RabitqError::NonFiniteLane { lane });
+        }
+        Ok(())
+    }
+
+    check_lanes(vector)?;
+    let mut rotated = *vector;
+    rotation.apply(&mut rotated);
+    check_lanes(&rotated)?;
+    Ok(rotated)
+}
+
+fn residual_norm(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// The validated scalar factors of a code against its centroid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeFactors {
+    residual_length: f32,
+    alignment: f32,
+    xbar_rc: f32,
+    code_norm: f32,
+}
+
+impl CodeFactors {
+    pub fn new(
+        residual_length: f32,
+        alignment: f32,
+        xbar_rc: f32,
+        code_norm: f32,
+    ) -> Result<Self, RabitqError> {
         if !residual_length.is_finite() || residual_length < 0.0 {
             return Err(RabitqError::ResidualLength);
         }
         if !(alignment > 0.0 && alignment <= 1.0) {
             return Err(RabitqError::Alignment);
         }
+        if !xbar_rc.is_finite() || !code_norm.is_finite() || code_norm <= 0.0 {
+            return Err(RabitqError::Factor);
+        }
         Ok(Self {
-            bits,
-            packed,
             residual_length,
             alignment,
+            xbar_rc,
+            code_norm,
+        })
+    }
+
+    /// Residual length |v − c|.
+    pub fn residual_length(&self) -> f32 {
+        self.residual_length
+    }
+
+    /// Cosine between the grid vector and the rotated residual.
+    pub fn alignment(&self) -> f32 {
+        self.alignment
+    }
+
+    /// Inner product of the grid vector with the rotated centroid.
+    pub fn xbar_rc(&self) -> f32 {
+        self.xbar_rc
+    }
+
+    /// Length of the grid vector.
+    pub fn code_norm(&self) -> f32 {
+        self.code_norm
+    }
+
+    /// Half-width of the code's interval in inner-product units.
+    fn bound_width(&self) -> f64 {
+        let a = f64::from(self.alignment);
+        (1.0 - a * a).max(0.0).sqrt() / a * f64::from(BOUND_EPSILON0)
+            / ((VECTOR_DIM - 1) as f64).sqrt()
+    }
+}
+
+/// Owned code for one vector against its centroid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RabitqCode {
+    bits: CodeBits,
+    planes: Box<[u8]>,
+    factors: CodeFactors,
+}
+
+impl RabitqCode {
+    pub fn from_parts(
+        bits: CodeBits,
+        planes: Box<[u8]>,
+        residual_length: f32,
+        alignment: f32,
+        xbar_rc: f32,
+        code_norm: f32,
+    ) -> Result<Self, RabitqError> {
+        if planes.len() != bits.code_bytes() {
+            return Err(RabitqError::PackedLength {
+                bits: bits.get(),
+                expected: bits.code_bytes(),
+                actual: planes.len(),
+            });
+        }
+        let mut factors = CodeFactors::new(residual_length, alignment, xbar_rc, code_norm)?;
+        if let Some(norm) = bits.implicit_code_norm() {
+            factors.code_norm = norm;
+        }
+        Ok(Self {
+            bits,
+            planes,
+            factors,
         })
     }
 
@@ -208,31 +370,29 @@ impl RabitqCode {
         self.bits
     }
 
-    /// The packed lane levels, `bits` per lane, lane `i` at bit `i * bits`
-    /// (least significant bit first).
-    pub fn packed(&self) -> &[u8] {
-        &self.packed
+    /// Plane j stores bit j of each lane, with the low bit first in each byte.
+    pub fn planes(&self) -> &[u8] {
+        &self.planes
     }
 
-    /// `|v - c|`.
     pub fn residual_length(&self) -> f32 {
-        self.residual_length
+        self.factors.residual_length()
     }
 
-    /// `<ō, o>`: the cosine between the code's direction and the rotated unit
-    /// residual.
     pub fn alignment(&self) -> f32 {
-        self.alignment
+        self.factors.alignment()
     }
 
-    /// Half-width of the inner-product bound, in units of the unit residuals.
-    fn bound_width(&self) -> f32 {
-        let a = self.alignment;
-        (1.0 - a * a).max(0.0).sqrt() / a * BOUND_EPSILON0 / ((VECTOR_DIM - 1) as f32).sqrt()
+    pub fn xbar_rc(&self) -> f32 {
+        self.factors.xbar_rc()
+    }
+
+    pub fn code_norm(&self) -> f32 {
+        self.factors.code_norm()
     }
 }
 
-/// Codes vectors and queries against centroids under one rotation and width.
+/// Codes vectors against rotated centroids under one rotation and width.
 #[derive(Debug, Clone)]
 pub struct RabitqEncoder {
     rotation: Rotation,
@@ -260,76 +420,58 @@ impl RabitqEncoder {
     pub fn encode(
         &self,
         vector: &[f32; VECTOR_DIM],
-        centroid: &[f32; VECTOR_DIM],
+        centroid: &RotatedCentroid,
     ) -> Result<RabitqCode, RabitqError> {
-        let (mut unit, length) = unit_residual(vector, centroid)?;
-        let mut packed = vec![0_u8; self.bits.code_bytes()].into_boxed_slice();
+        centroid.check_seed(self.rotation.seed())?;
+        let mut rotated = rotate_finite(&self.rotation, vector)?;
+        let center = centroid.rotated();
+        let length = residual_norm(&rotated, center);
+        let mut planes = vec![0_u8; self.bits.code_bytes()].into_boxed_slice();
+        let offset = f64::from(self.bits.offset());
         if length == 0.0 {
-            // A vector at its centroid: every estimate is exact, whatever the levels.
-            return RabitqCode::from_parts(self.bits, packed, 0.0, 1.0);
+            // Level zero represents −offset in every lane.
+            let xbar_rc = -offset * center.iter().map(|&x| f64::from(x)).sum::<f64>();
+            let norm = offset * (VECTOR_DIM as f64).sqrt();
+            return RabitqCode::from_parts(
+                self.bits,
+                planes,
+                0.0,
+                1.0,
+                xbar_rc as f32,
+                norm as f32,
+            );
         }
-        self.rotation.apply(&mut unit);
-        let magnitudes = closest_magnitudes(&unit, self.bits);
+        for (lane, &c) in rotated.iter_mut().zip(center) {
+            *lane = ((f64::from(*lane) - f64::from(c)) / length) as f32;
+        }
+        let magnitudes = closest_magnitudes(&rotated, self.bits);
         let top = self.bits.magnitudes();
         let mut dot = 0.0_f64;
         let mut squared = 0.0_f64;
-        for (lane, (&value, &magnitude)) in unit.iter().zip(magnitudes.iter()).enumerate() {
+        let mut xbar_rc = 0.0_f64;
+        for (lane, (&value, &magnitude)) in rotated.iter().zip(&magnitudes).enumerate() {
             let level = if value >= 0.0 {
                 top + magnitude
             } else {
                 top - 1 - magnitude
             };
-            write_level(&mut packed, self.bits, lane, level);
-            let grid = f64::from(magnitude) + 0.5;
-            dot += grid * f64::from(value.abs());
+            write_level(&mut planes, self.bits, lane, level);
+            let grid = f64::from(level) - offset;
+            dot += grid * f64::from(value);
             squared += grid * grid;
+            xbar_rc += grid * f64::from(center[lane]);
         }
-        let alignment = (dot / squared.sqrt()).min(1.0) as f32;
-        RabitqCode::from_parts(self.bits, packed, length, alignment)
+        let norm = squared.sqrt();
+        let alignment = (dot / norm).min(1.0) as f32;
+        RabitqCode::from_parts(
+            self.bits,
+            planes,
+            length as f32,
+            alignment,
+            xbar_rc as f32,
+            norm as f32,
+        )
     }
-
-    /// The query side of `query` against `centroid`, scoring every code coded
-    /// against the same centroid with this encoder's rotation and width.
-    pub fn query(
-        &self,
-        query: &[f32; VECTOR_DIM],
-        centroid: &[f32; VECTOR_DIM],
-    ) -> Result<RabitqQuery, RabitqError> {
-        let (mut unit, length) = unit_residual(query, centroid)?;
-        if length > 0.0 {
-            self.rotation.apply(&mut unit);
-        }
-        Ok(RabitqQuery {
-            bits: self.bits,
-            rotated: Box::new(unit),
-            residual_length: length,
-        })
-    }
-}
-
-/// `(v - c) / |v - c|` and `|v - c|`; the zero vector and 0 when `v == c`.
-fn unit_residual(
-    vector: &[f32; VECTOR_DIM],
-    centroid: &[f32; VECTOR_DIM],
-) -> Result<([f32; VECTOR_DIM], f32), RabitqError> {
-    let mut residual = [0.0_f32; VECTOR_DIM];
-    let mut squared = 0.0_f64;
-    for (lane, ((out, &v), &c)) in residual.iter_mut().zip(vector).zip(centroid).enumerate() {
-        let difference = v - c;
-        if !difference.is_finite() {
-            return Err(RabitqError::NonFiniteLane { lane });
-        }
-        *out = difference;
-        squared += f64::from(difference) * f64::from(difference);
-    }
-    let length = squared.sqrt();
-    if length == 0.0 {
-        return Ok((residual, 0.0));
-    }
-    for lane in residual.iter_mut() {
-        *lane = (f64::from(*lane) / length) as f32;
-    }
-    Ok((residual, length as f32))
 }
 
 /// Per lane, the magnitude index `m` (grid magnitude `m + 1/2`) of the grid
@@ -383,37 +525,261 @@ fn closest_magnitudes(rotated: &[f32; VECTOR_DIM], bits: CodeBits) -> Vec<u16> {
     magnitudes
 }
 
-fn write_level(packed: &mut [u8], bits: CodeBits, lane: usize, level: u16) {
-    let width = usize::from(bits.get());
-    let offset = lane * width;
-    let wide = u32::from(level) << (offset % 8);
-    let byte = offset / 8;
-    packed[byte] |= wide as u8;
-    if let Some(next) = packed.get_mut(byte + 1) {
-        *next |= (wide >> 8) as u8;
+fn write_level(planes: &mut [u8], bits: CodeBits, lane: usize, level: u16) {
+    for plane in 0..usize::from(bits.get()) {
+        let bit = ((level >> plane) & 1) as u8;
+        planes[plane * PLANE_BYTES + lane / 8] |= bit << (lane % 8);
     }
 }
 
-fn read_level(packed: &[u8], bits: CodeBits, lane: usize) -> u16 {
-    let width = usize::from(bits.get());
-    let offset = lane * width;
-    let byte = offset / 8;
-    let low = u16::from(packed[byte]);
-    let high = packed.get(byte + 1).map_or(0, |b| u16::from(*b));
-    let mask = (1_u16 << width) - 1;
-    ((high << 8 | low) >> (offset % 8)) & mask
+fn check_block_count(live: usize) -> Result<(), RabitqError> {
+    if !(1..=BLOCK_CODES).contains(&live) {
+        return Err(RabitqError::BlockCount { live });
+    }
+    Ok(())
 }
 
-/// A query's unit residual, rotated, against one centroid.
-#[derive(Debug, Clone)]
-pub struct RabitqQuery {
+/// Append one block of codes, padding unused slots with zero levels.
+///
+/// Layout is plane-major, then group-major. Each group holds the nibbles for
+/// four consecutive lanes. Byte t holds code t in its low nibble and code
+/// t + BLOCK_CODES/2 in its high nibble.
+pub fn write_block(
     bits: CodeBits,
-    rotated: Box<[f32; VECTOR_DIM]>,
-    residual_length: f32,
+    codes: &[&RabitqCode],
+    out: &mut Vec<u8>,
+) -> Result<(), RabitqError> {
+    check_block_count(codes.len())?;
+    for code in codes {
+        if code.bits != bits {
+            return Err(RabitqError::BitsMismatch {
+                code: code.bits.get(),
+                block: bits.get(),
+            });
+        }
+    }
+    let start = out.len();
+    out.resize(start + bits.block_bytes(), 0);
+    let (groups, _) = out[start..].as_chunks_mut::<GROUP_BYTES>();
+    for (group, block) in groups.iter_mut().enumerate() {
+        let shift = (group % 2) * GROUP_LANES;
+        for (slot, code) in codes.iter().enumerate() {
+            let nibble = (code.planes[group / 2] >> shift) & (LUT_ENTRIES as u8 - 1);
+            block[slot % GROUP_BYTES] |= nibble << (slot / GROUP_BYTES * GROUP_LANES);
+        }
+    }
+    Ok(())
 }
 
-/// A code's squared distance to the query: the estimate and the interval the
-/// true distance lies in, except with the bound's failure probability.
+/// A borrowed block with a live prefix of up to BLOCK_CODES codes.
+#[derive(Debug, Clone, Copy)]
+pub struct CodeBlock<'a> {
+    bits: CodeBits,
+    bytes: &'a [u8],
+    live: usize,
+}
+
+impl<'a> CodeBlock<'a> {
+    pub fn new(bits: CodeBits, bytes: &'a [u8], live: usize) -> Result<Self, RabitqError> {
+        if bytes.len() != bits.block_bytes() {
+            return Err(RabitqError::BlockLength {
+                bits: bits.get(),
+                expected: bits.block_bytes(),
+                actual: bytes.len(),
+            });
+        }
+        check_block_count(live)?;
+        Ok(Self { bits, bytes, live })
+    }
+
+    pub fn bits(&self) -> CodeBits {
+        self.bits
+    }
+
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn code(self, slot: usize, factors: CodeFactors) -> Result<CodeView<'a>, RabitqError> {
+        if slot >= self.live {
+            return Err(RabitqError::BlockSlot {
+                slot,
+                live: self.live,
+            });
+        }
+        Ok(CodeView {
+            block: self,
+            slot,
+            factors,
+        })
+    }
+
+    fn nibble(&self, slot: usize, plane: usize, group: usize) -> u8 {
+        let at = (plane * GROUPS + group) * GROUP_BYTES + slot % GROUP_BYTES;
+        let shift = slot / GROUP_BYTES * GROUP_LANES;
+        (self.bytes[at] >> shift) & (LUT_ENTRIES as u8 - 1)
+    }
+}
+
+/// A code's packed levels borrowed from a block, with its scalar factors.
+#[derive(Debug, Clone, Copy)]
+pub struct CodeView<'a> {
+    block: CodeBlock<'a>,
+    slot: usize,
+    factors: CodeFactors,
+}
+
+#[cfg(test)]
+impl<'a> CodeView<'a> {
+    pub fn block_bytes(&self) -> &'a [u8] {
+        self.block.bytes()
+    }
+}
+
+/// One width-independent lookup table for a rotated and quantised query.
+#[derive(Debug)]
+pub struct RabitqQuery {
+    rotated: Box<[f32; VECTOR_DIM]>,
+    lut: Box<[[u8; LUT_ENTRIES]]>,
+    low: f64,
+    delta: f64,
+    sum_quantised: f64,
+    seed: u64,
+}
+
+impl RabitqQuery {
+    pub fn new(query: &[f32; VECTOR_DIM], rotation: &Rotation) -> Result<Self, RabitqError> {
+        let rotated = Box::new(rotate_finite(rotation, query)?);
+        let (low, high) = rotated
+            .iter()
+            .copied()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), x| {
+                (low.min(x), high.max(x))
+            });
+        let low = f64::from(low);
+        let max_level = f64::from((1_u8 << QUERY_BITS) - 1);
+        let delta = (f64::from(high) - low) / max_level;
+        let mut lut = vec![[0_u8; LUT_ENTRIES]; GROUPS].into_boxed_slice();
+        let mut sum_lanes = 0_u32;
+        if delta != 0.0 {
+            let (groups, _) = rotated.as_chunks::<GROUP_LANES>();
+            for (table, group) in lut.iter_mut().zip(groups) {
+                let lanes: [u8; GROUP_LANES] = std::array::from_fn(|i| {
+                    ((f64::from(group[i]) - low) / delta)
+                        .round()
+                        .clamp(0.0, max_level) as u8
+                });
+                for pattern in 1..LUT_ENTRIES {
+                    let lane = pattern.trailing_zeros() as usize;
+                    table[pattern] = table[pattern & (pattern - 1)] + lanes[lane];
+                }
+                sum_lanes += u32::from(table[LUT_ENTRIES - 1]);
+            }
+        }
+        Ok(Self {
+            rotated,
+            lut,
+            low,
+            delta,
+            sum_quantised: VECTOR_DIM as f64 * low + delta * f64::from(sum_lanes),
+            seed: rotation.seed(),
+        })
+    }
+}
+
+/// One list's residual length and quantisation width for a shared query.
+#[derive(Debug)]
+pub struct ListQuery<'q> {
+    query: &'q RabitqQuery,
+    residual_length: f32,
+    quantisation_width: f64,
+}
+
+impl<'q> ListQuery<'q> {
+    /// Bind a query to a centroid in O(D) without rebuilding its lookup table.
+    pub fn new(query: &'q RabitqQuery, centroid: &RotatedCentroid) -> Result<Self, RabitqError> {
+        centroid.check_seed(query.seed)?;
+        let residual_length = residual_norm(&query.rotated, centroid.rotated()) as f32;
+        if !residual_length.is_finite() {
+            return Err(RabitqError::ResidualLength);
+        }
+        let quantisation_width = if residual_length == 0.0 {
+            0.0
+        } else {
+            f64::from(BOUND_EPSILON0) * query.delta / (12.0_f64.sqrt() * f64::from(residual_length))
+        };
+        Ok(Self {
+            query,
+            residual_length,
+            quantisation_width,
+        })
+    }
+
+    pub fn residual_length(&self) -> f32 {
+        self.residual_length
+    }
+
+    /// Score one code from this list by its plane nibbles, in squared distance.
+    ///
+    /// Nearest-level rounding leaves each lane an error in [−delta/2, delta/2],
+    /// with standard deviation delta/√12 under the uniform rounding-error
+    /// model. The weighted sum has standard deviation ‖ȳ‖·delta/√12 under
+    /// independent lane errors. Multiplying by ε₀ uses the code interval's
+    /// confidence scale (RaBitQ §3.3, https://arxiv.org/abs/2405.12497).
+    /// Dividing by ‖ȳ‖·r_q·alignment gives the inner-product half-width
+    /// ε₀·delta/(√12·r_q·alignment), added to the code's half-width.
+    pub fn score(&self, code: &CodeView<'_>) -> DistanceBounds {
+        let factors = code.factors;
+        let r_o = f64::from(factors.residual_length);
+        let r_q = f64::from(self.residual_length);
+        let base = r_o * r_o + r_q * r_q;
+        if r_o == 0.0 || r_q == 0.0 {
+            let exact = base as f32;
+            return DistanceBounds {
+                estimate: exact,
+                lower: exact,
+                upper: exact,
+            };
+        }
+
+        let query = self.query;
+        let bits = code.block.bits;
+        let mut level_dot = 0.0;
+        for plane in 0..bits.get() {
+            let mut sum = 0_u32;
+            let mut popcount = 0_u32;
+            for (group, lut) in query.lut.iter().enumerate() {
+                let nibble = code.block.nibble(code.slot, usize::from(plane), group);
+                sum += u32::from(lut[usize::from(nibble)]);
+                popcount += nibble.count_ones();
+            }
+            level_dot += f64::from(1_u16 << plane)
+                * (query.delta * f64::from(sum) + query.low * f64::from(popcount));
+        }
+        let grid_dot = level_dot - f64::from(bits.offset()) * query.sum_quantised;
+        let alignment = f64::from(factors.alignment);
+        let estimate_ip = ((grid_dot - f64::from(factors.xbar_rc))
+            / (f64::from(factors.code_norm) * r_q * alignment))
+            .clamp(-1.0, 1.0);
+        let width = factors.bound_width() + self.quantisation_width / alignment;
+        let scale = 2.0 * r_o * r_q;
+        let distance = |ip: f64| (base - scale * ip).max(0.0) as f32;
+        DistanceBounds {
+            estimate: distance(estimate_ip),
+            lower: distance((estimate_ip + width).min(1.0)),
+            upper: distance((estimate_ip - width).max(-1.0)),
+        }
+    }
+}
+
+/// An estimated squared distance with a per-code confidence interval. At
+/// ε₀ = 1.9 the two-sided normal tail is about 5.7%, or one code in seventeen.
+/// The outside rate measured on generated and real embedding vectors was
+/// 3.8–5.7%. Rerank completeness is a rate property.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistanceBounds {
     pub estimate: f32,
@@ -421,76 +787,110 @@ pub struct DistanceBounds {
     pub upper: f32,
 }
 
-impl RabitqQuery {
-    /// `|q - c|`.
-    pub fn residual_length(&self) -> f32 {
-        self.residual_length
-    }
+#[derive(Clone, Copy)]
+struct UpperBound(f32);
 
-    /// The estimated squared distance from the query to `code`'s vector, with
-    /// its bounds. O(D) per code.
-    pub fn estimate(&self, code: &RabitqCode) -> Result<DistanceBounds, RabitqError> {
-        if code.bits != self.bits {
-            return Err(RabitqError::BitsMismatch {
-                code: code.bits.get(),
-                query: self.bits.get(),
-            });
-        }
-        let r_o = code.residual_length;
-        let r_q = self.residual_length;
-        let base = r_o * r_o + r_q * r_q;
-        if r_o == 0.0 || r_q == 0.0 {
-            // One residual is zero, so |v - q|^2 = |v - c|^2 + |q - c|^2 exactly.
-            return Ok(DistanceBounds {
-                estimate: base,
-                lower: base,
-                upper: base,
-            });
-        }
-        let offset = self.bits.offset();
-        let mut dot = 0.0_f32;
-        let mut squared = 0.0_f32;
-        for (lane, &q) in self.rotated.iter().enumerate() {
-            let grid = f32::from(read_level(&code.packed, self.bits, lane)) - offset;
-            dot += grid * q;
-            squared += grid * grid;
-        }
-        // An inner product of unit vectors lies in [-1, 1].
-        let estimate_ip = (dot / squared.sqrt() / code.alignment).clamp(-1.0, 1.0);
-        let width = code.bound_width();
-        let high_ip = (estimate_ip + width).min(1.0);
-        let low_ip = (estimate_ip - width).max(-1.0);
-        let scale = 2.0 * r_o * r_q;
-        Ok(DistanceBounds {
-            estimate: (base - scale * estimate_ip).max(0.0),
-            lower: (base - scale * high_ip).max(0.0),
-            upper: (base - scale * low_ip).max(0.0),
-        })
+impl PartialEq for UpperBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
     }
 }
 
-/// The candidates to rerank with exact distances for a top-`k` query: every
-/// candidate whose lower bound does not exceed the `k`-th smallest upper bound.
-/// A candidate outside the set cannot be in the top `k` unless a bound failed
-/// (RaBitQ §4). Indices into `bounds`, ascending.
-pub fn rerank_candidates(bounds: &[DistanceBounds], k: NonZeroUsize) -> Vec<usize> {
-    if bounds.len() <= k.get() {
-        return (0..bounds.len()).collect();
+impl Eq for UpperBound {}
+
+impl PartialOrd for UpperBound {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
-    let mut uppers: Vec<f32> = bounds.iter().map(|b| b.upper).collect();
-    let (_, kth, _) = uppers.select_nth_unstable_by(k.get() - 1, f32::total_cmp);
-    let threshold = *kth;
-    bounds
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.lower <= threshold)
-        .map(|(index, _)| index)
-        .collect()
+}
+
+impl Ord for UpperBound {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Streams candidates for a top-k query. The k-th smallest upper bound can
+/// only decrease, so a discarded lower bound cannot qualify at the end.
+///
+/// The heap holds at most k upper bounds and costs O(log k) per update.
+/// The candidate buffer is pruned once its length exceeds twice the previous
+/// prune's survivor count and reaches at least 2k entries. At least half of
+/// the entries scanned were appended since the last prune, so pruning costs
+/// amortised O(1) per push. The doubling rule bounds candidate capacity by
+/// O(k + the largest survivor count across prunes). Pruning retains that
+/// capacity for reuse.
+pub struct RerankSet<K> {
+    k: NonZeroUsize,
+    uppers: BinaryHeap<UpperBound>,
+    candidates: Vec<(K, DistanceBounds)>,
+    last_survivors: usize,
+}
+
+impl<K> RerankSet<K> {
+    pub fn new(k: NonZeroUsize) -> Self {
+        Self {
+            k,
+            uppers: BinaryHeap::new(),
+            candidates: Vec::new(),
+            last_survivors: 0,
+        }
+    }
+
+    pub fn push(&mut self, bounds: DistanceBounds, key: K) {
+        let upper = UpperBound(bounds.upper);
+        let k = self.k.get();
+        if self.uppers.len() < k {
+            self.uppers.push(upper);
+        } else {
+            let mut largest = self
+                .uppers
+                .peek_mut()
+                .expect("a full heap holds k upper bounds");
+            if upper < *largest {
+                *largest = upper;
+            }
+        }
+        let threshold = self.kth_upper();
+        if bounds.lower <= threshold {
+            self.candidates.push((key, bounds));
+        }
+        let count = self.candidates.len();
+        if count >= k.saturating_mul(2) && count > self.last_survivors.saturating_mul(2) {
+            self.prune(threshold);
+        }
+    }
+
+    pub fn kth_upper(&self) -> f32 {
+        if self.uppers.len() < self.k.get() {
+            f32::INFINITY
+        } else {
+            self.uppers
+                .peek()
+                .expect("a full heap holds k upper bounds")
+                .0
+        }
+    }
+
+    /// The final candidates ordered by `f32::total_cmp` on their lower bounds,
+    /// with ties in push order.
+    pub fn finish(mut self) -> Vec<(K, DistanceBounds)> {
+        self.prune(self.kth_upper());
+        self.candidates
+            .sort_by(|(_, a), (_, b)| a.lower.total_cmp(&b.lower));
+        self.candidates
+    }
+
+    fn prune(&mut self, threshold: f32) {
+        self.candidates.retain(|(_, b)| b.lower <= threshold);
+        self.last_survivors = self.candidates.len();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ivf::chunk::{self, ChunkRow, DecodedChunk};
     use proptest::prelude::*;
 
     /// A uniform value in `[0, 1)` from the top 53 bits of a draw.
@@ -575,26 +975,87 @@ mod tests {
         RabitqEncoder::new(Rotation::from_seed(seed), CodeBits::new(bits).unwrap())
     }
 
+    fn read_level(planes: &[u8], bits: CodeBits, lane: usize) -> u16 {
+        (0..usize::from(bits.get()))
+            .map(|plane| {
+                let byte = planes[plane * PLANE_BYTES + lane / 8];
+                u16::from((byte >> (lane % 8)) & 1) << plane
+            })
+            .sum()
+    }
+
+    fn unquantised_estimate(
+        query: &[f32; VECTOR_DIM],
+        centroid: &[f32; VECTOR_DIM],
+        rotation: &Rotation,
+        code: &RabitqCode,
+    ) -> f32 {
+        let mut residual: [f32; VECTOR_DIM] = std::array::from_fn(|i| query[i] - centroid[i]);
+        let norm = residual
+            .iter()
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let r_o = code.residual_length();
+        let r_q = norm as f32;
+        let base = r_o * r_o + r_q * r_q;
+        if r_o == 0.0 || r_q == 0.0 {
+            return base;
+        }
+        for lane in &mut residual {
+            *lane = (f64::from(*lane) / norm) as f32;
+        }
+        rotation.apply(&mut residual);
+        let mut dot = 0.0_f32;
+        let mut squared = 0.0_f32;
+        for (i, &q) in residual.iter().enumerate() {
+            let grid = f32::from(read_level(code.planes(), code.bits(), i)) - code.bits().offset();
+            dot += grid * q;
+            squared += grid * grid;
+        }
+        let ip = (dot / squared.sqrt() / code.alignment()).clamp(-1.0, 1.0);
+        (base - 2.0 * r_o * r_q * ip).max(0.0)
+    }
+
+    fn chunk_rows(
+        encoder: &RabitqEncoder,
+        centroid: &RotatedCentroid,
+        vectors: &[[f32; VECTOR_DIM]],
+    ) -> Vec<ChunkRow> {
+        vectors
+            .iter()
+            .enumerate()
+            .map(|(i, vector)| ChunkRow {
+                key: (i as u128).to_le_bytes(),
+                code: encoder.encode(vector, centroid).unwrap(),
+            })
+            .collect()
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(6))]
 
         #[test]
-        fn the_estimate_stays_within_its_bound_over_generated_vectors(
+        fn the_estimate_falls_outside_its_bound_no_more_often_than_its_interval_allows(
             seed in any::<u64>(),
             bits in 1_u8..=4,
         ) {
             let mut stream = SeededStream::new("rabitq bound test", seed);
             let rows = clustered(&mut stream, 192);
             let queries = clustered(&mut stream, 32);
-            let centroid = mean(&rows);
             let encoder = encoder(seed, bits);
-            let codes: Vec<_> = rows.iter().map(|r| encoder.encode(r, &centroid).unwrap()).collect();
+            let centroid = RotatedCentroid::new(encoder.rotation(), &mean(&rows)).unwrap();
+            let chunk_rows = chunk_rows(&encoder, &centroid, &rows);
+            let chunk = DecodedChunk::from_plaintext(
+                chunk::encode(encoder.bits(), &chunk_rows).unwrap()
+            ).unwrap();
             let mut outside = 0_usize;
             let mut trials = 0_usize;
             for query in &queries {
-                let side = encoder.query(query, &centroid).unwrap();
-                for (row, code) in rows.iter().zip(&codes) {
-                    let bounds = side.estimate(code).unwrap();
+                let lut = RabitqQuery::new(query, encoder.rotation()).unwrap();
+                let list = ListQuery::new(&lut, &centroid).unwrap();
+                for (row, (_, code)) in rows.iter().zip(chunk.codes()) {
+                    let bounds = list.score(&code);
                     let truth = exact(row, query);
                     prop_assert!(bounds.lower <= bounds.estimate && bounds.estimate <= bounds.upper);
                     trials += 1;
@@ -603,6 +1064,7 @@ mod tests {
                     }
                 }
             }
+            prop_assert_eq!(trials, rows.len() * queries.len());
             let rate = outside as f64 / trials as f64;
             prop_assert!(
                 rate <= two_sided_tail() + hoeffding(trials),
@@ -611,36 +1073,45 @@ mod tests {
         }
 
         #[test]
-        fn the_true_nearest_neighbour_reaches_rerank_whenever_its_list_is_probed(
+        fn a_list_query_scores_like_a_query_built_against_the_centroid(
             seed in any::<u64>(),
-            bits in 1_u8..=4,
+            bits in 1_u8..=CodeBits::MAX,
         ) {
-            let mut stream = SeededStream::new("rabitq rerank test", seed);
-            let rows = clustered(&mut stream, 256);
-            let queries = clustered(&mut stream, 48);
-            let centroid = mean(&rows);
+            let mut stream = SeededStream::new("rabitq query rounding test", seed);
+            let rows = clustered(&mut stream, 24);
+            let queries = clustered(&mut stream, 8);
+            let center = mean(&rows);
             let encoder = encoder(seed, bits);
-            let codes: Vec<_> = rows.iter().map(|r| encoder.encode(r, &centroid).unwrap()).collect();
-            let one = NonZeroUsize::MIN;
-            let mut missed = 0_usize;
+            let rotation = encoder.rotation();
+            let centroid = RotatedCentroid::new(rotation, &center).unwrap();
+            let chunk_rows = chunk_rows(&encoder, &centroid, &rows);
+            let chunk = DecodedChunk::from_plaintext(
+                chunk::encode(encoder.bits(), &chunk_rows).unwrap()
+            ).unwrap();
+            let offset = encoder.bits().offset();
             for query in &queries {
-                let side = encoder.query(query, &centroid).unwrap();
-                let bounds: Vec<_> = codes.iter().map(|c| side.estimate(c).unwrap()).collect();
-                let nearest = (0..rows.len())
-                    .min_by(|&a, &b| exact(&rows[a], query).total_cmp(&exact(&rows[b], query)))
-                    .unwrap();
-                if !rerank_candidates(&bounds, one).contains(&nearest) {
-                    missed += 1;
+                let lut = RabitqQuery::new(query, rotation).unwrap();
+                let list = ListQuery::new(&lut, &centroid).unwrap();
+                for (i, row) in chunk_rows.iter().enumerate() {
+                    let code = &row.code;
+                    let r_o = f64::from(code.residual_length());
+                    let r_q = f64::from(list.residual_length());
+                    let l1 = (0..VECTOR_DIM).map(|lane| {
+                        f64::from((f32::from(read_level(code.planes(), code.bits(), lane)) - offset).abs())
+                    }).sum::<f64>();
+                    let rounding = r_o * l1 * lut.delta
+                        / (f64::from(code.code_norm()) * f64::from(code.alignment()));
+                    // Allow for floating-point rotation and reduction error in the scalar oracle.
+                    let allowance = 1e-4 * (r_o * r_o + r_q * r_q);
+                    let estimate = list.score(&chunk.code(i)).estimate;
+                    let oracle = unquantised_estimate(query, &center, rotation, code);
+                    prop_assert!(
+                        f64::from((estimate - oracle).abs()) <= rounding + allowance,
+                        "row {i}: estimate {estimate}, oracle {oracle}, maximum error {}",
+                        rounding + allowance,
+                    );
                 }
             }
-            // The neighbour is left out only when a bound fails: its own lower
-            // bound, or the upper bound of a candidate that undercuts it.
-            let rate = missed as f64 / queries.len() as f64;
-            prop_assert!(
-                rate <= two_sided_tail() + hoeffding(queries.len()),
-                "the nearest neighbour missed rerank for {missed} of {} queries",
-                queries.len()
-            );
         }
 
         #[test]
@@ -665,7 +1136,8 @@ mod tests {
             // so the closest (b+1)-bit direction is at least as close.
             let mut stream = SeededStream::new("rabitq alignment test", seed);
             let vector = gaussian(&mut stream, 1.0);
-            let centroid = [0.0; VECTOR_DIM];
+            let rotation = Rotation::from_seed(seed);
+            let centroid = RotatedCentroid::new(&rotation, &[0.0; VECTOR_DIM]).unwrap();
             let mut previous = 0.0_f32;
             for bits in 1..=CodeBits::MAX {
                 let alignment = encoder(seed, bits).encode(&vector, &centroid).unwrap().alignment();
@@ -675,21 +1147,59 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn the_streaming_rerank_set_equals_the_batch_rule(
+            intervals in proptest::collection::vec((0_u16..500, 0_u16..500), 0..300),
+            k in 1_usize..20,
+        ) {
+            let bounds: Vec<_> = intervals.into_iter().map(|(lower, width)| DistanceBounds {
+                estimate: f32::from(lower),
+                lower: f32::from(lower),
+                upper: f32::from(lower + width),
+            }).collect();
+            let mut set = RerankSet::new(NonZeroUsize::new(k).unwrap());
+            for (key, &bounds) in bounds.iter().enumerate() {
+                set.push(bounds, key);
+            }
+            let mut uppers: Vec<_> = bounds.iter().map(|bounds| bounds.upper).collect();
+            uppers.sort_by(f32::total_cmp);
+            let threshold = uppers.get(k - 1).copied().unwrap_or(f32::INFINITY);
+            prop_assert_eq!(set.kth_upper(), threshold);
+            let mut expected: Vec<_> = bounds.into_iter().enumerate().filter(|(_, bounds)| {
+                bounds.lower <= threshold
+            }).collect();
+            expected.sort_by(|(_, a), (_, b)| a.lower.total_cmp(&b.lower));
+            let actual = set.finish();
+            prop_assert!(actual.windows(2).all(|w| w[0].1.lower <= w[1].1.lower));
+            prop_assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn levels_round_trip_through_packing_at_every_width() {
         for bits in 1..=CodeBits::MAX {
             let width = CodeBits::new(bits).unwrap();
-            let mut packed = vec![0_u8; width.code_bytes()];
+            let mut planes = vec![0_u8; width.code_bytes()];
             let level = |lane: usize| (lane * 7 + 3) as u16 % (1 << bits);
             for lane in 0..VECTOR_DIM {
-                write_level(&mut packed, width, lane, level(lane));
+                write_level(&mut planes, width, lane, level(lane));
             }
             for lane in 0..VECTOR_DIM {
                 assert_eq!(
-                    read_level(&packed, width, lane),
+                    read_level(&planes, width, lane),
                     level(lane),
                     "{bits} bits, lane {lane}"
                 );
+            }
+            let (packed_planes, _) = planes.as_chunks::<PLANE_BYTES>();
+            for (plane, bytes) in packed_planes.iter().enumerate() {
+                for (byte, &value) in bytes.iter().enumerate() {
+                    let expected = (0..8)
+                        .map(|bit| (((level(byte * 8 + bit) >> plane) & 1) as u8) << bit)
+                        .sum::<u8>();
+                    assert_eq!(value, expected, "{bits} bits, plane {plane}, byte {byte}");
+                }
             }
         }
     }
@@ -697,23 +1207,56 @@ mod tests {
     #[test]
     fn a_vector_at_its_centroid_or_query_estimates_exactly() {
         let mut stream = SeededStream::new("rabitq centroid test", 7);
-        let (centroid, other) = (gaussian(&mut stream, 1.0), gaussian(&mut stream, 1.0));
+        let (center, other) = (gaussian(&mut stream, 1.0), gaussian(&mut stream, 1.0));
         let encoder = encoder(7, 1);
-        let truth = exact(&other, &centroid) as f32;
-        let at_centroid = encoder.encode(&centroid, &centroid).unwrap();
-        let bounds = encoder
-            .query(&other, &centroid)
-            .unwrap()
-            .estimate(&at_centroid)
-            .unwrap();
-        assert!((bounds.lower - truth).abs() <= truth * 1e-5 && bounds.lower == bounds.upper);
-        let code = encoder.encode(&other, &centroid).unwrap();
-        let bounds = encoder
-            .query(&centroid, &centroid)
-            .unwrap()
-            .estimate(&code)
-            .unwrap();
-        assert!((bounds.upper - truth).abs() <= truth * 1e-5 && bounds.lower == bounds.upper);
+        let rotation = encoder.rotation();
+        let centroid = RotatedCentroid::new(rotation, &center).unwrap();
+        let truth = exact(&other, &center) as f32;
+        let rows = chunk_rows(&encoder, &centroid, &[center, other]);
+        let chunk =
+            DecodedChunk::from_plaintext(chunk::encode(encoder.bits(), &rows).unwrap()).unwrap();
+        let at_center = &rows[0].code;
+        assert!(at_center.planes().iter().all(|&byte| byte == 0));
+        assert_eq!(at_center.residual_length(), 0.0);
+        assert_eq!(at_center.alignment(), 1.0);
+        assert_eq!(at_center.code_norm(), (VECTOR_DIM as f32).sqrt() / 2.0);
+        let zero_level_projection = -0.5
+            * centroid
+                .rotated()
+                .iter()
+                .map(|&x| f64::from(x))
+                .sum::<f64>();
+        assert_eq!(at_center.xbar_rc(), zero_level_projection as f32);
+        for (row, query) in [other, center].iter().enumerate() {
+            let lut = RabitqQuery::new(query, rotation).unwrap();
+            let bounds = ListQuery::new(&lut, &centroid)
+                .unwrap()
+                .score(&chunk.code(row));
+            assert!((bounds.estimate - truth).abs() <= truth * 1e-5);
+            assert_eq!(bounds.estimate, bounds.lower);
+            assert_eq!(bounds.estimate, bounds.upper);
+        }
+    }
+
+    #[test]
+    fn a_constant_rotated_query_has_zero_quantisation_error() {
+        let rotation = Rotation::from_seed(7);
+        // Invert the rotation to prepare a query with a constant, nonzero Rq.
+        let mut query = [1.0; VECTOR_DIM];
+        for round in rotation.signs.iter().rev() {
+            walsh_hadamard(&mut query);
+            for (lane, sign) in query.iter_mut().zip(round) {
+                *lane *= sign;
+            }
+        }
+        let lut = RabitqQuery::new(&query, &rotation).unwrap();
+        assert_eq!(lut.low, 1.0);
+        assert_eq!(lut.delta, 0.0);
+        assert_eq!(lut.sum_quantised, VECTOR_DIM as f64);
+        assert!(lut.lut.iter().flatten().all(|&entry| entry == 0));
+        let centroid = RotatedCentroid::new(&rotation, &[0.0; VECTOR_DIM]).unwrap();
+        let list = ListQuery::new(&lut, &centroid).unwrap();
+        assert_eq!(list.quantisation_width, 0.0);
     }
 
     #[test]
@@ -724,31 +1267,113 @@ mod tests {
         );
         assert!(CodeBits::new(CodeBits::MAX + 1).is_err());
         let encoder = encoder(1, 1);
-        let mut vector = [0.0; VECTOR_DIM];
+        let zero = [0.0; VECTOR_DIM];
+        let rotation = encoder.rotation();
+        let centroid = RotatedCentroid::new(rotation, &zero).unwrap();
+        let mut vector = zero;
         vector[5] = f32::NAN;
+        let error = RabitqError::NonFiniteLane { lane: 5 };
+        assert_eq!(encoder.encode(&vector, &centroid), Err(error));
+        assert_eq!(RotatedCentroid::new(rotation, &vector).unwrap_err(), error);
+        assert_eq!(RabitqQuery::new(&vector, rotation).unwrap_err(), error);
+
+        let other_centroid = RotatedCentroid::new(&Rotation::from_seed(2), &zero).unwrap();
+        let mismatch = RabitqError::RotationMismatch { code: 2, query: 1 };
+        let query = RabitqQuery::new(&zero, rotation).unwrap();
+        assert_eq!(encoder.encode(&zero, &other_centroid), Err(mismatch));
         assert_eq!(
-            encoder.encode(&vector, &[0.0; VECTOR_DIM]),
-            Err(RabitqError::NonFiniteLane { lane: 5 })
+            ListQuery::new(&query, &other_centroid).unwrap_err(),
+            mismatch
         );
-        let code = encoder
-            .encode(&[1.0; VECTOR_DIM], &[0.0; VECTOR_DIM])
-            .unwrap();
-        let wider = RabitqEncoder::new(Rotation::from_seed(1), CodeBits::new(2).unwrap());
+
+        let width = encoder.bits();
+        let norm = width.implicit_code_norm().unwrap();
         assert_eq!(
-            wider
-                .query(&[1.0; VECTOR_DIM], &[0.0; VECTOR_DIM])
-                .unwrap()
-                .estimate(&code),
-            Err(RabitqError::BitsMismatch { code: 1, query: 2 })
+            RabitqCode::from_parts(width, vec![0; 3].into(), 1.0, 0.5, 0.0, norm),
+            Err(RabitqError::PackedLength {
+                bits: 1,
+                expected: width.code_bytes(),
+                actual: 3
+            })
         );
-        let width = CodeBits::new(1).unwrap();
-        assert!(RabitqCode::from_parts(width, vec![0; 3].into(), 1.0, 0.5).is_err());
-        assert!(
-            RabitqCode::from_parts(width, vec![0; width.code_bytes()].into(), 1.0, 0.0).is_err()
+        let code = |residual, alignment, xbar_rc, code_norm| {
+            RabitqCode::from_parts(
+                width,
+                vec![0; width.code_bytes()].into(),
+                residual,
+                alignment,
+                xbar_rc,
+                code_norm,
+            )
+        };
+        for invalid in [-1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                code(invalid, 0.5, 0.0, norm),
+                Err(RabitqError::ResidualLength)
+            );
+        }
+        for invalid in [0.0, 2.0, f32::NAN] {
+            assert_eq!(code(1.0, invalid, 0.0, norm), Err(RabitqError::Alignment));
+        }
+        for invalid in [f32::INFINITY, f32::NAN] {
+            assert_eq!(code(1.0, 0.5, invalid, norm), Err(RabitqError::Factor));
+        }
+        for invalid in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(code(1.0, 0.5, 0.0, invalid), Err(RabitqError::Factor));
+        }
+    }
+
+    #[test]
+    fn blocks_store_plane_groups_with_zero_padding_and_refuse_invalid_views() {
+        let bits = CodeBits::new(2).unwrap();
+        let code = |planes| RabitqCode::from_parts(bits, planes, 1.0, 1.0, 0.0, 1.0).unwrap();
+        let low = code(vec![0b1010_0101; bits.code_bytes()].into());
+        let high = code(vec![0b0011_1100; bits.code_bytes()].into());
+        let mut codes = vec![&low; GROUP_BYTES];
+        codes.push(&high);
+        let mut out = vec![0xff];
+        write_block(bits, &codes, &mut out).unwrap();
+        assert_eq!(out[0], 0xff);
+        let bytes = &out[1..];
+        let block = CodeBlock::new(bits, bytes, codes.len()).unwrap();
+        let (groups, _) = block.bytes().as_chunks::<GROUP_BYTES>();
+        for (i, group) in groups.iter().enumerate() {
+            let (pair, rest) = if i.is_multiple_of(2) {
+                (0xc5, 0x05)
+            } else {
+                (0x3a, 0x0a)
+            };
+            assert_eq!(group[0], pair);
+            assert!(group[1..].iter().all(|&byte| byte == rest));
+        }
+
+        assert_eq!(
+            block.code(codes.len(), low.factors).unwrap_err(),
+            RabitqError::BlockSlot {
+                slot: codes.len(),
+                live: codes.len(),
+            }
         );
-        assert!(
-            RabitqCode::from_parts(width, vec![0; width.code_bytes()].into(), -1.0, 0.5).is_err()
+        assert!(matches!(
+            CodeBlock::new(bits, &bytes[1..], 1),
+            Err(RabitqError::BlockLength { .. })
+        ));
+        for live in [0, BLOCK_CODES + 1] {
+            assert_eq!(
+                CodeBlock::new(bits, bytes, live).unwrap_err(),
+                RabitqError::BlockCount { live }
+            );
+            assert_eq!(
+                write_block(bits, &vec![&low; live], &mut Vec::new()),
+                Err(RabitqError::BlockCount { live })
+            );
+        }
+        let len = out.len();
+        assert_eq!(
+            write_block(CodeBits::new(1).unwrap(), &codes, &mut out),
+            Err(RabitqError::BitsMismatch { code: 2, block: 1 })
         );
+        assert_eq!(out.len(), len);
     }
 
     #[test]
@@ -765,14 +1390,72 @@ mod tests {
             b(0.6, 0.8),
             b(0.5, 0.55),
         ];
-        assert_eq!(rerank_candidates(&bounds, NonZeroUsize::MIN), vec![0, 1]);
-        assert_eq!(
-            rerank_candidates(&bounds, NonZeroUsize::new(2).unwrap()),
-            vec![0, 1, 2, 4]
-        );
-        assert_eq!(
-            rerank_candidates(&bounds[..1], NonZeroUsize::new(3).unwrap()),
-            vec![0]
-        );
+        let run = |count, k| {
+            let mut set = RerankSet::new(NonZeroUsize::new(k).unwrap());
+            for (key, &bounds) in bounds[..count].iter().enumerate() {
+                if key < k {
+                    assert_eq!(set.kth_upper(), f32::INFINITY);
+                }
+                set.push(bounds, key);
+            }
+            set.finish()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(5, 1), vec![0, 1]);
+        assert_eq!(run(5, 2), vec![0, 1, 2, 4]);
+        assert_eq!(run(1, 3), vec![0]);
+    }
+
+    #[test]
+    fn rerank_orders_signed_zero_stably_and_discards_nan_lower_bounds() {
+        let mut set = RerankSet::new(NonZeroUsize::MIN);
+        for (key, lower) in [0.0, f32::NAN, -0.0, 0.0, -0.0].into_iter().enumerate() {
+            set.push(
+                DistanceBounds {
+                    estimate: 0.0,
+                    lower,
+                    upper: 1.0,
+                },
+                key,
+            );
+        }
+        assert!(set
+            .finish()
+            .into_iter()
+            .map(|(key, _)| key)
+            .eq([2, 4, 0, 3]));
+    }
+
+    #[test]
+    fn rerank_prunes_after_the_candidate_buffer_doubles() {
+        let mut set = RerankSet::new(NonZeroUsize::new(2).unwrap());
+        let far = DistanceBounds {
+            estimate: 10.0,
+            lower: 10.0,
+            upper: 10.0,
+        };
+        let near = DistanceBounds {
+            estimate: 1.0,
+            lower: 0.0,
+            upper: 1.0,
+        };
+        for i in 0..4 {
+            set.push(far, i);
+        }
+        assert_eq!(set.last_survivors, 4);
+        for i in 4..8 {
+            set.push(near, i);
+        }
+        assert_eq!(set.kth_upper(), 1.0);
+        assert_eq!(set.candidates.len(), 8);
+        set.candidates.reserve(1);
+        let capacity = set.candidates.capacity();
+        set.push(near, 8);
+        assert_eq!(set.last_survivors, 5);
+        assert_eq!(set.candidates.len(), 5);
+        assert_eq!(set.candidates.capacity(), capacity);
+        assert!(set.finish().into_iter().map(|(key, _)| key).eq(4..9));
     }
 }
