@@ -925,11 +925,10 @@ fn withdraw_claim(
 }
 
 /// A withdrawn fact takes with it what its assertions projected: their
-/// search documents, generic edges, relation evidence, and every other claim
-/// they filed that stands on nothing else, withdrawn the same way as the
-/// fact. Each memory that stops evidencing a relation records the relation's
-/// tombstone, or its own dropped evidence when other evidence keeps the
-/// relation.
+/// search documents, generic edges, and their evidence on relations and
+/// other claims. Claims left without support are withdrawn the same way as
+/// the fact. Each memory that stops evidencing a surviving claim or relation
+/// records the evidence it lost.
 fn withdraw_projections(
     txn: &StatementWriteTransaction,
     scope: RowScope,
@@ -957,6 +956,22 @@ fn withdraw_projections(
             }
         };
         history.record(txn, [memory.to_be_bytes()], change)?;
+    }
+    for (memory, before) in withdrawn.evidence_dropped {
+        for &evidence in before
+            .evidence
+            .iter()
+            .filter(|entry| entry.memory_id == memory)
+        {
+            history.record(
+                txn,
+                [memory.to_be_bytes()],
+                HistoryChange::EvidenceDropped(HistoryEvidence::Statement {
+                    before: before.clone(),
+                    evidence,
+                }),
+            )?;
+        }
     }
     for claim in withdrawn.claims {
         let row = row_in_scope(txn, scope, claim)?;
@@ -1191,4 +1206,202 @@ fn memories_history_fact_retract_image() {
         assert_eq!(image.evidence, evidence);
         assert_eq!(image.tombstoned_at, None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn withdrawing_one_fact_drops_its_memory_from_a_claim_another_memory_still_evidences() {
+    use std::num::NonZeroUsize;
+
+    use brain_core::nodes::{AssertionKind, Polarity as AssertionPolarity};
+    use brain_core::{Entity, EntityTypeId, SourceGroup, SpaceId, StatementValue};
+    use brain_storage::NamespaceUuid;
+
+    use crate::entity::ops::entity_put_named;
+    use crate::schema::predicate::predicate_intern_or_get;
+    use crate::space_history::HistorySnapshot;
+    use crate::statement::statement_create;
+    use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use crate::tables::scope::DeclScope;
+    use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+    use crate::test_support::{
+        open_fixture_store, put_fixture_assertion, write_memory, write_memory_text,
+        FixtureAssertion,
+    };
+    use crate::{AssertionProjection, SpaceAssertionTable};
+
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = NamespaceId::from(7);
+    let db = open_fixture_store(dir.path().join("metadata.redb"), namespace.raw());
+    let space = SpaceId::new();
+    let identity =
+        SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
+    let scope = RowScope::new(namespace, space);
+    let keys = fixture_entity_keys();
+    let source = MemoryId::pack(namespace.raw(), 1, 1);
+    let other = MemoryId::pack(namespace.raw(), 2, 1);
+    let source_text = "Ada lives in Berlin and works remotely.";
+    let other_text = "Ada works remotely.";
+    let at = 1_700_000_000_000_000_000;
+    let subject = EntityId::new();
+    let txn = db.statement_write_txn().unwrap();
+    for (memory, text) in [(source, source_text), (other, other_text)] {
+        write_memory(&txn, scope, memory).unwrap();
+        write_memory_text(&txn, memory, text);
+    }
+    entity_put_named(
+        &txn,
+        &keys,
+        scope,
+        &Entity::new_active(subject, EntityTypeId(1), "ada".into(), "ada".into(), at),
+        Some(FIXTURE_SUBJECT),
+        SessionId::NONE,
+        source,
+        at,
+    )
+    .unwrap();
+    let writer = WriterChannel::first_party(1);
+    let entry = |memory| {
+        EvidenceEntry::from_parts(
+            memory,
+            SourceGroup::from_group_id(1),
+            0.9,
+            at,
+            ExtractorId::default(),
+        )
+    };
+    let source_entry = entry(source);
+    let other_entry = entry(other);
+    let create = |predicate, object: &str, entries: &[EvidenceEntry]| {
+        let predicate = predicate_intern_or_get(
+            &txn,
+            DeclScope::space("facts", scope.space_id_bytes),
+            predicate,
+            1,
+            at,
+        )
+        .unwrap();
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(object.into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            writer,
+            0.9,
+            EvidenceRef::inline_from_slice(entries),
+            ExtractorId::default(),
+            at,
+            1,
+        );
+        let citations = txn
+            .authored_citations(scope, &statement, Some(&keys))
+            .unwrap();
+        let id = statement_create(&txn, scope, SessionId::NONE, &statement, at).unwrap();
+        txn.attach_authored_citations(scope, id, &citations)
+            .unwrap();
+        id
+    };
+    let fact = create("lives_in", "Berlin", &[source_entry]);
+    let claim = create("works", "remotely", &[source_entry, other_entry]);
+    put_fixture_assertion(
+        &txn,
+        &keys,
+        identity,
+        source,
+        source_text,
+        &FixtureAssertion {
+            predicate: "lives_in",
+            kind: AssertionKind::State,
+            polarity: AssertionPolarity::Positive,
+            projects: Some(fact),
+        },
+        1,
+    );
+    let assertion = SpaceAssertionTable::for_generation(identity, namespace, &keys)
+        .read_in_txn(&txn, source, None, source_text)
+        .unwrap()
+        .unwrap()
+        .1;
+    let time =
+        crate::space_occurrence::EventPostingTime::new(assertion.rows().next().unwrap(), None)
+            .unwrap();
+    AssertionProjection::Statement(claim)
+        .record(&txn, source, time, at)
+        .unwrap();
+    let row = row_in_scope(&txn, scope, claim).unwrap();
+    assert!(row.is_current != 0);
+    assert_eq!(row.canonical_citations().count(), 2);
+    let before = HistoryStatement::from_row(&row, &row.evidence_inline);
+    txn.commit().unwrap();
+
+    let edit = SpaceEdit::new(
+        SpaceEditOrigin {
+            identity,
+            namespace,
+            request_id: RequestId::new(),
+            request_digest: [1; 32],
+            at_unix_nanos: at + 1,
+            writer: ClaimWriter::new(2, 7, 9, None, Some([0x44; 16])).unwrap(),
+            subject: Some(FIXTURE_SUBJECT),
+        },
+        SpaceEditOp::Retract { id: fact },
+    )
+    .unwrap();
+    commit_space_edit(db.statement_write_txn().unwrap(), &edit, &keys, Lsn(2)).unwrap();
+
+    let txn = db.read_txn().unwrap();
+    let statements = txn.open_statement_rows().unwrap();
+    let row = statements.get(claim.to_bytes()).unwrap().unwrap().value();
+    assert!(row.is_current != 0 && !row.is_tombstoned());
+    assert!(row.evidence_overflow_id_bytes.is_none());
+    assert_eq!(
+        row.evidence_inline
+            .iter()
+            .map(|entry| entry.to_entry())
+            .collect::<Vec<_>>(),
+        [other_entry]
+    );
+    assert_eq!(
+        row.canonical_citations()
+            .map(|citation| citation.memory_id())
+            .collect::<Vec<_>>(),
+        [other]
+    );
+    let postings = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+    let posting = |memory: MemoryId| {
+        postings
+            .get((
+                scope.namespace_id,
+                scope.space_id_bytes,
+                memory.to_be_bytes(),
+                claim.to_bytes(),
+            ))
+            .unwrap()
+            .is_some()
+    };
+    assert!(!posting(source));
+    assert!(posting(other));
+
+    let history = HistorySnapshot::open(&txn, db.history_retention(), at + 1).unwrap();
+    let page = history
+        .page(source, None, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    let dropped: Vec<_> = page
+        .items
+        .into_iter()
+        .filter_map(|item| match item.event.change {
+            HistoryChange::EvidenceDropped(evidence) => Some(evidence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dropped,
+        [HistoryEvidence::Statement {
+            before,
+            evidence: source_entry,
+        }]
+    );
 }

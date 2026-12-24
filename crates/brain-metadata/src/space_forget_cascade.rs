@@ -92,7 +92,7 @@ use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABL
 use crate::tables::memory::restore_deadline;
 use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{EvidenceEntryRow, OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE};
+use crate::tables::statement::{EvidenceEntryRow, OpenStatementRows};
 use crate::tables::{
     AssertionForgetUndoKey, SPACE_ASSERTION_FORGET_UNDO_TABLE, SPACE_ASSERTION_SETS_TABLE,
 };
@@ -315,76 +315,8 @@ impl AssertionProjectionSource {
         writer: WriterChannel,
         at: u64,
     ) -> Result<StatementWithdrawal, SpaceDerivationError> {
-        let mut statements = txn.open_statement_rows_mut()?;
-        let Some(mut row) = statements.get(id.to_bytes())?.map(|row| row.value()) else {
-            return Ok(StatementWithdrawal::Untouched);
-        };
-        if row.scope() != self.scope {
-            return Err(SpaceDerivationCorruption::WrongOwner.into());
-        }
-        let cited = |entry: &EvidenceEntry| entry.key() == (writer.source_group(), self.memory);
-        let (withdrawn, evidence): (Vec<_>, Vec<_>) = read_statement_evidence_entries_w(txn, &row)?
-            .into_iter()
-            .partition(cited);
-        if withdrawn.is_empty() {
-            return Ok(StatementWithdrawal::Untouched);
-        }
-        let live = !row.is_tombstoned();
-        if evidence.is_empty() {
-            let before = HistoryStatement {
-                id: row.statement_id_bytes,
-                confidence: row.confidence,
-                valid_from: row.valid_from_unix_nanos,
-                valid_to: row.valid_to_unix_nanos,
-                superseded_by: row.superseded_by_bytes,
-                tombstoned_at: row.tombstoned_at_unix_nanos,
-                evidence: withdrawn,
-            };
-            drop(statements);
-            statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
-            return Ok(if live {
-                StatementWithdrawal::Retired(before)
-            } else {
-                StatementWithdrawal::Untouched
-            });
-        }
-        if !evidence.iter().any(|entry| entry.memory_id == self.memory) {
-            row.remove_canonical_citations(self.memory);
-            let (ns, space, memory) = self.key();
-            txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?.remove((
-                ns,
-                space,
-                memory,
-                id.to_bytes(),
-            ))?;
-            crate::space_occurrence::forget_event_fact(txn, id, Some(self.memory))
-                .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
-        }
-        let rescored = rescore_after_evidence_removal(&mut row, &evidence, at);
-        let prior = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
-        let packed = pack_evidence_entries(txn, self.scope, evidence, at)?;
-        match &packed {
-            EvidenceRef::Inline(entries) => {
-                row.evidence_inline = entries.iter().map(EvidenceEntryRow::from_entry).collect();
-                row.evidence_overflow_id_bytes = None;
-            }
-            EvidenceRef::Overflow(id) => {
-                row.evidence_inline.clear();
-                row.evidence_overflow_id_bytes = Some(id.to_bytes());
-            }
-        }
-        if let Some(prior) = prior {
-            if packed != EvidenceRef::Overflow(prior) {
-                reclaim_evidence_overflow(txn, self.scope, &EvidenceRef::Overflow(prior))?;
-            }
-        }
-        statements.put_graph_row(&id.to_bytes(), &row)?;
-        drop(statements);
-        rescored.finish(txn)?;
-        Ok(if live {
-            StatementWithdrawal::EvidenceDropped
-        } else {
-            StatementWithdrawal::Untouched
+        drop_statement_evidence(txn, self.scope, id, at, |entry| {
+            entry.key() == (writer.source_group(), self.memory)
         })
     }
 
@@ -510,6 +442,78 @@ impl AssertionProjectionSource {
     }
 }
 
+fn drop_statement_evidence(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+    at: u64,
+    withdrawn: impl Fn(&EvidenceEntry) -> bool,
+) -> Result<StatementWithdrawal, SpaceDerivationError> {
+    let mut statements = txn.open_statement_rows_mut()?;
+    let Some(mut row) = statements.get(id.to_bytes())?.map(|row| row.value()) else {
+        return Ok(StatementWithdrawal::Untouched);
+    };
+    if row.scope() != scope {
+        return Err(SpaceDerivationCorruption::WrongOwner.into());
+    }
+    let (withdrawn, evidence): (Vec<_>, Vec<_>) = read_statement_evidence_entries_w(txn, &row)?
+        .into_iter()
+        .partition(withdrawn);
+    if withdrawn.is_empty() {
+        return Ok(StatementWithdrawal::Untouched);
+    }
+    let live = !row.is_tombstoned();
+    if evidence.is_empty() {
+        let before = HistoryStatement {
+            evidence: withdrawn,
+            ..HistoryStatement::from_row(&row, &[])
+        };
+        drop(statements);
+        statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
+        return Ok(if live {
+            StatementWithdrawal::Retired(before)
+        } else {
+            StatementWithdrawal::Untouched
+        });
+    }
+    let mut lost_sources: BTreeSet<_> = withdrawn.iter().map(|entry| entry.memory_id).collect();
+    for entry in &evidence {
+        lost_sources.remove(&entry.memory_id);
+    }
+    for memory in lost_sources {
+        row.remove_canonical_citations(memory);
+        txn.set_statement_evidence(&row, memory.to_be_bytes(), false)?;
+        crate::space_occurrence::forget_event_fact(txn, id, Some(memory))
+            .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
+    }
+    let rescored = rescore_after_evidence_removal(&mut row, &evidence, at);
+    let prior = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
+    let packed = pack_evidence_entries(txn, scope, evidence, at)?;
+    match &packed {
+        EvidenceRef::Inline(entries) => {
+            row.evidence_inline = entries.iter().map(EvidenceEntryRow::from_entry).collect();
+            row.evidence_overflow_id_bytes = None;
+        }
+        EvidenceRef::Overflow(id) => {
+            row.evidence_inline.clear();
+            row.evidence_overflow_id_bytes = Some(id.to_bytes());
+        }
+    }
+    if let Some(prior) = prior {
+        if packed != EvidenceRef::Overflow(prior) {
+            reclaim_evidence_overflow(txn, scope, &EvidenceRef::Overflow(prior))?;
+        }
+    }
+    statements.put_graph_row(&id.to_bytes(), &row)?;
+    drop(statements);
+    rescored.finish(txn)?;
+    Ok(if live {
+        StatementWithdrawal::EvidenceDropped
+    } else {
+        StatementWithdrawal::Untouched
+    })
+}
+
 /// What withdrawing a fact took from the assertions that projected it.
 pub struct FactWithdrawal {
     /// Each relation a source stopped evidencing, with that source.
@@ -518,6 +522,8 @@ pub struct FactWithdrawal {
     /// no assertion projects it and it cites no memory but the withdrawn
     /// assertions' sources. The caller withdraws each as it withdrew the fact.
     pub claims: Vec<StatementId>,
+    /// Each source that stopped evidencing a surviving claim, with the claim's before-image.
+    pub evidence_dropped: Vec<(MemoryId, HistoryStatement)>,
 }
 
 /// Withdraws everything the assertions that projected `fact` projected
@@ -526,10 +532,10 @@ pub struct FactWithdrawal {
 /// projects, and its projection of every other claim it filed. A relation
 /// left without evidence is tombstoned and unlinked from the graph, and a
 /// source that no longer evidences a relation leaves its related group. A
-/// claim another assertion still projects, or another memory still
-/// evidences, stays; every other one is returned for the caller to
-/// withdraw. A fact no assertion projected, or whose projections were
-/// already withdrawn, changes nothing.
+/// claim another assertion still projects stays. A claim with evidence
+/// from another memory loses the withdrawn sources' evidence. Claims
+/// supported only by the withdrawn sources are returned for the caller
+/// to withdraw.
 pub fn withdraw_fact_projections(
     txn: &StatementWriteTransaction,
     scope: RowScope,
@@ -573,6 +579,7 @@ pub fn withdraw_fact_projections(
         }
     }
     let mut claims = Vec::new();
+    let mut evidence_dropped = Vec::new();
     for claim in filed {
         if !AssertionProjection::Statement(claim)
             .origins(txn)?
@@ -587,12 +594,31 @@ pub fn withdraw_fact_projections(
         let Some(row) = row.filter(|row| row.scope() == scope && !row.is_tombstoned()) else {
             continue;
         };
-        let cited = crate::evidence_reclaim::read_statement_evidence_entries_w(txn, &row)?;
-        if cited.iter().all(|entry| sources.contains(&entry.memory_id)) {
+        let cited = read_statement_evidence_entries_w(txn, &row)?;
+        let withdrawn = |entry: &EvidenceEntry| sources.contains(&entry.memory_id);
+        if cited.iter().all(withdrawn) {
             claims.push(claim);
+        } else if matches!(
+            drop_statement_evidence(txn, scope, claim, at, withdrawn)?,
+            StatementWithdrawal::EvidenceDropped
+        ) {
+            let memories: BTreeSet<_> = cited
+                .iter()
+                .filter(|entry| withdrawn(entry))
+                .map(|entry| entry.memory_id)
+                .collect();
+            let before = HistoryStatement {
+                evidence: cited,
+                ..HistoryStatement::from_row(&row, &[])
+            };
+            evidence_dropped.extend(memories.into_iter().map(|memory| (memory, before.clone())));
         }
     }
-    Ok(FactWithdrawal { relations, claims })
+    Ok(FactWithdrawal {
+        relations,
+        claims,
+        evidence_dropped,
+    })
 }
 
 pub struct AssertionMentionWrites {
