@@ -834,7 +834,6 @@ fn sample_entity_resolve() -> EntityResolveResponse {
         resolved_entity: EID,
         candidate_ids: Vec::new(),
         audit_id: [0u8; 16],
-        short_form: false,
     }
 }
 

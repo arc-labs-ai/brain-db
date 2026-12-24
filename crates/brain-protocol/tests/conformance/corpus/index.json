@@ -309,7 +309,7 @@
     "name": "resp_entity_resolve",
     "opcode": "0x01B6",
     "kind": "response",
-    "payload_len": 278
+    "payload_len": 266
   },
   {
     "name": "resp_statement_get",

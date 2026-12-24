@@ -311,7 +311,6 @@ pub struct EntityResolveResponse {
     pub resolved_entity: WireUuid,  // the resolved/created entity; [0;16] when outcome is Ambiguous or NotFound
     pub candidate_ids: Vec<WireUuid>, // present when outcome=Ambiguous; ranked
     pub audit_id: WireUuid,         // [0;16] unless an ambiguity audit was written
-    pub short_form: bool,           // true when the candidate matched as a short form of a name or alias
 }
 
 #[repr(u8)]
@@ -329,10 +328,9 @@ alias. A name merged into another entity by an accepted merge resolves to the
 survivor. Only tier 1 resolves a candidate by its spelling: spelling similarity
 alone never identifies a referent. A candidate whose words are a strict subset
 or prefix of a name ("Acme" for "Acme Corp", "Mari" for "Maria") resolves
-nothing, and `short_form` is always `false`. With a type hint, tier 2 lists the
-entities of that type whose names share at least 0.85 trigram Jaccard with the
-candidate as `Ambiguous` `candidate_ids`, best first; it never answers
-`Resolved`.
+nothing. With a type hint, tier 2 lists the entities of that type whose names
+share at least 0.85 trigram Jaccard with the candidate as `Ambiguous`
+`candidate_ids`, best first; it never answers `Resolved`.
 
 When no tier names the candidate as written, its leading words that the
 space's memories use too widely to tell apart — each held by at least half of

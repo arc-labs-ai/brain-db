@@ -233,7 +233,6 @@ mod tests {
                 } else {
                     [0; 16]
                 },
-                short_form: false,
             }));
         }
     }
@@ -402,9 +401,6 @@ pub struct EntityResolveResponse {
     /// `[0; 16]` unless an ambiguity audit was written.
     #[serde(with = "serde_bytes")]
     pub audit_id: WireUuid,
-    /// Always `false`: a candidate that only shortens a name or alias
-    /// ("Acme" of "Acme Corp") resolves nothing.
-    pub short_form: bool,
 }
 
 /// One entity in an `ENTITY_LIST` response batch.

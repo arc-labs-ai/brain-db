@@ -523,7 +523,6 @@ fn resolve_not_found() -> EntityResolveResponse {
         resolved_entity: [0; 16],
         candidate_ids: Vec::new(),
         audit_id: [0; 16],
-        short_form: false,
     }
 }
 
@@ -676,7 +675,6 @@ fn resolve_surface(
                 resolved_entity: id.to_bytes(),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
-                short_form: false,
             },
             [] => resolve_not_found(),
             many => EntityResolveResponse {
@@ -686,7 +684,6 @@ fn resolve_surface(
                 resolved_entity: [0; 16],
                 candidate_ids: many.iter().map(|id| id.to_bytes()).collect(),
                 audit_id: [0; 16],
-                short_form: false,
             },
         }));
     }
@@ -710,7 +707,6 @@ fn resolve_surface(
             resolved_entity: eid.to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
-            short_form: false,
         }));
     }
 
@@ -726,7 +722,6 @@ fn resolve_surface(
             resolved_entity: alias_hits[0].to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
-            short_form: false,
         }));
     }
 
@@ -765,7 +760,6 @@ fn resolve_surface(
         resolved_entity: [0; 16],
         candidate_ids: scored.iter().map(|(id, _)| id.to_bytes()).collect(),
         audit_id: [0; 16],
-        short_form: false,
     }))
 }
 
@@ -857,7 +851,6 @@ fn resolve_by_vector(
         resolved_entity: [0; 16],
         candidate_ids: in_band.iter().map(|(id, _)| id.to_bytes()).collect(),
         audit_id: [0; 16],
-        short_form: false,
     }))
 }
 
@@ -1600,7 +1593,6 @@ mod tests {
             assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
             assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
             assert_eq!(answer.tier, 1, "{surface}");
-            assert!(!answer.short_form, "{surface}");
         }
         // Some of a name's words, a prefix of it, or a name with a word
         // added names nothing.
@@ -1731,7 +1723,6 @@ mod tests {
                         Link::None => {
                             prop_assert_ne!(cue.outcome, ResolutionOutcomeWire::Resolved);
                             prop_assert_eq!(cue.resolved_entity, [0; 16]);
-                            prop_assert!(!cue.short_form);
                             if hint.raw() == 0 {
                                 prop_assert_eq!(cue.outcome, ResolutionOutcomeWire::NotFound);
                             }
