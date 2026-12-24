@@ -1,6 +1,7 @@
 use brain_core::nodes::{Modality, Polarity};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::ops::memory::{ExtractionCandidateDisposition, ExtractionCandidateView};
 use brain_protocol::{
     encoded_len, AnswerShapeWire, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire,
     ClaimSourceWire, ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim,
@@ -698,6 +699,93 @@ fn chain_paths() -> Paths {
     )
     .unwrap();
     Paths::new(Capped::new(vec![complete, partial]).unwrap()).unwrap()
+}
+
+#[test]
+fn a_recall_evidence_id_refuses_anything_but_a_16_byte_string() {
+    let mut expected = frame(
+        vec![MemoryResult {
+            claims: HitClaims::new(vec![holding_claim()]).unwrap(),
+            ..hit(7)
+        }],
+        Sets::default(),
+    );
+    expected.paths = chain_paths();
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+    assert_eq!(decode_frame(&bytes), expected);
+    let wire = payload(expected);
+
+    let malformed_ids = || {
+        [
+            (
+                "array of 16 integers",
+                Value::Array(vec![Value::Integer(1.into()); 16]),
+            ),
+            ("15-byte string", Value::Bytes(vec![1; 15])),
+            ("17-byte string", Value::Bytes(vec![1; 17])),
+        ]
+    };
+    let cases: [(&str, &[&str], &str); 3] = [
+        (
+            "claim holder id",
+            &["memories", "0", "claims", "0", "holder"],
+            "id",
+        ),
+        (
+            "path edge from id",
+            &["paths", "0", "edges", "0", "from"],
+            "id",
+        ),
+        (
+            "path edge statement",
+            &["paths", "0", "edges", "0"],
+            "statement",
+        ),
+    ];
+    for (case, path, key) in cases {
+        let mut tampered = wire.clone();
+        let id = at(&wire, &[path, &[key]].concat());
+        assert_eq!(id.as_bytes().map(Vec::len), Some(16), "{case}");
+        put(&mut tampered, path, key, id);
+        assert_eq!(encode_value(&tampered), bytes, "{case}");
+
+        for (shape, replacement) in malformed_ids() {
+            put(&mut tampered, path, key, replacement);
+            let tampered_bytes = encode_value(&tampered);
+            assert!(
+                ResponseBody::decode(Opcode::RecallResp, &tampered_bytes).is_err(),
+                "{case} accepted {shape}"
+            );
+            let error = decode_error(&tampered_bytes);
+            assert!(
+                error.contains("16-byte CBOR byte string"),
+                "{case} with {shape}: {error}"
+            );
+        }
+    }
+
+    let candidate = ExtractionCandidateView {
+        candidate_id: [1; 16],
+        disposition: ExtractionCandidateDisposition::Applied,
+    };
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&candidate, &mut bytes).expect("encode extraction candidate");
+    let decoded: ExtractionCandidateView =
+        ciborium::from_reader(bytes.as_slice()).expect("decode extraction candidate");
+    assert_eq!(decoded, candidate);
+    let mut wire: Value = ciborium::from_reader(bytes.as_slice()).expect("read candidate CBOR");
+    let id = at(&wire, &["candidate_id"]);
+    assert_eq!(id.as_bytes().map(Vec::len), Some(16), "candidate_id");
+    put(&mut wire, &[], "candidate_id", id);
+    assert_eq!(encode_value(&wire), bytes, "candidate_id");
+    for (shape, replacement) in malformed_ids() {
+        put(&mut wire, &[], "candidate_id", replacement);
+        assert!(
+            ciborium::from_reader::<ExtractionCandidateView, _>(encode_value(&wire).as_slice())
+                .is_err(),
+            "candidate_id accepted {shape}"
+        );
+    }
 }
 
 #[test]

@@ -160,7 +160,7 @@ pub type HitClaims = Capped<HitClaim, MAX_HIT_CLAIMS>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityRefWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: WireUuid,
     /// The entity's canonical name; `None` when it is unnamed.
     pub name: Option<String>,

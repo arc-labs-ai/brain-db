@@ -58,7 +58,7 @@ pub struct PathMemoryWire {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathEdgeWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement: WireUuid,
     pub relation: ClaimRelationWire,
     pub direction: PathDirectionWire,
