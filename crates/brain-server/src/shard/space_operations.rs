@@ -40,7 +40,7 @@ use brain_planner::executor::context::NamespaceStores;
 #[cfg(test)]
 use brain_planner::executor::context::StoreGate;
 use brain_planner::executor::ResidentSpaceRead;
-use brain_planner::executor::{AnnBudget, VectorAccessCosts};
+use brain_planner::executor::{VectorAccessCosts, VectorBudget};
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
@@ -202,9 +202,8 @@ pub struct SpaceOperations {
     /// every recall the shard plans reads them and every lane it carries
     /// out adds to them.
     vector_costs: Arc<VectorAccessCosts>,
-    /// The bytes every memory ANN index of the shard's resident generations
-    /// may hold together.
-    ann_budget: Arc<AnnBudget>,
+    /// The shard's shared bytes for resident vector indexes and decoded chunks.
+    vector_budget: Arc<VectorBudget>,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
@@ -523,7 +522,7 @@ impl SpaceOperations {
             ),
             recall_stages: recall_stages::RecallStageCosts::default(),
             vector_costs: Arc::default(),
-            ann_budget: AnnBudget::new(
+            vector_budget: VectorBudget::new(
                 brain_core::bounds::active().space_graph_cache_bytes_per_store,
             ),
             #[cfg(feature = "wal-crash-test-hooks")]
@@ -565,10 +564,9 @@ impl SpaceOperations {
         self
     }
 
-    /// Grants the shard's whole share of the machine's space-graph memory
-    /// exclusively to the shard's memory ANN indexes.
-    pub fn with_ann_budget(mut self, bytes: u64) -> Self {
-        self.ann_budget = AnnBudget::new(bytes);
+    /// Grants the machine's per-shard index-memory share to the vector budget.
+    pub fn with_vector_budget(mut self, bytes: u64) -> Self {
+        self.vector_budget = VectorBudget::new(bytes);
         self
     }
 

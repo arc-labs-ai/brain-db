@@ -1,18 +1,22 @@
 //! What a resident space costs, in bytes, and which model computed it.
 //!
-//! The cost model charges one HNSW node per resident vector. A space's row
+//! The cost model charges one MemoryAnn node per resident vector. A space's row
 //! store, lexical index and retrieval-aid cache are per namespace, not per
 //! space, so none is charged to a space or reclaimed by evicting one. A charge is
 //! comparable only to a limit set under the same model, so the model version
 //! travels with every charge.
 
-use brain_ops::index::semantic_retriever::SPACE_HNSW_BYTES_PER_NODE;
+use brain_index::IndexParams;
+use brain_planner::executor::ann_bytes_per_node;
 
-/// The cost model this build charges under.
-pub const COST_MODEL: u16 = 1;
+/// Model 2 charges the resident memory index's node size per vector.
+pub const COST_MODEL: u16 = 2;
 
-/// Charge for one resident vector at the HNSW node size.
-pub const BYTES_PER_RESIDENT_VECTOR: u64 = SPACE_HNSW_BYTES_PER_NODE as u64;
+/// Charge for one resident vector at the per-space memory index's node size.
+#[must_use]
+pub fn bytes_per_resident_vector() -> u64 {
+    ann_bytes_per_node(IndexParams::default())
+}
 
 /// The fixed charge per resident space, independent of its vector count.
 ///
@@ -26,7 +30,7 @@ pub const SPACE_FIXED_RESIDENT_BYTES: u64 = 0;
 #[must_use]
 pub fn space_resident_bytes(vector_count: u64) -> u64 {
     SPACE_FIXED_RESIDENT_BYTES
-        .saturating_add(vector_count.saturating_mul(BYTES_PER_RESIDENT_VECTOR))
+        .saturating_add(vector_count.saturating_mul(bytes_per_resident_vector()))
 }
 
 /// What activating a space will make resident, and under which model.
@@ -67,7 +71,15 @@ mod tests {
         assert_eq!(space_resident_bytes(0), SPACE_FIXED_RESIDENT_BYTES);
         assert_eq!(
             space_resident_bytes(2) - space_resident_bytes(1),
-            BYTES_PER_RESIDENT_VECTOR
+            bytes_per_resident_vector()
+        );
+    }
+
+    #[test]
+    fn a_resident_vector_is_charged_at_the_memory_index_node_size() {
+        assert_eq!(
+            bytes_per_resident_vector(),
+            ann_bytes_per_node(IndexParams::default())
         );
     }
 

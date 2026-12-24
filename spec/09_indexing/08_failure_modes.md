@@ -8,9 +8,16 @@ No failure of an index fails a recall or a write. Every index is derived from th
 
 ### X1. The budget refuses the RAM ANN
 
-**Failure mode.** The shard's `AnnBudget` cannot hold the generation's graph.
+**Failure mode.** The shard's `VectorBudget` cannot hold the generation's graph.
 
-**Response.** A refused reservation first evicts finished indexes of the shard last probed before the refused index began, least recently probed first. When nothing colder remains, the index moves to `OverBudget` and drops its graph and every byte it reserved; a later want rebuilds it once other indexes hold fewer bytes (`crates/brain-planner/src/executor/resident_space_vectors/memory_ann.rs:12-21`, `:105-129`). Meanwhile the planner runs `exact`, or `exact-bounded` when the scan does not fit its share, and the frame carries `SemanticPartial` for a bounded read ([`00_purpose.md §4`](00_purpose.md)).
+**Response.** A build step short of bytes requests one eviction pass in GDSF
+order. Eligible entries are unheld chunks and finished, unpinned graphs last
+probed before the build began. If the step still cannot finish, the index
+moves to `OverBudget` and releases its reservation. A later want rebuilds it
+once fewer bytes are reserved elsewhere in the shard's budget. Meanwhile the
+planner runs `exact` or `exact-bounded` according to the scan's share. The
+frame carries `SemanticPartial` for a bounded read
+([`00_purpose.md §4`](00_purpose.md)).
 
 **Detection.** One INFO line per build, `memory ann index built`, with `outcome=over_budget`, `nodes`, `index_bytes` and `build_ms` (`crates/brain-server/src/shard/space_operations/memory_ann_build.rs:63-89`). The recall trace's `index_wanted` and `strategy` show which path ran.
 

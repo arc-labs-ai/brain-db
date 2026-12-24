@@ -10,9 +10,9 @@
 //! index, so no plaintext of an erased subject stays resident.
 //!
 //! Every node reserves [`ann_bytes_per_node`] bytes of the shard's
-//! [`AnnBudget`]. A step that runs out of room requests eviction once for
+//! [`VectorBudget`]. A step that runs out of room requests eviction once for
 //! its remaining nodes. Finished indexes last probed before the index began
-//! are evicted least recently probed first and read as `Absent` afterwards.
+//! can be evicted in cache priority order and read as `Absent` afterwards.
 //! If the step cannot finish, the index moves to `OverBudget` and is dropped.
 //! A later want rebuilds it once other indexes release bytes. A dropped graph releases every
 //! byte it reserved. Plaintext
@@ -22,12 +22,11 @@
 //! The index can only miss a memory, never vouch for one: callers re-read and
 //! re-score every probed id from their own snapshot.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_index::{HnswError, HnswIndex, IndexParams, IndexParamsError};
@@ -37,6 +36,7 @@ use parking_lot::{Mutex, RwLock};
 use redb::ReadableTable;
 
 use super::{SpaceVectorSnapshot, SpaceVectorsError, WARM_ROWS_PER_STEP};
+use crate::executor::vector_cache::{GraphEviction, Reservation, VectorBudget};
 use crate::query::AnnState;
 
 /// Bytes one index node keeps resident: its full-precision vector
@@ -58,157 +58,6 @@ const NEIGHBOUR_ENTRY_BYTES: u64 = 16;
 /// Bytes one withheld id costs: a B-tree node keeps at least half its key
 /// slots filled, so each key costs at most twice its size.
 const WITHHELD_ID_BYTES: u64 = 2 * std::mem::size_of::<MemoryId>() as u64;
-
-/// The bytes a shard's memory indexes may keep resident, shared by every
-/// generation the shard holds.
-#[derive(Debug)]
-pub struct AnnBudget {
-    capacity: u64,
-    reserved: AtomicU64,
-    /// The clock graphs stamp their creation and last probe against.
-    epoch: Instant,
-    /// Every graph built against this budget that may still hold bytes.
-    graphs: Mutex<Vec<Weak<AnnGraph>>>,
-    #[cfg(test)]
-    eviction_attempts: AtomicU64,
-}
-
-impl AnnBudget {
-    /// A budget of `bytes`, the shard's share of the machine's index memory.
-    #[must_use]
-    pub fn new(bytes: u64) -> Arc<Self> {
-        Arc::new(Self {
-            capacity: bytes,
-            reserved: AtomicU64::new(0),
-            epoch: Instant::now(),
-            graphs: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            eviction_attempts: AtomicU64::new(0),
-        })
-    }
-
-    fn now(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
-
-    fn register(&self, graph: &Arc<AnnGraph>) {
-        let mut graphs = self.graphs.lock();
-        graphs.retain(|held| held.strong_count() > 0);
-        graphs.push(Arc::downgrade(graph));
-    }
-
-    fn fits(&self, bytes: u64) -> bool {
-        self.reserved()
-            .checked_add(bytes)
-            .is_some_and(|next| next <= self.capacity)
-    }
-
-    /// Free room for `bytes` by evicting eligible finished graphs least recently probed
-    /// first. Pinned graphs and graphs with a held lock are passed over. Work is
-    /// O(k + e·log k) for k registered graphs and e eviction candidates examined.
-    fn make_room(&self, bytes: u64, before: u64) {
-        #[cfg(test)]
-        self.eviction_attempts.fetch_add(1, Ordering::Relaxed);
-        if self.fits(bytes) {
-            return;
-        }
-        let mut cold: Vec<_> = {
-            let mut graphs = self.graphs.lock();
-            graphs.retain(|held| held.strong_count() > 0);
-            graphs
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter_map(|graph| {
-                    let last_used = graph.last_used();
-                    (!graph.evicted() && last_used < before).then_some((last_used, Some(graph)))
-                })
-                .collect()
-        };
-        let mut oldest = BinaryHeap::from(
-            cold.iter()
-                .enumerate()
-                .map(|(idx, (last_used, _))| Reverse((*last_used, idx)))
-                .collect::<Vec<_>>(),
-        );
-        while !self.fits(bytes) {
-            let Some(Reverse((_, idx))) = oldest.pop() else {
-                break;
-            };
-            let graph = cold[idx].1.take().expect("each candidate is popped once");
-            // Only the slot and this attempt hold an unpinned graph.
-            if Arc::strong_count(&graph) <= 2 {
-                graph.evict();
-            }
-        }
-    }
-
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
-    /// Bytes the live indexes hold reserved now.
-    pub fn reserved(&self) -> u64 {
-        self.reserved.load(Ordering::Acquire)
-    }
-
-    /// Reserve `bytes`; `false`, reserving nothing, when they do not fit.
-    fn try_reserve(&self, bytes: u64) -> bool {
-        self.reserved
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_add(bytes)
-                    .filter(|&next| next <= self.capacity)
-            })
-            .is_ok()
-    }
-
-    fn release(&self, bytes: u64) {
-        self.reserved.fetch_sub(bytes, Ordering::AcqRel);
-    }
-}
-
-/// The bytes one graph holds of a budget; released when the graph drops.
-#[derive(Debug)]
-struct Reservation {
-    budget: Arc<AnnBudget>,
-    bytes: AtomicU64,
-}
-
-impl Reservation {
-    fn new(budget: &Arc<AnnBudget>) -> Self {
-        Self {
-            budget: Arc::clone(budget),
-            bytes: AtomicU64::new(0),
-        }
-    }
-
-    fn grow(&self, bytes: u64) -> bool {
-        if !self.budget.try_reserve(bytes) {
-            return false;
-        }
-        self.bytes.fetch_add(bytes, Ordering::AcqRel);
-        true
-    }
-
-    fn shrink(&self, bytes: u64) {
-        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.budget.release(bytes);
-    }
-
-    fn release_all(&self) {
-        let bytes = self.bytes.swap(0, Ordering::AcqRel);
-        self.budget.release(bytes);
-    }
-
-    fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.budget.release(*self.bytes.get_mut());
-    }
-}
 
 /// The budget refused an insert; the index must be dropped.
 #[derive(Debug)]
@@ -232,9 +81,10 @@ impl GraphState {
 /// One HNSW graph over a generation's memory vectors and the budget bytes its
 /// nodes hold.
 pub struct AnnGraph {
-    state: RwLock<GraphState>,
+    state: RwLock<Option<GraphState>>,
+    pin_gate: Mutex<()>,
     reservation: Reservation,
-    params: IndexParams,
+    build_nanos: AtomicU64,
     bytes_per_node: u64,
     nodes: AtomicU64,
     tombstoned: AtomicU64,
@@ -246,16 +96,18 @@ pub struct AnnGraph {
 }
 
 impl AnnGraph {
-    fn new(params: IndexParams, budget: &Arc<AnnBudget>) -> Result<Self, HnswError> {
+    fn new(params: IndexParams, budget: &Arc<VectorBudget>) -> Result<Self, HnswError> {
         let index = HnswIndex::new(params)?;
-        let created = budget.now();
+        let reservation = Reservation::new(budget);
+        let created = reservation.now();
         Ok(Self {
-            state: RwLock::new(GraphState {
+            state: RwLock::new(Some(GraphState {
                 index,
                 withheld: Some(BTreeSet::new()),
-            }),
-            reservation: Reservation::new(budget),
-            params,
+            })),
+            pin_gate: Mutex::new(()),
+            reservation,
+            build_nanos: AtomicU64::default(),
             bytes_per_node: ann_bytes_per_node(params),
             nodes: AtomicU64::new(0),
             tombstoned: AtomicU64::new(0),
@@ -265,37 +117,25 @@ impl AnnGraph {
         })
     }
 
-    fn last_used(&self) -> u64 {
-        self.last_used.load(Ordering::Acquire)
-    }
-
     fn evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
     }
 
-    /// Free a finished graph's nodes and bytes now; a building graph, or one whose lock is
-    /// held, is left alone.
-    fn evict(&self) {
-        let Some(mut state) = self.state.try_write() else {
-            return;
-        };
-        if state.withheld.is_some() || self.evicted() {
-            return;
-        }
-        state.index = HnswIndex::new(self.params).expect("parameters were validated");
-        self.evicted.store(true, Ordering::Release);
-        self.nodes.store(0, Ordering::Release);
-        self.tombstoned.store(0, Ordering::Release);
-        drop(state);
-        self.reservation.release_all();
+    fn pin(graph: &Arc<Self>) -> Option<Arc<Self>> {
+        let _gate = graph.pin_gate.lock();
+        (!graph.evicted()).then(|| Arc::clone(graph))
     }
 
     /// The ids of up to `ef` nodes nearest to `query`, nearest first;
     /// tombstoned nodes are never returned.
     pub fn probe(&self, query: &[f32; VECTOR_DIM], ef: NonZeroUsize) -> Vec<MemoryId> {
-        self.last_used
-            .fetch_max(self.reservation.budget.now(), Ordering::AcqRel);
+        let now = self.reservation.now();
+        self.last_used.fetch_max(now, Ordering::AcqRel);
+        self.reservation.touch(now);
         let state = self.state.read();
+        let Some(state) = state.as_ref() else {
+            return Vec::new();
+        };
         state
             .index
             .search(query, ef.get(), Some(ef.get()), |_| true)
@@ -326,9 +166,10 @@ impl AnnGraph {
         rows: impl IntoIterator<Item = (MemoryId, &'v [f32; VECTOR_DIM]), IntoIter: Clone>,
     ) -> Result<(), OverBudget> {
         let mut state = self.state.write();
-        if self.evicted() {
+        let Some(state) = state.as_mut() else {
             return Ok(());
-        }
+        };
+        let before = self.bytes();
         let mut rows = rows.into_iter();
         let mut requested_eviction = false;
         while let Some((id, vector)) = rows.next() {
@@ -341,9 +182,9 @@ impl AnnGraph {
                     let remaining = rows
                         .clone()
                         .filter(|&(id, vector)| state.can_insert(id, vector));
+                    // Include the candidate that discovered the shortage.
                     let nodes = 1_u64.saturating_add(remaining.count() as u64);
                     self.reservation
-                        .budget
                         .make_room(self.bytes_per_node.saturating_mul(nodes), self.created);
                 }
                 if !self.reservation.grow(self.bytes_per_node) {
@@ -358,13 +199,18 @@ impl AnnGraph {
             }
             self.nodes.fetch_add(1, Ordering::AcqRel);
         }
+        if state.withheld.is_none() && self.bytes() != before {
+            self.reservation.resize(None);
+        }
         Ok(())
     }
 
     /// Tombstone each held id; while building, withhold the others.
     fn retire(&self, ids: &[MemoryId]) -> Result<(), OverBudget> {
         let mut state = self.state.write();
-        let GraphState { index, withheld } = &mut *state;
+        let Some(GraphState { index, withheld }) = state.as_mut() else {
+            return Ok(());
+        };
         for &id in ids {
             if index.contains(id) {
                 if !index.is_tombstoned(id) && index.mark_tombstoned(id).is_ok() {
@@ -390,8 +236,12 @@ impl AnnGraph {
         last: Option<MemoryId>,
         done: bool,
     ) -> Result<(), OverBudget> {
+        let started = Instant::now();
         self.insert(rows.iter().map(|(id, vector)| (*id, vector)))?;
         let mut state = self.state.write();
+        let Some(state) = state.as_mut() else {
+            return Ok(());
+        };
         let Some(withheld) = state.withheld.as_mut() else {
             return Ok(());
         };
@@ -404,13 +254,50 @@ impl AnnGraph {
         }
         let passed = before - state.withheld.as_ref().map_or(0, BTreeSet::len);
         self.reservation.shrink(passed as u64 * WITHHELD_ID_BYTES);
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let total = self
+            .build_nanos
+            .load(Ordering::Relaxed)
+            .saturating_add(nanos);
+        self.build_nanos.store(total, Ordering::Relaxed);
+        if done {
+            let cost = Duration::from_nanos(total);
+            self.reservation.resize(Some(cost));
+        }
         Ok(())
     }
 
     #[cfg(test)]
     fn holds_live(&self, id: MemoryId) -> bool {
         let state = self.state.read();
-        state.index.contains(id) && !state.index.is_tombstoned(id)
+        state
+            .as_ref()
+            .is_some_and(|state| state.index.contains(id) && !state.index.is_tombstoned(id))
+    }
+}
+
+impl GraphEviction for AnnGraph {
+    fn evict(graph: &Arc<Self>, before: Option<u64>) -> Option<HnswIndex> {
+        let _gate = graph.pin_gate.try_lock()?;
+        // Only the slot and this attempt may hold an unpinned graph.
+        if Arc::strong_count(graph) > 2
+            || before.is_some_and(|before| graph.last_used.load(Ordering::Acquire) >= before)
+        {
+            return None;
+        }
+        let mut state = graph.state.try_write()?;
+        if state.as_ref()?.withheld.is_some() {
+            return None;
+        }
+        let state = state.take().expect("the finished graph is present");
+        graph.evicted.store(true, Ordering::Release);
+        graph.nodes.store(0, Ordering::Release);
+        graph.tombstoned.store(0, Ordering::Release);
+        Some(state.index)
+    }
+
+    fn release_evicted(&self) {
+        self.reservation.release_all();
     }
 }
 
@@ -486,7 +373,7 @@ enum Slot {
     /// The budget refused the index while other indexes held `others` bytes; it is built
     /// again once they hold fewer.
     OverBudget {
-        budget: Arc<AnnBudget>,
+        budget: Arc<VectorBudget>,
         others: u64,
     },
 }
@@ -494,7 +381,7 @@ enum Slot {
 impl Slot {
     /// The slot for `graph` refused by its budget.
     fn over_budget(graph: &AnnGraph) -> Self {
-        let budget = Arc::clone(&graph.reservation.budget);
+        let budget = Arc::clone(graph.reservation.budget());
         let others = budget.reserved().saturating_sub(graph.bytes());
         Self::OverBudget { budget, others }
     }
@@ -542,9 +429,6 @@ impl MemoryAnn {
     /// The index's state now, with the graph when it answers probes.
     pub fn pin(&self) -> PinnedAnn {
         let mut slot = self.slot.lock();
-        if matches!(&*slot, Slot::Ready(graph) if graph.evicted()) {
-            *slot = Slot::Absent;
-        }
         match &*slot {
             Slot::Absent => PinnedAnn {
                 state: AnnState::Absent,
@@ -554,13 +438,23 @@ impl MemoryAnn {
                 state: AnnState::Building,
                 graph: None,
             },
-            Slot::Ready(graph) => PinnedAnn {
-                state: AnnState::Ready {
-                    nodes: graph.nodes(),
-                    tombstoned: graph.tombstoned(),
-                },
-                graph: Some(Arc::clone(graph)),
-            },
+            Slot::Ready(graph) => {
+                if let Some(graph) = AnnGraph::pin(graph) {
+                    PinnedAnn {
+                        state: AnnState::Ready {
+                            nodes: graph.nodes(),
+                            tombstoned: graph.tombstoned(),
+                        },
+                        graph: Some(graph),
+                    }
+                } else {
+                    *slot = Slot::Absent;
+                    PinnedAnn {
+                        state: AnnState::Absent,
+                        graph: None,
+                    }
+                }
+            }
             Slot::OverBudget { .. } => PinnedAnn {
                 state: AnnState::OverBudget,
                 graph: None,
@@ -585,7 +479,7 @@ impl MemoryAnn {
 
     /// Start the wanted build, charging `budget`; `true` for exactly one
     /// caller per wanted build.
-    pub fn begin_build(&self, budget: &Arc<AnnBudget>) -> bool {
+    pub fn begin_build(&self, budget: &Arc<VectorBudget>) -> bool {
         let mut slot = self.slot.lock();
         if !matches!(*slot, Slot::Wanted) {
             return false;
@@ -594,7 +488,7 @@ impl MemoryAnn {
             AnnGraph::new(self.params, budget)
                 .expect("parameters were validated when the index was created"),
         );
-        budget.register(&graph);
+        graph.reservation.register_graph(&graph, graph.created);
         *slot = Slot::Building { graph, after: None };
         true
     }
@@ -782,8 +676,8 @@ mod tests {
     }
 
     /// A budget no test generation fills.
-    fn ample() -> Arc<AnnBudget> {
-        AnnBudget::new(u64::MAX)
+    fn ample() -> Arc<VectorBudget> {
+        VectorBudget::new(u64::MAX)
     }
 
     /// Run build steps until the build leaves `Building`.
@@ -798,7 +692,7 @@ mod tests {
         }
     }
 
-    fn start(ann: &MemoryAnn, budget: &Arc<AnnBudget>) {
+    fn start(ann: &MemoryAnn, budget: &Arc<VectorBudget>) {
         ann.want();
         assert!(ann.begin_build(budget));
     }
@@ -948,7 +842,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let ann = ann_of(&g);
-        let budget = AnnBudget::new(3 * node_bytes());
+        let budget = VectorBudget::new(3 * node_bytes());
         start(&ann, &budget);
 
         assert_eq!(build(&g, &ann), [AnnBuildStep::OverBudget]);
@@ -977,7 +871,7 @@ mod tests {
                 .map(|lane| Memory::new(lane, axis(lane as usize)))
                 .collect::<Vec<_>>(),
         );
-        let budget = AnnBudget::new(4 * node_bytes());
+        let budget = VectorBudget::new(4 * node_bytes());
         let cold_ann = ann_of(&cold);
         start(&cold_ann, &budget);
         assert_eq!(build(&cold, &cold_ann), [AnnBuildStep::Ready]);
@@ -1002,7 +896,7 @@ mod tests {
         // A single step can demand one node more than both finished graphs hold.
         let rows = (WARM_ROWS_PER_STEP as u64 - 1) / 2;
         for incoming in [rows, 2 * rows + 1] {
-            let budget = AnnBudget::new(2 * rows * node_bytes());
+            let budget = VectorBudget::new(2 * rows * node_bytes());
             // Register the warmer graph first so registration order cannot choose eviction.
             let warm = MemoryAnn::new(identity(1), narrow()).unwrap();
             let cold = MemoryAnn::new(identity(2), narrow()).unwrap();
@@ -1064,7 +958,7 @@ mod tests {
                 .map(|lane| Memory::new(lane, axis(lane as usize)))
                 .collect::<Vec<_>>(),
         );
-        let budget = AnnBudget::new(4 * node_bytes());
+        let budget = VectorBudget::new(4 * node_bytes());
         let other_ann = ann_of(&other);
         start(&other_ann, &budget);
         assert_eq!(build(&other, &other_ann), [AnnBuildStep::Ready]);
@@ -1088,7 +982,7 @@ mod tests {
         let g = Generation::new(1);
         g.add(&[Memory::new(1, axis(1))]);
         let ann = ann_of(&g);
-        let budget = AnnBudget::new(2 * node_bytes());
+        let budget = VectorBudget::new(2 * node_bytes());
         start(&ann, &budget);
         assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
 
@@ -1199,7 +1093,7 @@ mod tests {
         ) {
             let g = Generation::new(1);
             g.add(&(1..=rows).map(|slot| Memory::new(slot, random(slot))).collect::<Vec<_>>());
-            let budget = AnnBudget::new(fit * node_bytes() + spare % node_bytes());
+            let budget = VectorBudget::new(fit * node_bytes() + spare % node_bytes());
             let ann = ann_of(&g);
             start(&ann, &budget);
             let steps = build(&g, &ann);

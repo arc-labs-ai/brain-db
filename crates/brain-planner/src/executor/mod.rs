@@ -30,6 +30,7 @@ mod space_store_budget;
 pub mod stance;
 mod statement_vector_codec;
 mod vector_access_costs;
+mod vector_cache;
 pub mod writer;
 
 pub use context::{
@@ -63,7 +64,7 @@ pub use resident_space_records::{
     WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
-    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBudget, AnnBuildStep, AnnGraph,
+    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBuildStep, AnnGraph,
     AnnStepRead, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange,
     MemoryRevision, PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
     ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
@@ -94,6 +95,7 @@ pub use statement_vector_codec::{
     StatementVectorWidth, StatementVectorWidthError,
 };
 pub use vector_access_costs::VectorAccessCosts;
+pub use vector_cache::{ChunkKey, VectorBudget};
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,
     WriterHandle,

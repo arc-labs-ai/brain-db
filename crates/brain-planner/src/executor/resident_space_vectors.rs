@@ -20,7 +20,7 @@
 //! revision. Callers re-check hits against their snapshot.
 //!
 //! [`MemoryAnn`] is the generation's approximate memory index for recall,
-//! built on demand and charged to the shard's [`AnnBudget`].
+//! built on demand and charged to the shard's [`super::VectorBudget`].
 //!
 //! [`DiskIvf`] holds the generation's published disk-tier view. The driver
 //! supplies one batch of manifest reads, and probes keep the decoded view
@@ -67,7 +67,7 @@ use recall_costs::SpaceRecallCosts;
 
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
 pub use memory_ann::{
-    ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, AnnStepRead, MemoryAnn, PinnedAnn,
+    ann_bytes_per_node, AnnBuildStep, AnnGraph, AnnStepRead, MemoryAnn, PinnedAnn,
 };
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,

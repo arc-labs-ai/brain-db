@@ -32,7 +32,7 @@ point and cannot be batched or bounded.
 ## 2. Which index a generation builds
 
 Let `n` be the generation's vector rows (an O(1) count held by the resident
-records), `A` the shard's `AnnBudget` (§6) and `ann_bytes_per_node` the
+records), `A` the shard's `VectorBudget` (§8) and `ann_bytes_per_node` the
 RAM ANN node size from its layout (`VECTOR_DIM × 4 + 2·m × 16`).
 
 - **No index** while the exact scan is the cheaper path. The planner asks for
@@ -176,25 +176,22 @@ commit, tombstones retired ids, and is dropped on invalidation.
 
 | Stage | Loaded when | Resident until |
 |---|---|---|
-| Manifest (centroids + directory) | the first recall that plans the disk IVF on a resident generation (`Loading` costs one manifest read) | the generation is evicted, or the budget's CLOCK evicts it |
+| Manifest (centroids + directory) | the first recall that plans the disk IVF on a resident generation (`Loading` costs one manifest read) | its resident view is released |
 | Tails | rebuilt at manifest load from placements past the watermark | flushed into a chunk |
-| Chunks (decrypted) | on a probe | evicted by the budget's CLOCK |
+| Chunks (decrypted) | on a probe | evicted by GDSF when no probe holds the chunk |
 | Full vector rows | per rerank | not cached |
 | Records rows | per candidate re-read | the slot's redb page cache |
 
-**One `AnnBudget` per shard**
-(`crates/brain-planner/src/executor/resident_space_vectors/memory_ann.rs:62-71`),
-sized from the machine's graph-cache share
-(`MachineBounds::space_graph_cache_bytes_per_store`), charges every resident
-vector structure: RAM ANN nodes, disk IVF manifests and tails, and cached
-chunks, each by its bytes, through RAII reservations. One CLOCK spans them.
-Its second chance is weighted by measured reload cost ÷ bytes: an evicted
-chunk costs one read to reload, an evicted RAM ANN costs a full rebuild unless
-its generation also has a disk index. No entry outlives its reservation, and
-the budget is never exceeded. Built today: the budget charges RAM ANN nodes
-only, and evicts finished graphs least recently probed first
-(`memory_ann.rs:102-129`); the disk charges and the shared CLOCK arrive with
-`DiskIvf`.
+**One `VectorBudget` per shard**
+(`crates/brain-planner/src/executor/vector_cache.rs`) is sized from the
+machine's graph-cache share (`MachineBounds::space_graph_cache_bytes_per_store`).
+It charges RAM ANN nodes, pinned disk IVF manifest views and cached chunks.
+Pinned reservations release their charge on drop. Finished, idle graphs and
+unheld chunks share a GreedyDual-Size-Frequency order. A hit increases the
+entry's frequency, measured reload cost is divided by its charged bytes, and
+each eviction advances the inflation term to the victim's priority. A refused
+view reads `OverBudget` and can retry when pinned bytes leave room. Combined
+charges never exceed the shard's share.
 
 ## 9. Other vector sets
 

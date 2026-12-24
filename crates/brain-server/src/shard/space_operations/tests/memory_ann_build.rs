@@ -9,7 +9,7 @@ use super::derivation::encode;
 use super::*;
 
 /// The fixture's space operations with an index budget of `bytes`.
-fn owner_with_ann_budget(
+fn owner_with_vector_budget(
     fixture: &Fixture,
     bytes: u64,
 ) -> (Arc<SpaceOperations>, flume::Receiver<WalAppendMessage>) {
@@ -21,7 +21,7 @@ fn owner_with_ann_budget(
         RedbCommittedWatermark::new(),
     )
     .unwrap()
-    .with_ann_budget(bytes);
+    .with_vector_budget(bytes);
     (Arc::new(owner), drain)
 }
 
@@ -62,7 +62,7 @@ async fn settled(vectors: &ResidentSpaceVectors) -> AnnState {
 fn a_wanted_index_is_built_once_in_the_background_over_every_active_vector() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
-        let (owner, drain) = owner_with_ann_budget(&fixture, u64::MAX);
+        let (owner, drain) = owner_with_vector_budget(&fixture, u64::MAX);
         let (key, vectors) = three_memories(&fixture, &owner, &drain).await;
         let ann = vectors.memory_ann();
 
@@ -76,7 +76,7 @@ fn a_wanted_index_is_built_once_in_the_background_over_every_active_vector() {
         ann.want();
         owner.start_memory_ann_build(key, &vectors);
         assert!(
-            !ann.begin_build(&owner.ann_budget),
+            !ann.begin_build(&owner.vector_budget),
             "the started build is the generation's only one"
         );
         assert_eq!(
@@ -90,7 +90,7 @@ fn a_wanted_index_is_built_once_in_the_background_over_every_active_vector() {
         let (label, bytes) = footprint.bytes()[4];
         assert_eq!(label, "memory_ann");
         assert_eq!(bytes, 3 * ann_bytes_per_node(ann.params()));
-        assert_eq!(owner.ann_budget.reserved(), bytes);
+        assert_eq!(owner.vector_budget.reserved(), bytes);
         drop(vectors);
         owner.close().await;
     });
@@ -101,7 +101,7 @@ fn an_index_past_the_shard_budget_is_dropped_and_releases_its_bytes() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let one_node = ann_bytes_per_node(brain_index::IndexParams::default());
-        let (owner, drain) = owner_with_ann_budget(&fixture, one_node);
+        let (owner, drain) = owner_with_vector_budget(&fixture, one_node);
         let (key, vectors) = three_memories(&fixture, &owner, &drain).await;
 
         vectors.memory_ann().want();
@@ -110,12 +110,12 @@ fn an_index_past_the_shard_budget_is_dropped_and_releases_its_bytes() {
         // The build step that was refused holds the dropped graph until it
         // returns.
         for _ in 0..1000 {
-            if owner.ann_budget.reserved() == 0 {
+            if owner.vector_budget.reserved() == 0 {
                 break;
             }
             glommio::timer::sleep(Duration::from_millis(1)).await;
         }
-        assert_eq!(owner.ann_budget.reserved(), 0);
+        assert_eq!(owner.vector_budget.reserved(), 0);
         assert_eq!(owner.registry_sample().footprint().bytes()[4].1, 0);
         drop(vectors);
         owner.close().await;

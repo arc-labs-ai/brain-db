@@ -165,10 +165,6 @@ impl SpaceLane {
     }
 }
 
-/// Bytes of one HNSW node at the shipped `m` of 16, including the
-/// full-precision vector and its edge lists.
-pub const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
-
 fn committed_question_revision<'keys>(
     id: MemoryId,
     rtxn: &redb::ReadTransaction,

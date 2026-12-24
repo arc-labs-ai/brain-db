@@ -5782,7 +5782,7 @@ fn spawn_shard_with_bounds(
     let space_registry_bounds =
         space_operations::RegistryBounds::for_shard(bounds, requests_in_flight_for(&cfg))
             .with_event_cursor_idle(cfg.event_cursor_idle);
-    let ann_budget_bytes = bounds.space_graph_cache_bytes_per_store;
+    let vector_budget_bytes = bounds.space_graph_cache_bytes_per_store;
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let total_shards_for_ops = cfg.total_shards;
@@ -6334,7 +6334,7 @@ fn spawn_shard_with_bounds(
                     .with_list_visit_budget(space_operations::ListVisitBudget::new(
                         list_visit_budget,
                     ))
-                    .with_ann_budget(ann_budget_bytes)
+                    .with_vector_budget(vector_budget_bytes)
                     .with_statement_vectors(cfg.statement_vectors.clone())
                     .with_memory_inspect_max_rows(cfg.memory_inspect_max_rows);
                 match schema_budget {

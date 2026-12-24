@@ -96,7 +96,7 @@ impl SpaceOperations {
         key: SlotKey,
         vectors: &Arc<ResidentSpaceVectors>,
     ) {
-        if !vectors.memory_ann().begin_build(&self.ann_budget) {
+        if !vectors.memory_ann().begin_build(&self.vector_budget) {
             return;
         }
         let span = tracing::debug_span!(

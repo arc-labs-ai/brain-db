@@ -26,8 +26,8 @@ use crate::executor::resident_space_vectors::fixture::{
     axis, id, keys, random, space, toward, Generation, Memory, MODEL, NAMESPACE,
 };
 use crate::executor::{
-    AnnBudget, AnnBuildStep, AnnGraph, MemoryAnn, QueryDeadline, QueryExecutionError,
-    ResidentSpaceVectors, VectorAccessCosts,
+    AnnBuildStep, AnnGraph, MemoryAnn, QueryDeadline, QueryExecutionError, ResidentSpaceVectors,
+    VectorAccessCosts, VectorBudget,
 };
 use crate::query::{
     AccessStrategy, AnnState, AnnTopK, BoundQuery, Estimate, Hydrate, Limit, LogicalPlan,
@@ -47,7 +47,7 @@ fn narrow() -> IndexParams {
 /// Builds `ann` over `g` until it leaves `Building`, under a budget no test space fills.
 fn build(g: &Generation, ann: &MemoryAnn) {
     ann.want();
-    assert!(ann.begin_build(&AnnBudget::new(u64::MAX)));
+    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
     loop {
         match g.snapshot(|s| ann.build_step(s)).unwrap() {
             AnnBuildStep::Building { .. } => {}
