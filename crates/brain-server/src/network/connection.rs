@@ -14,7 +14,9 @@
 //! - Admission control at accept time via [`gate::ConnectionGate`]: a
 //!   process-wide live-connection cap sized from the descriptor budget
 //!   ([`brain_core::bounds::MachineBounds::max_connections`]) and a
-//!   per-peer-IP cap (64). A cap of `0` means unlimited for that dimension.
+//!   per-peer-IP cap that is a tenant's share of it
+//!   ([`per_peer_connection_cap`]). A cap of `0` means unlimited for that
+//!   dimension.
 //!
 //! ## Not wired
 //!
@@ -164,6 +166,7 @@ pub struct ConnectionLimits {
     pub max_connections: usize,
     /// Maximum concurrent connections accepted from a single peer IP; `0`
     /// disables the cap. Bounds the blast radius of a single noisy source.
+    /// Sized by [`per_peer_connection_cap`].
     pub max_connections_per_ip: usize,
     /// In-flight op-dispatch requests one connection may hold at once.
     ///
@@ -194,7 +197,7 @@ impl ConnectionLimits {
             ping_timeout: Duration::from_secs(30),
             outgoing_capacity: 256,
             max_connections: bounds.max_connections,
-            max_connections_per_ip: 64,
+            max_connections_per_ip: per_peer_connection_cap(bounds.max_connections),
             // The requests every shard together dispatches, each shard its
             // slice of the request share of available memory. A connection
             // allowed more would spawn op tasks that pin their bodies while
@@ -204,6 +207,25 @@ impl ConnectionLimits {
             max_concurrent_subscriptions: MAX_CONCURRENT_SUBSCRIPTIONS,
         }
     }
+}
+
+/// The live connections one peer IP may hold: a
+/// [`brain_core::bounds::TENANT_SHARE_DIVISOR`]th of the process-wide
+/// connection cap, and at least one.
+///
+/// A peer is held to the share of process capacity one tenant may hold, so
+/// at least that many saturating peers are needed to fill the gate and the
+/// rest stays open to every other source. The cap always leaves room for
+/// another peer: `max_connections` is never below
+/// [`brain_core::bounds::MIN_CONNECTIONS`], which exceeds one share's floor.
+/// Request capacity does not narrow it further, because one connection may
+/// already carry every request the shards dispatch
+/// ([`brain_core::bounds::MachineBounds::max_dispatched_requests`]); the
+/// connection count is bounded by descriptors alone. A gateway fronting many
+/// clients connects from one IP and is held to the same share.
+#[must_use]
+pub fn per_peer_connection_cap(max_connections: usize) -> usize {
+    (max_connections / brain_core::bounds::TENANT_SHARE_DIVISOR).max(1)
 }
 
 impl Default for ConnectionLimits {
@@ -1621,6 +1643,105 @@ mod tests {
             small.max_concurrent_requests as usize,
             small_bounds.max_dispatched_requests
         );
+    }
+
+    fn limits_at_descriptor_limit(fds: usize) -> ConnectionLimits {
+        use brain_core::bounds::{resolve, Overrides, Probe};
+        ConnectionLimits::for_bounds(&resolve(
+            &Probe {
+                fd_soft_limit: Some(fds),
+                ..Probe::unconfigured()
+            },
+            &Overrides::default(),
+        ))
+    }
+
+    fn peer(n: u32) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(n))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_per_peer_cap_is_a_tenant_share_of_the_connection_cap(
+            fds in proptest::option::of(0usize..(1 << 21)),
+            cores in proptest::option::of(1usize..256),
+            memory in proptest::option::of(0u64..(1 << 40)),
+        ) {
+            use brain_core::bounds::{resolve, Overrides, Probe, TENANT_SHARE_DIVISOR};
+            let bounds = resolve(
+                &Probe {
+                    fd_soft_limit: fds,
+                    cores,
+                    available_memory_bytes: memory,
+                    ..Probe::unconfigured()
+                },
+                &Overrides::default(),
+            );
+            let limits = ConnectionLimits::for_bounds(&bounds);
+            proptest::prop_assert_eq!(limits.max_connections, bounds.max_connections);
+            proptest::prop_assert_eq!(
+                limits.max_connections_per_ip,
+                (bounds.max_connections / TENANT_SHARE_DIVISOR).max(1)
+            );
+            // Zero would disable the per-peer gate.
+            proptest::prop_assert!(limits.max_connections_per_ip >= 1);
+            // One peer never holds the whole gate.
+            proptest::prop_assert!(limits.max_connections_per_ip < limits.max_connections);
+        }
+    }
+
+    #[test]
+    fn one_peer_holds_more_than_sixty_four_connections_when_descriptors_allow() {
+        let limits = limits_at_descriptor_limit(1 << 20);
+        assert!(limits.max_connections_per_ip > 64);
+        let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+        let held: Vec<_> = (0..limits.max_connections_per_ip)
+            .map(|_| gate.try_admit(peer(1)).expect("within the peer share"))
+            .collect();
+        assert_eq!(gate.live_for_ip(peer(1)), limits.max_connections_per_ip);
+        assert!(gate.try_admit(peer(1)).is_none());
+        drop(held);
+        assert_eq!(gate.live_total(), 0);
+    }
+
+    #[test]
+    fn the_process_connection_cap_holds_across_peers() {
+        for fds in [0, brain_core::bounds::DEFAULT_FD_SOFT_LIMIT, 4096, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+            let per_peer = limits.max_connections_per_ip;
+            let held: Vec<_> = (0..limits.max_connections)
+                .map(|i| {
+                    let ip = peer(u32::try_from(i / per_peer).expect("peer index fits"));
+                    gate.try_admit(ip).expect("within the process cap")
+                })
+                .collect();
+            assert_eq!(gate.live_total(), limits.max_connections);
+            assert!(gate.try_admit(peer(u32::MAX)).is_none());
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn one_peer_at_its_share_leaves_the_rest_of_the_gate_to_other_peers() {
+        for fds in [0, brain_core::bounds::DEFAULT_FD_SOFT_LIMIT, 4096, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+            let greedy: Vec<_> = std::iter::from_fn(|| gate.try_admit(peer(1))).collect();
+            assert_eq!(greedy.len(), limits.max_connections_per_ip);
+            let others = limits.max_connections - greedy.len();
+            assert!(others > 0);
+            let per_peer = limits.max_connections_per_ip;
+            let rest: Vec<_> = (0..others)
+                .map(|i| {
+                    let ip = peer(2 + u32::try_from(i / per_peer).expect("peer index fits"));
+                    gate.try_admit(ip)
+                        .expect("the rest of the gate is open to other peers")
+                })
+                .collect();
+            assert_eq!(gate.live_total(), limits.max_connections);
+            drop((greedy, rest));
+        }
     }
 
     #[test]
