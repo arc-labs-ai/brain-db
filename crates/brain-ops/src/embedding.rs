@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use brain_embed::usage::{EmbedUsage, EmbedUsageMeter, UsageScope};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{BatchFailure, Dispatcher, EmbedError, VECTOR_DIM};
 use futures_lite::future::block_on;
 use tokio::sync::oneshot;
 
@@ -198,7 +198,7 @@ where
     brain_blocking::spawn(move || {
         if abandoned.load(Ordering::Acquire) {
             return Err(EmbedError::BatchFailed(
-                "the caller stopped waiting before the pass started".to_owned(),
+                "the caller stopped waiting before the pass started".into(),
             ));
         }
         INTRA_OP_POOL.with(|pool| pool.install(pass))
@@ -379,7 +379,7 @@ pub async fn embed_batched_reactor_safe(
     let bound = embedder.max_concurrent_passes();
     if bound == 0 {
         return Err(EmbedError::BatchFailed(
-            "embedding dispatcher permits no concurrent passes".to_owned(),
+            "embedding dispatcher permits no concurrent passes".into(),
         ));
     }
     let dispatcher = DispatcherIdentity(Arc::clone(embedder));
@@ -399,7 +399,7 @@ pub async fn embed_batched_reactor_safe(
     }
     let (vector, share) = answer.await.unwrap_or_else(|_| {
         Err(EmbedError::BatchFailed(
-            "the batch collector went away before answering this request".to_owned(),
+            "the batch collector went away before answering this request".into(),
         ))
     })?;
     if let Some(share) = share {
@@ -509,16 +509,17 @@ async fn run_batches(dispatcher: &DispatcherIdentity, hedge: crate::WriteEmbedHe
                     vectors.len()
                 );
                 for respond in responders {
-                    let _ = respond.send(Err(EmbedError::BatchFailed(detail.clone())));
+                    let failure = BatchFailure::Coordinator(detail.clone());
+                    // A dropped receiver means that requester stopped waiting.
+                    drop(respond.send(Err(EmbedError::BatchFailed(failure))));
                 }
             }
             Err(error) => {
-                // One forward pass is one fate. The specific variant is lost
-                // for every request after the first because the error cannot be
-                // cloned; the message it carried reaches the client either way.
-                let detail = error.to_string();
+                let cause = Arc::new(error);
                 for respond in responders {
-                    let _ = respond.send(Err(EmbedError::BatchFailed(detail.clone())));
+                    let failure = BatchFailure::Pass(Arc::clone(&cause));
+                    // A dropped receiver means that requester stopped waiting.
+                    drop(respond.send(Err(EmbedError::BatchFailed(failure))));
                 }
             }
         }
@@ -961,6 +962,7 @@ mod tests {
         first_pass: Mutex<Option<oneshot::Receiver<()>>>,
         passes: usize,
         endpoint_marker: f32,
+        later_pass_error_status: Option<u16>,
     }
 
     impl PausedBatcher {
@@ -972,6 +974,7 @@ mod tests {
                     first_pass: Mutex::new(Some(first_pass)),
                     passes,
                     endpoint_marker,
+                    later_pass_error_status: None,
                 }),
                 release,
             )
@@ -1003,9 +1006,15 @@ mod tests {
                     .push(texts.iter().map(|text| (*text).to_owned()).collect());
                 let first_pass = self.first_pass.lock().expect("first pass gate").take();
                 if let Some(released) = first_pass {
-                    released.await.map_err(|_| {
-                        EmbedError::BatchFailed("first pass was cancelled".to_owned())
-                    })?;
+                    released
+                        .await
+                        .map_err(|_| EmbedError::BatchFailed("first pass was cancelled".into()))?;
+                } else if let Some(status) = self.later_pass_error_status {
+                    return Err(EmbedError::ProviderError {
+                        provider: "test",
+                        status,
+                        message: "service unavailable".into(),
+                    });
                 }
                 texts.iter().map(|text| self.vector(text)).collect()
             })
@@ -1214,6 +1223,69 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_failed_shared_pass_gives_every_waiter_its_typed_cause() {
+        use crate::error::{ErrorCode, OpError};
+        use brain_planner::ExecError;
+        use futures_lite::future::poll_once;
+
+        let (mut batcher, release) = PausedBatcher::new(1, 100.0);
+        Arc::get_mut(&mut batcher)
+            .expect("the test owns the dispatcher")
+            .later_pass_error_status = Some(503);
+        let embedder: Arc<dyn Dispatcher> = batcher.clone();
+
+        block_on(async {
+            let mut first = Box::pin(embed_batched_reactor_safe(
+                &embedder,
+                "passage 99",
+                WriteEmbedHedge::Off,
+            ));
+            assert!(poll_once(&mut first).await.is_none());
+
+            let mut requests = ["passage 1", "passage 2"].map(|text| {
+                Box::pin(embed_batched_reactor_safe(
+                    &embedder,
+                    text,
+                    WriteEmbedHedge::Off,
+                ))
+            });
+            for request in &mut requests {
+                assert!(poll_once(request).await.is_none());
+            }
+
+            release.send(()).expect("the first pass is waiting");
+            assert_eq!(ready_vector(&mut first).await[0], 99.0);
+            let mut causes = Vec::new();
+            for request in &mut requests {
+                let failure = poll_once(request)
+                    .await
+                    .expect("the shared pass completed")
+                    .expect_err("the provider refused the shared pass");
+                let EmbedError::BatchFailed(BatchFailure::Pass(cause)) = &failure else {
+                    panic!("expected a typed shared-pass failure, found {failure:?}");
+                };
+                assert!(matches!(
+                    cause.as_ref(),
+                    EmbedError::ProviderError { status: 503, .. }
+                ));
+                causes.push(Arc::clone(cause));
+
+                let error = OpError::ExecError(ExecError::EmbedFailed(failure));
+                assert_eq!(error.error_code(), ErrorCode::Overloaded);
+                assert!(error.retry_after_ms().is_some());
+            }
+
+            assert!(Arc::ptr_eq(&causes[0], &causes[1]));
+            assert_eq!(
+                batcher.batches(),
+                vec![vec!["passage 99"], vec!["passage 1", "passage 2"]],
+            );
+            EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+        });
+    }
+
     /// Each request resolves its embedder anew, as ENCODE does. Through a
     /// live cue cache, resolutions for the same namespace, space and provider
     /// share one scoped provider, one batching window and one pass bound.
@@ -1284,7 +1356,7 @@ mod tests {
             WriteEmbedHedge::Off,
         ));
         match refusal {
-            Err(EmbedError::BatchFailed(detail)) => {
+            Err(EmbedError::BatchFailed(BatchFailure::Coordinator(detail))) => {
                 assert_eq!(detail, "embedding dispatcher permits no concurrent passes");
             }
             other => panic!("expected a zero-pass refusal, found {other:?}"),

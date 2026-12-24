@@ -48,7 +48,7 @@ pub use dispatcher::{
     entries_for_bytes, BatchLimits, CueBilling, CueCache, CueCacheError, CueCounts, CueStats,
     Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX, ENTRY_BYTES,
 };
-pub use error::EmbedError;
+pub use error::{BatchFailure, EmbedError};
 pub use fingerprint::{blake3_hash_file, compute_api_fingerprint, compute_fingerprint, EmbedRole};
 pub use gate::{EmbedderGate, GateState, GateTransitionError, GatedDispatcher, Settled};
 pub use vector::{l2_normalize_in_place, VECTOR_DIM};

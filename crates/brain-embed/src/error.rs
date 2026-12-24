@@ -3,6 +3,8 @@
 //! Covers what an embed can fail on: the endpoint's answer, the numbers it
 //! carried, and the shared fate of a text that rode a failed batch.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -37,7 +39,8 @@ pub enum EmbedError {
     },
 
     /// The provider answered with a status that is neither success nor one of
-    /// the statuses above. `message` is the provider's own body.
+    /// the statuses above. `message` is a bounded, redacted provider message
+    /// or synthetic spend-cap text.
     #[error("embedding provider {provider} failed (status {status}): {message}")]
     ProviderError {
         provider: &'static str,
@@ -81,12 +84,9 @@ pub enum EmbedError {
     #[error("embedding provider {provider} runtime unavailable: hosted embedding is disabled for this process")]
     ProviderRuntimeUnavailable { provider: &'static str },
 
-    /// A text shared a pass with others and that pass failed. The failure
-    /// belongs to the batch rather than to this text: one batch is one fate,
-    /// and this variant carries that fate to every requester in it because
-    /// the underlying error cannot be handed to more than one.
+    /// Every text in a shared embedding pass shares its outcome.
     #[error("shared embedding batch failed: {0}")]
-    BatchFailed(String),
+    BatchFailed(BatchFailure),
 
     /// The operator's embedding endpoint answers in another vector space than
     /// the one this deployment's vectors live in. No vector from it is
@@ -104,6 +104,26 @@ pub enum EmbedError {
     /// stays queued and is retried.
     #[error("embedding is unavailable: {cause}")]
     EmbedderUnavailable { cause: String },
+}
+
+/// The failure of a shared embedding pass or its coordinator.
+#[derive(Debug, Error)]
+pub enum BatchFailure {
+    /// The typed cause of a failed pass, shared by every requester in it.
+    #[error(transparent)]
+    Pass(Arc<EmbedError>),
+
+    /// Batching could not deliver a pass result. A requester stopped waiting,
+    /// the collector went away, the dispatcher permits zero passes, or the
+    /// returned row count cannot be matched to the texts.
+    #[error("{0}")]
+    Coordinator(String),
+}
+
+impl From<&str> for BatchFailure {
+    fn from(detail: &str) -> Self {
+        Self::Coordinator(detail.to_owned())
+    }
 }
 
 impl EmbedError {
@@ -154,6 +174,24 @@ impl EmbedError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pass_failure_displays_the_provider_message_once() {
+        let cause = Arc::new(EmbedError::ProviderError {
+            provider: "test",
+            status: 503,
+            message: "service unavailable".into(),
+        });
+        let failure = BatchFailure::Pass(cause);
+        assert!(std::error::Error::source(&failure).is_none());
+
+        let error = EmbedError::BatchFailed(failure);
+        assert_eq!(
+            error.to_string(),
+            "shared embedding batch failed: embedding provider test failed (status 503): service unavailable"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+    }
 
     #[test]
     fn classifies_permanent_embedding_failures() {
@@ -213,7 +251,7 @@ mod tests {
                 false,
             ),
             (EmbedError::ProviderRuntimeUnavailable { provider }, false),
-            (EmbedError::BatchFailed(String::new()), false),
+            (EmbedError::BatchFailed("".into()), false),
             (
                 EmbedError::VectorSpaceMismatch {
                     bound: String::new(),

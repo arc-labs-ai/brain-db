@@ -16,7 +16,7 @@ use std::num::NonZeroU32;
 use thiserror::Error;
 
 use brain_core::{MemoryId, NamespaceId};
-use brain_embed::EmbedError;
+use brain_embed::{BatchFailure, EmbedError};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
 use brain_planner::query::ExactRecallLoweringError;
@@ -536,13 +536,7 @@ impl OpError {
     pub fn retry_after_ms(&self) -> Option<u32> {
         match self {
             Self::SpaceWriteBackpressure { retry_after_ms, .. } => Some(retry_after_ms.get()),
-            Self::ExecError(ExecError::EmbedFailed(EmbedError::ProviderRateLimit {
-                retry_after_ms,
-                ..
-            })) => {
-                let wait_ms = u32::try_from(*retry_after_ms).unwrap_or(u32::MAX);
-                Some(NonZeroU32::new(wait_ms).map_or(DEFAULT_RETRY_AFTER_MS, NonZeroU32::get))
-            }
+            Self::ExecError(ExecError::EmbedFailed(error)) => embed_wire_error(error).1,
             other if other.error_code() == ErrorCode::Overloaded => Some(DEFAULT_RETRY_AFTER_MS),
             _ => None,
         }
@@ -568,10 +562,7 @@ impl OpError {
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::LlmCredentialBaseUrlKeyRequired => ErrorCode::LlmCredentialBaseUrlKeyRequired,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
-            Self::VectorSpaceMismatch { .. }
-            | Self::ExecError(ExecError::EmbedFailed(EmbedError::VectorSpaceMismatch { .. })) => {
-                ErrorCode::VectorSpaceMismatch
-            }
+            Self::VectorSpaceMismatch { .. } => ErrorCode::VectorSpaceMismatch,
             Self::NamespaceCustodyLost { .. } | Self::SpaceRepairFaulted { .. } => {
                 ErrorCode::PermanentFault
             }
@@ -614,12 +605,9 @@ impl OpError {
                 PlanError::Unsupported(_) => ErrorCode::InvalidRequest,
             },
             Self::ExecError(e) => match e {
-                ExecError::EmbedFailed(
-                    EmbedError::ProviderRateLimit { .. } | EmbedError::ProviderTimeout { .. },
-                ) => ErrorCode::Overloaded,
+                ExecError::EmbedFailed(error) => embed_wire_error(error).0,
                 ExecError::ReasoningBudget
                 | ExecError::ReasoningInterrupted(_)
-                | ExecError::EmbedFailed(_)
                 | ExecError::IndexSearchFailed(_)
                 | ExecError::MetadataReadFailed(_)
                 | ExecError::Unsupported(_)
@@ -737,6 +725,31 @@ fn writer_server_detail(error: &WriterError) -> Option<String> {
     }
 }
 
+/// Shared passes answer as their cause does: capacity failures yield Overloaded with a retry hint, and other causes keep their code.
+fn embed_wire_error(mut error: &EmbedError) -> (ErrorCode, Option<u32>) {
+    while let EmbedError::BatchFailed(BatchFailure::Pass(cause)) = error {
+        error = cause;
+    }
+    match error {
+        EmbedError::ProviderRateLimit { retry_after_ms, .. } => {
+            let wait_ms = u32::try_from(*retry_after_ms).unwrap_or(u32::MAX);
+            let wait_ms = NonZeroU32::new(wait_ms).map_or(DEFAULT_RETRY_AFTER_MS, NonZeroU32::get);
+            (ErrorCode::Overloaded, Some(wait_ms))
+        }
+        EmbedError::ProviderError {
+            status: 408 | 429 | 500..=599,
+            ..
+        }
+        | EmbedError::ProviderTimeout { .. }
+        | EmbedError::ProviderTransport { .. }
+        | EmbedError::EmbedderUnavailable { .. } => {
+            (ErrorCode::Overloaded, Some(DEFAULT_RETRY_AFTER_MS))
+        }
+        EmbedError::VectorSpaceMismatch { .. } => (ErrorCode::VectorSpaceMismatch, None),
+        _ => (ErrorCode::InternalError, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +789,101 @@ mod tests {
             assert_eq!(error.error_code(), ErrorCode::Overloaded);
             assert_eq!(error.retry_after_ms(), Some(expected_wait_ms));
         }
+    }
+
+    #[test]
+    fn shared_pass_failures_keep_their_causes_wire_classification() {
+        let provider = "test";
+        let retryable = (ErrorCode::Overloaded, Some(DEFAULT_RETRY_AFTER_MS));
+        let internal = (ErrorCode::InternalError, None);
+        let wire_error = |error: &OpError| (error.error_code(), error.retry_after_ms());
+        let check_cause = |cause: EmbedError, expected| {
+            let direct = OpError::ExecError(ExecError::EmbedFailed(cause));
+            assert_eq!(wire_error(&direct), expected, "{direct:?}");
+            let OpError::ExecError(ExecError::EmbedFailed(cause)) = direct else {
+                unreachable!("the direct error wraps the cause");
+            };
+            let wrapped = OpError::ExecError(ExecError::EmbedFailed(EmbedError::BatchFailed(
+                BatchFailure::Pass(std::sync::Arc::new(cause)),
+            )));
+            assert_eq!(wire_error(&wrapped), expected, "{wrapped:?}");
+        };
+
+        for (status, expected) in [
+            (408, retryable),
+            (429, retryable),
+            (500, retryable),
+            (503, retryable),
+            (400, internal),
+            (402, internal),
+        ] {
+            check_cause(
+                EmbedError::ProviderError {
+                    provider,
+                    status,
+                    message: "provider failure".into(),
+                },
+                expected,
+            );
+        }
+        for (cause, expected) in [
+            (
+                EmbedError::ProviderRateLimit {
+                    provider,
+                    retry_after_ms: 3000,
+                },
+                (ErrorCode::Overloaded, Some(3000)),
+            ),
+            (EmbedError::ProviderTimeout { provider }, retryable),
+            (
+                EmbedError::ProviderTransport {
+                    provider,
+                    detail: "connection refused".into(),
+                },
+                retryable,
+            ),
+            (
+                EmbedError::EmbedderUnavailable {
+                    cause: "probe pending".into(),
+                },
+                retryable,
+            ),
+            (
+                EmbedError::VectorSpaceMismatch {
+                    bound: "bound".into(),
+                    measured: "measured".into(),
+                },
+                (ErrorCode::VectorSpaceMismatch, None),
+            ),
+            (EmbedError::ProviderAuth { provider }, internal),
+            (
+                EmbedError::ProviderDecode {
+                    provider,
+                    detail: "invalid response".into(),
+                },
+                internal,
+            ),
+            (
+                EmbedError::ProviderRowCountMismatch {
+                    provider,
+                    expected: 2,
+                    got: 1,
+                },
+                internal,
+            ),
+            (
+                EmbedError::NumericFailure("non-finite vector".into()),
+                internal,
+            ),
+        ] {
+            check_cause(cause, expected);
+        }
+        assert_eq!(
+            wire_error(&OpError::ExecError(ExecError::EmbedFailed(
+                EmbedError::BatchFailed(BatchFailure::Coordinator("collector unavailable".into())),
+            ))),
+            internal,
+        );
     }
 
     #[test]
