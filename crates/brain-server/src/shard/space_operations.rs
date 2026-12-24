@@ -841,11 +841,14 @@ impl SpaceOperations {
 
     /// After dispatch drains, publish the lexical changes every write and
     /// admission already triggered, stop stats scans, finish admitted lane
-    /// jobs and close each resident generation.
+    /// jobs and close each resident generation, then wait for every running
+    /// planning build, so no build holds a generation's records open once
+    /// close returns.
     pub async fn close(self: Arc<Self>) {
         self.lexical_publisher.close(&self).await;
         self.stats.stop().await;
         self.registry.close().await;
+        self.term_summary_builds.ended().await;
     }
 
     /// The registry's slots by state, counters and lane timings, with the

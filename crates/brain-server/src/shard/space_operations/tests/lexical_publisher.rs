@@ -2106,6 +2106,7 @@ fn triggers_arriving_during_publication_coalesce_into_one_run() {
             assert!(Instant::now() < deadline, "the recovery never published");
             glommio::timer::sleep(Duration::from_millis(1)).await;
         }
+        planning_builds_settled(&lexical.owner, LexicalOwner::key(&fixture)).await;
         let jobs = lexical.owner.registry_sample().write_jobs();
 
         let key = LexicalOwner::key(&fixture);

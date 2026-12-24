@@ -1595,6 +1595,7 @@ fn read_refused_at_permit_counts_nothing() {
             .published(key, JobClass::Foreground, None)
             .await
             .unwrap();
+        planning_builds_settled(&owner, key).await;
 
         for draining in [true, false] {
             let mut held_reads = Vec::new();
@@ -2277,7 +2278,7 @@ fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
 /// counts or term summary) and runs none, so its lane holds only the jobs the
 /// caller submits next. A resident space builds its planning counts in the
 /// background through lane jobs of its own.
-async fn planning_builds_settled(owner: &Arc<SpaceOperations>, key: SlotKey) {
+pub async fn planning_builds_settled(owner: &Arc<SpaceOperations>, key: SlotKey) {
     let until = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let published = owner.registry.resident(key).expect("a resident space");

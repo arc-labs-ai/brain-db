@@ -1230,6 +1230,7 @@ mod tests {
         run(|| async {
             let fixture = Fixture::new(test_executor(), true);
             fixture.wait_exact().await;
+            super::super::tests::planning_builds_settled(&fixture.owner, fixture.key).await;
             let registry = &fixture.owner.registry;
             let served = registry.sample().write_service().count;
             let (started, holding) = flume::bounded(1);

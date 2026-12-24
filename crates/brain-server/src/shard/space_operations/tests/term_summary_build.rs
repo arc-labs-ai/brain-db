@@ -82,13 +82,15 @@ fn a_wanted_term_summary_is_built_in_the_background_and_serves_planning() {
         encode(&fixture, &owner, &drain, 2, 2).await;
         encode_as(&fixture, &owner, &drain, None, 3, "Orchards bear fruit.").await;
         let (key, read) = published(&fixture, &owner);
+        planning_builds_settled(&owner, key).await;
+        let threads = owner.term_summary_builds.build_threads().len();
 
         owner.start_term_summary_build(key);
         assert_eq!(
             read.records().term_summary_state(),
             TermSummaryState::Absent
         );
-        assert!(owner.term_summary_builds.build_threads().is_empty());
+        assert_eq!(owner.term_summary_builds.build_threads().len(), threads);
         assert!(owner
             .admit_term_summary_build(read.records().identity())
             .is_some());
@@ -227,6 +229,7 @@ fn a_build_turned_away_at_the_seat_limit_runs_once_a_seat_frees() {
         encode(&fixture, &owner, &drain, 1, 1).await;
         encode(&fixture, &owner, &drain, 2, 2).await;
         let (key, read) = published(&fixture, &owner);
+        planning_builds_settled(&owner, key).await;
         read.records().planning_stats("Springfield").unwrap();
 
         let namespace = NamespaceUuid::allocate();
@@ -308,4 +311,32 @@ fn pending_builds_hold_each_generation_once_and_never_more_than_the_resident_bou
     assert_eq!(builds.take_next(), Some(second_key));
     assert_eq!(builds.take_next(), Some(third_key));
     assert_eq!(builds.take_next(), None);
+}
+
+#[test]
+fn closing_the_owner_waits_for_every_running_planning_build_to_end() {
+    use futures_lite::future::poll_once;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        let (key, read) = published(&fixture, &owner);
+        planning_builds_settled(&owner, key).await;
+        let running = owner
+            .admit_term_summary_build(read.records().identity())
+            .unwrap();
+        drop(read);
+
+        let mut closing = std::pin::pin!(Arc::clone(&owner).close());
+        for _ in 0..64 {
+            assert!(
+                poll_once(closing.as_mut()).await.is_none(),
+                "close returned while a planning build still ran"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+        drop(running);
+        closing.await;
+    });
 }

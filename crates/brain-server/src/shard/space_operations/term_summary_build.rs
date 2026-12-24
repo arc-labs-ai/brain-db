@@ -2,7 +2,9 @@
 //! The write lane pins the snapshot and settles the build ticket. The
 //! scan owns the snapshot between those lane jobs. A shard runs at most its
 //! build limit at once and one build per generation. Refused builds wait in
-//! the pending set until a seat frees.
+//! the pending set until a seat frees. A build holds its generation's
+//! records open while it runs, so closing the owner waits for every running
+//! build to end.
 
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -32,6 +34,8 @@ const STEP_KEYS: NonZeroUsize = NonZeroUsize::new(WARM_ROWS_PER_STEP).unwrap();
 /// a seat frees.
 pub struct TermSummaryBuilds {
     running: Mutex<HashSet<SpaceIdentity>>,
+    /// One token once a build ends; a waiter re-reads `running` on each.
+    ended: (flume::Sender<()>, flume::Receiver<()>),
     pending: Mutex<PendingBuilds>,
     limit: NonZeroUsize,
     #[cfg(test)]
@@ -52,6 +56,7 @@ impl TermSummaryBuilds {
             .unwrap_or(NonZeroUsize::MIN);
         Self {
             running: Mutex::new(HashSet::with_capacity(limit.get())),
+            ended: flume::bounded(1),
             // A pending build names a resident generation, at most one per
             // generation, so the set is bounded by the shard's resident capacity.
             pending: Mutex::new(PendingBuilds {
@@ -122,6 +127,15 @@ impl TermSummaryBuilds {
         order.push_back((key, identity));
     }
 
+    /// Waits until no build runs. A build ends once its generation is no
+    /// longer published, so after the registry closes this wait is bounded by
+    /// one build step.
+    pub async fn ended(&self) {
+        while !self.running.lock().is_empty() {
+            let _ = self.ended.1.recv_async().await;
+        }
+    }
+
     pub fn take_next(&self) -> Option<SlotKey> {
         // Taking from the queue always locks running before pending.
         let running = self.running.lock();
@@ -159,6 +173,7 @@ pub struct BuildSeat {
 impl Drop for BuildSeat {
     fn drop(&mut self) {
         self.builds.running.lock().remove(&self.space);
+        let _ = self.builds.ended.0.try_send(());
         if let Some(owner) = self.owner.upgrade() {
             owner.drain_term_summary_builds();
         }
