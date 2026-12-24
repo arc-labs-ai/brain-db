@@ -1881,15 +1881,14 @@ impl PublishedSpaceRecords {
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Option<crate::SpaceEncodeReplay>, crate::SpaceEncodeReceiptError> {
         request.require_owner(self.identity(), namespace)?;
-        let mut txn = db.write_txn()?;
-        txn.set_durability(redb::Durability::Immediate)?;
+        let txn = db.statement_write_txn()?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         use crate::space_encode_receipt::{bind_content_hit_in_txn, ContentHitBinding};
         match bind_content_hit_in_txn(&txn, request, has_active_schema, keys)? {
             ContentHitBinding::Existing(hit) => Ok(Some(hit)),
             ContentHitBinding::Miss => Ok(None),
             ContentHitBinding::Inserted(hit) => {
-                txn.commit()?;
+                txn.commit_durable()?;
                 Ok(Some(hit))
             }
         }

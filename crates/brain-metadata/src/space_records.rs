@@ -18,6 +18,7 @@ use redb::{
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::cascade::ForgetGrace;
@@ -38,8 +39,8 @@ use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
 use crate::tables::scope::{RowScope, SPACE_BASE};
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
-    GenerationKeySnapshot, HistoryRetention, PlacementState, SpaceCreateReceipt, SpacePlacement,
-    SpaceRegistrationError,
+    CheckpointDurability, GenerationKeySnapshot, HistoryRetention, PlacementState,
+    SpaceCreateReceipt, SpacePlacement, SpaceRegistrationError,
 };
 
 pub const OWNER_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__space_records_owner");
@@ -428,6 +429,7 @@ pub struct PublishedSpaceRecords {
     diagnostic_path: PathBuf,
     owner: SpaceRecordsOwnerRecord,
     statement_maintainers: Option<std::sync::Arc<crate::StatementMaintainers>>,
+    checkpoint_durability: Option<Arc<CheckpointDurability>>,
     forget_grace: ForgetGrace,
     history_retention: HistoryRetention,
 }
@@ -498,6 +500,13 @@ impl PublishedSpaceRecords {
         self
     }
 
+    /// Defer this generation's transaction durability to its shard checkpoint.
+    #[must_use]
+    pub fn with_checkpoint_durability(mut self, checkpoint: Arc<CheckpointDurability>) -> Self {
+        self.checkpoint_durability = Some(checkpoint);
+        self
+    }
+
     pub fn with_forget_grace(mut self, forget_grace: ForgetGrace) -> Self {
         self.forget_grace = forget_grace;
         self
@@ -514,6 +523,10 @@ impl PublishedSpaceRecords {
         let db = db
             .with_forget_grace(self.forget_grace)
             .with_history_retention(self.history_retention);
+        let db = match &self.checkpoint_durability {
+            Some(checkpoint) => db.with_checkpoint_durability(checkpoint, &self.diagnostic_path),
+            None => db,
+        };
         match &self.statement_maintainers {
             Some(maintainers) => db.with_statement_maintainers(maintainers.clone()),
             None => db,
@@ -651,6 +664,7 @@ impl PublishedSpaceRecords {
             generation,
             diagnostic_path: paths.records(),
             statement_maintainers: None,
+            checkpoint_durability: None,
             forget_grace: ForgetGrace::DEFAULT,
             history_retention: HistoryRetention::default(),
         })

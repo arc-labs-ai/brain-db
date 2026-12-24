@@ -322,10 +322,12 @@ fn open_records(
     let namespace = key.namespace();
     let catalog = source.stores.catalog();
     let Selected { placement, pin, .. } = selected;
-    let maintainers = source.stores.shared().statement_maintainers();
-    let forget_grace = source.stores.shared().forget_grace();
+    let shared = source.stores.shared();
+    let maintainers = shared.statement_maintainers();
+    let forget_grace = shared.forget_grace();
     let configure = |pin: PublishedSpaceRecords| {
         pin.with_statement_maintainers(maintainers)
+            .with_checkpoint_durability(shared.checkpoint_durability().clone())
             .with_forget_grace(forget_grace)
             .with_history_retention(history_retention)
     };

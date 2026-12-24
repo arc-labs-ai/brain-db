@@ -278,8 +278,6 @@ pub enum SpaceEncodeReceiptError {
     Storage(#[from] redb::StorageError),
     #[error("content-hit transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
-    #[error("content-hit durability: {0}")]
-    Durability(#[from] redb::SetDurabilityError),
     #[error("content-hit commit requires reconciliation: {0}")]
     Commit(#[from] redb::CommitError),
     #[error("content-hit owner admission: {0}")]

@@ -13,6 +13,7 @@ use super::{maintain_put, maintain_remove, records_identity};
 use brain_core::MemoryId;
 use brain_storage::SpaceIdentity;
 
+use crate::checkpoint_durability::CommitMode;
 use crate::tables::{
     apply_memory_count_delta,
     scope::RowScope,
@@ -124,6 +125,7 @@ impl UndecodableObject {
 
 pub struct StatementWriteTransaction {
     txn: WriteTransaction,
+    commit_mode: CommitMode,
     history_retention: HistoryRetention,
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
@@ -135,16 +137,23 @@ impl StatementWriteTransaction {
         db: &Database,
         maintainers: Option<&Arc<StatementMaintainers>>,
     ) -> Result<Self, TransactionError> {
-        Self::begin_with_history_retention(db, maintainers, HistoryRetention::default())
+        Self::begin_with_history_retention(
+            db,
+            maintainers,
+            HistoryRetention::default(),
+            &CommitMode::Immediate,
+        )
     }
 
     pub fn begin_with_history_retention(
         db: &Database,
         maintainers: Option<&Arc<StatementMaintainers>>,
         history_retention: HistoryRetention,
+        commit_mode: &CommitMode,
     ) -> Result<Self, TransactionError> {
         Ok(Self {
-            txn: db.begin_write()?,
+            txn: commit_mode.begin(db)?,
+            commit_mode: commit_mode.clone(),
             history_retention,
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
@@ -158,10 +167,23 @@ impl StatementWriteTransaction {
     }
 
     pub fn commit(self) -> Result<(), CommitError> {
+        self.finish(|_, txn| txn.commit())
+    }
+
+    /// Commit changes that must survive independently of WAL replay. Also
+    /// persists earlier commits of this store.
+    pub fn commit_durable(self) -> Result<(), CommitError> {
+        self.finish(CommitMode::commit_durable)
+    }
+
+    fn finish(
+        self,
+        commit: impl FnOnce(&CommitMode, WriteTransaction) -> Result<(), CommitError>,
+    ) -> Result<(), CommitError> {
         if self.failed.get() {
             return Err(CommitError::TransactionPoisoned);
         }
-        self.txn.commit()?;
+        commit(&self.commit_mode, self.txn)?;
         if let (Some(maintainers), Some(changes)) = (self.maintainers, self.resident.into_inner()) {
             for maintainer in &maintainers.resident {
                 maintainer.committed(&changes);

@@ -9396,6 +9396,7 @@ define predicate met {
         }
     }
 
+    mod checkpoint_durability;
     mod consolidation;
     mod erased_subject;
 }

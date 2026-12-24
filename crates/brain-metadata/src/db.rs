@@ -42,6 +42,7 @@ use redb::{
 };
 
 use crate::cascade::ForgetGrace;
+use crate::checkpoint_durability::{CheckpointDurability, CommitMode, DeferredStore};
 use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
@@ -122,6 +123,8 @@ pub struct MetadataDb {
     /// [`MetadataDb::open`] from the `checkpoints` table and advanced on
     /// `CheckpointEnd`.
     checkpoints: CheckpointProgress,
+    checkpoint_durability: OnceLock<Arc<CheckpointDurability>>,
+    commit_mode: CommitMode,
 
     /// The key source the entity graph reads: the MAC key its name tags
     /// are computed under, and the per-subject data keys its mentions
@@ -187,6 +190,8 @@ struct LeaseState {
     observer: Box<dyn StoreObserver>,
     live: AtomicUsize,
     fail_close: AtomicBool,
+    #[cfg(test)]
+    fail_sync: AtomicBool,
 }
 
 /// Lease accounting for one budgeted backend. Concurrent callbacks can
@@ -201,6 +206,8 @@ impl StoreLifecycle {
             observer: Box::new(observer),
             live: AtomicUsize::new(0),
             fail_close: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sync: AtomicBool::new(false),
         }))
     }
 
@@ -254,8 +261,9 @@ pub struct StoreRead {
 }
 
 struct ReadRetention {
-    _lease: StoreLease,
+    _lease: Option<StoreLease>,
     _db: Arc<Database>,
+    _deferred: Option<Arc<DeferredStore>>,
 }
 
 impl std::fmt::Debug for ReadRetention {
@@ -270,9 +278,18 @@ impl StoreRead {
         db: &Arc<Database>,
         lifecycle: Option<&StoreLifecycle>,
     ) -> Result<Self, TransactionError> {
-        let retained = lifecycle.map(|lifecycle| ReadRetention {
-            _lease: lifecycle.lease(),
+        Self::begin_retained(db, lifecycle, None)
+    }
+
+    fn begin_retained(
+        db: &Arc<Database>,
+        lifecycle: Option<&StoreLifecycle>,
+        deferred: Option<&Arc<DeferredStore>>,
+    ) -> Result<Self, TransactionError> {
+        let retained = (lifecycle.is_some() || deferred.is_some()).then(|| ReadRetention {
+            _lease: lifecycle.map(StoreLifecycle::lease),
             _db: Arc::clone(db),
+            _deferred: deferred.cloned(),
         });
         Ok(Self {
             txn: db.begin_read()?,
@@ -389,6 +406,12 @@ impl StorageBackend for BudgetedFile {
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
+        #[cfg(test)]
+        if self.charge.lifecycle.0.fail_sync.load(Ordering::Acquire) {
+            return Err(BackendError::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ));
+        }
         self.file.sync_data()
     }
 
@@ -588,6 +611,8 @@ impl MetadataDb {
             namespace_write_fault: std::sync::OnceLock::new(),
             statement_maintainers: None,
             checkpoints: CheckpointProgress::new(durable_lsn),
+            checkpoint_durability: OnceLock::new(),
+            commit_mode: CommitMode::Immediate,
             entity_keys: None,
             space_keys: None,
             aids: None,
@@ -764,7 +789,11 @@ impl MetadataDb {
     /// Begin a read transaction. `&self` — many can coexist (redb
     /// uses MVCC). Reads never block writes; writes never block reads.
     pub fn read_txn(&self) -> Result<StoreRead, TransactionError> {
-        StoreRead::begin(&self.db, self.lifecycle.as_ref())
+        let deferred = match &self.commit_mode {
+            CommitMode::Immediate => None,
+            CommitMode::Deferred(store) => Some(store),
+        };
+        StoreRead::begin_retained(&self.db, self.lifecycle.as_ref(), deferred)
     }
 
     /// Begin a write transaction. Takes `&self` so a shared
@@ -778,7 +807,25 @@ impl MetadataDb {
     /// keep once `MetadataDb` is reached through `Arc<...>`. Callers
     /// outside the writer task must not invoke this.
     pub fn write_txn(&self) -> Result<WriteTransaction, TransactionError> {
-        self.db.begin_write()
+        self.commit_mode.begin(&self.db)
+    }
+
+    /// The stores whose commits must be persisted before this shard checkpoints.
+    #[must_use]
+    pub fn checkpoint_durability(&self) -> &Arc<CheckpointDurability> {
+        self.checkpoint_durability
+            .get_or_init(|| Arc::new(CheckpointDurability::default()))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn with_checkpoint_durability(
+        mut self,
+        checkpoint: &Arc<CheckpointDurability>,
+        path: &Path,
+    ) -> Self {
+        self.commit_mode =
+            CommitMode::Deferred(DeferredStore::register(checkpoint, &self.db, path));
+        self
     }
 
     pub fn with_statement_maintainers(
@@ -800,6 +847,7 @@ impl MetadataDb {
             &self.db,
             self.statement_maintainers.as_ref(),
             self.history_retention(),
+            &self.commit_mode,
         )
     }
 
@@ -896,6 +944,155 @@ mod tests {
     fn lifecycle_fixture() -> (StoreLifecycle, Events) {
         let events = Events::default();
         (StoreLifecycle::new(events.clone()), events)
+    }
+
+    const DEFERRED_ROWS: redb::TableDefinition<u64, u64> =
+        redb::TableDefinition::new("deferred_rows");
+
+    fn write_deferred_row(txn: &WriteTransaction, key: u64) {
+        txn.open_table(DEFERRED_ROWS)
+            .unwrap()
+            .insert(key, key)
+            .unwrap();
+    }
+
+    fn deferred_rows(read: &ReadTransaction) -> Vec<u64> {
+        read.open_table(DEFERRED_ROWS)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| row.unwrap().0.value())
+            .collect()
+    }
+
+    fn initialized_store(path: &Path) -> MetadataDb {
+        let store = MetadataDb::open(path).unwrap();
+        let init = store.write_txn().unwrap();
+        init.open_table(DEFERRED_ROWS).unwrap();
+        init.commit().unwrap();
+        store
+    }
+
+    #[test]
+    fn a_deferred_commit_is_visible_at_once_and_durable_only_after_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let checkpoint = Arc::new(CheckpointDurability::default());
+        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let write = store.write_txn().unwrap();
+        write_deferred_row(&write, 1);
+        write.commit().unwrap();
+        let statement = store.statement_write_txn().unwrap();
+        write_deferred_row(&statement, 2);
+        statement.commit().unwrap();
+        assert_eq!(deferred_rows(&store.read_txn().unwrap()), [1, 2]);
+
+        let crash_rows = |name| {
+            let image = dir.path().join(name);
+            std::fs::copy(&path, &image).unwrap();
+            let repaired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let observed = repaired.clone();
+            let reopened = Database::builder()
+                .set_repair_callback(move |_| observed.set(true))
+                .open(image)
+                .unwrap();
+            assert!(repaired.get());
+            deferred_rows(&reopened.begin_read().unwrap())
+        };
+        assert!(crash_rows("before").is_empty());
+
+        checkpoint.persist().unwrap();
+
+        assert_eq!(crash_rows("after"), [1, 2]);
+    }
+
+    #[test]
+    fn a_checkpoint_skips_a_store_until_another_deferred_write_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let checkpoint = Arc::new(CheckpointDurability::default());
+        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let CommitMode::Deferred(registered) = &store.commit_mode else {
+            unreachable!();
+        };
+        checkpoint.persist().unwrap();
+        assert_eq!(registered.checkpoint_commits(), 0);
+
+        let write = store.write_txn().unwrap();
+        write_deferred_row(&write, 1);
+        write.commit().unwrap();
+        store.write_txn().unwrap().abort().unwrap();
+        checkpoint.persist().unwrap();
+        checkpoint.persist().unwrap();
+        assert_eq!(registered.checkpoint_commits(), 1);
+
+        let write = store.write_txn().unwrap();
+        write_deferred_row(&write, 2);
+        write.commit().unwrap();
+        let write = store.statement_write_txn().unwrap();
+        write_deferred_row(&write, 3);
+        write.commit_durable().unwrap();
+        checkpoint.persist().unwrap();
+        assert_eq!(registered.checkpoint_commits(), 1);
+
+        let image = dir.path().join("crash.redb");
+        std::fs::copy(path, &image).unwrap();
+        let reopened = Database::open(image).unwrap();
+        assert_eq!(deferred_rows(&reopened.begin_read().unwrap()), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_deferred_store_closed_between_checkpoints_keeps_its_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let checkpoint = Arc::new(CheckpointDurability::default());
+        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let write = store.write_txn().unwrap();
+        write_deferred_row(&write, 1);
+        write.commit().unwrap();
+
+        let read = store.read_txn().unwrap();
+        drop(store);
+        assert_eq!(deferred_rows(&read), [1]);
+        drop(read);
+        let reopened = Database::builder()
+            .set_repair_callback(|repair| repair.abort())
+            .open(path)
+            .unwrap();
+        assert_eq!(deferred_rows(&reopened.begin_read().unwrap()), [1]);
+        checkpoint.persist().unwrap();
+    }
+
+    #[test]
+    fn a_failed_deferred_close_refuses_every_later_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::NamespaceMetadataPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, _) = lifecycle_fixture();
+        let checkpoint = Arc::new(CheckpointDurability::default());
+        let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+            .unwrap()
+            .with_checkpoint_durability(&checkpoint, &path);
+        let write = store.write_txn().unwrap();
+        write_deferred_row(&write, 1);
+        write.commit().unwrap();
+
+        lifecycle.0.fail_sync.store(true, Ordering::Release);
+        drop(store);
+        lifecycle.0.fail_sync.store(false, Ordering::Release);
+
+        let other_path = dir.path().join("other.redb");
+        let _other =
+            initialized_store(&other_path).with_checkpoint_durability(&checkpoint, &other_path);
+        for _ in 0..2 {
+            let close_error = checkpoint.persist().unwrap_err();
+            assert!(close_error.to_string().contains(path.to_str().unwrap()));
+            assert!(std::error::Error::source(&close_error).is_some());
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ use brain_metadata::{
     DerivationUsage, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
     ExtractionQueueError, MemberCommit, MetadataDb, QualifiedName, SpaceAssertionTable,
     SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationOutcome,
-    SpaceWork, StatementWriteTransaction, TextReader, MAX_DERIVATIONS_PER_RECORD,
+    SpaceWork, StatementEmbedCandidate, StatementWriteTransaction, TextReader,
+    MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, HypeQuestion, HypeVector, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -1472,9 +1473,10 @@ fn queue_empty(ctx: &LaneCtx<'_>, kind: SpaceWork) -> Result<bool, OpError> {
                 .map_err(unavailable)
         }),
         SpaceWork::StatementVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
-            brain_metadata::statement_embed_queue_len(txn)
-                .map(|queued| queued == 0)
-                .map_err(unavailable)
+            let queued = brain_metadata::statement_embed_queue_len(txn).map_err(unavailable)?;
+            let pending =
+                StatementEmbedCandidate::has_pending_visibility(txn).map_err(unavailable)?;
+            Ok(queued == 0 && !pending)
         }),
         SpaceWork::MemoryVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::memory_embed_queue_len(txn)

@@ -432,14 +432,13 @@ pub struct SpaceStatementVectorsApplied {
 }
 
 impl SpaceStatementVectorsApplied {
-    pub fn publish_visible(
-        txn: WriteTransaction,
+    pub fn publish_visible_in_txn(
+        txn: &WriteTransaction,
         visible: impl IntoIterator<Item = (StatementId, u64)>,
     ) -> Result<(), SpaceEntityVectorsError> {
         for (id, token) in visible {
-            acknowledge_visibility(&txn, id, token)?;
+            acknowledge_visibility(txn, id, token)?;
         }
-        txn.commit()?;
         Ok(())
     }
 

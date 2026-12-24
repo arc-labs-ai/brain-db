@@ -302,8 +302,8 @@ pub struct RealWriterHandle {
     /// [`Self::submit`] commits or abandons that range after the redb
     /// transaction resolves. The checkpoint path reads the published
     /// frontier (via the shared handle) as `CHECKPOINT_END.durable_lsn`,
-    /// so a snapshot can promise only a contiguous prefix whose state is
-    /// durable in redb. Defaults to a fresh (zero) handle; the shard shares
+    /// so a snapshot can persist the redb state of a contiguous applied
+    /// prefix. Defaults to a fresh (zero) handle; the shard shares
     /// its own handle in via
     /// [`Self::with_redb_committed_watermark`].
     redb_committed_watermark: RedbCommittedWatermark,

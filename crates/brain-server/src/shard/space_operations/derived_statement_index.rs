@@ -169,12 +169,7 @@ impl PendingStatementVectors {
                         StatementVisibility::Deferred => unrankable,
                     };
                     if !visible.is_empty() && self.acknowledges_on_store {
-                        let published =
-                            ctx.records()
-                                .commit_usage(ctx.placement(), unavailable, |txn| {
-                                    SpaceStatementVectorsApplied::publish_visible(txn, visible)
-                                        .map_err(statement_vectors_error)
-                                });
+                        let published = publish_statement_visibility(ctx, visible);
                         if let Err(error) = published {
                             tracing::error!(wal_lsn = lsn.raw(), error = %error, "statement vector publication acknowledgement failed");
                             return apply_failed(request_id, lsn);
@@ -701,11 +696,20 @@ impl StatementVisibilityAck {
         if visible.is_empty() {
             return Ok(());
         }
-        ctx.records()
-            .commit_usage(ctx.placement(), unavailable, |txn| {
-                SpaceStatementVectorsApplied::publish_visible(txn, visible).map_err(unavailable)
-            })
+        publish_statement_visibility(ctx, visible)
     }
+}
+
+fn publish_statement_visibility(
+    ctx: &LaneCtx<'_>,
+    visible: Vec<(StatementId, u64)>,
+) -> Result<(), OpError> {
+    ctx.records()
+        .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+            SpaceStatementVectorsApplied::publish_visible_in_txn(&txn, visible)
+                .map_err(unavailable)?;
+            txn.commit_durable().map_err(unavailable)
+        })
 }
 
 /// Warms the generation's answered-question vectors from `read`'s snapshot.

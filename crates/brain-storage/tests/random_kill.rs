@@ -389,3 +389,58 @@ fn random_kill_recovery_smoke() {
 fn random_kill_recovery_1000_iterations() {
     run_seeded_sweep(FULL_ITERATIONS).unwrap();
 }
+
+/// Crash a sink with a generated durable checkpoint and volatile applied tail.
+#[test]
+fn checkpointed_state_and_log_replay_restore_the_acked_prefix_once() {
+    for iteration in 0..SMOKE_ITERATIONS {
+        let seed = BASE_SEED.wrapping_add(iteration.wrapping_mul(GOLDEN));
+        checkpointed_crash(seed).unwrap_or_else(|error| panic!("seed={seed:#018x}: {error}"));
+    }
+}
+
+fn checkpointed_crash(seed: u64) -> Result<(), String> {
+    let mut rng = seed;
+    let shard_uuid = shard_uuid_from_seed(seed);
+    let tmp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let arena_path = tmp.path().join("arena.bin");
+    let wal_dir = tmp.path().join("wal");
+    pre_create_arena(&arena_path, shard_uuid);
+    let lengths = write_records(&wal_dir, shard_uuid, &mut rng)?;
+
+    // Complete records before the torn suffix model the WAL-acknowledged
+    // prefix. Only the generated checkpoint survives on the sink side.
+    let acked = rng_next(&mut rng) % N_RECORDS;
+    let applied = rng_next(&mut rng) % (acked + 1);
+    let mut durable = Vec::new();
+    let mut volatile = Vec::new();
+    for lsn in 1..=applied {
+        volatile.push(lsn);
+        if rng_next(&mut rng) >> 62 == 0 {
+            durable.clone_from(&volatile);
+        }
+    }
+    let durable_lsn = durable.last().copied().unwrap_or(0);
+    let (complete, tail) = lengths.split_at(acked as usize);
+    let torn_bytes = rng_next(&mut rng) % tail[0] as u64;
+    let offset = WAL_SEGMENT_HEADER_LEN as u64 + complete.iter().sum::<usize>() as u64 + torn_bytes;
+    truncate_segment(&wal_dir.join("0000000000.wal"), offset)?;
+
+    let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+    sink.set_durable_lsn(durable_lsn);
+    let mut arena = ArenaFile::open(&arena_path, shard_uuid, 256).map_err(|e| e.to_string())?;
+    let (report, _) =
+        recover(&mut arena, &wal_dir, shard_uuid, &sink).map_err(|e| e.to_string())?;
+    let expected = (1..=acked).collect::<Vec<_>>();
+    durable.extend(sink.applied_everywhere().keys().copied());
+    if durable != expected
+        || report.records_replayed != acked - durable_lsn
+        || report.records_skipped != durable_lsn
+        || report.records_discarded != 0
+    {
+        return Err(format!(
+            "checkpoint={durable_lsn}, acked={acked}, recovered={durable:?}, report={report:?}"
+        ));
+    }
+    Ok(())
+}

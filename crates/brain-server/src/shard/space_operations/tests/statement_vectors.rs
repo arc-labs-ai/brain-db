@@ -1095,6 +1095,182 @@ fn a_stored_statement_vector_no_resident_set_can_hold_whose_acknowledgement_a_cr
 }
 
 #[test]
+fn a_cleared_statement_hint_never_hides_a_pending_settlement() {
+    use crate::shard::ShardSpawnConfig;
+    use brain_storage::arena::ArenaFile;
+    use brain_storage::recovery::MetadataSink;
+    use brain_storage::wal::payload::{CheckpointBeginPayload, CheckpointEndPayload, WalPayload};
+    use brain_storage::wal::{Wal, WalRecord};
+    use std::path::Path;
+    use std::rc::Rc;
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let fixture = Fixture::with_statement_vector_assertions();
+    let image = tempfile::tempdir().unwrap();
+    let image_root = image.path().to_path_buf();
+    let identity = fixture.first;
+    let namespace = fixture.namespace;
+    let paths = ShardPaths::at(fixture.stores.catalog().shard_root());
+    let shard = [1; 16];
+    std::fs::write(paths.shard_uuid(), shard).unwrap();
+    run_on_shard(move || async move {
+        let (sink, incoming) = channel_wal_sink();
+        let owner = crashing_before_statement_visibility_ack(&fixture, sink);
+        let wal = Rc::new(Wal::create(paths.wal_dir(), shard).await.unwrap());
+        let (forward, drain) = flume::bounded(1);
+        let relay = glommio::spawn_local({
+            let wal = wal.clone();
+            async move {
+                while let Ok(message) = incoming.recv_async().await {
+                    let [record] = message.records.as_slice() else {
+                        panic!("fixture delivers one record at a time");
+                    };
+                    wal.append(record.clone()).await.unwrap();
+                    if forward.send_async(message).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 1).await;
+        let target = derivation::target(&fixture, identity);
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new([0.0; brain_core::VECTOR_DIM]),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        assert_eq!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .len(),
+            2
+        );
+        assert!(statement_hint(&fixture));
+
+        let shared = fixture.stores.shared();
+        let begin = CheckpointBeginPayload {
+            checkpoint_id: 1,
+            started_at_unix_nanos: 20,
+        };
+        let begin_lsn = wal
+            .append(WalRecord::from_typed(
+                Lsn::ZERO,
+                0,
+                20,
+                0,
+                &WalPayload::CheckpointBegin(begin),
+            ))
+            .await
+            .unwrap();
+        shared.note_checkpoint_begin(1, 20);
+        let durable_lsn = owner.watermark.load();
+        assert_eq!(durable_lsn, seeded.next_lsn);
+        assert_eq!(begin_lsn.raw(), durable_lsn + 1);
+        let arena = ArenaFile::open(paths.arena(), shard, 128).unwrap();
+        arena.msync_all().unwrap();
+        shared.checkpoint_durability().persist().unwrap();
+        let end = CheckpointEndPayload {
+            checkpoint_id: 1,
+            durable_lsn,
+            arena_capacity: arena.capacity_slots(),
+        };
+        let end_lsn = wal
+            .append(WalRecord::from_typed(
+                Lsn::ZERO,
+                0,
+                21,
+                0,
+                &WalPayload::CheckpointEnd(end),
+            ))
+            .await
+            .unwrap();
+        shared
+            .record_checkpoint_end(end_lsn.raw(), 21, &end)
+            .unwrap();
+
+        assert!(owner
+            .clone()
+            .statement_embed_load(target, NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(derivation::awaiting_visibility(&fixture, &owner)
+            .await
+            .is_empty());
+        assert!(!statement_hint(&fixture));
+        assert_eq!(MetadataSink::durable_lsn(shared.as_ref()), durable_lsn);
+        assert_eq!(wal.next_lsn(), end_lsn.raw() + 1);
+        copy_tree(fixture._root.path(), &image_root);
+        owner.close().await;
+        let _ = relay.cancel().await;
+        Rc::try_unwrap(wal)
+            .unwrap_or_else(|_| panic!("the WAL relay must release its handle"))
+            .shutdown()
+            .await
+            .unwrap();
+    });
+
+    let paths = ShardPaths::at(image.path().join("0"));
+    let key_config = crate::config::KeystoreConfig {
+        dir: Some(image.path().join("keys")),
+        replica_dir: Some(image.path().join("replica")),
+        signing_seed: None,
+    };
+    let keys = Arc::new(crate::shard::keys::open(&key_config, image.path(), None).unwrap());
+    let config = ShardSpawnConfig::new(image.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_key_sources(keys.clone())
+        .with_generation_custody(Some(keys));
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
+    drop(handle);
+    joiner.join().unwrap();
+
+    let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+    let stores = NamespaceStores::try_new(shared, paths.root()).unwrap();
+    let control = stores.get(namespace).unwrap();
+    let hint = work_pending_get(&control.read_txn().unwrap(), identity.space())
+        .unwrap()
+        .is_some_and(|hint| hint.is_pending(SpaceWork::StatementVectors));
+    let namespace_paths = stores.catalog().lookup(namespace).unwrap();
+    let records = SpaceGenerationPaths::new(paths.root(), &namespace_paths, identity).unwrap();
+    let db = MetadataDb::open(records.records()).unwrap();
+    let pending =
+        brain_metadata::StatementEmbedCandidate::has_pending_visibility(&db.read_txn().unwrap())
+            .unwrap();
+    assert!(
+        !pending || hint,
+        "the cleared hint concealed a pending token after boot"
+    );
+}
+
+#[test]
 fn after_a_restart_a_vector_no_resident_set_can_hold_settles_while_the_set_warms_and_a_holdable_one_waits(
 ) {
     let fixture = Fixture::with_statement_vector_assertions();
@@ -1117,7 +1293,13 @@ fn after_a_restart_a_vector_no_resident_set_can_hold_settles_while_the_set_warms
             statements.begin_warm(NonZeroUsize::new(16).unwrap(), width, 2),
             StatementWarmStep::Continue
         );
-        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert!(owner
+            .clone()
+            .statement_embed_load(target, NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(statement_hint(&fixture));
         assert_eq!(
             derivation::awaiting_visibility(&fixture, &owner).await,
             vec![seeded],

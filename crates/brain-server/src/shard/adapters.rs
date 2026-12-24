@@ -425,7 +425,7 @@ fn list_retention_segments(
 }
 
 // ---------------------------------------------------------------------------
-// SnapshotSource — orchestrate write_checkpoint → arena msync → copy.
+// SnapshotSource — checkpoint the arena and generation stores, then copy.
 // ---------------------------------------------------------------------------
 
 /// Backs `SnapshotWorker` against the per-shard arena + WAL + metadata.
@@ -443,16 +443,15 @@ fn list_retention_segments(
 /// ```
 ///
 /// `take_snapshot` runs the procedure (CHECKPOINT_BEGIN →
-/// msync arena → CHECKPOINT_END), copies the on-disk arena + metadata
+/// msync arena → persist generation stores → CHECKPOINT_END), copies the on-disk arena + metadata
 /// files, then asks the per-shard `SharedHnsw` to write its snapshot
 /// triple (`hnsw.graph` / `hnsw.data` / `hnsw.brain` per SD-4.5-1)
 /// into the same directory. Taking the snapshot advances the shard's durable
 /// point so retention can retire the bytes covered by that bound.
 ///
-/// The checkpoint's `durable_lsn` is covered by the bundled `metadata.redb`:
-/// every record at or below it reached a successful redb commit, and that
-/// commit is in the copied redb file. Recovery replays the bundled WAL from
-/// `durable_lsn` forward. `arena.bin` is a derived at-rest image, never the
+/// The shard's `durable_lsn` covers redb commits through the sampled applied
+/// watermark that the checkpoint has made durable. Recovery replays the WAL
+/// above `durable_lsn`. `arena.bin` is a derived at-rest image, never the
 /// sole home of anything recovery needs. A live memory's embedding is
 /// committed to sealed frames on the ENCODE ack path, arena slot
 /// contents are materialised only by WAL replay, and every HNSW rebuild — at
@@ -461,9 +460,8 @@ fn list_retention_segments(
 /// that every arena write made on the shard reactor before the checkpoint — the
 /// allocator's pending-write flags and the slot contents materialised by a
 /// previous replay — is on stable storage. Arena writes run only on the shard
-/// reactor, and the checkpoint sequence holds the reactor from the msync
-/// through the `durable_lsn` sample without awaiting, so the bytes msynced
-/// cover every write the sampled `durable_lsn` admits.
+/// reactor, and the checkpoint samples the applied watermark immediately
+/// after the msync, before awaiting generation persistence.
 pub struct ShardSnapshotSource {
     shard_uuid: [u8; 16],
     snapshots_root: PathBuf,
@@ -487,19 +485,16 @@ pub struct ShardSnapshotSource {
     derived: crate::shard::rebuild::DerivedIndexes,
     next_checkpoint_id: RefCell<u64>,
     snapshot_id_persist: Rc<glommio::sync::Semaphore>,
-    /// The per-shard writer's redb-committed-LSN watermark. The
-    /// checkpoint's `durable_lsn` must be this value (clamped to the
-    /// WAL-durable tail at CHECKPOINT_BEGIN), NOT the WAL-appended tail:
-    /// the WAL tail advances at enqueue time, before the writer's redb
-    /// commit, so stamping it would let recovery skip a WAL-durable
-    /// record whose redb commit had not run at power loss.
+    /// The applied redb prefix. A checkpoint makes this sampled prefix
+    /// durable, clamped to the WAL tail sampled at CHECKPOINT_BEGIN.
     redb_committed_watermark: RedbCommittedWatermark,
-    /// The log's appended-byte count when the last completed checkpoint
-    /// began: a restart replays what was appended after it.
+    /// Log bytes appended before the last checkpoint BEGIN used for byte
+    /// accounting. A restart may replay bytes appended after it.
     checkpoint_began_at_appended: Cell<u64>,
-    /// Log bytes boot replayed, which a restart replays again until this
-    /// process completes a checkpoint.
-    boot_replay_bytes: Cell<u64>,
+    /// Replay bytes before the accounting baseline. At boot this is the
+    /// startup replay estimate. After a checkpoint it is the unapplied gap
+    /// before CHECKPOINT_BEGIN.
+    checkpoint_carry_bytes: Cell<u64>,
 }
 
 // Allocated ids survive snapshot deletion and restore; losing this marker leaves
@@ -558,7 +553,7 @@ impl ShardSnapshotSource {
             snapshot_id_persist: Rc::new(glommio::sync::Semaphore::new(1)),
             redb_committed_watermark,
             checkpoint_began_at_appended: Cell::new(0),
-            boot_replay_bytes: Cell::new(0),
+            checkpoint_carry_bytes: Cell::new(0),
         }
     }
 
@@ -566,7 +561,7 @@ impl ShardSnapshotSource {
     /// replay, until this process completes a checkpoint.
     #[must_use]
     pub fn with_boot_replay_bytes(self, bytes: u64) -> Self {
-        self.boot_replay_bytes.set(bytes);
+        self.checkpoint_carry_bytes.set(bytes);
         self
     }
 
@@ -780,18 +775,10 @@ impl SnapshotSource for ShardSnapshotSource {
             let ckpt_id = self.next_ckpt_id().await?;
             let started = now_unix_nanos();
 
-            // 1-3. Inline the checkpoint sequence so the
-            //      arena borrow only lives across the sync msync_all
-            //      step — never across a `.await`. The wal RefCell is
-            //      borrowed immutably across the wal.append awaits; the
-            //      single-threaded executor + interior-mutability of
-            //      `Wal` keeps that sound (other tasks may take their
-            //      own immutable borrows; `borrow_mut` only happens at
-            //      shutdown after the scheduler has drained).
-
-            // Step 1: CHECKPOINT_BEGIN.
+            // CHECKPOINT_BEGIN.
             let target_lsn_hint: u64;
             let began_at_appended: u64;
+            let before_begin_lsn: u64;
             {
                 let wal_guard = self.wal.borrow();
                 let wal = match wal_guard.as_ref() {
@@ -808,14 +795,14 @@ impl SnapshotSource for ShardSnapshotSource {
                 });
                 let record = WalRecord::from_typed(Lsn(0), 0, started, 0, &payload);
                 began_at_appended = wal.appended_bytes();
+                before_begin_lsn = wal.next_lsn().saturating_sub(1);
                 wal.append(record)
                     .await
                     .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint begin: {e}")))?;
                 target_lsn_hint = wal.next_lsn().saturating_sub(1);
             }
-            self.metadata.note_checkpoint_begin(ckpt_id, started);
 
-            // Step 3: msync arena (sync). Short mutex-style borrow.
+            // Sync arena writes before sampling the applied watermark.
             let arena_capacity_at_checkpoint = {
                 let arena = self.arena.borrow();
                 arena
@@ -824,21 +811,24 @@ impl SnapshotSource for ShardSnapshotSource {
                 arena.capacity_slots()
             };
 
-            // The checkpoint's durable_lsn is the redb-committed
-            // watermark, NOT the WAL-appended tail (`target_lsn_hint`).
-            // The watermark only advances after `wtxn.commit()`, so
-            // every record at or below it is durable in metadata; a
-            // record that is WAL-durable but whose redb commit had not
-            // yet run sits strictly above it and is therefore replayed
-            // (not skipped) on recovery. Clamp to `target_lsn_hint` so
-            // the checkpoint never claims a durable_lsn past the WAL
-            // tail bundled with this snapshot — the watermark is always
-            // <= the true WAL tail, but a concurrent commit could push
-            // it past the tail we sampled at CHECKPOINT_BEGIN, and
-            // `min` keeps the checkpoint consistent with the copied WAL.
-            let checkpoint_durable_lsn = self.redb_committed_watermark.load().min(target_lsn_hint);
+            // Persist the sampled applied prefix. Commits racing the offload
+            // may also reach disk, and replay recognizes their receipts.
+            let applied_through = self.redb_committed_watermark.load();
+            let checkpoint = self.metadata.checkpoint_durability().clone();
+            let wal_dir = self.wal_dir.clone();
+            let shard_uuid = self.shard_uuid;
+            let (checkpoint_durable_lsn, carry_bytes) = brain_blocking::spawn(move || {
+                checkpoint
+                    .persist()
+                    .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
+                let durable_lsn = applied_through.min(target_lsn_hint);
+                let carry_bytes =
+                    log_gap_bytes(&wal_dir, shard_uuid, durable_lsn, before_begin_lsn);
+                Ok::<_, SnapshotSourceError>((durable_lsn, carry_bytes))
+            })
+            .await?;
 
-            // Step 6: CHECKPOINT_END.
+            // CHECKPOINT_END.
             let end_payload = CheckpointEndPayload {
                 checkpoint_id: ckpt_id,
                 durable_lsn: checkpoint_durable_lsn,
@@ -872,11 +862,16 @@ impl SnapshotSource for ShardSnapshotSource {
             // durable in metadata before the durable point it promises is
             // reported, so WAL retention retires a segment only once every
             // record in it is recoverable without the log.
+            self.metadata.note_checkpoint_begin(ckpt_id, started);
             self.metadata
                 .record_checkpoint_end(end_lsn, completed_at, &end_payload)
                 .map_err(|e| SnapshotSourceError::Failed(format!("record checkpoint end: {e}")))?;
-            self.checkpoint_began_at_appended.set(began_at_appended);
-            self.boot_replay_bytes.set(0);
+            // Keep the previous bound if the pre-BEGIN suffix could not be
+            // read, for example after a concurrent checkpoint retired it.
+            if let Some(bytes) = carry_bytes {
+                self.checkpoint_began_at_appended.set(began_at_appended);
+                self.checkpoint_carry_bytes.set(bytes);
+            }
 
             // The bundle is built under a staging name and takes its final name
             // only after all files and the manifest are durable. A failed or
@@ -1126,7 +1121,7 @@ impl SnapshotSource for ShardSnapshotSource {
             .map_or(0, brain_storage::wal::Wal::appended_bytes);
         WalProgress {
             appended_bytes,
-            since_checkpoint_bytes: self.boot_replay_bytes.get().saturating_add(
+            since_checkpoint_bytes: self.checkpoint_carry_bytes.get().saturating_add(
                 appended_bytes.saturating_sub(self.checkpoint_began_at_appended.get()),
             ),
         }
@@ -1144,10 +1139,9 @@ impl SnapshotSource for ShardSnapshotSource {
 /// One log serves every namespace a shard owns, so a segment may be retired
 /// only once every record in it is reproducible from the data directory alone.
 /// Running the snapshot is what makes that true: it brackets the arena msync in
-/// CHECKPOINT_BEGIN / CHECKPOINT_END and lays down a verifiable bundle. The LSN
-/// reported back is the shard's redb-committed frontier — the highest WAL record
-/// whose state a restart finds in metadata without replay — so retention never
-/// retires a segment holding a record redb has not committed.
+/// CHECKPOINT_BEGIN / CHECKPOINT_END and lays down a verifiable bundle. The
+/// reported LSN is the applied prefix sampled before the checkpoint began.
+/// A successful checkpoint makes at least that prefix recoverable without WAL.
 pub struct ShardCheckpointBarrier {
     snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
@@ -1156,11 +1150,12 @@ pub struct ShardCheckpointBarrier {
 impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
     fn checkpoint(&self) -> WalCheckpointFuture<'_> {
         Box::pin(async move {
+            let applied = self.redb_committed_watermark.load();
             self.snapshot
                 .take_snapshot()
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(self.redb_committed_watermark.load())
+            Ok(applied)
         })
     }
 }
@@ -1183,6 +1178,23 @@ pub fn install_wal_checkpoint_barrier(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Count the WAL above the checkpoint watermark that predates BEGIN.
+fn log_gap_bytes(dir: &Path, shard_uuid: [u8; 16], durable: u64, before_begin: u64) -> Option<u64> {
+    if durable >= before_begin {
+        return Some(0);
+    }
+    let mut records = WalReader::iter_from(dir, shard_uuid, durable + 1).ok()?;
+    let mut bytes = 0u64;
+    for expected in durable + 1..=before_begin {
+        let record = records.next()?.ok()?;
+        if record.lsn.raw() != expected {
+            return None;
+        }
+        bytes = bytes.saturating_add(record.encoded_len() as u64);
+    }
+    Some(bytes)
+}
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
