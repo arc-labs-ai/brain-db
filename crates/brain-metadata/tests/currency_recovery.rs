@@ -1074,3 +1074,56 @@ fn an_unreplayable_phase_body_kind_is_refused_not_skipped() {
         "a refused record must not advance next_lsn past itself"
     );
 }
+
+#[test]
+fn replayed_void_settles_the_contest_like_live_void() {
+    let subject = EntityId::new();
+    let ids = (StatementId::new(), StatementId::new());
+    let (_live_dir, live) = open_db();
+    let (_replay_dir, replay) = open_db();
+    let contest = seed_contest(&live, subject, ids);
+    seed_contest(&replay, subject, ids);
+
+    let txn = live.statement_write_txn().unwrap();
+    assert_eq!(
+        void_statement(&txn, scope(), contest.denied, Some(T0), &[], T_OP).unwrap(),
+        VoidOutcome::Voided {
+            reverted_valid_to_count: 0,
+        }
+    );
+    txn.commit().unwrap();
+
+    let body = encode_statement_void(&StatementVoidBody {
+        namespace_id: scope().namespace_id,
+        space_id: SPACE,
+        id: contest.denied.to_bytes(),
+        caused_end_unix_nanos: Some(T0),
+        displaced: Vec::new(),
+        at_unix_nanos: T_OP,
+    });
+    replay
+        .apply(9, T_OP, &phase_body(WalRecordKind::StatementVoid, body))
+        .unwrap();
+
+    for (mode, db) in [("replay", replay.db()), ("live", live.db())] {
+        let survivor = row(db, contest.affirmed);
+        assert_eq!(currency(&survivor), Currency::Current, "{mode} survivor");
+        assert!(survivor.is_current(), "{mode} current bit");
+        assert_eq!(
+            currency(&row(db, contest.denied)),
+            Currency::Voided,
+            "{mode} target"
+        );
+        let audit = contest_row(db, subject, contest.predicate).unwrap();
+        assert_eq!(
+            audit.outcome,
+            contradiction_outcome::RESOLVED,
+            "{mode} contest"
+        );
+        assert_eq!(
+            audit.resolved_at_unix_nanos,
+            Some(T_OP),
+            "{mode} resolution time"
+        );
+    }
+}

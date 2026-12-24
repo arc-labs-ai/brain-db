@@ -714,3 +714,75 @@ fn retract_needs_resolve_and_then_reports_a_grace_deadline() {
         other => panic!("expected StatementRetract, got {other:?}"),
     }
 }
+
+#[test]
+fn applying_a_void_to_a_contested_claim_restores_the_survivor() {
+    use brain_core::{
+        Currency, EvidenceEntry, EvidenceRef, Polarity, PredicateId, SourceGroup, Statement,
+        SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::statement::resolve::currency_from_byte;
+    use brain_ops::apply::statement::apply_void_statement;
+    use brain_ops::write::{Phase, PhaseAck, Write, WriteId};
+
+    let fix = fixture();
+    let subject = fix.seed_entity("ada");
+    let survivor = fix.create_claim(2, subject, PREDICATE, StatementKind::Fact, "berlin", T0, 0);
+    let predicate = PredicateId(read_row(&fix.records, survivor).predicate_id);
+    let target = StatementId::new();
+    let mut denied = Statement::new_root(
+        target,
+        StatementKind::Fact,
+        SubjectRef::Entity(EntityId::from_bytes(subject)),
+        predicate,
+        StatementObject::Value(StatementValue::Text("berlin".into())),
+        Polarity::Denied,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            fix.evidence,
+            SourceGroup::from_group_id(1),
+            0.9,
+            T0,
+            ExtractorId::default(),
+        )]),
+        ExtractorId::default(),
+        T0,
+        1,
+    );
+    denied.valid_from_unix_nanos = Some(T0);
+    let txn = brain_metadata::StatementWriteTransaction::begin(&fix.records, None).unwrap();
+    brain_metadata::statement_create(&txn, fix.scope(), SessionId::NONE, &denied, T0).unwrap();
+    txn.commit().unwrap();
+    for id in [survivor, target.to_bytes()] {
+        assert_eq!(
+            currency_from_byte(read_row(&fix.records, id).currency),
+            Some(Currency::Contested)
+        );
+    }
+
+    let phase = Phase::VoidStatement {
+        id: target,
+        at_unix_nanos: brain_ops::clock::now_unix_nanos(),
+    };
+    let write = Write::single(WriteId::new(), fix.identity.space(), phase)
+        .with_namespace(fix.published.namespace());
+    let txn = brain_metadata::StatementWriteTransaction::begin(&fix.records, None).unwrap();
+    assert!(matches!(
+        apply_void_statement(&txn, &write.phases[0], &write).unwrap(),
+        PhaseAck::StatementVoided { id, reverted_valid_to_count: 0, .. } if id == target
+    ));
+    txn.commit().unwrap();
+
+    let survivor = read_row(&fix.records, survivor);
+    assert_eq!(
+        currency_from_byte(survivor.currency),
+        Some(Currency::Current)
+    );
+    assert!(survivor.is_current());
+    assert_eq!(
+        currency_from_byte(read_row(&fix.records, target.to_bytes()).currency),
+        Some(Currency::Voided)
+    );
+}
