@@ -1057,6 +1057,31 @@ mod major_types {
     }
 
     #[test]
+    fn a_memory_list_entity_given_as_an_array_of_integers_is_refused() {
+        let opcode = Opcode::MemoryListReq;
+        let fixture = include_bytes!("conformance/corpus/req_memory_list.bin");
+        let (_, payload) =
+            RequestEnvelope::decode_prefix(fixture).expect("corpus request envelope");
+        let body = RequestBody::decode(opcode, payload).expect("MEMORY_LIST corpus body");
+        let id: [u8; 16] = std::array::from_fn(|index| index as u8 + 1);
+
+        let array = Value::Array(id.into_iter().map(|byte| uint(u64::from(byte))).collect());
+        assert_malformed(
+            RequestBody::decode(opcode, &with_field(&body, "entity", array)),
+            "MEMORY_LIST entity as 16 integers",
+        );
+
+        let sent = with_field(&body, "entity", Value::Bytes(id.to_vec()));
+        let decoded =
+            RequestBody::decode(opcode, &sent).expect("MEMORY_LIST with a byte-string ID");
+        let RequestBody::MemoryList(request) = &decoded else {
+            panic!("expected MEMORY_LIST, got {decoded:?}");
+        };
+        assert_eq!(request.entity, Some(id));
+        assert_eq!(decoded.encode(), sent);
+    }
+
+    #[test]
     fn a_request_id_in_txn_admin_procedural_and_subscribe_bodies_refuses_an_array_of_integers() {
         use brain_protocol::ops::admin::{AdminApproveMergeRequest, AdminRejectMergeRequest};
         use brain_protocol::ops::procedural::MaterializeProceduralRequest;
