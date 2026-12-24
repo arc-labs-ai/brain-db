@@ -4,21 +4,24 @@
 
 #![cfg(target_os = "linux")]
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, RecallRequest, RequestBody, SpaceCreateRequest,
+    EncodeRequest, LlmCredentialGetRequest, RecallRequest, RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_server::shard::snapshot_manifest::{SnapshotManifest, MANIFEST_FILE};
 use brain_storage::layout::{
-    ARENA_FILE, KEYSTORE_DIR, METADATA_DB_FILE, SHARD_UUID_FILE, SNAPSHOTS_DIR,
+    captured_as, CapturedAs, ARENA_FILE, KEYSTORE_DIR, LLM_CREDENTIALS_DB_FILE, METADATA_DB_FILE,
+    RECEIPTS_DB_FILE, SHARD_UUID_FILE, SNAPSHOTS_DIR, SPACE_RECORDS_FILE,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -193,6 +196,153 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => r.memory_id,
         other => panic!("encode must succeed: opcode={opcode} body={other:?}"),
     }
+}
+
+#[tokio::test]
+async fn every_durable_file_of_a_shard_is_captured_safely_or_excluded_with_a_reason() {
+    // redb 5.0.1, src/tree_store/page_store/header.rs, MAGICNUMBER.
+    const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
+
+    let dir = TempDir::new().unwrap();
+    let checkpoint = Arc::new(brain_metadata::CheckpointDurability::default());
+    let server = support_harness::start_with_configured_provider(
+        dir.path(),
+        support_harness::stub_dispatcher(),
+        support_harness::ProviderKey {
+            namespace: "test",
+            provider: "openai",
+            base_url: "https://llm-stub.invalid/v1",
+            model: "fixture",
+            api_key: "fixture-provider-key",
+        },
+        |config| config.with_checkpoint_registry(checkpoint.clone()),
+    )
+    .await;
+    let mut client = connect_space(&server, server.default_space).await;
+    let (_, body) = round_trip(
+        &mut client,
+        1,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+            extraction: brain_protocol::ExtractionMode::Disabled,
+        }),
+    )
+    .await;
+    assert!(matches!(body, ResponseBody::SpaceCreate(reply) if reply.created));
+
+    let (_, body) = round_trip(
+        &mut client,
+        3,
+        RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None }),
+    )
+    .await;
+    assert!(
+        matches!(body, ResponseBody::LlmCredentialGet(ref reply) if reply.credential.is_some()),
+        "{body:?}"
+    );
+
+    encode(
+        &mut client,
+        5,
+        "A memory written before the receipted operation.",
+    )
+    .await;
+    let request = RequestBody::Encode(EncodeRequest {
+        text: "A receipted memory survives in the shard bundle.".into(),
+        session_id: 0,
+        txn_id: None,
+        source_context: None,
+        act_as: None,
+        wait: brain_protocol::WaitMode::Ack,
+        allow_duplicates: false,
+    });
+    let key = *uuid::Uuid::now_v7().as_bytes();
+    for (stream, replayed) in [(7, false), (9, true)] {
+        send_frame(
+            &mut client,
+            Frame::new(
+                request.opcode().as_u16(),
+                FLAG_EOS,
+                stream,
+                support_harness::operation_payload(&request, Some(key)),
+            ),
+        )
+        .await;
+        let response = read_one_frame(&mut client).await;
+        assert_eq!(response.header.opcode_u16(), Opcode::EncodeResp.as_u16());
+        let (envelope, _) =
+            brain_protocol::envelope::ResponseEnvelope::decode_prefix(&response.payload).unwrap();
+        assert_eq!(envelope.receipt.replayed, replayed);
+    }
+
+    let root = shard_root(dir.path());
+    let mut pending = vec![root.clone()];
+    let mut stores = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(&root).unwrap();
+            let policy = captured_as(relative)
+                .unwrap_or_else(|| panic!("unclassified shard file {}", relative.display()));
+            let mut magic = [0; REDB_MAGIC.len()];
+            let mut file = std::fs::File::open(&path).unwrap();
+            match file.read_exact(&mut magic) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => continue,
+                Err(error) => panic!("read {}: {error}", relative.display()),
+            }
+            if magic.as_slice() == REDB_MAGIC {
+                match policy {
+                    CapturedAs::InPlaceStore => {
+                        assert!(
+                            checkpoint.is_on_capture_list(&path),
+                            "{}",
+                            relative.display()
+                        );
+                        stores.push(relative.to_owned());
+                    }
+                    CapturedAs::Excluded(reason) => assert!(!reason.is_empty()),
+                    _ => panic!("redb file {} classified as {policy:?}", relative.display()),
+                }
+            }
+        }
+    }
+    for name in [
+        METADATA_DB_FILE,
+        SPACE_RECORDS_FILE,
+        LLM_CREDENTIALS_DB_FILE,
+        RECEIPTS_DB_FILE,
+    ] {
+        assert!(
+            stores.iter().any(|path| path.ends_with(name)),
+            "missing {name}"
+        );
+    }
+    assert!(stores
+        .iter()
+        .any(|path| path == Path::new(METADATA_DB_FILE)));
+    assert!(stores.iter().any(|path| {
+        path.starts_with(brain_storage::layout::NS_DIR) && path.ends_with(METADATA_DB_FILE)
+    }));
+    assert!(stores
+        .iter()
+        .any(|path| path == Path::new(RECEIPTS_DB_FILE)));
+    let backup = take_backup(&server, dir.path()).await;
+    for relative in stores {
+        assert!(
+            backup.join(&relative).is_file(),
+            "backup omitted {}",
+            relative.display()
+        );
+    }
+    drop(client);
+    server.stop().await;
 }
 
 // ---------------------------------------------------------------------------

@@ -299,12 +299,14 @@ impl MetadataDb {
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != 0 {
             return Err(SpaceRecordsError::InvalidNewFile);
         }
-        let db = Database::builder()
-            .set_cache_size(cache_bytes.get())
-            .create_with_backend(redb::backends::FileBackend::new(file))
+        let checkpoint: Arc<CheckpointDurability> = Arc::default();
+        let mut builder = Database::builder();
+        builder.set_cache_size(cache_bytes.get());
+        let db = checkpoint
+            .open_store_file(file, &builder, true, std::convert::identity)
             .map_err(engine_error)?;
         initialize_space_schema(&db, &owner, &schema)?;
-        Ok(Self::from_opened(db, paths.staged_records(), 0))
+        Ok(Self::from_opened(db, paths.staged_records(), 0, checkpoint))
     }
 }
 
@@ -553,18 +555,19 @@ impl PublishedSpaceRecords {
         self
     }
 
-    fn configure_store(&self, db: MetadataDb) -> Result<MetadataDb, SpaceRecordsError> {
+    fn configure_store(&self, db: MetadataDb) -> MetadataDb {
         let db = db
             .with_forget_grace(self.forget_grace)
             .with_history_retention(self.history_retention);
-        let db = match &self.checkpoint_durability {
-            Some(checkpoint) => db.with_checkpoint_durability(checkpoint, &self.diagnostic_path)?,
-            None => db,
+        let db = if self.checkpoint_durability.is_some() {
+            db.with_deferred_commits(&self.diagnostic_path)
+        } else {
+            db
         };
-        Ok(match &self.statement_maintainers {
+        match &self.statement_maintainers {
             Some(maintainers) => db.with_statement_maintainers(maintainers.clone()),
             None => db,
-        })
+        }
     }
 
     /// Caller retains the matching resident lifecycle and counted use. The
@@ -722,14 +725,17 @@ impl PublishedSpaceRecords {
     ) -> Result<(MetadataDb, Self), SpaceRecordsError> {
         let durable_lsn = self.probe_clean(cache_bytes)?;
         let descriptor_path = self.generation.records_path();
-        let db = Database::builder()
+        let checkpoint = self.checkpoint_durability.clone().unwrap_or_default();
+        let mut builder = Database::builder();
+        builder
             .set_cache_size(cache_bytes.get())
-            .set_repair_callback(|repair| repair.abort())
-            .open(&descriptor_path)
+            .set_repair_callback(|repair| repair.abort());
+        let db = checkpoint
+            .open_store(&descriptor_path, &builder, false, std::convert::identity)
             .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
-        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.configure_store(db)?, self))
+        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn, checkpoint);
+        Ok((self.configure_store(db), self))
     }
 
     /// Check the attested records without opening a writable engine.
@@ -749,7 +755,7 @@ impl PublishedSpaceRecords {
         self,
         cache_bytes: NonZeroUsize,
     ) -> Result<(MetadataDb, Self), SpaceRecordsError> {
-        self.open_for_replay_with_repair(cache_bytes)
+        self.open_for_replay_with_repair(cache_bytes, Arc::default)
             .map(|(db, pin, _)| (db, pin))
     }
 
@@ -757,19 +763,26 @@ impl PublishedSpaceRecords {
     pub fn open_for_replay_with_repair(
         self,
         cache_bytes: NonZeroUsize,
+        shard_checkpoint: impl FnOnce() -> Arc<CheckpointDurability>,
     ) -> Result<(MetadataDb, Self, bool), SpaceRecordsError> {
+        let checkpoint = self
+            .checkpoint_durability
+            .clone()
+            .unwrap_or_else(shard_checkpoint);
         let repaired = std::rc::Rc::new(std::cell::Cell::new(false));
         let observed = std::rc::Rc::clone(&repaired);
         let descriptor_path = self.generation.records_path();
-        let db = Database::builder()
+        let mut builder = Database::builder();
+        builder
             .set_cache_size(cache_bytes.get())
-            .set_repair_callback(move |_| observed.set(true))
-            .open(&descriptor_path)
+            .set_repair_callback(move |_| observed.set(true));
+        let db = checkpoint
+            .open_store(&descriptor_path, &builder, false, std::convert::identity)
             .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
-        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.configure_store(db)?, self, repaired.get()))
+        let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn, checkpoint);
+        Ok((self.configure_store(db), self, repaired.get()))
     }
 }
 
@@ -977,7 +990,12 @@ impl AttestedStageRepair {
         builder.set_cache_size(cache_bytes.get());
         // This is the sole permitted existing-only repairing open. There is no
         // creating API or fallback and no writable handle leaves this method.
-        let result = match builder.open(self.stage.pin.records_path()) {
+        let result = match CheckpointDurability::default().open_store(
+            &self.stage.pin.records_path(),
+            &builder,
+            false,
+            std::convert::identity,
+        ) {
             Ok(db) => {
                 let result = (|| {
                     let txn = db.begin_read()?;
@@ -1182,7 +1200,9 @@ mod space_encode_commit {
         assert_retention(&db, retention);
         drop(db);
 
-        let (db, pin, _) = pin.open_for_replay_with_repair(CACHE).unwrap();
+        let (db, pin, _) = pin
+            .open_for_replay_with_repair(CACHE, Arc::default)
+            .unwrap();
         assert_retention(&db, retention);
         drop(db);
 

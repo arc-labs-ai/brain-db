@@ -410,6 +410,7 @@ mod tests {
             &dir.path().join("receipts.redb"),
             NonZeroU64::new(16).unwrap(),
             NonZeroU64::new(60).unwrap(),
+            &brain_metadata::CheckpointDurability::default(),
         )
         .expect("open receipt store");
         Rc::new(OperationReceipts::new(Arc::new(store)))

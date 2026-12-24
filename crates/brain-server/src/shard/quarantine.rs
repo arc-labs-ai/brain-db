@@ -13,15 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use brain_core::NamespaceId;
 use brain_metadata::MetadataDbError;
 use brain_planner::executor::context::StoreGate;
+use brain_storage::layout::{CUSTODY_HOLD_FILE, CUSTODY_HOLD_STAGING_FILE};
 use brain_storage::wal::{DecodeOutcome, WalRecord};
 use brain_storage::{NamespaceCatalog, NamespacePaths, NamespaceUuid};
 use parking_lot::{Mutex, RwLock};
 use tracing::{info, warn};
 
 use super::keys::{KeystoreKeySources, NamespaceKeystoreError};
-
-pub const HOLD_FILE: &str = "custody-hold.wal";
-const HOLD_STAGING: &str = "custody-hold.wal.staging";
 
 #[derive(Debug, thiserror::Error)]
 pub enum QuarantineError {
@@ -47,7 +45,7 @@ pub struct HeldRecords;
 
 impl HeldRecords {
     pub fn path(namespace: &NamespacePaths) -> PathBuf {
-        namespace.root().join(HOLD_FILE)
+        namespace.root().join(CUSTODY_HOLD_FILE)
     }
 
     pub fn exists(namespace: &NamespacePaths) -> Result<bool, QuarantineError> {
@@ -150,7 +148,7 @@ fn sync_directory(path: &Path) -> Result<(), QuarantineError> {
 }
 
 fn write_hold(namespace: &NamespacePaths, bytes: &[u8]) -> Result<(), QuarantineError> {
-    let staging = namespace.root().join(HOLD_STAGING);
+    let staging = namespace.root().join(CUSTODY_HOLD_STAGING_FILE);
     let path = HeldRecords::path(namespace);
     let mut file = fs::File::create(&staging).map_err(|source| hold_io(&staging, source))?;
     file.write_all(bytes)

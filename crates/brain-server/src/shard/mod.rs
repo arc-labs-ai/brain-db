@@ -768,6 +768,7 @@ impl PublicationCache {
 /// Validated settings and shared dependencies for shard startup.
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
+    checkpoint: Option<Arc<brain_metadata::CheckpointDurability>>,
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
@@ -1346,6 +1347,15 @@ impl ShardSpawnConfig {
     }
 
     #[must_use]
+    pub fn with_checkpoint_registry(
+        mut self,
+        checkpoint: Arc<brain_metadata::CheckpointDurability>,
+    ) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    #[must_use]
     pub fn with_runtime_memory(
         mut self,
         memory: &crate::machine::BootMemory,
@@ -1364,6 +1374,7 @@ impl ShardSpawnConfig {
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
+            checkpoint: None,
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: crate::config::ReceiptConfig::default(),
@@ -1454,6 +1465,7 @@ impl ShardSpawnConfig {
             .collect();
 
         Ok(Self {
+            checkpoint: None,
             runtime_memory: None,
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
@@ -5464,13 +5476,12 @@ fn spawn_shard_with_bounds(
     let dir = cfg.data_dir.join(shard_id.to_string());
     brain_storage::ensure_dirs(&dir).map_err(|e| ShardError::dir_create(dir.clone(), e))?;
     let paths = brain_storage::ShardPaths::at(&dir);
-    let receipt_dir = cfg.data_dir.join("receipts");
-    std::fs::create_dir_all(&receipt_dir)
-        .map_err(|error| ShardError::dir_create(receipt_dir.clone(), error))?;
+    let checkpoint = cfg.checkpoint.clone().unwrap_or_default();
     let receipt_store = Arc::new(brain_metadata::receipt_store::ReceiptStore::open(
-        &receipt_dir.join(format!("shard-{shard_id}.redb")),
+        &paths.receipts_db(),
         cfg.receipt_config.capacity,
         cfg.receipt_config.ttl_secs,
+        &checkpoint,
     )?);
 
     // ---- 2. UUID (generate or read existing) -------------------------------
@@ -5504,9 +5515,9 @@ fn spawn_shard_with_bounds(
     #[cfg(feature = "telemetry")]
     let metadata_io = Arc::new(brain_metadata::counting_backend::IoCounters::default());
     #[cfg(feature = "telemetry")]
-    let metadata = MetadataDb::open_counted(&metadata_path, Arc::clone(&metadata_io))?;
+    let metadata = MetadataDb::open_counted(&metadata_path, Arc::clone(&metadata_io), checkpoint)?;
     #[cfg(not(feature = "telemetry"))]
-    let metadata = MetadataDb::open(&metadata_path)?;
+    let metadata = MetadataDb::open_shared(&metadata_path, checkpoint)?;
     let metadata: SharedMetadataDb = Arc::new(configure_shard_metadata(
         metadata,
         cfg.forget_grace,

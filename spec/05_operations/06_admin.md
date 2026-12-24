@@ -118,33 +118,64 @@ per-session stats surface.
 POST /v1/snapshots[?shard=N]
 ```
 
-Creates a coherent backup of the shard:
+Creates a backup bundle: one complete, crash-consistent cut of the shard's
+durable tree, enough to restore the shard alone into an empty data
+directory.
 
-1. Briefly pauses writes.
-2. Hardlinks (reflink if available) the arena, WAL segments, metadata.
-3. Records the snapshot's metadata (LSN, timestamp).
-4. Resumes writes.
+1. Runs a backup checkpoint and allocates the bundle id.
+2. Captures, in order, every generation records store, then the whole WAL
+   tail, then every other durable file: namespace control stores, LLM
+   credential stores, the receipt store, key custody, the namespace catalog,
+   space tips and vector segments, and shard metadata. Each file is captured
+   after every file that refers to it. `snapshots/`, `derived/`, `.staging/`
+   and rebuildable caches and indexes are excluded.
+3. Checks the staged bundle against restore's completeness rule (§5), digests
+   every file, writes the manifest (LSN, checkpoint id, shard UUID,
+   timestamp) and publishes the bundle under a stable name.
 
-The snapshot is hosted in a snapshots directory, with a stable name. It can be copied off-machine for backup.
+A store written in place is captured as its exact content at one instant
+without taking its write slot: a reflink where the filesystem supports one,
+otherwise a copy during which a writer first preserves the original bytes of
+any not-yet-copied range it overwrites. Writers keep committing during the
+capture. Every in-place store is on the capture list from the moment it is
+opened, before its first write. Replay checkpoints wait for the capture, so
+the durable point and the retained WAL cannot move under it.
+
+The bundle can be copied off-machine for backup.
 
 Detailed in [08.06 Snapshots](../08_storage/06_snapshots.md).
 
 ## 5. Snapshot restore — `POST /v1/snapshots/{id}/restore`
 
 ```
-POST /v1/snapshots/<id>/restore[?shard=N]
+POST /v1/snapshots/<id>/restore?shard=N     body {"confirm": true}
 ```
 
-Restores a shard from a snapshot:
+Restores an offline shard from a bundle:
 
-1. Stops the shard.
-2. Replaces arena/WAL/metadata files with the snapshot's.
-3. Restarts the shard.
-4. Replays WAL records since the snapshot's LSN (if any are still available).
+1. Verifies the bundle without touching the data directory: every file's
+   relative path and BLAKE3 digest, the shard UUID, and completeness (every
+   catalog namespace's control store and, for every active placement, the
+   generation's `space.json` and `records.redb`).
+2. Refuses while the shard is serving: `409` with `status: verified`.
+3. Replaces the shard root's durable tree whole with the bundle's and fsyncs
+   every placed file and directory. Files the bundle does not carry do not
+   survive.
+4. On the next spawn, recovery replays the bundled WAL above the bundle's
+   checkpoint.
 
-This is destructive — the shard's current state is lost. The snapshot becomes the new state.
+| Status | Meaning |
+|---|---|
+| `200` | `status: restored`, `shard`, `snapshot_lsn`, `checkpoint_id`, `wal_segments_placed` |
+| `400` | Missing or false `confirm`, malformed body, malformed id, missing shard |
+| `404` | Shard out of range; bundle or manifest missing |
+| `409` | The shard is serving; the bundle verified and nothing was placed |
+| `422` | Refused before placing anything: an incomplete bundle or a digest mismatch (`snapshot failed integrity verification`), or a bundle of another shard (`snapshot does not belong to the target shard`) |
+| `500` | Placing the files failed |
 
-For DR scenarios where the current shard is corrupted, this is the path back.
+This is destructive: the shard's current state is lost and the bundle becomes
+the new state. For DR scenarios where the current shard is corrupted, this is
+the path back.
 
 ## 6. Snapshot list and delete
 

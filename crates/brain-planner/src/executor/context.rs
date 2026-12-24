@@ -1070,9 +1070,8 @@ impl NamespaceStores {
             self.partition.metadata,
             metadata_grant,
             metadata.clone(),
+            self.shared.checkpoint_durability(),
         )?;
-        db.track_capture(self.shared.checkpoint_durability())
-            .map_err(MetadataDbError::TrackCapture)?;
         if let Some(maintainers) = self.shared.statement_maintainers() {
             db = db.with_statement_maintainers(maintainers.clone());
         }

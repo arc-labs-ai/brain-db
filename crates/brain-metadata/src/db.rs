@@ -123,7 +123,7 @@ pub struct MetadataDb {
     /// [`MetadataDb::open`] from the `checkpoints` table and advanced on
     /// `CheckpointEnd`.
     checkpoints: CheckpointProgress,
-    checkpoint_durability: OnceLock<Arc<CheckpointDurability>>,
+    checkpoint_durability: Arc<CheckpointDurability>,
     commit_mode: CommitMode,
 
     /// The key source the entity graph reads: the MAC key its name tags
@@ -367,10 +367,14 @@ impl BudgetedOpen {
             .open(path)?;
         Database::builder()
             .set_cache_size(cache_bytes)
-            .create_with_backend(BudgetedFile {
-                file: FileBackend::new(file),
-                charge: Arc::clone(&self.0),
-            })
+            .create_with_backend(self.backend(FileBackend::new(file)))
+    }
+
+    fn backend(&self, file: FileBackend) -> BudgetedFile {
+        BudgetedFile {
+            file,
+            charge: Arc::clone(&self.0),
+        }
     }
 
     #[must_use]
@@ -491,9 +495,6 @@ pub enum StoreAdmission {
 /// site.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
-    #[error("register metadata store for backup: {0}")]
-    TrackCapture(#[source] std::io::Error),
-
     #[error(transparent)]
     StoredRow(#[from] crate::tables::StoredRowDecodeError),
 
@@ -549,23 +550,34 @@ impl MetadataDb {
     ///
     /// Materializes the typed metadata tables in a single transaction.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetadataDbError> {
+        Self::open_shared(path, Arc::default())
+    }
+
+    /// Open or create the shard's metadata file in its capture registry.
+    pub fn open_shared(
+        path: impl AsRef<Path>,
+        checkpoint: Arc<CheckpointDurability>,
+    ) -> Result<Self, MetadataDbError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::builder()
-            .set_cache_size(crate::page_cache::metadata_bytes())
-            .create(&path)?;
-        Self::finish_open(db, path)
+        let mut builder = Database::builder();
+        builder.set_cache_size(crate::page_cache::metadata_bytes());
+        let db = checkpoint.open_store(&path, &builder, true, std::convert::identity)?;
+        Self::finish_open(db, path, checkpoint)
     }
 
     /// Open or create shard metadata and attribute backend traffic to its owner.
     pub fn open_counted(
         path: impl AsRef<Path>,
         counters: Arc<crate::counting_backend::IoCounters>,
+        checkpoint: Arc<CheckpointDurability>,
     ) -> Result<Self, MetadataDbError> {
         let path = path.as_ref().to_path_buf();
         let mut builder = Database::builder();
         builder.set_cache_size(crate::page_cache::metadata_bytes());
-        let db = crate::counting_backend::create_counted(&builder, &path, counters)?;
-        Self::finish_open(db, path)
+        let db = checkpoint.open_store(&path, &builder, true, |file| {
+            crate::counting_backend::CountingBackend::new(file, counters)
+        })?;
+        Self::finish_open(db, path, checkpoint)
     }
 
     /// Open or create a metadata file with an admitted page cache.
@@ -577,6 +589,7 @@ impl MetadataDb {
         cache_bytes: NonZeroUsize,
         grant: CacheGrant,
         lifecycle: StoreLifecycle,
+        checkpoint: &Arc<CheckpointDurability>,
     ) -> Result<Self, MetadataDbError> {
         if cache_bytes.get() as u64 > grant.bytes() {
             return Err(MetadataDbError::CacheGrantTooSmall {
@@ -587,13 +600,19 @@ impl MetadataDb {
 
         let path = path.as_ref().to_path_buf();
         let open = BudgetedOpen::new(grant, lifecycle);
-        let db = open.open(&path, cache_bytes.get(), true)?;
-        let mut store = Self::finish_open(db, path)?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(cache_bytes.get());
+        let db = checkpoint.open_store(&path, &builder, true, |file| open.backend(file))?;
+        let mut store = Self::finish_open(db, path, checkpoint.clone())?;
         store.lifecycle = Some(open.publish());
         Ok(store)
     }
 
-    fn finish_open(db: Database, path: PathBuf) -> Result<Self, MetadataDbError> {
+    fn finish_open(
+        db: Database,
+        path: PathBuf,
+        checkpoint: Arc<CheckpointDurability>,
+    ) -> Result<Self, MetadataDbError> {
         let txn = db.begin_write()?;
         crate::tables::materialize_all_tables(&txn)?;
         txn.commit()?;
@@ -601,10 +620,15 @@ impl MetadataDb {
         let durable_lsn = load_durable_lsn(&db)?;
         seed_system_schema(&db)?;
 
-        Ok(Self::from_opened(db, path, durable_lsn))
+        Ok(Self::from_opened(db, path, durable_lsn, checkpoint))
     }
 
-    fn from_opened(db: Database, path: PathBuf, durable_lsn: u64) -> Self {
+    fn from_opened(
+        db: Database,
+        path: PathBuf,
+        durable_lsn: u64,
+        checkpoint_durability: Arc<CheckpointDurability>,
+    ) -> Self {
         Self {
             db: Arc::new(db),
             forget_grace: ForgetGrace::DEFAULT,
@@ -614,7 +638,7 @@ impl MetadataDb {
             namespace_write_fault: std::sync::OnceLock::new(),
             statement_maintainers: None,
             checkpoints: CheckpointProgress::new(durable_lsn),
-            checkpoint_durability: OnceLock::new(),
+            checkpoint_durability,
             commit_mode: CommitMode::Immediate,
             entity_keys: None,
             space_keys: None,
@@ -816,25 +840,17 @@ impl MetadataDb {
     /// The stores whose commits must be persisted before this shard checkpoints.
     #[must_use]
     pub fn checkpoint_durability(&self) -> &Arc<CheckpointDurability> {
-        self.checkpoint_durability
-            .get_or_init(|| Arc::new(CheckpointDurability::default()))
-    }
-
-    /// Include this immediate-durability store in the shard's backup capture.
-    pub fn track_capture(&self, checkpoint: &Arc<CheckpointDurability>) -> std::io::Result<()> {
-        checkpoint.track_capture(&self.db, &self.path)
+        &self.checkpoint_durability
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn with_checkpoint_durability(
-        mut self,
-        checkpoint: &Arc<CheckpointDurability>,
-        path: &Path,
-    ) -> Result<Self, std::io::Error> {
+    fn with_deferred_commits(mut self, path: &Path) -> Self {
         self.commit_mode = CommitMode::Deferred(DeferredStore::register(
-            checkpoint, &self.db, path, &self.path,
-        )?);
-        Ok(self)
+            &self.checkpoint_durability,
+            &self.db,
+            path,
+        ));
+        self
     }
 
     pub fn with_statement_maintainers(
@@ -974,8 +990,8 @@ mod tests {
             .collect()
     }
 
-    fn initialized_store(path: &Path) -> MetadataDb {
-        let store = MetadataDb::open(path).unwrap();
+    fn initialized_store(path: &Path, checkpoint: &Arc<CheckpointDurability>) -> MetadataDb {
+        let store = MetadataDb::open_shared(path, checkpoint.clone()).unwrap();
         let init = store.write_txn().unwrap();
         init.open_table(DEFERRED_ROWS).unwrap();
         init.commit().unwrap();
@@ -987,9 +1003,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path)
-            .with_checkpoint_durability(&checkpoint, &path)
-            .unwrap();
+        let store = initialized_store(&path, &checkpoint).with_deferred_commits(&path);
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1022,9 +1036,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path)
-            .with_checkpoint_durability(&checkpoint, &path)
-            .unwrap();
+        let store = initialized_store(&path, &checkpoint).with_deferred_commits(&path);
         let CommitMode::Deferred(registered) = &store.commit_mode else {
             unreachable!();
         };
@@ -1059,9 +1071,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path)
-            .with_checkpoint_durability(&checkpoint, &path)
-            .unwrap();
+        let store = initialized_store(&path, &checkpoint).with_deferred_commits(&path);
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1089,10 +1099,10 @@ mod tests {
             .unwrap();
         let (lifecycle, _) = lifecycle_fixture();
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
-            .unwrap()
-            .with_checkpoint_durability(&checkpoint, &path)
-            .unwrap();
+        let store =
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone(), &checkpoint)
+                .unwrap()
+                .with_deferred_commits(&path);
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1102,9 +1112,7 @@ mod tests {
         lifecycle.0.fail_sync.store(false, Ordering::Release);
 
         let other_path = dir.path().join("other.redb");
-        let _other = initialized_store(&other_path)
-            .with_checkpoint_durability(&checkpoint, &other_path)
-            .unwrap();
+        let _other = initialized_store(&other_path, &checkpoint).with_deferred_commits(&other_path);
         for _ in 0..2 {
             let close_error = checkpoint.persist().unwrap_err();
             assert!(close_error.to_string().contains(path.to_str().unwrap()));
@@ -1134,8 +1142,14 @@ mod tests {
             };
 
             if name == "metadata" {
-                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
-                    .unwrap();
+                let store = MetadataDb::open_budgeted(
+                    &path,
+                    CACHE_BYTES,
+                    grant,
+                    lifecycle.clone(),
+                    &Arc::default(),
+                )
+                .unwrap();
                 let read = store.read_txn().unwrap();
                 let second = store.read_txn().unwrap();
                 drop(store);
@@ -1179,8 +1193,14 @@ mod tests {
                 events.assert(&[]);
             };
             if name == "metadata" {
-                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
-                    .unwrap();
+                let store = MetadataDb::open_budgeted(
+                    &path,
+                    CACHE_BYTES,
+                    grant,
+                    lifecycle.clone(),
+                    &Arc::default(),
+                )
+                .unwrap();
                 let write = store.write_txn().unwrap();
                 check();
                 drop(store);
@@ -1210,8 +1230,14 @@ mod tests {
             .reserve(CacheConsumer::NamespaceMetadataPageCaches, bytes)
             .unwrap();
         let (lifecycle, events) = lifecycle_fixture();
-        let store = MetadataDb::open_budgeted(db_path(&dir), CACHE_BYTES, grant, lifecycle.clone())
-            .unwrap();
+        let store = MetadataDb::open_budgeted(
+            db_path(&dir),
+            CACHE_BYTES,
+            grant,
+            lifecycle.clone(),
+            &Arc::default(),
+        )
+        .unwrap();
 
         lifecycle.inject_close_failure();
         drop(store);
@@ -1320,8 +1346,14 @@ mod tests {
         let budget = MemoryBudget::from_sensed(Some(bytes));
         let consumer = CacheConsumer::NamespaceMetadataPageCaches;
         let grant = budget.reserve(consumer, bytes).unwrap();
-        let db =
-            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0).unwrap();
+        let db = MetadataDb::open_budgeted(
+            &path,
+            CACHE_BYTES,
+            grant,
+            lifecycle_fixture().0,
+            &Arc::default(),
+        )
+        .unwrap();
         assert_eq!(budget.reserved_bytes(), bytes);
 
         let read = db.read_txn().unwrap();
@@ -1352,8 +1384,14 @@ mod tests {
 
         let grant = budget.reserve(consumer, bytes).unwrap();
         assert_eq!(budget.reserved_bytes(), 2 * bytes);
-        let err = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0)
-            .unwrap_err();
+        let err = MetadataDb::open_budgeted(
+            &path,
+            CACHE_BYTES,
+            grant,
+            lifecycle_fixture().0,
+            &Arc::default(),
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             MetadataDbError::Database(redb::DatabaseError::Storage(
@@ -1365,7 +1403,13 @@ mod tests {
         let grant = budget.reserve(consumer, bytes - 1).unwrap();
         let path = db_path(&dir);
         assert!(matches!(
-            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0),
+            MetadataDb::open_budgeted(
+                &path,
+                CACHE_BYTES,
+                grant,
+                lifecycle_fixture().0,
+                &Arc::default()
+            ),
             Err(MetadataDbError::CacheGrantTooSmall { .. })
         ));
         assert_eq!(budget.reserved_bytes(), bytes);

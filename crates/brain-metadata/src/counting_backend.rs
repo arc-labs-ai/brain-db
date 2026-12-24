@@ -1,4 +1,3 @@
-use std::fs::OpenOptions;
 use std::ops::Bound;
 
 use std::sync::{
@@ -33,25 +32,7 @@ impl IoCounters {
         }
     }
 }
-use redb::backends::FileBackend;
 use redb::{BackendError, StorageBackend};
-
-/// Creates or opens the redb file at `path` for reading and writing without
-/// truncating it, with its I/O recorded in `counters`.
-pub fn create_counted(
-    builder: &redb::Builder,
-    path: impl AsRef<std::path::Path>,
-    counters: Arc<IoCounters>,
-) -> Result<redb::Database, redb::DatabaseError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(redb::DatabaseError::from)?;
-    builder.create_with_backend(CountingBackend::new(FileBackend::new(file), counters))
-}
 
 #[derive(Debug)]
 pub struct CountingBackend<B: StorageBackend> {

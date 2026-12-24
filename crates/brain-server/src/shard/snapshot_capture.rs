@@ -1,16 +1,14 @@
 //! Ordered capture of a shard's durable tree.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
 use brain_metadata::{CheckpointDurability, StoreCaptureError};
 use brain_storage::layout::{
-    AIDS_CACHE_FILE, ENTITY_HNSW_FILE, LLM_CACHE_DB_FILE, NS_DIR, SNAPSHOTS_DIR, SPACES_DIR,
-    SPACE_DERIVED_DIR, SPACE_GENERATIONS_DIR, SPACE_RECORDS_FILE, SPACE_STAGING_DIR,
-    SPACE_VECTORS_DIR, STATEMENT_HNSW_FILE, WAL_DIR, WAL_SEGMENT_EXTENSION,
+    captured_as, CapturedAs, NS_DIR, SPACES_DIR, SPACE_GENERATIONS_DIR, SPACE_RECORDS_FILE,
+    SPACE_VECTORS_DIR, WAL_DIR,
 };
 
 use super::restore::{require_complete, RestoreError};
@@ -31,7 +29,7 @@ pub enum CaptureError {
 /// Whether this manifest path is an immediate WAL segment.
 pub fn is_wal_segment(relative: &Path) -> bool {
     relative.parent() == Some(Path::new(WAL_DIR))
-        && relative.extension() == Some(OsStr::new(WAL_SEGMENT_EXTENSION))
+        && captured_as(relative) == Some(CapturedAs::AppendOnly)
 }
 
 /// The root of a generation's records, relative to the shard.
@@ -75,7 +73,11 @@ pub fn capture_tree(
     shard_uuid: [u8; 16],
 ) -> Result<BTreeSet<String>, CaptureError> {
     let mut files = BTreeSet::new();
-    let mut capture = |relative: &Path, store: bool| {
+    let mut capture = |relative: &Path| {
+        let policy = captured_as(relative);
+        if matches!(policy, Some(CapturedAs::Excluded(_))) {
+            return Ok(());
+        }
         let source = root.join(relative);
         let target = staging.join(relative);
         let key = relative
@@ -85,11 +87,10 @@ pub fn capture_tree(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let copy = || brain_storage::reflink_or_copy(&source, &target);
-        if store {
-            checkpoint.capture(&source, copy)?;
+        if policy == Some(CapturedAs::InPlaceStore) {
+            checkpoint.capture_store(&source, &target)?;
         } else {
-            copy()?;
+            brain_storage::reflink_or_copy(&source, &target)?;
         }
         files.insert(key.to_owned());
         Ok::<_, CaptureError>(())
@@ -98,7 +99,7 @@ pub fn capture_tree(
     match fs::symlink_metadata(root.join(ns)) {
         Ok(meta) if meta.is_dir() => walk(root, ns, generation_directory, &mut |relative| {
             if generation_root(relative).is_some() {
-                capture(relative, true)?;
+                capture(relative)?;
             }
             Ok(())
         })?,
@@ -122,25 +123,15 @@ pub fn capture_tree(
     // rollover cannot put a torn copy before a later captured segment.
     segments.sort_unstable();
     for relative in segments.iter().rev() {
-        capture(relative, false)?;
+        capture(relative)?;
     }
     if !segments.is_empty() {
         brain_storage::wal::reader::WalReader::open(staging.join(wal), shard_uuid)?;
     }
 
     walk(root, Path::new(""), |_| true, &mut |relative| {
-        if generation_root(relative).is_none()
-            && ![
-                ENTITY_HNSW_FILE,
-                SPACE_VECTORS_DIR,
-                STATEMENT_HNSW_FILE,
-                LLM_CACHE_DB_FILE,
-                AIDS_CACHE_FILE,
-            ]
-            .iter()
-            .any(|name| relative.file_name() == Some(OsStr::new(name)))
-        {
-            capture(relative, true)?;
+        if generation_root(relative).is_none() {
+            capture(relative)?;
         }
         Ok(())
     })?;
@@ -197,10 +188,8 @@ fn walk(
         let relative = dir.join(entry.file_name());
         if kind.is_dir() {
             let name = entry.file_name();
-            if relative != Path::new(SNAPSHOTS_DIR)
-                && relative != Path::new(WAL_DIR)
-                && name != SPACE_DERIVED_DIR
-                && name != SPACE_STAGING_DIR
+            if relative != Path::new(WAL_DIR)
+                && !matches!(captured_as(&relative), Some(CapturedAs::Excluded(_)))
                 && descend(&relative)
             {
                 // protocol-token: Brain's data layout name

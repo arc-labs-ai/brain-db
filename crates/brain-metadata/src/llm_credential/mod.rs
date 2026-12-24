@@ -46,6 +46,8 @@ use std::sync::Arc;
 use brain_core::{CacheConsumer, CacheGrant, CacheRefusal, MemoryBudget};
 use brain_crypto::{Binding, CryptoError, KeyRing};
 use brain_storage::{NamespacePaths, NamespaceUuid};
+
+use crate::CheckpointDurability;
 use parking_lot::{Condvar, Mutex, RwLock};
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use zeroize::Zeroizing;
@@ -144,7 +146,7 @@ impl LlmCredentialDb {
     /// # Errors
     /// [`LlmCredentialError`] when the file or typed credential table cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
-        Self::open_with_cache(path, Self::CACHE_BYTES)
+        Self::open_with_cache(path, Self::CACHE_BYTES, &CheckpointDurability::default())
     }
 
     /// Default page-cache limit for one namespace's credential file.
@@ -158,11 +160,13 @@ impl LlmCredentialDb {
     pub fn open_with_cache(
         path: impl AsRef<Path>,
         cache_bytes: usize,
+        checkpoint: &CheckpointDurability,
     ) -> Result<Self, LlmCredentialError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create(&path)
+        let mut builder = Database::builder();
+        builder.set_cache_size(cache_bytes);
+        let db = checkpoint
+            .open_store(&path, &builder, true, std::convert::identity)
             .map_err(|source| LlmCredentialError::Open {
                 path: path.clone(),
                 source,
@@ -451,8 +455,12 @@ mod tests {
             eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
             0
         );
-        let tiny =
-            LlmCredentialDb::open_with_cache(dir.path().join("tiny.redb"), TINY).expect("open");
+        let tiny = LlmCredentialDb::open_with_cache(
+            dir.path().join("tiny.redb"),
+            TINY,
+            &CheckpointDurability::default(),
+        )
+        .expect("open");
         assert!(eviction_probe::evictions_after_writing(&tiny.db, WORKLOAD) > 0);
         let documented =
             LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).expect("open");
@@ -1066,8 +1074,11 @@ mod tests {
             LlmCredentialAccess::new(Arc::new(ring), Arc::new(self.dirs()))
         }
 
-        fn shard_roots(&self) -> Vec<PathBuf> {
-            vec![self.dir.path().to_path_buf()]
+        fn shard_roots(&self) -> Vec<(PathBuf, Arc<CheckpointDurability>)> {
+            vec![(
+                self.dir.path().to_path_buf(),
+                self.shard.checkpoint_durability().clone(),
+            )]
         }
 
         fn dirs(&self) -> ShardNamespaceDirectory {
@@ -1090,17 +1101,17 @@ mod tests {
             let (release_tx, release_rx) = mpsc::channel();
             let first = scope.spawn(move || {
                 access
-                    .store_for_with(NS, |paths, grant| {
+                    .store_for_with(NS, |paths, grant, checkpoint| {
                         opening_tx.send(()).unwrap();
                         release_rx.recv_timeout(wait * 3).unwrap();
-                        ResidentCredentialStore::open(paths, grant)
+                        ResidentCredentialStore::open(paths, grant, checkpoint)
                     })
                     .unwrap()
             });
             opening_rx.recv_timeout(wait).unwrap();
 
             let second =
-                scope.spawn(move || access.store_for_with(NS, |_, _| panic!("duplicate open")));
+                scope.spawn(move || access.store_for_with(NS, |_, _, _| panic!("duplicate open")));
             let (other_tx, other_rx) = mpsc::channel();
             let independent = scope.spawn(move || {
                 other_tx
@@ -1130,7 +1141,7 @@ mod tests {
     fn credential_store_admission_failed_open_releases_slot_and_charge() {
         let deployment = Deployment::new();
         let (access, partition) = admission_access(&deployment, 1);
-        let paths = deployment.dirs().paths_for(NS).unwrap();
+        let (paths, _) = deployment.dirs().paths_for(NS).unwrap();
         brain_storage::ensure_namespace_dirs_at(&paths).unwrap();
         let occupied = LlmCredentialDb::open(paths.llm_credentials_db()).unwrap();
 
@@ -1154,7 +1165,7 @@ mod tests {
         );
         let opened = access.store_for(NS).unwrap();
         let warm = access
-            .store_for_with(NS, |_, _| panic!("warm lookup called the initializer"))
+            .store_for_with(NS, |_, _, _| panic!("warm lookup called the initializer"))
             .unwrap();
         assert!(std::ptr::eq(opened.db(), warm.db()));
     }
@@ -1210,6 +1221,7 @@ mod tests {
             .dirs()
             .paths_for(OTHER_NS)
             .unwrap()
+            .0
             .llm_credentials_db()
             .exists());
         assert_eq!(
@@ -1400,8 +1412,8 @@ mod tests {
             .unwrap();
 
         let dirs = d.dirs();
-        let mine = dirs.paths_for(NS).unwrap();
-        let theirs = dirs.paths_for(OTHER_NS).unwrap();
+        let (mine, _) = dirs.paths_for(NS).unwrap();
+        let (theirs, _) = dirs.paths_for(OTHER_NS).unwrap();
         assert!(mine.llm_credentials_db().is_file());
         assert_ne!(mine.llm_credentials_db(), theirs.llm_credentials_db());
         assert!(
@@ -1480,7 +1492,10 @@ pub trait NamespaceDirectory: Send + Sync {
     /// guessed: a guessed directory is another tenant's. The two are kept
     /// apart because the first means "look elsewhere" and the second means
     /// "the answer may exist and is out of reach".
-    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, NamespaceDirectoryError>;
+    fn paths_for(
+        &self,
+        namespace: &str,
+    ) -> Result<(NamespacePaths, Arc<CheckpointDurability>), NamespaceDirectoryError>;
 }
 
 /// Why a [`NamespaceDirectory`] could not name a namespace's directory.
@@ -1526,7 +1541,10 @@ impl ShardNamespaceDirectory {
 }
 
 impl NamespaceDirectory for ShardNamespaceDirectory {
-    fn paths_for(&self, namespace: &str) -> Result<NamespacePaths, NamespaceDirectoryError> {
+    fn paths_for(
+        &self,
+        namespace: &str,
+    ) -> Result<(NamespacePaths, Arc<CheckpointDurability>), NamespaceDirectoryError> {
         let unavailable = |what: &str, e: &dyn std::fmt::Display| {
             NamespaceDirectoryError::Unavailable(format!("{what}: {e}"))
         };
@@ -1538,12 +1556,13 @@ impl NamespaceDirectory for ShardNamespaceDirectory {
             .map_err(|e| unavailable("reading the namespace registry", &e))?
             .ok_or_else(|| NamespaceDirectoryError::Unknown(namespace.to_owned()))?;
         drop(rtxn);
-        self.catalog.lookup(id).ok_or_else(|| {
+        let paths = self.catalog.lookup(id).ok_or_else(|| {
             NamespaceDirectoryError::Unavailable(format!(
                 "namespace {:08x} has no published catalog address",
                 id.raw()
             ))
-        })
+        })?;
+        Ok((paths, self.shard.checkpoint_durability().clone()))
     }
 }
 
@@ -1570,11 +1589,16 @@ struct ResidentCredentialStore {
 }
 
 impl ResidentCredentialStore {
-    fn open(paths: &NamespacePaths, grant: CacheGrant) -> Result<Self, LlmCredentialError> {
+    fn open(
+        paths: &NamespacePaths,
+        grant: CacheGrant,
+        checkpoint: &CheckpointDurability,
+    ) -> Result<Self, LlmCredentialError> {
         brain_storage::ensure_namespace_dirs_at(paths)
             .map_err(|e| LlmCredentialError::Directory(e.to_string()))?;
         let cache_bytes = usize::try_from(grant.bytes()).expect("grant fits the cache size type");
-        let db = LlmCredentialDb::open_with_cache(paths.llm_credentials_db(), cache_bytes)?;
+        let db =
+            LlmCredentialDb::open_with_cache(paths.llm_credentials_db(), cache_bytes, checkpoint)?;
         Ok(Self {
             db: RwLock::new(db),
             _grant: grant,
@@ -1776,13 +1800,15 @@ impl LlmCredentialAccess {
         open: impl FnOnce(
             &NamespacePaths,
             CacheGrant,
+            &CheckpointDurability,
         ) -> Result<ResidentCredentialStore, LlmCredentialError>,
     ) -> Result<CredentialLease<'_>, LlmCredentialError> {
-        let paths = self.dirs.paths_for(namespace).map_err(|e| match e {
+        let (paths, checkpoint) = self.dirs.paths_for(namespace).map_err(|e| match e {
             NamespaceDirectoryError::Unknown(name) => LlmCredentialError::UnknownNamespace(name),
             NamespaceDirectoryError::Unavailable(detail) => LlmCredentialError::Directory(detail),
         })?;
-        self.stores.acquire(&paths, open)
+        self.stores
+            .acquire(&paths, |paths, grant| open(paths, grant, &checkpoint))
     }
 
     /// Register or replace the credential at exactly `scope`.
@@ -1953,11 +1979,11 @@ impl LlmCredentialAccess {
 /// [`LlmCredentialError`] when a credential store that exists cannot be
 /// opened or read.
 pub fn audit_openable_in(
-    shard_roots: &[PathBuf],
+    shard_roots: &[(PathBuf, Arc<CheckpointDurability>)],
     ring: &KeyRing,
 ) -> Result<(usize, usize), LlmCredentialError> {
     let (mut total, mut openable) = (0usize, 0usize);
-    for shard_root in shard_roots {
+    for (shard_root, checkpoint) in shard_roots {
         let Ok(entries) = brain_storage::load_catalog(shard_root) else {
             continue;
         };
@@ -1966,7 +1992,8 @@ pub fn audit_openable_in(
             if !path.is_file() {
                 continue;
             }
-            let db = LlmCredentialDb::open(&path)?;
+            let db =
+                LlmCredentialDb::open_with_cache(&path, LlmCredentialDb::CACHE_BYTES, checkpoint)?;
             let rtxn = db.read_txn()?;
             let t = rtxn.open_table(LLM_CREDENTIALS_TABLE)?;
             for item in t.iter()? {

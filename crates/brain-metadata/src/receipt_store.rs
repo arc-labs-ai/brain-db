@@ -74,10 +74,12 @@ impl ReceiptStore {
         path: &Path,
         capacity: NonZeroU64,
         ttl_secs: NonZeroU64,
+        checkpoint: &crate::CheckpointDurability,
     ) -> Result<Self, ReceiptStoreError> {
-        let db = Database::builder()
-            .set_cache_size(crate::page_cache::metadata_bytes().min(Self::MAX_CACHE_BYTES))
-            .create(path)
+        let mut builder = Database::builder();
+        builder.set_cache_size(crate::page_cache::metadata_bytes().min(Self::MAX_CACHE_BYTES));
+        let db = checkpoint
+            .open_store(path, &builder, true, std::convert::identity)
             .map_err(redb::Error::from)?;
         let mut txn = db.begin_write().map_err(redb::Error::from)?;
         txn.set_durability(Durability::Immediate)

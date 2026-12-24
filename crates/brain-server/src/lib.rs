@@ -430,6 +430,11 @@ pub fn run() -> ExitCode {
 #[cfg(target_os = "linux")]
 mod linux_main {
 
+    struct CredentialBoot {
+        access: Arc<crate::shard::credential_resolver::ShardCredentials>,
+        checkpoints: Vec<Arc<brain_metadata::CheckpointDurability>>,
+    }
+
     /// Load the key that opens tenant provider credentials, and the handle
     /// each shard publishes its own view of them into.
     ///
@@ -444,9 +449,7 @@ mod linux_main {
     /// A failure here is fatal rather than degrading. This is how every
     /// namespace gets a serving credential, and a server that silently came
     /// up unable to hold one would accept registrations it could not persist.
-    fn open_credential_store(
-        cfg: &Config,
-    ) -> Result<Arc<crate::shard::credential_resolver::ShardCredentials>, String> {
+    fn open_credential_store(cfg: &Config) -> Result<CredentialBoot, String> {
         let dir = &cfg.storage.data_dir;
         // An operator-supplied key keeps the sealing key off Brain's disk;
         // without one Brain generates and persists its own so a fresh install
@@ -468,8 +471,8 @@ mod linux_main {
         // Every namespace's credential store, on every shard. Audited before
         // a shard opens one of them, so the files are free for the shard that
         // owns them.
-        let shard_roots: Vec<std::path::PathBuf> = (0..cfg.storage.shards())
-            .map(|shard_id| dir.join(shard_id.to_string()))
+        let shard_roots: Vec<_> = (0..cfg.storage.shards())
+            .map(|shard_id| (dir.join(shard_id.to_string()), Arc::default()))
             .collect();
 
         // Credentials that none of the loaded keys can open are a restore
@@ -522,12 +525,18 @@ mod linux_main {
                 "provider key call ceiling configured"
             );
         }
-        Ok(Arc::new(
-            crate::shard::credential_resolver::ShardCredentials::with_provider_pool(
-                Arc::new(ring),
-                Arc::new(pool),
+        Ok(CredentialBoot {
+            access: Arc::new(
+                crate::shard::credential_resolver::ShardCredentials::with_provider_pool(
+                    Arc::new(ring),
+                    Arc::new(pool),
+                ),
             ),
-        ))
+            checkpoints: shard_roots
+                .into_iter()
+                .map(|(_, checkpoint)| checkpoint)
+                .collect(),
+        })
     }
     use std::collections::HashMap;
     use std::process::ExitCode;
@@ -535,7 +544,6 @@ mod linux_main {
     use std::time::Instant;
 
     use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
-    use brain_workers::LiveWorkerIntervalPublisher;
 
     use super::config::{Config, LiveConfig};
     use crate::bootstrap::signals::{self, BootPhase, BootProgress};
@@ -897,7 +905,7 @@ mod linux_main {
             embedder.dispatcher.clone(),
             cue_cache,
             Some(embedder.identity().clone()),
-            Some(credentials.clone()),
+            Some(credentials.access),
             key_sources.clone().map(|sources| {
                 sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
             }),
@@ -919,18 +927,22 @@ mod linux_main {
             1_000_000,
         ));
         let boot_nonce = crate::shard::BootNonce::from_clock();
-        let (shards, joiners) = match spawn_shards(
-            &cfg,
-            deps,
-            key_sources.clone(),
-            live_config.worker_intervals(),
-            boot_memory,
-            boot_nonce,
-            telemetry_switches.clone(),
-        ) {
-            Ok(pair) => pair,
-            Err(rc) => return rc,
-        };
+        let spawn_cfg = match ShardSpawnConfig::from_config(&cfg, deps) {
+            Ok(spawn_cfg) => spawn_cfg,
+            Err(error) => {
+                tracing::error!(error = %error, "invalid shard spawn configuration");
+                return ExitCode::FAILURE;
+            }
+        }
+        .with_boot_nonce(boot_nonce)
+        .with_telemetry_switches(telemetry_switches.clone())
+        .with_live_worker_intervals(live_config.worker_intervals())
+        .with_generation_custody(key_sources.clone());
+        let (shards, joiners) =
+            match spawn_shards(&cfg, spawn_cfg, boot_memory, credentials.checkpoints) {
+                Ok(pair) => pair,
+                Err(rc) => return rc,
+            };
         let shards = Arc::new(shards);
         if shutdown.is_requested() {
             let shard_rc = crate::shutdown::graceful_shutdown_shards(
@@ -1315,23 +1327,11 @@ mod linux_main {
 
     fn spawn_shards(
         cfg: &Config,
-        deps: ShardDeps,
-        key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
-        worker_intervals: LiveWorkerIntervalPublisher,
+        spawn_cfg: ShardSpawnConfig,
         boot_memory: &crate::machine::BootMemory,
-        boot_nonce: crate::shard::BootNonce,
-        telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
+        checkpoints: Vec<Arc<brain_metadata::CheckpointDurability>>,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
-        let shard_count = cfg.storage.shards();
-        let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps)
-            .map_err(|error| {
-                tracing::error!(error = %error, "invalid shard spawn configuration");
-                ExitCode::FAILURE
-            })?
-            .with_boot_nonce(boot_nonce)
-            .with_telemetry_switches(telemetry_switches)
-            .with_live_worker_intervals(worker_intervals)
-            .with_generation_custody(key_sources);
+        let shard_count = checkpoints.len();
         let machine = brain_core::bounds::active();
         let statement_vectors =
             crate::config::StatementVectorDeployment::resolve(&cfg.statement_vectors, machine);
@@ -1344,15 +1344,19 @@ mod linux_main {
             crate::shard::requests_in_flight_for(&spawn_cfg),
         )
         .max_resident();
-        let configs: Vec<ShardSpawnConfig> = (0..shard_count)
-            .map(|_| {
-                spawn_cfg.clone().with_statement_vector_deployment(
-                    &statement_vectors,
-                    Vec::new(),
-                    base_resident.clone(),
-                    cfg.hnsw.pending_capacity.get(),
-                    max_resident,
-                )
+        let configs: Vec<ShardSpawnConfig> = checkpoints
+            .into_iter()
+            .map(|checkpoint| {
+                spawn_cfg
+                    .clone()
+                    .with_checkpoint_registry(checkpoint)
+                    .with_statement_vector_deployment(
+                        &statement_vectors,
+                        Vec::new(),
+                        base_resident.clone(),
+                        cfg.hnsw.pending_capacity.get(),
+                        max_resident,
+                    )
             })
             .collect();
 

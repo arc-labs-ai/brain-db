@@ -11,6 +11,7 @@
 //!   shard.uuid                 (substrate)
 //!   arena.bin                  (substrate)
 //!   metadata.redb              (substrate + typed-graph tables)
+//!   receipts.redb              (operation receipts)
 //!   wal/                       (substrate — directory)
 //!   entity.hnsw                (typed-graph — file)
 //!   statement.hnsw             (typed-graph — file)
@@ -66,6 +67,7 @@
 //! production path. Test code that builds a shard directory by hand uses
 //! literal strings and must match them.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::namespace_catalog::NamespaceUuid;
@@ -84,6 +86,15 @@ pub const ARENA_FILE: &str = "arena.bin";
 /// `metadata.redb` — substrate + opaque-body redb tables
 pub const METADATA_DB_FILE: &str = "metadata.redb";
 
+/// Durable operation receipts, owned by one shard.
+pub const RECEIPTS_DB_FILE: &str = "receipts.redb";
+
+/// WAL records held until their namespace's key custody is restored.
+pub const CUSTODY_HOLD_FILE: &str = "custody-hold.wal";
+
+/// Unpublished replacement for a namespace's held WAL records.
+pub const CUSTODY_HOLD_STAGING_FILE: &str = "custody-hold.wal.staging";
+
 /// `wal/` — write-ahead log directory; a segment is named for its sequence
 /// number, zero-padded to ten digits: `0000000001.wal`.
 pub const WAL_DIR: &str = "wal";
@@ -92,7 +103,77 @@ pub const WAL_DIR: &str = "wal";
 pub const WAL_SEGMENT_EXTENSION: &str = "wal";
 
 /// Published shard backup bundles and their staging directories.
+// protocol-token: directory name of Brain's data layout
 pub const SNAPSHOTS_DIR: &str = "snapshots";
+
+/// How a shard file is published and captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturedAs {
+    InPlaceStore,
+    AtomicReplace,
+    WriteOnce,
+    AppendOnly,
+    MemoryMapped,
+    Excluded(&'static str),
+}
+
+/// The capture policy for a file or excluded subtree within a shard.
+#[must_use]
+pub fn captured_as(relative: &Path) -> Option<CapturedAs> {
+    use CapturedAs::{AppendOnly, AtomicReplace, Excluded, InPlaceStore, MemoryMapped, WriteOnce};
+
+    if relative.starts_with(SNAPSHOTS_DIR) {
+        return Some(Excluded("backup bundles are published separately"));
+    }
+    for component in relative.components() {
+        if component.as_os_str() == SPACE_DERIVED_DIR {
+            return Some(Excluded("indexes are rebuilt from durable records"));
+        }
+        if component.as_os_str() == SPACE_STAGING_DIR {
+            return Some(Excluded("unpublished generation"));
+        }
+    }
+    if relative.parent() == Some(Path::new(WAL_DIR))
+        && relative.extension() == Some(OsStr::new(WAL_SEGMENT_EXTENSION))
+    {
+        return Some(AppendOnly);
+    }
+    if relative.parent().and_then(Path::file_name) == Some(OsStr::new(SPACE_VECTORS_DIR))
+        && relative.extension() == Some(OsStr::new("vec"))
+    {
+        return Some(AppendOnly);
+    }
+    let name = relative.file_name()?.to_str()?;
+    Some(match name {
+        METADATA_DB_FILE | SPACE_RECORDS_FILE | LLM_CREDENTIALS_DB_FILE | RECEIPTS_DB_FILE => {
+            InPlaceStore
+        }
+        SPACE_TIP_FILE
+        | ENTITY_KEYSTORE_FILE
+        | SPACES_KEYSTORE_FILE
+        | REGISTRY_SPACES_KEYSTORE_FILE
+        | NAMESPACE_CATALOG_FILE
+        | CUSTODY_HOLD_FILE => AtomicReplace,
+        SHARD_UUID_FILE | SPACE_PUBLICATION_FILE => WriteOnce,
+        ARENA_FILE => MemoryMapped,
+        LLM_CACHE_DB_FILE => Excluded("provider response cache is disposable"),
+        AIDS_CACHE_FILE => Excluded("retrieval aid cache is disposable"),
+        ENTITY_HNSW_FILE | STATEMENT_HNSW_FILE => {
+            Excluded("ANN indexes are rebuilt from durable vectors")
+        }
+        CUSTODY_HOLD_STAGING_FILE => Excluded("unpublished custody hold"),
+        name if name.ends_with(".tmp")
+            && (name.starts_with("tip.")
+                || name.starts_with(".namespaces.catalog.")
+                || (relative.parent().and_then(Path::file_name)
+                    == Some(OsStr::new(KEYSTORE_DIR))
+                    && ["entity.tmp", "spaces.tmp", "registry-spaces.tmp"].contains(&name))) =>
+        {
+            Excluded("unpublished atomic replacement")
+        }
+        _ => return None,
+    })
+}
 
 /// `ns/` — the parent of every namespace's store directory.
 pub const NS_DIR: &str = "ns";
@@ -106,6 +187,7 @@ pub const SPACES_DIR: &str = "spaces";
 /// A reader that matches a tip it recorded earlier knows no row has been
 /// added since. Written only after the frame it counts is sealed and synced,
 /// so a tip never names a row a reader cannot find.
+// protocol-token: file name of Brain's data layout
 pub const SPACE_TIP_FILE: &str = "tip";
 
 /// `vectors/` — a space's sealed vector segments.
@@ -310,8 +392,14 @@ impl ShardPaths {
         self.root.join(WAL_DIR)
     }
 
+    /// This shard's durable operation receipts.
     #[must_use]
+    pub fn receipts_db(&self) -> PathBuf {
+        self.root.join(RECEIPTS_DB_FILE)
+    }
+
     /// The parent directory containing every namespace store.
+    #[must_use]
     pub fn ns_root(&self) -> PathBuf {
         self.root.join(NS_DIR)
     }

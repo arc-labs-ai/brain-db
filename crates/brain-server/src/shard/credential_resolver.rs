@@ -463,7 +463,13 @@ pub mod tests {
         fn paths_for(
             &self,
             namespace: &str,
-        ) -> Result<brain_storage::NamespacePaths, NamespaceDirectoryError> {
+        ) -> Result<
+            (
+                brain_storage::NamespacePaths,
+                Arc<brain_metadata::CheckpointDurability>,
+            ),
+            NamespaceDirectoryError,
+        > {
             let paths = self.inner.paths_for(namespace)?;
             if namespace == self.namespace
                 && self.calls.fetch_add(1, Ordering::Relaxed) + 1 == self.park_on_call
@@ -491,7 +497,10 @@ pub mod tests {
             &self,
             _namespace: &str,
         ) -> Result<
-            brain_storage::NamespacePaths,
+            (
+                brain_storage::NamespacePaths,
+                Arc<brain_metadata::CheckpointDurability>,
+            ),
             brain_metadata::llm_credential::NamespaceDirectoryError,
         > {
             Err(
@@ -535,7 +544,7 @@ pub mod tests {
         std::fs::remove_file(brain_storage::ShardPaths::at(dir.path()).namespace_catalog())
             .unwrap();
 
-        assert_eq!(directory.paths_for(NS).unwrap().uuid(), expected);
+        assert_eq!(directory.paths_for(NS).unwrap().0.uuid(), expected);
     }
 
     fn shard_directory(dir: &tempfile::TempDir) -> Arc<ShardNamespaceDirectory> {

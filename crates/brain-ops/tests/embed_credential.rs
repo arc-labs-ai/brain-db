@@ -1571,7 +1571,10 @@ impl brain_metadata::llm_credential::NamespaceDirectory for ParkedCredentialDire
         &self,
         namespace: &str,
     ) -> Result<
-        brain_storage::NamespacePaths,
+        (
+            brain_storage::NamespacePaths,
+            Arc<brain_metadata::CheckpointDurability>,
+        ),
         brain_metadata::llm_credential::NamespaceDirectoryError,
     > {
         if namespace == self.namespace && !self.entered.swap(true, Ordering::AcqRel) {

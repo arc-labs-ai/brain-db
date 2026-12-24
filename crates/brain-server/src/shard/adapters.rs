@@ -557,13 +557,6 @@ impl ShardSnapshotSource {
             let root = snapshots_root.clone();
             let metadata = metadata.clone();
             brain_blocking::spawn(move || {
-                metadata
-                    .track_capture(metadata.checkpoint_durability())
-                    .map_err(|error| {
-                        CheckpointSourceError::Failed(format!(
-                            "track shard metadata for backup: {error}"
-                        ))
-                    })?;
                 let id_error =
                     |error| CheckpointSourceError::Failed(format!("read snapshot IDs: {error}"));
                 let high_water = read_snapshot_high_water(&root.join(SNAPSHOT_ID_HIGH_WATER_FILE))

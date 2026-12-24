@@ -225,6 +225,7 @@ impl ReconciledSpaceWal {
     ) -> Result<StartupRecordsRecovery<'a>, SpaceRepairJournalError> {
         Ok(StartupRecordsRecovery {
             journal: self.journal(stores)?,
+            checkpoint: stores.shared().checkpoint_durability(),
             through: self.through,
             forget_grace: stores.shared().forget_grace(),
             history_retention: stores.shared().history_retention(),
@@ -364,6 +365,7 @@ pub enum StartupRecords {
 
 pub struct StartupRecordsRecovery<'a> {
     journal: SpaceRepairJournal<'a>,
+    checkpoint: &'a Arc<brain_metadata::CheckpointDurability>,
     through: Lsn,
     forget_grace: brain_metadata::cascade::ForgetGrace,
     history_retention: HistoryRetention,
@@ -392,7 +394,8 @@ impl StartupRecordsRecovery<'_> {
                 let pin = pin
                     .with_forget_grace(self.forget_grace)
                     .with_history_retention(self.history_retention);
-                let (db, pin, repaired) = open_replay_records(pin, namespace, cache_bytes)?;
+                let (db, pin, repaired) =
+                    open_replay_records(pin, namespace, cache_bytes, self.checkpoint.clone())?;
                 drop(db);
                 pin.probe_clean(cache_bytes)?;
                 Ok(if repaired {
@@ -410,10 +413,11 @@ fn open_replay_records(
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
     cache_bytes: NonZeroUsize,
+    checkpoint: Arc<brain_metadata::CheckpointDurability>,
 ) -> Result<(MetadataDb, PublishedSpaceRecords, bool), brain_metadata::SpaceRecordsError> {
     let started = std::time::Instant::now();
     let identity = pin.identity();
-    let opened = pin.open_for_replay_with_repair(cache_bytes)?;
+    let opened = pin.open_for_replay_with_repair(cache_bytes, || checkpoint)?;
     if opened.2 {
         tracing::warn!(
             namespace = namespace.raw(),
@@ -1129,8 +1133,13 @@ impl SpaceRecovery {
             .with_statement_maintainers(control.statement_maintainers())
             .with_forget_grace(stores.shared().forget_grace())
             .with_history_retention(stores.shared().history_retention());
-        let (db, pin, repaired) =
-            open_replay_records(pin, namespace, self.cache_bytes).map_err(unavailable)?;
+        let (db, pin, repaired) = open_replay_records(
+            pin,
+            namespace,
+            self.cache_bytes,
+            stores.shared().checkpoint_durability().clone(),
+        )
+        .map_err(unavailable)?;
         if repaired {
             self.records_repairs.borrow_mut().insert(identity);
         }

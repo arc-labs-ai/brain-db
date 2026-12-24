@@ -68,7 +68,7 @@ pub use layout::{
 pub use namespace_catalog::{
     load_catalog, NamespaceCatalog, NamespaceCatalogEntry, NamespaceCatalogError, NamespaceUuid,
 };
-pub use reflink::reflink_or_copy;
+pub use reflink::{reflink, reflink_or_copy};
 pub use space_catalog::{SpaceCatalogError, SpacePublication, SpacePublicationRecord};
 pub use space_generation_io::{
     publish_space_generation, remove_retired_generation, GenerationFileIdentity, GenerationIoError,
