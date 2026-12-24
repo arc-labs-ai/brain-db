@@ -23,6 +23,7 @@ use redb::{
 
 use super::memory::{MemoryMetadata, MEMORIES_TABLE};
 use super::memory_ivf_list::MembershipTableError;
+use super::memory_ivf_pending;
 use super::scope::RowScope;
 
 /// Which key opens the frame row this pointer names.
@@ -290,6 +291,7 @@ pub fn memory_vector_pointer_put(
         }
         old
     };
+    memory_ivf_pending::put_pointer(wtxn, memory_id, old, pointer)?;
     mark_reclaim_endpoints(wtxn, scope, old.into_iter().chain(std::iter::once(pointer)))
 }
 
@@ -343,6 +345,7 @@ pub fn memory_vector_pointer_remove(
         )?;
         (scope, old)
     };
+    memory_ivf_pending::remove_pointer(wtxn, memory_id, old)?;
     super::memory_ivf_list::remove_memory(wtxn, memory_id)?;
     mark_reclaim_endpoints(wtxn, scope, std::iter::once(old))
 }

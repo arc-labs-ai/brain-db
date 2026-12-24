@@ -46,6 +46,7 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod disk_ivf;
+mod disk_ivf_pending;
 mod disk_ivf_tail;
 mod hype;
 mod memory_ann;
@@ -63,6 +64,12 @@ pub use disk_ivf::{
     L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused, ManifestOpener, ManifestPayload,
     PayloadError, PayloadRefusal, PinnedBytes, ViewBudget, ViewLoadError,
 };
+
+#[expect(
+    unused_imports,
+    reason = "the executor facade exposes these when disk IVF tails are wired"
+)]
+pub use disk_ivf_pending::{SnapshotPendingError, SnapshotPendingRows};
 
 #[expect(
     unused_imports,
@@ -199,10 +206,7 @@ impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
     }
 
     fn check_owner(&self, id: MemoryId, row: &MemoryMetadata) -> Result<(), SpaceVectorsError> {
-        if row.memory_id() != id
-            || row.namespace_id != self.scope.namespace_id
-            || row.space_id_bytes != self.scope.space_id_bytes
-        {
+        if !owns_memory(self.scope, id, row) {
             return Err(SpaceVectorsError::MemoryOwnerMismatch);
         }
         Ok(())
@@ -234,6 +238,13 @@ impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
             Err(SpaceVectorsError::ForeignGeneration)
         }
     }
+}
+
+fn owns_memory(scope: RowScope, id: MemoryId, row: &MemoryMetadata) -> bool {
+    row.memory_id() == id
+        && id.namespace() == scope.namespace()
+        && row.namespace_id == scope.namespace_id
+        && row.space_id_bytes == scope.space_id_bytes
 }
 
 /// Run `body` over one snapshot of `read`'s generation, opened with `keys`.

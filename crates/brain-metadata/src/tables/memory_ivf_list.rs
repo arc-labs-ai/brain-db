@@ -11,7 +11,8 @@
 use brain_core::MemoryId;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use super::vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
+use super::memory_ivf_pending::PendingPlacementWriter;
+use super::vector_pointer::{VectorPointer, MEMORY_VECTOR_POINTERS_TABLE};
 
 /// Big-endian memory ID to IVF list and manifest sequence of placement.
 const MEMORY_IVF_LIST: TableDefinition<[u8; 16], (u32, u64)> =
@@ -42,6 +43,15 @@ pub enum MembershipTableError {
     Storage(#[from] redb::StorageError),
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+}
+
+impl From<MembershipTableError> for MemoryIvfListError {
+    fn from(error: MembershipTableError) -> Self {
+        match error {
+            MembershipTableError::Storage(source) => Self::Storage(source),
+            MembershipTableError::Table(source) => Self::Table(source),
+        }
+    }
 }
 
 /// Open every IVF membership table so snapshots can read an empty store.
@@ -156,7 +166,7 @@ impl CommittedPlacements {
 ///
 /// # Errors
 /// A stale sequence is refused before any writes. The caller must abort the
-/// transaction on redb errors.
+/// transaction on error.
 pub fn commit_placements(
     wtxn: &WriteTransaction,
     commit: &PlacementCommit,
@@ -172,13 +182,21 @@ pub fn commit_placements(
 
     let pointers = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     let mut placements = wtxn.open_table(MEMORY_IVF_LIST)?;
+    let mut pending =
+        PendingPlacementWriter::open(wtxn, (commit.sequence > applied).then_some(applied))?;
     let mut result = CommittedPlacements {
         placed: 0,
         skipped_without_vector: 0,
     };
     for &(memory, list) in &commit.placed {
         let key = memory.to_be_bytes();
-        if pointers.get(key)?.is_some() {
+        if let Some(row) = pointers.get(key)? {
+            let pointer = VectorPointer::from_bytes(row.value()).map_err(|_| {
+                redb::StorageError::Corrupted(
+                    "IVF placement has an invalid stored vector pointer".into(),
+                )
+            })?;
+            pending.place(memory, pointer)?;
             placements.insert(key, (list, commit.sequence))?;
             result.placed += 1;
         } else {
