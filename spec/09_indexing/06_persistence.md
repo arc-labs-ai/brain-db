@@ -1,160 +1,205 @@
-# 09.06 Index Persistence & Recovery
+# 09.06 Vector Index Persistence & Recovery
 
-The five per-shard HNSW indexes — memory, entity, statement, HyPE question and
-statement-question — hold **derived** state: every vector in them is
-reconstructable from durable redb payloads and metadata (§2a), so the shard
-can rebuild an index from its source rows. What differs is whether it has to.
+Every vector index of an exact space holds **derived** state. The source of
+truth for a memory's vector is its sealed row in the space's vector frames
+([`08.03 §7`](../08_storage/03_write_path.md)); membership, liveness and the
+embedding model are the memory's row in `MEMORIES_TABLE`. Any index can be
+rebuilt from those two. What differs per tier is whether the index survives a
+restart, where its bytes live, and what a crash leaves behind.
 
-The memory index has a graph snapshot, so its restart is a load plus a tail
-(§7). The entity index and the two question pools load stored vectors and
-rebuild their graphs. The statement index rebuilds from text, in the background.
-This file specifies each path and the durability contract that makes it
-lossless.
+This file specifies the three tiers of a space generation's memory-vector
+index, the on-disk layout of the persisted tier, its publish protocol, its
+crash recovery, and the memory budget every tier shares. The probe, the codes
+and the planner's choice are in [`07_hnsw_pq.md`](07_hnsw_pq.md).
 
-## 1. Why the graph is never maintained on disk
+## 1. The tiers of a generation
 
-`hnsw_rs` builds an in-memory graph with no cheap incremental on-disk insert, so
-there is no way to keep a dump current as writes land — only to rewrite the
-whole thing on a cadence. Brain does exactly that and no more: the memory
-index's graph is dumped whole when a snapshot is taken (§7), and nothing on the
-write path touches a graph file.
+| Tier | Structure | Resident | On disk | Survives restart |
+|---|---|---|---|---|
+| **Exact** | none: the exact scan over the generation's vector frames | nothing beyond the slot's warm set | the vector frames | nothing to survive |
+| **RAM ANN** | `MemoryAnn`: an `hnsw_rs` graph with full-precision nodes | the whole graph | nothing | no; rebuilt on demand |
+| **Disk IVF** | `DiskIvf`: resident centroids and list directory over sealed RaBitQ code chunks, reranked from the vector frames | manifest (centroids + directory), unflushed tails, cached chunks | manifest, chunk segments, vector frames | yes; restart loads the manifest and rebuilds only the tail |
 
-What the write path does instead is keep the *vectors* durable: one WAL append
-plus one redb write transaction, which is where the write-time vector lands.
-Recovery is then a pure function of durable state — load the most recent dump
-if there is a valid one, and derive the rest. See
-[`08.04 §8`](../08_storage/04_recovery.md).
+A generation holds at most one RAM ANN and one disk IVF. Which of them it
+builds is decided in bytes against budgets, never in row counts (§2). Which
+structure a given recall uses is decided per query by the planner from
+estimates ([`07_hnsw_pq.md §5`](07_hnsw_pq.md)).
 
-## 2. The five indexes
+Plaintext vectors and decrypted codes live only in RAM. No index is ever
+read through `mmap`: a page fault blocks the reading thread at an unplanned
+point and cannot be batched or bounded.
 
-| Index | Source of truth | Restore path | Trigger |
-|---|---|---|---|
-| Memory HNSW | Sealed vectors and membership in redb; graph snapshot is derived | Load a valid graph snapshot, add active redb entries past `taken_at_lsn`, and reconcile absent/inactive snapshot IDs. On snapshot failure, rebuild the full active set from redb. | startup, synchronous, before serving |
-| Entity HNSW | `ENTITY_VECTORS_TABLE` (preferred) + `ENTITIES_TABLE.canonical_name` (fallback) | read stored vector for each live entity; re-embed canonical name when the row is absent | startup, synchronous, before serving |
-| HyPE question pool | `hype_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no LLM call | startup, synchronous, before serving |
-| Statement-question pool | `statement_question_vectors` | read the durable question vectors and rebuild the graph; no embedder call, no templating | startup, synchronous, before serving |
-| Statement HNSW | `STATEMENTS_TABLE` (text) | seed the embed queue; `StatementEmbedWorker` repopulates the index | startup seeds the queue; worker repopulates in background |
+## 2. Which index a generation builds
 
-Only the memory index persists a graph; the other four are in-memory only and
-their files are never written. Each of the four is also reachable on demand
-through `POST /v1/rebuild?index=<target>&shard=N`, which accepts
-`memory_hnsw`, `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`, `all`,
-`tantivy_memory` and `tantivy_statement`. **There is no statement-HNSW rebuild
-target** — the statement corpus is refilled only by re-seeding its embed queue.
+Let `n` be the generation's vector rows (an O(1) count held by the resident
+records), `A` the shard's `VectorBudget` (§6) and `ann_bytes_per_node` the
+RAM ANN node size from its layout (`VECTOR_DIM × 4 + 2·m × 16`).
 
-Entity vectors are persisted at write time by the resolver (see §6) so the
-common path is a pure redb read with zero embedder calls. The fallback fires
-only for an entity whose vector row is absent. The statement embedder builds `subject + predicate
-+ object` text; seeding the embed queue with every live statement lets the
-existing worker reproduce those vectors without duplicating its text-assembly
-logic.
+- **No index** while the exact scan is the cheaper path. The planner asks for
+  an index (`ann_wanted`) only when a scan's estimate exceeds a probe's
+  ([`07_hnsw_pq.md §5`](07_hnsw_pq.md)). Because `exact_row` is measured, a
+  faster scan raises this boundary without a code change.
+- **RAM ANN** when `n × ann_bytes_per_node` fits what `A` has not reserved for
+  other generations.
+- **Disk IVF** when `n × ann_bytes_per_node > A` (it can never fit), or when the
+  budget refuses a RAM ANN reservation (`OverBudget`). The disk index is
+  persisted, so a refusal never repeats its build.
+- **Back to RAM ANN** only when `n × ann_bytes_per_node ≤ A / 2`. Leaving a tier
+  costs a rebuild; requiring a factor of two between the switch points bounds
+  rebuild work at O(1) amortised per row. The disk index of a generation that
+  moved back is kept until compaction drops it.
 
-### 2a. Boot and runtime vector sources
+## 3. On-disk layout of the disk IVF
 
-`RedbRebuildSource` resolves the active memory set and its sealed stored
-vectors through the namespace stores, for both boot and runtime rebuilds.
-There is no embedding in an arena slot: its 64 bytes contain only flags,
-version, provenance, timestamps and CRC. `ArenaSpaceVectorSource` returns
-`None`, and MUST NOT be used as a vector reconstruction source.
+The disk index lives beside the space's lexical indexes:
 
-A snapshot is a graph acceleration artifact, not a substitute for current
-membership. Tail insertion uses redb `encoded_at_lsn`; reconciliation removes
-snapshot IDs now absent or inactive, including memories reclaimed since the
-snapshot. A full rebuild uses the complete active redb set.
+```
+ns/<uuid>/spaces/<space>/derived/memory_ivf/
+  manifest-<seq>     sealed under the space payload key, CRC32C trailer
+  chunks/<segment>   append-only chunk segments
+```
 
-## 3. Liveness & idempotency
+**Manifest.** One sealed document per published state. It binds:
 
-- Tombstoned entities (`flags::TOMBSTONED`) and tombstoned statements are
-  skipped — the rebuild reflects only live rows.
-- Re-seeding the statement embed queue is idempotent: the worker skips any
-  statement already present in the HNSW, and re-enqueuing upserts the same row.
-- The memory HNSW rebuild folds the (empty-at-startup) pending buffer, so a
-  stray insert during boot can't be lost.
+| Field | Meaning |
+|---|---|
+| records identity | the space's records database the index was built from |
+| generation | the space generation it describes |
+| model fingerprint | the embedding model every coded vector was produced by |
+| rotation seed | the seed of the randomised Walsh–Hadamard rotation ([`07_hnsw_pq.md §3`](07_hnsw_pq.md)) |
+| chunk size | `CHUNK`, measured at build (§3.1) |
+| centroids | `nlist × VECTOR_DIM` f32 |
+| list directory | per list: chunk pointers, live count, dead count, radius (the largest distance from the centroid to a member) |
+| watermark | the vector placement `(segment, offset)` the index has covered |
 
-## 4. Startup ordering
+A manifest whose bound records identity, generation or model fingerprint does
+not match the space it is opened for is refused, and the index is `Absent`.
 
-WAL replay ([`08.04 §2`](../08_storage/04_recovery.md) steps 1–5) restores the
-arena + metadata first. The HNSW rebuilds (this file) are step 6, run before
-the shard is marked ready ([`08.04 §8`](../08_storage/04_recovery.md)), so the
-shard never serves with a half-populated semantic index. The statement HNSW is
-the one exception: it repopulates asynchronously via the embed-queue worker, so
-statement-scoped semantic search fills in shortly after the shard is ready.
-Memory recall — the primary path — is fully available at ready.
+**Chunk segments.** Same segment header and framing as vector segments: a
+64-byte CRC32C header, then length-prefixed sealed bodies. One chunk holds at
+most `CHUNK` bytes of code rows of **one list under one key domain**, and is
+sealed on its own. A list therefore holds one chunk per key domain present in
+it. Compaction writes a list's chunks contiguously, so a probe of the list is
+one extent.
 
-## 5. Recovery cost
+### 3.1 Chunk size
 
-Memory HNSW: O(load) from a snapshot, or O(N·log N) graph build on the fallback
-(see [`08.04 §8`](../08_storage/04_recovery.md) figures). Entity HNSW: N redb
-reads + graph build, with an embedding inference only per vector-less row.
-Statement HNSW: background, amortized over worker ticks, and off the critical
-path to ready.
+`CHUNK` is the bandwidth–delay product of the data device: measured latency ×
+measured bandwidth, sampled at the first build, rounded up to 4 KiB and
+recorded in the manifest. One chunk then costs about one I/O round trip. The
+target list size is one chunk of codes, so `nlist = ⌈n × code_row / CHUNK⌉`,
+and a list splits when it reaches `2 × CHUNK` (§5).
 
-## 6. Write-time vector persistence
+## 4. Key domains and erasure
 
-Entity vectors are written at resolve time into `ENTITY_VECTORS_TABLE`
-(`EntityId → [f32; 384]`, 1536 bytes of raw little-endian floats), so the
-entity index's startup is a redb read and a graph build with **zero embedder
-calls**. Re-embedding the canonical name is the fallback for a row whose vector
-is absent, which keeps a partial write from stalling the rebuild.
+**Every code is sealed under the same key as its vector.** A chunk holds rows
+of one subject, sealed under that subject's data key, or rows with no subject,
+sealed under the space payload key. This is the frame rule
+([`08.03 §7`](../08_storage/03_write_path.md)) applied to codes.
 
-Statement vectors are not stored. The statement index restores by seeding the
-embed queue and letting `StatementEmbedWorker` reproduce them from
-`subject + predicate + object` text — the same path that produced them
-originally, so there is no second text-assembly implementation to keep in
-agreement. That is affordable precisely because the statement index is the one
-index allowed to fill in after ready (§4).
+- **Subject erasure is immediate.** Destroying a subject's key makes its
+  vector rows and its codes unreadable at once. A chunk whose key is destroyed
+  fails to open and is skipped by a probe; its rows never take a candidate
+  slot.
+- **Resident plaintext follows the key.** The chunk cache is keyed by key
+  domain. Erasure drops every cached chunk of that domain, and invalidates the
+  RAM ANN of every generation holding the subject's rows, so no plaintext of an
+  erased subject stays resident.
+- **Bytes are reclaimed later.** Compaction rewrites the affected lists and
+  deletes the old segments when no pinned reader holds them.
 
-## 7. Memory-HNSW graph snapshot persistence
+The manifest holds no row data: centroids are means over many rows, and the
+directory holds counts and pointers.
 
-`SharedHnsw::save_snapshot` / `load_snapshot` persist the full-precision HNSW
-graph itself, so restart is O(load) for the memory index when a snapshot is
-available. A snapshot is a directory containing three files at one shared
-basename:
+## 5. Maintenance
 
-- `<basename>.hnsw.graph` — `hnsw_rs` graph dump.
-- `<basename>.hnsw.data` — `hnsw_rs` data dump.
-- `<basename>.brain` — the wrapper, written **last**, so its presence is the
-  marker for "snapshot complete". The 60-byte header has `BHNS` type magic
-  and CRC32C over bytes `[0..56)`. The reader also checks scope, exact
-  payload length and the wrapper footer hash; the wrapper body carries BLAKE3 hashes of both sibling files
-  for cross-file integrity, and the id map and tombstone bitmap that
-  interpret the graph. Any verification failure on load returns a clear error
-  and the caller (recovery) falls back to the full redb rebuild from §2.
+| Event | Effect on the disk IVF |
+|---|---|
+| Vector record commits | The row is assigned to its nearest centroid, encoded and appended to its list's tail for its key domain. No WAL record: the tail is derived from placements past the watermark. |
+| Tail reaches `CHUNK` | The tail is sealed into a chunk, appended to a chunk segment and fsynced; the next manifest publish includes it. |
+| Forget / retire | The list's dead count rises. The list is found through `MEMORY_IVF_LIST` (memory id → list, 16 + 4 B), written in the same transaction as the vector pointer. Correctness never depends on it: every candidate is re-read from the query's records snapshot. |
+| `dead_bytes ≥ live_bytes` on a list | Compaction rewrites the list into one contiguous extent in a new segment and publishes a manifest. Rewrite cost is O(1) amortised per delete (doubling argument). |
+| List reaches `2 × CHUNK` | Split by 2-means into two lists. Rows of neighbouring lists whose nearest centroid changed are reassigned; no other row moves. Lists stay balanced as data grows, so there is no global retrain. |
+| Subject erased | §4. |
 
-The snapshot binds a `taken_at_lsn` — the checkpoint's durable LSN — so recovery
-knows the WAL position past which redb entries must be replayed into the
-pending buffer to bring the loaded main forward.
+The initial build, checkpoints, compaction and splits all run as background
+jobs on the shard's single build seat, shared with RAM ANN builds. A build step
+is sized so its measured time stays within the measured p50 of a foreground
+recall, so a foreground recall waits at most one step. Each build logs one
+INFO summary: `lists`, `codes`, `bytes`, `build_ms`, `steps` and its outcome.
 
-**When the dump happens.** The snapshot worker takes one snapshot per cycle, on
-`[workers] snapshot_interval_sec` — 3600 s both as the compiled default and in
-both shipped configs — and skips an empty-HNSW shard so a freshly spawned shard
-does not snapshot nothing. Taking it brackets a checkpoint and then lays out a bundle
-directory, and the graph dump is part of the **bundle**: the checkpoint sequence
-itself — CHECKPOINT_BEGIN, msync the arena, CHECKPOINT_END — contains no index
-step. The triple is written after CHECKPOINT_END, beside the reflinked
-`arena.bin`, `metadata.redb` and WAL segments.
+The initial build samples a reservoir of vectors (sized from the build's
+budget reservation) by streaming frames in placement order, trains balanced
+centroids on it, then streams every live vector once more to assign, encode
+and append. It publishes a manifest whose watermark is the last placement
+processed.
 
-**Writes are never paused for it.** There is no drain and no write stall
-anywhere in the checkpoint or snapshot path: the sequence runs as a task on the
-shard's own executor, and a write that interleaves with it lands above
-`taken_at_lsn` and is replayed on restore. See
-[08.05](../08_storage/05_checkpointing.md) §3a for why the durable watermark
-makes a drain unnecessary, and §13 there for what the dump costs on a large
-shard (~30-60 s for 10M memories) — the one part of a snapshot cycle that does
-scale with memory count.
+## 6. Publish protocol
 
-Recovery picks the most-recent valid snapshot under `<snapshots_root>/`. The
-bundle's manifest deliberately omits the triple from the files it hashes: a
-restored bundle rebuilds the index rather than trusting a graph out of it, so
-the dump accelerates *this* shard's own restart and nothing else
-([03_hnsw_lifecycle.md](03_hnsw_lifecycle.md) §9).
+A manifest becomes visible only through this sequence:
 
-Entity-vector persistence (§6) is the analogous mechanism for the entity HNSW,
-without the graph dump — the entity index rebuilds the graph from stored
-vectors. A statement-vector / graph snapshot is a possible future
-optimization; today's statement HNSW restores via the embed queue.
+1. Every chunk it references is written and its segment fsynced.
+2. The manifest is written to a temporary file, sealed, with its CRC32C
+   trailer, and fsynced.
+3. It is renamed to `manifest-<seq>` with a no-replace rename.
+4. The directory is fsynced.
+
+A manifest is published at build completion, after each compaction or split,
+and at a checkpoint whenever the tails hold `CHUNK × nlist` bytes in total.
+The previous manifest and any segment it references stay on disk until no
+pinned reader holds them (the snapshot-set mechanism vector frames use).
+
+## 7. Crash recovery
+
+| Failure | Behaviour |
+|---|---|
+| Crash during a chunk write | The chunk is in no published manifest. The segment's torn tail fails framing validation and is truncated at the next open. |
+| Crash during a manifest publish | The no-replace rename makes either the old or the new manifest visible, never a mix. |
+| Manifest fails its CRC or its open | The index is `Absent` and is rebuilt in the background. |
+| Manifest older than the data | The tail is rebuilt: codes for placements past the watermark are recomputed from the frames. The checkpoint rule (§6) bounds this to at most one chunk per list. |
+| Manifest bound to other records, generation or model | Refused; `Absent`; rebuilt. |
+
+Chunk AEAD tags authenticate every code byte; the manifest carries a seal and a
+CRC32C trailer; segment headers carry CRC32C.
+
+While a disk index is `Absent`, `Building` or `Loading`, the planner serves
+the space from the paths that are ready: the RAM ANN if one fits, otherwise
+the exact scan bounded by its deadline share, reported `SemanticPartial` when
+it stops early. A rebuild of a 1M-row space reads its frames twice at device
+bandwidth and runs on the build seat; it never blocks a recall.
+
+**The RAM ANN is not persisted.** After a restart every generation's RAM ANN is
+`Absent` and is rebuilt on demand. It is admitted new vectors as their records
+commit, tombstones retired ids, and is dropped on invalidation.
+
+## 8. Lazy loading and the shared budget
+
+| Stage | Loaded when | Resident until |
+|---|---|---|
+| Manifest (centroids + directory) | the first recall that plans the disk IVF on a resident generation (`Loading` costs one manifest read) | the generation is evicted, or the budget's CLOCK evicts it |
+| Tails | rebuilt at manifest load from placements past the watermark | flushed into a chunk |
+| Chunks (decrypted) | on a probe | evicted by the budget's CLOCK |
+| Full vector rows | per rerank | not cached |
+| Records rows | per candidate re-read | the slot's redb page cache |
+
+**One `VectorBudget` per shard**, sized from the machine's graph-cache share
+(`MachineBounds::space_graph_cache_bytes_per_store`), charges every resident
+vector structure: RAM ANN nodes, disk IVF manifests and tails, and cached
+chunks, each by its bytes, through RAII reservations. One CLOCK spans them.
+Its second chance is weighted by measured reload cost ÷ bytes: an evicted
+chunk costs one read to reload, an evicted RAM ANN costs a full rebuild unless
+its generation also has a disk index. No entry outlives its reservation, and
+the budget is never exceeded.
+
+## 9. Other vector sets
+
+The statement-vector, answered-question and entity sets of an exact space are
+warm sets sized from the slot budget, loaded from their sealed frames and never
+persisted. A set over its capacity reports `OverCapacity`, and a recall runs
+without that lane.
 
 ---
 
-*Continue to [`07_hnsw_pq.md`](07_hnsw_pq.md) for product quantization, then
-[`08_failure_modes.md`](08_failure_modes.md) for failure modes.*
+*Continue to [`07_hnsw_pq.md`](07_hnsw_pq.md) for the disk index's codes,
+probe and planner path, then [`08_failure_modes.md`](08_failure_modes.md) for
+failure modes.*

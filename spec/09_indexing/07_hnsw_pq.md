@@ -1,200 +1,212 @@
-# 09.07 Product Quantization
+# 09.07 The Disk Vector Index: IVF + RaBitQ
 
-> **TL;DR. Product quantization is not in Brain's read path.** Every HNSW
-> corpus in every shard runs at full precision, scoring exact cosine, and no
-> search, insert, rebuild, snapshot or admin operation touches a PQ code. What
-> exists is `crates/brain-index/src/pq/` — a complete, compiled, tested
-> implementation of PQ training, encoding, ADC/SDC distance and re-ranking that
-> **nothing outside its own module calls.** `IndexParams` has no `pq` field, the
-> published `MainEpoch` has no codebook, and the snapshot format
-> carries no codebook sibling. This file specifies the
-> module that exists and is explicit about the integration that does not.
+> **TL;DR.** A space too large for its memory-vector index to stay in RAM is
+> served by an on-disk IVF index. Its list centroids and directory are
+> resident (about 2 B per memory). Its posting lists hold 1-bit RaBitQ codes in
+> chunks sealed under each subject's key. A probe reads the planned lists in
+> one batched I/O round and the full vectors of the rerank set in a second.
+> RaBitQ's error bound picks the rerank set. Every candidate is reranked
+> exactly from its sealed vector and re-read from the query's records
+> snapshot, so the index can miss a row but never vouch for one.
 
 ## Status
 
 | Field | Value |
 |---|---|
-| Status | **Not shipped.** Module compiled, never invoked on any production path |
-| Audience | Implementers who would wire PQ in; readers deciding whether PQ explains a memory figure (it does not) |
-| Voice | Normative about what exists; roadmap clearly labelled as such |
-| Depends on | [09.00 Purpose](00_purpose.md), [09.01 HNSW Basics](01_hnsw_basics.md), [09.03 HNSW Lifecycle](03_hnsw_lifecycle.md), [09.04 Concurrency](04_concurrency.md) |
-| Referenced by | [01.07 Wedges & Roadmap](../01_architecture/07_wedges_and_roadmap.md) (the IVF+PQ wedge remains open) |
+| Status | Specified; the intended design for spaces past the RAM budget |
+| Audience | Implementers of the disk tier, the planner and the recall trace; capacity planners |
+| Voice | Normative |
+| Depends on | [09.06 Persistence](06_persistence.md), [08.03 Write Path](../08_storage/03_write_path.md) |
 
-## 1. What is absent
+Product quantization is not part of Brain. RaBitQ replaces it.
 
-An operator or a capacity planner needs this list before anything else in the
-file, because each item is somewhere PQ would have to appear and does not:
+## 1. Tiers and the planner
 
-- **No configuration.** There is no `[pq]` section, no `pq` key under `[hnsw]`,
-  and no `pq` field on `IndexParams` — whose fields are exactly `m`,
-  `ef_construction`, `ef_search`, `ef_search_max`, `ef_factor`. The config
-  structs use `deny_unknown_fields`, so inventing a key is a boot failure.
-- **No PQ in a published generation.** `MainEpoch` holds an `HnswIndex` and an
-  `epoch_id`. There is nowhere for a codebook or an SDC table to live across a
-  generation swap.
-- **No PQ in the graph payload.** The memory index is `Hnsw<f32, DistCosine>`.
-  Nodes carry full-precision vectors and `HnswIndex::search` returns exact
-  cosine similarity; its own contract states the score needs no re-rank.
-- **No PQ in a snapshot.** The snapshot carries full-precision HNSW, two `hnsw_rs` siblings and no codebook file, with
-  cross-file BLAKE3 over those two only ([`03_hnsw_lifecycle.md`](03_hnsw_lifecycle.md) §5.1).
-- **No activation surface.** `/v1/rebuild?index=` accepts `memory_hnsw`,
-  `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`, `all`,
-  `tantivy_memory` and `tantivy_statement`. There is no codebook-rebuild
-  target and no PQ toggle on any wire verb.
-- **No recall gate and no revert.** Nothing samples recall anywhere in the
-  engine — the maintenance worker stamps `recall_estimate = 1.0` because
-  query-sample logging is not wired — so there is no mechanism that could
-  detect PQ recall loss or revert a corpus on it.
+A space generation's memory vectors are reachable through up to three
+structures ([`06_persistence.md §1`](06_persistence.md)):
 
-**Consequence for capacity planning.** Per-vector residency is the
-full-precision figure: a sealed redb `memory_vectors` row and `hnsw_rs`'s
-per-node `Vec<f32>` copy. Arena capacity adds 64 metadata bytes per slot,
-not another vector. PQ reduces none of these allocations today.
-
-## 2. What exists
-
-`crates/brain-index/src/pq/` is a closed, self-contained module. Its public
-surface, re-exported from the crate root:
-
-| Item | Module | What it is |
+| Path | Structure | Result |
 |---|---|---|
-| `PqParams`, `PqParamsError` | `pq::params` | Knobs and their validation |
-| `PQ_BITS_V1`, `PQ_CENTROIDS_PER_SUBSPACE` | `pq::params` | `8` and `256` |
-| `MIN_TRAINING_SAMPLE`, `MAX_TRAINING_SAMPLE` | `pq::params` | `4_096` and `1_048_576` |
-| `Codebook`, `CodebookError` | `pq::codebook` | The trained quantiser, with `serialize` / `deserialize` over a magic + version header |
-| `train`, `KmeansError` | `pq::kmeans` | Deterministic k-means++ trainer |
-| `encode`, `encode_batch`, `EncodeError` | `pq::encode` | Vector → `[u8; m]` code |
-| `adc`, `sdc`, `Lut`, `LutGuard`, `SdcTable`, `PqDist`, `install_search_lut` | `pq::distance` | The two distance kernels and the thread-local LUT installation |
-| `bootstrap_codebook`, `BOOTSTRAP_M` | `pq::bootstrap` | A process-global codebook trained once, lazily, from a fixed-seed synthetic sample |
-| `rerank` | `pq::rerank` | Exact-cosine re-rank of ADC candidates against a caller-supplied vector lookup |
+| `exact` / `exact-bounded` | exact scan over the vector frames | exact; `exact-bounded` stops at its deadline share |
+| `ann` | RAM ANN (`MemoryAnn`) | approximate candidates, exact re-scores |
+| `ivf` | disk IVF (`DiskIvf`) | approximate candidates, exact rerank |
 
-Every one of these is reachable only from the module's own unit tests. A grep
-for any of them across `crates/` outside `pq/` and the crate's `lib.rs`
-re-export list returns nothing.
+The tier says which structures a generation has. The planner picks the path
+per query, by estimate (§5). The executor runs exactly the planned path; it
+never swaps a path at execution.
 
-## 3. Parameters
+## 2. Sizes per memory
 
-Default product quantization parameters
+| Item | Bytes per memory | At 1M |
+|---|---:|---:|
+| Disk: full vector row, sealed on its own | 4,128 | 4.1 GB |
+| Disk: code row | 152 | 152 MB |
+| Disk: `MEMORY_IVF_LIST` entry | 20 (+ B-tree overhead) | ~40 MB |
+| RAM: centroids + directory | ~2 | ~2 MB |
+| RAM: cached chunks | bounded by `VectorBudget`, not per memory | |
+| RAM ANN node (for comparison) | 4,608 | 4.6 GB |
 
-| Field | Default | Validated range | Notes |
-|---|---|---|---|
-| `m` | 8 | must divide `VECTOR_DIM` (384) evenly, non-zero | 384 / 8 = 48-dim subspaces |
-| `bits` | 8 | **only** 8 | 256 centroids per subspace; a `[u8; m]` code. `bits = 4` is rejected |
-| `training_sample` | 65_536 | 4_096 ..= 1_048_576 | |
-| `kmeans_iters` | 25 | 5 ..= 100 | Lloyd iterations; the bound is on total passes, not converged ones |
-| `rerank_factor` | 4 | 1 ..= 16 | Over-fetch factor `K′ = rerank_factor · K` |
+## 3. Codes
 
-`PqParams` is a free-standing struct. Nothing in the engine holds one.
+- **One bit per dimension.** A code is `VECTOR_DIM` bits of the rotated,
+  centroid-normalised vector (RaBitQ, [arXiv 2405.12497](https://arxiv.org/abs/2405.12497)).
+  No codebook is trained, so codes do not drift as the data grows.
+- **Rotation.** A randomised fast Walsh–Hadamard transform: random sign flips
+  followed by a Hadamard transform, O(D log D) per vector. Its seed is in the
+  manifest.
+- **Normalisation.** Each vector is encoded relative to its list's centroid.
+- **Code row.** Memory id (16 B) + `VECTOR_DIM` bits (128 B) + two f32
+  factors, `‖o − c‖` and `⟨ō, o⟩` (8 B) = 152 B.
+- **Estimator.** For a query, each code yields a distance estimate with a lower
+  and an upper bound. The bound's confidence parameter ε₀ = 1.9 is the
+  paper's (failure probability ≤ 2·exp(−c₀ε₀²)), a protocol fact, not a tuned
+  value.
 
-## 4. Codebook training
+## 4. Probe
 
-A codebook is `m` subspace codebooks of `2^bits` centroids each, every centroid
-`D/m` floats wide: `m × 2^bits × (D/m) × 4` bytes. At the defaults that is
-`8 × 256 × 48 × 4 = 393_216` bytes.
+One plan, one execution:
 
-`train(sample, params, seed)` runs, per subspace `s ∈ [0, m)`:
+1. **Centroids.** Score the query against every resident centroid
+   (`nlist × VECTOR_DIM` flops).
+2. **List order.** Order lists by centroid distance. The plan fixes
+   `lists_planned` from its share (§5).
+3. **Round 1.** Read every planned list's extent in one I/O batch (§6). Open
+   each chunk with its key domain's key. A chunk whose key is destroyed fails to
+   open and is skipped. Score every code and keep its bounds.
+4. **Early stop.** A list whose triangle lower bound `d(q, c) − radius`
+   exceeds the current k-th smallest upper bound cannot hold a top-k row, and
+   is not read.
+5. **Rerank set.** Every candidate whose lower bound is below the k-th
+   smallest upper bound, k being the lane depth the plan asks for. No
+   oversampling factor exists.
+6. **Round 2.** Read the full vector row of every rerank candidate in one I/O
+   batch, open it with its key, and score it exactly. Re-read each candidate's
+   `MEMORIES_TABLE` row from the query's snapshot: liveness, `admits_row`,
+   model fingerprint and the caller's predicate, the same routine the exact
+   scan uses.
+7. **Candidates.** Keep the best `VECTOR_CANDIDATES` by exact score.
 
-1. Slice each sample vector to its `s`-th `D/m`-wide chunk.
-2. k-means++ seeding: one point drawn from the sample, then each further
-   centroid drawn with probability weighted by squared distance to the nearest
-   already-chosen centroid.
-3. `kmeans_iters` Lloyd iterations: assign each point to its nearest centroid,
-   recompute each centroid as the mean of its assignments.
-4. A centroid that receives zero assignments is re-seeded from the point
-   furthest from any centroid, inside the same iteration.
+A forgotten, tombstoned, erased or not-yet-visible memory never surfaces: the
+re-read refuses it whatever the codes say.
 
-**Determinism** comes from the `seed` argument, not from the sample's contents.
-The trainer derives one SplitMix64 stream per subspace by mixing the caller's
-seed with the subspace index, so the same `(sample, seed)` pair always yields
-the same codebook. Two shards training on different samples produce different
-codebooks, and codebooks are not interchangeable between them.
+A memory whose vector record has committed but is not yet in a flushed chunk
+is in its list's resident tail and is scored with the chunk codes.
 
-`bootstrap_codebook()` is the one caller-free entry point: it trains once per
-process, lazily, at `BOOTSTRAP_M = 8` against a synthetic sample generated from
-a fixed seed, so every process in a deployment would observe the same cold-start
-codebook. It is a `OnceLock`; nothing in the shard reads it.
+## 5. Planner cost model
 
-## 5. Encoding
+The planner holds per-shard measured running means (`MeasuredCost`, atomics):
+
+| Cost | What it measures |
+|---|---|
+| `exact_row` | one exact-scan row |
+| `ann_probe` | one RAM ANN probe including its re-scores |
+| `io_round` | one batched I/O round trip |
+| `chunk_byte` | read + open + score, per byte of codes |
+| `rerank_row` | one full-row read + open + exact score |
+| `record_row` | one records re-read |
+| `manifest_load` | loading a manifest |
+
+Estimates for each structure that is ready:
 
 ```
-for s in 0..m:
-    chunk = v[s*(D/m)..(s+1)*(D/m)]
-    c[s] = argmin_k ||chunk - codebook[s][k]||²
+exact   = n × exact_row
+ann     = ann_probe
+ivf(p)  = 2 × io_round + p × list_bytes × chunk_byte
+          + rerank_expected × (rerank_row + record_row)
+          [+ manifest_load while Loading]
 ```
 
-`O(2^bits · D)` per vector — 98 304 multiplies at the defaults. `encode_batch`
-amortises the setup across a slice of vectors.
+`rerank_expected` is the generation's measured mean rerank-set size, starting
+at the lane depth.
 
-## 6. Distance computation
+The rule: **the cheaper path by estimate, bounded by the deadline share.**
 
-### 6.1 Asymmetric Distance Computation (ADC)
+1. `exact_row` unmeasured → `exact`, bounded by its share; running it is how
+   the cost is learned.
+2. Among the ready approximate structures, the one with the lowest estimate
+   below `exact` → `ann` or `ivf`. For `ivf`, `p` is the largest list count
+   whose `ivf(p)` fits the share, at least one; the early stop (§4) may read
+   fewer.
+3. Otherwise `exact` if it fits its share, else `exact-bounded`.
+4. `ann_wanted` is set when no approximate structure is ready and a probe
+   would be cheaper than the scan; the server then builds the tier
+   [`06_persistence.md §2`](06_persistence.md) selects.
 
-Query full-precision, target a PQ code. Higher recall than SDC because the
-query side carries no quantisation error.
+Disk index states visible to the planner: `Absent`, `Building`, `Loading`
+(manifest not resident; costs one manifest read), `Ready { lists, codes, dead }`.
 
-`Lut` is built once per query, before traversal:
+## 6. Reads
+
+- **Port.** `PageSource::read_batch(&[Extent])` returns the extents' bytes in
+  request order.
+- **Mechanism.** glommio `DmaFile` (O_DIRECT) on the shard executor. Its reads
+  are io_uring submissions. Each probe step issues its extents as one batched,
+  vectored submission: all planned list chunks in round 1, all rerank rows in
+  round 2. Queue depth per batch is the number of extents in it.
+- **Fallback.** Buffered reads where O_DIRECT is unavailable (for example
+  overlay or tmpfs filesystems). The choice is made when the file is opened,
+  from a probe of the filesystem, not from a flag.
+- **No blocking reads on the recall path.** No `pread` on a blocking pool and
+  no `mmap`.
+- **Alignment.** Extents are aligned to the device's direct-I/O alignment; a
+  read returns the requested range within the aligned buffer.
+
+## 7. Visibility
+
+**EXPLAIN** prints the planned path, its estimate and its share:
 
 ```
-for s in 0..m:
-    chunk_q = query[s*(D/m)..(s+1)*(D/m)]
-    for k in 0..2^bits:
-        LUT[s][k] = ||chunk_q - codebook[s][k]||²
+Access strategy=Vector path=ivf lists=12/487 rerank_est=38 io_rounds=2 estimate_us=… share_us=…
 ```
 
-`m · 2^bits · 4` bytes = 8 KiB at the defaults.
+**Trace.** `space_reads[]` reports strategy `DiskIvf` for an `ivf` path, with:
 
-`adc(LUT, code)` is then `m` table lookups and `m` adds — `O(m)` per candidate
-instead of `O(D)`. `install_search_lut` installs a `Lut` into a thread-local and
-returns a `LutGuard`; `PqDist` is the `hnsw_rs` `Distance` impl that reads it.
+| Field | Meaning |
+|---|---|
+| `lists_read` | lists whose chunks were read |
+| `chunks_opened` | chunks opened (destroyed-key chunks excluded) |
+| `codes_scored` | codes scored by the estimator |
+| `rows_reranked` | full rows read and scored exactly |
+| `bytes_read` | bytes read in both rounds |
+| `cache_hits` | chunks served from the chunk cache |
+| `io_wait_us` | time spent waiting on I/O completions |
+| `complete` | the path ran to its end within its share |
 
-### 6.2 Symmetric Distance Computation (SDC)
+The RAM ANN path reports strategy `ResidentHnsw`; the exact paths report
+`Rescore`.
 
-Both endpoints are codes — the shape graph construction would need, since an
-inserter has no full-precision query. `SdcTable` precomputes
-`SDC[s][i][j] = ||codebook[s][i] - codebook[s][j]||²`, `m · (2^bits)² · 4`
-bytes = 2 MiB at the defaults. `sdc(table, code_a, code_b)` sums `m` lookups.
+**Degraded markers** on the recall frame:
 
-SDC carries quantisation error on both sides. For graph construction that is
-tolerable — the graph is approximate by nature and construction error is
-dominated by `ef_construction`'s breadth.
+| Marker | Meaning |
+|---|---|
+| `SemanticApproximate` | the semantic lane's candidates came from an approximate index (`ann` or `ivf`); ranks and scores are exact |
+| `SemanticPartial` | the semantic lane read part of the space: an exact path stopped at its share, or an `ivf` path's share ended before round 2 |
 
-### 6.3 Re-rank
+Precedence, most information lost first: `SemanticUnavailable`,
+`SemanticPartial`, `SemanticApproximate`, `GraphWalk`.
 
-`rerank(candidates, query, k, arena_lookup)` takes ADC-ordered candidates,
-resolves each id through the caller's lookup closure, scores exact cosine (a
-plain dot product, since BGE output is L2-normalised), re-sorts descending and
-truncates to `k`. A lookup returning `None` drops that candidate silently, so
-the result may be shorter than `k`.
+## 8. Accuracy
 
-The closure is the module's only dependency on vector storage.
+- **Guarantee.** Whenever a probed list holds the true nearest neighbour, it
+  reaches the rerank set with the bound's stated probability, and its returned
+  score is exact.
+- **Target.** Lane recall@10 ≥ 0.95 at the default share, measured against an
+  exact scan. This is an acceptance observation, not a code constant.
+- **Online audit.** On recalls that finish with slack under their share, the
+  shard queues the query vector for a background exact audit on the build
+  seat. Each tier's recall@k is kept as a running mean in metrics and reported
+  in the trace of later recalls, so drift or compaction regressions are
+  visible without a benchmark.
 
-## 7. What wiring PQ in would require
+## 9. What this file does not cover
 
-Roadmap, not a specification of behaviour — none of this is built, and no
-sequencing is committed:
-
-1. A `pq` field on `IndexParams`, a `[hnsw]` key to populate it, and
-   validation that rejects it where a corpus cannot support it.
-2. A codebook and `SdcTable` carried on the published generation, so a reader
-   observing a new graph observes the matching quantiser in the same
-   `ArcSwap::store`.
-3. A typed codebook field in the snapshot wrapper, with an integrity check for the codebook.
-4. A rebuild target that trains and re-encodes a corpus, reachable from
-   `/v1/rebuild?index=`.
-5. A recall evaluation. Nothing measures recall today, so there is no baseline
-   to compare a PQ corpus against and no signal that could gate activation.
-
-## 8. What this file does not cover
-
-- **Pure IVF** (coarse cells, no graph). Still in the wedge backlog (§01.07).
-- **Multi-codebook variants** (residual PQ, optimised PQ). Not implemented in
-  any form.
-- **A PQ wire or admin surface.** None exists to document.
+- **A navigation graph over centroids.** Spaces beyond about 10M rows would
+  need one to keep the centroid scan small. Not specified.
+- **Boundary replication** (a row in several lists). Off.
+- **Multi-bit codes.** One bit per dimension unless measurement shows the
+  rerank set too large.
 
 ---
 
 *Continues from [`06_persistence.md`](06_persistence.md); continue to
-[`08_failure_modes.md`](08_failure_modes.md). The architectural
-wedge this file does **not** resolve is in
-[`01_architecture/07_wedges_and_roadmap.md`](../01_architecture/07_wedges_and_roadmap.md)
-under "IVF + Product Quantization on top of HNSW".*
+[`08_failure_modes.md`](08_failure_modes.md).*
