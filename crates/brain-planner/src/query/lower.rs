@@ -505,7 +505,16 @@ fn lower_lane(
             }
             let rows = stats.vector_rows();
             let access = match (rows, stats.vector_access()) {
-                (Some(rows), Some(vector_stats)) => VectorAccess::plan(rows, &vector_stats, limit),
+                (Some(rows), Some(vector_stats)) => {
+                    // The index holds the space's current rows only: a read that filters
+                    // rows or asks for another memory state reads them exactly.
+                    let vector_stats = if bound.row_predicate() == RowPredicateSummary::Unfiltered {
+                        vector_stats
+                    } else {
+                        vector_stats.with_filtered_rows()
+                    };
+                    VectorAccess::plan(rows, &vector_stats, limit)
+                }
                 _ => VectorAccess::unplanned(),
             };
             (

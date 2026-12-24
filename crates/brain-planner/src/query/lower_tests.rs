@@ -17,6 +17,14 @@ use crate::retrieval::fusion::DEFAULT_K;
 const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
 
 fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
+    bound_with(generation, dimension, RowPredicateSummary::Filtered)
+}
+
+fn bound_with(
+    generation: u128,
+    dimension: Option<usize>,
+    predicate: RowPredicateSummary,
+) -> BoundQuery {
     let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
     let identity = SpaceIdentity::new(
         namespace,
@@ -28,7 +36,7 @@ fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
         QueryScope::from_authorized(identity),
         Some("cue"),
         dimension,
-        RowPredicateSummary::Filtered,
+        predicate,
         3,
         Instant::now() + Duration::from_secs(60),
     )
@@ -753,11 +761,54 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
                 assert_eq!(
                     vector_leaf(chosen.pipeline().unwrap()),
                     (
-                        VectorAccess::plan(rows, &stats, limit),
+                        VectorAccess::plan(rows, &stats.with_filtered_rows(), limit),
                         Estimate::Exact(rows)
                     )
                 );
             }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// The index holds the space's current rows only: an unfiltered recall probes a ready
+    /// index cheaper than the scan, and a recall that filters rows or reads another memory
+    /// state scans every row instead, so it returns the same members as an exact read.
+    #[test]
+    fn only_an_unfiltered_recall_probes_the_index(
+        rows in 1_000u64..100_000_000,
+        dead in 0u64..1_000,
+    ) {
+        let stats = VectorAccessStats::new(
+            AnnState::Ready { nodes: rows, tombstoned: dead.min(rows - 1) },
+            VectorCosts::new(
+                Some(Duration::from_micros(5)),
+                Some(Duration::from_micros(500)),
+                Some(Duration::from_millis(5)),
+            ),
+            Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        for (predicate, probes) in [
+            (RowPredicateSummary::Unfiltered, true),
+            (RowPredicateSummary::Filtered, false),
+        ] {
+            let bound = bound_with(3, Some(384), predicate);
+            let lane = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
+            let plan = planned(
+                &bound,
+                &hydrate_ranked(&bound, lane),
+                None,
+                observed(rows, rows, LexicalState::Ready).with_vector_access(stats),
+            )
+            .unwrap();
+            let (access, _) = vector_leaf(plan.pipeline().unwrap());
+            proptest::prop_assert_eq!(
+                matches!(access.path(), VectorPath::Ann { .. }),
+                probes,
+                "{:?}",
+                predicate
+            );
         }
     }
 }

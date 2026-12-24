@@ -48,8 +48,7 @@ mod warm_readiness;
 
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
 pub use memory_ann::{
-    ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, AnnStepRead, AnnStepRows, MemoryAnn,
-    PinnedAnn,
+    ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, AnnStepRead, MemoryAnn, PinnedAnn,
 };
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,

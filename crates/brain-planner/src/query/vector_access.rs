@@ -94,6 +94,11 @@ pub struct VectorAccessStats {
     time_left: Duration,
     /// The index's default probe width; a probe never reads a narrower beam.
     ef_search: NonZeroUsize,
+    /// The widest beam the index runs; `None` when it runs any beam.
+    max_beam: Option<NonZeroUsize>,
+    /// The read admits rows other than the index's (a row filter, or a memory state the index
+    /// does not hold), so a probe's beam cannot stand for the rows the read admits.
+    filtered: bool,
 }
 
 impl VectorAccessStats {
@@ -109,7 +114,38 @@ impl VectorAccessStats {
             costs,
             time_left,
             ef_search,
+            max_beam: None,
+            filtered: false,
         }
+    }
+
+    /// The same statistics for an index that runs no beam wider than `max_beam`.
+    #[must_use]
+    pub const fn with_max_beam(self, max_beam: NonZeroUsize) -> Self {
+        Self {
+            max_beam: Some(max_beam),
+            ..self
+        }
+    }
+
+    /// The same statistics for a read whose admitted rows are not the index's rows: a row
+    /// filter, or a memory state the index does not hold. Such a read never probes the index.
+    #[must_use]
+    pub const fn with_filtered_rows(self) -> Self {
+        Self {
+            filtered: true,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn max_beam(&self) -> Option<NonZeroUsize> {
+        self.max_beam
+    }
+
+    #[must_use]
+    pub const fn filtered(&self) -> bool {
+        self.filtered
     }
 
     #[must_use]
@@ -190,9 +226,15 @@ impl VectorAccess {
     /// re-reads and re-scores each of its `ef` candidates through the scan's row routine. A
     /// ready index whose probe is estimated cheaper is probed with a beam widened by the
     /// inverse of its live ratio, so the tombstoned nodes it skips still leave the beam it
-    /// asked for. Otherwise the scan runs, within its share of the time left (the estimate's
-    /// part of the estimate plus the measured execution after the lane), and a scan estimated
-    /// dearer than a probe asks for the index when the space has none.
+    /// asked for; a read whose admitted rows are not the index's rows, or a beam wider than the
+    /// index runs, is never probed. Otherwise the scan runs, within its share of the time left:
+    /// what the rest of the recall's measured execution leaves of it.
+    ///
+    /// A scan asks for the index (when the space has none, or one refused for budget) only
+    /// when a probe is estimated cheaper and the scan is a material part of the recall: dearer
+    /// than the rest of the recall's execution, or than its own share. An index cannot save a
+    /// recall more than the scan costs, so a space whose scan is a minor part of its recalls
+    /// stays exact and leaves the shard's index memory to the spaces that need it.
     #[must_use]
     pub fn plan(rows: u64, stats: &VectorAccessStats, limit: NonZeroUsize) -> Self {
         let costs = stats.costs;
@@ -219,7 +261,10 @@ impl VectorAccess {
                 };
             }
         }
-        let wanted = stats.ann == AnnState::Absent
+        let material = exact > exact_share || costs.rest.is_some_and(|rest| exact > rest);
+        let wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
+            && !stats.filtered
+            && material
             && probe_estimate(costs, unwidened_beam(stats, limit)) < exact;
         Self {
             path: if exact <= exact_share {
@@ -269,21 +314,28 @@ fn unwidened_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> NonZeroUsiz
 }
 
 /// The beam a probe of the ready index reads: the unwidened beam × nodes ÷ live nodes, at
-/// most every node. `None` when no index is ready or it holds no live node.
+/// most every node. `None` when no index is ready, it holds no live node, the read admits
+/// rows other than the index's, or the beam is wider than the index runs (a probe would
+/// return fewer live candidates than planned).
 fn probe_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> Option<NonZeroUsize> {
     let AnnState::Ready { nodes, .. } = stats.ann else {
         return None;
     };
+    if stats.filtered {
+        return None;
+    }
     let live = stats.ann.live_nodes();
     if live == 0 {
         return None;
     }
     let base = unwidened_beam(stats, limit).get() as u64;
     let widened = base.saturating_mul(nodes).div_ceil(live).min(nodes.max(1));
-    Some(
-        NonZeroUsize::new(usize::try_from(widened).unwrap_or(usize::MAX))
-            .unwrap_or(NonZeroUsize::MIN),
-    )
+    let ef = NonZeroUsize::new(usize::try_from(widened).unwrap_or(usize::MAX))
+        .unwrap_or(NonZeroUsize::MIN);
+    if stats.max_beam.is_some_and(|max| ef > max) {
+        return None;
+    }
+    Some(ef)
 }
 
 /// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, `ef`
@@ -301,10 +353,15 @@ fn scaled(per_row: Duration, rows: u64) -> Duration {
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
-/// The lane's part of `time_left`: its cost against its cost plus the execution after it,
-/// split equally while either is unmeasured.
+/// The lane's part of `time_left`, measured from plan time: what the rest of the recall's
+/// measured execution leaves, so a lane that stops at its share leaves the rest the time it
+/// needs. While the rest is unmeasured, the lane's cost against its cost plus the rest's,
+/// split equally while both are unmeasured.
 fn share_of(lane: Option<Duration>, rest: Option<Duration>, time_left: Duration) -> Duration {
-    StageShare::of_costs(&[lane, rest]).of(time_left)
+    match rest {
+        Some(rest) => time_left.saturating_sub(rest),
+        None => StageShare::of_costs(&[lane, rest]).of(time_left),
+    }
 }
 
 #[cfg(test)]
@@ -378,8 +435,7 @@ mod tests {
             let share = access.share().unwrap();
             prop_assert!(share <= stats.time_left());
             let exact = stats.costs().exact_row().map(|row| scaled(row, rows));
-            let exact_share =
-                StageShare::of_costs(&[exact, stats.costs().rest()]).of(stats.time_left());
+            let exact_share = share_of(exact, stats.costs().rest(), stats.time_left());
             let cheaper_probe = exact.zip(probe_beam(&stats, limit)).and_then(|(exact, ef)| {
                 (probe_estimate(stats.costs(), ef) < exact).then_some(ef)
             });
@@ -400,9 +456,51 @@ mod tests {
                 }
             }
             if access.ann_wanted() {
-                prop_assert_eq!(stats.ann(), AnnState::Absent);
+                prop_assert!(matches!(stats.ann(), AnnState::Absent | AnnState::OverBudget));
+                prop_assert!(!stats.filtered());
                 let probe = probe_estimate(stats.costs(), unwidened_beam(&stats, limit));
-                prop_assert!(exact.is_some_and(|exact| probe < exact));
+                let exact = exact.unwrap();
+                prop_assert!(probe < exact);
+                prop_assert!(
+                    exact > exact_share || stats.costs().rest().is_some_and(|rest| exact > rest)
+                );
+            }
+        }
+
+        /// A read whose admitted rows are not the index's rows (a row filter, or a memory
+        /// state the index does not hold) never probes the index and never asks for one.
+        #[test]
+        fn a_read_beyond_the_index_rows_never_probes_it(
+            rows in 0u64..100_000_000,
+            stats in stats(),
+            limit in 1usize..1000,
+        ) {
+            let access = VectorAccess::plan(
+                rows,
+                &stats.with_filtered_rows(),
+                NonZeroUsize::new(limit).unwrap(),
+            );
+            let probed = matches!(access.path(), VectorPath::Ann { .. });
+            prop_assert!(!probed);
+            prop_assert!(!access.ann_wanted());
+        }
+
+        /// A planned beam is one the index runs: never wider than its widest beam.
+        #[test]
+        fn the_planned_beam_is_one_the_index_runs(
+            rows in 0u64..100_000_000,
+            stats in stats(),
+            limit in 1usize..1000,
+            max_beam in 1usize..1000,
+        ) {
+            let max_beam = NonZeroUsize::new(max_beam).unwrap();
+            let access = VectorAccess::plan(
+                rows,
+                &stats.with_max_beam(max_beam),
+                NonZeroUsize::new(limit).unwrap(),
+            );
+            if let VectorPath::Ann { ef } = access.path() {
+                prop_assert!(ef <= max_beam);
             }
         }
 
@@ -492,19 +590,36 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_dearer_than_a_probe_answers_exactly_and_asks_for_an_index() {
+    fn a_material_scan_dearer_than_a_probe_answers_exactly_and_asks_for_an_index() {
         let stats = VectorAccessStats::new(
             AnnState::Absent,
-            VectorCosts::new(Some(Duration::from_micros(5)), None, None),
+            VectorCosts::new(
+                Some(Duration::from_micros(5)),
+                None,
+                Some(Duration::from_millis(10)),
+            ),
             Duration::from_secs(30),
             NonZeroUsize::new(64).unwrap(),
         );
+        // 50 ms of scan against 10 ms for the rest of the recall.
         let large = VectorAccess::plan(10_000, &stats, NonZeroUsize::MIN);
         assert_eq!(large.path(), VectorPath::Exact);
         assert!(large.ann_wanted());
-        // A space no larger than one probe's beam never pays for an index.
-        let small = VectorAccess::plan(64, &stats, NonZeroUsize::MIN);
+        // 0.5 ms of scan is a minor part of a 10 ms recall: the space stays exact.
+        let small = VectorAccess::plan(100, &stats, NonZeroUsize::MIN);
         assert_eq!(small.path(), VectorPath::Exact);
         assert!(!small.ann_wanted());
+        // An index refused for budget is asked for again; the index decides whether bytes freed.
+        let refused = VectorAccess::plan(
+            10_000,
+            &VectorAccessStats::new(
+                AnnState::OverBudget,
+                stats.costs(),
+                stats.time_left(),
+                stats.ef_search(),
+            ),
+            NonZeroUsize::MIN,
+        );
+        assert!(refused.ann_wanted());
     }
 }

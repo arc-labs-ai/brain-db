@@ -127,6 +127,7 @@ fn carry_out(
     let run = run_vector_path(
         VectorPathPlan {
             access,
+            share_from: None,
             graph,
             query,
             keep: usize::MAX / 2,

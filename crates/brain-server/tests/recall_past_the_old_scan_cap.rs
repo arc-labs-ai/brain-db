@@ -96,6 +96,10 @@ impl Dispatcher for SeededDispatcher {
 }
 
 fn recall(cue: &str) -> RequestBody {
+    recall_in(cue, MemoryListStateWire::Current)
+}
+
+fn recall_in(cue: &str, state: MemoryListStateWire) -> RequestBody {
     RequestBody::Recall(RecallRequest {
         scope: Default::default(),
         trace: true,
@@ -109,7 +113,7 @@ fn recall(cue: &str) -> RequestBody {
         kinds: Vec::new(),
         speaker: None,
         entity: None,
-        state: MemoryListStateWire::Current,
+        state,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
@@ -195,6 +199,16 @@ fn timed_out(body: &ResponseBody) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a request ran out of time before its plan executed.
+fn timed_out_before_execution(body: &ResponseBody) -> bool {
+    matches!(
+        body,
+        ResponseBody::Error(error)
+            if error.code == ErrorCodeWire::QueryTimeout
+                && !error.message.ends_with("during execute")
+    )
 }
 
 /// Whether the recall's semantic lane probed the space's index.
@@ -296,6 +310,8 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
         .unwrap_or(u32::MAX)
         .max(1);
     let until = Instant::now() + SETTLE;
+    let mut bounded_recalls = 0_u32;
+    let mut partial_answers = 0_u32;
     loop {
         assert!(Instant::now() < until, "the index never became ready");
         let within = NonZeroU32::new(timeout_ms).expect("positive timeout");
@@ -310,9 +326,41 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
         match planned_path(&plan.plan_text) {
             "exact" => timeout_ms = (timeout_ms / 2).max(1),
             "exact-bounded" => {
+                // The scan stops at the end of its share, before the deadline, and the
+                // recall answers with what it scored.
                 let (_, body) = client.call_within(recall(CUE), within).await;
-                if !timed_out(&body) {
-                    let frame = answered(body);
+                // A deadline too short for the cue's embedding ends the request before
+                // any lane runs; once the lanes run, the scan's share ends first. The
+                // first bounded recall must answer; later ones run beside the index build,
+                // whose steps hold the generation's segment handles and may delay the rest
+                // of a recall past its deadline.
+                if timed_out_before_execution(&body) {
+                    timeout_ms = timeout_ms.saturating_mul(2);
+                    continue;
+                }
+                bounded_recalls += 1;
+                if bounded_recalls > 1 && timed_out(&body) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                let frame = answered(body);
+                let read = frame
+                    .trace
+                    .as_ref()
+                    .expect("a traced recall")
+                    .space_reads
+                    .iter()
+                    .find(|read| read.planned.is_some())
+                    .expect("the semantic lane's read");
+                let rows = read.planned.as_ref().and_then(|plan| plan.rows);
+                if read.rows_visited < rows {
+                    partial_answers += 1;
+                    assert_eq!(
+                        frame.degraded,
+                        Some(RecallDegradedWire::SemanticPartial),
+                        "a scan stopped at its share answers partially"
+                    );
+                } else {
                     assert_ne!(
                         frame.degraded,
                         Some(RecallDegradedWire::SemanticApproximate),
@@ -325,6 +373,10 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
             other => panic!("unknown vector path {other}"),
         }
     }
+    assert!(
+        partial_answers > 0,
+        "a recall past its scan share answered partially ({bounded_recalls} bounded recalls)"
+    );
 
     // The index answers a later recall: the cue's memory comes back from a
     // probe, re-scored exactly, and the answer says the lane was approximate.
@@ -386,6 +438,24 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
             .iter()
             .all(|memory| memory.memory_id != target),
         "a forgotten memory is never returned by a scan"
+    );
+
+    // A recall of forgotten memories reads rows the index does not hold: it scans, and
+    // finds the memory forgotten after the build.
+    let (_, body) = client
+        .call(recall_in(CUE, MemoryListStateWire::Forgotten))
+        .await;
+    let frame = answered(body);
+    assert!(
+        !probed(&frame),
+        "a forgotten-state recall never probes the index"
+    );
+    assert!(
+        frame
+            .memories
+            .iter()
+            .any(|memory| memory.memory_id == target),
+        "a forgotten-state recall finds the memory forgotten after the build"
     );
 
     drop(client);

@@ -3,6 +3,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+
 use brain_core::nodes::assertion_derivation::AssertionId;
 use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
@@ -342,18 +344,21 @@ struct MemoryAccess<'a> {
     vectors: &'a ResidentSpaceVectors,
     costs: &'a VectorAccessCosts,
     pin: PinnedAnn,
+    /// When the plan read the time left: the lane's share is measured from here, so work
+    /// before the lane runs counts against the share.
+    planned_at: Mutex<Option<Instant>>,
 }
 
 impl MemoryAccess<'_> {
     /// What the planner reads to choose the memory-vector lane's path: the pinned index
     /// state, the shard's measured costs, and the time the request has left now.
     fn stats(&self, deadline: &QueryDeadline) -> VectorAccessStats {
+        let now = Instant::now();
+        *self.planned_at.lock() = Some(now);
         self.costs.access_stats(
             self.vectors,
             self.pin.state(),
-            deadline
-                .expires_at()
-                .saturating_duration_since(Instant::now()),
+            deadline.expires_at().saturating_duration_since(now),
         )
     }
 
@@ -467,6 +472,7 @@ impl<'a> ExactRecallInputs<'a> {
             vectors,
             costs,
             pin: vectors.memory_ann().pin(),
+            planned_at: Mutex::new(None),
         });
         self
     }
@@ -2276,6 +2282,8 @@ struct SemanticLane<'a> {
     access: VectorAccess,
     /// The pinned index an `Ann` path probes; present exactly when the plan probes one.
     graph: Option<Arc<AnnGraph>>,
+    /// When the plan's share starts; the lane's own start when the plan was made elsewhere.
+    share_from: Option<Instant>,
     budget: OperatorBudget,
     vector: QueryVector<'a>,
     /// A candidate is retained only when its cosine score reaches this value.
@@ -2509,6 +2517,10 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                     semantic = Some(SemanticLane {
                         access,
                         graph,
+                        share_from: inputs
+                            .memory_access
+                            .as_ref()
+                            .and_then(|access| *access.planned_at.lock()),
                         budget,
                         vector: inputs
                             .vector
@@ -4051,6 +4063,7 @@ impl ResidentSpaceUse {
                 run_vector_path(
                     VectorPathPlan {
                         access: lane.access,
+                        share_from: lane.share_from,
                         graph: lane.graph.as_deref(),
                         query: vector,
                         keep,
@@ -4919,6 +4932,8 @@ fn admits_vector_row(row: &MemoryMetadata, restorable_tombstones: bool, model: [
 #[derive(Clone, Copy)]
 struct VectorPathPlan<'a> {
     access: VectorAccess,
+    /// When the share starts; `None` starts it with the path.
+    share_from: Option<Instant>,
     /// The pinned index an `Ann` path probes.
     graph: Option<&'a AnnGraph>,
     query: &'a [f32; VECTOR_DIM],
@@ -4936,8 +4951,9 @@ struct VectorPathRun {
 /// path visits the table in key order, an index path re-reads each probed id from the table,
 /// so a memory the snapshot does not hold or no longer admits never surfaces from the index.
 /// `score` scores one row, `None` when the row is not scored and `Some(None)` when its score
-/// is not retained. Every path stops at the end of its planned share, checked before every
-/// [`CHECKPOINT_INTERVAL`] rows with `checkpoint`, and reports itself incomplete; a plan
+/// is not retained. Every path stops at the end of its planned share (measured from plan time
+/// when `share_from` is set), read before every row and so before the deadline `checkpoint`
+/// enforces at every [`CHECKPOINT_INTERVAL`] rows, and reports itself incomplete; a plan
 /// without a share runs to the request deadline `checkpoint` enforces. The lane keeps its
 /// `keep` best candidates, compacting at twice that so memory stays bounded by `keep`.
 fn run_vector_path(
@@ -4950,18 +4966,21 @@ fn run_vector_path(
     let stop_at = plan
         .access
         .share()
-        .and_then(|share| started.checked_add(share));
+        .and_then(|share| plan.share_from.unwrap_or(started).checked_add(share));
     let mut candidates = Vec::new();
     let mut rows_visited = 0_u64;
     let mut rows_scored = 0_u64;
     let mut complete = true;
     let mut visit = |id: MemoryId, row: &MemoryMetadata| -> RecallResult<bool> {
+        // The share ends before the request deadline, so a lane past its share stops and
+        // answers partially rather than letting the deadline interrupt the recall. It is
+        // read before every row, so the lane overruns its share by at most one row.
+        if stop_at.is_some_and(|end| Instant::now() >= end) {
+            complete = false;
+            return Ok(false);
+        }
         if rows_visited.is_multiple_of(CHECKPOINT_INTERVAL as u64) {
             checkpoint()?;
-            if stop_at.is_some_and(|end| Instant::now() >= end) {
-                complete = false;
-                return Ok(false);
-            }
         }
         rows_visited += 1;
         if let Some(retained) = score(id, row)? {
