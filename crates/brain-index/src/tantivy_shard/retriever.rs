@@ -27,9 +27,10 @@ use tantivy::{
 };
 use thiserror::Error;
 
+use super::tail::{statement_query_searcher, StatementSearch};
 use super::{
     BrainTokenizer, IndexHandle, LexicalFrontier, LexicalIndexes, LexicalOpenError, LexicalScope,
-    SpaceAddress, SpaceLexical,
+    SpaceAddress, SpaceLexical, StatementTail,
 };
 use crate::LexicalGenerationIdentity;
 
@@ -92,13 +93,22 @@ pub trait LexicalRetriever: Send + Sync {
         true
     }
 
+    /// Search facts in one statement generation. A tail projected from that generation's
+    /// pending subjects before this call answers for the corpus after publication. Each
+    /// subject is supplied by exactly one side, including removals from the published side.
     fn retrieve_facts(
         &self,
         space: SpaceAddress,
         _identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
+        tail: &StatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
+        if !tail.is_empty() {
+            return Err(LexicalError::Internal(
+                "this retriever does not support a statement tail".into(),
+            ));
+        }
         self.retrieve(
             space.namespace(),
             &[space.space()],
@@ -120,15 +130,24 @@ pub trait LexicalRetriever: Send + Sync {
         Ok(None)
     }
 
-    /// Search one admitted statement generation with a kind filter and a bounded shortlist.
+    /// Search derived documents in one statement generation with a kind filter.
+    /// A tail projected from that generation's pending subjects before this call answers
+    /// for the corpus after publication. Every source's documents are supplied by
+    /// exactly one side, including sources whose documents were all removed.
     fn retrieve_derived_statements(
         &self,
         _space: SpaceAddress,
         _identity: LexicalGenerationIdentity,
         _query: &LexicalQuery,
         _kinds: &[LexicalDocumentKind],
+        tail: &StatementTail,
         _config: &LexicalRetrieverConfig,
     ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
+        if !tail.is_empty() {
+            return Err(LexicalError::Internal(
+                "this retriever does not support a statement tail".into(),
+            ));
+        }
         Ok(Vec::new())
     }
 
@@ -526,6 +545,17 @@ impl TantivyLexicalRetriever {
 }
 
 impl TantivyLexicalRetriever {
+    fn statement_searcher_for(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<Option<Searcher>, LexicalError> {
+        self.readers_for(space, Some(identity))?
+            .filter(|readers| readers.lexical.statements.identity() == identity)
+            .map(|readers| readers.statements_searcher())
+            .transpose()
+    }
+
     /// Probe one space's index, returning `(score, id)` pairs best-first.
     fn search_space(
         &self,
@@ -538,26 +568,21 @@ impl TantivyLexicalRetriever {
         let Some(readers) = self.readers_for(space, expected)? else {
             return Ok(SpaceSearch::default());
         };
-        let (handle, searcher, frontier) = match scope {
-            LexicalScope::MemoryText => {
-                let (searcher, frontier) = readers.memory_reader.searcher()?;
-                (&readers.lexical.memory_text, searcher, frontier)
+        let (searcher, frontier) = match scope {
+            LexicalScope::MemoryText => readers.memory_reader.searcher()?,
+            LexicalScope::StatementText => {
+                if expected
+                    .is_some_and(|identity| readers.lexical.statements.identity() != identity)
+                {
+                    return Ok(SpaceSearch::default());
+                }
+                (readers.statements_searcher()?, None)
             }
-            LexicalScope::StatementText => (
-                &readers.lexical.statements,
-                readers.statements_searcher()?,
-                None,
-            ),
         };
-        let q = build_query(query, handle, &searcher, scope)?;
-        let collector = TopDocs::with_limit(config.top_k.max(1)).order_by_score();
-
-        let hits = searcher
-            .search(&q, &collector)
-            .map_err(|e| LexicalError::Internal(format!("search: {e}")))?;
+        let query = build_query(query, &searcher, scope)?;
 
         Ok(SpaceSearch {
-            hits: project(hits, &searcher, handle, scope, config)?,
+            hits: search_projected(&searcher, query.as_ref(), scope, config)?,
             frontier,
         })
     }
@@ -686,18 +711,38 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         space: SpaceAddress,
         identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
+        tail: &StatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<RankedItem>, LexicalError> {
-        validate_filters_for_scope(&query.filters, LexicalScope::StatementText)?;
-        Ok(self
-            .search_space(
-                space,
-                Some(identity),
-                query,
-                LexicalScope::StatementText,
-                config,
-            )?
-            .hits
+        validate_tail_identity(tail, identity)?;
+        let scope = LexicalScope::StatementText;
+        validate_filters_for_scope(&query.filters, scope)?;
+        let hits = if tail.is_empty() {
+            self.search_space(space, Some(identity), query, scope, config)?
+                .hits
+        } else {
+            if config.top_k == 0 {
+                return Ok(Vec::new());
+            }
+            let live = self.statement_searcher_for(space, identity)?;
+            let Some(searcher) =
+                statement_query_searcher(live.as_ref(), tail).map_err(tail_search_error)?
+            else {
+                return Ok(Vec::new());
+            };
+            let query = build_query(query, searcher, scope)?;
+            if let Some(live) = live.as_ref() {
+                let search = StatementSearch::new(live, tail).map_err(tail_search_error)?;
+                let schema = searcher.schema();
+                let hits = search
+                    .search(query, field(schema, "statement_id")?, config.top_k)
+                    .map_err(tail_search_error)?;
+                project(hits, schema, scope, config)?
+            } else {
+                search_projected(searcher, query.as_ref(), scope, config)?
+            }
+        };
+        Ok(hits
             .into_iter()
             .zip(1u32..)
             .map(|((score, id), rank)| RankedItem {
@@ -800,8 +845,10 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         identity: LexicalGenerationIdentity,
         query: &LexicalQuery,
         kinds: &[LexicalDocumentKind],
+        tail: &StatementTail,
         config: &LexicalRetrieverConfig,
     ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
+        validate_tail_identity(tail, identity)?;
         if config.top_k == 0 || kinds.is_empty() {
             return Ok(Vec::new());
         }
@@ -809,41 +856,33 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(readers) = self.readers_for(space, Some(identity))? else {
+        let live = self.statement_searcher_for(space, identity)?;
+        let Some(searcher) =
+            statement_query_searcher(live.as_ref(), tail).map_err(tail_search_error)?
+        else {
             return Ok(Vec::new());
         };
-        let handle = &readers.lexical.statements;
-        if handle.identity() != identity {
-            return Ok(Vec::new());
-        }
-        let Some(fields) = DerivedSearchFields::resolve(&handle.index.schema()) else {
+        let Some(fields) = DerivedSearchFields::resolve(searcher.schema()) else {
             return Ok(Vec::new());
         };
-        let searcher = readers.statements_searcher()?;
-        let query = fields.query(handle, &text, kinds, &query.filters.session_ids)?;
-        let collector = TopDocs::with_limit(config.top_k).order_by_score();
-        let hits = searcher.search(&query, &collector).map_err(|error| {
-            LexicalError::Internal(format!("derived statement search: {error}"))
-        })?;
-        let mut projected = Vec::with_capacity(hits.len());
-        for ((score, address), rank) in hits.into_iter().zip(1u32..) {
-            if !score.is_finite() || config.min_score.is_some_and(|min| score < min) {
-                continue;
+        let query = fields.query(searcher, &text, kinds, &query.filters.session_ids)?;
+        if let Some(live) = live.as_ref().filter(|_| !tail.is_empty()) {
+            let search = StatementSearch::new(live, tail).map_err(tail_search_error)?;
+            let hits = search
+                .search(Box::new(query), fields.id, config.top_k)
+                .map_err(tail_search_error)?;
+            let mut projected = fields.project_hits(hits, space, kinds, config)?;
+            for (hit, rank) in projected.iter_mut().zip(1u32..) {
+                hit.rank = rank;
             }
-            let doc = searcher.doc(address).map_err(|error| {
-                LexicalError::Internal(format!("derived statement document: {error}"))
+            Ok(projected)
+        } else {
+            let collector = TopDocs::with_limit(config.top_k).order_by_score();
+            let hits = searcher.search(&query, &collector).map_err(|error| {
+                LexicalError::Internal(format!("derived statement search: {error}"))
             })?;
-            if let Some((source, id, kind)) = fields.project(&doc, space, kinds) {
-                projected.push(DerivedLexicalHit {
-                    source,
-                    id,
-                    kind,
-                    rank,
-                    score,
-                });
-            }
+            fields.project_hits(on_searcher(hits, searcher), space, kinds, config)
         }
-        Ok(projected)
     }
 
     fn derived_term_holders(
@@ -878,6 +917,22 @@ impl LexicalRetriever for TantivyLexicalRetriever {
 // ---------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------
+
+fn tail_search_error(error: tantivy::TantivyError) -> LexicalError {
+    LexicalError::Internal(format!("statement tail search: {error}"))
+}
+
+fn validate_tail_identity(
+    tail: &StatementTail,
+    identity: LexicalGenerationIdentity,
+) -> Result<(), LexicalError> {
+    if tail.identity().is_some_and(|owner| owner != identity) {
+        return Err(LexicalError::Internal(
+            "statement tail belongs to a different generation".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn validate_filters_for_scope(
     filters: &LexicalFilters,
@@ -934,11 +989,10 @@ fn validate_filters_for_scope(
 
 fn build_query(
     query: &LexicalQuery,
-    handle: &IndexHandle,
     searcher: &Searcher,
     scope: LexicalScope,
 ) -> Result<Box<dyn Query>, LexicalError> {
-    let schema = handle.index.schema();
+    let schema = searcher.index().schema();
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
     // ----- Text part (terms + phrases) --------------------------------------
@@ -956,7 +1010,7 @@ fn build_query(
         ],
     };
 
-    let qp = QueryParser::for_index(&handle.index, text_fields);
+    let qp = QueryParser::for_index(searcher.index(), text_fields);
     let text_input = compose_text_input(
         &query.terms,
         &query.phrase_clauses,
@@ -1148,12 +1202,12 @@ impl DerivedSearchFields {
 
     fn query(
         &self,
-        handle: &IndexHandle,
+        searcher: &Searcher,
         text: &str,
         kinds: &[LexicalDocumentKind],
         sessions: &[u64],
     ) -> Result<BooleanQuery, LexicalError> {
-        let text = QueryParser::for_index(&handle.index, vec![self.text])
+        let text = QueryParser::for_index(searcher.index(), vec![self.text])
             .parse_query(text)
             .map_err(|error| LexicalError::QueryParseFailed(error.to_string()))?;
         let kinds = TermSetQuery::new(
@@ -1230,6 +1284,35 @@ impl DerivedSearchFields {
             }
         }
         Ok(sources.len() as u64)
+    }
+
+    fn project_hits<'a>(
+        &self,
+        hits: impl IntoIterator<Item = (f32, DocAddress, &'a Searcher)>,
+        space: SpaceAddress,
+        kinds: &[LexicalDocumentKind],
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<DerivedLexicalHit>, LexicalError> {
+        let hits = hits.into_iter();
+        let mut projected = Vec::with_capacity(hits.size_hint().0);
+        for ((score, address, searcher), rank) in hits.zip(1u32..) {
+            if !score.is_finite() || config.min_score.is_some_and(|min| score < min) {
+                continue;
+            }
+            let doc = searcher.doc(address).map_err(|error| {
+                LexicalError::Internal(format!("derived statement document: {error}"))
+            })?;
+            if let Some((source, id, kind)) = self.project(&doc, space, kinds) {
+                projected.push(DerivedLexicalHit {
+                    source,
+                    id,
+                    kind,
+                    rank,
+                    score,
+                });
+            }
+        }
+        Ok(projected)
     }
 
     fn project(
@@ -1438,14 +1521,38 @@ fn memory_kind_to_u64(kind: MemoryKind) -> u64 {
     }
 }
 
-fn project(
+fn on_searcher(
     hits: Vec<(f32, DocAddress)>,
     searcher: &Searcher,
-    handle: &IndexHandle,
+) -> impl ExactSizeIterator<Item = (f32, DocAddress, &Searcher)> {
+    hits.into_iter()
+        .map(move |(score, address)| (score, address, searcher))
+}
+
+fn search_projected(
+    searcher: &Searcher,
+    query: &dyn Query,
     scope: LexicalScope,
     config: &LexicalRetrieverConfig,
 ) -> Result<Vec<(f32, RankedItemId)>, LexicalError> {
-    let schema = handle.index.schema();
+    let collector = TopDocs::with_limit(config.top_k.max(1)).order_by_score();
+    let hits = searcher
+        .search(query, &collector)
+        .map_err(|e| LexicalError::Internal(format!("search: {e}")))?;
+    project(
+        on_searcher(hits, searcher),
+        searcher.schema(),
+        scope,
+        config,
+    )
+}
+
+fn project<'a>(
+    hits: impl IntoIterator<Item = (f32, DocAddress, &'a Searcher)>,
+    schema: &Schema,
+    scope: LexicalScope,
+    config: &LexicalRetrieverConfig,
+) -> Result<Vec<(f32, RankedItemId)>, LexicalError> {
     let id_field = match scope {
         LexicalScope::MemoryText => schema
             .get_field("memory_id")
@@ -1455,8 +1562,9 @@ fn project(
             .map_err(|e| LexicalError::Internal(format!("statement_id field: {e}")))?,
     };
 
-    let mut out = Vec::with_capacity(hits.len());
-    for (score, addr) in hits {
+    let hits = hits.into_iter();
+    let mut out = Vec::with_capacity(hits.size_hint().0);
+    for (score, addr, searcher) in hits {
         if let Some(min) = config.min_score {
             if score < min {
                 continue;

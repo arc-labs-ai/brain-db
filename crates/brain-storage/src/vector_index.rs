@@ -58,8 +58,7 @@ pub use manifest::{
     ManifestKind, MANIFEST_MAGIC,
 };
 pub use segment_pins::{
-    ReleasedSegment, SegmentPinError, SegmentRegistry, SegmentReleaseQueue, SegmentRemoval,
-    SegmentSet,
+    ReleasedSegment, SegmentPinError, SegmentRegistry, SegmentReleaseQueue, SegmentSet,
 };
 
 /// A refused index operation.

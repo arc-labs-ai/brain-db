@@ -28,7 +28,7 @@ use brain_core::{EvidenceRef, PredicateId};
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
-    SpaceAddress,
+    SpaceAddress, StatementTail,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -349,8 +349,9 @@ impl MentionReads {
 
 #[derive(Clone, Copy)]
 struct LexicalStatementScorer<'a> {
-    pub retriever: &'a dyn LexicalRetriever,
-    pub sessions: &'a [u64],
+    retriever: &'a dyn LexicalRetriever,
+    tail: &'a StatementTail,
+    sessions: &'a [u64],
 }
 
 impl LexicalStatementScorer<'_> {
@@ -537,6 +538,7 @@ impl StatementScorer for LexicalStatementScorer<'_> {
                 SpaceAddress::new(query.scope.namespace(), query.space),
                 identity,
                 &lexical,
+                self.tail,
                 &LexicalRetrieverConfig {
                     top_k: query.budget.candidates() as usize,
                     ..LexicalRetrieverConfig::default()
@@ -585,6 +587,7 @@ impl StatementScorer for LexicalStatementScorer<'_> {
                 identity,
                 &lexical,
                 kinds,
+                self.tail,
                 &LexicalRetrieverConfig {
                     top_k: query.budget.candidates() as usize,
                     ..LexicalRetrieverConfig::default()
@@ -658,12 +661,14 @@ impl<'a> StatementLane<'a> {
 
     pub fn lexical(
         retriever: &'a dyn LexicalRetriever,
+        tail: &'a StatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) -> Self {
         Self {
             scorer: Scorer::Lexical(LexicalStatementScorer {
                 retriever,
+                tail,
                 sessions,
             }),
             tag: "lexical",
@@ -685,10 +690,11 @@ impl<'a> StatementLanes<'a> {
     pub fn set_lexical(
         &mut self,
         retriever: &'a dyn LexicalRetriever,
+        tail: &'a StatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) {
-        let lane = StatementLane::lexical(retriever, sessions, record_time);
+        let lane = StatementLane::lexical(retriever, tail, sessions, record_time);
         if let Some(existing) = self
             .lanes
             .iter_mut()

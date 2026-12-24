@@ -4599,7 +4599,6 @@ struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
     space: Option<space_recovery::SpaceRecovery>,
     holds: Option<Arc<quarantine::Quarantine>>,
-    receipts: Option<Arc<brain_metadata::receipt_store::ReceiptStore>>,
 }
 
 /// A namespace's replay store and the resolver for its spaces' frame paths.
@@ -4638,17 +4637,11 @@ impl ShardRecoverySinks {
             stores,
             space: None,
             holds: None,
-            receipts: None,
         }
     }
 
     fn with_holds(mut self, holds: Arc<quarantine::Quarantine>) -> Self {
         self.holds = Some(holds);
-        self
-    }
-
-    fn with_receipts(mut self, store: Arc<brain_metadata::receipt_store::ReceiptStore>) -> Self {
-        self.receipts = Some(store);
         self
     }
 
@@ -4713,26 +4706,6 @@ impl RecoverySinks for ShardRecoverySinks {
 
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self.stores.shared().as_ref())
-    }
-
-    fn apply_operation_receipt(
-        &self,
-        _lsn: Lsn,
-        record: &brain_storage::wal::payload::OperationReceiptPayload,
-    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
-        use brain_metadata::receipt_store::CompletedReceipt;
-        use brain_storage::recovery::MetadataSinkError;
-
-        let store = self.receipts.as_ref().ok_or_else(|| {
-            MetadataSinkError::ScopeMismatch(
-                "operation receipt recovery owner is unavailable".into(),
-            )
-        })?;
-        let receipt = CompletedReceipt::from_wal(record)
-            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        store
-            .replay(&receipt, operation_receipts::unix_seconds())
-            .map_err(|error| MetadataSinkError::Transient(error.to_string()))
     }
 
     fn apply_space_encode(
@@ -5349,7 +5322,6 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceRetire
                     | WalRecordKind::SpaceSubjectErase
                     | WalRecordKind::SpaceConsolidation
-                    | WalRecordKind::OperationReceipt
             ) {
                 disposition = Self::MustReplay;
             }
@@ -5491,6 +5463,14 @@ fn spawn_shard_with_bounds(
     let dir = cfg.data_dir.join(shard_id.to_string());
     brain_storage::ensure_dirs(&dir).map_err(|e| ShardError::dir_create(dir.clone(), e))?;
     let paths = brain_storage::ShardPaths::at(&dir);
+    let receipt_dir = cfg.data_dir.join("receipts");
+    std::fs::create_dir_all(&receipt_dir)
+        .map_err(|error| ShardError::dir_create(receipt_dir.clone(), error))?;
+    let receipt_store = Arc::new(brain_metadata::receipt_store::ReceiptStore::open(
+        &receipt_dir.join(format!("shard-{shard_id}.redb")),
+        cfg.receipt_config.capacity,
+        cfg.receipt_config.ttl_secs,
+    )?);
 
     // ---- 2. UUID (generate or read existing) -------------------------------
     let uuid_path = paths.shard_uuid();
@@ -5639,22 +5619,12 @@ fn spawn_shard_with_bounds(
             .max_resident(),
     )
     .unwrap_or(NonZeroUsize::MIN);
-    let receipt_dir = cfg.data_dir.join("receipts");
-    std::fs::create_dir_all(&receipt_dir)
-        .map_err(|error| ShardError::dir_create(receipt_dir.clone(), error))?;
-    let receipt_store = Arc::new(brain_metadata::receipt_store::ReceiptStore::open(
-        &receipt_dir.join(format!("shard-{shard_id}.redb")),
-        cfg.receipt_config.capacity,
-        cfg.receipt_config.ttl_secs,
-        stores.shared().checkpoint_durability(),
-    )?);
     let replay_started = std::time::Instant::now();
     let (report, allocator, mut reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
         &mut arena,
         paths.clone(),
         shard_uuid,
         &stores,
-        &receipt_store,
         cfg.generation_custody.clone(),
         &quarantine,
         resident,
@@ -6060,7 +6030,6 @@ fn spawn_shard_with_bounds(
             // The writer and the resident owner share one WAL sink. The
             // receiver stays on the shard executor with the open WAL.
             let (wal_sink, wal_drain_rx) = brain_ops::writer::channel_wal_sink();
-            let receipt_wal: Arc<dyn brain_ops::writer::WalSink> = wal_sink.clone();
 
             // Per-shard AutoEdgeWorker channel. The sender
             // lives on the writer; the worker (registered below in
@@ -7254,11 +7223,7 @@ fn spawn_shard_with_bounds(
                 #[cfg(feature = "telemetry")]
                 metadata_io,
                 telemetry_switches: cfg.telemetry_switches,
-                receipts: Rc::new(operation_receipts::OperationReceipts::new(
-                    receipt_store,
-                    receipt_wal,
-                    redb_committed_watermark.clone(),
-                )),
+                receipts: Rc::new(operation_receipts::OperationReceipts::new(receipt_store)),
                 recorder: Rc::new(RefCell::new(brain_telemetry::Recorder::with_capacity(0))),
                 request_ids: request_identity::ShardRequestIds::new(cfg.boot_nonce, shard_id),
                 arena: arena_cell,
@@ -8378,7 +8343,7 @@ async fn shard_main_loop(
                                 error.error_code() == brain_ops::ErrorCode::Overloaded
                             })
                         }) {
-                            reservation.complete(receipt.clone()).await;
+                            reservation.complete(receipt.clone());
                         }
                         let receipt = match admin_replay {
                             Some(replay) if result.is_ok() && replay.matched() => {
@@ -8891,7 +8856,6 @@ mod tests {
             WalRecordKind::SpaceRetire,
             WalRecordKind::SpaceSubjectErase,
             WalRecordKind::SpaceConsolidation,
-            WalRecordKind::OperationReceipt,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);

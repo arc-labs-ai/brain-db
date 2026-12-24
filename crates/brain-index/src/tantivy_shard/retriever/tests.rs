@@ -4,16 +4,17 @@ use std::sync::Arc;
 
 use brain_core::StatementKind;
 use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
-use tantivy::TantivyDocument;
+use tantivy::{TantivyDocument, Term};
 use tempfile::TempDir;
 
 use super::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    RankedItemId, TantivyLexicalRetriever,
+    RankedItemId, StatementTail, TantivyLexicalRetriever,
 };
 use crate::tantivy_shard::{
     LexicalDirs, LexicalIndexes, LexicalScope, SpaceAddress, SpaceLexical, TestDirs,
 };
+use crate::LexicalGenerationIdentity;
 
 /// The namespace these tests read and write.
 const NS: brain_core::NamespaceId = brain_core::NamespaceId::SYSTEM;
@@ -1375,6 +1376,7 @@ fn a_read_racing_its_own_generations_withdrawal_reopens_and_answers() {
             SpaceAddress::new(NS, home()),
             identity,
             &term_query("paris"),
+            &StatementTail::default(),
             &LexicalRetrieverConfig::default(),
         )
         .expect("the read reopens after the withdrawal");
@@ -1393,6 +1395,7 @@ fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
         SpaceAddress::new(NS, home()),
         identity,
         &term_query("paris"),
+        &StatementTail::default(),
         &LexicalRetrieverConfig::default(),
     );
     assert!(
@@ -1601,4 +1604,555 @@ fn a_possessive_cue_reaches_its_owner_without_a_stray_term() {
         ..Default::default()
     };
     assert_eq!(hits(phrase), [RankedItemId::Memory(joanna)]);
+}
+
+fn overlay_fact(
+    id: u8,
+    source: MemoryId,
+    text: &str,
+    kind: StatementKind,
+    session: u64,
+) -> TantivyDocument {
+    let schema = crate::statements_schema();
+    let field = |name| schema.get_field(name).unwrap();
+    let mut doc = TantivyDocument::default();
+    doc.add_u64(field("document_kind"), 0);
+    doc.add_bytes(field("statement_id"), &[id; 16]);
+    doc.add_bytes(field("fact_source"), &source.to_be_bytes());
+    doc.add_text(field("subject_name"), text);
+    doc.add_text(field("predicate_name"), text);
+    doc.add_text(field("predicate_label"), text);
+    doc.add_text(field("object_text"), text);
+    doc.add_u64(field("kind"), u64::from(kind.as_u8()));
+    doc.add_u64(field("session"), session);
+    doc.add_u64(field("predicate_id"), 1);
+    doc.add_u64(field("confidence_bucket"), 10);
+    doc.add_u64(field("extracted_at"), 0);
+    doc
+}
+
+fn overlay_derived(
+    id: u8,
+    source: MemoryId,
+    text: &str,
+    kind: super::LexicalDocumentKind,
+    session: u64,
+) -> TantivyDocument {
+    let schema = crate::statements_schema();
+    let field = |name| schema.get_field(name).unwrap();
+    let mut key = [id; 33];
+    key[0] = kind as u8;
+    key[1..17].copy_from_slice(&source.to_be_bytes());
+    let mut doc = TantivyDocument::default();
+    doc.add_u64(field("document_kind"), kind as u64);
+    doc.add_bytes(field("derived_document_id"), &key);
+    doc.add_bytes(field("derived_source"), &source.to_be_bytes());
+    doc.add_text(field("derived_text"), text);
+    doc.add_u64(field("derived_session"), session);
+    doc.add_u64(field("derived_recorded_at_unix_nanos"), 0);
+    doc
+}
+
+fn publish_statements(shard: &SpaceLexical, documents: Vec<TantivyDocument>) {
+    if documents.is_empty() {
+        return;
+    }
+    commit_statements(shard, [], documents);
+}
+
+fn commit_statements(
+    shard: &SpaceLexical,
+    deletes: impl IntoIterator<Item = Term>,
+    documents: Vec<TantivyDocument>,
+) {
+    let mut writer = shard
+        .statements
+        .index
+        .writer_with_options(
+            tantivy::indexer::IndexWriterOptions::builder()
+                .num_merge_threads(1)
+                .build(),
+        )
+        .unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for term in deletes {
+        writer.delete_term(term);
+    }
+    for document in documents {
+        writer.add_document(document).unwrap();
+    }
+    writer.commit().unwrap();
+    shard.statements.bump_commit_generation();
+}
+
+const DERIVED_KINDS: [super::LexicalDocumentKind; 3] = [
+    super::LexicalDocumentKind::Occurrence,
+    super::LexicalDocumentKind::Relationship,
+    super::LexicalDocumentKind::GeneratedQuestion,
+];
+
+type StatementHits = Vec<(StatementId, u32, f32)>;
+
+fn search_overlay(
+    retriever: &TantivyLexicalRetriever,
+    identity: LexicalGenerationIdentity,
+    query: &LexicalQuery,
+    kinds: &[super::LexicalDocumentKind],
+    tail: &StatementTail,
+    config: &LexicalRetrieverConfig,
+) -> (StatementHits, StatementHits) {
+    let space = SpaceAddress::new(NS, home());
+    let facts = retriever
+        .retrieve_facts(space, identity, query, tail, config)
+        .unwrap();
+    let derived = retriever
+        .retrieve_derived_statements(space, identity, query, kinds, tail, config)
+        .unwrap();
+    (
+        facts
+            .into_iter()
+            .map(|hit| {
+                let RankedItemId::Statement(id) = hit.id else {
+                    panic!("fact search returned a different kind of id");
+                };
+                (id, hit.rank, hit.score)
+            })
+            .collect(),
+        derived
+            .into_iter()
+            .map(|hit| {
+                let (_, id, _, rank, score) = hit.into_parts();
+                (id, rank, score)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn a_tail_is_searched_when_the_generation_has_no_published_index() {
+    let (_dir, indexes, retriever) = fresh_registry();
+    let space = SpaceAddress::new(NS, home());
+    let identity = indexes.dirs().generation(space).unwrap().unwrap();
+    let path = indexes
+        .dirs()
+        .dir(space, LexicalScope::StatementText)
+        .unwrap();
+    assert!(!path.exists());
+
+    let id = StatementId::from([1; 16]);
+    let source = MemoryId::pack(0, 1, 0);
+    let text = "canopies";
+    let documents = vec![
+        overlay_fact(1, source, text, StatementKind::Fact, 1),
+        overlay_fact(2, source, text, StatementKind::Event, 1),
+        overlay_fact(3, source, text, StatementKind::Fact, 2),
+        overlay_derived(1, source, text, DERIVED_KINDS[0], 1),
+        overlay_derived(2, source, text, DERIVED_KINDS[1], 1),
+        overlay_derived(3, source, text, DERIVED_KINDS[0], 2),
+    ];
+    let tail = StatementTail::new(
+        identity,
+        documents.clone(),
+        [source].into(),
+        [id, StatementId::from([2; 16]), StatementId::from([3; 16])].into(),
+    )
+    .unwrap();
+    let query = LexicalQuery {
+        filters: LexicalFilters {
+            statement_kind: Some(StatementKind::Fact),
+            session_ids: vec![1],
+            ..Default::default()
+        },
+        ..term_query("canopy")
+    };
+    let kinds = &DERIVED_KINDS[..1];
+    let config = LexicalRetrieverConfig::default();
+    let actual = search_overlay(&retriever, identity, &query, kinds, &tail, &config);
+    assert!(!path.exists());
+    for hits in [&actual.0, &actual.1] {
+        assert!(matches!(hits.as_slice(), [(hit, 1, score)] if *hit == id && *score > 0.0));
+    }
+
+    let live = indexes.get(space).unwrap();
+    publish_statements(&live, documents);
+    let published = search_overlay(
+        &retriever,
+        identity,
+        &query,
+        kinds,
+        &StatementTail::default(),
+        &config,
+    );
+    assert_eq!(actual, published);
+}
+
+#[test]
+fn a_tail_for_another_generation_is_refused() {
+    let (_dir, live, retriever) = fresh();
+    let space = SpaceAddress::new(NS, home());
+    let identity = live.statements.identity();
+    let other =
+        LexicalGenerationIdentity::new(*identity.namespace(), *identity.space(), [9; 16]).unwrap();
+    let source = MemoryId::pack(0, 1, 0);
+    let tail_source = MemoryId::pack(0, 2, 0);
+    let text = "canopy";
+    publish_statements(
+        &live,
+        vec![
+            overlay_fact(1, source, text, StatementKind::Fact, 1),
+            overlay_derived(1, source, text, DERIVED_KINDS[0], 1),
+        ],
+    );
+    let tail_id = StatementId::from([2; 16]);
+    let tail = StatementTail::new(
+        other,
+        vec![
+            overlay_fact(2, tail_source, text, StatementKind::Fact, 1),
+            overlay_derived(2, tail_source, text, DERIVED_KINDS[0], 1),
+        ],
+        [tail_source].into(),
+        [tail_id].into(),
+    )
+    .unwrap();
+    let query = term_query(text);
+    let config = LexicalRetrieverConfig::default();
+    let (facts, derived) = search_overlay(
+        &retriever,
+        identity,
+        &query,
+        &DERIVED_KINDS,
+        &StatementTail::default(),
+        &config,
+    );
+    for hits in [facts, derived] {
+        assert!(matches!(hits.as_slice(), [(id, 1, _)] if *id == StatementId::from([1; 16])));
+    }
+
+    let is_mismatch = |error| {
+        matches!(error, LexicalError::Internal(message)
+            if message == "statement tail belongs to a different generation")
+    };
+    assert!(retriever
+        .retrieve_facts(space, identity, &query, &tail, &config)
+        .is_err_and(is_mismatch));
+    assert!(retriever
+        .retrieve_derived_statements(space, identity, &query, &DERIVED_KINDS, &tail, &config)
+        .is_err_and(is_mismatch));
+
+    let (facts, derived) =
+        search_overlay(&retriever, other, &query, &DERIVED_KINDS, &tail, &config);
+    for hits in [facts, derived] {
+        assert!(matches!(hits.as_slice(), [(id, 1, _)] if *id == tail_id));
+    }
+}
+
+#[test]
+fn a_tail_document_is_found_before_it_is_published() {
+    let (_dir, shard, retriever) = fresh();
+    let id = StatementId::from([1; 16]);
+    let source = MemoryId::pack(0, 1, 0);
+    let text = "canopies";
+    let tail = StatementTail::new(
+        shard.statements.identity(),
+        vec![
+            overlay_fact(1, source, text, StatementKind::Fact, 1),
+            overlay_derived(1, source, text, DERIVED_KINDS[0], 1),
+        ],
+        [source].into(),
+        [id].into(),
+    )
+    .unwrap();
+    let (facts, derived) = search_overlay(
+        &retriever,
+        shard.statements.identity(),
+        &term_query("canopy"),
+        &DERIVED_KINDS,
+        &tail,
+        &LexicalRetrieverConfig::default(),
+    );
+    for hits in [facts, derived] {
+        assert_eq!(
+            hits.iter()
+                .map(|&(id, rank, _)| (id, rank))
+                .collect::<Vec<_>>(),
+            [(id, 1)]
+        );
+    }
+}
+
+#[test]
+fn a_shadowed_published_document_is_never_returned_beside_its_tail_rewrite() {
+    let (_dir, shard, retriever) = fresh();
+    let id = StatementId::from([1; 16]);
+    let source = MemoryId::pack(0, 1, 0);
+    publish_statements(
+        &shard,
+        vec![
+            overlay_fact(1, source, "resilient cobalt", StatementKind::Fact, 1),
+            overlay_derived(1, source, "resilient cobalt", DERIVED_KINDS[0], 1),
+            overlay_derived(2, source, "resilient cobalt", DERIVED_KINDS[1], 1),
+        ],
+    );
+    let tail = StatementTail::new(
+        shard.statements.identity(),
+        vec![
+            overlay_fact(1, source, "resilient indigo", StatementKind::Fact, 1),
+            overlay_derived(1, source, "resilient indigo", DERIVED_KINDS[0], 1),
+        ],
+        [source].into(),
+        [id].into(),
+    )
+    .unwrap();
+    let config = LexicalRetrieverConfig::default();
+    for term in ["resilient", "indigo"] {
+        let (facts, derived) = search_overlay(
+            &retriever,
+            shard.statements.identity(),
+            &term_query(term),
+            &DERIVED_KINDS,
+            &tail,
+            &config,
+        );
+        for hits in [facts, derived] {
+            assert_eq!(
+                hits.iter()
+                    .map(|&(id, rank, _)| (id, rank))
+                    .collect::<Vec<_>>(),
+                [(id, 1)]
+            );
+        }
+    }
+    let stale = search_overlay(
+        &retriever,
+        shard.statements.identity(),
+        &term_query("cobalt"),
+        &DERIVED_KINDS,
+        &tail,
+        &config,
+    );
+    assert_eq!(stale, (vec![], vec![]));
+}
+
+#[test]
+fn an_empty_tail_answers_exactly_as_the_index_alone() {
+    let (_dir, shard, retriever) = fresh();
+    let source = MemoryId::pack(0, 1, 0);
+    let text = "orchard";
+    publish_statements(
+        &shard,
+        vec![
+            overlay_fact(2, source, text, StatementKind::Fact, 1),
+            overlay_fact(1, source, text, StatementKind::Fact, 1),
+            overlay_derived(2, source, text, DERIVED_KINDS[0], 1),
+            overlay_derived(1, source, text, DERIVED_KINDS[0], 1),
+        ],
+    );
+    let query = term_query(text);
+    let config = LexicalRetrieverConfig {
+        top_k: 1,
+        ..Default::default()
+    };
+    let (facts, derived) = search_overlay(
+        &retriever,
+        shard.statements.identity(),
+        &query,
+        &DERIVED_KINDS,
+        &StatementTail::default(),
+        &config,
+    );
+    let index_alone = retriever
+        .retrieve(NS, &[home()], &query, LexicalScope::StatementText, &config)
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(RankedItemId::Statement(facts[0].0), index_alone[0].id);
+    assert_eq!(
+        (facts[0].1, facts[0].2),
+        (index_alone[0].rank, index_alone[0].score)
+    );
+    // A score tie at the cutoff on the empty path follows the index's document order.
+    assert_eq!(facts[0].0, StatementId::from([2; 16]));
+    assert_eq!(derived.len(), 1);
+    assert_eq!(
+        (derived[0].0, derived[0].1),
+        (StatementId::from([2; 16]), 1)
+    );
+}
+
+#[test]
+fn a_tail_replacement_must_shadow_its_published_subject() {
+    let identity = LexicalGenerationIdentity::new([1; 16], [2; 16], [3; 16]).unwrap();
+    let source = MemoryId::pack(0, 1, 0);
+    for doc in [
+        overlay_fact(1, source, "prairie", StatementKind::Fact, 0),
+        overlay_derived(1, source, "prairie", DERIVED_KINDS[0], 0),
+    ] {
+        assert!(matches!(
+            StatementTail::new(identity, vec![doc], Default::default(), Default::default()),
+            Err(crate::StatementTailError::MissingShadow(0)),
+        ));
+    }
+}
+
+mod statement_overlay_properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        #[test]
+        fn searching_with_a_tail_equals_searching_the_index_after_publication(
+            alphabet in prop::collection::vec(b'a'..=b'z', 4..9),
+            source_pending in any::<[bool; 3]>(),
+            rows in prop::collection::vec(
+                (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(),
+                    0usize..3, 0u64..4, 0u64..4, (0usize..8, 0usize..8).prop_map(|(a, b)| [a, b]), (0usize..8, 0usize..8).prop_map(|(a, b)| [a, b]), 1usize..48, 1usize..8),
+                3..16,
+            ),
+            query_words in (0usize..8, 0usize..8).prop_map(|(a, b)| [a, b]),
+            sessions in prop::collection::vec(1u64..4, 0..3),
+            kind_mask in 1u8..8,
+            filter_facts in any::<bool>(),
+            top_k in 1usize..9,
+            minimum in prop::option::of(0.0f32..5.0),
+        ) {
+            let (_dir, live, retriever) = fresh();
+            let mut published = Vec::new();
+            let mut documents = Vec::new();
+            let mut removed_sources = std::collections::HashSet::new();
+            let mut shadowed_facts = std::collections::HashSet::new();
+            let word = |seed: usize| {
+                let a = alphabet[seed % alphabet.len()];
+                let b = alphabet[(seed / alphabet.len()) % alphabet.len()];
+                [a, b, a, a, b, b].into_iter().map(char::from).collect::<String>()
+            };
+            let text = |words: [usize; 2], len: usize| {
+                let words = words.map(word);
+                (0..len).map(|i| words[i % words.len()].as_str()).collect::<Vec<_>>().join(" ")
+            };
+            for (i, (fact, present, pending, removed, source, old_session, new_session,
+                old_words, new_words, old_len, new_len)) in rows.into_iter().enumerate()
+            {
+                let ordinal = (i + 1) as u8;
+                let source_id = MemoryId::pack(0, source as u64 + 1, 0);
+                let pending = if fact { pending } else { source_pending[source] };
+                let kind = DERIVED_KINDS[i % DERIVED_KINDS.len()];
+                let fact_kind = if i % 2 == 0 { StatementKind::Fact } else { StatementKind::Event };
+                let document = |text: &str, session| {
+                    if fact {
+                        overlay_fact(ordinal, source_id, text, fact_kind, session)
+                    } else {
+                        overlay_derived(ordinal, source_id, text, kind, session)
+                    }
+                };
+                if present {
+                    published.push(document(&text(old_words, old_len), old_session));
+                }
+                if pending {
+                    if fact {
+                        shadowed_facts.insert(StatementId::from([ordinal; 16]));
+                    } else {
+                        removed_sources.insert(source_id);
+                    }
+                    if !removed {
+                        documents.push(document(&text(new_words, new_len), new_session));
+                    }
+                }
+            }
+
+            let schema = live.statements.index.schema();
+            let fact_id = schema.get_field("statement_id").unwrap();
+            let derived_source = schema.get_field("derived_source").unwrap();
+            let prior_id = u8::MAX;
+            published.push(overlay_fact(
+                prior_id, MemoryId::pack(0, 1, 0), &text(query_words, 1), StatementKind::Fact, 1,
+            ));
+            published.reverse();
+            let reference_limit = published.len() + documents.len();
+            publish_statements(&live, published);
+            commit_statements(&live, [Term::from_field_bytes(fact_id, &[prior_id; 16])], vec![]);
+            let deletes: Vec<_> = shadowed_facts.iter()
+                .map(|id| Term::from_field_bytes(fact_id, &id.to_bytes()))
+                .chain(removed_sources.iter().map(|id| {
+                    Term::from_field_bytes(derived_source, &id.to_be_bytes())
+                }))
+                .collect();
+            let identity = live.statements.identity();
+            let tail = StatementTail::new(identity, documents.clone(), removed_sources, shadowed_facts).unwrap();
+            let query = LexicalQuery {
+                terms: query_words.map(word).into(),
+                filters: LexicalFilters {
+                    statement_kind: filter_facts.then_some(StatementKind::Fact),
+                    session_ids: sessions,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let kinds: Vec<_> = DERIVED_KINDS.into_iter().enumerate()
+                .filter_map(|(i, kind)| (kind_mask & (1 << i) != 0).then_some(kind)).collect();
+            let config = LexicalRetrieverConfig { top_k, min_score: minimum, ..Default::default() };
+            let (facts, derived) = search_overlay(&retriever, identity, &query, &kinds, &tail, &config);
+            commit_statements(&live, deletes, documents);
+            let reference_config = LexicalRetrieverConfig { top_k: reference_limit, ..config };
+            let (expected_facts, expected_derived) = search_overlay(
+                &retriever, identity, &query, &kinds, &StatementTail::default(), &reference_config,
+            );
+            for (actual, mut expected) in [(facts, expected_facts), (derived, expected_derived)] {
+                if !tail.is_empty() {
+                    expected.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                }
+                expected.truncate(top_k);
+                for (hit, rank) in expected.iter_mut().zip(1u32..) {
+                    hit.1 = rank;
+                }
+                let keys = |hits: &StatementHits| hits.iter().map(|&(id, rank, _)| (id, rank)).collect::<Vec<_>>();
+                prop_assert_eq!(keys(&actual), keys(&expected));
+                let mut seen = std::collections::HashSet::new();
+                for ((id, _, score), (_, _, expected)) in actual.into_iter().zip(expected) {
+                    prop_assert!(seen.insert(id));
+                    prop_assert!((score - expected).abs() <= expected.abs() * 1e-4,
+                        "score {score} differs from published score {expected} for {id:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tied_shortlist_prefers_lower_ids_across_both_searchers() {
+    let (_dir, shard, retriever) = fresh();
+    let source = MemoryId::pack(0, 1, 0);
+    let text = "lichen";
+    let fact = |id| overlay_fact(id, source, text, StatementKind::Fact, 1);
+    publish_statements(&shard, vec![fact(4), fact(2), fact(3)]);
+    let tail = StatementTail::new(
+        shard.statements.identity(),
+        vec![fact(1)],
+        Default::default(),
+        [StatementId::from([1; 16])].into(),
+    )
+    .unwrap();
+    let config = LexicalRetrieverConfig {
+        top_k: 2,
+        ..Default::default()
+    };
+    let (facts, _) = search_overlay(
+        &retriever,
+        shard.statements.identity(),
+        &term_query(text),
+        &DERIVED_KINDS,
+        &tail,
+        &config,
+    );
+    assert_eq!(
+        facts
+            .iter()
+            .map(|&(id, rank, _)| (id, rank))
+            .collect::<Vec<_>>(),
+        [
+            (StatementId::from([1; 16]), 1),
+            (StatementId::from([2; 16]), 2)
+        ]
+    );
+    assert_eq!(facts[0].2, facts[1].2);
 }

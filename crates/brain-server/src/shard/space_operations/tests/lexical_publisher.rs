@@ -9,8 +9,9 @@ use std::time::Instant;
 use proptest::prelude::*;
 
 use brain_index::{
-    LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
-    RankedItemId, TantivyLexicalRetriever,
+    LexicalGenerationIdentity, LexicalIndexes, LexicalQuery, LexicalRetriever,
+    LexicalRetrieverConfig, LexicalScope, RankedItemId, SpaceAddress, StatementTail,
+    TantivyLexicalRetriever,
 };
 use brain_metadata::{
     apply_transition, read_events, read_pipeline, FailureCause, JournalItem, MemoryPipeline,
@@ -19,8 +20,8 @@ use brain_metadata::{
 };
 use brain_ops::index::text_indexer::statement::StatementPublicationError;
 use brain_ops::index::text_indexer::{
-    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, IndexerControl,
-    LexicalUpdates, StatementTextDispatcher, StatementTextOp,
+    lexical_indexes, read_statement_tail, spawn_statement_text_indexer_local, CommitPolicy,
+    IndexerControl, LexicalUpdates, StatementTextDispatcher, StatementTextOp,
 };
 use brain_ops::AdminRestoreOutcome;
 use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
@@ -304,6 +305,45 @@ impl LexicalOwner {
             .into_iter()
             .map(|hit| hit.id)
             .collect()
+    }
+
+    /// Search facts after capturing the generation's unpublished tail.
+    async fn search_statements(&self, fixture: &Fixture) -> (StatementTail, Vec<RankedItemId>) {
+        let published = self
+            .owner
+            .published(Self::key(fixture), JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let identity = published.identity();
+        let read = published.read().unwrap();
+        let tail = read
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, scope| {
+                read_statement_tail(txn, identity, scope, read.keys()).map_err(unavailable)
+            })
+            .unwrap();
+        let generation = LexicalGenerationIdentity::new(
+            *identity.namespace().as_bytes(),
+            *identity.space().0.as_bytes(),
+            *identity.generation().as_bytes(),
+        )
+        .unwrap();
+        let hits = TantivyLexicalRetriever::new(Arc::clone(&self.indexes))
+            .retrieve_facts(
+                SpaceAddress::new(fixture.namespace, identity.space()),
+                generation,
+                &LexicalQuery {
+                    terms: vec!["Google".into()],
+                    ..Default::default()
+                },
+                &tail,
+                &LexicalRetrieverConfig::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+        (tail, hits)
     }
 
     /// Take the space's statement writer away from the indexer, as a live
@@ -649,6 +689,78 @@ fn a_derivation_commit_is_answered_while_the_statement_indexer_holds_its_publica
     });
 }
 
+#[test]
+fn a_committed_statement_is_found_by_text_search_before_its_publication() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(
+            &fixture,
+            CommitPolicy::new(256, Duration::from_secs(60)),
+            Arc::clone(&link),
+            false,
+        );
+        let release = link.hold_next();
+        let statement = lexical.commit_distinct_statement(&fixture, 1).await;
+        link.wait_until_holding(1).await;
+        // This fixture runs the statement indexer alone, so open the empty generation indexes.
+        lexical
+            .indexes
+            .get(SpaceAddress::new(fixture.namespace, fixture.first.space()))
+            .unwrap();
+        assert_eq!(lexical.pending(&fixture).await, 1);
+        assert!(lexical.statement_hits(&fixture).is_empty());
+        let (tail, hits) = lexical.search_statements(&fixture).await;
+        assert!(!tail.is_empty());
+        assert_eq!(hits, [statement]);
+
+        drop(release);
+        lexical.published_everything(&fixture).await;
+        let (tail, hits) = lexical.search_statements(&fixture).await;
+        assert!(tail.is_empty());
+        assert_eq!(hits, [statement]);
+        lexical.stop().await;
+    });
+}
+
+#[test]
+fn the_first_statement_of_a_new_space_is_found_before_its_first_publication() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(
+            &fixture,
+            CommitPolicy::new(256, Duration::from_secs(60)),
+            Arc::clone(&link),
+            false,
+        );
+        let release = link.hold_next();
+        let statement = lexical.commit_distinct_statement(&fixture, 1).await;
+        link.wait_until_holding(1).await;
+
+        let space = SpaceAddress::new(fixture.namespace, fixture.first.space());
+        let path = lexical
+            .indexes
+            .dirs()
+            .dir(space, LexicalScope::StatementText)
+            .unwrap();
+        assert!(!path.exists());
+        assert!(!lexical.indexes.is_resident(space));
+        assert_eq!(lexical.pending(&fixture).await, 1);
+        let (tail, hits) = lexical.search_statements(&fixture).await;
+        assert!(!tail.is_empty());
+        assert_eq!(hits, [statement]);
+        assert!(!path.exists());
+
+        drop(release);
+        lexical.published_everything(&fixture).await;
+        let (tail, hits) = lexical.search_statements(&fixture).await;
+        assert!(tail.is_empty());
+        assert_eq!(hits, [statement]);
+        lexical.stop().await;
+    });
+}
+
 proptest! {
     // Each case opens a resident space and its statement writer.
     #![proptest_config(ProptestConfig::with_cases(4))]
@@ -712,10 +824,77 @@ proptest! {
             assert_eq!(link.publications(), pages, "all triggers were drained");
         });
     }
+    #[test]
+    fn text_search_across_the_publication_handoff_finds_each_statement_exactly_once(
+        bursts in proptest::collection::vec(proptest::collection::vec(any::<bool>(), 1..=3), 1..=3),
+    ) {
+        let fixture = Fixture::with_assertion_schema();
+        run_on_shard(move || async move {
+            let policy = CommitPolicy::new(256, Duration::from_secs(60));
+            let link = Arc::new(IndexerLink::default());
+            let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+            lexical.reopen_space(&fixture).await;
+            let published = lexical
+                .owner
+                .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
+                .await
+                .unwrap();
+            let mut committed = Vec::new();
+
+            for burst in bursts {
+                let settled_count = committed.len();
+                let first_page = link.publications() + 1;
+                let release = link.hold_next();
+                for (index, search_after_commit) in burst.into_iter().enumerate() {
+                    let slot = committed.len() as u64 + 1;
+                    committed.push(lexical.commit_distinct_statement(&fixture, slot).await);
+                    if index == 0 {
+                        link.wait_until_holding(first_page).await;
+                        lexical
+                            .indexes
+                            .get(SpaceAddress::new(fixture.namespace, fixture.first.space()))
+                            .unwrap();
+                    }
+                    if search_after_commit {
+                        let (_, hits) = lexical.search_statements(&fixture).await;
+                        assert_each_hit_once(&hits, &committed);
+                    }
+                }
+
+                assert_hits(&lexical, &fixture, &committed[..settled_count]);
+                let (tail, hits) = lexical.search_statements(&fixture).await;
+                assert!(!tail.is_empty());
+                assert_each_hit_once(&hits, &committed);
+
+                // An occupied writer leaves the searchable page pending until retry.
+                let writer = published.records().try_write(published.identity()).unwrap();
+                drop(release);
+                while !lexical.statement_hits(&fixture).contains(&committed[settled_count]) {
+                    glommio::timer::sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(lexical.pending(&fixture).await, committed.len() - settled_count);
+                let (tail, hits) = lexical.search_statements(&fixture).await;
+                assert!(!tail.is_empty());
+                assert_each_hit_once(&hits, &committed);
+
+                drop(writer);
+                lexical.trigger_publication(&fixture).await;
+                lexical.published_everything(&fixture).await;
+                let (tail, hits) = lexical.search_statements(&fixture).await;
+                assert!(tail.is_empty());
+                assert_each_hit_once(&hits, &committed);
+            }
+            lexical.stop().await;
+        });
+    }
+
 }
 
 fn assert_hits(lexical: &LexicalOwner, fixture: &Fixture, expected: &[RankedItemId]) {
-    let hits = lexical.statement_hits(fixture);
+    assert_each_hit_once(&lexical.statement_hits(fixture), expected);
+}
+
+fn assert_each_hit_once(hits: &[RankedItemId], expected: &[RankedItemId]) {
     assert_eq!(hits.len(), expected.len(), "{hits:?}");
     assert!(hits.iter().all(|id| expected.contains(id)), "{hits:?}");
     for id in expected {

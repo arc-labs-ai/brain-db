@@ -20,10 +20,9 @@ use brain_metadata::settlement_observations::capture;
 use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
-    complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
-    pending_lexical_changes, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
-    PlacementState, SpacePlacement, SpacePlacements, SpaceSummaries, SpaceSummary, SpaceWork,
-    Stage, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    complete_lexical_change, fail_lexical_change, pending_lexical_changes, LexicalChangeFailure,
+    LexicalSubject, PendingLexicalChange, PlacementState, SpacePlacement, SpacePlacements,
+    SpaceSummaries, SpaceSummary, SpaceWork, Stage, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::list_page::{page_limit, space_cursor, SpaceFilter};
@@ -32,10 +31,9 @@ use brain_ops::index::text_indexer::memory::{
     MemoryDocument, MemoryLexicalBatch, MemoryLexicalDelta,
 };
 use brain_ops::index::text_indexer::statement::{
-    canonical_fact_document, visit_source_derived_documents, StatementPublicationError,
-    StatementTextBatch, TrackedPublication,
+    StatementPublicationError, StatementTextBatch, TrackedPublication,
 };
-use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
+use brain_ops::index::text_indexer::{project_lexical_subject, LexicalChange, LexicalUpdates};
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
 use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
@@ -1945,7 +1943,7 @@ impl SpaceOperations {
                                 Err(error) if members.is_empty() => {
                                     return Ok((
                                         vec![LexicalMember::pending(change, 0)],
-                                        Err(error),
+                                        Err(error.to_string()),
                                     ));
                                 }
                                 Err(_) => break,
@@ -2535,47 +2533,6 @@ impl LexicalMember {
     fn fail(self, txn: &redb::WriteTransaction, at: u64) -> Result<LexicalChangeFailure, String> {
         fail_lexical_change(txn, self.change, at).map_err(|error| error.to_string())
     }
-}
-
-/// The statement documents of `subject` as `txn` holds the records, and
-/// their count: every document it projects, after removing every one it
-/// held before. A source's derived documents are all removed and its live
-/// ones written again; a fact the records no longer project is removed.
-fn project_lexical_subject(
-    txn: &redb::ReadTransaction,
-    identity: SpaceIdentity,
-    scope: brain_metadata::tables::scope::RowScope,
-    keys: &dyn brain_metadata::EntityKeys,
-    subject: LexicalSubject,
-) -> Result<(StatementTextBatch, u64), String> {
-    let (sources, statements) = match subject {
-        LexicalSubject::Source(memory) => (
-            vec![memory],
-            memory_evidenced_statements(txn, scope, memory).map_err(|error| error.to_string())?,
-        ),
-        LexicalSubject::Fact(statement) => (Vec::new(), vec![statement]),
-    };
-    let mut facts = Vec::new();
-    let mut removed = Vec::new();
-    for id in statements {
-        match canonical_fact_document(txn, scope, keys, id).map_err(|error| error.to_string())? {
-            Some(document) => facts.push(document),
-            None => removed.push(id),
-        }
-    }
-    let mut derived = Vec::new();
-    for &memory in &sources {
-        visit_source_derived_documents(txn, identity, scope, keys, memory, |document| {
-            derived.push(document);
-            Ok(())
-        })
-        .map_err(|error| error.to_string())?;
-    }
-    let count = (facts.len() + derived.len()) as u64;
-    Ok((
-        StatementTextBatch::new(facts, derived).removing(sources, removed),
-        count,
-    ))
 }
 
 /// What one failed lexical publication left of its changes.

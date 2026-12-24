@@ -12,17 +12,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, NamespaceId, SpaceId, Statement, StatementId, StatementKind};
-use brain_index::{schema_payload_json, IndexHandle, LexicalGenerationIdentity, SpaceAddress};
+use brain_index::tantivy_shard::statements_schema;
+use brain_index::{
+    schema_payload_json, IndexHandle, LexicalGenerationIdentity, SpaceAddress, StatementTail,
+};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use brain_metadata::tables::scope::RowScope;
 use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_metadata::{
-    DerivedDocumentKind, DerivedSearchDocument, EntityKeys, SpaceStatementDocument,
+    memory_evidenced_statements, pending_lexical_changes, DerivedDocumentKind,
+    DerivedSearchDocument, EntityKeys, LexicalSubject, SettlementError, SpaceStatementDocument,
+    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_STATEMENTS,
 };
-use brain_storage::SpaceIdentity;
+use brain_storage::{wal::Lsn, SpaceIdentity};
 use flume::{bounded, Receiver, Sender};
 use tantivy::indexer::UserOperation;
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
 #[cfg(target_os = "linux")]
@@ -590,7 +595,13 @@ impl StatementFields {
         index: &tantivy::Index,
         identity: LexicalGenerationIdentity,
     ) -> Result<Self, IndexerError> {
-        let schema = index.schema();
+        Self::for_schema(&index.schema(), identity)
+    }
+
+    fn for_schema(
+        schema: &Schema,
+        identity: LexicalGenerationIdentity,
+    ) -> Result<Self, IndexerError> {
         let get = |name: &'static str| -> Result<Field, IndexerError> {
             schema
                 .get_field(name)
@@ -1385,6 +1396,8 @@ pub enum StatementProjectionError {
     Predicate(#[from] brain_metadata::PredicateOpError),
     #[error("derived document read: {0}")]
     Derived(#[from] brain_metadata::SpaceDerivationError),
+    #[error("statement projection evidence: {0}")]
+    Evidence(#[from] SettlementError),
     #[error("statement projection row identity or encoding is invalid")]
     InvalidFact,
     #[error("statement projection predicate is missing")]
@@ -1542,6 +1555,135 @@ fn project_derived_row(
         session: memory.session_id,
         recorded_at_unix_nanos: memory.ingested_at,
     }))
+}
+
+/// The statement documents of `subject` as `txn` holds the records, and
+/// their count: every document it projects, after removing every one it
+/// held before. A source's derived documents are all removed and its live
+/// ones written again; a fact the records no longer project is removed.
+pub fn project_lexical_subject(
+    txn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    subject: LexicalSubject,
+) -> Result<(StatementTextBatch, u64), StatementPublicationError> {
+    let (sources, statements) = match subject {
+        LexicalSubject::Source(memory) => (
+            vec![memory],
+            memory_evidenced_statements(txn, scope, memory)
+                .map_err(StatementProjectionError::from)?,
+        ),
+        LexicalSubject::Fact(statement) => (Vec::new(), vec![statement]),
+    };
+    let mut facts = Vec::new();
+    let mut removed = Vec::new();
+    for id in statements {
+        match canonical_fact_document(txn, scope, keys, id)? {
+            Some(document) => facts.push(document),
+            None => removed.push(id),
+        }
+    }
+    let mut derived = Vec::new();
+    for &memory in &sources {
+        visit_source_derived_documents(txn, identity, scope, keys, memory, |document| {
+            derived.push(document);
+            Ok(())
+        })?;
+    }
+    let count = (facts.len() + derived.len()) as u64;
+    Ok((
+        StatementTextBatch::new(facts, derived).removing(sources, removed),
+        count,
+    ))
+}
+
+#[derive(Debug, Error)]
+pub enum StatementTailError {
+    #[error("read pending statement changes: {0}")]
+    Pending(#[from] SettlementError),
+    #[error("project a pending statement subject: {0}")]
+    Projection(#[from] StatementPublicationError),
+    #[error("identify the statement tail generation: {0}")]
+    Identity(#[from] brain_index::LexicalCipherError),
+    #[error("resolve statement tail fields: {0}")]
+    Fields(#[from] IndexerError),
+    #[error("build a statement tail document: {0}")]
+    Document(#[from] TantivyError),
+    #[error("statement tail upsert did not produce a document")]
+    MissingDocument,
+    #[error("validate statement tail documents: {0}")]
+    Tail(#[from] brain_index::StatementTailError),
+}
+
+/// Read every unpublished subject in one generation snapshot.
+pub fn read_statement_tail(
+    txn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+) -> Result<StatementTail, StatementTailError> {
+    // One page holds as many changes as one statement publication can write facts.
+    const PAGE: usize = MAX_DERIVATIONS_PER_RECORD * MAX_DERIVED_STATEMENTS;
+    let started = Instant::now();
+    let mut pending = pending_lexical_changes(txn, None, Lsn(u64::MAX), PAGE)?;
+    if pending.is_empty() {
+        return Ok(StatementTail::default());
+    }
+    let generation = LexicalGenerationIdentity::new(
+        *identity.namespace().as_bytes(),
+        *identity.space().0.as_bytes(),
+        *identity.generation().as_bytes(),
+    )?;
+    let fields = StatementFields::for_schema(&statements_schema(), generation)?;
+    let document = |op: StatementTextOp| {
+        project_op(&fields, &op)?
+            .and_then(|op| op.document)
+            .ok_or(StatementTailError::MissingDocument)
+    };
+    let mut sources = HashSet::new();
+    let mut fact_subjects = HashSet::new();
+    let mut facts = HashSet::new();
+    let mut documents = Vec::new();
+    loop {
+        let after = pending.last().copied();
+        for change in pending {
+            let subject = change.subject();
+            let first = match subject {
+                LexicalSubject::Source(source) => !sources.contains(&source),
+                LexicalSubject::Fact(fact) => fact_subjects.insert(fact),
+            };
+            if !first {
+                continue;
+            }
+            let (batch, _) = project_lexical_subject(txn, identity, scope, keys, subject)?;
+            sources.extend(batch.removed_sources);
+            facts.extend(batch.removed_facts);
+            for fact in batch.facts {
+                // The same fact can be cited by multiple pending subjects.
+                if facts.insert(fact.document.id) {
+                    documents.push(document(StatementTextOp::UpsertFact(fact))?);
+                }
+            }
+            for derived in batch.derived {
+                documents.push(document(StatementTextOp::UpsertDerived(derived))?);
+            }
+        }
+        pending = pending_lexical_changes(txn, after, Lsn(u64::MAX), PAGE)?;
+        if pending.is_empty() {
+            break;
+        }
+    }
+    let tail_subjects = sources.len() + fact_subjects.len();
+    let tail_documents = documents.len();
+    let tail = StatementTail::new(generation, documents, sources, facts)?;
+    tracing::debug!(
+        tail_subjects,
+        tail_documents,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "statement tail read"
+    );
+    Ok(tail)
 }
 
 /// Visit the live typed documents of a source after restore or replay.

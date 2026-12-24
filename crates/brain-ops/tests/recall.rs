@@ -49,8 +49,8 @@ use brain_core::{
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
-    LexicalError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem,
-    RankedItemId,
+    LexicalError, LexicalGenerationIdentity, LexicalQuery, LexicalRetriever,
+    LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId, SpaceAddress, StatementTail,
 };
 use brain_metadata::recovery::memory::seal_encode_source_context;
 use brain_metadata::schema::predicate::{
@@ -1369,6 +1369,32 @@ impl LexicalRetriever for StatementCandidates {
         self.allowance.store(config.top_k, Ordering::Relaxed);
         Ok(self.ranked.clone())
     }
+
+    fn retrieve_facts(
+        &self,
+        space: SpaceAddress,
+        _: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        tail: &StatementTail,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        let mut ranked = self.retrieve(
+            space.namespace(),
+            &[space.space()],
+            query,
+            LexicalScope::StatementText,
+            config,
+        )?;
+        if !tail.is_empty() {
+            ranked.retain(
+                |item| !matches!(item.id, RankedItemId::Statement(id) if tail.shadows_fact(id)),
+            );
+            for (item, rank) in ranked.iter_mut().zip(1u32..) {
+                item.rank = rank;
+            }
+        }
+        Ok(ranked)
+    }
 }
 
 impl StatementScorer for StatementCandidates {
@@ -2384,10 +2410,11 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                 PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
 
             let overlay = MemoryId::pack(namespace.raw(), 1000, 1);
+            let tail = brain_index::StatementTail::default();
             let inputs = || {
                 let mut inputs = ExactRecallInputs::new(cue, Some((model, &nearest)), 0.0)
                     .read_at(100)
-                    .with_statement_search(&index, &[], None);
+                    .with_statement_search(&index, &tail, &[], None);
                 for slot in 1000..1004 {
                     let id = MemoryId::pack(namespace.raw(), slot, 1);
                     let row = MemoryMetadata::new_active(

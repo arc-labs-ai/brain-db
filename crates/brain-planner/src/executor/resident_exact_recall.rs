@@ -603,11 +603,12 @@ impl<'a> ExactRecallInputs<'a> {
     pub fn with_statement_search(
         mut self,
         retriever: &'a dyn LexicalRetriever,
+        tail: &'a brain_index::StatementTail,
         sessions: &'a [u64],
         record_time: Option<u64>,
     ) -> Self {
         self.statements
-            .set_lexical(retriever, sessions, record_time);
+            .set_lexical(retriever, tail, sessions, record_time);
         self
     }
 

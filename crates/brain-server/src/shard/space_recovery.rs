@@ -49,6 +49,7 @@ use std::sync::Arc;
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
+use brain_metadata::memory_frames::MemoryFrameSink;
 use brain_metadata::{
     abort_space_retirement, apply_space_derivation_in_txn, check_space_entity_vectors,
     check_space_link, check_space_memory_vectors, check_space_statement_vectors,
@@ -81,7 +82,6 @@ use brain_metadata::{
     SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
     SpaceTxnReceipt, SpaceWork, SubjectDataKeys, SubjectKeyState, SubjectSweep,
 };
-use brain_metadata::{memory_frames::MemoryFrameSink, receipt_store::ReceiptStore};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
 use brain_storage::arena::{ArenaFile, SlotAllocator};
@@ -130,13 +130,11 @@ impl ReconciledSpaceWal {
     /// Replays the shard WAL and proves every pending repair intent's bound
     /// lies inside the replayed prefix. `repair_capacity` is how many repair
     /// intents the shard admits at once: as many as it keeps spaces resident.
-    #[allow(clippy::too_many_arguments)]
     pub fn reconcile(
         arena: &mut ArenaFile,
         paths: ShardPaths,
         shard_uuid: [u8; 16],
         stores: &NamespaceStores,
-        receipts: &Arc<ReceiptStore>,
         custody: Option<Arc<KeystoreKeySources>>,
         quarantine: &Arc<super::quarantine::Quarantine>,
         repair_capacity: NonZeroUsize,
@@ -165,7 +163,6 @@ impl ReconciledSpaceWal {
                     require_repair_prefix(Some(required), Lsn(found))?;
                 }
                 let mut sinks = ShardRecoverySinks::new(stores.clone())
-                    .with_receipts(Arc::clone(receipts))
                     .with_holds(Arc::clone(quarantine))
                     .with_space_custody(custody, pending, repair_capacity)?;
                 if let Some(space) = &mut sinks.space {
@@ -340,7 +337,7 @@ pub fn faulted_records(
     let mut records = Vec::new();
     for record in WalReader::iter_from(wal_dir, shard_uuid, lsn.raw())? {
         let record = record?;
-        if record.kind == WalRecordKind::OperationReceipt || record.space_id_lo64 != space {
+        if record.space_id_lo64 != space {
             continue;
         }
         if records.is_empty() && record.lsn != lsn {
@@ -2836,22 +2833,6 @@ mod tests {
     }
 
     impl Fixture {
-        fn receipt_path(&self) -> PathBuf {
-            // The fixture boots shard zero under the data root.
-            self.root.path().join("receipts").join("shard-0.redb")
-        }
-
-        fn receipt_store(&self, metadata: &MetadataDb) -> Arc<ReceiptStore> {
-            let path = self.receipt_path();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let capacity = NonZeroU64::new(ReceiptStore::BATCH_LIMIT as u64).unwrap();
-            // Keep fixture receipts live while the crash image is inspected and replayed.
-            let ttl = NonZeroU64::MAX;
-            Arc::new(
-                ReceiptStore::open(&path, capacity, ttl, metadata.checkpoint_durability()).unwrap(),
-            )
-        }
-
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let shard_root = root.path().join("0");
@@ -3493,7 +3474,6 @@ mod tests {
                 fixture.layout.clone(),
                 SHARD,
                 &stores,
-                &fixture.receipt_store(stores.shared()),
                 Some(fixture.custody.clone()),
                 &Arc::new(crate::shard::quarantine::Quarantine::empty()),
                 REPAIR_CAPACITY,
@@ -4034,7 +4014,6 @@ mod tests {
             fixture.layout.clone(),
             SHARD,
             &stores,
-            &fixture.receipt_store(stores.shared()),
             Some(Arc::clone(&fixture.custody)),
             &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             REPAIR_CAPACITY,
@@ -4090,7 +4069,6 @@ mod tests {
             fixture.layout.clone(),
             SHARD,
             &stores,
-            &fixture.receipt_store(stores.shared()),
             Some(Arc::clone(&fixture.custody)),
             &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             REPAIR_CAPACITY,
@@ -5014,7 +4992,6 @@ mod tests {
             fixture.layout.clone(),
             SHARD,
             &stores,
-            &fixture.receipt_store(stores.shared()),
             Some(fixture.custody.clone()),
             &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             REPAIR_CAPACITY,
@@ -6944,6 +6921,72 @@ define predicate met {
         }
 
         #[test]
+        fn a_replayed_derivation_leaves_its_statements_in_the_text_search_tail() {
+            use brain_index::{
+                LexicalGenerationIdentity, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
+                RankedItemId, SpaceAddress, SpaceLexical, TantivyLexicalRetriever,
+            };
+            use brain_metadata::{pending_lexical_changes, LexicalSubject};
+            use brain_ops::index::text_indexer::{lexical_indexes, read_statement_tail};
+
+            let fixture = seeded();
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+
+            let [statement] = derived_state(&fixture).statements.try_into().unwrap();
+            let (identity, tail) = with_generation(&fixture, |identity, db, keys| {
+                let txn = db.read_txn().unwrap();
+                let [change]: [_; 1] = pending_lexical_changes(&txn, None, Lsn(u64::MAX), 2)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                assert_eq!(change.lsn(), DERIVATION_LSN);
+                assert_eq!(change.subject(), LexicalSubject::Source(fixture.memory()));
+                let scope = RowScope::new(fixture.namespace, identity.space());
+                (
+                    identity,
+                    read_statement_tail(&txn, identity, scope, keys).unwrap(),
+                )
+            });
+            let lexical = Arc::new(
+                crate::shard::tantivy_recovery::GenerationLexical::with_key_sources(
+                    stores_of(&fixture),
+                    Arc::clone(&fixture.custody),
+                    brain_core::bounds::SlotStoreBounds::for_machine(brain_core::bounds::active()),
+                ),
+            );
+            let dirs = lexical.dirs();
+            let address = SpaceAddress::new(fixture.namespace, identity.space());
+            let generation = LexicalGenerationIdentity::new(
+                *identity.namespace().as_bytes(),
+                *identity.space().0.as_bytes(),
+                *identity.generation().as_bytes(),
+            )
+            .unwrap();
+            // An empty published index makes the replayed fact searchable only through the tail.
+            drop(SpaceLexical::open(dirs.as_ref(), address).unwrap());
+            let hits = TantivyLexicalRetriever::new(lexical_indexes(dirs))
+                .retrieve_facts(
+                    address,
+                    generation,
+                    &LexicalQuery {
+                        terms: vec!["meeting".into()],
+                        ..LexicalQuery::default()
+                    },
+                    &tail,
+                    &LexicalRetrieverConfig::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                [RankedItemId::Statement(
+                    brain_core::StatementId::from_bytes(statement)
+                )],
+            );
+        }
+
+        #[test]
         fn derivation_replay_repeat_is_exact_repeat() {
             let fixture = seeded();
             let extraction = derivation(&fixture, "a meeting");
@@ -8794,7 +8837,6 @@ define predicate met {
             fixture.layout.clone(),
             SHARD,
             &stores,
-            &fixture.receipt_store(stores.shared()),
             Some(fixture.custody.clone()),
             &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             resident,
@@ -9123,7 +9165,6 @@ define predicate met {
                 fixture.layout.clone(),
                 SHARD,
                 &stores,
-                &fixture.receipt_store(stores.shared()),
                 Some(fixture.custody.clone()),
                 &Arc::new(crate::shard::quarantine::Quarantine::empty()),
                 REPAIR_CAPACITY,

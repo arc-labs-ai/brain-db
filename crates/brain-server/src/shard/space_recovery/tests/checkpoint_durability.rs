@@ -4,21 +4,12 @@ use brain_metadata::read_space_encode_receipt;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::writer::channel_wal_sink;
 use brain_ops::RedbCommittedWatermark;
-use brain_protocol::{
-    codec::opcode::Opcode,
-    envelope::ServerRequestId,
-    ops::{memory::MemoryGetRequest, receipt_lookup::ReceiptLookupBy},
-    receipt::{Receipt, ReceiptOutcome},
-};
-use brain_storage::wal::record::{DecodeOutcome, WalRecordError, HEADER_LEN};
+use brain_protocol::ops::memory::MemoryGetRequest;
 use brain_workers::{CheckpointSource, SnapshotSource};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::shard::adapters::ShardSnapshotSource;
-use crate::shard::operation_receipts::{
-    unix_seconds, Admission, Flight, OperationReceipts, ReceiptScope,
-};
 use crate::shard::space_operations::{ContentHitQuery, ContentHitQueryInput, SpaceOperations};
 use crate::shard::WalReplyDisposition;
 
@@ -26,15 +17,12 @@ use crate::shard::WalReplyDisposition;
 enum CrashAt {
     WalSync,
     Apply,
-    CheckpointBegin,
-    ArenaFlush,
+    Watermark,
     Persist,
     CheckpointEnd,
     CheckpointWithUnappliedTail,
     ReplayCheckpointAfterBackup,
     ReplayCheckpointOnly,
-    ReplayCheckpointWithReceiptTail,
-    UnacknowledgedTail,
 }
 
 struct WritePosition {
@@ -43,74 +31,9 @@ struct WritePosition {
     lsn: Lsn,
 }
 
-struct KeyedReceipt {
-    scope: ReceiptScope,
-    key: [u8; 16],
-    receipt: Receipt,
-}
-
-impl KeyedReceipt {
-    fn for_index(fixture: &Fixture, index: u8, seed: u64) -> Self {
-        // Two receipt scopes interleave and seed parity selects the starting scope.
-        let spaces = [DIRTY_TARGET, DIRTY_SIBLING];
-        let space = [spaces[(seed as usize + usize::from(index)) % spaces.len()]; 16];
-        let scope = ReceiptScope {
-            namespace: *fixture.paths.uuid().as_bytes(),
-            space,
-        };
-        let key = <[u8; 16]>::from(request(index));
-        let id = ServerRequestId(u128::from_be_bytes(key));
-        let mut receipt = Receipt::new(Opcode::EncodeReq.as_u16(), id, ReceiptOutcome::Ok);
-        receipt.namespace = Some(scope.namespace);
-        receipt.space = Some(scope.space);
-        receipt.total_us = seed + u64::from(index);
-        Self {
-            scope,
-            key,
-            receipt,
-        }
-    }
-
-    async fn admit(&self, ledger: &Rc<OperationReceipts>) -> Flight {
-        let Admission::New(flight) = ledger
-            .admit(self.scope, self.key, self.receipt.server_request_id)
-            .await
-            .unwrap()
-        else {
-            panic!("each fixture key is admitted once");
-        };
-        flight
-    }
-
-    fn assert_lookup(&self, store: &ReceiptStore, present: bool) {
-        for by in [
-            ReceiptLookupBy::IdempotencyKey(self.key),
-            ReceiptLookupBy::ServerRequestId(self.receipt.server_request_id),
-        ] {
-            let found = store
-                .lookup(self.scope.namespace, self.scope.space, by, unix_seconds())
-                .unwrap();
-            if present {
-                assert_eq!(cbor(&found.expect("acked receipt")), cbor(&self.receipt));
-            } else {
-                assert!(found.is_none());
-            }
-        }
-    }
-}
-
-fn cbor(receipt: &Receipt) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    ciborium::into_writer(receipt, &mut bytes).unwrap();
-    bytes
-}
-
 struct CrashImage {
     fixture: Fixture,
     writes: Vec<WritePosition>,
-    receipts: Vec<(Lsn, KeyedReceipt)>,
-    unfinished: KeyedReceipt,
-    last_acked_lsn: Lsn,
     durable_lsn: u64,
     backup_durable_lsn: u64,
     since_checkpoint_bytes: u64,
@@ -165,87 +88,6 @@ fn durable_row_count(fixture: &Fixture, identity: SpaceIdentity) -> u64 {
     }
 }
 
-type ReceiptScopeKey = ([u8; 16], [u8; 16], [u8; 16]);
-type RequestIdBytes = [u8; 16];
-type ExpiryKey = (u64, RequestIdBytes);
-type StoredReceipt = (u64, RequestIdBytes, Vec<u8>);
-
-#[derive(Debug, PartialEq, Eq)]
-struct ReceiptTables {
-    receipts: Vec<(ReceiptScopeKey, StoredReceipt)>,
-    ids: Vec<(RequestIdBytes, ReceiptScopeKey)>,
-    expiries: Vec<(ExpiryKey, ReceiptScopeKey)>,
-}
-
-fn receipt_tables(fixture: &Fixture) -> ReceiptTables {
-    use redb::{ReadableDatabase, TableDefinition};
-
-    let inspection = tempfile::tempdir().unwrap();
-    let path = inspection.path().join("receipts.redb");
-    std::fs::copy(fixture.receipt_path(), &path).unwrap();
-    let db = redb::Database::open(path).unwrap();
-    let read = db.begin_read().unwrap();
-    let receipts = read
-        .open_table(TableDefinition::<
-            ReceiptScopeKey,
-            (u64, RequestIdBytes, &[u8]),
-        >::new("receipts"))
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            let (expiry, id, bytes) = value.value();
-            (key.value(), (expiry, id, bytes.to_vec()))
-        })
-        .collect();
-    let ids = read
-        .open_table(TableDefinition::<RequestIdBytes, ReceiptScopeKey>::new(
-            "receipt_ids",
-        ))
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (id, key) = row.unwrap();
-            (id.value(), key.value())
-        })
-        .collect();
-    let expiries = read
-        .open_table(TableDefinition::<ExpiryKey, ReceiptScopeKey>::new(
-            "receipt_expiries",
-        ))
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (expiry, key) = row.unwrap();
-            (expiry.value(), key.value())
-        })
-        .collect();
-    ReceiptTables {
-        receipts,
-        ids,
-        expiries,
-    }
-}
-
-fn assert_restored_receipts(image: &CrashImage) -> ReceiptTables {
-    let stores = stores_of(&image.fixture);
-    let store = image.fixture.receipt_store(stores.shared());
-    for (_, receipt) in &image.receipts {
-        receipt.assert_lookup(&store, true);
-    }
-    image.unfinished.assert_lookup(&store, false);
-    drop(store);
-
-    let tables = receipt_tables(&image.fixture);
-    assert_eq!(tables.receipts.len(), image.receipts.len());
-    assert_eq!(tables.ids.len(), image.receipts.len());
-    assert_eq!(tables.expiries.len(), image.receipts.len());
-    tables
-}
-
 fn request(index: u8) -> RequestId {
     RequestId::from([index + 32; 16])
 }
@@ -283,30 +125,6 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
             let wal = Rc::new(RefCell::new(Some(wal)));
             let (hnsw, _) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
-            let receipt_store = fixture.receipt_store(&metadata);
-            let (sink, drain) = channel_wal_sink();
-            let drain_task = {
-                let wal = wal.clone();
-                let watermark = watermark.clone();
-                glommio::spawn_local(async move {
-                    while let Ok(append) = drain.recv_async().await {
-                        let disposition = WalReplyDisposition::for_records(&append.records);
-                        let result = wal
-                            .borrow()
-                            .as_ref()
-                            .unwrap()
-                            .append_many(append.records)
-                            .await
-                            .map_err(Into::into);
-                        disposition.complete(&watermark, append.reply, result);
-                    }
-                })
-            };
-            let ledger = Rc::new(OperationReceipts::new(
-                receipt_store,
-                sink,
-                watermark.clone(),
-            ));
             let snapshots = ShardSnapshotSource::new(
                 SHARD,
                 fixture.layout.root().join("snapshots"),
@@ -328,10 +146,7 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
             let prefix = 1 + (seed % 4) as u8;
             let count = prefix + 3 + ((seed >> 8) % 5) as u8;
             let mut writes = Vec::new();
-            let mut receipts = Vec::new();
-            let mut first_checkpoint = Lsn::ZERO.raw();
-            let mut last_applied = Lsn::ZERO.raw();
-            let mut replay_through = Lsn::ZERO.raw();
+            let mut first_checkpoint = 0;
             // Leave two acknowledged writes above the replay checkpoint.
             let replay_prefix = count - 2;
             for index in 0..count {
@@ -382,73 +197,44 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                     break;
                 }
                 watermark.commit(lsn.raw(), lsn.raw());
-                let receipt = KeyedReceipt::for_index(&fixture, index, seed);
-                let flight = receipt.admit(&ledger).await;
-                flight.complete(receipt.receipt.clone()).await;
-                let receipt_lsn = lsn.next();
-                assert_eq!(watermark.logged_through(), receipt_lsn.raw());
-                receipts.push((receipt_lsn, receipt));
-                last_applied = receipt_lsn.raw();
-
                 if index + 1 == prefix && !matches!(crash, CrashAt::ReplayCheckpointOnly) {
-                    ledger.flush().await;
-                    if matches!(
-                        crash,
-                        CrashAt::ReplayCheckpointWithReceiptTail | CrashAt::UnacknowledgedTail
-                    ) {
-                        snapshots.checkpoint().await.unwrap();
-                    } else {
-                        snapshots.take_snapshot().await.unwrap();
-                    }
+                    snapshots.take_snapshot().await.unwrap();
                     first_checkpoint = MetadataSink::durable_lsn(metadata.as_ref());
-                    assert_eq!(first_checkpoint, receipt_lsn.raw());
+                    assert_eq!(first_checkpoint, lsn.raw());
                 }
                 if index + 1 == replay_prefix
                     && matches!(crash, CrashAt::ReplayCheckpointAfterBackup)
                 {
-                    ledger.flush().await;
                     snapshots.checkpoint().await.unwrap();
-                    replay_through = receipt_lsn.raw();
                 }
             }
-            let unfinished = KeyedReceipt::for_index(&fixture, count, seed);
-            let flight = unfinished.admit(&ledger).await;
-            ledger.flush().await;
 
             if matches!(
                 crash,
-                CrashAt::CheckpointBegin
-                    | CrashAt::ArenaFlush
-                    | CrashAt::Persist
-                    | CrashAt::CheckpointEnd
+                CrashAt::Watermark | CrashAt::Persist | CrashAt::CheckpointEnd
             ) {
-                let checkpoint_id = metadata.last_checkpoint_id().unwrap().unwrap() + 1;
-                let started_at = brain_ops::clock::now_unix_nanos();
                 let begin = WalPayload::CheckpointBegin(CheckpointBeginPayload {
-                    checkpoint_id,
-                    started_at_unix_nanos: started_at,
+                    checkpoint_id: 2,
+                    started_at_unix_nanos: 20,
                 });
                 wal.borrow()
                     .as_ref()
                     .unwrap()
-                    .append(WalRecord::from_typed(Lsn::ZERO, 0, started_at, 0, &begin))
+                    .append(WalRecord::from_typed(Lsn::ZERO, 0, 20, 0, &begin))
                     .await
                     .unwrap();
-                metadata.note_checkpoint_begin(checkpoint_id, started_at);
+                metadata.note_checkpoint_begin(2, 20);
+                arena.borrow().msync_all().unwrap();
                 let sampled = watermark.load();
-                if !matches!(crash, CrashAt::CheckpointBegin) {
-                    arena.borrow().msync_all().unwrap();
-                }
                 if matches!(crash, CrashAt::Persist | CrashAt::CheckpointEnd) {
                     checkpoint.persist().unwrap();
                 }
                 if matches!(crash, CrashAt::CheckpointEnd) {
                     let end = CheckpointEndPayload {
-                        checkpoint_id,
+                        checkpoint_id: 2,
                         durable_lsn: sampled,
-                        arena_capacity: arena.borrow().capacity_slots(),
+                        arena_capacity: 128,
                     };
-                    let ended_at = brain_ops::clock::now_unix_nanos();
                     let end_lsn = wal
                         .borrow()
                         .as_ref()
@@ -456,14 +242,14 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                         .append(WalRecord::from_typed(
                             Lsn::ZERO,
                             0,
-                            ended_at,
+                            21,
                             0,
                             &WalPayload::CheckpointEnd(end),
                         ))
                         .await
                         .unwrap();
                     metadata
-                        .record_checkpoint_end(end_lsn.raw(), ended_at, &end)
+                        .record_checkpoint_end(end_lsn.raw(), 21, &end)
                         .unwrap();
                 }
             }
@@ -476,35 +262,18 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 assert_eq!(MetadataSink::durable_lsn(metadata.as_ref()), 0);
                 snapshots.checkpoint().await.unwrap();
             }
-            let durable_lsn = match crash {
-                CrashAt::CheckpointEnd
-                | CrashAt::ReplayCheckpointOnly
-                | CrashAt::CheckpointWithUnappliedTail => last_applied,
-                CrashAt::ReplayCheckpointAfterBackup => replay_through,
-                _ => first_checkpoint,
-            };
-            assert_eq!(MetadataSink::durable_lsn(metadata.as_ref()), durable_lsn);
-            let last_acked_lsn = Lsn(watermark.logged_through());
-            if matches!(crash, CrashAt::UnacknowledgedTail) {
-                let payload = fixture.encode_payload(
-                    template.identity(),
-                    &keys,
-                    template.identity().space(),
-                    memory(&fixture, count),
-                    request(count),
-                    DIRTY_TEXT,
-                    false,
-                    [0.25; brain_core::VECTOR_DIM],
-                );
-                let lsn = wal
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .append(payload.wal_record())
-                    .await
-                    .unwrap();
-                assert_eq!(lsn, last_acked_lsn.next());
-            }
+            let durable_lsn = MetadataSink::durable_lsn(metadata.as_ref());
+            assert_eq!(
+                durable_lsn,
+                match crash {
+                    CrashAt::CheckpointEnd | CrashAt::ReplayCheckpointOnly =>
+                        writes.last().unwrap().lsn.raw(),
+                    CrashAt::ReplayCheckpointAfterBackup =>
+                        writes[usize::from(replay_prefix - 1)].lsn.raw(),
+                    CrashAt::CheckpointWithUnappliedTail => writes[writes.len() - 2].lsn.raw(),
+                    _ => first_checkpoint,
+                }
+            );
             // All bytes are copied while the databases and WAL are open. The
             // copy sees none of redb's final-close promotion of volatile roots.
             let copied = copied_fixture(&fixture);
@@ -520,17 +289,12 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 "seed={seed} crash={crash:?}"
             );
             let since_checkpoint_bytes = snapshots.wal_progress().since_checkpoint_bytes;
-            drop((flight, ledger));
-            drain_task.await;
             let wal = wal.borrow_mut().take().unwrap();
             wal.shutdown().await.unwrap();
             drop(db);
             CrashImage {
                 fixture: copied,
                 writes,
-                receipts,
-                unfinished,
-                last_acked_lsn,
                 durable_lsn,
                 backup_durable_lsn: first_checkpoint,
                 since_checkpoint_bytes,
@@ -559,7 +323,6 @@ fn replay_all(fixture: &Fixture) -> RecoveryReport {
         fixture.layout.clone(),
         SHARD,
         &stores,
-        &fixture.receipt_store(stores.shared()),
         Some(fixture.custody.clone()),
         &quarantine,
         REPAIR_CAPACITY,
@@ -569,13 +332,7 @@ fn replay_all(fixture: &Fixture) -> RecoveryReport {
 }
 
 fn state(image: &CrashImage) -> Vec<(SpaceEncodeReceipt, brain_metadata::VectorPointer)> {
-    // A wholly checkpointed generation may still need redb allocator repair.
-    // Inspect a separate copy so reading the result cannot modify the replay image.
-    let inspection = copied_fixture(&image.fixture);
-    let fixture = &inspection;
-    let (pin, _, _) =
-        select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
-    drop(pin.open_for_replay(CACHE).unwrap());
+    let fixture = &image.fixture;
     with_target(fixture, |identity, db, pin, keys| {
         let read = db.read_txn().unwrap();
         let table = read.open_table(MEMORIES_TABLE).unwrap();
@@ -635,153 +392,11 @@ fn state(image: &CrashImage) -> Vec<(SpaceEncodeReceipt, brain_metadata::VectorP
 }
 
 #[test]
-fn a_crash_after_acks_before_a_checkpoint_restores_every_acked_receipt() {
-    // Exercise different checkpoint positions and both starting receipt scopes.
-    for seed in 0..3 {
-        let image = image(seed, CrashAt::ReplayCheckpointWithReceiptTail);
-        let prefix = image
-            .receipts
-            .iter()
-            .filter(|(lsn, _)| lsn.raw() <= image.durable_lsn);
-        let mut expected: Vec<_> = prefix
-            .map(|(_, receipt)| {
-                (
-                    (receipt.scope.namespace, receipt.scope.space, receipt.key),
-                    cbor(&receipt.receipt),
-                )
-            })
-            .collect();
-        expected.sort_unstable_by_key(|(key, _)| *key);
-        assert!(!expected.is_empty());
-        assert!(expected.len() < image.receipts.len());
-
-        let before = receipt_tables(&image.fixture);
-        assert_eq!(before.ids.len(), expected.len());
-        assert_eq!(before.expiries.len(), expected.len());
-        assert_eq!(
-            before
-                .receipts
-                .into_iter()
-                .map(|(key, (_, _, bytes))| (key, bytes))
-                .collect::<Vec<_>>(),
-            expected
-        );
-
-        let report = replay_all(&image.fixture);
-        assert_eq!(report.records_skipped, image.durable_lsn);
-        assert_restored_receipts(&image);
-    }
-}
-
-#[test]
-fn replaying_receipts_twice_equals_replaying_once() {
-    // The shortest image leaves a nonempty receipt tail above the checkpoint.
-    let image = image(0, CrashAt::ReplayCheckpointWithReceiptTail);
-    let first = replay_all(&image.fixture);
-    let contents = assert_restored_receipts(&image);
-    let second = replay_all(&image.fixture);
-    assert_eq!(second.records_replayed, first.records_replayed);
-    assert_eq!(assert_restored_receipts(&image), contents);
-}
-
-#[test]
-fn a_kill_at_each_checkpoint_step_recovers_from_the_last_complete_checkpoint() {
-    for crash in [
-        CrashAt::CheckpointBegin,
-        CrashAt::ArenaFlush,
-        CrashAt::Persist,
-        CrashAt::CheckpointEnd,
-    ] {
-        // Cover three different checkpoint prefix lengths per crash point.
-        for seed in 0..3 {
-            let image = image(seed, crash);
-            let first = replay_all(&image.fixture);
-            assert_eq!(
-                first.records_skipped, image.durable_lsn,
-                "{crash:?} seed={seed}"
-            );
-            let writes = state(&image);
-            assert_eq!(writes.len(), image.writes.len());
-            assert_eq!(image.receipts.len(), image.writes.len());
-            let receipts = assert_restored_receipts(&image);
-
-            let second = replay_all(&image.fixture);
-            assert_eq!(second.records_replayed, first.records_replayed);
-            assert_eq!(second.records_skipped, first.records_skipped);
-            assert_eq!(state(&image), writes);
-            assert_eq!(assert_restored_receipts(&image), receipts);
-        }
-    }
-}
-
-#[test]
-fn a_torn_wal_tail_is_rejected_by_its_checksum_and_never_replayed() {
-    use std::io::{Read, Seek, SeekFrom, Write};
-
-    for truncate in [true, false] {
-        // The shortest image ends with a receipt, then an unacknowledged write.
-        let image = image(0, CrashAt::UnacknowledgedTail);
-        let wal_dir = image.fixture.layout.wal_dir();
-        let mut reader = WalReader::open(&wal_dir, SHARD).unwrap();
-        let last = reader.by_ref().map(Result::unwrap).last().unwrap();
-        assert_eq!(last.lsn, image.last_acked_lsn.next());
-        assert_eq!(last.kind, WalRecordKind::SpaceEncode);
-        let end = reader.last_record_end_offset().unwrap();
-        let segment = reader
-            .segments()
-            .iter()
-            .find(|segment| Some(segment.segment_seq) == reader.last_record_segment_seq())
-            .unwrap();
-        let start = end - last.encoded_len();
-        // Cut or flip a byte inside the payload while preserving the record header.
-        let payload_offset = start + HEADER_LEN + last.payload.len() / 2;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&segment.path)
-            .unwrap();
-        if truncate {
-            file.set_len(payload_offset as u64).unwrap();
-        } else {
-            file.seek(SeekFrom::Start(payload_offset as u64)).unwrap();
-            let mut byte = [0];
-            file.read_exact(&mut byte).unwrap();
-            file.seek(SeekFrom::Start(payload_offset as u64)).unwrap();
-            // Flip one bit, leaving the stored checksum and length intact.
-            file.write_all(&[byte[0] ^ 1]).unwrap();
-        }
-        file.sync_all().unwrap();
-        drop(file);
-        let bytes = std::fs::read(&segment.path).unwrap();
-        let decode = WalRecord::decode_one(&bytes[start..]);
-        if truncate {
-            assert_eq!(decode.unwrap(), DecodeOutcome::Truncated);
-        } else {
-            assert!(matches!(decode, Err(WalRecordError::CrcMismatch { .. })));
-        }
-
-        let mut reader = WalReader::open(&wal_dir, SHARD).unwrap();
-        let valid_tail = reader.by_ref().map(Result::unwrap).last().unwrap();
-        assert_eq!(valid_tail.lsn, image.last_acked_lsn);
-
-        let first = replay_all(&image.fixture);
-        assert_eq!(first.next_lsn, image.last_acked_lsn.next().raw());
-        let writes = state(&image);
-        let receipts = assert_restored_receipts(&image);
-        let second = replay_all(&image.fixture);
-        assert_eq!(second.next_lsn, first.next_lsn);
-        assert_eq!(second.records_replayed, first.records_replayed);
-        assert_eq!(state(&image), writes);
-        assert_eq!(assert_restored_receipts(&image), receipts);
-    }
-}
-
-#[test]
 fn replay_from_durable_lsn_restores_every_acked_write() {
     for (seed, crash) in [
         (7357, CrashAt::WalSync),
         (6234, CrashAt::Apply),
-        (1203, CrashAt::ArenaFlush),
+        (1203, CrashAt::Watermark),
         (5416, CrashAt::Persist),
         (9401, CrashAt::CheckpointEnd),
     ] {
@@ -793,7 +408,7 @@ fn replay_from_durable_lsn_restores_every_acked_write() {
 
 #[test]
 fn replaying_a_crash_image_twice_changes_nothing() {
-    let image = image(9702, CrashAt::ArenaFlush);
+    let image = image(9702, CrashAt::Watermark);
     let first = replay_all(&image.fixture);
     let original = state(&image);
     let second = replay_all(&image.fixture);
@@ -839,16 +454,11 @@ fn a_crash_after_a_replay_checkpoint_recovers_from_it_not_from_the_last_backup()
         .filter(|write| write.lsn.raw() > image.durable_lsn)
         .count() as u64;
     assert!(trailing_writes > 0);
-    let trailing_receipts = image
-        .receipts
-        .iter()
-        .filter(|(lsn, _)| lsn.raw() > image.durable_lsn)
-        .count() as u64;
-    // Recovery counts the two checkpoint markers as well as writes and their receipts.
+    // Recovery counts the two checkpoint markers as well as the trailing writes.
     let checkpoint_markers = 2;
     assert_eq!(
         report.records_replayed,
-        trailing_writes + trailing_receipts + checkpoint_markers
+        trailing_writes + checkpoint_markers
     );
     assert_eq!(state(&image).len(), image.writes.len());
 
@@ -878,18 +488,16 @@ fn a_replay_checkpoint_makes_generations_durable_without_writing_a_bundle() {
     // Seed zero uses the shortest write sequence provided by the fixture.
     let image = image(0, CrashAt::ReplayCheckpointOnly);
     assert!(!image.fixture.layout.root().join("snapshots").exists());
-    let last_write = image.last_acked_lsn.raw();
+    let last_write = image.writes.last().unwrap().lsn.raw();
     assert_eq!(image.durable_lsn, last_write);
 
     let records: Vec<_> = WalReader::open(image.fixture.layout.wal_dir(), SHARD)
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    let (writes_and_receipts, checkpoint) =
-        records.split_at(image.writes.len() + image.receipts.len());
-    assert!(writes_and_receipts
+    let (writes, checkpoint) = records.split_at(image.writes.len());
+    assert!(writes
         .iter()
-        .filter(|record| record.kind == WalRecordKind::SpaceEncode)
         .zip(&image.writes)
         .all(|(record, write)| record.lsn == write.lsn));
     let [begin, end] = checkpoint else {

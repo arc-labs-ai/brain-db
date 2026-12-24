@@ -22,8 +22,8 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, SpaceCreateRequest, TxnBeginRequest,
-    TxnCommitRequest,
+    EncodeRequest, ForgetMode, ForgetRequest, RecallRequest, RequestBody, SpaceCreateRequest,
+    TxnBeginRequest, TxnCommitRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
@@ -366,6 +366,55 @@ async fn encode_then_lexical_retrieve_returns_hit() {
     }
 
     drop(data_dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_memory_acked_before_a_recall_is_found_by_its_exact_text() {
+    let data_dir = TempDir::new().expect("tmp");
+    let (server, mut client) = start_active_space(data_dir.path()).await;
+
+    for index in 0..6 {
+        let token = format!("LEX-{}", 10_000 + index);
+        let stream = 101 + index * 4;
+        let memory = encode(&mut client, stream, encode_request(&token)).await;
+        let request = RecallRequest {
+            scope: Default::default(),
+            trace: false,
+            cue_text: token.clone(),
+            subject_name: String::new(),
+            max_results: 10,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kinds: Vec::new(),
+            speaker: None,
+            entity: None,
+            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: false,
+            txn_id: None,
+            act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+            event_operator: None,
+            time_window: None,
+        };
+        let (opcode, body) =
+            round_trip(&mut client, stream + 2, RequestBody::Recall(request)).await;
+        assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");
+        let ResponseBody::Recall(recall) = body else {
+            panic!("expected RECALL response: {body:?}");
+        };
+        assert!(
+            recall.memories.iter().any(|hit| hit.memory_id == memory),
+            "RECALL for {token} missed acknowledged memory {memory}",
+        );
+    }
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

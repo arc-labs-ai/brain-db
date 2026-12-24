@@ -39,7 +39,10 @@ pub use memory::{MemoryTextDispatcher, MemoryTextOp, ReindexError};
 pub use rebuild::{
     rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport, RebuildSnapshot,
 };
-pub use statement::{StatementIndexerReady, StatementTextDispatcher, StatementTextOp};
+pub use statement::{
+    project_lexical_subject, read_statement_tail, StatementIndexerReady, StatementTailError,
+    StatementTextDispatcher, StatementTextOp,
+};
 pub use updates::{LexicalChange, LexicalUpdates};
 #[cfg(target_os = "linux")]
 use writers::{Checkout, OpenWriter, SpaceWriters};

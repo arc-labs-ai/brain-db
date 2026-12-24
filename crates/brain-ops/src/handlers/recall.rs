@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use brain_core::nodes::CreatedAt;
 use brain_core::time::TimePoint;
 use brain_core::{nodes::EventDistinctKey, StatementObject};
-use brain_index::RankedItemId;
+use brain_index::{RankedItemId, StatementTail};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::lexical_postings::{
     MemoryCandidateQuery, MemoryCandidateQueryError, MemoryCandidateReader,
@@ -1296,6 +1296,39 @@ impl ResidentRecall {
             projected.borrow_mut().push(row);
             Ok(())
         };
+        // A later statement searcher covers changes already settled in this snapshot.
+        let statement_tail = self
+            .statement_retriever
+            .as_ref()
+            .map(|_| {
+                resident.with_scoped_snapshot(
+                    |error| OpError::space_records(error, OpError::RecallRecords),
+                    |txn, scope| {
+                        let records_error = |message| {
+                            OpError::space_records(
+                                ResidentSpaceRecordsError::SearchIndex(message),
+                                OpError::RecallRecords,
+                            )
+                        };
+                        if let Some(keys) = self.occurrence_names.as_deref() {
+                            return crate::index::text_indexer::read_statement_tail(
+                                txn, identity, scope, keys,
+                            )
+                            .map_err(|error| records_error(error.to_string()));
+                        }
+                        let pending = brain_metadata::pending_lexical_change_count(txn)
+                            .map_err(|error| records_error(error.to_string()))?;
+                        if pending == 0 {
+                            Ok(StatementTail::default())
+                        } else {
+                            Err(records_error(
+                                "statement tail requires generation read keys".into(),
+                            ))
+                        }
+                    },
+                )
+            })
+            .transpose()?;
         let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
@@ -1341,9 +1374,14 @@ impl ResidentRecall {
         if req.state == MemoryListStateWire::Forgotten {
             inputs = inputs.with_restorable_tombstones();
         }
-        if let Some(retriever) = self.statement_retriever.as_deref() {
+        if let Some((retriever, tail)) = self
+            .statement_retriever
+            .as_deref()
+            .zip(statement_tail.as_ref())
+        {
             inputs = inputs.with_statement_search(
                 retriever,
+                tail,
                 req.session_filter.as_deref().unwrap_or_default(),
                 req.as_of_record_time_unix_nanos,
             );

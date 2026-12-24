@@ -1,10 +1,9 @@
 //! A probe reads every segment its view named to completion. Its [`SegmentSet`]
 //! keeps the descriptors open and the files in place until the set drops.
 //! After the last pin drops, the shard closes the released descriptor and the
-//! build seat removes the file through [`SegmentRemoval::remove_from`]. The
-//! registry then forgets the segment. Removal refuses a segment the published
-//! chain still names. Linux keeps an unlinked file readable through an open
-//! descriptor, so the pin orders removal.
+//! build seat removes the file through [`super::VectorIndexStore::retire_segment`],
+//! which refuses a segment the published chain still names. Linux keeps an
+//! unlinked file readable through an open descriptor, so the pin orders removal.
 //!
 //! The registry owns one reference to each open, unretired segment. Each set
 //! owns another reference to the segments it names. Each open segment holds a
@@ -16,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use glommio::sync::Semaphore;
 
@@ -47,10 +46,6 @@ pub struct SegmentRegistry {
 
 #[derive(Default)]
 struct RegistryInner {
-    // Entries are opening or open segments plus retired segments awaiting
-    // SegmentRemoval::remove_from. Each (u64, SegmentState) slot is 24 B:
-    // the id is 8 B, and the state is 16 B for a tag and one Rc pointer.
-    // Hashbrown adds 1 control byte per slot and has a maximum load of 7/8.
     segments: RefCell<HashMap<u64, SegmentState>>,
     releases: SegmentReleaseQueue,
 }
@@ -126,7 +121,6 @@ impl SegmentRegistry {
             file,
             retired,
             self.release_queue(),
-            Rc::downgrade(&self.inner),
         ));
         if retired {
             return Err(SegmentPinError::Retired { segment });
@@ -161,12 +155,6 @@ impl SegmentRegistry {
     /// queue. Draining the queue transfers those descriptors to the caller.
     pub fn open_segments(&self) -> usize {
         self.inner.releases.held()
-    }
-
-    /// Counts the registry's entries: open and opening segments plus retired
-    /// segments whose file is not yet removed.
-    pub fn tracked_segments(&self) -> usize {
-        self.inner.segments.borrow().len()
     }
 }
 
@@ -213,24 +201,16 @@ struct OpenSegment {
     file: Option<PageFile>,
     retired: Cell<bool>,
     releases: SegmentReleaseQueue,
-    registry: Weak<RegistryInner>,
 }
 
 impl OpenSegment {
-    fn new(
-        segment: u64,
-        file: PageFile,
-        retired: bool,
-        releases: SegmentReleaseQueue,
-        registry: Weak<RegistryInner>,
-    ) -> Self {
+    fn new(segment: u64, file: PageFile, retired: bool, releases: SegmentReleaseQueue) -> Self {
         releases.track_open();
         Self {
             segment,
             file: Some(file),
             retired: Cell::new(retired),
             releases,
-            registry,
         }
     }
 
@@ -253,7 +233,6 @@ impl Drop for OpenSegment {
             segment: self.segment,
             file: self.file.take().expect("only drop takes the descriptor"),
             retire: self.is_retired(),
-            registry: std::mem::take(&mut self.registry),
         });
     }
 }
@@ -298,13 +277,12 @@ pub struct ReleasedSegment {
     segment: u64,
     file: PageFile,
     retire: bool,
-    registry: Weak<RegistryInner>,
 }
 
 impl ReleasedSegment {
     /// Closes the descriptor on the executor. A returned segment is ready
     /// for removal by the build seat. Eviction alone requests no removal.
-    pub async fn close(self) -> Result<Option<SegmentRemoval>, SegmentPinError> {
+    pub async fn close(self) -> Result<Option<u64>, SegmentPinError> {
         self.file
             .close()
             .await
@@ -312,56 +290,7 @@ impl ReleasedSegment {
                 segment: self.segment,
                 source,
             })?;
-        Ok(self.retire.then_some(SegmentRemoval {
-            segment: self.segment,
-            registry: self.registry,
-        }))
-    }
-}
-
-/// A retired segment whose last pin has dropped and whose descriptor is closed.
-/// It authorizes removing the file and the registry's retired marker.
-///
-/// The registry and its shard are single-threaded (`Rc` and `RefCell`). A
-/// release occurs only in `OpenSegment::drop`, after its last `Rc` drops. The
-/// registry holds an `Rc` while the entry is open, so a release before retirement
-/// can only come from eviction, which requests no removal. After retirement,
-/// pins refuse the id while its retired marker is present. Only this token,
-/// issued after the release is closed, clears that marker after file removal.
-/// The store refuses removal of segments named by the published chain.
-/// A store instance only increases `next_segment` in `chunk_writer`, and
-/// `segment_path` refuses unpublished ids. A pin with a stale path to a removed
-/// file fails in `PageFile::open` with [`SegmentPinError::Open`], and
-/// `Opening::drop` clears the attempted entry.
-#[derive(Debug)]
-#[must_use]
-pub struct SegmentRemoval {
-    segment: u64,
-    registry: Weak<RegistryInner>,
-}
-
-impl SegmentRemoval {
-    pub fn segment(&self) -> u64 {
-        self.segment
-    }
-
-    /// Removes the file through [`super::VectorIndexStore::retire_segment`]
-    /// and returns whether it existed. On success, including an already absent
-    /// file, clears the retired marker if the registry is still alive and the
-    /// entry is still retired. On error the marker continues to refuse pins.
-    pub fn remove_from(
-        self,
-        store: &mut super::VectorIndexStore,
-    ) -> Result<bool, super::VectorIndexError> {
-        let removed = store.retire_segment(self.segment)?;
-        if let Some(registry) = self.registry.upgrade() {
-            if let Entry::Occupied(entry) = registry.segments.borrow_mut().entry(self.segment) {
-                if matches!(entry.get(), SegmentState::Retired) {
-                    entry.remove();
-                }
-            }
-        }
-        Ok(removed)
+        Ok(self.retire.then_some(self.segment))
     }
 }
 
@@ -409,20 +338,16 @@ mod tests {
         pointers
     }
 
-    fn open_store(dir: &Path) -> VectorIndexStore {
+    #[test]
+    fn a_segment_retired_during_a_probe_is_read_to_completion() {
+        let dir = tempfile::tempdir().unwrap();
         let space = brain_core::SpaceId(uuid::Uuid::new_v4());
-        let paths = SpacePaths::at(dir, space);
+        let paths = SpacePaths::at(dir.path(), space);
         paths.ensure_dirs().unwrap();
         let identity =
             SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::new_v4()).unwrap();
         let binding = IndexBinding::new(identity, GenerationFileIdentity::mint(), [0; 16]);
-        VectorIndexStore::open(paths, binding).unwrap()
-    }
-
-    #[test]
-    fn a_segment_retired_during_a_probe_is_read_to_completion() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = open_store(dir.path());
+        let mut store = VectorIndexStore::open(paths, binding).unwrap();
         let payloads: &[&[u8]] = &[b"first chunk", b"second chunk", b"last chunk"];
         let pointers = publish_base(&mut store, 1, payloads);
         assert!(pointers.iter().all(|pointer| pointer.segment() == 0));
@@ -458,93 +383,17 @@ mod tests {
             assert_eq!(registry.open_segments(), 2);
             let [released]: [ReleasedSegment; 1] = registry.take_released().try_into().unwrap();
             assert_eq!(registry.open_segments(), 1);
-            let removal = released.close().await.unwrap().unwrap();
-            assert_eq!(removal.segment(), 0);
+            assert_eq!(released.close().await.unwrap(), Some(0));
             assert!(path.exists());
-            assert_eq!(registry.tracked_segments(), 2);
-            assert!(removal.remove_from(&mut store).unwrap());
-            assert_eq!(registry.tracked_segments(), 1);
+            assert!(store.retire_segment(0).unwrap());
             assert!(!path.exists());
-            assert!(matches!(
-                registry.pin([(0, path)]).await,
-                Err(SegmentPinError::Open { segment: 0, .. })
-            ));
-            assert!(store.segment_path(0).is_err());
-            assert_eq!(registry.tracked_segments(), 1);
 
             let releases = registry.release_queue();
             drop(current);
             drop(registry);
             let [released]: [ReleasedSegment; 1] = releases.take_released().try_into().unwrap();
-            assert!(released.close().await.unwrap().is_none());
+            assert_eq!(released.close().await.unwrap(), None);
         });
-    }
-
-    #[test]
-    fn compactions_without_outstanding_pins_leave_only_live_segments_registered() {
-        with_executor(|| async {
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = open_store(dir.path());
-            let registry = SegmentRegistry::new();
-            let mut previous = None;
-
-            // Any number of compactions exercises the same per-iteration bound.
-            for sequence in 1..=5 {
-                let segment = publish_base(&mut store, sequence, &[b"chunk"])[0].segment();
-                let path = store.segment_path(segment).unwrap();
-                let pin = registry.pin([(segment, path.clone())]).await.unwrap();
-                if let Some((previous_segment, previous_pin)) = previous.replace((segment, pin)) {
-                    drop(previous_pin);
-                    registry.retire(previous_segment);
-                    assert!(store.segment_path(previous_segment).is_err());
-                }
-                for released in registry.take_released() {
-                    if let Some(removal) = released.close().await.unwrap() {
-                        assert!(removal.remove_from(&mut store).unwrap());
-                    }
-                }
-                assert_eq!(registry.tracked_segments(), 1);
-                assert_eq!(registry.open_segments(), 1);
-                let files: Vec<_> = std::fs::read_dir(store.paths().memory_ivf_chunks())
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .collect();
-                assert_eq!(files, [path]);
-            }
-        });
-    }
-
-    #[test]
-    fn a_released_segment_stays_refused_until_its_file_is_removed() {
-        with_executor(|| async {
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = open_store(dir.path());
-            let registry = SegmentRegistry::new();
-            let segment = publish_base(&mut store, 1, &[b"original"])[0].segment();
-            let path = store.segment_path(segment).unwrap();
-            let pin = registry.pin([(segment, path.clone())]).await.unwrap();
-            publish_base(&mut store, 2, &[b"compacted"]);
-            registry.retire(segment);
-            drop(pin);
-            let [released]: [ReleasedSegment; 1] = registry.take_released().try_into().unwrap();
-            let removal = released.close().await.unwrap().unwrap();
-            assert!(matches!(
-                registry.pin([(segment, path.clone())]).await,
-                Err(SegmentPinError::Retired { segment: id }) if id == segment
-            ));
-            assert!(removal.remove_from(&mut store).unwrap());
-            assert!(matches!(
-                registry.pin([(segment, path)]).await,
-                Err(SegmentPinError::Open { segment: id, .. }) if id == segment
-            ));
-            assert_eq!(registry.tracked_segments(), 0);
-        });
-    }
-
-    #[test]
-    fn a_registry_entry_costs_the_documented_bytes() {
-        assert_eq!(std::mem::size_of::<SegmentState>(), 16);
-        assert_eq!(std::mem::size_of::<(u64, SegmentState)>(), 24);
     }
 
     #[test]
@@ -569,22 +418,8 @@ mod tests {
             let [first_release, second_release]: [ReleasedSegment; 2] =
                 registry.take_released().try_into().unwrap();
             assert_eq!(registry.open_segments(), 0);
-            assert_eq!(
-                first_release
-                    .close()
-                    .await
-                    .unwrap()
-                    .map(|removal| removal.segment()),
-                Some(1)
-            );
-            assert_eq!(
-                second_release
-                    .close()
-                    .await
-                    .unwrap()
-                    .map(|removal| removal.segment()),
-                Some(0)
-            );
+            assert_eq!(first_release.close().await.unwrap(), Some(1));
+            assert_eq!(second_release.close().await.unwrap(), Some(0));
             assert!(registry.take_released().is_empty());
         });
     }
@@ -622,14 +457,7 @@ mod tests {
             assert!(registry.take_released().is_empty());
             drop(second);
             let [released]: [ReleasedSegment; 1] = clone.take_released().try_into().unwrap();
-            assert_eq!(
-                released
-                    .close()
-                    .await
-                    .unwrap()
-                    .map(|removal| removal.segment()),
-                Some(0)
-            );
+            assert_eq!(released.close().await.unwrap(), Some(0));
         });
     }
 
@@ -648,14 +476,7 @@ mod tests {
             ));
             drop(pinned);
             let [released]: [ReleasedSegment; 1] = registry.take_released().try_into().unwrap();
-            assert_eq!(
-                released
-                    .close()
-                    .await
-                    .unwrap()
-                    .map(|removal| removal.segment()),
-                Some(0)
-            );
+            assert_eq!(released.close().await.unwrap(), Some(0));
             assert!(matches!(
                 registry.pin([(0, path)]).await,
                 Err(SegmentPinError::Retired { segment: 0 })
@@ -675,7 +496,7 @@ mod tests {
             assert!(releases.take_released().is_empty());
             drop(pinned);
             let [released]: [ReleasedSegment; 1] = releases.take_released().try_into().unwrap();
-            assert!(released.close().await.unwrap().is_none());
+            assert_eq!(released.close().await.unwrap(), None);
             assert!(file.path().exists());
         });
     }

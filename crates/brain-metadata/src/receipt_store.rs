@@ -1,23 +1,11 @@
-//! The shard receipt index becomes durable at shard checkpoints or on clean close.
-//! Every receipt above the checkpoint is in the shard WAL as an
-//! `OPERATION_RECEIPT` record, and recovery re-applies it.
+//! Durable per-shard receipt index. Each transaction maintains all lookup keys.
 
-use std::{
-    num::NonZeroU64,
-    path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-};
+use std::{num::NonZeroU64, path::Path};
 
 use brain_protocol::{ops::receipt_lookup::ReceiptLookupBy, receipt::Receipt};
-use brain_storage::wal::payload::{OperationReceiptPayload, OperationReceiptPayloadError};
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
-
-use crate::checkpoint_durability::{CheckpointDurability, CommitMode, DeferredStore};
 
 type ScopeKey = ([u8; 16], [u8; 16], [u8; 16]);
 type StoredValue<'a> = (u64, [u8; 16], &'a [u8]);
@@ -35,14 +23,11 @@ pub enum ReceiptStoreError {
     Decode(#[from] ciborium::de::Error<std::io::Error>),
     #[error("could not encode receipt: {0}")]
     Encode(#[from] ciborium::ser::Error<std::io::Error>),
-    #[error("invalid WAL receipt: {0}")]
-    WalPayload(#[from] OperationReceiptPayloadError),
 }
 
 pub struct ReceiptStore {
-    db: Arc<Database>,
-    commit: CommitMode,
-    startup_entries: AtomicU64,
+    db: Database,
+    entries_at_open: u64,
     capacity: NonZeroU64,
     ttl_secs: NonZeroU64,
 }
@@ -73,32 +58,6 @@ impl CompletedReceipt {
             completed_at,
         }
     }
-
-    pub fn into_receipt(self) -> Receipt {
-        self.receipt
-    }
-
-    pub fn from_wal(payload: &OperationReceiptPayload) -> Result<Self, ReceiptStoreError> {
-        Ok(Self::new(
-            payload.namespace(),
-            payload.space(),
-            payload.key(),
-            ciborium::from_reader(payload.receipt())?,
-            payload.completed_at_unix_secs(),
-        ))
-    }
-
-    pub fn to_wal(&self) -> Result<OperationReceiptPayload, ReceiptStoreError> {
-        let mut receipt = Vec::new();
-        ciborium::into_writer(&self.receipt, &mut receipt)?;
-        Ok(OperationReceiptPayload::new(
-            self.namespace,
-            self.space,
-            self.key,
-            self.completed_at,
-            receipt,
-        )?)
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +74,6 @@ impl ReceiptStore {
         path: &Path,
         capacity: NonZeroU64,
         ttl_secs: NonZeroU64,
-        checkpoint: &Arc<CheckpointDurability>,
     ) -> Result<Self, ReceiptStoreError> {
         let db = Database::builder()
             .set_cache_size(crate::page_cache::metadata_bytes().min(Self::MAX_CACHE_BYTES))
@@ -132,21 +90,17 @@ impl ReceiptStore {
         drop(txn.open_table(BY_ID).map_err(redb::Error::from)?);
         drop(txn.open_table(EXPIRIES).map_err(redb::Error::from)?);
         txn.commit().map_err(redb::Error::from)?;
-        let db = Arc::new(db);
-        let commit = CommitMode::Deferred(DeferredStore::register(checkpoint, &db, path));
         Ok(Self {
             db,
-            commit,
-            startup_entries: AtomicU64::new(entries_at_open),
+            entries_at_open,
             capacity,
             ttl_secs,
         })
     }
 
-    /// Entry count after opening and replaying the shard WAL.
     #[must_use]
-    pub fn startup_entries(&self) -> u64 {
-        self.startup_entries.load(Ordering::Relaxed)
+    pub fn entries_at_open(&self) -> u64 {
+        self.entries_at_open
     }
 
     pub fn lookup(
@@ -182,19 +136,14 @@ impl ReceiptStore {
         Ok(Some(ciborium::from_reader(payload)?))
     }
 
-    pub fn replay(&self, receipt: &CompletedReceipt, now: u64) -> Result<(), ReceiptStoreError> {
-        let summary = self.commit_batch(std::slice::from_ref(receipt), now)?;
-        self.startup_entries
-            .store(summary.entries, Ordering::Relaxed);
-        Ok(())
-    }
-
     pub fn commit_batch(
         &self,
         batch: &[CompletedReceipt],
         now: u64,
     ) -> Result<ReceiptCommit, ReceiptStoreError> {
-        let txn = self.commit.begin(&self.db).map_err(redb::Error::from)?;
+        let mut txn = self.db.begin_write().map_err(redb::Error::from)?;
+        txn.set_durability(Durability::Immediate)
+            .map_err(redb::Error::from)?;
         let summary;
         {
             let mut receipts = txn.open_table(RECEIPTS).map_err(redb::Error::from)?;
@@ -259,58 +208,5 @@ impl ReceiptStore {
         }
         txn.commit().map_err(redb::Error::from)?;
         Ok(summary)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use brain_protocol::{
-        codec::opcode::Opcode, envelope::ServerRequestId, receipt::ReceiptOutcome,
-    };
-
-    #[test]
-    fn receipt_replay_keeps_the_live_key_and_its_request_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipts.redb");
-        let checkpoint = Arc::default();
-        // A one-entry store can keep a live receipt for the one key and refuse its replacement.
-        let store =
-            ReceiptStore::open(&path, NonZeroU64::MIN, NonZeroU64::MIN, &checkpoint).unwrap();
-        let scope = u128::MIN.to_be_bytes();
-        let key = scope;
-        let at = u64::MIN;
-        let receipt = |id| {
-            Receipt::new(
-                Opcode::EncodeReq.as_u16(),
-                ServerRequestId(id),
-                ReceiptOutcome::Ok,
-            )
-        };
-        let original = CompletedReceipt::new(scope, scope, key, receipt(u128::MIN), at);
-        let original = CompletedReceipt::from_wal(&original.to_wal().unwrap()).unwrap();
-        let replacement = CompletedReceipt::new(scope, scope, key, receipt(u128::MAX), at);
-        store.replay(&original, at).unwrap();
-        store.replay(&replacement, at).unwrap();
-        assert_eq!(store.startup_entries(), NonZeroU64::MIN.get());
-
-        for by in [
-            ReceiptLookupBy::IdempotencyKey(key),
-            ReceiptLookupBy::ServerRequestId(original.receipt.server_request_id),
-        ] {
-            assert_eq!(
-                store.lookup(scope, scope, by, at).unwrap(),
-                Some(original.receipt.clone())
-            );
-        }
-        assert!(store
-            .lookup(
-                scope,
-                scope,
-                ReceiptLookupBy::ServerRequestId(replacement.receipt.server_request_id),
-                at,
-            )
-            .unwrap()
-            .is_none());
     }
 }

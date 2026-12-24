@@ -26,6 +26,7 @@ mod encrypted_directory;
 pub mod retriever;
 mod sealed_file;
 mod sealed_writer;
+mod tail;
 pub mod tokenizer;
 
 pub use encrypted_directory::EncryptedDirectory;
@@ -34,6 +35,7 @@ pub use retriever::{
     MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever, MAX_CONTENT_TERMS,
     MAX_CONTENT_TERM_BYTES,
 };
+pub use tail::{StatementTail, StatementTailError};
 pub use tokenizer::{
     active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
     BRAIN_TOKENIZER_NAME,
