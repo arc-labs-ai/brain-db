@@ -961,7 +961,6 @@ mod namespace {
     }
 
     #[test]
-    #[should_panic(expected = "NamespaceId space exhausted")]
     fn the_last_namespace_id_is_u32_max_and_the_next_refuses_to_wrap() {
         let (_dir, db) = empty_store();
         write_raw(&db, |w| {
@@ -969,7 +968,11 @@ mod namespace {
         });
         let last = write_raw(&db, |w| intern(w, "acme"));
         assert_eq!(last, u32::MAX);
-        write_raw(&db, |w| intern(w, "globex"));
+        for _ in 0..2 {
+            let refused = write_raw(&db, |w| namespace_intern_or_get(w, "globex", T0));
+            assert!(matches!(refused, Err(NamespaceOpError::IdSpaceExhausted)));
+        }
+        assert_eq!(write_raw(&db, |w| intern(w, "acme")), u32::MAX);
     }
 
     #[test]

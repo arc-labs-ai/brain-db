@@ -49,6 +49,11 @@ pub enum NamespaceOpError {
     /// binds to a different name or id.
     #[error("namespace {name:?} cannot take id {id:?}: the store binds it otherwise")]
     BindingConflict { id: NamespaceId, name: String },
+
+    /// Refuses interning a new name once the allocation mark holds the
+    /// largest namespace id, so no id is ever reissued or wrapped.
+    #[error("namespace id space exhausted")]
+    IdSpaceExhausted,
 }
 
 /// Reads the complete persisted namespace definition for `id`.
@@ -213,8 +218,8 @@ pub fn namespace_record(
 }
 
 fn namespace_next_id(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
-    let next = next_u32(wtxn, NAMESPACE_ID_CURSOR_TABLE, namespace_registry_max)?;
-    Ok(next.expect("NamespaceId space exhausted"))
+    next_u32(wtxn, NAMESPACE_ID_CURSOR_TABLE, namespace_registry_max)?
+        .ok_or(NamespaceOpError::IdSpaceExhausted)
 }
 
 fn namespace_registry_max(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
