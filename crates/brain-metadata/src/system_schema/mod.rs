@@ -7,14 +7,12 @@ use brain_protocol::schema::{
     parse_schema, render_schema_verified, validate_system_schema, ExtractorField, ParseError,
     SchemaItem, ValidatedSchema, ValidationErrors,
 };
-use redb::{Database, ReadableTable, WriteTransaction};
+use redb::{Database, ReadableTable, TableHandle, WriteTransaction};
 
 use crate::schema::apply::{apply_schema_definitions, resolve_redeclarations, SchemaApplyError};
 use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
 use crate::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
-use crate::tables::predicate::{
-    decode_kind_constraint, encode_kind_constraint, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
-};
+use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{DeclScope, SPACE_BASE};
 
@@ -113,18 +111,6 @@ impl SystemItem {
 
     pub fn id(&self) -> u32 {
         self.id
-    }
-
-    fn check_field<T: fmt::Display + PartialEq>(
-        &self,
-        field: &'static str,
-        stored: T,
-        embedded: T,
-    ) -> Result<(), SystemSchemaError> {
-        if stored == embedded {
-            return Ok(());
-        }
-        Err(self.incompatible(field, stored, embedded))
     }
 
     fn incompatible(
@@ -300,37 +286,29 @@ fn check_system_vocabulary(
                 let id = id.value();
                 let row = predicate_rows
                     .get(&id)?
-                    .expect("predicate index points to a row")
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({SPACE_BASE:?}, {qname:?}) points to missing {} key {id}",
+                            PREDICATES_BY_SCOPE_TABLE.name(),
+                            PREDICATES_TABLE.name(),
+                        ))
+                    })?
                     .value();
                 if !row.origin().is_schema_declared() {
                     continue;
                 }
 
                 let item = SystemItem { qname, id };
-                let kind = encode_kind_constraint(embedded.kind_constraint);
-                if row.kind_constraint != kind {
-                    return Err(item.incompatible(
-                        "kind",
-                        kind_constraint_name(row.kind_constraint),
-                        kind_constraint_name(kind),
-                    ));
-                }
-                item.check_field(
-                    "object",
-                    row.object_type_constraint_byte,
-                    embedded.object_constraint.object_type_byte,
-                )?;
-                item.check_field(
-                    "object entity type",
-                    row.object_entity_type_id,
-                    embedded.object_constraint.entity_type_id,
-                )?;
-                item.check_field(
-                    "subject entity type",
-                    row.subject_entity_type_id,
+                if let Some(error) = crate::schema::predicate::first_constraint_mismatch(
+                    &row,
+                    embedded.kind_constraint,
+                    embedded.object_constraint,
                     embedded.subject_entity_type_id,
-                )?;
-                item.check_field("stateful", row.is_stateful, embedded.is_stateful)?;
+                    embedded.is_stateful,
+                    |field, stored, embedded| item.incompatible(field, stored, embedded),
+                ) {
+                    return Err(error);
+                }
             }
             SchemaItem::RelationType(_) => {
                 let embedded = relations
@@ -343,38 +321,34 @@ fn check_system_vocabulary(
                 let id = id.value();
                 let row = relation_rows
                     .get(&id)?
-                    .expect("relation type index points to a row")
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({SPACE_BASE:?}, {qname:?}) points to missing {} key {id}",
+                            RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                            RELATION_TYPES_TABLE.name(),
+                        ))
+                    })?
                     .value();
                 if !row.origin().is_schema_declared() {
                     continue;
                 }
 
                 let item = SystemItem { qname, id };
-                item.check_field("cardinality", row.cardinality, embedded.cardinality.as_u8())?;
-                item.check_field("symmetric", row.is_symmetric != 0, embedded.is_symmetric)?;
-                item.check_field(
-                    "from",
-                    row.from_entity_type_id,
-                    embedded.from_type.map_or(0, brain_core::EntityTypeId::raw),
-                )?;
-                item.check_field(
-                    "to",
-                    row.to_entity_type_id,
-                    embedded.to_type.map_or(0, brain_core::EntityTypeId::raw),
-                )?;
+                if let Some(error) = crate::relation::types::first_constraint_mismatch(
+                    &row,
+                    embedded.from_type,
+                    embedded.to_type,
+                    embedded.cardinality,
+                    embedded.is_symmetric,
+                    |field, stored, embedded| item.incompatible(field, stored, embedded),
+                ) {
+                    return Err(error);
+                }
             }
             _ => {}
         }
     }
     Ok(())
-}
-
-fn kind_constraint_name(byte: u8) -> String {
-    match decode_kind_constraint(byte) {
-        Some(kind) => format!("{kind:?}"),
-        None if byte == 0 => "Any".into(),
-        None => format!("unknown kind ({byte})"),
-    }
 }
 
 /// Restore the compiled definitions while preserving the extractor IDs

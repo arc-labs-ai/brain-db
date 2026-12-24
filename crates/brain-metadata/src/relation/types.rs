@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
 use brain_protocol::schema::validator::validate_relation_type_name;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableHandle, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
 use crate::tables::relation::{RELATION_METADATA_TABLE, RELATION_TYPE_EMBEDDINGS_TABLE};
@@ -48,10 +48,46 @@ fn row_matches_constraints(
     cardinality: Cardinality,
     is_symmetric: bool,
 ) -> bool {
-    row.cardinality == cardinality.as_u8()
-        && (row.is_symmetric != 0) == is_symmetric
-        && row.from_entity_type_id == encode_entity_type_id(from_type)
-        && row.to_entity_type_id == encode_entity_type_id(to_type)
+    first_constraint_mismatch(
+        row,
+        from_type,
+        to_type,
+        cardinality,
+        is_symmetric,
+        |_, _, _| (),
+    )
+    .is_none()
+}
+
+/// Report the first semantic constraint that differs from the declaration.
+pub fn first_constraint_mismatch<T>(
+    row: &RelationTypeDefinition,
+    from_type: Option<EntityTypeId>,
+    to_type: Option<EntityTypeId>,
+    cardinality: Cardinality,
+    is_symmetric: bool,
+    report: impl FnOnce(&'static str, &dyn std::fmt::Display, &dyn std::fmt::Display) -> T,
+) -> Option<T> {
+    let expected_cardinality = cardinality.as_u8();
+    if row.cardinality != expected_cardinality {
+        return Some(report(
+            "cardinality",
+            &row.cardinality,
+            &expected_cardinality,
+        ));
+    }
+    if (row.is_symmetric != 0) != is_symmetric {
+        return Some(report("symmetric", &(row.is_symmetric != 0), &is_symmetric));
+    }
+    let expected_from = encode_entity_type_id(from_type);
+    if row.from_entity_type_id != expected_from {
+        return Some(report("from", &row.from_entity_type_id, &expected_from));
+    }
+    let expected_to = encode_entity_type_id(to_type);
+    if row.to_entity_type_id != expected_to {
+        return Some(report("to", &row.to_entity_type_id, &expected_to));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -417,8 +453,14 @@ pub fn relation_type_intern(
                 let t = wtxn.open_table(RELATION_TYPES_TABLE)?;
                 let row = t
                     .get(&id_raw)?
-                    .map(|g| g.value())
-                    .expect("qname index points to a missing row — file is corrupt");
+                    .ok_or_else(|| {
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                            RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                            RELATION_TYPES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
                 Some((id_raw, row))
             }
         }

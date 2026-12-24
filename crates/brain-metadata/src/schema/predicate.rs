@@ -168,14 +168,71 @@ fn row_matches_constraints(
     subject_entity_type_id: u32,
     is_stateful: bool,
 ) -> bool {
-    // Schema version is judged separately so an unchanged declaration can
-    // advance versions without changing its id. Subject type is compared
-    // because it changes which statements the declaration permits.
-    row.kind_constraint == crate::tables::predicate::encode_kind_constraint(kind_constraint)
-        && row.object_type_constraint_byte == object_constraint.object_type_byte
-        && row.object_entity_type_id == object_constraint.entity_type_id
-        && row.subject_entity_type_id == subject_entity_type_id
-        && row.is_stateful == is_stateful
+    first_constraint_mismatch(
+        row,
+        kind_constraint,
+        object_constraint,
+        subject_entity_type_id,
+        is_stateful,
+        |_, _, _| (),
+    )
+    .is_none()
+}
+
+/// Report the first semantic constraint that differs from the declaration.
+pub fn first_constraint_mismatch<T>(
+    row: &PredicateDefinition,
+    kind_constraint: Option<StatementKind>,
+    object_constraint: ObjectConstraint,
+    subject_entity_type_id: u32,
+    is_stateful: bool,
+    report: impl FnOnce(&'static str, &dyn std::fmt::Display, &dyn std::fmt::Display) -> T,
+) -> Option<T> {
+    let kind = crate::tables::predicate::encode_kind_constraint(kind_constraint);
+    if row.kind_constraint != kind {
+        return Some(report(
+            "kind",
+            &KindConstraintDisplay(row.kind_constraint),
+            &KindConstraintDisplay(kind),
+        ));
+    }
+    if row.object_type_constraint_byte != object_constraint.object_type_byte {
+        return Some(report(
+            "object",
+            &row.object_type_constraint_byte,
+            &object_constraint.object_type_byte,
+        ));
+    }
+    if row.object_entity_type_id != object_constraint.entity_type_id {
+        return Some(report(
+            "object entity type",
+            &row.object_entity_type_id,
+            &object_constraint.entity_type_id,
+        ));
+    }
+    if row.subject_entity_type_id != subject_entity_type_id {
+        return Some(report(
+            "subject entity type",
+            &row.subject_entity_type_id,
+            &subject_entity_type_id,
+        ));
+    }
+    if row.is_stateful != is_stateful {
+        return Some(report("stateful", &row.is_stateful, &is_stateful));
+    }
+    None
+}
+
+struct KindConstraintDisplay(u8);
+
+impl std::fmt::Display for KindConstraintDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match crate::tables::predicate::decode_kind_constraint(self.0) {
+            Some(kind) => write!(f, "{kind:?}"),
+            None if self.0 == 0 => f.write_str("Any"),
+            None => write!(f, "unknown kind ({})", self.0),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -835,8 +892,16 @@ pub fn predicate_intern_with_subject(
                 let t = wtxn.open_table(PREDICATES_TABLE)?;
                 let row = t
                     .get(&id_raw)?
-                    .map(|g| g.value())
-                    .expect("qname index points to a missing row — file is corrupt");
+                    .ok_or_else(|| {
+                        use redb::TableHandle;
+
+                        redb::StorageError::Corrupted(format!(
+                            "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                            PREDICATES_BY_SCOPE_TABLE.name(),
+                            PREDICATES_TABLE.name(),
+                        ))
+                    })?
+                    .value();
                 Some((id_raw, row))
             }
         }

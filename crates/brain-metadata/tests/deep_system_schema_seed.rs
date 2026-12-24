@@ -31,7 +31,9 @@
 use brain_core::{Cardinality, EntityTypeId, NamespaceId, PredicateId, StatementKind};
 use brain_metadata::entity::types::{entity_type_intern, entity_type_lookup_rtxn};
 use brain_metadata::extractor::ops::{extractor_list, extractor_lookup_by_qname};
-use brain_metadata::relation::types::{relation_type_list, relation_type_lookup_by_qname};
+use brain_metadata::relation::types::{
+    relation_type_list, relation_type_lookup_by_qname, RelationTypeOpError,
+};
 use brain_metadata::schema::apply::{apply_schema_definitions, SchemaApplyError};
 use brain_metadata::schema::predicate::{
     predicate_get, predicate_intern_with_subject, predicate_list, predicate_lookup_by_qname,
@@ -39,6 +41,7 @@ use brain_metadata::schema::predicate::{
 };
 use brain_metadata::schema::store::{
     active_schema_ast, schema_active, schema_active_wtxn, schema_list, schema_upload,
+    SchemaStoreError,
 };
 use brain_metadata::system_schema::{seed_system_schema_in, SYSTEM_SCHEMA_SOURCE};
 use brain_metadata::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
@@ -59,7 +62,7 @@ use brain_metadata::{DeclScope, MetadataDb, MetadataDbError, SystemSchemaError, 
 use brain_protocol::schema::{
     parse_schema, validate, validate_system_schema, SchemaItem, ValidatedSchema,
 };
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, TableHandle, WriteTransaction};
 use std::path::{Path, PathBuf};
 
 /// A named edit of one stored definition row.
@@ -768,10 +771,10 @@ mod seed_removes {
 mod constraints_change {
     use super::*;
 
-    /// The 2026-12-23 boot refusal: a data dir written while `brain:holds`
-    /// was `kind: Attribute`, opened by a build that declares `kind: Fact`.
+    /// A differing `brain:holds` kind refuses open with
+    /// `SystemSchemaError::Incompatible { field: "kind" }`.
     #[test]
-    fn an_older_holds_kind_refuses_open_with_a_typed_predicate_conflict_on_brain_holds() {
+    fn an_older_holds_kind_refuses_open_with_incompatible_kind() {
         let store = Store::seeded();
         store.edit(|wtxn| {
             rewrite_predicate(wtxn, 1, |row| {
@@ -790,6 +793,64 @@ mod constraints_change {
             err.to_string(),
             "system schema seed: brain:holds (id 1): field kind is Attribute in storage and \
              Fact in the embedded seed; the data dir was written by an incompatible build"
+        );
+    }
+
+    #[test]
+    fn a_dangling_predicate_scope_index_refuses_open_with_storage_corruption() {
+        let store = Store::seeded();
+        store.edit(|wtxn| {
+            let index = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
+            let id = index.get(&(SPACE_BASE, HOLDS)).unwrap().unwrap().value();
+            let mut rows = wtxn.open_table(PREDICATES_TABLE).unwrap();
+            assert!(rows.remove(&id).unwrap().is_some());
+        });
+
+        let err = store.open_err();
+        let MetadataDbError::SystemSchemaSeed(SystemSchemaError::Storage(
+            redb::StorageError::Corrupted(detail),
+        )) = err
+        else {
+            panic!("expected storage corruption, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "{} key ({SPACE_BASE:?}, {HOLDS:?}) points to missing {} key 1",
+                PREDICATES_BY_SCOPE_TABLE.name(),
+                PREDICATES_TABLE.name(),
+            )
+        );
+    }
+
+    #[test]
+    fn a_dangling_relation_type_scope_index_refuses_open_with_storage_corruption() {
+        let store = Store::seeded();
+        store.edit(|wtxn| {
+            let index = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
+            let id = index
+                .get(&(SPACE_BASE, RELATED_TO))
+                .unwrap()
+                .unwrap()
+                .value();
+            let mut rows = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+            assert!(rows.remove(&id).unwrap().is_some());
+        });
+
+        let err = store.open_err();
+        let MetadataDbError::SystemSchemaSeed(SystemSchemaError::Storage(
+            redb::StorageError::Corrupted(detail),
+        )) = err
+        else {
+            panic!("expected storage corruption, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "{} key ({SPACE_BASE:?}, {RELATED_TO:?}) points to missing {} key 1",
+                RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                RELATION_TYPES_TABLE.name(),
+            )
         );
     }
 
@@ -1069,6 +1130,73 @@ mod seed_renames {
 
 mod user_schema {
     use super::*;
+
+    fn reupload_acme(store: &Store) -> Result<u32, SchemaStoreError> {
+        let db = store.open();
+        let validated = validate(&parse_schema(ACME).unwrap()).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        schema_upload(&wtxn, &validated, SPACE_BASE, T0)
+    }
+
+    #[test]
+    fn a_dangling_user_relation_type_scope_index_refuses_upload_with_storage_corruption() {
+        const QNAME: &str = "acme:reports_to";
+        let store = Store::seeded();
+        upload_user(&store.open(), ACME);
+        let mut id = 0;
+        store.edit(|wtxn| {
+            let index = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
+            id = index.get(&(SPACE_BASE, QNAME)).unwrap().unwrap().value();
+            let mut rows = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
+            assert!(rows.remove(&id).unwrap().is_some());
+        });
+
+        let err = reupload_acme(&store).unwrap_err();
+        let SchemaStoreError::Apply(SchemaApplyError::RelationType(RelationTypeOpError::Storage(
+            redb::StorageError::Corrupted(detail),
+        ))) = err
+        else {
+            panic!("expected relation-type storage corruption, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "{} key ({SPACE_BASE:?}, {QNAME:?}) points to missing {} key {id}",
+                RELATION_TYPES_BY_SCOPE_TABLE.name(),
+                RELATION_TYPES_TABLE.name(),
+            )
+        );
+    }
+
+    #[test]
+    fn a_dangling_user_predicate_scope_index_refuses_upload_with_storage_corruption() {
+        const QNAME: &str = "acme:prefers";
+        let store = Store::seeded();
+        upload_user(&store.open(), ACME);
+        let mut id = 0;
+        store.edit(|wtxn| {
+            let index = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
+            id = index.get(&(SPACE_BASE, QNAME)).unwrap().unwrap().value();
+            let mut rows = wtxn.open_table(PREDICATES_TABLE).unwrap();
+            assert!(rows.remove(&id).unwrap().is_some());
+        });
+
+        let err = reupload_acme(&store).unwrap_err();
+        let SchemaStoreError::Apply(SchemaApplyError::Predicate(PredicateOpError::Storage(
+            redb::StorageError::Corrupted(detail),
+        ))) = err
+        else {
+            panic!("expected predicate storage corruption, got {err:?}");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "{} key ({SPACE_BASE:?}, {QNAME:?}) points to missing {} key {id}",
+                PREDICATES_BY_SCOPE_TABLE.name(),
+                PREDICATES_TABLE.name(),
+            )
+        );
+    }
 
     #[test]
     fn a_user_namespace_keeps_every_id_and_row_across_reseeds() {
