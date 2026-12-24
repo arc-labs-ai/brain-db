@@ -376,6 +376,7 @@ impl HypeHnswIndex {
         let mut best = HashMap::<MemoryId, (Option<u64>, Option<(HypeQuestionId, f32)>)>::new();
         let mut visited = HashSet::with_capacity(fetch_k);
         let mut out = Vec::new();
+        // Widening ends when the fetch window covers all nodes.
         loop {
             let covered = fetch_k >= node_count;
             if covered {
@@ -447,6 +448,7 @@ impl HypeHnswIndex {
                 }
             }
             out.clear();
+            out.reserve_exact(fetch_k);
             out.extend(best.values().filter_map(|(_, hit)| *hit));
             out.sort_unstable_by(|a, b| {
                 b.1.total_cmp(&a.1)
@@ -841,7 +843,9 @@ mod tests {
         changed.ef_construction += 1;
         assert!(matches!(
             HypeHnswIndex::load_snapshot(dir.path(), "hype", [1; 16], changed, &[1; 32]),
-            Err(HypeHnswError::Snapshot(SnapshotError::Corrupt(_)))
+            Err(HypeHnswError::Snapshot(
+                SnapshotError::ParamsMismatch { .. }
+            ))
         ));
     }
 

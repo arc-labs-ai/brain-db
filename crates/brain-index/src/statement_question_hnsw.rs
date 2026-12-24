@@ -590,7 +590,7 @@ mod tests {
                 &[1; 32]
             ),
             Err(StatementQuestionHnswError::Snapshot(
-                SnapshotError::Corrupt(_)
+                SnapshotError::ParamsMismatch { .. }
             ))
         ));
     }

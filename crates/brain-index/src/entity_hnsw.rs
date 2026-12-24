@@ -826,7 +826,9 @@ mod tests {
         changed.ef_construction += 1;
         assert!(matches!(
             EntityHnswIndex::load_snapshot(dir.path(), "entity", [1; 16], changed, &[1; 32]),
-            Err(EntityHnswError::Snapshot(SnapshotError::Corrupt(_)))
+            Err(EntityHnswError::Snapshot(
+                SnapshotError::ParamsMismatch { .. }
+            ))
         ));
     }
 

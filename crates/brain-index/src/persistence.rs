@@ -122,9 +122,19 @@ pub enum SnapshotError {
     /// The snapshot or one of its sibling files could not be read.
     #[error("snapshot I/O: {0}")]
     Io(#[from] std::io::Error),
-    /// The snapshot bytes, identity, parameters, or sibling files are invalid.
+    /// The snapshot bytes, identity, or sibling files are invalid.
     #[error("snapshot invalid: {0}")]
     Corrupt(String),
+    /// The snapshot graph was built with different construction parameters or dimension.
+    #[error("snapshot graph parameters differ: M {snapshot_m} vs {configured_m}, ef_construction {snapshot_ef_construction} vs {configured_ef_construction}, dimension {snapshot_dim} vs {configured_dim}")]
+    ParamsMismatch {
+        snapshot_m: u32,
+        configured_m: u32,
+        snapshot_ef_construction: u32,
+        configured_ef_construction: u32,
+        snapshot_dim: u32,
+        configured_dim: u32,
+    },
     /// The snapshot cache does not describe the current authoritative rows.
     #[error("snapshot is stale: authoritative rows no longer digest to the recorded value")]
     Stale,
@@ -227,7 +237,7 @@ impl ParsedDerivedBody {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// HNSW parameters that determine the graph represented by a snapshot.
+/// HNSW graph parameters and recorded query settings in a derived snapshot.
 ///
 /// `capacity_hint` is intentionally excluded because `hnsw_rs` uses it only to
 /// pre-size internal tables; it cannot change the graph a snapshot describes.
@@ -236,16 +246,16 @@ pub struct ParamsFingerprint {
     pub m: u32,
     /// Construction-time graph search breadth.
     pub ef_construction: u32,
-    /// Query-time graph search breadth.
+    /// Recorded query-time graph search breadth.
     pub ef_search: u32,
-    /// Maximum query-time search breadth.
+    /// Recorded maximum query-time search breadth.
     pub ef_search_max: u32,
     /// Embedding dimension represented by the graph.
     pub vector_dim: u32,
 }
 
 impl ParamsFingerprint {
-    /// Builds the persisted header fields for these graph-defining parameters.
+    /// Builds the persisted header fields for the graph parameters and query settings.
     /// Derived indexes record the default `ef_factor` in the header and omit it from matching.
     #[must_use]
     pub fn header(&self, shard_uuid: [u8; 16], taken_at_lsn: u64, graph_node_count: u64) -> Header {
@@ -266,8 +276,6 @@ impl ParamsFingerprint {
     pub fn matches(&self, header: &Header) -> bool {
         self.m == header.m
             && self.ef_construction == header.ef_construction
-            && self.ef_search == header.ef_search
-            && self.ef_search_max == header.ef_search_max
             && self.vector_dim == header.vector_dim
     }
 }
@@ -686,8 +694,11 @@ pub struct LoadedDerived {
     pub taken_at_lsn: u64,
 }
 
-/// Requires a valid derived snapshot wrapper, matching shard identity and index parameters,
-/// valid sibling hashes, and header and graph node counts that match the forward-key count.
+/// Requires a valid derived snapshot wrapper, matching shard identity, valid sibling
+/// hashes, and header and graph node counts that match the forward-key count.
+/// Returns `SnapshotError::ParamsMismatch` when M, construction breadth, or
+/// vector dimension differs from the configured graph parameters. Recorded query
+/// settings do not affect compatibility.
 ///
 /// A snapshot is a cache over authoritative redb rows. It is served only when
 /// the recorded source digest still matches those rows; every other outcome is
@@ -720,7 +731,14 @@ pub fn load_derived_snapshot(
         )));
     }
     if !expected_params.matches(&header) {
-        return Err(SnapshotError::Corrupt(format!("params mismatch: expected {:?}, got m={} ef_construction={} ef_search={} ef_search_max={} vector_dim={}", expected_params, header.m, header.ef_construction, header.ef_search, header.ef_search_max, header.vector_dim)));
+        return Err(SnapshotError::ParamsMismatch {
+            snapshot_m: header.m,
+            configured_m: expected_params.m,
+            snapshot_ef_construction: header.ef_construction,
+            configured_ef_construction: expected_params.ef_construction,
+            snapshot_dim: header.vector_dim,
+            configured_dim: expected_params.vector_dim,
+        });
     }
     let body = ParsedDerivedBody::parse(&wrapper[HEADER_LEN..wrapper.len() - FOOTER_LEN], key_len)
         .map_err(|e| SnapshotError::Corrupt(format!("wrapper body: {e:?}")))?;
@@ -1069,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn params_fingerprint_matches_only_its_own_header() {
+    fn params_fingerprint_matches_graph_shape() {
         let fp = ParamsFingerprint {
             m: 1,
             ef_construction: 2,
@@ -1079,16 +1097,17 @@ mod tests {
         };
         let header = fp.header([0; 16], 0, 0);
         assert!(fp.matches(&header));
-        for field in 0..5 {
+        for field in 0..6 {
             let mut h = header;
             match field {
                 0 => h.m += 1,
                 1 => h.ef_construction += 1,
                 2 => h.ef_search += 1,
                 3 => h.ef_search_max += 1,
-                _ => h.vector_dim += 1,
+                4 => h.vector_dim += 1,
+                _ => h.ef_factor += 1,
             };
-            assert!(!fp.matches(&h));
+            assert_eq!(fp.matches(&h), matches!(field, 2 | 3 | 5), "field {field}");
         }
     }
 }

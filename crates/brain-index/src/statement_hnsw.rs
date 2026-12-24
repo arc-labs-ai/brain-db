@@ -682,7 +682,9 @@ mod tests {
         changed.ef_construction += 1;
         assert!(matches!(
             StatementHnswIndex::load_snapshot(dir.path(), "statement", [1; 16], changed, &[1; 32]),
-            Err(StatementHnswError::Snapshot(SnapshotError::Corrupt(_)))
+            Err(StatementHnswError::Snapshot(
+                SnapshotError::ParamsMismatch { .. }
+            ))
         ));
     }
 
