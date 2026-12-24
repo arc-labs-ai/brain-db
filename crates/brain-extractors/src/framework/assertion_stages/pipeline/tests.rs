@@ -370,7 +370,8 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
     )
     .unwrap();
     let mut total = fact("Ana booked 20 seats", "Ana");
-    total["circumstances"] = json!([{"kind": "quantity", "quote": "20 seats"}]);
+    total["circumstances"] = json!([{"kind": "quantity", "quote": "20 seats",
+        "quantity": exact_amount("20", "seats", None)}]);
     let prior = composition::decode(input, &json!({"assertions": [total]}).to_string())
         .unwrap()
         .into_value();
@@ -382,7 +383,8 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
         ..input
     };
     let mut subset = fact("Lee used 5 seats", "Lee");
-    subset["circumstances"] = json!([{"kind": "quantity", "quote": "5 seats"}]);
+    subset["circumstances"] = json!([{"kind": "quantity", "quote": "5 seats",
+        "quantity": exact_amount("5", "seats", None)}]);
     subset["links"] = json!([{"relation": "subset_of", "target": "f1"}]);
     let output = composition::decode(followup, &json!({"assertions": [subset]}).to_string())
         .unwrap()
@@ -951,6 +953,12 @@ fn value_fact(quote: &str, roles: Value, circumstances: Value, time: Value) -> V
     })
 }
 
+/// The composer's typed reading of an exact amount: Brain types a filler as a
+/// quantity only from this reading, never from the quote's words.
+fn exact_amount(value: &str, unit: &str, duration: Option<&str>) -> Value {
+    json!({"value": value, "high": null, "unit": unit, "bound": "exact", "property": null, "duration": duration})
+}
+
 fn unstated() -> Value {
     json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null})
 }
@@ -994,7 +1002,8 @@ fn value_cases() -> Vec<ValueCase> {
             facts: vec![value_fact(
                 "The invoice was 420 EUR",
                 json!([{"role": "subject", "quote": "The invoice"},
-                       {"role": "object", "quote": "420 EUR"}]),
+                       {"role": "object", "quote": "420 EUR",
+                        "quantity": exact_amount("420", "EUR", None)}]),
                 json!([]),
                 unstated(),
             )],
@@ -1013,7 +1022,8 @@ fn value_cases() -> Vec<ValueCase> {
             facts: vec![value_fact(
                 "Probe T2 read 37.5 C at 06:15",
                 json!([{"role": "subject", "quote": "Probe T2"},
-                       {"role": "object", "quote": "37.5 C"}]),
+                       {"role": "object", "quote": "37.5 C",
+                        "quantity": exact_amount("37.5", "C", None)}]),
                 json!([]),
                 clock("T06:15", "06:15"),
             )],
@@ -1026,7 +1036,8 @@ fn value_cases() -> Vec<ValueCase> {
             facts: vec![value_fact(
                 "The notice period is 30 days",
                 json!([{"role": "subject", "quote": "The notice period"}]),
-                json!([{"kind": "length", "quote": "30 days"}]),
+                json!([{"kind": "length", "quote": "30 days",
+                         "quantity": exact_amount("30", "days", Some("P30D"))}]),
                 unstated(),
             )],
             values: vec!["30 days"],
