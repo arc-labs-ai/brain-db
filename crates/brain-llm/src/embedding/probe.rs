@@ -46,7 +46,7 @@ use crate::embedding::identity::{
     row_cosine, SpaceAgreement, VectorSpaceReference, IDENTITY_PROBE_INPUTS,
 };
 use crate::embedding::openai::OpenAiEmbeddings;
-use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
+use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport, ResponseCap};
 use crate::providers::limiter::Throttle;
 
 use super::provider_message::provider_message;
@@ -153,6 +153,7 @@ async fn one_answer<P: EmbeddingProvider>(
         api_key: provider.api_key().to_owned(),
         body,
         timeout: provider.timeout(),
+        response_cap: ResponseCap::for_rows(inputs.len(), asked),
     };
 
     let started = Instant::now();
@@ -565,6 +566,24 @@ mod tests {
         F: Fn() -> Result<EmbedHttpResponse, EmbedError>,
     {
         check_answers(dimensions, vec![answer(), answer()])
+    }
+
+    #[test]
+    fn each_probe_answer_is_bounded_by_its_request_shape() {
+        let width = 384;
+        let (verdict, transport) =
+            check(width, || ScriptedTransport::ok(&probe_rows(width as usize)));
+        assert!(matches!(verdict, KeyCheck::Ok(_)), "{verdict:?}");
+
+        let sent = transport.sent.lock().expect("sent log");
+        assert_eq!(sent.len(), 2);
+        for request in sent.iter() {
+            let body: Sent = serde_json::from_slice(&request.body).expect("the probe body");
+            assert_eq!(
+                request.response_cap.bytes(),
+                ResponseCap::for_rows(body.input.len(), width as usize).bytes()
+            );
+        }
     }
 
     #[test]

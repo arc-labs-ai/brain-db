@@ -554,11 +554,134 @@ mod embed_shape {
 mod embed_errors {
     use super::*;
 
+    use brain_llm::embedding::transport::{
+        EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, ResponseCap,
+    };
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_oversized_embeddings_body_is_refused_at_a_fixed_cap() {
+    async fn a_batch_answer_is_read_up_to_its_own_requests_cap() {
         setup();
-        // A valid response, padded with an ignored field far past any real
-        // embeddings answer (2048 decimal rows are about 20 MiB).
+        let inputs = ["text"; 64];
+        let rows: Vec<_> = (0..inputs.len()).map(|index| (index, index)).collect();
+        let stub = stub::serve(move |_, seen| {
+            let width = seen.json()["dimensions"]
+                .as_u64()
+                .expect("the provider's requested width");
+            let width = usize::try_from(width).expect("the requested width fits usize");
+            let cap = ResponseCap::for_rows(rows.len(), width).bytes();
+            let mut body = embeddings_body(&rows);
+            body.extend(std::iter::repeat_n(' ', cap - body.len()));
+            json(200, &[], &body)
+        })
+        .await;
+        let dispatcher = embedder_with(&stub.base, BatchLimits::UNBOUNDED);
+
+        let rows = dispatcher
+            .embed_batch(&inputs)
+            .await
+            .expect("a batch answer at its request cap fits");
+        assert_eq!(rows.len(), inputs.len());
+        assert_eq!(stub.requests(), 1);
+    }
+
+    async fn post_embeddings(
+        stub: &stub::Stub,
+        rows: usize,
+        width: usize,
+    ) -> Result<EmbedHttpResponse, EmbedError> {
+        ReqwestTransport::new("openai", OpenAiEmbeddings::AUTH)
+            .post(EmbedHttpRequest {
+                url: format!("{}/v1/embeddings", stub.base),
+                api_key: KEY.into(),
+                body: serde_json::json!({
+                    "model": EMBED_MODEL,
+                    "input": vec!["text"; rows],
+                    "dimensions": width,
+                    "encoding_format": "float",
+                })
+                .to_string()
+                .into_bytes(),
+                timeout: Duration::from_secs(15),
+                response_cap: ResponseCap::for_rows(rows, width),
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_2048_by_2048_decimal_response_is_read_whole() {
+        use std::fmt::Write as _;
+
+        setup();
+        const ROWS: usize = 2048;
+        const WIDTH: usize = 2048;
+        let lane = "\n        -1.2345678901234567e-18";
+        let mut row = format!("{lane},").repeat(WIDTH - 1);
+        row.push_str(lane);
+        let mut body = String::from(r#"{"model":"stub-embed","data":["#);
+        for index in 0..ROWS {
+            if index > 0 {
+                body.push(',');
+            }
+            write!(body, r#"{{"index":{index},"embedding":[{row}]}}"#).expect("write a row");
+        }
+        body.push_str(r#"],"usage":{"prompt_tokens":2048,"total_tokens":2048}}"#);
+        let size = body.len();
+        let stub = stub::serve(move |_, _| json(200, &[], &body)).await;
+        let response = post_embeddings(&stub, ROWS, WIDTH)
+            .await
+            .expect("the full decimal response fits the request");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), size);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_response_cap_includes_its_last_byte_and_refuses_the_next() {
+        setup();
+        let size = ResponseCap::for_rows(1, 1).bytes();
+        let stub = stub::serve(move |index, _| {
+            let mut body = String::from(r#"{"data":[{"index":0,"embedding":[0.0]}]}"#);
+            body.push_str(&" ".repeat(size + index - body.len()));
+            json(200, &[], &body)
+        })
+        .await;
+        let response = post_embeddings(&stub, 1, 1)
+            .await
+            .expect("a response at the cap fits");
+        assert_eq!(response.body.len(), size);
+        let error = post_embeddings(&stub, 1, 1)
+            .await
+            .expect_err("one byte over the cap is refused");
+        assert!(
+            matches!(error, EmbedError::ProviderDecode { .. }),
+            "{error}"
+        );
+        assert_embed_error_clean(&error);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_throttle_uses_fractional_seconds_unless_milliseconds_request_no_wait() {
+        setup();
+        let stub = stub::serve(|index, _| {
+            let mut headers = vec![("retry-after", "2.5")];
+            if index == 1 {
+                headers.push(("retry-after-ms", "0"));
+            }
+            json(429, &headers, r#"{"error":{"code":"rate_limit_exceeded"}}"#)
+        })
+        .await;
+        for expected in [Some(Duration::from_millis(2500)), None] {
+            let response = post_embeddings(&stub, 1, 1)
+                .await
+                .expect("the throttle response");
+            assert_eq!(response.status, 429);
+            assert_eq!(response.signal().retry_after(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_embeddings_body_is_refused_at_the_request_cap() {
+        setup();
+        // A valid one-row response with padding beyond its request's cap.
         let mut padded: serde_json::Value =
             serde_json::from_str(&embeddings_body(&[(0, 0)])).expect("a JSON body");
         padded["pad"] = serde_json::Value::String("a".repeat(64 * MIB));
@@ -731,6 +854,38 @@ mod embed_errors {
             second.is_permanent() && !matches!(second, EmbedError::ProviderRateLimit { .. }),
             "the admission refusal of a capped key is as permanent as the provider's: {second}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_wait_leaves_only_the_remaining_transport_timeout() {
+        setup();
+        let body = embeddings_body(&[(0, 0)]);
+        let stub = stub::serve(move |_, _| {
+            let mut steps = vec![Step::Pause(DEADLINE * 4 / 5)];
+            steps.extend(json(200, &[], &body));
+            steps
+        })
+        .await;
+        let window = embed_window(1);
+        let tenant = CredentialScope::from_identifier("deadline");
+        let held = window
+            .acquire(tenant, 1, None)
+            .await
+            .expect("hold the slot");
+        let embedder = embedder(&stub.base).with_admission(window, tenant);
+
+        let release = async move {
+            tokio::time::sleep(DEADLINE / 2).await;
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(embedder.embed("text"), release);
+        let error = result.expect_err("the delayed response misses the admission deadline");
+        assert!(
+            matches!(error, EmbedError::ProviderTimeout { .. }),
+            "{error}"
+        );
+        assert_eq!(stub.requests(), 1, "admission granted before timing out");
+        assert_embed_error_clean(&error);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

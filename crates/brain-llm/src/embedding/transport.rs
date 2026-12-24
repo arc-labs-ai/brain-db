@@ -16,16 +16,41 @@ use std::time::Duration;
 use brain_embed::EmbedError;
 
 use crate::embedding::endpoint::AuthScheme;
-use crate::provider_http::{
-    parse_retry_after, run_on_provider_runtime, ReadIdle, PROVIDER_READ_IDLE,
-};
+use crate::provider_http::{run_on_provider_runtime, ReadIdle, PROVIDER_READ_IDLE};
 use crate::providers::limiter::RateSignal;
 use crate::LlmError;
 
-/// Largest accepted embeddings body. This admits a full 2,048-input answer
-/// with 1,024 decimal lanes or 2,048 base64-encoded lanes per row. Bytes past
-/// the cap are refused before they are appended to the response buffer.
-const EMBED_RESPONSE_LIMIT: usize = 48 * 1024 * 1024;
+/// Maximum response body size for one embeddings request, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseCap(usize);
+
+impl ResponseCap {
+    /// Allow 36 bytes per decimal lane for a sign, 17 significant digits,
+    /// decimal point, signed three-digit exponent, separator, newline and
+    /// up to 10 spaces of indentation.
+    /// Allow 128 bytes per row for its object, index and array framing.
+    /// Allow 2 MiB for the response envelope, including usage and model
+    /// metadata or a provider error body with MiB-scale diagnostics.
+    #[must_use]
+    pub fn for_rows(rows: usize, width: usize) -> Self {
+        const DECIMAL_LANE: usize = 36;
+        const ROW_ENVELOPE: usize = 128;
+        const RESPONSE_ENVELOPE: usize = 2 * 1024 * 1024;
+
+        let row_bytes = width
+            .saturating_mul(DECIMAL_LANE)
+            .saturating_add(ROW_ENVELOPE);
+        Self(
+            rows.saturating_mul(row_bytes)
+                .saturating_add(RESPONSE_ENVELOPE),
+        )
+    }
+
+    #[must_use]
+    pub fn bytes(self) -> usize {
+        self.0
+    }
+}
 
 /// One POST to a provider's embeddings endpoint.
 ///
@@ -35,6 +60,7 @@ pub struct EmbedHttpRequest {
     pub api_key: String,
     pub body: Vec<u8>,
     pub timeout: Duration,
+    pub response_cap: ResponseCap,
 }
 
 /// Redacts the credential. A hosted embedder runs on the write path, where a
@@ -52,48 +78,32 @@ impl std::fmt::Debug for EmbedHttpRequest {
 
 /// What a provider answered.
 ///
-/// `retry_after_ms` is what the provider asked to be waited, or zero when it
-/// asked for nothing. It is read on every response because only a throttled
-/// one carries it. `rate` is what the response's rate-limit headers said of
-/// the key's remaining requests and tokens and when they replenish; empty
-/// when the provider published none.
+/// Its rate signal carries the published budgets and the requested wait.
+/// A `retry-after-ms: 0` header requests no wait.
 #[derive(Debug)]
 pub struct EmbedHttpResponse {
     pub status: u16,
-    pub retry_after_ms: u64,
     pub body: Vec<u8>,
-    pub rate: RateSignal,
+    rate: RateSignal,
 }
 
 impl EmbedHttpResponse {
-    /// A response that published no rate-limit headers.
+    /// A response with a supplied wait in milliseconds. Zero requests no wait.
     #[must_use]
     pub fn new(status: u16, retry_after_ms: u64, body: Vec<u8>) -> Self {
+        let wait = (retry_after_ms > 0).then(|| Duration::from_millis(retry_after_ms));
         Self {
             status,
-            retry_after_ms,
             body,
-            rate: RateSignal::default(),
+            rate: RateSignal::new(None, None, wait, false),
         }
     }
 
-    /// This response, with what its rate-limit headers said.
-    #[must_use]
-    pub fn with_rate(self, rate: RateSignal) -> Self {
-        Self { rate, ..self }
-    }
-
-    /// What the response says of the key's capacity: its published budgets,
+    /// What the response says of the key's capacity: its published budgets
     /// and the wait it asked for.
     #[must_use]
     pub fn signal(&self) -> RateSignal {
-        let asked = (self.retry_after_ms > 0).then(|| Duration::from_millis(self.retry_after_ms));
-        RateSignal::new(
-            self.rate.requests(),
-            self.rate.tokens(),
-            self.rate.retry_after().or(asked),
-            self.rate.stop_retrying(),
-        )
+        self.rate
     }
 }
 
@@ -207,12 +217,11 @@ impl EmbedTransport for ReqwestTransport {
                         detail: e.to_string(),
                     })?;
                 let status = response.status().as_u16();
-                let retry_after_ms = parse_retry_after(response.headers());
                 // Embeddings are framed in OpenAI's shape, and so are the
                 // rate-limit headers of the endpoints that serve them.
                 let rate = RateSignal::openai(response.headers(), std::time::SystemTime::now());
                 let body = ReadIdle::new(PROVIDER_READ_IDLE)
-                    .body(response, EMBED_RESPONSE_LIMIT)
+                    .body(response, request.response_cap.bytes())
                     .await
                     .map_err(|error| match error {
                         LlmError::Timeout => EmbedError::ProviderTimeout { provider },
@@ -225,7 +234,7 @@ impl EmbedTransport for ReqwestTransport {
                             detail: error.to_string(),
                         },
                     })?;
-                Ok(EmbedHttpResponse::new(status, retry_after_ms, body).with_rate(rate))
+                Ok(EmbedHttpResponse { status, body, rate })
             },
             move || EmbedError::ProviderTimeout { provider },
             || EmbedError::ProviderRuntimeUnavailable { provider },
@@ -250,6 +259,7 @@ mod tests {
             api_key: "sk-supersecret-value".into(),
             body: b"{}".to_vec(),
             timeout: Duration::from_secs(5),
+            response_cap: ResponseCap::for_rows(1, 1),
         };
         let rendered = format!("{request:?}");
         assert!(
@@ -269,18 +279,9 @@ mod tests {
             api_key: String::new(),
             body: Vec::new(),
             timeout: Duration::from_secs(5),
+            response_cap: ResponseCap::for_rows(1, 1),
         };
         assert!(format!("{request:?}").contains("api_key_present: false"));
-    }
-
-    /// A throttled embed must surface the wait the provider asked for, read
-    /// from the same header the completion path reads it from.
-    #[test]
-    fn a_throttled_embed_carries_the_wait_the_provider_asked_for() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "2.5".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), 2_500);
-        assert_eq!(parse_retry_after(&reqwest::header::HeaderMap::new()), 0);
     }
 
     /// A hosted embedder whose URL names the cloud metadata address is
@@ -295,6 +296,7 @@ mod tests {
                 api_key: "sk-supersecret-value".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(5),
+                response_cap: ResponseCap::for_rows(1, 1),
             })
             .await
             .expect_err("the cloud metadata address is refused");
@@ -404,6 +406,7 @@ mod client_rules {
                 api_key: "sk-leaky-value".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(10),
+                response_cap: ResponseCap::for_rows(1, 1),
             })
             .await
             .expect("the redirect itself arrived");
@@ -441,6 +444,7 @@ mod client_rules {
                 api_key: "sk-leaky-value".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(10),
+                response_cap: ResponseCap::for_rows(1, 1),
             })
             .await
             .expect("a response arrived");
@@ -451,6 +455,7 @@ mod client_rules {
 
     async fn post_with_response_size(
         size: usize,
+        response_cap: ResponseCap,
         api_key: &str,
     ) -> Result<EmbedHttpResponse, EmbedError> {
         let (base, _) = redirecting_server("authorization", Bytes::from(vec![b'x'; size])).await;
@@ -460,6 +465,7 @@ mod client_rules {
                 api_key: api_key.into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(10),
+                response_cap,
             })
             .await
     }
@@ -467,7 +473,8 @@ mod client_rules {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_full_batch_answer_above_the_chat_cap_is_read_whole() {
         let size = 24 * 1024 * 1024;
-        let response = post_with_response_size(size, "sk-loopback-only")
+        let cap = ResponseCap::for_rows(2048, 1024);
+        let response = post_with_response_size(size, cap, "sk-loopback-only")
             .await
             .expect("the full embeddings body is accepted");
         assert_eq!(response.status, 200);
@@ -477,8 +484,9 @@ mod client_rules {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_past_the_embeddings_cap_is_refused() {
         let api_key = "sk-loopback-only";
-        let refused_size = 48 * 1024 * 1024 + 1;
-        let Err(error) = post_with_response_size(refused_size, api_key).await else {
+        let cap = ResponseCap::for_rows(1, 1);
+        let refused_size = cap.bytes() + 1;
+        let Err(error) = post_with_response_size(refused_size, cap, api_key).await else {
             panic!("the oversized embeddings body was accepted");
         };
         assert!(matches!(error, EmbedError::ProviderDecode { .. }));

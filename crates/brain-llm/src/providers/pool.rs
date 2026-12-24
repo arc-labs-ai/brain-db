@@ -1162,6 +1162,7 @@ mod tests {
                 api_key: "sk-one".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(5),
+                response_cap: crate::embedding::transport::ResponseCap::for_rows(1, 1),
             })
             .await
             .expect("the gated transport carried the request");
@@ -1519,6 +1520,7 @@ mod tests {
                 api_key: "sk-one".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(5),
+                response_cap: crate::embedding::transport::ResponseCap::for_rows(1, 1),
             }),
         )
         .await;

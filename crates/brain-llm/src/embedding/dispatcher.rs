@@ -47,7 +47,7 @@ use brain_embed::{
 };
 
 use crate::embedding::identity::VectorSpaceIdentity;
-use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
+use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport, ResponseCap};
 use crate::error::LlmError;
 use crate::provider_http::run_on_provider_runtime;
 use crate::providers::limiter::{LimitPermit, ProviderLimiter, Throttle};
@@ -168,17 +168,21 @@ impl EmbedAdmission {
         provider: &'static str,
         bytes: usize,
         timeout: Duration,
-    ) -> Result<LimitPermit, EmbedError> {
+    ) -> Result<(LimitPermit, Instant), EmbedError> {
         let limiter = Arc::clone(&self.limiter);
         let tenant = self.tenant.tenant();
         let tokens = u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(4);
-        let deadline = Instant::now().checked_add(timeout);
+        // A timeout with no representable deadline is refused before sending.
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(EmbedError::ProviderTimeout { provider })?;
         run_on_provider_runtime(
-            timeout,
+            deadline.saturating_duration_since(Instant::now()),
             async move {
                 limiter
-                    .acquire(tenant, tokens, deadline)
+                    .acquire(tenant, tokens, Some(deadline))
                     .await
+                    .map(|permit| (permit, deadline))
                     .map_err(|error| admission_refused(provider, &error))
             },
             move || EmbedError::ProviderTimeout { provider },
@@ -317,17 +321,17 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
             api_key: self.provider.api_key().to_owned(),
             body: self.provider.body(texts)?,
             timeout: self.provider.timeout(),
+            response_cap: ResponseCap::for_rows(texts.len(), self.provider.dimensions() as usize),
         };
         if request.api_key.is_empty() {
             return Err(EmbedError::ProviderAuth { provider: name });
         }
         let permit = match &self.admission {
             Some(admission) => {
-                let started = Instant::now();
-                let permit = admission
+                let (permit, deadline) = admission
                     .enter(name, request.body.len(), request.timeout)
                     .await?;
-                request.timeout = request.timeout.saturating_sub(started.elapsed());
+                request.timeout = deadline.saturating_duration_since(Instant::now());
                 if request.timeout.is_zero() {
                     return Err(EmbedError::ProviderTimeout { provider: name });
                 }
