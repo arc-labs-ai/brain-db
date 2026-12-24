@@ -11,6 +11,7 @@ pub mod claim_text;
 pub mod context;
 pub mod error;
 mod evidence;
+mod ivf_probe;
 mod path;
 mod query_context;
 pub mod reason;
@@ -37,6 +38,10 @@ pub use context::{
     BackfillControl, ExecutorContext, PendingMemorySnapshot, SharedMetadataDb, TxnSnapshot,
 };
 pub use error::ExecError;
+pub use ivf_probe::{
+    ChunkRead, Done, ListStep, ListsRead, Planned, ProbeCandidates, ProbeError, ProbeOutcome,
+    ProbeSamples, RerankRows, RoundTiming, RowRead, RowRefused, RowsRead,
+};
 pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
 pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, reason_stream};
@@ -72,6 +77,9 @@ pub use resident_space_vectors::{
     StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementVisibility,
     StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait, WarmState, WarmStep,
     WarmVector, WARM_ROWS_PER_STEP,
+};
+pub use resident_space_vectors::{
+    ChunkKeys, ChunkOpenRefused, CorruptCause, DiskIvfView, IndexCorrupt, KeyDomain,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

@@ -6,8 +6,9 @@ use std::time::Duration;
 use brain_core::deadline::StageShare;
 
 use super::adaptive_cost::AdaptiveCost;
+use super::ivf_probe::ProbeSamples;
 use crate::executor::ResidentSpaceVectors;
-use crate::query::{AnnState, VectorAccessStats, VectorCosts};
+use crate::query::{AnnState, ByteCost, IvfCosts, VectorAccessStats, VectorCosts};
 
 /// The shard's adaptive estimate of one slot binding, recorded after every bind stage.
 #[derive(Debug, Default)]
@@ -35,6 +36,48 @@ pub struct VectorAccessCosts {
     exact_row: AdaptiveCost,
     ann_probe: AdaptiveCost,
     binding: BindingCost,
+    ivf: AdaptiveIvfCosts,
+}
+
+#[derive(Debug, Default)]
+struct AdaptiveIvfCosts {
+    io_round: AdaptiveCost,
+    chunk_byte_cached: AdaptiveByteCost,
+    chunk_byte_cold: AdaptiveByteCost,
+    seal_open: AdaptiveCost,
+    code_score: AdaptiveCost,
+    row_random: AdaptiveCost,
+    record_row: AdaptiveCost,
+}
+
+impl AdaptiveIvfCosts {
+    fn estimates(&self) -> IvfCosts {
+        IvfCosts::new(
+            self.io_round.mean(),
+            self.chunk_byte_cached.mean(),
+            self.chunk_byte_cold.mean(),
+            self.seal_open.mean(),
+            self.code_score.mean(),
+            self.row_random.mean(),
+            self.record_row.mean(),
+        )
+    }
+}
+
+/// One estimator tick represents a picosecond per byte.
+#[derive(Debug, Default)]
+struct AdaptiveByteCost(AdaptiveCost);
+
+impl AdaptiveByteCost {
+    fn record(&self, picoseconds: u64) {
+        self.0.record(Duration::from_nanos(picoseconds));
+    }
+
+    fn mean(&self) -> Option<ByteCost> {
+        self.0
+            .mean()
+            .map(|ticks| ByteCost::new(ticks.as_nanos() as u64))
+    }
 }
 
 impl VectorAccessCosts {
@@ -77,7 +120,8 @@ impl VectorAccessCosts {
         let params = vectors.memory_ann().params();
         let ef_search = NonZeroUsize::new(params.ef_search).unwrap_or(NonZeroUsize::MIN);
         let (rest, spread) = vectors.recall_costs().rest();
-        let costs = VectorCosts::new(self.exact_row.mean(), self.ann_probe.mean(), rest);
+        let costs = VectorCosts::new(self.exact_row.mean(), self.ann_probe.mean(), rest)
+            .with_ivf(self.ivf.estimates());
         let costs = match spread {
             Some(spread) => costs.with_rest_spread(spread),
             None => costs,
@@ -99,6 +143,29 @@ impl VectorAccessCosts {
         self.exact_row.record(Duration::from_nanos(
             u64::try_from(nanos).unwrap_or(u64::MAX),
         ));
+    }
+
+    /// Record the measured units from a disk IVF probe.
+    pub fn record_ivf(&self, samples: &ProbeSamples) {
+        for hop in samples.io_round().into_iter().flatten() {
+            self.ivf.io_round.record(hop);
+        }
+        if let Some(cached) = samples.chunk_byte_cached() {
+            self.ivf.chunk_byte_cached.record(cached);
+        }
+        if let Some(cold) = samples.chunk_byte_cold() {
+            self.ivf.chunk_byte_cold.record(cold);
+        }
+        for (estimate, sample) in [
+            (&self.ivf.seal_open, samples.seal_open()),
+            (&self.ivf.code_score, samples.code_score()),
+            (&self.ivf.row_random, samples.row_random()),
+            (&self.ivf.record_row, samples.record_row()),
+        ] {
+            if let Some(sample) = sample {
+                estimate.record(sample);
+            }
+        }
     }
 
     /// One index probe with its exact re-scores, taking `elapsed`.

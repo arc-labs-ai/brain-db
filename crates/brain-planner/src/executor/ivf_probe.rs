@@ -1,0 +1,877 @@
+//! Blocking CPU stages of a disk IVF probe over one pinned view and records snapshot.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use brain_core::{MemoryId, VECTOR_DIM};
+use brain_index::ivf::{chunk::DecodedChunk, squared_distance};
+use brain_index::rabitq::{
+    DistanceBounds, ListQuery, RabitqError, RabitqQuery, RerankSet, RotatedCentroid, Rotation,
+    BLOCK_CODES, BOUND_EPSILON0,
+};
+use brain_metadata::{SubjectKeyState, VectorPointer};
+use brain_storage::page_source::Extent;
+use brain_storage::vector_index::{ChunkError, ChunkPointer};
+
+use super::resident_space_vectors::{
+    open_chunk, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, CorruptCause, DiskIvfView,
+    IndexCorrupt,
+};
+use super::{ChunkKey, VectorBudget};
+
+/// The C7 interval uses the two-sided 0.1% normal tail, z₀.₉₉₉₅ = 3.2905
+/// (M1). RaBitQ §3.3, <https://arxiv.org/abs/2405.12497>, gives the normal
+/// interval whose inner-product width scales with this quantile.
+const BOUND_EPSILON_TAIL: f32 = 3.2905;
+
+/// A nanosecond expressed in picoseconds.
+const PICOS_PER_NANO: u128 = 1_000;
+
+/// A candidate's row location in the probe's records snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowRead {
+    memory: MemoryId,
+    pointer: VectorPointer,
+    extent: Extent,
+}
+
+impl RowRead {
+    pub const fn new(memory: MemoryId, pointer: VectorPointer, extent: Extent) -> Self {
+        Self {
+            memory,
+            pointer,
+            extent,
+        }
+    }
+
+    pub const fn memory(self) -> MemoryId {
+        self.memory
+    }
+
+    pub const fn pointer(self) -> VectorPointer {
+        self.pointer
+    }
+
+    pub const fn extent(self) -> Extent {
+        self.extent
+    }
+}
+
+/// Locates and opens rows using the snapshot on which the probe was planned.
+pub trait RerankRows {
+    /// Returns the extent to read, or `None` if the snapshot holds no vector row.
+    fn locate(&self, memory: MemoryId) -> Result<Option<RowRead>, RowRefused>;
+
+    /// Authenticates the row and checks its sealed id against `read.memory()`.
+    /// Any frame metadata needed to open the extent belongs to the adapter.
+    fn open(
+        &self,
+        read: &RowRead,
+        page: &[u8],
+        out: &mut [f32; VECTOR_DIM],
+    ) -> Result<(), RowRefused>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RowRefused {
+    #[error("expected row {expected:?}, found {found:?}")]
+    IdMismatch { expected: MemoryId, found: MemoryId },
+    #[error("rerank row refused: {0}")]
+    Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    #[error(transparent)]
+    IndexCorrupt(#[from] IndexCorrupt),
+    #[error("chunk extent refused: {0}")]
+    ChunkExtent(#[from] ChunkError),
+    #[error("chunk {pointer:?} has {actual} codes, expected {expected} from the manifest")]
+    ChunkRows {
+        pointer: ChunkPointer,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("received {actual} chunk reads, expected {expected}")]
+    ChunkReadCount { expected: usize, actual: usize },
+    #[error("received {actual} row reads, expected {expected}")]
+    RowReadCount { expected: usize, actual: usize },
+    #[error("admitted records must be an ascending subset of the requested keys")]
+    RecordVerdict,
+    #[error("rerank row {memory:?}: {source}")]
+    Row {
+        memory: MemoryId,
+        #[source]
+        source: RowRefused,
+    },
+    #[error(transparent)]
+    Rabitq(#[from] RabitqError),
+}
+
+/// The driver's elapsed lane time and measurements for one round.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundTiming {
+    lane_elapsed: Duration,
+    io_wait: Duration,
+    hop: Option<Duration>,
+}
+
+impl RoundTiming {
+    /// `hop` is the measured spawn-to-run and wake latency, when observed.
+    pub const fn new(lane_elapsed: Duration, io_wait: Duration, hop: Option<Duration>) -> Self {
+        Self {
+            lane_elapsed,
+            io_wait,
+            hop,
+        }
+    }
+}
+
+/// One cold chunk read, identified within the pinned IVF directory.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkRead {
+    pointer: ChunkPointer,
+    extent: Extent,
+}
+
+impl ChunkRead {
+    pub const fn pointer(self) -> ChunkPointer {
+        self.pointer
+    }
+
+    pub const fn extent(self) -> Extent {
+        self.extent
+    }
+}
+
+/// The round-one requests. Each transition consumes its input state.
+pub struct Planned {
+    view: Arc<DiskIvfView>,
+    query: Box<[f32; VECTOR_DIM]>,
+    lists: Vec<u32>,
+    k: NonZeroUsize,
+    share: Duration,
+    reads: Vec<ChunkRead>,
+    cached: Vec<(ChunkPointer, Arc<DecodedChunk>)>,
+    outcome: ProbeOutcome,
+}
+
+/// The result of opening and scoring the first batch.
+pub enum ListStep {
+    ListsRead(ListsRead),
+    Done(Done),
+}
+
+/// The round-two row reads and concurrent records re-read keys.
+pub struct ListsRead {
+    query: Box<[f32; VECTOR_DIM]>,
+    k: NonZeroUsize,
+    share: Duration,
+    row_reads: Vec<RowRead>,
+    record_keys: Arc<[MemoryId]>,
+    candidates: Vec<RowCandidate>,
+    outcome: ProbeOutcome,
+}
+
+struct RowCandidate {
+    memory: MemoryId,
+    read_index: usize,
+    estimate: f32,
+    remaining_lower: f32,
+}
+
+/// Round two's bounded result, ready to return in distance order.
+pub struct RowsRead {
+    nearest: BinaryHeap<Ranked<MemoryId>>,
+    outcome: ProbeOutcome,
+}
+
+#[derive(Debug)]
+pub struct Done {
+    candidates: ProbeCandidates,
+    outcome: ProbeOutcome,
+}
+
+/// Squared distances, ordered ascending with ties by memory id.
+#[derive(Debug)]
+pub enum ProbeCandidates {
+    Exact(Vec<(MemoryId, f32)>),
+    /// Estimates from the index. The caller must still re-read and admit
+    /// these records on the planning snapshot before surfacing any of them.
+    EstimatedNeedsSnapshotCheck(Vec<(MemoryId, f32)>),
+}
+
+impl Done {
+    pub fn into_parts(self) -> (ProbeCandidates, ProbeOutcome) {
+        (self.candidates, self.outcome)
+    }
+}
+
+/// Work performed by the lane, including reads returned before share expiry.
+#[derive(Debug, Default)]
+pub struct ProbeOutcome {
+    planned_lists: usize,
+    lists_probed: usize,
+    chunks_read: usize,
+    chunks_from_cache: usize,
+    chunks_erased: usize,
+    codes_scored: usize,
+    rows_located: usize,
+    rows_missing: usize,
+    rows_reranked: usize,
+    rows_opened: usize,
+    chunk_bytes_read: u64,
+    row_bytes_read: u64,
+    io_wait: Duration,
+    hop: Duration,
+    complete: bool,
+    samples: ProbeSamples,
+}
+
+/// IVF cost samples. Byte rates are measured in picoseconds per framed byte.
+#[derive(Debug, Default)]
+pub struct ProbeSamples {
+    io_round: [Option<Duration>; 2],
+    chunk_byte_cached: Option<u64>,
+    chunk_byte_cold: Option<u64>,
+    seal_open: Option<Duration>,
+    code_score: Option<Duration>,
+    row_random: Option<Duration>,
+    record_row: Option<Duration>,
+}
+
+impl Planned {
+    /// Plan the requested IVF depth using exact distances to the live centroids.
+    pub fn new(
+        view: Arc<DiskIvfView>,
+        query: [f32; VECTOR_DIM],
+        lists: NonZeroUsize,
+        k: NonZeroUsize,
+        share: Duration,
+        budget: &VectorBudget,
+    ) -> Result<Self, ProbeError> {
+        let mut nearest = BinaryHeap::new();
+        for (list, (centroid, stats)) in view
+            .centroids()
+            .iter()
+            .zip(view.list_metadata())
+            .enumerate()
+        {
+            if !stats.removed() {
+                keep_best(
+                    &mut nearest,
+                    lists,
+                    list as u32,
+                    squared_distance(&query, centroid),
+                );
+            }
+        }
+        let mut selected: Vec<_> = nearest.into_iter().map(|rank| rank.key).collect();
+        selected.sort_unstable();
+
+        let mut pointers = Vec::new();
+        for &list in &selected {
+            pointers.extend_from_slice(view.l1_chunks(list));
+        }
+        pointers.extend(view.l0_chunks().iter().copied().filter(|&pointer| {
+            matches!(entry(&view, pointer).level(), ChunkLevel::L0(ranges) if ranges
+                .iter()
+                .any(|range| selected.binary_search(&range.list).is_ok()))
+        }));
+        pointers.sort_unstable();
+        pointers.dedup();
+
+        let mut reads = Vec::new();
+        let mut cached = Vec::new();
+        let mut cached_time = Duration::ZERO;
+        let mut cached_bytes = 0_u64;
+        for pointer in pointers {
+            let key = ChunkKey::new(pointer, entry(&view, pointer).domain());
+            let started = Instant::now();
+            if let Some(chunk) = budget.chunk(&key) {
+                cached_time += started.elapsed();
+                cached_bytes += pointer.framed_len();
+                cached.push((pointer, chunk));
+            } else {
+                reads.push(ChunkRead {
+                    pointer,
+                    extent: pointer.extent()?,
+                });
+            }
+        }
+
+        let outcome = ProbeOutcome {
+            planned_lists: lists.get(),
+            chunks_from_cache: cached.len(),
+            samples: ProbeSamples {
+                chunk_byte_cached: picoseconds_per_byte(cached_time, cached_bytes),
+                ..ProbeSamples::default()
+            },
+            ..ProbeOutcome::default()
+        };
+        Ok(Self {
+            view,
+            query: Box::new(query),
+            lists: selected,
+            k,
+            share,
+            reads,
+            cached,
+            outcome,
+        })
+    }
+
+    /// Cold chunks in (segment, offset) order, once per pointer.
+    pub fn chunk_reads(&self) -> &[ChunkRead] {
+        &self.reads
+    }
+
+    /// Open and score the first batch, then locate rows on the records snapshot.
+    pub fn read_lists(
+        self,
+        pages: &[&[u8]],
+        keys: &dyn ChunkKeys,
+        rows: &dyn RerankRows,
+        budget: &VectorBudget,
+        timing: RoundTiming,
+    ) -> Result<ListStep, ProbeError> {
+        let expired = timing.lane_elapsed >= self.share;
+        let Self {
+            view,
+            query,
+            lists,
+            k,
+            share,
+            reads,
+            cached,
+            mut outcome,
+        } = self;
+        outcome.chunks_read = pages.len();
+        outcome.chunk_bytes_read = bytes_read(pages);
+        outcome.record_round(0, timing);
+        outcome.samples.chunk_byte_cold =
+            picoseconds_per_byte(timing.io_wait, outcome.chunk_bytes_read);
+        if expired {
+            return Ok(ListStep::Done(Done {
+                candidates: ProbeCandidates::Exact(Vec::new()),
+                outcome,
+            }));
+        }
+        if pages.len() != reads.len() {
+            return Err(ProbeError::ChunkReadCount {
+                expected: reads.len(),
+                actual: pages.len(),
+            });
+        }
+
+        let rotation = Rotation::from_seed(view.rotation_seed());
+        let rabitq = RabitqQuery::new(&query, &rotation)?;
+        let mut list_queries = HashMap::with_capacity(lists.len());
+        for &list in &lists {
+            let centroid = RotatedCentroid::new(&rotation, &view.centroids()[list as usize])?;
+            list_queries.insert(list, ListQuery::new(&rabitq, &centroid)?);
+        }
+        outcome.lists_probed = lists.len();
+
+        let mut scorer = ChunkScorer::new(k, list_queries);
+        let mut open_time = Duration::ZERO;
+        let mut opened = 0;
+        for (read, page) in reads.into_iter().zip(pages) {
+            let pointer = read.pointer;
+            let entry = entry(&view, pointer);
+            let started = Instant::now();
+            match open_chunk(keys, pointer, entry, page)? {
+                ChunkOpen::Erased => outcome.chunks_erased += 1,
+                ChunkOpen::Codes(chunk) => {
+                    let elapsed = started.elapsed();
+                    open_time += elapsed;
+                    opened += 1;
+                    check_chunk_rows(pointer, entry, &chunk)?;
+                    let chunk =
+                        budget.insert_chunk(ChunkKey::new(pointer, entry.domain()), chunk, elapsed);
+                    check_chunk_rows(pointer, entry, &chunk)?;
+                    scorer.score_chunk(entry, &chunk)?;
+                }
+            }
+        }
+        for (pointer, chunk) in cached {
+            let entry = entry(&view, pointer);
+            match keys.state(entry.domain()) {
+                SubjectKeyState::Erased => outcome.chunks_erased += 1,
+                SubjectKeyState::Live => {
+                    check_chunk_rows(pointer, entry, &chunk)?;
+                    scorer.score_chunk(entry, &chunk)?;
+                }
+                SubjectKeyState::Unknown => {
+                    return Err(IndexCorrupt {
+                        segment: pointer.segment(),
+                        offset: pointer.offset(),
+                        cause: CorruptCause::UnknownKeyState,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        outcome.codes_scored = scorer.codes;
+        outcome.samples.seal_open = time_per_unit(open_time, opened);
+        outcome.samples.code_score = time_per_unit(scorer.elapsed, scorer.codes);
+        ListsRead::locate(query, k, share, outcome, scorer.rerank.finish(), rows)
+            .map(ListStep::ListsRead)
+    }
+}
+
+fn entry(view: &DiskIvfView, pointer: ChunkPointer) -> &ChunkEntry {
+    view.chunk(pointer)
+        .expect("probe pointers come from the view's directory")
+}
+
+fn check_chunk_rows(
+    pointer: ChunkPointer,
+    entry: &ChunkEntry,
+    chunk: &DecodedChunk,
+) -> Result<(), ProbeError> {
+    let expected = entry.codes() as usize;
+    let actual = chunk.rows();
+    if expected != actual {
+        return Err(ProbeError::ChunkRows {
+            pointer,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+struct ChunkScorer<'q> {
+    queries: HashMap<u32, ListQuery<'q>>,
+    block: [DistanceBounds; BLOCK_CODES],
+    rerank: RerankSet<MemoryId>,
+    codes: usize,
+    elapsed: Duration,
+}
+
+impl<'q> ChunkScorer<'q> {
+    fn new(k: NonZeroUsize, queries: HashMap<u32, ListQuery<'q>>) -> Self {
+        let zero = DistanceBounds {
+            estimate: 0.0,
+            lower: 0.0,
+            upper: 0.0,
+        };
+        Self {
+            queries,
+            block: [zero; BLOCK_CODES],
+            rerank: RerankSet::new(k),
+            codes: 0,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn score_chunk(&mut self, entry: &ChunkEntry, chunk: &DecodedChunk) -> Result<(), RabitqError> {
+        let started = Instant::now();
+        match entry.level() {
+            ChunkLevel::L1 { list } => self.score_range(chunk, *list, 0..chunk.rows())?,
+            ChunkLevel::L0(ranges) => {
+                for range in ranges {
+                    let first = range.first_code as usize;
+                    self.score_range(chunk, range.list, first..first + range.codes as usize)?;
+                }
+            }
+        }
+        self.elapsed += started.elapsed();
+        Ok(())
+    }
+
+    fn score_range(
+        &mut self,
+        chunk: &DecodedChunk,
+        list: u32,
+        range: Range<usize>,
+    ) -> Result<(), RabitqError> {
+        let Some(query) = self.queries.get(&list) else {
+            return Ok(());
+        };
+        if range.is_empty() {
+            return Ok(());
+        }
+        let first_block = range.start / BLOCK_CODES;
+        let blocks = range.end.div_ceil(BLOCK_CODES) - first_block;
+        for (block, first) in chunk.blocks().skip(first_block).take(blocks) {
+            query.score_block_from_columns(block, &chunk.block_factors(first), &mut self.block)?;
+            // A packed block may straddle lists. Only the range's slots belong to this query.
+            let start = range.start.max(first);
+            let end = range.end.min(first + block.live());
+            for row in start..end {
+                self.rerank
+                    .push(self.block[row - first], memory_key(chunk, row));
+            }
+        }
+        self.codes += range.len();
+        Ok(())
+    }
+}
+
+/// Chunk ids are the 16-byte big-endian keys used by the memory vector pointer table.
+fn memory_key(chunk: &DecodedChunk, row: usize) -> MemoryId {
+    MemoryId::from_be_bytes(*chunk.key(row))
+}
+
+impl ListsRead {
+    fn locate(
+        query: Box<[f32; VECTOR_DIM]>,
+        k: NonZeroUsize,
+        share: Duration,
+        mut outcome: ProbeOutcome,
+        rerank: Vec<(MemoryId, DistanceBounds)>,
+        rows: &dyn RerankRows,
+    ) -> Result<Self, ProbeError> {
+        let mut candidates = Vec::with_capacity(rerank.len());
+        let mut located = Vec::with_capacity(rerank.len());
+        let mut seen = HashSet::with_capacity(rerank.len());
+        for (memory, bounds) in rerank {
+            if !seen.insert(memory) {
+                continue;
+            }
+            let Some(read) = rows
+                .locate(memory)
+                .map_err(|source| ProbeError::Row { memory, source })?
+            else {
+                outcome.rows_missing += 1;
+                continue;
+            };
+            if read.memory() != memory {
+                return Err(ProbeError::Row {
+                    memory,
+                    source: RowRefused::IdMismatch {
+                        expected: memory,
+                        found: read.memory(),
+                    },
+                });
+            }
+            located.push((read, candidates.len()));
+            candidates.push(RowCandidate {
+                memory,
+                read_index: 0,
+                estimate: bounds.estimate,
+                remaining_lower: tail_lower(bounds),
+            });
+        }
+        outcome.rows_located = located.len();
+
+        let mut remaining_lower = f32::INFINITY;
+        for candidate in candidates.iter_mut().rev() {
+            // Wider intervals can reorder lower bounds. A stop must cover the entire suffix.
+            remaining_lower = remaining_lower.min(candidate.remaining_lower);
+            candidate.remaining_lower = remaining_lower;
+        }
+
+        let mut record_keys: Vec<_> = candidates
+            .iter()
+            .map(|candidate| candidate.memory)
+            .collect();
+        record_keys.sort_unstable();
+        located.sort_unstable_by_key(|(read, _)| {
+            (
+                read.pointer().segment,
+                read.extent().offset(),
+                read.memory(),
+            )
+        });
+        let row_reads = located
+            .into_iter()
+            .enumerate()
+            .map(|(index, (read, candidate))| {
+                candidates[candidate].read_index = index;
+                read
+            })
+            .collect();
+        Ok(Self {
+            query,
+            k,
+            share,
+            row_reads,
+            record_keys: record_keys.into(),
+            candidates,
+            outcome,
+        })
+    }
+
+    /// The row extents in (segment, offset) order.
+    pub fn row_reads(&self) -> &[RowRead] {
+        &self.row_reads
+    }
+
+    /// The same rows' keys in ascending order, shared with the concurrent snapshot re-read.
+    pub fn record_keys(&self) -> Arc<[MemoryId]> {
+        Arc::clone(&self.record_keys)
+    }
+
+    /// Rerank the admitted subset in ε₀ lower-bound order. On share expiry,
+    /// the output carries unadmitted estimates for the caller to check.
+    pub fn read_rows(
+        self,
+        pages: &[&[u8]],
+        admitted: &[MemoryId],
+        records_elapsed: Option<Duration>,
+        rows: &dyn RerankRows,
+        timing: RoundTiming,
+    ) -> Result<RowsRead, ProbeError> {
+        let expired = timing.lane_elapsed >= self.share;
+        let Self {
+            query,
+            k,
+            row_reads,
+            record_keys,
+            candidates,
+            mut outcome,
+            ..
+        } = self;
+        outcome.rows_reranked = pages.len();
+        outcome.row_bytes_read = bytes_read(pages);
+        outcome.record_round(1, timing);
+        outcome.samples.record_row =
+            records_elapsed.and_then(|elapsed| time_per_unit(elapsed, record_keys.len()));
+
+        let mut nearest = BinaryHeap::new();
+        if expired {
+            for candidate in candidates {
+                keep_best(&mut nearest, k, candidate.memory, candidate.estimate);
+            }
+            return Ok(RowsRead { nearest, outcome });
+        }
+        if pages.len() != row_reads.len() {
+            return Err(ProbeError::RowReadCount {
+                expected: row_reads.len(),
+                actual: pages.len(),
+            });
+        }
+        if !admitted.is_sorted_by(|left, right| left < right)
+            || !admitted
+                .iter()
+                .all(|key| record_keys.binary_search(key).is_ok())
+        {
+            return Err(ProbeError::RecordVerdict);
+        }
+
+        let mut vector = [0.0; VECTOR_DIM];
+        let mut elapsed = Duration::ZERO;
+        for candidate in candidates {
+            if nearest.len() == k.get()
+                && candidate.remaining_lower > nearest.peek().expect("heap holds k rows").distance
+            {
+                break;
+            }
+            if admitted.binary_search(&candidate.memory).is_err() {
+                continue;
+            }
+            let index = candidate.read_index;
+            let started = Instant::now();
+            rows.open(&row_reads[index], pages[index], &mut vector)
+                .map_err(|source| ProbeError::Row {
+                    memory: candidate.memory,
+                    source,
+                })?;
+            let distance = squared_distance(&query, &vector);
+            elapsed += started.elapsed();
+            outcome.rows_opened += 1;
+            keep_best(&mut nearest, k, candidate.memory, distance);
+        }
+        outcome.samples.row_random =
+            time_per_unit(timing.io_wait.saturating_add(elapsed), outcome.rows_opened);
+        outcome.complete = true;
+        Ok(RowsRead { nearest, outcome })
+    }
+}
+
+fn tail_lower(bounds: DistanceBounds) -> f32 {
+    (bounds.estimate - (bounds.estimate - bounds.lower) * (BOUND_EPSILON_TAIL / BOUND_EPSILON0))
+        .max(0.0)
+}
+
+impl RowsRead {
+    pub fn finish(self) -> Done {
+        let ranked = self
+            .nearest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|rank| (rank.key, rank.distance))
+            .collect();
+        let candidates = if self.outcome.complete {
+            ProbeCandidates::Exact(ranked)
+        } else {
+            ProbeCandidates::EstimatedNeedsSnapshotCheck(ranked)
+        };
+        Done {
+            candidates,
+            outcome: self.outcome,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Ranked<K> {
+    distance: f32,
+    key: K,
+}
+
+impl<K: Ord> Ord for Ranked<K> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+impl<K: Ord> PartialOrd for Ranked<K> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: Ord> PartialEq for Ranked<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<K: Ord> Eq for Ranked<K> {}
+
+fn keep_best<K: Ord>(heap: &mut BinaryHeap<Ranked<K>>, k: NonZeroUsize, key: K, distance: f32) {
+    let candidate = Ranked { distance, key };
+    if heap.len() < k.get() {
+        heap.push(candidate);
+        return;
+    }
+    let mut worst = heap.peek_mut().expect("a full heap holds k candidates");
+    if candidate < *worst {
+        *worst = candidate;
+    }
+}
+
+fn bytes_read(pages: &[&[u8]]) -> u64 {
+    pages.iter().map(|page| page.len() as u64).sum()
+}
+
+fn time_per_unit(elapsed: Duration, count: usize) -> Option<Duration> {
+    let nanos = elapsed.as_nanos().checked_div(count as u128)?;
+    Some(Duration::from_nanos(
+        u64::try_from(nanos).unwrap_or(u64::MAX),
+    ))
+}
+
+fn picoseconds_per_byte(elapsed: Duration, bytes: u64) -> Option<u64> {
+    let picoseconds = (elapsed.as_nanos() * PICOS_PER_NANO).checked_div(u128::from(bytes))?;
+    Some(u64::try_from(picoseconds).unwrap_or(u64::MAX))
+}
+
+impl ProbeOutcome {
+    fn record_round(&mut self, index: usize, timing: RoundTiming) {
+        self.io_wait = self.io_wait.saturating_add(timing.io_wait);
+        self.hop = self.hop.saturating_add(timing.hop.unwrap_or_default());
+        self.samples.io_round[index] = timing.hop;
+    }
+}
+
+impl ProbeOutcome {
+    pub const fn planned_lists(&self) -> usize {
+        self.planned_lists
+    }
+
+    pub const fn lists_probed(&self) -> usize {
+        self.lists_probed
+    }
+
+    pub const fn chunks_read(&self) -> usize {
+        self.chunks_read
+    }
+
+    pub const fn chunks_from_cache(&self) -> usize {
+        self.chunks_from_cache
+    }
+
+    pub const fn chunks_erased(&self) -> usize {
+        self.chunks_erased
+    }
+
+    pub const fn codes_scored(&self) -> usize {
+        self.codes_scored
+    }
+
+    pub const fn rows_located(&self) -> usize {
+        self.rows_located
+    }
+
+    pub const fn rows_missing(&self) -> usize {
+        self.rows_missing
+    }
+
+    pub const fn rows_reranked(&self) -> usize {
+        self.rows_reranked
+    }
+
+    pub const fn rows_opened(&self) -> usize {
+        self.rows_opened
+    }
+
+    pub const fn chunk_bytes_read(&self) -> u64 {
+        self.chunk_bytes_read
+    }
+
+    pub const fn row_bytes_read(&self) -> u64 {
+        self.row_bytes_read
+    }
+
+    pub const fn io_wait(&self) -> Duration {
+        self.io_wait
+    }
+
+    pub const fn hop(&self) -> Duration {
+        self.hop
+    }
+
+    pub const fn complete(&self) -> bool {
+        self.complete
+    }
+
+    pub const fn samples(&self) -> &ProbeSamples {
+        &self.samples
+    }
+}
+
+impl ProbeSamples {
+    pub const fn io_round(&self) -> [Option<Duration>; 2] {
+        self.io_round
+    }
+
+    pub const fn chunk_byte_cached(&self) -> Option<u64> {
+        self.chunk_byte_cached
+    }
+
+    pub const fn chunk_byte_cold(&self) -> Option<u64> {
+        self.chunk_byte_cold
+    }
+
+    pub const fn seal_open(&self) -> Option<Duration> {
+        self.seal_open
+    }
+
+    pub const fn code_score(&self) -> Option<Duration> {
+        self.code_score
+    }
+
+    pub const fn row_random(&self) -> Option<Duration> {
+        self.row_random
+    }
+
+    pub const fn record_row(&self) -> Option<Duration> {
+        self.record_row
+    }
+}
+
+#[cfg(test)]
+#[path = "ivf_probe_tests.rs"]
+mod tests;

@@ -742,13 +742,6 @@ pub use chunk_open::{
     open_chunk, ChunkKeys, ChunkOpen, ChunkOpenRefused, CorruptCause, IndexCorrupt,
 };
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the driver calls this port when disk IVF is wired"
-    )
-)]
 mod chunk_open {
     use brain_index::ivf::chunk::{ChunkError as LayoutError, DecodedChunk};
     use brain_metadata::SubjectKeyState;
