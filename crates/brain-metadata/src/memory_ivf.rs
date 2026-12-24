@@ -1,0 +1,466 @@
+//! Publication and load-time reconciliation of disk IVF list membership.
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::error::Error;
+
+use brain_core::MemoryId;
+use brain_storage::vector_index::{ChunkPointer, Manifest, VectorIndexError, VectorIndexStore};
+
+use crate::tables::memory_ivf_list::{
+    applied, commit_placements, CommittedPlacements, MemoryIvfListError, PlacementCommit,
+};
+use crate::MetadataDb;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MemoryIvfError<E = Infallible> {
+    #[error("placement sequence {placements} does not match manifest sequence {manifest}")]
+    SequenceMismatch { manifest: u64, placements: u64 },
+    #[error("vector index operation failed: {0}")]
+    VectorIndex(#[from] VectorIndexError),
+    #[error("could not begin a membership read transaction: {0}")]
+    ReadTransaction(#[from] redb::TransactionError),
+    #[error("could not read IVF membership: {0}")]
+    MembershipRead(#[from] MemoryIvfListError),
+    #[error("manifest {published} was published but its membership commit failed: {source}")]
+    MembershipBehind {
+        published: u64,
+        #[source]
+        source: MembershipCommitError,
+    },
+    #[error("could not commit reconciled membership: {0}")]
+    ReconciliationCommit(#[from] MembershipCommitError),
+    #[error("could not open IVF chunk at byte {} in segment {}: {source}", pointer.offset(), pointer.segment())]
+    OpenChunk {
+        pointer: ChunkPointer,
+        #[source]
+        source: E,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MembershipCommitError {
+    #[error("could not begin a membership write transaction: {0}")]
+    WriteTransaction(#[from] redb::TransactionError),
+    #[error("could not apply IVF placements: {0}")]
+    Placements(#[from] MemoryIvfListError),
+    #[error("could not commit the membership transaction: {0}")]
+    Commit(#[from] redb::CommitError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reconciled {
+    UpToDate,
+    Applied {
+        from: u64,
+        to: u64,
+        chunks_read: usize,
+        placed: usize,
+        skipped_without_vector: usize,
+    },
+}
+
+/// Sync the added chunks and publish the manifest before committing its
+/// placements and applied sequence in one records-store transaction.
+///
+/// After publication, a membership failure leaves reconciliation to the next
+/// load. C5-medium requires the snapshot's applied sequence to equal the
+/// pinned view's sequence.
+pub fn publish_with_membership(
+    store: &mut VectorIndexStore,
+    manifest: Manifest,
+    db: &MetadataDb,
+    commit: &PlacementCommit,
+) -> Result<CommittedPlacements, MemoryIvfError> {
+    let sequence = manifest.sequence();
+    if commit.sequence() != sequence {
+        return Err(MemoryIvfError::SequenceMismatch {
+            manifest: sequence,
+            placements: commit.sequence(),
+        });
+    }
+
+    store.publish(manifest)?;
+    commit_membership(db, commit).map_err(|source| MemoryIvfError::MembershipBehind {
+        published: sequence,
+        source,
+    })
+}
+
+/// Replay the surviving chunks published after the applied sequence. Chunk
+/// reads and placement work are bounded by those publications, one
+/// checkpoint's delta in normal operation.
+///
+/// Run on the build seat at view load. Chunk reads block, and the caller opens
+/// and decodes the sealed chunk bytes. Placements and the applied sequence
+/// commit together after all reads succeed.
+pub fn reconcile_at_load<E: Error + 'static>(
+    store: &VectorIndexStore,
+    db: &MetadataDb,
+    mut open_chunk: impl FnMut(ChunkPointer, &[u8]) -> Result<Vec<(MemoryId, u32)>, E>,
+) -> Result<Reconciled, MemoryIvfError<E>> {
+    let Some(chain) = store.chain() else {
+        return Ok(Reconciled::UpToDate);
+    };
+    let from = {
+        let rtxn = db.read_txn()?;
+        applied(&rtxn)?
+    };
+    let to = chain.sequence();
+    if from >= to {
+        return Ok(Reconciled::UpToDate);
+    }
+
+    // A pointer's latest change determines whether and when to replay it.
+    let mut seen = HashSet::new();
+    let mut chunks = Vec::new();
+    for manifest in chain
+        .deltas()
+        .iter()
+        .rev()
+        .chain(std::iter::once(chain.base()))
+        .take_while(|manifest| manifest.sequence() > from)
+    {
+        seen.extend(manifest.retired().iter().copied());
+        chunks.extend(
+            manifest
+                .added()
+                .iter()
+                .rev()
+                .copied()
+                .filter(|pointer| seen.insert(*pointer)),
+        );
+    }
+    drop(seen);
+
+    let input = store.compaction_input();
+    let mut buffer = Vec::new();
+    let mut commit = PlacementCommit::new(to);
+    for &pointer in chunks.iter().rev() {
+        let chunk = input.read_chunk(pointer, &mut buffer)?;
+        let placements = open_chunk(pointer, chunk.sealed())
+            .map_err(|source| MemoryIvfError::OpenChunk { pointer, source })?;
+        for (memory, list) in placements {
+            commit.place(memory, list);
+        }
+    }
+
+    let committed = commit_membership(db, &commit)?;
+    Ok(Reconciled::Applied {
+        from,
+        to,
+        chunks_read: chunks.len(),
+        placed: committed.placed(),
+        skipped_without_vector: committed.skipped_without_vector(),
+    })
+}
+
+fn commit_membership(
+    db: &MetadataDb,
+    commit: &PlacementCommit,
+) -> Result<CommittedPlacements, MembershipCommitError> {
+    let wtxn = db.write_txn()?;
+    let committed = commit_placements(&wtxn, commit)?;
+    wtxn.commit()?;
+    Ok(committed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::memory_ivf_list::{placement, Placement};
+    use crate::tables::vector_pointer::{
+        memory_vector_pointer_put, memory_vector_pointer_remove, SealedUnder, VectorPointer,
+    };
+    use crate::test_support::write_memory;
+    use crate::RowScope;
+    use brain_core::{NamespaceId, SpaceId};
+    use brain_storage::frames::FRAME_NONCE_BYTES;
+    use brain_storage::layout::SpacePaths;
+    use brain_storage::namespace_catalog::NamespaceUuid;
+    use brain_storage::vector_index::{IndexBinding, ManifestDraft};
+    use brain_storage::{GenerationFileIdentity, SpaceIdentity};
+
+    struct Fixture {
+        db: MetadataDb,
+        scope: RowScope,
+        paths: SpacePaths,
+        binding: IndexBinding,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let space = SpaceId(uuid::Uuid::new_v4());
+            let paths = SpacePaths::at(dir.path(), space);
+            paths.ensure_dirs().unwrap();
+            let identity =
+                SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::new_v4()).unwrap();
+            Self {
+                db: MetadataDb::open(dir.path().join("metadata.redb")).unwrap(),
+                scope: RowScope::new(NamespaceId::from(7), space),
+                paths,
+                binding: IndexBinding::new(identity, GenerationFileIdentity::mint(), [7; 16]),
+                _dir: dir,
+            }
+        }
+
+        fn open_store(&self) -> VectorIndexStore {
+            VectorIndexStore::open(self.paths.clone(), self.binding).unwrap()
+        }
+
+        fn memories_with_vectors(&self, slots: impl IntoIterator<Item = u64>) -> Vec<MemoryId> {
+            let wtxn = self.db.write_txn().unwrap();
+            let memories = slots
+                .into_iter()
+                .map(|slot| {
+                    let id = MemoryId::pack(self.scope.namespace().raw(), slot, 1);
+                    write_memory(&wtxn, self.scope, id).unwrap();
+                    let pointer = VectorPointer::new(2, 4096, 0, SealedUnder::Space).unwrap();
+                    memory_vector_pointer_put(&wtxn, id, pointer).unwrap();
+                    id
+                })
+                .collect();
+            wtxn.commit().unwrap();
+            memories
+        }
+
+        fn membership(&self, memories: &[MemoryId]) -> (u64, Vec<Option<Placement>>) {
+            let rtxn = self.db.read_txn().unwrap();
+            let rows = memories
+                .iter()
+                .map(|&id| placement(&rtxn, id).unwrap())
+                .collect();
+            (applied(&rtxn).unwrap(), rows)
+        }
+
+        fn publish_base(&self, store: &mut VectorIndexStore, memory: MemoryId, list: u32) {
+            let pointer = write_chunk(store, &[(memory, list)]);
+            let manifest = finish(ManifestDraft::base(1, self.binding, vec![pointer]).unwrap());
+            let mut commit = PlacementCommit::new(1);
+            commit.place(memory, list);
+            assert_eq!(
+                publish_with_membership(store, manifest, &self.db, &commit)
+                    .unwrap()
+                    .placed(),
+                1
+            );
+        }
+    }
+
+    fn finish(draft: ManifestDraft) -> Manifest {
+        draft.finish(&[0; FRAME_NONCE_BYTES], &[0]).unwrap()
+    }
+
+    fn write_chunk(store: &mut VectorIndexStore, rows: &[(MemoryId, u32)]) -> ChunkPointer {
+        let mut payload = Vec::new();
+        for &(memory, list) in rows {
+            payload.extend_from_slice(&memory.to_be_bytes());
+            payload.extend_from_slice(&list.to_be_bytes());
+        }
+        store
+            .chunk_writer()
+            .unwrap()
+            .append(&[0; FRAME_NONCE_BYTES], &payload)
+            .unwrap()
+    }
+
+    // An identity-sealed fixture row holds a 128-bit memory ID and a u32 list.
+    fn decode_chunk(payload: &[u8]) -> Vec<(MemoryId, u32)> {
+        let (rows, remainder) = payload.as_chunks::<{ size_of::<u128>() + size_of::<u32>() }>();
+        assert!(remainder.is_empty());
+        rows.iter()
+            .map(|row| {
+                let (memory, list) = row.split_at(size_of::<u128>());
+                (
+                    MemoryId::from_be_bytes(memory.try_into().unwrap()),
+                    u32::from_be_bytes(list.try_into().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_crash_between_manifest_publish_and_list_map_commit_leaves_every_row_findable() {
+        let fixture = Fixture::new();
+        let memories = fixture.memories_with_vectors(1..=3);
+        let mut store = fixture.open_store();
+        fixture.publish_base(&mut store, memories[0], 10);
+        let added = [
+            write_chunk(&mut store, &[(memories[1], 20)]),
+            write_chunk(&mut store, &[(memories[2], 30)]),
+        ];
+        let delta =
+            finish(ManifestDraft::delta(2, 1, fixture.binding, added.to_vec(), vec![]).unwrap());
+        store.publish(delta).unwrap();
+        drop(store);
+
+        let store = fixture.open_store();
+        let (applied_before, rows_before) = fixture.membership(&memories);
+        assert_eq!(applied_before, 1);
+        assert_eq!(rows_before[1..], [None, None]);
+
+        let mut reads = Vec::new();
+        let result = reconcile_at_load(&store, &fixture.db, |pointer, sealed| {
+            reads.push(pointer);
+            Ok::<_, Infallible>(decode_chunk(sealed))
+        })
+        .unwrap();
+        assert_eq!(reads, added);
+        assert_eq!(
+            result,
+            Reconciled::Applied {
+                from: 1,
+                to: 2,
+                chunks_read: 2,
+                placed: 2,
+                skipped_without_vector: 0,
+            }
+        );
+        let (applied_after, rows) = fixture.membership(&memories);
+        assert_eq!(applied_after, 2);
+        for (row, expected) in rows.into_iter().zip([(10, 1), (20, 2), (30, 2)]) {
+            let row = row.unwrap();
+            assert_eq!((row.list(), row.placed_seq()), expected);
+        }
+
+        assert_eq!(
+            reconcile_at_load::<Infallible>(&store, &fixture.db, |_, _| {
+                panic!("an up-to-date view must not read chunks")
+            })
+            .unwrap(),
+            Reconciled::UpToDate
+        );
+    }
+
+    #[test]
+    fn membership_commits_only_after_its_manifest_is_published() {
+        let fixture = Fixture::new();
+        let memories = fixture.memories_with_vectors(1..=2);
+        let mut store = fixture.open_store();
+        fixture.publish_base(&mut store, memories[0], 10);
+        let before = fixture.membership(&memories);
+
+        let mut placements = PlacementCommit::new(1);
+        placements.place(memories[0], 20);
+        placements.place(memories[1], 20);
+        let stale = finish(ManifestDraft::base(1, fixture.binding, vec![]).unwrap());
+        assert!(matches!(
+            publish_with_membership(&mut store, stale, &fixture.db, &placements),
+            Err(MemoryIvfError::VectorIndex(
+                VectorIndexError::StaleSequence {
+                    published: 1,
+                    offered: 1
+                }
+            ))
+        ));
+        assert_eq!(fixture.membership(&memories), before);
+
+        let next = finish(ManifestDraft::base(2, fixture.binding, vec![]).unwrap());
+        assert!(matches!(
+            publish_with_membership(&mut store, next, &fixture.db, &placements),
+            Err(MemoryIvfError::SequenceMismatch {
+                manifest: 2,
+                placements: 1
+            })
+        ));
+        assert_eq!(fixture.membership(&memories), before);
+        assert_eq!(store.chain().unwrap().sequence(), 1);
+        assert!(!fixture.paths.memory_ivf_manifest(2).exists());
+        assert!(!fixture.paths.memory_ivf_manifest_staging(2).exists());
+    }
+
+    #[test]
+    fn a_reconciliation_skips_memories_hard_forgotten_since_the_publish() {
+        let fixture = Fixture::new();
+        let memories = fixture.memories_with_vectors(1..=3);
+        let mut store = fixture.open_store();
+        fixture.publish_base(&mut store, memories[0], 10);
+        let added = write_chunk(&mut store, &[(memories[1], 20), (memories[2], 20)]);
+        let delta =
+            finish(ManifestDraft::delta(2, 1, fixture.binding, vec![added], vec![]).unwrap());
+        store.publish(delta).unwrap();
+        drop(store);
+
+        let wtxn = fixture.db.write_txn().unwrap();
+        memory_vector_pointer_remove(&wtxn, memories[1]).unwrap();
+        wtxn.commit().unwrap();
+
+        let store = fixture.open_store();
+        assert_eq!(
+            reconcile_at_load(&store, &fixture.db, |_, sealed| {
+                Ok::<_, Infallible>(decode_chunk(sealed))
+            })
+            .unwrap(),
+            Reconciled::Applied {
+                from: 1,
+                to: 2,
+                chunks_read: 1,
+                placed: 1,
+                skipped_without_vector: 1,
+            }
+        );
+        let (applied_after, rows) = fixture.membership(&memories);
+        assert_eq!(applied_after, 2);
+        assert_eq!(rows[1], None);
+        assert_eq!(rows[2].unwrap().list(), 20);
+    }
+
+    #[test]
+    fn reconciliation_replays_surviving_chunks_from_an_unapplied_base_in_manifest_order() {
+        let fixture = Fixture::new();
+        let memories = fixture.memories_with_vectors(1..=2);
+        let mut store = fixture.open_store();
+        fixture.publish_base(&mut store, memories[0], 10);
+
+        let later = write_chunk(&mut store, &[(memories[0], 30), (memories[1], 30)]);
+        let earlier = write_chunk(&mut store, &[(memories[0], 20)]);
+        let retired = write_chunk(&mut store, &[(memories[1], 20)]);
+        let base = finish(ManifestDraft::base(2, fixture.binding, vec![earlier, retired]).unwrap());
+        store.publish(base).unwrap();
+        let delta = finish(
+            ManifestDraft::delta(3, 2, fixture.binding, vec![later], vec![retired]).unwrap(),
+        );
+        store.publish(delta).unwrap();
+        drop(store);
+
+        let store = fixture.open_store();
+        let before = fixture.membership(&memories);
+        let result = reconcile_at_load(&store, &fixture.db, |pointer, sealed| {
+            if pointer == later {
+                return Err(std::io::Error::other("fixture could not open the chunk"));
+            }
+            Ok(decode_chunk(sealed))
+        });
+        assert!(matches!(
+            result,
+            Err(MemoryIvfError::OpenChunk { pointer, .. }) if pointer == later
+        ));
+        assert_eq!(fixture.membership(&memories), before);
+
+        let mut reads = Vec::new();
+        let result = reconcile_at_load(&store, &fixture.db, |pointer, sealed| {
+            reads.push(pointer);
+            Ok::<_, Infallible>(decode_chunk(sealed))
+        })
+        .unwrap();
+        assert_eq!(reads, [earlier, later]);
+        assert_eq!(
+            result,
+            Reconciled::Applied {
+                from: 1,
+                to: 3,
+                chunks_read: 2,
+                placed: 3,
+                skipped_without_vector: 0,
+            }
+        );
+        let (applied_after, rows) = fixture.membership(&memories);
+        assert_eq!(applied_after, 3);
+        for row in rows {
+            let row = row.unwrap();
+            assert_eq!((row.list(), row.placed_seq()), (30, 3));
+        }
+    }
+}

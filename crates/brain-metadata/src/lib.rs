@@ -39,6 +39,7 @@ pub mod llm_cache;
 pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory_frames;
+pub mod memory_ivf;
 mod memory_kind_byte;
 pub mod namespace;
 pub mod page_cache;
