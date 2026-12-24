@@ -855,15 +855,18 @@ impl Drop for Timer<'_> {
 }
 
 /// Per-cycle bucket counts are local to one extractor and include every
-/// observed outcome except stages that did not run.
+/// observed outcome except stages that did not run. Each stage also counts
+/// its samples by outcome, skipped ones included.
 pub struct Cycle {
     bins: [[Cell<u32>; BUCKETS]; Stage::ALL.len()],
+    outcomes: [[Cell<u32>; Outcome::ALL.len()]; Stage::ALL.len()],
 }
 
 impl Cycle {
     pub fn new() -> Self {
         Self {
             bins: std::array::from_fn(|_| std::array::from_fn(|_| Cell::default())),
+            outcomes: std::array::from_fn(|_| std::array::from_fn(|_| Cell::default())),
         }
     }
 
@@ -873,10 +876,17 @@ impl Cycle {
     }
 
     pub fn add(&self, stage: Stage, sample: Sample) {
+        let count = &self.outcomes[stage as usize][sample.outcome as usize];
+        count.set(count.get().saturating_add(1));
         if sample.outcome != Outcome::Skipped {
             let cell = &self.bins[stage as usize][bucket(sample.elapsed)];
             cell.set(cell.get() + 1);
         }
+    }
+
+    /// Samples of `stage` this cycle observed with `outcome`.
+    pub fn count(&self, stage: Stage, outcome: Outcome) -> u32 {
+        self.outcomes[stage as usize][outcome as usize].get()
     }
 
     pub fn percentile(&self, stage: Stage, pct: u32) -> Option<u64> {
@@ -924,6 +934,10 @@ mod tests {
         assert_eq!(timing.sample(Stage::Compose).outcome, Outcome::Failed);
         assert_eq!(timing.sample(Stage::Detect).outcome, Outcome::Cancelled);
         assert_eq!(timing.sample(Stage::Ground).outcome, Outcome::Skipped);
+        assert_eq!(cycle.count(Stage::Compose, Outcome::Failed), 1);
+        assert_eq!(cycle.count(Stage::Detect, Outcome::Cancelled), 1);
+        assert_eq!(cycle.count(Stage::Detect, Outcome::Deadline), 0);
+        assert_eq!(cycle.count(Stage::Ground, Outcome::Skipped), 1);
         for stage in Stage::ALL {
             let count: u64 = Outcome::ALL
                 .into_iter()

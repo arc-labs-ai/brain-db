@@ -27,6 +27,9 @@
 //! - `brain_extraction_queue_depth` /
 //!   `brain_extraction_queue_oldest_age_seconds` (per-shard derivation
 //!   backlog gauges, read from the durable queue table).
+//! - `brain_classifier_grouped_queue_depth` (gauge: grouped detection
+//!   requests waiting for a classifier lane, summed over the process's
+//!   shards).
 //! - request (`brain_request_*`), extended connection / frame,
 //!   query / retriever, writer, extractor, derivation-admission, LLM
 //!   in-flight, auto- / temporal- / causal-edge, statement-embed,

@@ -1219,9 +1219,22 @@ struct SpacePhaseReport {
 }
 
 impl SpacePhaseReport {
-    fn log(&self, phase_ms: u64, timing: &StageCycle) {
+    /// One DEBUG summary per phase, and one WARN when members' detection
+    /// passed `detect_deadline` unanswered: those members composed without
+    /// detection hints.
+    fn log(&self, phase_ms: u64, timing: &StageCycle, detect_deadline: Duration) {
         if self.spaces == 0 && !self.queue_full {
             return;
+        }
+        let detect_deadlines = timing.count(TimingStage::Detect, TimingOutcome::Deadline);
+        if detect_deadlines > 0 {
+            warn!(
+                target: "brain_workers::extractor",
+                members = detect_deadlines,
+                deadline_ms = detect_deadline.as_millis() as u64,
+                phase_ms,
+                "detection passed its deadline unanswered; members composed without detection hints",
+            );
         }
         let p50 = |stage| timing.percentile(stage, 50);
         let p95 = |stage| timing.percentile(stage, 95);
@@ -1510,7 +1523,11 @@ async fn run_space_phase(
         report.loaded_peak = cycle.loaded_peak.get();
         report.loaded_peak_bytes = cycle.loaded_peak_bytes.get();
     }
-    report.log(phase_started.elapsed().as_millis() as u64, &timing);
+    report.log(
+        phase_started.elapsed().as_millis() as u64,
+        &timing,
+        worker.space_stage_timeouts.detect,
+    );
     report
 }
 

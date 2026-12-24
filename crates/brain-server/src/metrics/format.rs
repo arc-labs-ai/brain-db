@@ -364,6 +364,14 @@ fn emit_derivation_timing(out: &mut String) {
     for (label, value) in [("compose", InFlight::Compose), ("window", InFlight::Window)] {
         let _ = writeln!(out, "{IN_FLIGHT}{{kind=\"{label}\"}} {}", value.count());
     }
+    const GROUPED_QUEUE: &str = "brain_classifier_grouped_queue_depth";
+    emit_header(
+        out,
+        GROUPED_QUEUE,
+        "Grouped detection requests waiting for a classifier lane.",
+        "gauge",
+    );
+    emit_scalar(out, GROUPED_QUEUE, brain_workers::grouped_queue_depth());
     let (safety_net, throttles) = derivation_timing::counters();
     emit_header(
         out,

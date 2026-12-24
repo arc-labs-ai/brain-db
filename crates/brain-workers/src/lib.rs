@@ -37,7 +37,7 @@ pub mod test_support;
 pub mod worker;
 pub mod workers;
 
-pub use classifier_offload::GlommioClassifierOffload;
+pub use classifier_offload::{grouped_queue_depth, GlommioClassifierOffload};
 pub use config::{WorkerConfig, WorkerKind};
 pub use context::WorkerContext;
 pub use error::WorkerError;
