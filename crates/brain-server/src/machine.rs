@@ -131,13 +131,7 @@ pub fn configure_embed_passes(passes: usize) -> bool {
 /// that it costs what it holds and no more.
 pub const EMBED_CACHE_MEMORY_PERCENT: u64 = 5;
 
-/// The per-space HNSW graphs' share of sensed memory.
-///
-/// One budget serves every space resident on a shard, and a space reaches it
-/// only with more rows than the exact-scan ceiling, so the share decides how
-/// many large tenants a shard answers from their own graph rather than from
-/// the shared walk. A smaller box holds fewer of them and serves the rest
-/// from the shared graph, which is slower per query and never wrong.
+/// The shard memory ANN indexes' share of sensed memory, summed across shards.
 pub const SPACE_GRAPH_MEMORY_PERCENT: u64 = 5;
 
 /// The smallest embedding cache this server will run with.
@@ -329,13 +323,6 @@ pub fn redb_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
 #[must_use]
 pub fn text_writer_heap_share_for(available_bytes: Option<u64>) -> Option<u64> {
     share_for(available_bytes, TEXT_WRITER_HEAP_MEMORY_PERCENT)
-}
-
-/// Bytes the per-space HNSW graphs may occupy across all spaces on one shard.
-#[must_use]
-pub fn space_graph_budget(bounds: &brain_core::bounds::MachineBounds) -> usize {
-    usize::try_from(bounds.space_graph_cache_bytes_per_store)
-        .unwrap_or(brain_ops::index::semantic_retriever::SPACE_HNSW_BUDGET_FALLBACK_BYTES)
 }
 
 /// Every machine-derived consumer's reservation against the process's
@@ -832,7 +819,11 @@ pub fn reserve_boot_memory(
             resident_space_bytes_per_shard(bounds),
             shards,
         )?,
-        budget.reserve_instances(C::SpaceGraphs, space_graph_budget(bounds) as u64, shards)?,
+        budget.reserve_instances(
+            C::SpaceGraphs,
+            bounds.space_graph_cache_bytes_per_store,
+            shards,
+        )?,
     ];
 
     let reserve = |(consumer, bytes)| {
@@ -904,10 +895,6 @@ pub fn probe(
         space_records_cache_share_bytes: space_records_cache_share_for(available_bytes),
         space_graph_cache_share_bytes: share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
             .unwrap_or(0),
-        // One graph at the exact-scan boundary.
-        space_graph_cache_floor_bytes: (brain_ops::index::semantic_retriever::SPACE_BRUTEFORCE_MAX
-            + 1)
-            * (brain_core::VECTOR_DIM as u64 * 4 + 1024),
         embedding_cache_bytes: embed_cache_for(available_bytes),
         fd_soft_limit,
         shards,
@@ -1986,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn space_graph_budget_matches_the_reserved_per_shard_bytes() {
+    fn the_boot_space_graph_grant_matches_the_shards_shares() {
         use brain_core::CacheConsumer::SpaceGraphs;
 
         for gib in [32, 48, 64] {
@@ -1995,25 +1982,15 @@ mod tests {
             for shards in [1, 8, 16] {
                 let bounds = resolved(available, shards);
                 let boot = reserve_boot_memory(available, &bounds).expect("layout fits");
-                let installed = crate::space_graph_budget_for_startup(&bounds) as u64;
+                let grant = boot.granted(SpaceGraphs);
                 assert_eq!(
-                    installed,
-                    boot.granted(SpaceGraphs) / shards as u64,
+                    grant,
+                    bounds.space_graph_cache_bytes_per_store * shards as u64,
                     "{gib} GiB with {shards} shards"
                 );
-                assert!(installed * shards as u64 <= share);
+                assert!(grant <= share);
             }
         }
-
-        let available = Some(8 * GIB);
-        let bounds = resolved(available, 16);
-        let boot = reserve_boot_memory(available, &bounds).expect("graph floor fits");
-        let installed = crate::space_graph_budget_for_startup(&bounds) as u64;
-        assert_eq!(
-            installed,
-            probe(available, None, 16).space_graph_cache_floor_bytes
-        );
-        assert_eq!(boot.granted(SpaceGraphs), installed * 16);
     }
 
     #[test]
@@ -2236,15 +2213,6 @@ mod tests {
             assert_eq!(process_budget.reserved_bytes(), 0);
         }
 
-        let constrained = Some(3 * GIB);
-        let bounds = resolved(constrained, 16);
-        assert_eq!(bounds.open_namespace_stores_per_shard, 1);
-        let boot = reserve_boot_memory(constrained, &bounds).expect("minimum layout fits");
-        let next_slot_per_shard = bounds.namespace_metadata_cache_bytes_per_store
-            + bounds.aids_cache_bytes_per_store
-            + bounds.credentials_cache_bytes_per_store;
-        assert!(boot.budget.headroom_bytes().expect("sensed") < next_slot_per_shard * 16);
-
         let available = Some(8 * GIB);
         let mut invalid = resolved(available, 1);
         invalid.namespace_metadata_cache_bytes_per_store = u64::MAX;
@@ -2296,20 +2264,15 @@ mod tests {
         assert_eq!(boot.granted(C::ResidentSpaces), per_shard * 4);
     }
 
-    /// A machine whose floors alone exceed it is refused at boot, naming the
-    /// consumer that did not fit, rather than promised memory it does not
-    /// have.
     #[test]
-    fn a_machine_too_small_for_its_consumers_refuses_naming_one() {
-        let small = 2 * GIB;
-        let bounds = resolved(Some(small), 16);
-        let refusal = reserve_boot_memory(Some(small), &bounds)
-            .expect_err("sixteen shards' minimum layout exceeds two GiB");
+    fn boot_refuses_a_space_graph_grant_that_exceeds_process_headroom() {
+        let available = 8 * GIB;
+        let mut bounds = resolved(Some(available), 1);
+        bounds.space_graph_cache_bytes_per_store = available;
+        let refusal = reserve_boot_memory(Some(available), &bounds)
+            .expect_err("the graph grant exceeds process headroom");
         assert_eq!(refusal.consumer(), brain_core::CacheConsumer::SpaceGraphs);
-        assert_eq!(
-            refusal.requested(),
-            bounds.space_graph_cache_bytes_per_store * 16
-        );
+        assert_eq!(refusal.requested(), available);
         assert!(refusal.available() < refusal.requested());
     }
 

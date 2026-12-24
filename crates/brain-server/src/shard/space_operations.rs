@@ -567,9 +567,8 @@ impl SpaceOperations {
         self
     }
 
-    /// The bytes the shard's memory ANN indexes may hold together: the
-    /// shard's share of the machine's space-graph memory
-    /// (`MachineBounds::space_graph_cache_bytes_per_store`).
+    /// Grants the shard's whole share of the machine's space-graph memory
+    /// exclusively to the shard's memory ANN indexes.
     pub fn with_ann_budget(mut self, bytes: u64) -> Self {
         self.ann_budget = AnnBudget::new(bytes);
         self

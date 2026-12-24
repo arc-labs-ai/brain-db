@@ -18,7 +18,7 @@ use brain_metadata::tables::memory::{
     MEMORIES_TABLE,
 };
 use brain_metadata::{FrameCrypto, MetadataDb, RowScope, SealedUnder, VectorPointer};
-use brain_ops::index::semantic_retriever::{install_space_graph_budget, BrainSemanticRetriever};
+use brain_ops::index::semantic_retriever::BrainSemanticRetriever;
 use brain_planner::executor::context::{FixtureKeySources, NamespaceStores, QueryCue, QueryCues};
 use brain_planner::executor::{infer, ExecutorContext, WriterError, WriterHandle};
 use brain_planner::plan::common::SessionScope;
@@ -338,7 +338,6 @@ fn report(case: &str, mut search: impl FnMut() -> usize) {
 }
 
 fn scoped_search(c: &mut Criterion) {
-    assert!(install_space_graph_budget(0));
     for published in [10_000, 100_000] {
         let dir = tempfile::tempdir().unwrap();
         let shard = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());

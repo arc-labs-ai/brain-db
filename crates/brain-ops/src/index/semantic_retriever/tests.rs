@@ -29,7 +29,10 @@ use brain_metadata::MetadataDb;
 use brain_planner::executor::context::{NamespaceStorePartition, NamespaceStores};
 use tempfile::TempDir;
 
-use super::BrainSemanticRetriever;
+use super::{BrainSemanticRetriever, SPACE_HNSW_BYTES_PER_NODE};
+
+const ONE_ELIGIBLE_SPACE_BYTES: usize =
+    (super::SPACE_BRUTEFORCE_MAX as usize + 1) * SPACE_HNSW_BYTES_PER_NODE;
 
 // ---------------------------------------------------------------------------
 // Fixtures.
@@ -2157,7 +2160,7 @@ fn a_space_too_large_to_scan_is_served_by_its_own_graph() {
     // served by its own HNSW graph instead.
     register_space(&metadata, space_a, super::SPACE_BRUTEFORCE_MAX + 1);
 
-    let retriever = build_retriever(stores);
+    let retriever = build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let result = retrieve_space(&retriever, &filters_for(space_a, vec![]), one_hot(0));
     // The shared HNSW is empty, so the hit can only have come from the
     // space's own graph.
@@ -2184,7 +2187,7 @@ fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
         .unwrap();
     wtxn.commit().unwrap();
 
-    let retriever = build_retriever(stores);
+    let retriever = build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     assert_eq!(
         retriever
             .space_scope(&filters_for(space, vec![]).filters.0, space)
@@ -2272,7 +2275,8 @@ fn include_tombstoned_never_widens_a_single_space_read() {
             let live = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
             let dead = plant_memory(&metadata, 11, 1, space, 0, 101, one_hot(0), true);
             register_space(&metadata, space, rows);
-            let retriever = build_retriever(stores);
+            let retriever =
+                build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
 
             let mut cfg = filters_for(space, vec![]);
             let SemanticFiltersConfigSlot(ref mut f) = cfg.filters;
@@ -2423,7 +2427,8 @@ fn a_space_over_the_threshold_is_served_by_its_own_graph() {
         );
     }
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, one_hot(1));
+    let retriever = build_retriever_for_query(stores, one_hot(1))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     retrieve_space(&retriever, &config, one_hot(1));
@@ -2456,7 +2461,8 @@ fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
         plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
     }
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     assert!(
@@ -2500,7 +2506,8 @@ fn a_space_under_the_threshold_still_takes_brute_force() {
     let top = plant_space_memory(&metadata, 1, space, 1, one_hot(1), false);
     plant_space_memory(&metadata, 2, space, 2, one_hot(2), false);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX);
-    let retriever = build_retriever_for_query(stores, one_hot(1));
+    let retriever = build_retriever_for_query(stores, one_hot(1))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
 
     let result = retrieve_space(&retriever, &space_config(space), one_hot(1));
 
@@ -2525,7 +2532,8 @@ fn a_cold_space_is_built_by_the_warm_pass_not_by_its_queries() {
         plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
     }
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     for n in 1..=3 {
@@ -2580,7 +2588,8 @@ fn a_write_behind_the_warm_cursor_is_folded_in() {
         plant_space_memory(&metadata, n as u64, space, 100 + n as u64, graded(n), false);
     }
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let retriever = build_retriever_for_query(stores.clone(), graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     retrieve_space(&retriever, &config, graded(0));
@@ -2632,7 +2641,8 @@ fn a_space_graph_never_surfaces_a_forgotten_memory() {
     // out of the result.
     let dead = plant_space_memory(&metadata, 5, space, 5, graded(0), true);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     retrieve_space(&retriever, &config, graded(0));
@@ -2661,7 +2671,8 @@ fn a_write_after_the_graph_completed_is_folded_in() {
         plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
     }
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let retriever = build_retriever_for_query(stores.clone(), graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
     assert!(!retrieve_space(&retriever, &config, graded(0)).is_empty());
 
@@ -2699,7 +2710,8 @@ fn a_space_graph_unions_hype_hits() {
     let mut config = space_config(space);
     config.similarity_threshold = 0.3;
 
-    let unbridged = build_retriever_for_query(stores.clone(), graded(0));
+    let unbridged = build_retriever_for_query(stores.clone(), graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     assert!(
         !ids(&retrieve_space(&unbridged, &config, graded(0))).contains(&bridged),
         "the direct lane must not reach an orthogonal memory on its own"
@@ -2730,7 +2742,7 @@ fn a_space_graph_unions_hype_hits() {
     let mut hype = HypeHnswIndex::new(EntityHnswParams::default()).unwrap();
     hype.insert(HypeQuestionId::new(bridged, REV - 1, 0), &graded(0));
     let hype = Arc::new(parking_lot::RwLock::new(hype));
-    let retriever = build_retriever_for_query(stores, graded(0)).with_hype_index(hype.clone());
+    let retriever = unbridged.with_hype_index(hype.clone());
 
     assert!(
         !ids(&retrieve_space(&retriever, &config, graded(0))).contains(&bridged),
@@ -2850,8 +2862,9 @@ fn a_space_beyond_the_node_budget_keeps_the_shared_path() {
     for n in 1..=3u64 {
         plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
     }
-    register_space(&metadata, space, super::space_hnsw_max_nodes() as u64 + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 2);
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
 
     assert!(
         retrieve_space(&retriever, &space_config(space), graded(0)).is_empty(),
@@ -2871,8 +2884,9 @@ fn a_space_beyond_the_node_budget_evicts_nobody() {
     register_space(&metadata, served, super::SPACE_BRUTEFORCE_MAX + 1);
     let huge = SpaceId::new();
     plant_space_memory(&metadata, 2, huge, 1, graded(2), false);
-    register_space(&metadata, huge, super::space_hnsw_max_nodes() as u64 + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    register_space(&metadata, huge, super::SPACE_BRUTEFORCE_MAX + 2);
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     retrieve_space(&retriever, &space_config(served), graded(0));
     assert_eq!(retriever.space_graph_nodes(ns(), served.into()), Some(1));
 
@@ -2891,13 +2905,14 @@ fn a_space_beyond_the_node_budget_evicts_nobody() {
 #[test]
 fn the_least_recently_queried_space_is_the_one_evicted() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let max_spaces = super::space_hnsw_max_spaces();
+    let max_spaces = 2;
     let spaces: Vec<SpaceId> = (0..=max_spaces).map(|_| SpaceId::new()).collect();
     for (n, space) in spaces.iter().enumerate() {
         plant_space_memory(&metadata, n as u64 + 1, *space, 1, graded(n + 1), false);
         register_space(&metadata, *space, super::SPACE_BRUTEFORCE_MAX + 1);
     }
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(max_spaces * ONE_ELIGIBLE_SPACE_BYTES);
 
     // Fill the cache, then query every space but the first again, so the
     // first is the one that went longest without a query.
@@ -2934,7 +2949,8 @@ fn a_row_without_a_stored_vector_declines_the_lane() {
     plant_space_memory(&metadata, 1, space, 1, graded(1), false);
     let late = plant_row_only(&metadata, 2, space, 2);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0));
+    let retriever = build_retriever_for_query(stores.clone(), graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
 
     assert!(
@@ -3021,7 +3037,8 @@ fn erased_vectors_count_as_covered_and_leave_the_warm_cursor_complete() {
             .collect();
         erase_fixture_subject(&metadata, space);
         register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-        let retriever = build_retriever_for_query(stores, graded(1));
+        let retriever = build_retriever_for_query(stores, graded(1))
+            .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
         let config = space_config(space);
 
         assert!(retrieve_space(&retriever, &config, graded(1)).is_empty());
@@ -3078,7 +3095,8 @@ fn a_temporarily_unreadable_vector_leaves_coverage_missing_until_its_row_returns
         );
         assert!(matches!(reader.get(retry), Ok(None),));
     }
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
     assert!(retrieve_space(&retriever, &config, graded(0)).is_empty());
     assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(1));
@@ -3124,7 +3142,8 @@ fn dropping_an_erased_spaces_graph_rebuilds_only_readable_vectors() {
     let erased = plant_subject_memory(&metadata, 1, space);
     let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
     assert_eq!(
         ids(&retrieve_space(&retriever, &config, graded(0)))[0],
@@ -3155,7 +3174,8 @@ fn erasure_in_a_small_space_has_no_cached_graph_to_drop() {
     plant_subject_memory(&metadata, 1, space);
     let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
     register_space(&metadata, space, 2);
-    let retriever = build_retriever_for_query(stores, graded(0));
+    let retriever = build_retriever_for_query(stores, graded(0))
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
     let config = space_config(space);
     retrieve_space(&retriever, &config, graded(0));
     assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
@@ -3922,7 +3942,8 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
     }
     plant_ns(&right_store, right, 1, space, 1_000, graded(1));
 
-    let retriever = build_retriever_for_query(stores, graded(1));
+    let retriever = build_retriever_for_query(stores, graded(1))
+        .with_space_graph_budget(2 * ONE_ELIGIBLE_SPACE_BYTES);
     // Each namespace's own query marks its own graph resident.
     let mut left_cfg = space_config(space);
     left_cfg.filters.0.namespace_id = left;
@@ -4319,104 +4340,46 @@ fn a_corpus_with_no_hits_leaves_the_other_untouched() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The per-space graph budget.
-//
-// `install_space_graph_budget` writes a process-wide `OnceLock`, so a test
-// that installs a budget fixes it for every other test in the binary. These
-// tests therefore exercise only the derivations, against the fallback budget
-// in force when nothing has installed one.
-// ---------------------------------------------------------------------------
-
-/// A cap of zero spaces refuses every graph and hands every tenant to the
-/// shared walk, so the cap is at least one whatever the budget is. Any
-/// budget `install_space_graph_budget` accepts is raised to
-/// `SPACE_HNSW_MIN_BUDGET_BYTES`, and that minimum alone derives a cap of
-/// one without the clamp doing the work.
 #[test]
-fn the_space_graph_cap_is_never_zero() {
-    assert!(
-        super::space_hnsw_max_spaces() >= 1,
-        "a zero cap refuses every per-space graph",
-    );
-
-    let smallest_nodes = super::SPACE_HNSW_MIN_BUDGET_BYTES / super::SPACE_HNSW_BYTES_PER_NODE;
-    assert!(
-        smallest_nodes / (super::SPACE_BRUTEFORCE_MAX as usize + 1) >= 1,
-        "the smallest accepted budget must hold one space's worth of nodes \
-         before the floor is applied",
-    );
+fn the_instance_budget_rounds_down_to_whole_nodes_and_eligible_spaces() {
+    let (_dir, stores, _metadata) = fresh_metadata();
+    let base = build_retriever(stores);
+    let eligible_rows = super::SPACE_BRUTEFORCE_MAX as usize + 1;
+    for (bytes, nodes, spaces) in [
+        (0, 0, 0),
+        (SPACE_HNSW_BYTES_PER_NODE - 1, 0, 0),
+        (SPACE_HNSW_BYTES_PER_NODE, 1, 0),
+        (ONE_ELIGIBLE_SPACE_BYTES - 1, eligible_rows - 1, 0),
+        (ONE_ELIGIBLE_SPACE_BYTES, eligible_rows, 1),
+        (
+            2 * ONE_ELIGIBLE_SPACE_BYTES + SPACE_HNSW_BYTES_PER_NODE / 2,
+            2 * eligible_rows,
+            2,
+        ),
+    ] {
+        let retriever = base.clone().with_space_graph_budget(bytes);
+        assert_eq!(retriever.space_hnsw_max_nodes(), nodes, "{bytes} bytes");
+        assert_eq!(retriever.space_hnsw_max_spaces(), spaces, "{bytes} bytes");
+    }
 }
 
-/// The cap never promises more nodes than the budget holds. The admission
-/// path checks both — a space count and a node total — and a cap derived
-/// loosely would admit a last graph the node ceiling then refuses, leaving a
-/// slot that nothing can ever fill.
 #[test]
-fn the_space_cap_never_promises_more_nodes_than_the_budget_holds() {
-    let max_spaces = super::space_hnsw_max_spaces();
-    let max_nodes = super::space_hnsw_max_nodes();
-    let per_space = super::SPACE_BRUTEFORCE_MAX as usize + 1;
-
-    assert!(
-        max_spaces * per_space <= max_nodes,
-        "{max_spaces} spaces of {per_space} nodes exceeds the {max_nodes}-node budget",
-    );
-    // And the cap is the largest count that fits: one more would not.
-    assert!(
-        (max_spaces + 1) * per_space > max_nodes,
-        "the cap leaves a whole space's worth of budget unused",
-    );
-}
-
-/// A space reaches the graph cache only above `SPACE_BRUTEFORCE_MAX` — at or
-/// below it a query scans the space exactly. The smallest budget a shard
-/// runs with therefore holds at least one space that is actually eligible.
-#[test]
-fn the_smallest_budget_holds_one_eligible_space() {
-    let smallest_nodes = super::SPACE_HNSW_MIN_BUDGET_BYTES / super::SPACE_HNSW_BYTES_PER_NODE;
-    assert!(
-        smallest_nodes > super::SPACE_BRUTEFORCE_MAX as usize,
-        "a budget below the brute-force threshold holds no space that needs a graph",
-    );
-    assert_eq!(
-        smallest_nodes,
-        super::SPACE_BRUTEFORCE_MAX as usize + 1,
-        "the minimum is exactly one eligible space and no more",
-    );
-}
-
-/// The numbers the fallback budget derives. A change to `VECTOR_DIM`, to the
-/// per-node edge allowance or to the budget itself resizes the per-space
-/// graph cache, which this records rather than letting it move silently.
-#[test]
-fn the_fallback_budget_derives_the_shipped_ceilings() {
-    assert_eq!(super::SPACE_HNSW_BUDGET_FALLBACK_BYTES, 512 * 1024 * 1024);
-    assert_eq!(super::SPACE_HNSW_BYTES_PER_NODE, VECTOR_DIM * 4 + 1024);
-    assert_eq!(super::SPACE_HNSW_BYTES_PER_NODE, 5_120);
-    assert_eq!(super::SPACE_BRUTEFORCE_MAX, 20_000);
+fn a_retriever_without_a_graph_budget_admits_no_per_space_graph() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let retriever = build_retriever(stores);
+    let budgeted = retriever
+        .clone()
+        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
+    let config = space_config(space);
 
     assert_eq!(
-        super::space_hnsw_budget_bytes(),
-        super::SPACE_HNSW_BUDGET_FALLBACK_BYTES,
-        "no test may install a budget: the fallback is what this binary runs",
+        ids(&retrieve_space(&budgeted, &config, one_hot(0))),
+        vec![id]
     );
-    assert_eq!(super::space_hnsw_max_nodes(), 104_857);
-    assert_eq!(super::space_hnsw_max_spaces(), 5);
-    assert_eq!(super::SPACE_HNSW_MIN_BUDGET_BYTES, 102_405_120);
-}
-
-/// The resident nodes the graphs may hold stay inside the bytes the budget
-/// named: the node ceiling times what a node costs never exceeds it.
-#[test]
-fn the_node_ceiling_stays_inside_the_budget() {
-    let max_nodes = super::space_hnsw_max_nodes();
-    assert!(
-        max_nodes * super::SPACE_HNSW_BYTES_PER_NODE <= super::space_hnsw_budget_bytes(),
-        "the node ceiling spends more than the budget",
-    );
-    assert!(
-        (max_nodes + 1) * super::SPACE_HNSW_BYTES_PER_NODE > super::space_hnsw_budget_bytes(),
-        "the node ceiling leaves a whole node's budget unused",
-    );
+    assert!(retrieve_space(&retriever, &config, one_hot(0)).is_empty());
+    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+    assert_eq!(warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET), 0);
 }

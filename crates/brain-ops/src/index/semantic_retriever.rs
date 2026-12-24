@@ -149,11 +149,9 @@ thread_local! {
 /// the exact brute-force lane. At or below this, a single-space memory query
 /// does an exact cosine scan of that space's own stored vectors
 /// (recall = 1.0, where the filtered shared-HNSW walk
-/// misses a sparse tenant at high selectivity). Above it the space is served
-/// by its own HNSW graph, which keeps the walk inside one tenant's vectors
-/// at a fraction of the scan's cost. This threshold is a fixed constant
-/// because the `[index]` TOML surface does not yet carry an index-tuning
-/// block, and the value is calibrated by the recall probe.
+/// misses a sparse tenant at high selectivity). Above it, the space's own
+/// HNSW graph can serve the query when the retriever has budget for it.
+/// Otherwise the shared HNSW serves the query.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
 
 enum SpaceLane {
@@ -207,67 +205,12 @@ pub const SPACE_GRAPH_WARM_BUDGET: usize = 16;
 /// warm pass and served by the shared graph until it is covered.
 const SPACE_GRAPH_CATCHUP_MAX: usize = 4;
 
-/// Resident bytes the per-space graphs may hold across every space on a
-/// shard, when the machine would not say what it has.
-///
-/// A node costs one full-precision vector plus its edge lists; the budget is
-/// divided by that to get the node ceiling, so it holds whatever
-/// `VECTOR_DIM` is in force.
-pub const SPACE_HNSW_BUDGET_FALLBACK_BYTES: usize = 512 * 1024 * 1024;
-
-/// The budget this process installed, or `None` while nothing has.
-static SPACE_HNSW_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-/// Install the resident budget the per-space graphs divide between them.
-///
-/// Takes effect for graphs admitted after the call; a graph already resident
-/// keeps its nodes until eviction reaches it. The first call wins and every
-/// later one is refused, so every shard in the process reads one budget.
-/// Returns whether this call is the one that installed it.
-///
-/// A budget below one space's worth of nodes is raised to that, because a
-/// budget no space can clear refuses every graph and hands every tenant to
-/// the shared walk.
-pub fn install_space_graph_budget(bytes: usize) -> bool {
-    SPACE_HNSW_BUDGET
-        .set(bytes.max(SPACE_HNSW_MIN_BUDGET_BYTES))
-        .is_ok()
-}
-
-/// Bytes the per-space graphs may hold across every space on this shard.
-fn space_hnsw_budget_bytes() -> usize {
-    *SPACE_HNSW_BUDGET
-        .get()
-        .unwrap_or(&SPACE_HNSW_BUDGET_FALLBACK_BYTES)
-}
-
-/// The smallest budget a shard runs the per-space graphs with: one space at
-/// the row count above which a space needs a graph at all.
-const SPACE_HNSW_MIN_BUDGET_BYTES: usize =
-    (SPACE_BRUTEFORCE_MAX as usize + 1) * SPACE_HNSW_BYTES_PER_NODE;
-
 /// Bytes one graph node occupies: the full-precision vector it stores plus
 /// its edge lists, at the shipped `m` of 16. The edge allowance is rounded up,
 /// so the derived ceiling is reached before the budget is spent rather than
 /// after. The shard's residency accounting charges a resident vector at this
 /// size.
 pub const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
-
-/// Spaces that may hold a graph at once.
-///
-/// Derived from the budget rather than fixed: a space reaches this cache only
-/// with more rows than `SPACE_BRUTEFORCE_MAX` — at or below that a query
-/// scans the space exactly and needs no graph — so the budget divides into
-/// however many spaces of that size it holds, and never fewer than one.
-fn space_hnsw_max_spaces() -> usize {
-    (space_hnsw_max_nodes() / (SPACE_BRUTEFORCE_MAX as usize + 1)).max(1)
-}
-
-/// Nodes the per-space graphs may hold across every space on a shard. A space
-/// whose row count alone exceeds this keeps the shared path.
-fn space_hnsw_max_nodes() -> usize {
-    space_hnsw_budget_bytes() / SPACE_HNSW_BYTES_PER_NODE
-}
 
 /// Payload-open refusals cannot supply a graph node. A missing row or a
 /// storage failure is retryable and must never satisfy coverage.
@@ -329,22 +272,24 @@ impl SpaceGraphCache {
     }
 
     /// Borrow a space's graph, building an empty one when the space has none.
-    /// Returns `None` when `rows` exceeds the resident node ceiling — such a
-    /// space keeps the shared path.
+    /// A space uses the shared path if the budget holds no eligible graph
+    /// or its rows exceed the resident node ceiling.
     fn entry(
         &mut self,
         key: (u32, [u8; 16]),
         rows: usize,
         params: IndexParams,
+        max_nodes: usize,
+        max_spaces: usize,
     ) -> Option<&mut SpaceGraph> {
+        if max_spaces == 0 || rows > max_nodes {
+            return None;
+        }
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         if !self.graphs.contains_key(&key) {
-            if rows > space_hnsw_max_nodes() {
-                return None;
-            }
-            while self.graphs.len() >= space_hnsw_max_spaces()
-                || self.resident_nodes().saturating_add(rows) > space_hnsw_max_nodes()
+            while self.graphs.len() >= max_spaces
+                || self.resident_nodes().saturating_add(rows) > max_nodes
             {
                 let (&oldest, _) = self.graphs.iter().min_by_key(|(_, g)| g.last_used)?;
                 self.graphs.remove(&oldest);
@@ -369,7 +314,7 @@ impl SpaceGraphCache {
     /// queried first — so the warm pass serves the tenant somebody is
     /// querying before one that has gone quiet. A space holds a graph only
     /// because a query asked for it, and eviction cancels its warming, so
-    /// this is bounded by [`space_hnsw_max_spaces`].
+    /// this is bounded by the cache's space limit.
     fn warm_order(&self) -> Vec<(u32, [u8; 16])> {
         let mut keys: Vec<(u32, [u8; 16])> = self
             .graphs
@@ -437,6 +382,7 @@ pub struct BrainSemanticRetriever {
     /// Per-space HNSW graphs for spaces too large to scan exactly. Derived
     /// from redb on demand; shared by every clone of this retriever.
     space_graphs: Arc<RwLock<SpaceGraphCache>>,
+    space_graph_budget_bytes: usize,
 }
 
 impl BrainSemanticRetriever {
@@ -456,7 +402,28 @@ impl BrainSemanticRetriever {
             stores,
             active_model_fp: None,
             space_graphs: Arc::new(RwLock::new(SpaceGraphCache::new())),
+            space_graph_budget_bytes: 0,
         }
+    }
+
+    /// Allow resident per-space graphs within this byte budget. Changing the
+    /// budget starts an empty cache. A zero budget disables the cache.
+    #[must_use]
+    pub fn with_space_graph_budget(mut self, bytes: usize) -> Self {
+        if self.space_graph_budget_bytes != bytes {
+            self.space_graphs = Arc::new(RwLock::new(SpaceGraphCache::new()));
+            self.space_graph_budget_bytes = bytes;
+        }
+        self
+    }
+
+    fn space_hnsw_max_nodes(&self) -> usize {
+        self.space_graph_budget_bytes / SPACE_HNSW_BYTES_PER_NODE
+    }
+
+    /// Count only spaces large enough to need a graph.
+    fn space_hnsw_max_spaces(&self) -> usize {
+        self.space_hnsw_max_nodes() / (SPACE_BRUTEFORCE_MAX as usize + 1)
     }
 
     /// The database holding `namespace`'s rows.
@@ -552,9 +519,10 @@ impl BrainSemanticRetriever {
         let mut lanes = Vec::new();
         let mut shared_spaces = Vec::new();
         if arena.is_some() && !filters.space_ids.is_empty() {
+            let max_graph_nodes = self.space_hnsw_max_nodes() as u64;
             for &space in &filters.space_ids {
                 let (bound, rows) = self.space_scope(filters, space)?;
-                let fits_graph_budget = rows <= space_hnsw_max_nodes() as u64;
+                let fits_graph_budget = max_graph_nodes > 0 && rows <= max_graph_nodes;
                 let hits = match SpaceLane::choose(bound, rows, fits_graph_budget) {
                     SpaceLane::Empty => continue,
                     SpaceLane::Exact => {
@@ -717,6 +685,8 @@ impl BrainSemanticRetriever {
             (namespace_id, space_bytes),
             usize::try_from(rows).unwrap_or(usize::MAX),
             self.memory_index.params(),
+            self.space_hnsw_max_nodes(),
+            self.space_hnsw_max_spaces(),
         ) else {
             tracing::debug!(
                 target: "brain_ops::semantic_retriever",

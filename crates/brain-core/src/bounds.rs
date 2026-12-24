@@ -384,10 +384,8 @@ pub struct Probe {
     /// every shard, before any floor. The share rule belongs to the server's
     /// machine sensor; this is its result.
     pub space_records_cache_share_bytes: Option<u64>,
-    /// Bytes available for space graph caches across the process.
+    /// Bytes available for the shards' memory ANN indexes across the process.
     pub space_graph_cache_share_bytes: u64,
-    /// Minimum bytes for one shard’s space graph cache.
-    pub space_graph_cache_floor_bytes: u64,
     /// The process-wide embedding cache allocation.
     pub embedding_cache_bytes: u64,
     /// The process's soft limit on open file descriptors. Every descriptor
@@ -421,7 +419,6 @@ impl Probe {
             text_writer_heap_share_bytes: None,
             space_records_cache_share_bytes: None,
             space_graph_cache_share_bytes: 0,
-            space_graph_cache_floor_bytes: 1,
             embedding_cache_bytes: 0,
             fd_soft_limit: None,
             shards: 1,
@@ -562,7 +559,7 @@ pub struct MachineBounds {
     pub shard_metadata_cache_bytes_per_store: u64,
     /// Cache limit in bytes for one resident space record database.
     pub space_records_cache_bytes_per_store: u64,
-    /// Cache limit in bytes for one shard’s space graph cache.
+    /// Byte budget for one shard's memory ANN indexes.
     pub space_graph_cache_bytes_per_store: u64,
     /// Cache limit in bytes for one temporary space publication database.
     pub space_publication_cache_bytes_per_store: u64,
@@ -1062,9 +1059,8 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let namespace_bytes = MIN_METADATA_PAGE_CACHE_BYTES
         .checked_add(AIDS_CACHE_BYTES)
         .and_then(|bytes| bytes.checked_add(CREDENTIALS_CACHE_BYTES));
-    let space_graph_cache_bytes_per_store = (probe.space_graph_cache_share_bytes / shard_count)
-        .max(probe.space_graph_cache_floor_bytes)
-        .max(1);
+    let space_graph_cache_bytes_per_store =
+        (probe.space_graph_cache_share_bytes / shard_count).max(1);
     let llm_page_cache_bytes = per_unit_share(
         probe.llm_cache_share_bytes,
         shards,
@@ -1910,7 +1906,6 @@ mod tests {
             text_writer_heap_share_bytes: Some(memory_bytes / 10),
             space_records_cache_share_bytes: Some(memory_bytes / 100 * 10),
             space_graph_cache_share_bytes: 0,
-            space_graph_cache_floor_bytes: 1,
             embedding_cache_bytes: 0,
             fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
             shards,
@@ -1992,6 +1987,59 @@ mod tests {
                     * (MIN_METADATA_PAGE_CACHE_BYTES + AIDS_CACHE_BYTES + CREDENTIALS_CACHE_BYTES);
             assert!(new_headroom > 0, "share {share}");
             assert_eq!(old_headroom - new_headroom, charge, "share {share}");
+        }
+    }
+
+    #[test]
+    fn the_space_graph_share_is_granted_once() {
+        let overrides = Overrides::default();
+        let namespace_room = |machine: &MachineBounds| {
+            machine.shard_metadata_cache_bytes_per_store - MIN_METADATA_PAGE_CACHE_BYTES
+                + machine.open_namespace_stores_per_shard as u64
+                    * (MIN_METADATA_PAGE_CACHE_BYTES + AIDS_CACHE_BYTES + CREDENTIALS_CACHE_BYTES)
+        };
+        for shards in [1, 2, 8, 16] {
+            let count = shards as u64;
+            let available = 8 * GIB * count;
+            let share = 64 * MIB * count + count - 1;
+            let input = Probe {
+                // The global ceiling determines namespace room for both grants.
+                metadata_cache_share_bytes: Some(available),
+                space_graph_cache_share_bytes: share,
+                ..probe(available, 2, shards)
+            };
+
+            for share in [0, count - 1, count, share] {
+                let machine = resolve(
+                    &Probe {
+                        space_graph_cache_share_bytes: share,
+                        ..input
+                    },
+                    &overrides,
+                );
+                let grant = machine.space_graph_cache_bytes_per_store;
+                assert_eq!(
+                    grant,
+                    (share / count).max(1),
+                    "{share} bytes, {shards} shards"
+                );
+                assert!(grant * count <= share.max(count));
+            }
+
+            let before = resolve(&input, &overrides);
+            let delta = MIB;
+            let after = resolve(
+                &Probe {
+                    space_graph_cache_share_bytes: share + delta * count,
+                    ..input
+                },
+                &overrides,
+            );
+            assert_eq!(
+                namespace_room(&before),
+                namespace_room(&after) + delta,
+                "{shards} shards"
+            );
         }
     }
 
@@ -2098,7 +2146,6 @@ mod tests {
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
@@ -2336,7 +2383,6 @@ mod tests {
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 9,
@@ -2480,7 +2526,6 @@ mod tests {
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
@@ -2710,7 +2755,6 @@ mod tests {
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
@@ -3027,7 +3071,6 @@ mod tests {
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
@@ -3114,7 +3157,6 @@ mod tests {
             &Probe {
                 space_records_cache_share_bytes: None,
                 space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
                 embedding_cache_bytes: 0,
                 ..probe(8 * GIB, 4, 1)
             },
@@ -3230,7 +3272,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            11,
+            10,
             "a field added to the registry bounds must be added to the report"
         );
     }
