@@ -135,16 +135,20 @@ fn wipe_rows(rows: &mut DecodedRows) {
 /// One RECALL's reads of a generation's memory frames over held segment handles.
 ///
 /// The caller owns the lock on the handles and the read snapshot; this reader
-/// borrows both. Each frame is authenticated and decoded at most once per
-/// reader while its decoded rows fit `cache_budget_bytes`; past the budget a
-/// frame is decoded for the row asked and not retained. Cached decoded frames
-/// are wiped when the reader drops. The row's key is checked
+/// borrows both. Decoded frames are retained up to `cache_budget_bytes`; a new
+/// frame past the budget evicts (and wipes) the frames decoded longest ago, so a
+/// read that walks the generation in write order decodes each frame once
+/// whatever its size, and retained plaintext never exceeds the budget. A frame
+/// larger than the whole budget is decoded for the row asked and not retained.
+/// Cached decoded frames are wiped when the reader drops. The row's key is checked
 /// on every read against the keys passed for that row's subject, so a destroyed key refuses even a frame already decoded.
 pub struct GenerationFrameReader<'a, 'h> {
     scan: &'a mut HandleScan<'h>,
     rtxn: &'a ReadTransaction,
     scope: RowScope,
     cache: HashMap<(u64, u64), DecodedRows>,
+    /// Retained frames, decoded longest ago first.
+    decoded_order: VecDeque<(u64, u64)>,
     cache_budget_bytes: usize,
     cached_bytes: usize,
     decodes: u64,
@@ -164,6 +168,7 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
             rtxn,
             scope,
             cache: HashMap::new(),
+            decoded_order: VecDeque::new(),
             cache_budget_bytes,
             cached_bytes: 0,
             decodes: 0,
@@ -229,12 +234,24 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
         let mut rows = self.decode(row, keys, pointer.segment, pointer.frame_offset)?;
         let picked = pick_row(&rows, index, row);
         let bytes = rows.len().saturating_mul(DECODED_ROW_BYTES);
-        if self.cached_bytes.saturating_add(bytes) <= self.cache_budget_bytes {
-            self.cached_bytes += bytes;
-            self.cache.insert(cache_key, rows);
-        } else {
+        if bytes > self.cache_budget_bytes {
             wipe_rows(&mut rows);
+            return picked;
         }
+        while self.cached_bytes.saturating_add(bytes) > self.cache_budget_bytes {
+            let Some(oldest) = self.decoded_order.pop_front() else {
+                break;
+            };
+            if let Some(mut evicted) = self.cache.remove(&oldest) {
+                self.cached_bytes = self
+                    .cached_bytes
+                    .saturating_sub(evicted.len().saturating_mul(DECODED_ROW_BYTES));
+                wipe_rows(&mut evicted);
+            }
+        }
+        self.cached_bytes += bytes;
+        self.cache.insert(cache_key, rows);
+        self.decoded_order.push_back(cache_key);
         picked
     }
 
@@ -1380,6 +1397,25 @@ mod tests {
             assert_eq!(reader.cached_bytes(), 9 * DECODED_ROW_BYTES);
         }
         assert_eq!(handles.opens(), 1);
+    }
+
+    #[test]
+    fn a_read_in_write_order_past_the_cache_budget_decodes_each_frame_once() {
+        let (_dir, db, _keys, rows) = reader_fixture(9, 3);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let mut handles = reader_handles(&db);
+        let mut scan = handles.scan();
+        let budget = 3 * DECODED_ROW_BYTES;
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, budget);
+        for (row, vector) in &rows {
+            assert_eq!(
+                reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                Some(*vector)
+            );
+            assert!(reader.cached_bytes() <= budget);
+        }
+        assert_eq!((reader.decodes(), reader.hits()), (3, 6));
     }
 
     #[test]
