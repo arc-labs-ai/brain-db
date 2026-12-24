@@ -35,6 +35,7 @@ pub mod frames;
 mod generation_keys;
 mod graph_step;
 pub mod legal_hold;
+mod lexical_term_summary;
 pub mod llm_cache;
 pub mod llm_credential;
 pub mod llm_spend;
@@ -201,6 +202,9 @@ pub use graph_step::{
     ReadInstant, RefusalCounts, StepEdge, StepEnd, StepError, StepFar, StepOutcome, StepRead,
     STEP_EVIDENCE,
 };
+pub use lexical_term_summary::{
+    BuildBasis, BuildStep, MissedPostings, TermSummary, TermSummaryBuild, TermSummaryError,
+};
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
     drop_subject as llm_cache_drop_subject, scoped_get as llm_cache_get,
@@ -233,9 +237,10 @@ pub use tables::entity_mention::{
     NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
 };
 pub use tables::lexical_postings::{
-    ensure_lexical_key, insert_terms, lexical_key, remove_memory as remove_lexical_postings,
-    require_lexical_key, speaker_page, FiledSpeaker, LexicalPostingsError, LexicalTermKey,
-    PostingIter, PostingsReader, SpeakerCursor, SpeakerPage, TermDigest,
+    ensure_lexical_key, indexed_documents, insert_terms, lexical_key, postings_totals,
+    remove_memory as remove_lexical_postings, require_lexical_key, speaker_page, FiledSpeaker,
+    LexicalPostingsError, LexicalTermKey, PostingIter, PostingsReader, PostingsTotals,
+    SpeakerCursor, SpeakerPage, TermDigest,
 };
 pub use tables::memory_payload::{
     ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,

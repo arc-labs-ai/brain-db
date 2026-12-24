@@ -18,6 +18,7 @@ use redb::{
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
@@ -40,7 +41,7 @@ use crate::tables::scope::{RowScope, SPACE_BASE};
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
     CheckpointDurability, GenerationKeySnapshot, HistoryRetention, PlacementState,
-    SpaceCreateReceipt, SpacePlacement, SpaceRegistrationError,
+    SpaceCreateReceipt, SpacePlacement, SpaceRegistrationError, TermSummary,
 };
 
 pub const OWNER_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__space_records_owner");
@@ -180,17 +181,37 @@ pub trait LexicalAnalyzer: Send + Sync {
 /// What a committing write needs to keep a generation's lexical postings
 /// current: the analyzer, and the key source that holds the space payload
 /// ring the term key is sealed under.
-#[derive(Clone, Copy)]
 pub struct LexicalIndexing<'a> {
     analyzer: &'a dyn LexicalAnalyzer,
     keys: &'a dyn SubjectDataKeys,
+    summary: Option<&'a TermSummary>,
+    filed: AtomicU64,
 }
 
 impl<'a> LexicalIndexing<'a> {
     /// Index with `analyzer`, minting or opening the term key through `keys`.
     #[must_use]
     pub fn new(analyzer: &'a dyn LexicalAnalyzer, keys: &'a dyn SubjectDataKeys) -> Self {
-        Self { analyzer, keys }
+        Self {
+            analyzer,
+            keys,
+            summary: None,
+            // A new transaction's indexer has observed no filings.
+            filed: AtomicU64::new(0),
+        }
+    }
+
+    /// Count new term postings in the generation's resident summary before commit.
+    #[must_use]
+    pub fn with_term_summary(mut self, summary: &'a TermSummary) -> Self {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// Calls that added a new term posting. Count this only after the write commits.
+    #[must_use]
+    pub fn filed(&self) -> u64 {
+        self.filed.load(Ordering::Relaxed)
     }
 
     /// File the analyzed terms of the memory's text and of its attachment
@@ -208,6 +229,12 @@ impl<'a> LexicalIndexing<'a> {
         source: Option<&brain_core::nodes::SourceContext>,
     ) -> Result<(), LexicalPostingsError> {
         let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
+        if self
+            .summary
+            .is_some_and(|summary| summary.key_id() != key.id())
+        {
+            return Err(LexicalPostingsError::KeyIdentityMismatch);
+        }
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
         for description in source
@@ -217,7 +244,14 @@ impl<'a> LexicalIndexing<'a> {
             self.analyzer.terms(description, &mut terms);
         }
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
-        insert_terms(wtxn, memory_id, &digests)?;
+        let new_postings = insert_terms(wtxn, memory_id, &digests)?;
+        if !new_postings.is_empty() {
+            // One filing per call, regardless of the number of distinct digests.
+            self.filed.fetch_add(1, Ordering::Relaxed);
+            if let Some(summary) = self.summary {
+                summary.file(&new_postings);
+            }
+        }
         if let Some(creator) = source.and_then(brain_core::nodes::SourceContext::creator) {
             insert_speaker(
                 wtxn,

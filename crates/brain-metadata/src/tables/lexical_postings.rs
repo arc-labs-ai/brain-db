@@ -151,9 +151,10 @@ pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], Pos
 pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], ForwardValue> =
     MultimapTableDefinition::new("lexical_forward");
 
-// One length per indexed memory and one token total per generation.
+// One length per indexed memory and one totals row per generation.
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
-const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_token_total");
+const POSTINGS_TOTALS: TableDefinition<u8, (u64, u64, u64)> =
+    TableDefinition::new("lexical_postings_totals");
 const SPEAKER_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_speaker_total");
 const SOFT_FORGOTTEN_FORWARD: MultimapTableDefinition<[u8; 16], ForwardValue> =
     MultimapTableDefinition::new("lexical_soft_forgotten_forward");
@@ -186,6 +187,7 @@ pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
 pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID_LEN]> =
     TableDefinition::new("lexical_key_id");
 
+// Singleton tables address their only row at zero.
 const SINGLETON_ROW: u8 = 0;
 const SPEAKER_MEMBERSHIP: u32 = 0;
 
@@ -432,7 +434,7 @@ pub fn ensure_lexical_key(
             .is_empty()
             .map_err(storage)?
         || wtxn
-            .open_table(TOKEN_TOTAL)
+            .open_table(POSTINGS_TOTALS)
             .map_err(storage)?
             .get(SINGLETON_ROW)
             .map_err(storage)?
@@ -458,9 +460,9 @@ pub fn ensure_lexical_key(
         .insert(SINGLETON_ROW, &MemoryPayload::Space(sealed))
         .map_err(storage)?;
     identities.insert(SINGLETON_ROW, key_id).map_err(storage)?;
-    wtxn.open_table(TOKEN_TOTAL)
+    wtxn.open_table(POSTINGS_TOTALS)
         .map_err(storage)?
-        .insert(SINGLETON_ROW, 0)
+        .insert(SINGLETON_ROW, PostingsTotals::default().into_row())
         .map_err(storage)?;
     let mut bytes = [0u8; LEXICAL_TERM_KEY_LEN];
     bytes.copy_from_slice(material.as_slice());
@@ -495,14 +497,7 @@ fn read_key(
     ),
     LexicalPostingsError,
 > {
-    let key_id = match rtxn.open_table(LEXICAL_KEY_ID_TABLE) {
-        Ok(table) => table
-            .get(SINGLETON_ROW)
-            .map_err(storage)?
-            .map(|row| row.value()),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(error) => return Err(storage(error)),
-    };
+    let key_id = lexical_key_id(rtxn)?;
     let payload = match rtxn.open_table(LEXICAL_KEY_TABLE) {
         Ok(table) => table.get_owned(SINGLETON_ROW).map_err(storage)?,
         Err(redb::TableError::TableDoesNotExist(_)) => None,
@@ -515,13 +510,28 @@ fn read_key(
     }
 }
 
+/// The identity bound to the snapshot's postings, if present.
+pub fn lexical_key_id(
+    rtxn: &redb::ReadTransaction,
+) -> Result<Option<[u8; LEXICAL_KEY_ID_LEN]>, LexicalPostingsError> {
+    match rtxn.open_table(LEXICAL_KEY_ID_TABLE) {
+        Ok(table) => Ok(table
+            .get(SINGLETON_ROW)
+            .map_err(storage)?
+            .map(|row| row.value())),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(storage(error)),
+    }
+}
+
 /// File the term occurrences of `id`. Re-filing keeps the maximum frequency
-/// for each term. The caller aborts the transaction on any error.
+/// for each term. Returns the distinct digests that gained a posting, in
+/// digest order. The caller aborts the transaction on any error.
 pub fn insert_terms(
     wtxn: &redb::WriteTransaction,
     id: MemoryId,
     digests: &[TermDigest],
-) -> Result<(), LexicalPostingsError> {
+) -> Result<Vec<TermDigest>, LexicalPostingsError> {
     let id = id.to_be_bytes();
     let mut postings = wtxn
         .open_multimap_table(LEXICAL_POSTINGS_TABLE)
@@ -543,10 +553,20 @@ pub fn insert_terms(
 
     let mut sorted = digests.to_vec();
     sorted.sort_unstable();
-    let mut length = previous.unwrap_or(0);
-    for group in sorted.chunk_by(|a, b| a == b) {
-        let digest = group[0].as_bytes();
-        let count = u32::try_from(group.len()).map_err(|_| LexicalPostingsError::CorpusStats)?;
+    // An unindexed memory starts with zero tokens and no new postings.
+    let old_length = previous.unwrap_or(0);
+    let mut length = old_length;
+    let mut new_postings = 0;
+    let mut cursor = 0;
+    while let Some(term) = sorted.get(cursor).copied() {
+        let digest = term.as_bytes();
+        let occurrences = sorted[cursor..]
+            .iter()
+            .take_while(|&&other| other == term)
+            .count();
+        cursor += occurrences;
+        let count = u32::try_from(occurrences).map_err(|_| LexicalPostingsError::CorpusStats)?;
+        // A missing forward row has frequency zero.
         let old = existing.get(digest).copied().unwrap_or(0);
         if count <= old {
             continue;
@@ -554,18 +574,27 @@ pub fn insert_terms(
         length = length
             .checked_add(count - old)
             .ok_or(LexicalPostingsError::CorpusStats)?;
-        if old != 0 {
+        if old == 0 {
+            sorted[new_postings] = term;
+            // Each distinct digest contributes at most one new posting.
+            new_postings += 1;
+        } else {
             postings.remove(digest, (id, old)).map_err(storage)?;
             forward.remove(id, (*digest, old)).map_err(storage)?;
         }
         postings.insert(digest, (id, count)).map_err(storage)?;
         forward.insert(id, (*digest, count)).map_err(storage)?;
     }
+    sorted.truncate(new_postings);
     if previous != Some(length) {
-        update_token_total(wtxn, previous.unwrap_or(0), length)?;
+        update_totals(wtxn, |totals| {
+            let mut totals = totals.with_token_change(old_length, length)?;
+            totals.filed = totals.filed.checked_add(u64::from(!sorted.is_empty()))?;
+            Some(totals)
+        })?;
         lengths.insert(id, length).map_err(storage)?;
     }
-    Ok(())
+    Ok(sorted)
 }
 
 /// File an exact speaker match outside the body corpus. The zero frequency
@@ -815,9 +844,13 @@ pub fn restore_memory(
         {
             return Err(LexicalPostingsError::CorpusStats);
         }
-        update_token_total(wtxn, 0, length)?;
     }
-    Ok(())
+    update_totals(wtxn, |mut totals| {
+        totals.tokens = totals.tokens.checked_add(tokens)?;
+        // One restored archive reverses one soft forget.
+        totals.restored = totals.restored.checked_add(1)?;
+        Some(totals)
+    })
 }
 
 /// Whether this row version still owns physical lexical membership.
@@ -986,22 +1019,102 @@ pub fn has_speaker_postings(rtxn: &redb::ReadTransaction) -> Result<bool, Lexica
     }
 }
 
+/// Corpus tokens and counts of calls that added postings to the generation.
+/// Filing and restore counts commit and roll back with their postings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostingsTotals {
+    tokens: u64,
+    filed: u64,
+    restored: u64,
+}
+
+impl PostingsTotals {
+    /// Total indexed body tokens, including repeated terms.
+    pub const fn tokens(self) -> u64 {
+        self.tokens
+    }
+
+    /// Calls to `insert_terms` that filed at least one new (term, memory) posting.
+    pub const fn filed(self) -> u64 {
+        self.filed
+    }
+
+    /// Calls to `restore_memory` that put archived postings back.
+    pub const fn restored(self) -> u64 {
+        self.restored
+    }
+
+    fn from_row((tokens, filed, restored): (u64, u64, u64)) -> Self {
+        Self {
+            tokens,
+            filed,
+            restored,
+        }
+    }
+
+    fn into_row(self) -> (u64, u64, u64) {
+        (self.tokens, self.filed, self.restored)
+    }
+
+    fn with_token_change(mut self, old: u32, new: u32) -> Option<Self> {
+        self.tokens = self
+            .tokens
+            .checked_sub(u64::from(old))?
+            .checked_add(u64::from(new))?;
+        Some(self)
+    }
+}
+
+/// Read one snapshot's postings totals. An absent table or row has zero totals.
+pub fn postings_totals(
+    rtxn: &redb::ReadTransaction,
+) -> Result<PostingsTotals, LexicalPostingsError> {
+    match rtxn.open_table(POSTINGS_TOTALS) {
+        Ok(table) => Ok(table
+            .get(SINGLETON_ROW)
+            .map_err(storage)?
+            .map_or_else(PostingsTotals::default, |row| {
+                PostingsTotals::from_row(row.value())
+            })),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(PostingsTotals::default()),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+/// Count indexed documents using the length table's row count.
+pub fn indexed_documents(rtxn: &redb::ReadTransaction) -> Result<u64, LexicalPostingsError> {
+    match rtxn.open_table(LENGTHS) {
+        Ok(table) => table.len().map_err(storage),
+        // An absent lengths table indexes zero documents.
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+fn update_totals(
+    txn: &redb::WriteTransaction,
+    change: impl FnOnce(PostingsTotals) -> Option<PostingsTotals>,
+) -> Result<(), LexicalPostingsError> {
+    let mut table = txn.open_table(POSTINGS_TOTALS).map_err(storage)?;
+    let totals = table
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map_or_else(PostingsTotals::default, |row| {
+            PostingsTotals::from_row(row.value())
+        });
+    let totals = change(totals).ok_or(LexicalPostingsError::CorpusStats)?;
+    table
+        .insert(SINGLETON_ROW, totals.into_row())
+        .map_err(storage)?;
+    Ok(())
+}
+
 fn update_token_total(
     txn: &redb::WriteTransaction,
     old: u32,
     new: u32,
 ) -> Result<(), LexicalPostingsError> {
-    let mut table = txn.open_table(TOKEN_TOTAL).map_err(storage)?;
-    let tokens = table
-        .get(SINGLETON_ROW)
-        .map_err(storage)?
-        .map_or(0_u64, |row| row.value());
-    let tokens = tokens
-        .checked_sub(u64::from(old))
-        .and_then(|tokens| tokens.checked_add(u64::from(new)))
-        .ok_or(LexicalPostingsError::CorpusStats)?;
-    table.insert(SINGLETON_ROW, tokens).map_err(storage)?;
-    Ok(())
+    update_totals(txn, |totals| totals.with_token_change(old, new))
 }
 
 /// Whether a term held by `holders` of `documents` documents tells them
@@ -1102,12 +1215,16 @@ impl PostingsReader {
             .as_ref()
             .map_or(Ok(0), ReadableTableMetadata::len)
             .map_err(storage)?;
-        let tokens = match rtxn.open_table(TOKEN_TOTAL) {
-            Ok(table) => table
-                .get(SINGLETON_ROW)
-                .map_err(storage)?
-                .ok_or(LexicalPostingsError::CorpusStats)?
-                .value(),
+        let tokens = match rtxn.open_table(POSTINGS_TOTALS) {
+            Ok(table) => PostingsTotals::from_row(
+                table
+                    .get(SINGLETON_ROW)
+                    .map_err(storage)?
+                    .ok_or(LexicalPostingsError::CorpusStats)?
+                    .value(),
+            )
+            .tokens(),
+            // An absent totals table is valid only for an empty corpus.
             Err(redb::TableError::TableDoesNotExist(_)) if documents == 0 => 0,
             Err(error) => return Err(storage(error)),
         };
