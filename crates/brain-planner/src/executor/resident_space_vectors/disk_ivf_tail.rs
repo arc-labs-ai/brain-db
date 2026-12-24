@@ -17,8 +17,8 @@ use std::time::Duration;
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_index::ivf::squared_distance;
 use brain_index::rabitq::{
-    write_block, CodeBits, CodeBlock, CodeFactors, ListQuery, RabitqCode, RabitqEncoder,
-    RabitqError, RabitqQuery, RerankSet, RotatedCentroid, Rotation, BLOCK_CODES,
+    write_block, CodeBits, CodeBlock, CodeFactors, DistanceBounds, ListQuery, RabitqCode,
+    RabitqEncoder, RabitqError, RabitqQuery, RotatedCentroid, Rotation, BLOCK_CODES,
 };
 use brain_metadata::tables::vector_pointer::VectorPointer;
 
@@ -247,8 +247,9 @@ impl BacklogCandidate {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BacklogOutcome {
+    #[default]
     Complete,
     /// `rows_left` pending rows lie strictly after the returned continuation.
     Partial {
@@ -265,6 +266,29 @@ pub struct BacklogScan {
 impl BacklogScan {
     pub fn into_parts(self) -> (Vec<BacklogCandidate>, BacklogOutcome) {
         (self.candidates, self.outcome)
+    }
+}
+
+/// Tail codes and an exact scan of the pending suffix after their watermark.
+pub struct PendingTier<'t> {
+    tails: &'t DiskIvfTails,
+    backlog: BacklogScan,
+}
+
+impl<'t> PendingTier<'t> {
+    /// Read on the blocking pool using the probe's records snapshot and query vector.
+    pub fn read<P: PendingRows>(
+        tails: &'t DiskIvfTails,
+        pending: &P,
+        bound: Option<BacklogBound>,
+        query: &[f32; VECTOR_DIM],
+    ) -> Result<Self, TailError<P::Error>> {
+        let backlog = tails.scan_backlog(pending, bound, query)?;
+        Ok(Self { tails, backlog })
+    }
+
+    pub fn into_parts(self) -> (&'t DiskIvfTails, BacklogScan) {
+        (self.tails, self.backlog)
     }
 }
 
@@ -393,15 +417,16 @@ impl DiskIvfTails {
         self.len == 0
     }
 
-    /// Score every tail, including lists outside the probe's selected depth.
-    /// The driver supplies the same generation's view and rotation used for chunks.
+    /// Score the tails of the selected lists and return the number of codes scored.
+    /// The probe supplies the same view, rotation and query used for chunks.
     pub fn score(
         &self,
         view: &DiskIvfView,
         rotation: &Rotation,
         query: &RabitqQuery,
-        rerank: &mut RerankSet<MemoryId>,
-    ) -> Result<(), TailScoreError> {
+        selected_lists: &[u32],
+        mut push: impl FnMut(DistanceBounds, MemoryId),
+    ) -> Result<usize, TailScoreError> {
         if view.sequence() != self.sequence {
             return Err(TailScoreError::ManifestSequence {
                 expected: self.sequence,
@@ -416,7 +441,12 @@ impl DiskIvfTails {
             .into());
         }
         let mut bytes = Vec::new();
-        for (&list, domains) in &self.lists {
+        let mut scored = 0;
+        for &list in selected_lists {
+            let list = list as usize;
+            let Some(domains) = self.lists.get(&list) else {
+                continue;
+            };
             let centroid = view
                 .centroids()
                 .get(list)
@@ -437,12 +467,13 @@ impl DiskIvfTails {
                     let block = CodeBlock::new(self.bits, &bytes, entries.len())?;
                     for (slot, entry) in entries.iter().enumerate() {
                         let code = block.code(slot, entry.factors()?)?;
-                        rerank.push(scorer.score(&code), MemoryId::from_be_bytes(entry.id));
+                        push(scorer.score(&code), MemoryId::from_be_bytes(entry.id));
                     }
+                    scored += entries.len();
                 }
             }
         }
-        Ok(())
+        Ok(scored)
     }
 
     /// Drop the domain's codes before releasing its reservation. The watermark
@@ -459,6 +490,12 @@ impl DiskIvfTails {
         self.len -= removed;
         drop(reservation);
         removed
+    }
+
+    /// The exact number of pending rows the planner charges as backlog.
+    /// The snapshot counts after the bounded tail prefix without reading vectors.
+    pub fn backlog_rows<P: PendingRows>(&self, pending: &P) -> Result<u64, TailError<P::Error>> {
+        Ok(pending_batch(pending, self.sequence, self.watermark, 0)?.rows_left())
     }
 
     /// Scan the pending suffix using the current recall's bound. A missing

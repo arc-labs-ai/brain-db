@@ -18,8 +18,8 @@ use brain_storage::page_source::Extent;
 use brain_storage::vector_index::{ChunkError, ChunkPointer};
 
 use super::resident_space_vectors::{
-    open_chunk, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, CorruptCause, DiskIvfView,
-    IndexCorrupt,
+    open_chunk, BacklogCandidate, BacklogOutcome, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen,
+    CorruptCause, DiskIvfView, IndexCorrupt, PendingTier, TailScoreError,
 };
 use super::{ChunkKey, VectorBudget};
 
@@ -110,6 +110,8 @@ pub enum ProbeError {
     },
     #[error(transparent)]
     Rabitq(#[from] RabitqError),
+    #[error(transparent)]
+    TailScore(#[from] TailScoreError),
 }
 
 /// The driver's elapsed lane time and measurements for one round.
@@ -174,6 +176,7 @@ pub struct ListsRead {
     row_reads: Vec<RowRead>,
     record_keys: Arc<[MemoryId]>,
     candidates: Vec<RowCandidate>,
+    backlog: Vec<BacklogCandidate>,
     outcome: ProbeOutcome,
 }
 
@@ -200,8 +203,8 @@ pub struct Done {
 #[derive(Debug)]
 pub enum ProbeCandidates {
     Exact(Vec<(MemoryId, f32)>),
-    /// Estimates from the index. The caller must still re-read and admit
-    /// these records on the planning snapshot before surfacing any of them.
+    /// Index estimates and exact backlog distances. The caller must still
+    /// re-read and admit all these records on the planning snapshot.
     EstimatedNeedsSnapshotCheck(Vec<(MemoryId, f32)>),
 }
 
@@ -220,6 +223,9 @@ pub struct ProbeOutcome {
     chunks_from_cache: usize,
     chunks_erased: usize,
     codes_scored: usize,
+    tail_codes_scored: usize,
+    backlog_rows_scanned: usize,
+    backlog: BacklogOutcome,
     rows_located: usize,
     rows_missing: usize,
     rows_reranked: usize,
@@ -228,7 +234,7 @@ pub struct ProbeOutcome {
     row_bytes_read: u64,
     io_wait: Duration,
     hop: Duration,
-    complete: bool,
+    round_two_finished: bool,
     samples: ProbeSamples,
 }
 
@@ -334,6 +340,7 @@ impl Planned {
     pub fn read_lists(
         self,
         pages: &[&[u8]],
+        pending: PendingTier<'_>,
         keys: &dyn ChunkKeys,
         rows: &dyn RerankRows,
         budget: &VectorBudget,
@@ -350,6 +357,10 @@ impl Planned {
             cached,
             mut outcome,
         } = self;
+        let (tails, scan) = pending.into_parts();
+        let (backlog, backlog_outcome) = scan.into_parts();
+        outcome.backlog_rows_scanned = backlog.len();
+        outcome.backlog = backlog_outcome;
         outcome.chunks_read = pages.len();
         outcome.chunk_bytes_read = bytes_read(pages);
         outcome.record_round(0, timing);
@@ -377,7 +388,11 @@ impl Planned {
         }
         outcome.lists_probed = lists.len();
 
-        let mut scorer = ChunkScorer::new(k, list_queries);
+        let backlog_keys = backlog
+            .iter()
+            .map(|candidate| candidate.row().memory())
+            .collect();
+        let mut scorer = ChunkScorer::new(k, list_queries, &backlog_keys);
         let mut open_time = Duration::ZERO;
         let mut opened = 0;
         for (read, page) in reads.into_iter().zip(pages) {
@@ -420,8 +435,20 @@ impl Planned {
         outcome.codes_scored = scorer.codes;
         outcome.samples.seal_open = time_per_unit(open_time, opened);
         outcome.samples.code_score = time_per_unit(scorer.elapsed, scorer.codes);
-        ListsRead::locate(query, k, share, outcome, scorer.rerank.finish(), rows)
-            .map(ListStep::ListsRead)
+        outcome.tail_codes_scored =
+            tails.score(&view, &rotation, &rabitq, &lists, |bounds, memory| {
+                scorer.candidates.push(bounds, memory);
+            })?;
+        ListsRead::locate(
+            query,
+            k,
+            share,
+            outcome,
+            scorer.candidates.rerank.finish(),
+            backlog,
+            rows,
+        )
+        .map(ListStep::ListsRead)
     }
 }
 
@@ -450,13 +477,31 @@ fn check_chunk_rows(
 struct ChunkScorer<'q> {
     queries: HashMap<u32, ListQuery<'q>>,
     block: [DistanceBounds; BLOCK_CODES],
-    rerank: RerankSet<MemoryId>,
+    candidates: IndexCandidates<'q>,
     codes: usize,
     elapsed: Duration,
 }
 
+struct IndexCandidates<'a> {
+    backlog_keys: &'a HashSet<MemoryId>,
+    rerank: RerankSet<MemoryId>,
+}
+
+impl IndexCandidates<'_> {
+    fn push(&mut self, bounds: DistanceBounds, memory: MemoryId) {
+        // A row represented by its exact backlog distance contributes no index bound.
+        if !self.backlog_keys.contains(&memory) {
+            self.rerank.push(bounds, memory);
+        }
+    }
+}
+
 impl<'q> ChunkScorer<'q> {
-    fn new(k: NonZeroUsize, queries: HashMap<u32, ListQuery<'q>>) -> Self {
+    fn new(
+        k: NonZeroUsize,
+        queries: HashMap<u32, ListQuery<'q>>,
+        backlog_keys: &'q HashSet<MemoryId>,
+    ) -> Self {
         let zero = DistanceBounds {
             estimate: 0.0,
             lower: 0.0,
@@ -465,7 +510,10 @@ impl<'q> ChunkScorer<'q> {
         Self {
             queries,
             block: [zero; BLOCK_CODES],
-            rerank: RerankSet::new(k),
+            candidates: IndexCandidates {
+                backlog_keys,
+                rerank: RerankSet::new(k),
+            },
             codes: 0,
             elapsed: Duration::ZERO,
         }
@@ -506,7 +554,7 @@ impl<'q> ChunkScorer<'q> {
             let start = range.start.max(first);
             let end = range.end.min(first + block.live());
             for row in start..end {
-                self.rerank
+                self.candidates
                     .push(self.block[row - first], memory_key(chunk, row));
             }
         }
@@ -527,6 +575,7 @@ impl ListsRead {
         share: Duration,
         mut outcome: ProbeOutcome,
         rerank: Vec<(MemoryId, DistanceBounds)>,
+        backlog: Vec<BacklogCandidate>,
         rows: &dyn RerankRows,
     ) -> Result<Self, ProbeError> {
         let mut candidates = Vec::with_capacity(rerank.len());
@@ -572,6 +621,7 @@ impl ListsRead {
         let mut record_keys: Vec<_> = candidates
             .iter()
             .map(|candidate| candidate.memory)
+            .chain(backlog.iter().map(|candidate| candidate.row().memory()))
             .collect();
         record_keys.sort_unstable();
         located.sort_unstable_by_key(|(read, _)| {
@@ -596,6 +646,7 @@ impl ListsRead {
             row_reads,
             record_keys: record_keys.into(),
             candidates,
+            backlog,
             outcome,
         })
     }
@@ -605,13 +656,13 @@ impl ListsRead {
         &self.row_reads
     }
 
-    /// The same rows' keys in ascending order, shared with the concurrent snapshot re-read.
+    /// Index and backlog keys in ascending order, shared with the concurrent snapshot re-read.
     pub fn record_keys(&self) -> Arc<[MemoryId]> {
         Arc::clone(&self.record_keys)
     }
 
     /// Rerank the admitted subset in ε₀ lower-bound order. On share expiry,
-    /// the output carries unadmitted estimates for the caller to check.
+    /// the output carries index estimates and exact backlog distances for the caller to admit.
     pub fn read_rows(
         self,
         pages: &[&[u8]],
@@ -627,6 +678,7 @@ impl ListsRead {
             row_reads,
             record_keys,
             candidates,
+            backlog,
             mut outcome,
             ..
         } = self;
@@ -640,6 +692,14 @@ impl ListsRead {
         if expired {
             for candidate in candidates {
                 keep_best(&mut nearest, k, candidate.memory, candidate.estimate);
+            }
+            for candidate in backlog {
+                keep_best(
+                    &mut nearest,
+                    k,
+                    candidate.row().memory(),
+                    candidate.squared_distance(),
+                );
             }
             return Ok(RowsRead { nearest, outcome });
         }
@@ -657,6 +717,12 @@ impl ListsRead {
             return Err(ProbeError::RecordVerdict);
         }
 
+        for candidate in backlog {
+            let memory = candidate.row().memory();
+            if admitted.binary_search(&memory).is_ok() {
+                keep_best(&mut nearest, k, memory, candidate.squared_distance());
+            }
+        }
         let mut vector = [0.0; VECTOR_DIM];
         let mut elapsed = Duration::ZERO;
         for candidate in candidates {
@@ -682,7 +748,7 @@ impl ListsRead {
         }
         outcome.samples.row_random =
             time_per_unit(timing.io_wait.saturating_add(elapsed), outcome.rows_opened);
-        outcome.complete = true;
+        outcome.round_two_finished = true;
         Ok(RowsRead { nearest, outcome })
     }
 }
@@ -700,7 +766,7 @@ impl RowsRead {
             .into_iter()
             .map(|rank| (rank.key, rank.distance))
             .collect();
-        let candidates = if self.outcome.complete {
+        let candidates = if self.outcome.round_two_finished {
             ProbeCandidates::Exact(ranked)
         } else {
             ProbeCandidates::EstimatedNeedsSnapshotCheck(ranked)
@@ -797,8 +863,21 @@ impl ProbeOutcome {
         self.chunks_erased
     }
 
+    /// Codes scored from published L1 and L0 chunks.
     pub const fn codes_scored(&self) -> usize {
         self.codes_scored
+    }
+
+    pub const fn tail_codes_scored(&self) -> usize {
+        self.tail_codes_scored
+    }
+
+    pub const fn backlog_rows_scanned(&self) -> usize {
+        self.backlog_rows_scanned
+    }
+
+    pub const fn backlog(&self) -> BacklogOutcome {
+        self.backlog
     }
 
     pub const fn rows_located(&self) -> usize {
@@ -834,7 +913,7 @@ impl ProbeOutcome {
     }
 
     pub const fn complete(&self) -> bool {
-        self.complete
+        self.round_two_finished && matches!(self.backlog, BacklogOutcome::Complete)
     }
 
     pub const fn samples(&self) -> &ProbeSamples {

@@ -1,34 +1,29 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use brain_core::{SpaceId, SubjectId};
 use brain_index::ivf::chunk::{self, ChunkRow};
-use brain_index::rabitq::{CodeBits, RabitqEncoder};
+use brain_index::rabitq::RabitqEncoder;
 use brain_metadata::SealedUnder;
 use brain_storage::frames::FRAME_NONCE_BYTES;
 use brain_storage::layout::SpacePaths;
 use brain_storage::namespace_catalog::NamespaceUuid;
-use brain_storage::vector_index::{ChunkSegmentWriter, IndexBinding, Manifest, ManifestDraft};
+use brain_storage::vector_index::{ChunkSegmentWriter, IndexBinding, ManifestDraft};
 use brain_storage::{GenerationFileIdentity, SpaceIdentity};
 use uuid::Uuid;
 
 use super::*;
+use crate::executor::resident_space_vectors::disk_ivf_fixture::{bits, bound, Plaintext};
+use crate::executor::resident_space_vectors::fixture::{axis, random};
 use crate::executor::resident_space_vectors::{
-    Calibration, ChunkOpenRefused, KeyDomain, L0Range, ListRow, ManifestOpenRefused,
-    ManifestOpener, ManifestPayload, ResidentSpaceVectors,
+    Calibration, ChunkOpenRefused, DiskIvfTails, EncodeWatermark, KeyDomain, L0Range, ListRow,
+    ManifestPayload, PendingBatch, PendingRows, PendingVectorRow, ResidentSpaceVectors,
 };
 use crate::executor::VectorAccessCosts;
 use crate::query::{AnnState, ByteCost, IvfCosts};
 
 const SHARE: Duration = Duration::from_secs(1);
-
-struct Plaintext;
-
-impl ManifestOpener for Plaintext {
-    fn open(&self, manifest: &Manifest) -> Result<Vec<u8>, ManifestOpenRefused> {
-        Ok(manifest.sealed_payload().to_vec())
-    }
-}
 
 #[derive(Default)]
 struct Keys {
@@ -106,6 +101,59 @@ impl RerankRows for Rows {
     }
 }
 
+struct Pending<'a> {
+    rows: &'a Rows,
+    order: &'a [MemoryId],
+}
+
+impl PendingRows for Pending<'_> {
+    type Error = Infallible;
+
+    fn pending(
+        &self,
+        _: u64,
+        after: EncodeWatermark,
+        limit: usize,
+    ) -> Result<PendingBatch, Self::Error> {
+        let mut rows = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(offset, &memory)| {
+                let pointer = VectorPointer::new(1, offset as u64, 0, SealedUnder::Space).unwrap();
+                PendingVectorRow::new(memory, KeyDomain::Space, pointer.into())
+            })
+            .filter(|row| match after {
+                EncodeWatermark::NothingEncoded => true,
+                EncodeWatermark::After(position) => row.position() > position,
+            });
+        let prefix = rows.by_ref().take(limit).collect();
+        Ok(PendingBatch::new(prefix, rows.count() as u64))
+    }
+
+    fn read_vectors(
+        &self,
+        rows: &[PendingVectorRow],
+    ) -> Result<Vec<[f32; VECTOR_DIM]>, Self::Error> {
+        Ok(rows
+            .iter()
+            .map(|row| self.rows.vectors[&row.memory()].vector)
+            .collect())
+    }
+}
+
+fn empty_tails(view: &DiskIvfView, rows: &Rows, budget: &VectorBudget) -> DiskIvfTails {
+    DiskIvfTails::rebuild(view, &Pending { rows, order: &[] }, budget, None, bits()).unwrap()
+}
+
+fn empty_tier<'a>(
+    tails: &'a DiskIvfTails,
+    rows: &Rows,
+    query: &[f32; VECTOR_DIM],
+) -> PendingTier<'a> {
+    PendingTier::read(tails, &Pending { rows, order: &[] }, None, query).unwrap()
+}
+
 struct Fixture {
     identity: SpaceIdentity,
     view: Arc<DiskIvfView>,
@@ -119,11 +167,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_outside_vector(axis(0))
+    }
+
+    fn with_outside_vector(outside: [f32; VECTOR_DIM]) -> Self {
         let rotation = Rotation::from_seed(31);
-        let bits = CodeBits::new(1).unwrap();
+        let bits = bits();
         let encoder = RabitqEncoder::new(rotation, bits);
-        let mut query = [0.0; VECTOR_DIM];
-        query[0] = 1.0;
+        let query = axis(0);
 
         // The farther selected centroid gives the nearest rows nonzero ε₀ widths.
         // Rows against the query centroid have zero residual-query width.
@@ -162,8 +213,8 @@ impl Fixture {
             vector[lane] = (min_upper * lane as f32 / 8.0).sqrt();
             far.push(add(vector, 1));
         }
-        let outside_l1 = add(query, 2);
-        let outside_l0 = add(query, 2);
+        let outside_l1 = add(outside, 2);
+        let outside_l0 = add(outside, 2);
 
         let erased_domain = KeyDomain::Subject(SubjectId::from_bytes([7; 16]));
         let mut layout = vec![
@@ -293,11 +344,15 @@ impl Fixture {
     }
 
     fn plan(&self) -> Planned {
+        self.plan_at_depth(2, 2)
+    }
+
+    fn plan_at_depth(&self, depth: usize, k: usize) -> Planned {
         Planned::new(
             Arc::clone(&self.view),
             self.query,
-            NonZeroUsize::new(2).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(depth).unwrap(),
+            NonZeroUsize::new(k).unwrap(),
             SHARE,
             &self.budget,
         )
@@ -313,14 +368,39 @@ impl Fixture {
     }
 
     fn lists(&self, planned: Planned, keys: &Keys) -> ListsRead {
+        let tails = empty_tails(&self.view, &self.rows, &self.budget);
+        self.lists_with_pending(planned, keys, empty_tier(&tails, &self.rows, &self.query))
+    }
+
+    fn lists_with_pending(
+        &self,
+        planned: Planned,
+        keys: &Keys,
+        pending: PendingTier<'_>,
+    ) -> ListsRead {
         let pages = self.chunk_pages(&planned);
         let ListStep::ListsRead(lists) = planned
-            .read_lists(&pages, keys, &self.rows, &self.budget, timing())
+            .read_lists(&pages, pending, keys, &self.rows, &self.budget, timing())
             .unwrap()
         else {
             panic!("round one should finish within the share");
         };
         lists
+    }
+
+    fn add_pending_row(&mut self, vector: [f32; VECTOR_DIM]) -> MemoryId {
+        let slot = self.rows.vectors.len() as u64;
+        let (list, _) = self
+            .centroids
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                squared_distance(&vector, a).total_cmp(&squared_distance(&vector, b))
+            })
+            .unwrap();
+        let memory = MemoryId::pack(0x0102_0304, slot, 0x0506_0708);
+        self.rows.vectors.insert(memory, Row { vector, list });
+        memory
     }
 
     fn exact_top(
@@ -344,10 +424,7 @@ impl Fixture {
 
     fn tail_lower(&self, memory: MemoryId) -> f32 {
         let row = &self.rows.vectors[&memory];
-        let encoder = RabitqEncoder::new(
-            Rotation::from_seed(self.view.rotation_seed()),
-            CodeBits::new(1).unwrap(),
-        );
+        let encoder = RabitqEncoder::new(Rotation::from_seed(self.view.rotation_seed()), bits());
         let centroid = RotatedCentroid::new(encoder.rotation(), &self.centroids[row.list]).unwrap();
         let code = encoder.encode(&row.vector, &centroid).unwrap();
         let plaintext = chunk::encode(
@@ -406,20 +483,225 @@ fn rescore(
 }
 
 #[test]
+fn a_row_past_the_watermark_is_found_by_the_probe_through_its_tail_code() {
+    let mut fixture = Fixture::new();
+    let mut vector = fixture.query;
+    // The tail is closer than the fixture's nearest chunk, at 1 / VECTOR_DIM.
+    vector[1] = 0.5 / VECTOR_DIM as f32;
+    let expected = fixture.add_pending_row(vector);
+    let outside = fixture.add_pending_row(fixture.centroids[2]);
+    let order = [expected, outside];
+    let pending = Pending {
+        rows: &fixture.rows,
+        order: &order,
+    };
+    let tails = DiskIvfTails::rebuild(
+        &fixture.view,
+        &pending,
+        fixture.budget.as_ref(),
+        bound(order.len() as u64),
+        bits(),
+    )
+    .unwrap();
+    let tier = PendingTier::read(&tails, &pending, None, &fixture.query).unwrap();
+
+    let lists = fixture.lists_with_pending(fixture.plan_at_depth(1, 1), &Keys::default(), tier);
+    let admitted = lists.record_keys();
+    assert!(admitted.contains(&expected));
+    assert!(!admitted.contains(&outside));
+    assert!(lists
+        .row_reads()
+        .iter()
+        .any(|read| read.memory() == expected));
+    let (top, outcome) = rescore(lists, &admitted, &fixture.rows);
+    assert_eq!(top, [(expected, squared_distance(&fixture.query, &vector))]);
+    assert!(fixture.rows.opened.borrow().contains(&expected));
+    assert_eq!(outcome.tail_codes_scored(), 1);
+    assert_eq!(outcome.backlog_rows_scanned(), 0);
+    assert!(outcome.complete());
+}
+
+#[test]
+fn a_backlog_row_is_found_exactly_by_the_probe() {
+    let mut fixture = Fixture::new();
+    let shared = *fixture
+        .rows
+        .vectors
+        .iter()
+        .find(|(_, row)| row.list == 1)
+        .unwrap()
+        .0;
+    let mut vector = fixture.query;
+    vector[1] = 0.5 / VECTOR_DIM as f32;
+    fixture.rows.vectors.get_mut(&shared).unwrap().vector = vector;
+    let refused = fixture.add_pending_row(fixture.query);
+    let order = [shared, refused];
+    let pending = Pending {
+        rows: &fixture.rows,
+        order: &order,
+    };
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    let lists = || {
+        let tier =
+            PendingTier::read(&tails, &pending, bound(order.len() as u64), &fixture.query).unwrap();
+        fixture.lists_with_pending(fixture.plan_at_depth(1, 1), &Keys::default(), tier)
+    };
+
+    let wanted = lists();
+    let keys = wanted.record_keys();
+    assert!(keys.is_sorted_by(|left, right| left < right));
+    assert!(keys.contains(&shared));
+    assert!(keys.contains(&refused));
+    assert!(!wanted.row_reads().is_empty());
+    assert!(wanted
+        .row_reads()
+        .iter()
+        .all(|read| !order.contains(&read.memory())));
+    assert_eq!(fixture.rows.located.get(), wanted.row_reads().len());
+    let admitted: Vec<_> = keys.iter().copied().filter(|&key| key != refused).collect();
+    let (top, outcome) = rescore(wanted, &admitted, &fixture.rows);
+    assert_eq!(top, [(shared, squared_distance(&fixture.query, &vector))]);
+    assert_eq!(outcome.rows_opened(), 0);
+    assert_eq!(outcome.backlog_rows_scanned(), order.len());
+    assert!(outcome.complete());
+
+    let expired = RoundTiming::new(SHARE, Duration::ZERO, None);
+    let (top, outcome) = lists()
+        .read_rows(&[], &[], None, &fixture.rows, expired)
+        .unwrap()
+        .finish()
+        .into_parts();
+    assert!(matches!(
+        top, ProbeCandidates::EstimatedNeedsSnapshotCheck(rows) if rows == [(refused, 0.0)]
+    ));
+    assert!(!outcome.complete());
+}
+
+#[test]
+fn a_backlog_past_its_bound_answers_partial() {
+    let mut fixture = Fixture::new();
+    let mut vector = fixture.query;
+    vector[1] = 0.5 / VECTOR_DIM as f32;
+    let scanned = fixture.add_pending_row(vector);
+    let unscanned = fixture.add_pending_row(fixture.query);
+    let order = [scanned, unscanned];
+    let pending = Pending {
+        rows: &fixture.rows,
+        order: &order,
+    };
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    assert_eq!(tails.backlog_rows(&pending).unwrap(), order.len() as u64);
+    let tier = PendingTier::read(&tails, &pending, bound(1), &fixture.query).unwrap();
+    let lists = fixture.lists_with_pending(fixture.plan_at_depth(1, 1), &Keys::default(), tier);
+    let admitted = lists.record_keys();
+    assert!(admitted.contains(&scanned));
+    assert!(!admitted.contains(&unscanned));
+    let (top, outcome) = rescore(lists, &admitted, &fixture.rows);
+    assert_eq!(top, [(scanned, squared_distance(&fixture.query, &vector))]);
+    assert_eq!(outcome.backlog_rows_scanned(), 1);
+    let first = VectorPointer::new(1, 0, 0, SealedUnder::Space).unwrap();
+    assert_eq!(
+        outcome.backlog(),
+        BacklogOutcome::Partial {
+            after: EncodeWatermark::After(first.into()),
+            rows_left: std::num::NonZeroU64::MIN,
+        }
+    );
+    assert!(!outcome.complete());
+}
+
+#[test]
+fn the_probe_matches_brute_force_with_tails_and_backlog_present() {
+    // Exercise distinct rank orders and page sizes with deterministic generated vectors.
+    for seed in 0..32 {
+        let mut fixture = Fixture::with_outside_vector([-1.0; VECTOR_DIM]);
+        let jitter = random(seed);
+        // The residuals span the distances of the nearest chunk rows.
+        let order = std::array::from_fn::<_, 4, _>(|lane| {
+            let mut vector = fixture.query;
+            vector[lane + 1] = jitter[lane] * 4.0 / VECTOR_DIM as f32;
+            fixture.add_pending_row(vector)
+        });
+        let pending = Pending {
+            rows: &fixture.rows,
+            order: &order,
+        };
+        let half = (order.len() / 2) as u64;
+        let tails = DiskIvfTails::rebuild(
+            &fixture.view,
+            &pending,
+            fixture.budget.as_ref(),
+            bound(half),
+            bits(),
+        )
+        .unwrap();
+        let tier = PendingTier::read(&tails, &pending, bound(half), &fixture.query).unwrap();
+        let k = 1 + seed as usize % order.len();
+        let lists = fixture.lists_with_pending(
+            fixture.plan_at_depth(fixture.centroids.len(), k),
+            &Keys::default(),
+            tier,
+        );
+
+        // Admission rejects a far row. The oracle includes all admitted rows,
+        // including any the index dropped before the records read.
+        let refused = fixture
+            .rows
+            .vectors
+            .iter()
+            .find_map(|(&key, row)| (row.list == 2).then_some(key))
+            .unwrap();
+        let allowed = |&key: &MemoryId| key != refused;
+        let admitted: Vec<_> = lists
+            .record_keys()
+            .iter()
+            .copied()
+            .filter(allowed)
+            .collect();
+        let expected = fixture.exact_top(fixture.rows.vectors.keys().copied().filter(allowed), k);
+        let (top, outcome) = rescore(lists, &admitted, &fixture.rows);
+        assert_eq!(top, expected, "seed {seed}");
+        assert_eq!(outcome.lists_probed(), fixture.centroids.len());
+        assert_eq!(
+            outcome.codes_scored(),
+            fixture.rows.vectors.len() - order.len()
+        );
+        assert_eq!(outcome.tail_codes_scored(), half as usize);
+        assert_eq!(outcome.backlog_rows_scanned(), half as usize);
+        assert!(outcome.complete());
+    }
+}
+
+#[test]
 fn a_disk_probe_past_its_share_answers_semantic_partial() {
     fn send<T: Send>() {}
     send::<Planned>();
     send::<ListsRead>();
     send::<RowsRead>();
     send::<Done>();
+    send::<PendingTier<'_>>();
 
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    let order = [fixture.add_pending_row(fixture.query)];
     let keys = Keys::default();
     let expired = RoundTiming::new(SHARE + Duration::from_nanos(1), Duration::ZERO, None);
     let planned = fixture.plan();
     let pages = fixture.chunk_pages(&planned);
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    let pending = Pending {
+        rows: &fixture.rows,
+        order: &order,
+    };
+    let pending = PendingTier::read(&tails, &pending, bound(1), &fixture.query).unwrap();
     let ListStep::Done(done) = planned
-        .read_lists(&pages, &keys, &fixture.rows, &fixture.budget, expired)
+        .read_lists(
+            &pages,
+            pending,
+            &keys,
+            &fixture.rows,
+            &fixture.budget,
+            expired,
+        )
         .unwrap()
     else {
         panic!("an expired round must finish the probe");
@@ -429,6 +711,7 @@ fn a_disk_probe_past_its_share_answers_semantic_partial() {
     assert!(!outcome.complete());
     assert_eq!(outcome.lists_probed(), 0);
     assert_eq!(outcome.codes_scored(), 0);
+    assert_eq!(outcome.backlog_rows_scanned(), 1);
     assert_eq!(keys.opens.get(), 0);
     assert_eq!(fixture.rows.located.get(), 0);
 
@@ -514,6 +797,7 @@ fn a_wider_interval_later_in_epsilon_zero_order_can_still_improve_top_k() {
         SHARE,
         ProbeOutcome::default(),
         rerank.finish(),
+        Vec::new(),
         &fixture.rows,
     )
     .unwrap();
@@ -562,8 +846,10 @@ fn an_erased_chunk_is_counted_and_a_live_seal_refusal_is_typed() {
     let plan = fixture.plan();
     let pages = fixture.chunk_pages(&plan);
     let bad_chunk = plan.chunk_reads()[0].pointer();
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    let pending = empty_tier(&tails, &fixture.rows, &fixture.query);
     assert!(matches!(
-        plan.read_lists(&pages, &refused, &fixture.rows, &fixture.budget, timing()),
+        plan.read_lists(&pages, pending, &refused, &fixture.rows, &fixture.budget, timing()),
         Err(ProbeError::IndexCorrupt(IndexCorrupt {
             segment, offset, cause: CorruptCause::UnreadableUnderLiveKey,
         })) if segment == bad_chunk.segment() && offset == bad_chunk.offset()
@@ -635,10 +921,17 @@ fn records_are_read_by_key_rows_by_extent_and_only_admitted_rows_surface() {
 fn mismatched_batches_and_row_ids_are_refused() {
     let fixture = Fixture::new();
     let keys = Keys::default();
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    let pending = empty_tier(&tails, &fixture.rows, &fixture.query);
     assert!(matches!(
-        fixture
-            .plan()
-            .read_lists(&[], &keys, &fixture.rows, &fixture.budget, timing()),
+        fixture.plan().read_lists(
+            &[],
+            pending,
+            &keys,
+            &fixture.rows,
+            &fixture.budget,
+            timing()
+        ),
         Err(ProbeError::ChunkReadCount {
             expected: 3,
             actual: 0
@@ -686,6 +979,8 @@ fn a_probe_without_work_produces_no_cost_sample() {
         &Plaintext,
     )
     .unwrap();
+    let tails = empty_tails(&view, &fixture.rows, &fixture.budget);
+    let pending = empty_tier(&tails, &fixture.rows, &fixture.query);
     let planned = Planned::new(
         Arc::new(view),
         fixture.query,
@@ -697,7 +992,14 @@ fn a_probe_without_work_produces_no_cost_sample() {
     .unwrap();
     assert!(planned.chunk_reads().is_empty());
     let ListStep::ListsRead(lists) = planned
-        .read_lists(&[], &Keys::default(), &fixture.rows, &fixture.budget, short)
+        .read_lists(
+            &[],
+            pending,
+            &Keys::default(),
+            &fixture.rows,
+            &fixture.budget,
+            short,
+        )
         .unwrap()
     else {
         panic!("an empty view should produce empty row requests");

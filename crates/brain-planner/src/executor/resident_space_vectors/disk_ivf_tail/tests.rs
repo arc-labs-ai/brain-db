@@ -2,109 +2,15 @@ use std::cell::RefCell;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 
-use brain_core::{SpaceId, SubjectId};
-use brain_index::ivf::chunk::{self, ChunkRow, DecodedChunk};
-use brain_index::rabitq::DistanceBounds;
+use brain_core::SubjectId;
+use brain_index::rabitq::{DistanceBounds, RerankSet};
 use brain_metadata::tables::vector_pointer::SealedUnder;
-use brain_storage::frames::FRAME_NONCE_BYTES;
-use brain_storage::layout::SpacePaths;
-use brain_storage::namespace_catalog::NamespaceUuid;
-use brain_storage::vector_index::{ChunkSegmentWriter, IndexBinding, Manifest, ManifestDraft};
-use brain_storage::{GenerationFileIdentity, SpaceIdentity};
 use proptest::prelude::*;
 
-use super::super::disk_ivf::{
-    Calibration, ChunkEntry, ChunkLevel, ListRow, ManifestOpenRefused, ManifestOpener,
-    ManifestPayload,
-};
+use super::super::disk_ivf_fixture::{bits, bound, fixture_view};
 use super::*;
+
 use crate::executor::VectorBudget;
-
-struct Plaintext;
-
-impl ManifestOpener for Plaintext {
-    fn open(&self, manifest: &Manifest) -> Result<Vec<u8>, ManifestOpenRefused> {
-        Ok(manifest.sealed_payload().to_vec())
-    }
-}
-
-fn fixture_view(sequence: u64, placed: &[MemoryId]) -> (DiskIvfView, Option<DecodedChunk>) {
-    let identity = SpaceIdentity::new(
-        NamespaceUuid::allocate(),
-        SpaceId(uuid::Uuid::new_v4()),
-        uuid::Uuid::new_v4(),
-    )
-    .unwrap();
-    let binding = IndexBinding::new(identity, GenerationFileIdentity::mint(), [0; 16]);
-    let centroids = [[0.0; VECTOR_DIM], [1.0; VECTOR_DIM]];
-    let seed = 31;
-    let mut pointers = Vec::new();
-    let mut chunks = Vec::new();
-    let decoded = if placed.is_empty() {
-        None
-    } else {
-        let encoder = RabitqEncoder::new(Rotation::from_seed(seed), bits());
-        let center = RotatedCentroid::new(encoder.rotation(), &centroids[0]).unwrap();
-        let rows: Vec<_> = placed
-            .iter()
-            .map(|id| ChunkRow {
-                key: id.to_be_bytes(),
-                code: encoder.encode(&centroids[0], &center).unwrap(),
-            })
-            .collect();
-        let bytes = chunk::encode(bits(), &rows).unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let space = binding.identity().space();
-        let paths = SpacePaths::at(dir.path(), space);
-        paths.ensure_dirs().unwrap();
-        std::fs::create_dir_all(paths.memory_ivf_chunks()).unwrap();
-        let mut writer = ChunkSegmentWriter::create(&paths, space, sequence).unwrap();
-        let pointer = writer.append(&[0; FRAME_NONCE_BYTES], &bytes).unwrap();
-        writer.sync().unwrap();
-        pointers.push(pointer);
-        chunks.push(
-            ChunkEntry::new(
-                KeyDomain::Space,
-                ChunkLevel::L1 { list: 0 },
-                placed.len() as u32,
-            )
-            .unwrap(),
-        );
-
-        let segment = std::fs::read(paths.memory_ivf_chunk_segment(writer.sequence())).unwrap();
-        let framed = &segment[pointer.offset() as usize..pointer.end().unwrap() as usize];
-        Some(
-            DecodedChunk::from_plaintext(pointer.accept(framed).unwrap().sealed().to_vec())
-                .unwrap(),
-        )
-    };
-    let payload = ManifestPayload::Base {
-        erasure_epoch: 0,
-        rotation_seed: seed,
-        lists: vec![
-            ListRow::new(centroids[0], 0.0, placed.len() as u64, 0).unwrap(),
-            ListRow::new(centroids[1], 0.0, 0, 0).unwrap(),
-        ],
-        calibration: Calibration::default(),
-        chunks,
-    };
-    let manifest = ManifestDraft::base(sequence, binding, pointers)
-        .unwrap()
-        .finish(&[0; FRAME_NONCE_BYTES], &payload.encode().unwrap())
-        .unwrap();
-    let view = DiskIvfView::load(
-        vec![(sequence, manifest.as_bytes().to_vec())],
-        &binding,
-        &Plaintext,
-    )
-    .unwrap();
-    (view, decoded)
-}
-
-fn bits() -> CodeBits {
-    CodeBits::new(1).unwrap()
-}
 
 fn row(memory_slot: u64, position: (u64, u64, u16), domain: KeyDomain) -> PendingVectorRow {
     let (segment, offset, index) = position;
@@ -118,15 +24,6 @@ fn row(memory_slot: u64, position: (u64, u64, u16), domain: KeyDomain) -> Pendin
         VectorPointer::new(segment, offset, index, seal)
             .unwrap()
             .into(),
-    )
-}
-
-fn bound(rows: u64) -> Option<BacklogBound> {
-    let exact_row = Duration::from_nanos(1);
-    BacklogBound::from_costs(
-        Duration::from_nanos(rows) + exact_row,
-        Some(exact_row),
-        Some(exact_row),
     )
 }
 
@@ -227,7 +124,11 @@ fn a_row_committed_after_the_last_checkpoint_is_found_by_the_next_recall() {
     for (key, code) in chunk.unwrap().codes() {
         rerank.push(list.score(&code), MemoryId::from_be_bytes(*key));
     }
-    tails.score(&view, &rotation, &query, &mut rerank).unwrap();
+    tails
+        .score(&view, &rotation, &query, &[0, 1], |bounds, key| {
+            rerank.push(bounds, key);
+        })
+        .unwrap();
     let (backlog, outcome) = tails
         .scan_backlog(&snapshot, bound(1), &query_vector)
         .unwrap()
@@ -499,7 +400,11 @@ fn erasing_a_domain_drops_its_tail_codes_and_releases_its_bytes() {
     let rotation = Rotation::from_seed(view.rotation_seed());
     let query = RabitqQuery::new(&[0.0; VECTOR_DIM], &rotation).unwrap();
     let mut rerank = RerankSet::new(NonZeroUsize::new(snapshot.rows.len()).unwrap());
-    tails.score(&view, &rotation, &query, &mut rerank).unwrap();
+    tails
+        .score(&view, &rotation, &query, &[0, 1], |bounds, key| {
+            rerank.push(bounds, key);
+        })
+        .unwrap();
     assert_eq!(
         rerank
             .finish()

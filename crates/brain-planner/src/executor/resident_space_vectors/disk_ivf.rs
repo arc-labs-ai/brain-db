@@ -191,7 +191,7 @@ impl DiskIvfView {
         self.resident_bytes
     }
 
-    fn plan_access(&self, target: RecallTarget) -> IvfAccess {
+    fn plan_access(&self, target: RecallTarget, backlog_rows: u64) -> IvfAccess {
         let Some(lists) = NonZeroU64::new(self.lists()) else {
             return IvfAccess::Unavailable;
         };
@@ -207,8 +207,7 @@ impl DiskIvfView {
             self.l0_cost.seals,
             self.l0_codes,
             depth,
-            // Backlog is charged once the recall snapshot supplies the encode watermark.
-            0,
+            backlog_rows,
             None,
             None,
         )
@@ -689,9 +688,10 @@ impl DiskIvf {
     }
 
     /// The planning offer from one residency snapshot. The view stays pinned while its
-    /// calibration determines the depth for this target.
+    /// calibration determines the depth for this target. The backlog count covers
+    /// the pending suffix after this view's tail watermark on the planning snapshot.
     #[must_use]
-    pub fn plan_access(&self, target: RecallTarget) -> IvfAccess {
+    pub fn plan_access(&self, target: RecallTarget, backlog_rows: u64) -> IvfAccess {
         let view = match &self.slot.lock().state {
             State::Ready { view } => Arc::clone(view),
             State::OverBudget { .. } => return IvfAccess::OverBudget,
@@ -699,7 +699,7 @@ impl DiskIvf {
                 return IvfAccess::Unavailable;
             }
         };
-        view.plan_access(target)
+        view.plan_access(target, backlog_rows)
     }
 
     pub fn evict_if_idle(&self) -> bool {
@@ -828,7 +828,9 @@ mod chunk_open {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use brain_core::{SpaceId, SubjectId};
     use brain_index::{ivf::chunk, rabitq::CodeBits};
@@ -838,8 +840,12 @@ mod tests {
     use brain_storage::namespace_catalog::NamespaceUuid;
     use brain_storage::vector_index::{ChunkSegmentWriter, ManifestDraft};
     use brain_storage::{GenerationFileIdentity, SpaceIdentity};
+    use proptest::prelude::*;
 
     use super::*;
+    use crate::query::{
+        AnnState, IvfCosts, VectorAccess, VectorAccessStats, VectorCosts, VectorPath,
+    };
 
     struct Plaintext;
 
@@ -1026,14 +1032,14 @@ mod tests {
         let decoded = view(1);
         let bytes = decoded.resident_bytes();
         disk.published(1);
-        assert_eq!(disk.plan_access(target), IvfAccess::Unavailable);
+        assert_eq!(disk.plan_access(target, 0), IvfAccess::Unavailable);
         let insufficient = FixedBudget::new(bytes - 1);
         assert_eq!(
             load(&disk, decoded, &insufficient),
             DiskIvfState::OverBudget { bytes }
         );
         assert_eq!(disk.state(), DiskIvfState::OverBudget { bytes });
-        assert_eq!(disk.plan_access(target), IvfAccess::OverBudget);
+        assert_eq!(disk.plan_access(target, 0), IvfAccess::OverBudget);
         assert!(disk.pin().is_none());
         assert_eq!(insufficient.used(), 0);
 
@@ -1048,7 +1054,7 @@ mod tests {
             }
         );
         assert_eq!(sufficient.used(), bytes);
-        assert_eq!(disk.plan_access(target), IvfAccess::Unavailable);
+        assert_eq!(disk.plan_access(target, 0), IvfAccess::Unavailable);
     }
 
     #[test]
@@ -1237,9 +1243,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            disk.plan_access(RecallTarget::new(1.0).unwrap()),
+            disk.plan_access(RecallTarget::new(1.0).unwrap(), 0),
             IvfAccess::Ready(ready)
         );
+    }
+
+    proptest! {
+        #[test]
+        fn the_ivf_estimate_grows_with_the_backlog(backlog_rows in any::<u32>()) {
+            let binding = binding();
+            let sequence = 1;
+            let manifest = read(
+                ManifestDraft::base(sequence, binding, Vec::new()).unwrap(),
+                ManifestPayload::Base {
+                    erasure_epoch: 1,
+                    rotation_seed: 31,
+                    lists: vec![list(4, 1)],
+                    calibration: Calibration::new(vec![(1, 1.0)].into()).unwrap(),
+                    chunks: Vec::new(),
+                },
+            );
+            let view = DiskIvfView::load(vec![manifest], &binding, &Plaintext).unwrap();
+            let disk = DiskIvf::new();
+            disk.published(sequence);
+            let budget = FixedBudget::new(view.resident_bytes());
+            load(&disk, view, &budget);
+
+            let target = RecallTarget::new(1.0).unwrap();
+            let exact_row = Duration::from_nanos(7);
+            let hop = exact_row;
+            let costs = VectorCosts::new(Some(exact_row), None, None)
+                .with_ivf(IvfCosts::new(Some(hop), None, None, None, None, None, None));
+            // The corpus and time budget keep the one-list probe cheaper than exact
+            // and affordable for every generated backlog.
+            let rows = u64::from(u32::MAX) + 4;
+            let time_left = 2 * exact_row * u32::MAX + Duration::from_secs(1);
+            let stats = VectorAccessStats::new(AnnState::Absent, costs, time_left, NonZeroUsize::MIN);
+            let plan = |count| {
+                let stats = stats.with_ivf(disk.plan_access(target, count));
+                VectorAccess::plan(rows, &stats, NonZeroUsize::MIN)
+            };
+            let baseline = plan(0);
+            let with_backlog = plan(u64::from(backlog_rows));
+            let ivf = VectorPath::Ivf { lists: NonZeroUsize::MIN };
+            prop_assert_eq!(baseline.path(), ivf);
+            prop_assert_eq!(with_backlog.path(), ivf);
+            prop_assert_eq!(
+                with_backlog.estimate().unwrap() - baseline.estimate().unwrap(),
+                exact_row * backlog_rows
+            );
+        }
     }
 
     #[test]

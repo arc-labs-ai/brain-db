@@ -46,6 +46,8 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod disk_ivf;
+#[cfg(test)]
+pub mod disk_ivf_fixture;
 mod disk_ivf_pending;
 mod disk_ivf_tail;
 mod hype;
@@ -77,7 +79,8 @@ pub use disk_ivf_pending::{SnapshotPendingError, SnapshotPendingRows};
 )]
 pub use disk_ivf_tail::{
     BacklogBound, BacklogCandidate, BacklogOutcome, BacklogScan, DiskIvfTails, EncodeWatermark,
-    L0Cap, PendingBatch, PendingRows, PendingVectorRow, PointerPosition, TailError, TailScoreError,
+    L0Cap, PendingBatch, PendingRows, PendingTier, PendingVectorRow, PointerPosition, TailError,
+    TailScoreError,
 };
 
 use recall_costs::SpaceRecallCosts;

@@ -1,13 +1,5 @@
 //! The pending IVF port over one generation's records and frame snapshot.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the disk IVF driver and encode job will use the pending rows adapter"
-    )
-)]
-
 use std::cell::RefCell;
 
 use brain_core::{MemoryId, VECTOR_DIM};
@@ -150,9 +142,16 @@ impl PendingRows for SnapshotPendingRows<'_, '_, '_> {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::*;
-    use crate::executor::resident_space_vectors::fixture::{axis, id, Generation, Memory, ALICE};
+    use std::num::NonZeroUsize;
+
+    use brain_index::rabitq::{RabitqQuery, RerankSet, Rotation};
     use brain_metadata::tables::memory_ivf_list::{commit_placements, PlacementCommit};
+
+    use super::*;
+    use crate::executor::resident_space_vectors::disk_ivf_fixture::{bits, bound, fixture_view};
+    use crate::executor::resident_space_vectors::fixture::{axis, id, Generation, Memory, ALICE};
+    use crate::executor::resident_space_vectors::DiskIvfTails;
+    use crate::executor::VectorBudget;
 
     #[test]
     fn the_snapshot_adapter_lists_pending_rows_with_their_key_domains_and_reads_their_vectors() {
@@ -204,6 +203,65 @@ mod tests {
                 [axis(0), axis(1), axis(3)]
             );
             assert_eq!(snapshot.memory_frames.decodes(), 2);
+        });
+    }
+
+    #[test]
+    fn a_tail_rebuild_over_the_snapshot_adapter_encodes_exactly_the_unplaced_rows() {
+        let generation = Generation::new(1);
+        let placed = Memory::new(1, axis(0));
+        let first_tail = Memory {
+            subject: Some(ALICE),
+            ..Memory::new(4, axis(1))
+        };
+        let last_tail = Memory::new(3, axis(2));
+        let backlog = Memory::new(2, axis(3));
+        generation.add(&[placed]);
+        generation.add(&[first_tail]);
+        generation.add(&[last_tail, backlog]);
+
+        let sequence = 1;
+        let wtxn = generation.db.write_txn().unwrap();
+        let mut commit = PlacementCommit::new(sequence);
+        commit.place(id(placed.slot), 0);
+        commit_placements(&wtxn, &commit).unwrap();
+        wtxn.commit().unwrap();
+
+        let (view, _) = fixture_view(sequence, &[id(placed.slot)]);
+        // Two full vectors leave room for the two tail codes and their per-entry metadata.
+        let budget = VectorBudget::new((2 * size_of::<[f32; VECTOR_DIM]>()) as u64);
+        generation.snapshot(|snapshot| {
+            let last_pointer = memory_vector_pointer_get(snapshot.txn, id(last_tail.slot))
+                .unwrap()
+                .unwrap();
+            let pending = snapshot.pending_rows();
+            let tails =
+                DiskIvfTails::rebuild(&view, &pending, budget.as_ref(), bound(2), bits()).unwrap();
+            assert_eq!(tails.len(), 2);
+            assert_eq!(
+                tails.watermark(),
+                EncodeWatermark::After(last_pointer.into())
+            );
+            assert_eq!(tails.backlog_rows(&pending).unwrap(), 1);
+
+            let rotation = Rotation::from_seed(view.rotation_seed());
+            let query = RabitqQuery::new(&axis(1), &rotation).unwrap();
+            let mut rerank = RerankSet::new(NonZeroUsize::new(tails.len()).unwrap());
+            assert_eq!(
+                tails
+                    .score(&view, &rotation, &query, &[0, 1], |bounds, memory| {
+                        rerank.push(bounds, memory);
+                    })
+                    .unwrap(),
+                tails.len()
+            );
+            let mut keys: Vec<_> = rerank
+                .finish()
+                .into_iter()
+                .map(|(memory, _)| memory)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, [id(last_tail.slot), id(first_tail.slot)]);
         });
     }
 }
