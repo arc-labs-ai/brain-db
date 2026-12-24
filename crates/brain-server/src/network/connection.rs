@@ -144,6 +144,13 @@ impl ShutdownTrigger {
 /// than registering an unbounded number of them.
 pub const MAX_CONCURRENT_SUBSCRIPTIONS: u32 = 1024;
 
+/// How long a peer may stall a frame in flight before the connection closes:
+/// the wire spec's mid-frame read timeout (`spec/04_wire_protocol/06_streaming.md`
+/// §8). A peer that stops reading a frame the server is writing is held to the
+/// same window as one that stops sending a frame the server is reading, so the
+/// write timeout is this window too.
+pub const PEER_STALL_WINDOW: Duration = Duration::from_secs(30);
+
 /// Per-listener tuning knobs.
 #[derive(Clone, Debug)]
 pub struct ConnectionLimits {
@@ -161,7 +168,8 @@ pub struct ConnectionLimits {
     pub read_timeout: Duration,
     /// Maximum time without write progress to the peer. On expiry the connection
     /// closes and its open transactions are swept. Also bounds the shutdown
-    /// flush. Defaults to 30 s.
+    /// flush. Defaults to [`PEER_STALL_WINDOW`], the window a stalled sender
+    /// gets.
     pub write_timeout: Duration,
     /// Budget for TLS negotiation and protocol authentication. Defaults to 30 s.
     pub auth_timeout: Duration,
@@ -214,8 +222,8 @@ impl ConnectionLimits {
     pub fn for_bounds(bounds: &brain_core::bounds::MachineBounds) -> Self {
         Self {
             max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
-            read_timeout: Duration::from_secs(30),
-            write_timeout: Duration::from_secs(30),
+            read_timeout: PEER_STALL_WINDOW,
+            write_timeout: PEER_STALL_WINDOW,
             auth_timeout: Duration::from_secs(30),
             shutdown_drain: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(300),
@@ -2109,6 +2117,19 @@ mod tests {
             small.max_concurrent_requests as usize,
             small_bounds.max_dispatched_requests
         );
+    }
+
+    /// A peer that stops reading a frame is held to the window a peer that
+    /// stops sending one gets: both timeouts are the spec's mid-frame stall
+    /// window, whatever the machine's bounds.
+    #[test]
+    fn a_stalled_receiver_gets_the_window_a_stalled_sender_gets() {
+        for fds in [0, 1024, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            assert_eq!(limits.read_timeout, PEER_STALL_WINDOW);
+            assert_eq!(limits.write_timeout, limits.read_timeout);
+        }
+        assert_eq!(PEER_STALL_WINDOW, Duration::from_secs(30));
     }
 
     fn limits_at_descriptor_limit(fds: usize) -> ConnectionLimits {

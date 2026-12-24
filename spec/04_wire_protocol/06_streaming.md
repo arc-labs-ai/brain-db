@@ -257,10 +257,11 @@ A stream is closed when EOS has been observed. After closure, the stream_id may 
 
 ## 8. Stream timeouts
 
-**There is no per-stream timeout.** Three bounds exist and none of them is one:
+**There is no per-stream timeout.** Four bounds exist and none of them is one:
 
 - **Per-operation budget** — for operations that carry one (`PLAN`, `REASON`, the query-introspection ops), the request's own budget governs, and exhausting it is an answer rather than a timeout on the stream.
 - **Mid-frame read timeout (30 s)** — once the first byte of a frame has arrived, the rest of that frame must follow within 30 s or the whole **connection** closes. It bounds a stalled sender, not a slow operation.
+- **Write stall timeout (30 s, the mid-frame read timeout)** — a server write that makes no progress for that window, because the peer stopped reading, closes the whole **connection**. A stalled receiver is held to the window a stalled sender gets.
 - **Connection idle timeout (300 s)** — with no frames in either direction, the server sends `SERVER_PING` and closes the **connection** if no `CLIENT_PONG` arrives within 30 s.
 
 A stream that makes no progress is therefore held open until its operation finishes, the client cancels it, or the connection closes. A client that wants a deadline imposes its own and cancels the stream when it expires.
