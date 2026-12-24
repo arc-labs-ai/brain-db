@@ -37,6 +37,7 @@ unicode-normalization = { workspace = true }
 [dev-dependencies]
 brain-crypto = { path = "../brain-crypto" }
 tempfile.workspace = true
+proptest.workspace = true
 criterion.workspace = true
 
 [[bench]]

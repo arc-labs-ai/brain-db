@@ -478,6 +478,7 @@ dependencies = [
  "flume",
  "hnsw_rs",
  "parking_lot",
+ "proptest",
  "regex",
  "rust-stemmers",
  "serde",

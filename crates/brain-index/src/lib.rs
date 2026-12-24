@@ -27,7 +27,6 @@
 #![forbid(unsafe_code)]
 
 pub mod adjacency;
-pub mod codes;
 pub mod entity_hnsw;
 pub mod flat;
 pub mod graph_frontier;
@@ -38,7 +37,9 @@ pub mod idmap;
 mod lexical_cipher;
 pub mod params;
 pub mod persistence;
+pub mod rabitq;
 pub mod rebuild;
+mod seeded;
 pub mod semantic_retriever;
 pub mod shared;
 pub mod space_vector_source;
@@ -71,6 +72,10 @@ pub use params::{IndexParams, IndexParamsError, MAX_LAYER, VECTOR_DIM};
 pub use persistence::{
     load_derived_snapshot, save_derived_snapshot, DerivedBody, LoadedDerived, ParamsFingerprint,
     ParsedDerivedBody, SnapshotError, SourceDigest,
+};
+pub use rabitq::{
+    rerank_candidates, CodeBits, DistanceBounds, RabitqCode, RabitqEncoder, RabitqError,
+    RabitqQuery, Rotation,
 };
 pub use rebuild::RebuildReport;
 pub use semantic_retriever::{
