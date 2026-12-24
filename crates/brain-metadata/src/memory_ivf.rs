@@ -408,6 +408,61 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_ahead_of_the_recovered_records_places_only_rows_the_records_hold() {
+        let fixture = Fixture::new();
+        let durable = fixture.memories_with_vectors(1..=2);
+        // The records store as a crash recovers it: copied while open, before
+        // any later write reached its durable root.
+        let recovered_path = fixture._dir.path().join("recovered.redb");
+        std::fs::copy(fixture._dir.path().join("metadata.redb"), &recovered_path).unwrap();
+        let newer = fixture.memories_with_vectors(3..=3)[0];
+
+        // Chunks and manifests are synced before their membership commits, so
+        // a crash can leave them describing rows the recovered records lack.
+        let mut store = fixture.open_store();
+        fixture.publish_base(&mut store, durable[0], 10);
+        let added = write_chunk(&mut store, &[(durable[1], 20), (newer, 20)]);
+        let delta =
+            finish(ManifestDraft::delta(2, 1, fixture.binding, vec![added], vec![]).unwrap());
+        store.publish(delta).unwrap();
+        drop(store);
+
+        let recovered = MetadataDb::open(&recovered_path).unwrap();
+        let store = fixture.open_store();
+        assert_eq!(
+            reconcile_at_load(&store, &recovered, |_, sealed| {
+                Ok::<_, Infallible>(decode_chunk(sealed))
+            })
+            .unwrap(),
+            Reconciled::Applied {
+                from: 0,
+                to: 2,
+                chunks_read: 2,
+                placed: 2,
+                skipped_without_vector: 1,
+            }
+        );
+        let rtxn = recovered.read_txn().unwrap();
+        assert_eq!(applied(&rtxn).unwrap(), 2);
+        for (memory, list) in [(durable[0], 10), (durable[1], 20)] {
+            assert_eq!(placement(&rtxn, memory).unwrap().unwrap().list(), list);
+        }
+        assert_eq!(
+            placement(&rtxn, newer).unwrap(),
+            None,
+            "no placement describes a row newer than the recovered records"
+        );
+        drop(rtxn);
+        assert_eq!(
+            reconcile_at_load::<Infallible>(&store, &recovered, |_, _| {
+                panic!("a reconciled view must not read chunks again")
+            })
+            .unwrap(),
+            Reconciled::UpToDate
+        );
+    }
+
+    #[test]
     fn reconciliation_replays_surviving_chunks_from_an_unapplied_base_in_manifest_order() {
         let fixture = Fixture::new();
         let memories = fixture.memories_with_vectors(1..=2);

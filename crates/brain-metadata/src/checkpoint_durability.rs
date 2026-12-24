@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use brain_storage::block_image::CaptureCell;
+
+use crate::capture_fence::CaptureFence;
 use parking_lot::Mutex;
 use redb::backends::FileBackend;
 use redb::{
@@ -39,6 +41,7 @@ pub struct CheckpointDurability {
     stores: Mutex<Vec<Arc<RegisteredStore>>>,
     close_fault: OnceLock<CheckpointDurabilityError>,
     captures: Mutex<HashMap<FileIdentity, Weak<CaptureCell>>>,
+    fence: Arc<CaptureFence>,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -264,6 +267,13 @@ impl CheckpointDurability {
         result.map_err(io_error)
     }
 
+    /// The fence a backup holds while it copies this shard's files, and
+    /// every removal of a durable file takes a permit from.
+    #[must_use]
+    pub fn capture_fence(&self) -> &Arc<CaptureFence> {
+        &self.fence
+    }
+
     fn check_close_fault(&self) -> Result<(), CheckpointDurabilityError> {
         self.close_fault.get().cloned().map_or(Ok(()), Err)
     }
@@ -302,6 +312,11 @@ fn store_error(path: &Path, cause: redb::Error) -> CheckpointDurabilityError {
     }
 }
 
+/// A position in one store's commit order. Every commit made before the mark
+/// was sampled is durable once the store is durable through it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DurabilityMark(u64);
+
 /// All store owners, including retained reads, keep this close obligation alive.
 pub struct DeferredStore {
     db: Arc<Database>,
@@ -332,6 +347,19 @@ impl DeferredStore {
             registered,
             checkpoint: checkpoint.clone(),
         })
+    }
+
+    /// This store's position in its commit order: every write transaction
+    /// begun so far.
+    #[must_use]
+    pub fn durability_mark(&self) -> DurabilityMark {
+        DurabilityMark(self.registered.deferred_begins.load(Ordering::Acquire))
+    }
+
+    /// Whether every write transaction begun before `mark` survives a crash.
+    #[must_use]
+    pub fn is_durable_through(&self, mark: DurabilityMark) -> bool {
+        self.registered.durable_through.load(Ordering::Acquire) >= mark.0
     }
 
     #[cfg(test)]

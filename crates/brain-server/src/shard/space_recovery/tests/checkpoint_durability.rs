@@ -1224,3 +1224,96 @@ fn a_read_never_sees_a_write_before_its_log_record_is_durable() {
         .join()
         .unwrap();
 }
+
+/// Every memory in `live` has a pointer whose frame opens from the segments
+/// `image` holds, as a restart on that image reads it.
+fn assert_live_vectors_read_from_present_segments(image: &Fixture, live: &[MemoryId]) {
+    let inspection = copied_fixture(image);
+    let (pin, _, _) =
+        select_fixture_generation(inspection.root.path(), inspection.namespace, DIRTY_TARGET);
+    drop(pin.open_for_replay(CACHE).unwrap());
+    with_target(&inspection, |_, db, pin, keys| {
+        let read = db.read_txn().unwrap();
+        let table = read.open_table(MEMORIES_TABLE).unwrap();
+        for &memory in live {
+            let row = table.get(memory.to_be_bytes()).unwrap().unwrap().value();
+            let vector = brain_metadata::memory_frames::read_generation_memory_frame(
+                pin.generation(),
+                &read,
+                inspection.namespace,
+                &row,
+                keys,
+            )
+            .unwrap_or_else(|error| {
+                panic!("memory {memory:?} names a segment the image lacks: {error}")
+            });
+            assert_eq!(vector, Some([0.25; brain_core::VECTOR_DIM]));
+        }
+    });
+}
+
+#[test]
+fn frame_reclaim_keeps_every_segment_the_durable_records_name_and_removes_orphans_once_persisted() {
+    use brain_metadata::frames::reclaim_memory_frames;
+    use brain_storage::frames::segment::read_tip;
+
+    let fixture = Fixture::new();
+    let template = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+    let identity = template.identity();
+    let stores = stores_of(&fixture);
+    let checkpoint = stores.shared().checkpoint_durability().clone();
+    let (pin, placement, keys) =
+        select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+    let (db, pin) = pin
+        .with_checkpoint_durability(checkpoint.clone())
+        .open_clean_pinned(CACHE)
+        .unwrap();
+    let memories: Vec<_> = (0..4).map(|index| memory(&fixture, index)).collect();
+    for (index, &id) in (0_u8..).zip(&memories) {
+        let payload = fixture.encode_payload(
+            identity,
+            &keys,
+            identity.space(),
+            id,
+            request(index),
+            &format!("orchard {index}"),
+            false,
+            [0.25; brain_core::VECTOR_DIM],
+        );
+        pin.commit_encode_indexed(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(u64::from(index) + 1),
+            &payload,
+            &keys,
+        )
+        .unwrap();
+    }
+    // The first memory's frame loses its pointer: an orphan among live frames.
+    let write = db.write_txn().unwrap();
+    brain_metadata::memory_vector_pointer_remove(&write, memories[0]).unwrap();
+    write.commit().unwrap();
+    checkpoint.persist().unwrap();
+    let live = &memories[1..];
+
+    let frames = pin.generation().frame_paths().unwrap();
+    let scope = RowScope::new(fixture.namespace, identity.space());
+    let superseded = frames.vector_segment(read_tip(&frames).unwrap().sequence);
+    let rewrite = reclaim_memory_frames(&db, scope, &frames, &keys).unwrap();
+    assert!(rewrite.frames_rewritten > 0, "{rewrite:?}");
+
+    // The moved pointers are not durable yet: a crash recovers pointers into
+    // the superseded segment, so it stays.
+    let pending = reclaim_memory_frames(&db, scope, &frames, &keys).unwrap();
+    assert!(pending.segments_retired.is_empty(), "{pending:?}");
+    assert!(superseded.is_file());
+    assert_live_vectors_read_from_present_segments(&fixture, live);
+
+    checkpoint.persist().unwrap();
+    let retired = reclaim_memory_frames(&db, scope, &frames, &keys).unwrap();
+    assert_eq!(retired.segments_retired.len(), 1, "{retired:?}");
+    assert!(!superseded.exists());
+    assert_live_vectors_read_from_present_segments(&fixture, live);
+    drop((db, pin));
+}

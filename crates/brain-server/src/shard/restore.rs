@@ -10,7 +10,8 @@ use std::io;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
-use brain_metadata::{PlacementState, SpacePlacements};
+use brain_metadata::{PlacementState, RowScope, SpacePlacements};
+use brain_storage::layout::SpacePaths;
 use brain_storage::layout::{
     ARENA_FILE, METADATA_DB_FILE, NAMESPACE_CATALOG_FILE, NS_DIR, SHARD_UUID_FILE, SNAPSHOTS_DIR,
     SPACE_STAGING_DIR, SPACE_VECTORS_DIR, WAL_DIR, WAL_SEGMENT_EXTENSION,
@@ -161,6 +162,23 @@ pub fn require_complete(
         placements
             .initialize()
             .map_err(|e| integrity(relative, e))?;
+        let namespace_id = brain_core::NamespaceId::from(entry.id);
+        {
+            use redb::ReadableDatabase;
+            let read = db.begin_read().map_err(|e| integrity(relative, e))?;
+            for space in
+                namespace_spaces(&read, namespace_id).map_err(|e| integrity(relative, e))?
+            {
+                require_segments(
+                    &root,
+                    manifest_files,
+                    relative,
+                    &read,
+                    RowScope::new(namespace_id, space),
+                    &namespace.space(space),
+                )?;
+            }
+        }
         let mut after = None;
         loop {
             let (page, next) = placements
@@ -175,6 +193,15 @@ pub fn require_complete(
                     for required in [generation.publication_record(), generation.records()] {
                         require_file(manifest_files, relative_name(&root, &required)?)?;
                     }
+                    let records = generation.records();
+                    let store = relative_name(&root, &records)?;
+                    let frames = SpacePaths {
+                        root: generation.root().to_path_buf(),
+                    };
+                    let scope = RowScope::new(namespace_id, placement.intent().identity().space());
+                    with_store_image(&root, &records, store, |read| {
+                        require_segments(&root, manifest_files, store, read, scope, &frames)
+                    })?;
                 }
             }
             let Some(next) = next else { break };
@@ -182,6 +209,77 @@ pub fn require_complete(
         }
     }
     Ok(())
+}
+
+/// The spaces a namespace control store records.
+fn namespace_spaces(
+    read: &redb::ReadTransaction,
+    namespace: brain_core::NamespaceId,
+) -> Result<Vec<brain_core::SpaceId>, redb::Error> {
+    use brain_metadata::tables::space::{space_range_bounds, SPACES_TABLE};
+    use redb::ReadableTable;
+
+    let table = match read.open_table(SPACES_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let (first, last) = space_range_bounds(namespace.raw());
+    let spaces = table
+        .range(first..=last)?
+        .map(|row| {
+            let key = row?.0.value();
+            let mut space = [0; 16];
+            space.copy_from_slice(&key[4..]);
+            Ok(brain_core::SpaceId::from(space))
+        })
+        .collect();
+    spaces
+}
+
+/// Every vector segment a pointer in the captured store names is in the
+/// bundle, so no restored row points at bytes the backup left behind.
+fn require_segments(
+    root: &Path,
+    manifest_files: &BTreeSet<String>,
+    store: &str,
+    read: &redb::ReadTransaction,
+    scope: RowScope,
+    frames: &SpacePaths,
+) -> Result<(), RestoreError> {
+    let segments = brain_metadata::frames::referenced_segments(read, scope)
+        .map_err(|e| integrity(store, e))?;
+    for segment in segments {
+        let path = frames.vector_segment(segment);
+        require_file(manifest_files, relative_name(root, &path)?)?;
+    }
+    Ok(())
+}
+
+/// Read a captured store. An image that needs redb repair is repaired in a
+/// private copy beside the bundle, never in place.
+fn with_store_image<T>(
+    root: &Path,
+    image: &Path,
+    name: &str,
+    read: impl FnOnce(&redb::ReadTransaction) -> Result<T, RestoreError>,
+) -> Result<T, RestoreError> {
+    use redb::ReadableDatabase;
+
+    match redb::ReadOnlyDatabase::open(image) {
+        Ok(db) => read(&db.begin_read().map_err(|e| integrity(name, e))?),
+        Err(redb::DatabaseError::RepairAborted) => {
+            let parent = root
+                .parent()
+                .ok_or_else(|| integrity(name, "bundle has no parent"))?;
+            let temporary = tempfile::tempdir_in(parent).map_err(|e| integrity(name, e))?;
+            let copy = temporary.path().join(METADATA_DB_FILE);
+            brain_storage::reflink_or_copy(image, &copy).map_err(|e| integrity(name, e))?;
+            let db = redb::Database::open(copy).map_err(|e| integrity(name, e))?;
+            read(&db.begin_read().map_err(|e| integrity(name, e))?)
+        }
+        Err(error) => Err(integrity(name, error)),
+    }
 }
 
 fn relative_name<'p>(root: &Path, path: &'p Path) -> Result<&'p str, RestoreError> {

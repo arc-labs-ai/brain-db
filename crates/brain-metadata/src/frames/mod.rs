@@ -2,4 +2,6 @@
 
 pub mod reclaim;
 
-pub use reclaim::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimReport};
+pub use reclaim::{
+    reclaim_memory_frames, referenced_segments, FrameRefusal, ReclaimError, ReclaimReport,
+};

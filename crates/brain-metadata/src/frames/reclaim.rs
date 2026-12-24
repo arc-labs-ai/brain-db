@@ -34,8 +34,8 @@ use crate::tables::vector_pointer::{
     arm_watch, read_watch, PlacementReader, ReclaimWatch, ReclaimWatchState,
 };
 use crate::{
-    memory_vector_pointer_get, memory_vector_pointer_put, FrameCrypto, MetadataDb, RowScope,
-    SealedUnder, VectorPointer, VectorPointerOpError,
+    memory_vector_pointer_get, memory_vector_pointer_put, DurabilityMark, FrameCrypto, MetadataDb,
+    RowScope, SealedUnder, VectorPointer, VectorPointerOpError,
 };
 
 const MEMORY_CLASS: &str = "memory_embedding";
@@ -101,6 +101,69 @@ struct LiveRef {
     owner: RowOwner,
     pointer: VectorPointer,
     subject: Option<SubjectId>,
+}
+
+/// Every vector segment a committed pointer in `scope` names in this
+/// snapshot: memory, entity and statement vectors. A store that never
+/// created one of the pointer tables names no segment through it.
+/// Costs one ordered seek per named segment.
+///
+/// # Errors
+/// A redb failure or an invalid stored pointer.
+pub fn referenced_segments(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+) -> Result<BTreeSet<u64>, ReclaimError> {
+    let memories = absent_as_none(PlacementReader::open(rtxn, scope), |error| {
+        matches!(
+            error,
+            VectorPointerOpError::Table(redb::TableError::TableDoesNotExist(_))
+        )
+    })?;
+    let entities = absent_as_none(entity_vector_placements(rtxn, scope), entity_table_absent)?;
+    let statements = absent_as_none(
+        statement_vector_placements(rtxn, scope),
+        entity_table_absent,
+    )?;
+    let mut segments = BTreeSet::new();
+    let mut from = 0;
+    loop {
+        let memory = match &memories {
+            Some(reader) => reader.first_segment(from, u64::MAX)?,
+            None => None,
+        };
+        let entity = match &entities {
+            Some(reader) => reader.first_segment(from, u64::MAX)?,
+            None => None,
+        };
+        let statement = match &statements {
+            Some(reader) => reader.first_segment(from, u64::MAX)?,
+            None => None,
+        };
+        let Some(segment) = memory.into_iter().chain(entity).chain(statement).min() else {
+            return Ok(segments);
+        };
+        segments.insert(segment);
+        let Some(next) = segment.checked_add(1) else {
+            return Ok(segments);
+        };
+        from = next;
+    }
+}
+
+fn absent_as_none<T, E>(opened: Result<T, E>, absent: impl Fn(&E) -> bool) -> Result<Option<T>, E> {
+    match opened {
+        Ok(reader) => Ok(Some(reader)),
+        Err(error) if absent(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn entity_table_absent(error: &SpaceEntityVectorsError) -> bool {
+    matches!(
+        error,
+        SpaceEntityVectorsError::Table(redb::TableError::TableDoesNotExist(_))
+    )
 }
 
 /// Every pointer that keeps a frame row live in one space and one snapshot:
@@ -706,13 +769,20 @@ pub fn plan_and_stage(
 struct ReclaimRead {
     snapshot: crate::db::StoreRead,
     tip: Tip,
+    mark: DurabilityMark,
 }
 
 impl ReclaimRead {
     fn begin(db: &MetadataDb, paths: &SpacePaths) -> Result<Self, ReclaimError> {
         let snapshot = db.read_txn()?;
+        // Sampled after the snapshot, so it covers every commit the snapshot sees.
+        let mark = db.durability_mark();
         let tip = read_tip(paths)?;
-        Ok(Self { snapshot, tip })
+        Ok(Self {
+            snapshot,
+            tip,
+            mark,
+        })
     }
 }
 
@@ -798,6 +868,10 @@ struct Retirement {
     cursor: ReclaimCursor,
     tip: Tip,
     protected: BTreeSet<u64>,
+    /// Every commit the pass-start snapshot saw. A segment unreferenced there
+    /// is unreferenced in what a crash recovers once the store is durable
+    /// through this mark.
+    mark: DurabilityMark,
 }
 
 impl Retirement {
@@ -807,6 +881,7 @@ impl Retirement {
         mut protected: BTreeSet<u64>,
         placements: &References<'_>,
         retired: usize,
+        mark: DurabilityMark,
     ) -> Result<Self, ReclaimError> {
         let (mut from, end) = retirement_range(&cursor, tip.sequence, retired);
         // Retire only segments that were already unreferenced when the pass began.
@@ -825,6 +900,7 @@ impl Retirement {
             cursor,
             tip,
             protected,
+            mark,
         })
     }
 }
@@ -1021,21 +1097,36 @@ impl CommittedReclaim {
                 mut cursor,
                 tip,
                 protected,
+                mark,
             }),
             TrackedReclaim::Ran { report, .. },
         ) = (self.retirement, &mut self.outcome)
         {
             let snapshot = db.read_txn()?;
             let placements = References::open(&snapshot, self.scope)?;
+            // A segment goes only once what a crash recovers no longer names
+            // it and no backup is copying the shard.
+            let permit = if db.is_durable_through(mark) {
+                db.checkpoint_durability().capture_fence().try_remove()
+            } else {
+                None
+            };
+            let removal = match permit {
+                Some(_) => Removal::Admitted {
+                    protected: &protected,
+                },
+                None => Removal::Deferred,
+            };
             let next = retire_page(
                 paths,
                 &placements,
                 &cursor,
                 tip.sequence,
-                &protected,
+                removal,
                 report,
                 sync_directory,
             )?;
+            drop(permit);
             cursor.advance_retirement(next);
             cursor.refused |= report.restart_required;
             cursor.finish_page(tip.sequence, report);
@@ -1115,7 +1206,11 @@ fn stage_batch(
         cursor,
         watch,
     } = traversal;
-    let ReclaimRead { snapshot, tip } = transaction;
+    let ReclaimRead {
+        snapshot,
+        tip,
+        mark,
+    } = transaction;
     let uncertified = |report| Ok(StagedBatch::Uncertified { report });
     let placements = References::open(&snapshot, scope)?;
     let active_path = paths.vector_segment(tip.sequence);
@@ -1360,6 +1455,7 @@ fn stage_batch(
             BTreeSet::new(),
             &placements,
             report.segments_retired.len(),
+            mark,
         )?;
         report.compaction = CompactionReport::default();
         return Ok(StagedBatch::Clean {
@@ -1423,6 +1519,7 @@ fn stage_batch(
         selected_segments,
         &placements,
         report.segments_retired.len(),
+        mark,
     )?;
     drop(placements);
     drop(snapshot);
@@ -1683,12 +1780,32 @@ fn retirement_range(cursor: &ReclaimCursor, active: u64, retired: usize) -> (u64
     (start, start.saturating_add(remaining).min(active))
 }
 
+/// Which unreferenced segments a retirement page may unlink.
+#[derive(Clone, Copy, Debug)]
+enum Removal<'a> {
+    /// The pass-start snapshot is durable and no backup is copying: every
+    /// candidate except the segments referenced when the pass began.
+    Admitted { protected: &'a BTreeSet<u64> },
+    /// A pointer change may be missing from the durable root, or a backup is
+    /// copying the shard: every candidate stays pending for a later page.
+    Deferred,
+}
+
+impl Removal<'_> {
+    fn keeps(self, sequence: u64) -> bool {
+        match self {
+            Self::Admitted { protected } => protected.contains(&sequence),
+            Self::Deferred => true,
+        }
+    }
+}
+
 fn retire_page(
     paths: &SpacePaths,
     placements: &References<'_>,
     cursor: &ReclaimCursor,
     active: u64,
-    protected: &BTreeSet<u64>,
+    removal: Removal<'_>,
     report: &mut ReclaimReport,
     sync_directory: fn(&fs::File) -> io::Result<()>,
 ) -> Result<u64, ReclaimError> {
@@ -1709,7 +1826,7 @@ fn retire_page(
         if placements.first_segment(sequence, sequence)?.is_some() {
             continue;
         }
-        if protected.contains(&sequence) {
+        if removal.keeps(sequence) {
             next = next.min(sequence);
             report.segments_superseded_pending_retirement.push(sequence);
             continue;
@@ -2991,7 +3108,9 @@ mod tests {
                 &placements,
                 &cursor,
                 tip.sequence,
-                &BTreeSet::new(),
+                Removal::Admitted {
+                    protected: &BTreeSet::new(),
+                },
                 &mut report,
                 fs::File::sync_all,
             )

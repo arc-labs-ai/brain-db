@@ -1079,6 +1079,12 @@ impl ShardSnapshotSource {
             // The backup permit and WAL pin live until the detached task
             // publishes or discards the staged image.
             let _backup = backup;
+            // No durable file is removed from before the first store image
+            // until the tree copy ends, so every file an image names is copied.
+            let fence = {
+                let checkpoint = metadata.checkpoint_durability().clone();
+                brain_blocking::spawn(move || checkpoint.capture_fence().hold()).await
+            };
             let exclusion = bundle_exclusion
                 .acquire_static_permit(1)
                 .await
@@ -1139,6 +1145,7 @@ impl ShardSnapshotSource {
                 .map_err(|error| {
                     SnapshotSourceError::Failed(format!("capture durable tree: {error}"))
                 })?;
+                drop(fence);
 
                 // 7. HNSW snapshot (graph + data + brain wrapper). Writes
                 //    three files under `dir` with basename "hnsw"; per
@@ -2729,6 +2736,182 @@ mod tests {
                 hits.iter().any(|(found, _)| *found == id),
                 "missing recalled memory {id:?}"
             );
+        }
+    }
+
+    /// Every vector segment a pointer in the bundle's captured namespace
+    /// store names, read from the bundle itself.
+    fn bundle_segments_named_by_its_store(
+        bundle: &std::path::Path,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+    ) -> Vec<std::path::PathBuf> {
+        use redb::ReadableDatabase;
+
+        let catalog = brain_storage::load_catalog(bundle).unwrap();
+        let entry = catalog
+            .into_iter()
+            .find(|entry| entry.id == namespace.raw())
+            .unwrap();
+        let paths = brain_storage::NamespacePaths::at(bundle, entry.uuid);
+        let inspection = TempDir::new().unwrap();
+        let copy = inspection.path().join(METADATA_DB_FILE);
+        std::fs::copy(paths.metadata_db(), &copy).unwrap();
+        let db = redb::Database::open(copy).unwrap();
+        let read = db.begin_read().unwrap();
+        let segments = brain_metadata::frames::referenced_segments(
+            &read,
+            brain_metadata::RowScope::new(namespace, space),
+        )
+        .unwrap();
+        assert!(!segments.is_empty(), "the captured store names its frames");
+        segments
+            .into_iter()
+            .map(|segment| paths.space(space).vector_segment(segment))
+            .collect()
+    }
+
+    #[test]
+    fn segment_removal_waits_for_a_running_capture_and_the_bundle_holds_every_segment_its_stores_name(
+    ) {
+        use brain_storage::frames::segment::read_tip;
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let uuid = *uuid::Uuid::now_v7().as_bytes();
+        let query = std::array::from_fn(|dimension| if dimension == 0 { 1.0 } else { 0.0 });
+        let space = brain_core::SpaceId::default();
+        let (bundle, namespace) = glommio_run(move || async move {
+            let source = Rc::new(snapshot_id_test_source(&root, uuid).await);
+            let namespace = register_backup_namespace(&source, "backup");
+            let store = source.tenant_stores.get(namespace).unwrap();
+            {
+                let write = store.write_txn().unwrap();
+                write
+                    .open_table(brain_metadata::tables::space::SPACES_TABLE)
+                    .unwrap()
+                    .insert(
+                        brain_metadata::tables::space::space_key(
+                            namespace.raw(),
+                            *space.0.as_bytes(),
+                        ),
+                        brain_metadata::tables::space::SpaceMetadata::new(
+                            1,
+                            "backup-space".into(),
+                            None,
+                        ),
+                    )
+                    .unwrap();
+                write.commit().unwrap();
+            }
+            let wal = Wal::create(&source.wal_dir, uuid).await.unwrap();
+            let mut last = 0;
+            for slot in 0..3 {
+                let payload = backup_memory_payload(namespace, slot, &query);
+                let lsn = wal
+                    .append(WalRecord::from_typed(Lsn::ZERO, 0, 1, 0, &payload))
+                    .await
+                    .unwrap()
+                    .raw();
+                source.redb_committed_watermark.reserve(lsn, lsn);
+                let store = store.clone();
+                brain_blocking::spawn(move || store.apply(lsn, 1, &payload))
+                    .await
+                    .unwrap();
+                last = lsn;
+            }
+            source.redb_committed_watermark.commit(last, last);
+            source.wal.replace(Some(wal));
+
+            // A hard forget leaves dead bytes in the segment the live rows share.
+            let forget = ForgetPayload {
+                memory_id: MemoryId::pack(namespace.raw(), 0, 1),
+                request_id: brain_core::RequestId::new(),
+                namespace_id: namespace,
+                space_id: space,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            };
+            let write = store.write_txn().unwrap();
+            store
+                .forget_memory_in_txn(&write, last, 1_700_000_000_001, &forget)
+                .unwrap();
+            write.commit().unwrap();
+
+            let frames = source
+                .tenant_stores
+                .namespace_paths(namespace)
+                .unwrap()
+                .space(space);
+            let scope = brain_metadata::RowScope::new(namespace, space);
+            let reclaim = {
+                let store = store.clone();
+                let frames = frames.clone();
+                move || {
+                    brain_metadata::frames::reclaim_memory_frames(
+                        &store,
+                        scope,
+                        &frames,
+                        store.subject_keys().unwrap(),
+                    )
+                    .unwrap()
+                }
+            };
+            let superseded = frames.vector_segment(read_tip(&frames).unwrap().sequence);
+            // The first pass moves the live rows to a new segment and keeps the
+            // superseded one for readers that resolved a pointer before it.
+            let first = reclaim();
+            assert!(first.frames_rewritten > 0);
+            assert!(superseded.exists());
+
+            let during = reclaim.clone();
+            let kept = superseded.clone();
+            let id = source
+                .take_snapshot_with(move |_| async move {
+                    let report = brain_blocking::spawn(during).await;
+                    assert!(
+                        report.segments_retired.is_empty(),
+                        "no segment is removed while a capture copies the shard"
+                    );
+                    assert!(kept.exists());
+                })
+                .await
+                .unwrap();
+
+            let after = brain_blocking::spawn(reclaim).await;
+            assert_eq!(after.segments_retired.len(), 1, "{after:?}");
+            assert!(!superseded.exists());
+            let wal = source.wal.take().unwrap();
+            wal.shutdown().await.unwrap();
+            (source.snapshot_dir(id), namespace)
+        });
+
+        let named = bundle_segments_named_by_its_store(&bundle, namespace, space);
+        for segment in &named {
+            assert!(segment.is_file(), "bundle lacks {}", segment.display());
+        }
+        let manifest = crate::shard::restore::verify_snapshot(&bundle, uuid).unwrap();
+
+        // The completeness check follows the captured store's pointers: a
+        // bundle without a segment its store names is refused.
+        let missing = named[0]
+            .strip_prefix(&bundle)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let files: std::collections::BTreeSet<String> = manifest
+            .files
+            .keys()
+            .filter(|file| **file != missing)
+            .cloned()
+            .collect();
+        match crate::shard::restore::require_complete(&bundle, &files) {
+            Err(crate::shard::restore::RestoreError::Incomplete { file }) => {
+                assert_eq!(file, missing);
+            }
+            other => panic!("a bundle without {missing} must be incomplete: {other:?}"),
         }
     }
 

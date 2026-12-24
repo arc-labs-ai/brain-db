@@ -412,6 +412,9 @@ impl<'a> GenerationRetirement<'a> {
                 );
             }
             RetireStep::Files => {
+                // A backup copying the shard finishes before the files go.
+                let control = self.stores.get(target.namespace)?;
+                let _permit = control.checkpoint_durability().capture_fence().remove();
                 let removed = remove_retired_generation(&target.files)?;
                 report.files = removed.files();
                 report.bytes = removed.bytes();

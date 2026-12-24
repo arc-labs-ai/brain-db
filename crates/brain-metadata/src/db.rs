@@ -42,7 +42,9 @@ use redb::{
 };
 
 use crate::cascade::ForgetGrace;
-use crate::checkpoint_durability::{CheckpointDurability, CommitMode, DeferredStore};
+use crate::checkpoint_durability::{
+    CheckpointDurability, CommitMode, DeferredStore, DurabilityMark,
+};
 use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
@@ -841,6 +843,27 @@ impl MetadataDb {
     #[must_use]
     pub fn checkpoint_durability(&self) -> &Arc<CheckpointDurability> {
         &self.checkpoint_durability
+    }
+
+    /// This store's position in its commit order. Sample it after a read
+    /// snapshot begins to name every commit that snapshot can see.
+    #[must_use]
+    pub fn durability_mark(&self) -> DurabilityMark {
+        match &self.commit_mode {
+            CommitMode::Immediate => DurabilityMark::default(),
+            CommitMode::Deferred(store) => store.durability_mark(),
+        }
+    }
+
+    /// Whether every commit before `mark` survives a crash. A store that
+    /// commits immediately always is; a deferred store is once a checkpoint
+    /// has persisted it past the mark.
+    #[must_use]
+    pub fn is_durable_through(&self, mark: DurabilityMark) -> bool {
+        match &self.commit_mode {
+            CommitMode::Immediate => true,
+            CommitMode::Deferred(store) => store.is_durable_through(mark),
+        }
     }
 
     #[cfg(any(target_os = "linux", test))]

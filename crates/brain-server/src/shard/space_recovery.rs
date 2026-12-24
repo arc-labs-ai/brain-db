@@ -7018,6 +7018,67 @@ define predicate met {
         }
 
         #[test]
+        fn a_restart_publishes_replayed_statements_into_the_text_index() {
+            use brain_index::{
+                LexicalGenerationIdentity, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
+                RankedItemId, SpaceAddress, SpaceLexical, StatementTail, TantivyLexicalRetriever,
+            };
+            use brain_ops::index::text_indexer::lexical_indexes;
+
+            let fixture = seeded();
+            let identity = identity_of(&fixture);
+            let address = SpaceAddress::new(fixture.namespace, identity.space());
+            let generation = LexicalGenerationIdentity::new(
+                *identity.namespace().as_bytes(),
+                *identity.space().0.as_bytes(),
+                *identity.generation().as_bytes(),
+            )
+            .unwrap();
+            let lexical = |fixture: &Fixture| {
+                Arc::new(
+                    crate::shard::tantivy_recovery::GenerationLexical::with_key_sources(
+                        stores_of(fixture),
+                        Arc::clone(&fixture.custody),
+                        brain_core::bounds::SlotStoreBounds::for_machine(
+                            brain_core::bounds::active(),
+                        ),
+                    ),
+                )
+            };
+            // The published index predates the replayed derivation, as a crash
+            // after the WAL append and before the publication leaves it.
+            drop(SpaceLexical::open(lexical(&fixture).dirs().as_ref(), address).unwrap());
+            let record = record_of(&fixture, &[derivation(&fixture, "a meeting")]);
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let [statement] = derived_state(&fixture).statements.try_into().unwrap();
+
+            let (handle, joiner) =
+                spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+            drop(handle);
+            joiner.join().unwrap();
+
+            // With an empty tail, only the published index can answer.
+            let hits = TantivyLexicalRetriever::new(lexical_indexes(lexical(&fixture).dirs()))
+                .retrieve_facts(
+                    address,
+                    generation,
+                    &LexicalQuery {
+                        terms: vec!["meeting".into()],
+                        ..LexicalQuery::default()
+                    },
+                    &StatementTail::default(),
+                    &LexicalRetrieverConfig::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                [RankedItemId::Statement(
+                    brain_core::StatementId::from_bytes(statement)
+                )],
+            );
+        }
+
+        #[test]
         fn derivation_replay_repeat_is_exact_repeat() {
             let fixture = seeded();
             let extraction = derivation(&fixture, "a meeting");
