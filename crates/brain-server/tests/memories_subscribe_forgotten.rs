@@ -222,15 +222,18 @@ async fn memories_subscribe_grouped_forgotten_and_restored() {
                 EventType::Lagged,
                 "unexpected journal gap"
             );
+            // An empty kind list imposes no kind filter: the space's business
+            // events, a forget or restore among them, share the stream in no
+            // fixed order against the journal and carry no journal entry.
+            let Some(journal) = notice.journal else {
+                continue;
+            };
             if !matches!(
                 notice.event_type,
                 EventType::Forgotten | EventType::Restored
             ) {
                 continue;
             }
-            let journal = notice
-                .journal
-                .expect("lifecycle notice carries a journal cursor");
             assert_eq!(journal.data.memory_id, notice.memory_id);
             if let Some(cursor) = previous {
                 assert_eq!(journal.data.cursor.generation, cursor.generation);

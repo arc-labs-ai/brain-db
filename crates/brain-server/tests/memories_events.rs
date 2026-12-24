@@ -134,17 +134,38 @@ impl Subscriber {
         peer
     }
 
+    /// The next journal event. An empty kind list imposes no kind filter, so
+    /// the stream also carries the space's business events, interleaved with
+    /// the journal in no fixed order; those have no journal entry and are
+    /// passed over, after checking they respect the memory filter.
     async fn event(&mut self) -> SubscriptionJournalEvent {
-        let frame = read_one_frame(&mut self.stream).await;
-        assert_eq!(frame.header.stream_id_u32(), 1);
-        assert_eq!(frame.header.flags_u8() & FLAG_EOS, 0);
-        assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
-        let body = ResponseBody::decode(Opcode::SubscribeEvent, operation_frame_body(&frame))
-            .expect("decode subscription event");
-        let ResponseBody::SubscribeEvent(event) = body else {
-            panic!("expected subscription event, got {body:?}");
+        let event = loop {
+            let frame = read_one_frame(&mut self.stream).await;
+            assert_eq!(frame.header.stream_id_u32(), 1);
+            assert_eq!(frame.header.flags_u8() & FLAG_EOS, 0);
+            assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+            let body = ResponseBody::decode(Opcode::SubscribeEvent, operation_frame_body(&frame))
+                .expect("decode subscription event");
+            let ResponseBody::SubscribeEvent(event) = body else {
+                panic!("expected subscription event, got {body:?}");
+            };
+            if event.journal.is_some() {
+                break event;
+            }
+            assert_ne!(
+                event.event_type,
+                brain_protocol::EventType::Lagged,
+                "lag notices are journal events"
+            );
+            if let Some(memory) = self.memory {
+                assert_eq!(
+                    event.memory_id,
+                    Some(memory),
+                    "business event outside the filter"
+                );
+            }
         };
-        let journal = *event.journal.expect("expected journal event");
+        let journal = *event.journal.expect("journal event");
         let memory_id = match journal {
             SubscriptionJournalEvent::Lifecycle(event) => event.memory_id,
             SubscriptionJournalEvent::Superseded(event) => Some(event.memory_id),

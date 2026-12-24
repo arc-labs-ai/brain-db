@@ -180,7 +180,12 @@ impl Peer {
                 };
                 if event.event_type == kind {
                     assert_eq!(event.memory_id, Some(memory_id));
-                    let journal = event.journal.expect("journal event");
+                    // An empty kind list imposes no kind filter: the space's
+                    // business events share the stream, in no fixed order
+                    // against the journal, and carry no journal entry.
+                    let Some(journal) = event.journal else {
+                        continue;
+                    };
                     if matches(&journal) {
                         return *journal;
                     }
