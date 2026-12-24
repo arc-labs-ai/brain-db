@@ -15,9 +15,8 @@ mod postings;
 pub use postings::ProcessLexicalAnalyzer;
 
 mod planning;
-use self::planning::{
-    BuildTicket, PlanningCounts, SpacePlanning, TermSummaryInstall, TermSummaryState,
-};
+pub use self::planning::{BuildTicket, TermSummaryInstall, TermSummaryState};
+use self::planning::{PlanningCounts, SpacePlanning};
 
 #[cfg(test)]
 #[path = "resident_space_records_planning_tests.rs"]
@@ -538,6 +537,11 @@ impl ResidentSpaceRecords {
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
         self.access.identity()
+    }
+
+    /// Whether this generation wants a summary build, without taking a permit.
+    pub fn term_summary_wanted(&self) -> bool {
+        self.records.planning.wants_build()
     }
 
     /// Admit one reader of this generation. A held write permit never
@@ -2828,8 +2832,8 @@ fn install_term_summary_in(
     let installed = planning.install(ticket, summary, counts);
     if installed == TermSummaryInstall::Installed {
         let slack = counts.totals().filed() - basis.filed();
-        tracing::debug!(
-            keys = tracked,
+        tracing::info!(
+            terms = tracked,
             min_count,
             bytes,
             documents = basis.documents(),

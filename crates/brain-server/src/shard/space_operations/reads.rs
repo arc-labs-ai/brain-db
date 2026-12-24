@@ -860,6 +860,7 @@ impl SpaceOperations {
             clock.mark_at(stage, end);
         }
         self.start_memory_ann_build(key, &memory_vectors);
+        self.start_term_summary_build(key);
         drop(memory_vectors);
         let response = result?;
         self.recall_accesses

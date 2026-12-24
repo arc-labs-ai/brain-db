@@ -4760,6 +4760,7 @@ mod retire;
 mod session_delete;
 mod statement_vectors;
 mod subject_erase;
+mod term_summary_build;
 mod write_lane_precedence;
 
 mod derivation {

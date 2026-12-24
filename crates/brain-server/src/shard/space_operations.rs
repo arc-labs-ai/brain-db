@@ -100,6 +100,7 @@ mod schema;
 mod session;
 mod statement_vectors;
 mod stats_rebuild;
+mod term_summary_build;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -181,6 +182,7 @@ pub struct SpaceOperations {
     registry: Arc<SpaceRegistry<LaneJob>>,
     stats: Arc<stats_rebuild::StatsRebuildSlots>,
     lexical_publisher: Arc<lexical_publisher::LexicalPublisher>,
+    term_summary_builds: Arc<term_summary_build::TermSummaryBuilds>,
     wal: Arc<ChannelWalSink>,
     watermark: RedbCommittedWatermark,
     lexical: LexicalUpdates,
@@ -500,6 +502,7 @@ impl SpaceOperations {
             registry: Arc::new(registry),
             stats: hooks,
             lexical_publisher,
+            term_summary_builds: Arc::new(term_summary_build::TermSummaryBuilds::new()),
             wal,
             watermark,
             lexical: LexicalUpdates::default(),
@@ -1328,6 +1331,7 @@ impl SpaceOperations {
             LaneJob::Retire(retire) => self.run_retire(key, slot, retire).await,
             LaneJob::Stats(step) => step.run(slot).await,
             LaneJob::Lexical(step) => step.run(self, key, slot).await,
+            LaneJob::TermSummary(step) => step.run(self, slot).await,
         }
     }
 
@@ -1401,6 +1405,7 @@ impl SpaceOperations {
         if let Some(stopped) = stopped {
             stopped.settle(&self.registry, key, &slot);
         }
+        self.start_term_summary_build(key);
     }
 
     /// Log `writes`' records in one append, apply them in LSN order, then
@@ -2308,6 +2313,7 @@ pub enum LaneJob {
     Retire(RetireJob),
     Stats(stats_rebuild::StatsStep),
     Lexical(lexical_publisher::LexicalStep),
+    TermSummary(term_summary_build::TermSummaryStep),
 }
 
 impl LaneWork for LaneJob {
@@ -2317,13 +2323,14 @@ impl LaneWork for LaneJob {
             Self::Retire(retire) => retire.refuse(refusal),
             Self::Stats(step) => step.refuse(refusal),
             Self::Lexical(step) => step.refuse(refusal),
+            Self::TermSummary(step) => step.refuse(refusal),
         }
     }
 
     fn admission_bytes(&self) -> u64 {
         match self {
             Self::Write(group) => group.admission_bytes(),
-            Self::Retire(_) | Self::Stats(_) | Self::Lexical(_) => {
+            Self::Retire(_) | Self::Stats(_) | Self::Lexical(_) | Self::TermSummary(_) => {
                 u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap_or(u64::MAX)
             }
         }

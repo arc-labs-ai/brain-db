@@ -298,7 +298,9 @@ impl SubjectEraseWrite {
 impl PendingSubjectErase {
     /// Complete the erasure at its synced LSN. An unresolved append, or any
     /// part that fails once the record synced, faults the space until replay
-    /// completes the erasure.
+    /// completes the erasure. A completed erasure leaves no resident term count
+    /// derived from the erased subject. The write lane requests a new summary
+    /// from the post-erasure store.
     pub fn finish(
         self,
         ctx: &LaneCtx<'_>,
@@ -313,6 +315,7 @@ impl PendingSubjectErase {
         let mut erased = Vec::new();
         match SubjectErasure::new(&self.payload, &self.signer, lsn).run(ctx, &mut erased) {
             Ok(mut erasure) => {
+                ctx.records().discard_term_summary("erasure");
                 erasure.erase_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 erasure.log();
                 let space = erasure.identity.space();
