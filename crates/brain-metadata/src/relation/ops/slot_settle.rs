@@ -496,3 +496,6 @@ mod tests {
         assert_eq!(row(&txn, loser), tombstoned);
     }
 }
+
+#[cfg(all(test, not(miri)))]
+mod holder_choice_tests;
