@@ -271,6 +271,7 @@ fn source_documents(path: &std::path::Path, id: u128) -> Vec<brain_core::Stateme
 #[tokio::test]
 async fn recall_uses_published_evidence_without_model_calls() {
     let data = tempfile::tempdir().expect("isolated storage");
+    let scratch = tempfile::tempdir().expect("control store copies");
     let provider = support_compose::composer().await;
     let (server, mut client, embed) = boot_provider(data.path(), &provider).await;
     create_extracting_space(&mut client).await;
@@ -284,6 +285,14 @@ async fn recall_uses_published_evidence_without_model_calls() {
         .await
         .memory_id;
     events.wait_for_extraction(&[memory]).await;
+    support_derived::wait_hint_cleared(
+        data.path(),
+        SPACE.namespace,
+        SPACE.id(),
+        brain_metadata::SpaceWork::EntityVectors,
+        scratch.path(),
+    )
+    .await;
     let calls_before = provider.calls();
     assert!(
         calls_before > 0,
