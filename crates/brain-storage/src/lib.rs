@@ -52,6 +52,7 @@ pub mod arena;
 pub mod frames;
 pub mod layout;
 pub mod namespace_catalog;
+pub mod page_source;
 pub mod recovery;
 pub mod reflink;
 mod space_catalog;
