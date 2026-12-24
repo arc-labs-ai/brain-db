@@ -674,18 +674,18 @@ impl RecordsPhaseSnapshot<'_> {
             &redb::ReadTransaction,
         ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
     ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
-        self.recall_stats(cue_postings, 0, None)
+        self.recall_stats(cue_postings, None)
     }
 
-    /// [`Self::stats_with`] for a recall that also reads `pending_rows` rows of its
-    /// transaction's own encodes, and that plans its memory-vector lane from `vector_access`
-    /// when the caller pinned the space's vector access.
+    /// [`Self::stats_with`] for a recall that plans its memory-vector lane from
+    /// `vector_access` when the caller pinned the space's vector access. The counts are
+    /// the committed generation's: a transaction's own encodes are read beside the
+    /// snapshot, so they never make a generation without committed rows look populated.
     fn recall_stats(
         &self,
         cue_postings: impl FnOnce(
             &redb::ReadTransaction,
         ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
-        pending_rows: u64,
         vector_access: Option<VectorAccessStats>,
     ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         let frontier = self.frontier()?;
@@ -696,7 +696,7 @@ impl RecordsPhaseSnapshot<'_> {
             Err(LexicalPostingsError::KeyAbsent) => LexicalState::Absent,
             Err(error) => return Err(error.into()),
         };
-        let rows = frontier.memory_rows().saturating_add(pending_rows);
+        let rows = frontier.memory_rows();
         let mut counts = SpaceCounts::new(rows, rows, edges, claims)?;
         if lexical == LexicalState::Ready {
             if let Some(postings) = cue_postings(self.txn)? {

@@ -3060,8 +3060,9 @@ pub struct RecallTraceVectorPlan {
     pub path: RecallTraceVectorPath,
     /// The probe beam of an `Ann` path; absent on an exact path.
     pub ef: Option<u32>,
-    /// Memory rows the plan counted, the read's own pending writes included;
-    /// absent when the plan had no row count.
+    /// Committed memory rows the plan counted; a transaction's own pending
+    /// writes are scored beside them and not counted. Absent when the plan had
+    /// no row count.
     pub rows: Option<u64>,
     /// The planned cost of the path in microseconds: the whole exact scan for
     /// `Exact` and `ExactBounded`, one probe with its re-scores for `Ann`.

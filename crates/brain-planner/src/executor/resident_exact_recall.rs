@@ -471,13 +471,6 @@ impl<'a> ExactRecallInputs<'a> {
         self
     }
 
-    /// Rows the recall's transaction encodes beside the committed generation.
-    fn pending_rows(&self) -> u64 {
-        self.overlay
-            .as_ref()
-            .map_or(0, |overlay| overlay.encodes.len() as u64)
-    }
-
     fn candidate_check<'s>(&'s self, snapshot: &'s redb::ReadTransaction) -> CandidateCheck<'s> {
         CandidateCheck {
             snapshot,
@@ -2738,7 +2731,6 @@ impl ResidentSpaceRead {
                             self.identity().space(),
                         )
                     },
-                    inputs.pending_rows(),
                     vector_access,
                 )?;
                 let admitted =
