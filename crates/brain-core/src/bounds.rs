@@ -46,6 +46,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 mod replay;
 
@@ -111,22 +112,21 @@ pub const REQUEST_DISPATCH_BYTES: u64 = 64 * 1024;
 /// hold across every shard.
 pub const REQUEST_DISPATCH_SHARE_DIVISOR: u64 = 16;
 
-/// The request-lane width budget a shard runs with when the operator sets
-/// none.
+/// Core time one admitted write costs to accept, every thread group included.
 ///
-/// Fifteen write records. The machine does not inform this figure: a shard is
-/// one executor thread writing to one segment through one fsync stream, so
-/// neither cores nor memory move the point at which batching stops paying.
-/// What an operator buys by raising it is throughput against commit latency,
-/// which is why it is an override rather than a derivation.
-pub const DEFAULT_WAL_BATCH_BYTES: usize = 60 * 1024;
+/// Measured on the space write fan-out harness at 1 to 12 shards: 0.3 to
+/// 0.5 ms of core time per memory across the connection, shard and blocking
+/// tiers. The low end is taken because the request lane is sized to keep a
+/// shard's cores busy, and the fastest accepts need the most requests in
+/// flight to do that; the memory share bounds the lane from above.
+pub const ACCEPT_CPU_PER_REQUEST: Duration = Duration::from_micros(300);
 
-/// The smallest group-commit batch budget a shard will run with.
+/// The fewest requests one shard admits at once.
 ///
-/// Two write records. One reproduces serial dispatch — every request waits for
-/// the one before it to be durable — and zero admits no request at all and
-/// wedges the shard.
-pub const MIN_WAL_BATCH_BYTES: usize = 2 * WAL_RECORD_BUDGET_BYTES;
+/// Two. One reproduces serial dispatch — every request waits for the one
+/// before it to be durable — and zero admits no request at all and wedges the
+/// shard.
+pub const MIN_REQUESTS_PER_SHARD: usize = 2;
 
 /// Memories per batched classifier forward pass past which the backbone has
 /// no amortisation left to give back.
@@ -163,9 +163,9 @@ pub const LLM_FANOUT_FLOOR: usize = 8;
 
 /// Request-lane slots one derivation fan-out may occupy.
 ///
-/// Two. At the shipped fifteen-slot lane that gives thirty, which is the
-/// measured-good point of the table on [`LLM_FANOUT_FLOOR`] and more than four
-/// times below the width that returned 503.
+/// Two. At the fifteen-slot lane the table on [`LLM_FANOUT_FLOOR`] was
+/// measured against, that gives thirty: its measured-good point, and more than
+/// four times below the width that returned 503 on that lane.
 pub const LLM_FANOUT_LANES: usize = 2;
 
 /// Bytes one memory's preparation is budgeted at while its micro-batch is
@@ -320,14 +320,6 @@ const _: () = assert!(
     "a forward pass cannot carry more memories than a micro-batch holds"
 );
 
-/// The smallest group-commit batch must still admit the two requests a shard
-/// needs to dispatch concurrently.
-const _: () = assert!(
-    MIN_WAL_BATCH_BYTES / WAL_RECORD_BUDGET_BYTES >= 2,
-    "a shard admitting fewer than two requests at once reproduces serial \
-     dispatch"
-);
-
 const _: () = assert!(
     MIN_TEXT_WRITER_HEAP_BYTES < MAX_TEXT_WRITER_HEAP_BYTES,
     "a floor at or above the ceiling would leave no heap tantivy accepts"
@@ -345,7 +337,7 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    2 * MIN_TENANT_LLM_CALLS <= MIN_WAL_BATCH_BYTES / WAL_RECORD_BUDGET_BYTES,
+    2 * MIN_TENANT_LLM_CALLS <= MIN_REQUESTS_PER_SHARD,
     "one tenant's floor must leave room for a second tenant inside the \
      narrowest request lane"
 );
@@ -391,6 +383,10 @@ pub struct Probe {
     /// The process's soft limit on open file descriptors. Every descriptor
     /// budget is a share of it.
     pub fd_soft_limit: Option<usize>,
+    /// How long one durable WAL flush took on the data directory's device,
+    /// measured once at boot. The request lane holds enough requests to keep
+    /// a shard's cores busy across it.
+    pub wal_flush_latency: Option<Duration>,
     /// Shards this deployment runs. Every per-shard bound divides the
     /// process's cores and memory by it.
     pub shards: usize,
@@ -421,6 +417,7 @@ impl Probe {
             space_graph_cache_share_bytes: 0,
             embedding_cache_bytes: 0,
             fd_soft_limit: None,
+            wal_flush_latency: None,
             shards: 1,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
         }
@@ -435,10 +432,6 @@ impl Probe {
 /// process can run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
-    /// Bytes the WAL group-commit batch may accumulate before it flushes.
-    /// Trades commit latency for write throughput, and sets how many requests
-    /// a shard admits at once.
-    pub wal_batch_bytes: Option<usize>,
     /// Provider calls one derivation micro-batch issues at once. Replaces what
     /// the derivation share would have allowed, and is still held to the
     /// shard's request lane and to the residency the write path was measured
@@ -499,13 +492,12 @@ pub struct MachineBounds {
     /// A pass that runs on the calling thread holds a blocking lane for its
     /// whole duration, so a shard runs as many as the lanes it always keeps.
     pub embed_passes_per_shard: usize,
-    /// Write-record bytes the derivation request lane is sized against:
-    /// [`MachineBounds::requests_per_shard`] is this over
-    /// [`WAL_RECORD_BUDGET_BYTES`]. The WAL itself syncs whatever is queued
-    /// and caps no flush at it.
-    pub wal_batch_bytes: usize,
+    /// The boot measurement of one durable WAL flush, in microseconds, or
+    /// `None` when it could not be taken.
+    pub wal_flush_latency_us: Option<u64>,
     /// The request lane derivation fan-out, provider transports and tenant
-    /// call caps are sized against, per shard.
+    /// call caps are sized against, per shard: the requests that keep the
+    /// shard's cores busy across a WAL flush ([`requests_per_shard_for`]).
     pub requests_per_shard: usize,
     /// The most calls one provider key's adaptive window may grow to when
     /// the operator configured no ceiling for the key: the calls one tenant's
@@ -857,14 +849,48 @@ impl BlockingLanes {
     }
 }
 
-/// Requests one shard admits at once, given its group-commit batch budget.
+/// Requests one shard admits at once, by Little's law: the rate the shard's
+/// cores accept at times how long an admitted request stays in flight.
 ///
-/// A request is admitted only if its write record fits in the batch the shard
-/// is accumulating, so the batch budget is what decides the lane's width.
-/// Never below two: one reproduces serial dispatch and zero wedges the shard.
+/// The rate is `cores_per_shard` / [`ACCEPT_CPU_PER_REQUEST`]. A request stays
+/// for its accept plus, at most, two WAL flushes: the group commit in progress
+/// when its record arrives, then the one that carries it. Fewer requests than
+/// that leave cores idle while records wait on the device; more only queue.
+///
+/// The flush term holds request memory while it waits on the device, so it is
+/// granted only against a sensed memory share: `dispatch_slice` is the
+/// requests one shard's slice of that share pays for, `None` when memory could
+/// not be sensed. Without a share, or without a flush measurement, the lane is
+/// one request per core. The share caps the lane, and the lane is never below
+/// [`MIN_REQUESTS_PER_SHARD`].
 #[must_use]
-pub fn requests_per_shard_for(wal_batch_bytes: usize) -> usize {
-    (wal_batch_bytes / WAL_RECORD_BUDGET_BYTES).max(2)
+pub fn requests_per_shard_for(
+    cores_per_shard: usize,
+    wal_flush_latency: Option<Duration>,
+    dispatch_slice: Option<usize>,
+) -> usize {
+    let flush = wal_flush_latency
+        .filter(|_| dispatch_slice.is_some())
+        .unwrap_or(Duration::ZERO);
+    let accept = ACCEPT_CPU_PER_REQUEST.as_nanos();
+    let residence = accept.saturating_add(flush.as_nanos().saturating_mul(2));
+    let lane = (cores_per_shard.max(1) as u128)
+        .saturating_mul(residence)
+        .div_ceil(accept);
+    let lane = usize::try_from(lane).unwrap_or(usize::MAX);
+    dispatch_slice
+        .map_or(lane, |slice| lane.min(slice))
+        .max(MIN_REQUESTS_PER_SHARD)
+}
+
+/// Requests one shard's slice of
+/// `available_memory_bytes / REQUEST_DISPATCH_SHARE_DIVISOR` pays for at
+/// [`REQUEST_DISPATCH_BYTES`] each, or `None` when memory could not be sensed.
+#[must_use]
+pub fn dispatch_slice_for(available_memory_bytes: Option<u64>, shards: usize) -> Option<usize> {
+    let share = available_memory_bytes? / REQUEST_DISPATCH_SHARE_DIVISOR;
+    let per_shard = per_unit_share(Some(share), shards, 0) / REQUEST_DISPATCH_BYTES;
+    Some(usize::try_from(per_shard).unwrap_or(usize::MAX))
 }
 
 /// Requests one shard dispatches at once: its slice of
@@ -877,12 +903,10 @@ pub fn dispatch_permits_for(
     shards: usize,
     floor: usize,
 ) -> usize {
-    let share = available_memory_bytes.map(|bytes| bytes / REQUEST_DISPATCH_SHARE_DIVISOR);
-    let per_shard = per_unit_share(share, shards, 0) / REQUEST_DISPATCH_BYTES;
-    usize::try_from(per_shard)
-        .unwrap_or(usize::MAX)
+    dispatch_slice_for(available_memory_bytes, shards)
+        .unwrap_or(0)
         .max(floor)
-        .max(2)
+        .max(MIN_REQUESTS_PER_SHARD)
 }
 
 /// Threads a process of `shards` shards runs when every runtime tier is on its
@@ -927,11 +951,11 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let text_writers_per_shard = probe.text_writers_per_shard.max(1);
     let derivation_share_bytes = probe.derivation_share_bytes.unwrap_or(0);
 
-    let wal_batch_bytes = overrides
-        .wal_batch_bytes
-        .unwrap_or(DEFAULT_WAL_BATCH_BYTES)
-        .max(MIN_WAL_BATCH_BYTES);
-    let requests_per_shard = requests_per_shard_for(wal_batch_bytes);
+    let requests_per_shard = requests_per_shard_for(
+        cores_per_shard,
+        probe.wal_flush_latency,
+        dispatch_slice_for(probe.available_memory_bytes, shards),
+    );
 
     // Memories the derivation share can hold prepared at once. Zero when
     // memory could not be sensed, which puts every bound derived from it on
@@ -1143,7 +1167,9 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         blocking_lanes_ceiling: blocking_lanes.ceiling(),
         text_writers_per_shard,
         embed_passes_per_shard: blocking_lanes_min,
-        wal_batch_bytes,
+        wal_flush_latency_us: probe
+            .wal_flush_latency
+            .map(|latency| u64::try_from(latency.as_micros()).unwrap_or(u64::MAX)),
         requests_per_shard,
         max_requests_in_flight,
         dispatch_permits_per_shard,
@@ -1820,8 +1846,8 @@ static BOUNDS: OnceLock<MachineBounds> = OnceLock::new();
 /// Install the sizing values this process runs with. First call wins.
 ///
 /// Must run before any shard opens a file: every consumer reads the table
-/// once, and a shard that opened its WAL against a different batch budget
-/// would admit a different number of requests than the process reports.
+/// once, and a shard that read a different request lane would admit a
+/// different number of requests than the process reports.
 /// Returns whether this call was the one that installed the table, so a caller
 /// that lost can log that its figures are not in force.
 ///
@@ -1908,10 +1934,16 @@ mod tests {
             space_graph_cache_share_bytes: 0,
             embedding_cache_bytes: 0,
             fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
+            wal_flush_latency: Some(MEASURED_WAL_FLUSH),
             shards,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
         }
     }
+
+    /// The mean in-process `fdatasync` time measured at one shard on the
+    /// write-throughput harness; reference probes pin it so their tables
+    /// compare like with like.
+    const MEASURED_WAL_FLUSH: Duration = Duration::from_micros(330);
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -2059,8 +2091,8 @@ mod tests {
     }
 
     /// A provider call holds no write lane, so a key's ceiling is what its
-    /// tenant's byte share pays for, and widening the WAL lane moves the
-    /// starting window but never the ceiling.
+    /// tenant's byte share pays for, and a slower WAL device, which widens the
+    /// request lane, moves the starting window but never the ceiling.
     #[test]
     fn a_provider_keys_ceiling_is_its_tenant_byte_share_not_the_request_lane() {
         for (memory, cores, shards) in [
@@ -2082,11 +2114,11 @@ mod tests {
         }
         let base = resolve(&probe(16 * GIB, 8, 4), &Overrides::default());
         let wide = resolve(
-            &probe(16 * GIB, 8, 4),
-            &Overrides {
-                wal_batch_bytes: Some(DEFAULT_WAL_BATCH_BYTES * 4),
-                ..Overrides::default()
+            &Probe {
+                wal_flush_latency: Some(MEASURED_WAL_FLUSH * 4),
+                ..probe(16 * GIB, 8, 4)
             },
+            &Overrides::default(),
         );
         assert!(wide.tenant_llm_calls > base.tenant_llm_calls);
         assert_eq!(wide.max_requests_in_flight, base.max_requests_in_flight);
@@ -2096,7 +2128,13 @@ mod tests {
     /// below that start however small the byte share.
     #[test]
     fn the_provider_ceiling_never_falls_below_the_starting_window() {
-        let b = resolve(&probe(512 * MIB, 64, 64), &Overrides::default());
+        let b = resolve(
+            &Probe {
+                derivation_share_bytes: Some(0),
+                ..probe(8 * GIB, 64, 64)
+            },
+            &Overrides::default(),
+        );
         assert!(b.tenant_llm_budget_bytes / PER_MEMORY_PREP_BYTES < b.tenant_llm_calls as u64);
         assert_eq!(b.max_requests_in_flight, b.tenant_llm_calls);
         check(&b).expect("a start at the ceiling resolves consistently");
@@ -2148,6 +2186,7 @@ mod tests {
                 space_graph_cache_share_bytes: 0,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
+                wal_flush_latency: None,
                 shards: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
@@ -2155,9 +2194,11 @@ mod tests {
         );
         assert_eq!(bounds.cores_per_shard, 1);
         assert_eq!(bounds.derivation_share_bytes, 0);
+        assert_eq!(bounds.requests_per_shard, MIN_REQUESTS_PER_SHARD);
         assert_eq!(
-            bounds.llm_fanout, LLM_FANOUT_FLOOR,
-            "an unsensed machine runs the narrowest measured-good fan-out"
+            bounds.llm_fanout,
+            LLM_FANOUT_FLOOR.min(LLM_FANOUT_LANES * MIN_REQUESTS_PER_SHARD),
+            "an unsensed machine runs the fan-out its narrowest lane admits"
         );
         assert_eq!(
             bounds.inflight_memories as u64,
@@ -2205,13 +2246,13 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn the_default_lane_reproduces_the_measured_good_fanout() {
+    fn the_reference_lane_reproduces_the_measured_good_fanout() {
         // The table on LLM_FANOUT_FLOOR measures 8 at 20/min, 32 at 40/min,
-        // and 503s at 128. At the shipped group-commit budget the resolved
-        // fan-out must sit at the 32 point and nowhere near 128.
+        // and 503s at 128. On four cores at the measured flush the resolved
+        // fan-out must sit near the 32 point and nowhere near 128.
         let bounds = resolve(&probe(8 * GIB, 4, 1), &Overrides::default());
-        assert_eq!(bounds.requests_per_shard, 15);
-        assert_eq!(bounds.llm_fanout, 30);
+        assert_eq!(bounds.requests_per_shard, 13);
+        assert_eq!(bounds.llm_fanout, 26);
         assert!(
             bounds.llm_fanout > LLM_FANOUT_FLOOR,
             "the resolved fan-out must beat the measured 20/min width"
@@ -2255,37 +2296,30 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn the_request_lane_follows_an_overridden_group_commit_budget() {
+    fn a_slower_wal_flush_widens_the_request_lane() {
         let base = resolve(&probe(8 * GIB, 4, 1), &Overrides::default());
-        let doubled = resolve(
-            &probe(8 * GIB, 4, 1),
-            &Overrides {
-                wal_batch_bytes: Some(DEFAULT_WAL_BATCH_BYTES * 2),
-                ..Overrides::default()
+        let slower = resolve(
+            &Probe {
+                wal_flush_latency: Some(MEASURED_WAL_FLUSH * 2),
+                ..probe(8 * GIB, 4, 1)
             },
+            &Overrides::default(),
         );
-        assert_eq!(base.requests_per_shard, 15);
+        assert_eq!(base.requests_per_shard, 13);
         assert_eq!(
-            doubled.requests_per_shard, 30,
-            "doubling the commit budget must double the lane"
+            slower.requests_per_shard, 22,
+            "a request waits out twice the flush, so the lane covers it"
         );
-        assert_eq!(doubled.provider_transports_max, 30);
+        assert_eq!(slower.provider_transports_max, 22);
         assert!(
-            doubled.llm_fanout > base.llm_fanout,
+            slower.llm_fanout > base.llm_fanout,
             "a wider lane admits a wider fan-out"
         );
     }
 
     #[test]
-    fn an_override_below_the_floor_is_clamped_to_two_requests() {
-        let bounds = resolve(
-            &probe(8 * GIB, 4, 1),
-            &Overrides {
-                wal_batch_bytes: Some(1),
-                ..Overrides::default()
-            },
-        );
-        assert_eq!(bounds.wal_batch_bytes, MIN_WAL_BATCH_BYTES);
+    fn a_memory_share_below_two_requests_still_admits_two() {
+        let bounds = resolve(&probe(MIB, 4, 1), &Overrides::default());
         assert_eq!(
             bounds.requests_per_shard, 2,
             "one request reproduces serial dispatch and zero wedges the shard"
@@ -2298,18 +2332,12 @@ mod tests {
             bounds.classifier_batch, 4,
             "a pass cannot carry more memories than the batch holds"
         );
-        check(&bounds).expect("a clamped override resolves consistently");
+        check(&bounds).expect("a clamped lane resolves consistently");
     }
 
     #[test]
-    fn a_zero_override_cannot_wedge_the_shard() {
-        let bounds = resolve(
-            &probe(8 * GIB, 4, 1),
-            &Overrides {
-                wal_batch_bytes: Some(0),
-                ..Overrides::default()
-            },
-        );
+    fn a_machine_with_no_memory_share_cannot_wedge_the_shard() {
+        let bounds = resolve(&probe(0, 4, 1), &Overrides::default());
         assert!(bounds.requests_per_shard >= 2);
         assert!(bounds.llm_fanout >= 1);
         assert!(bounds.inflight_memories >= bounds.llm_fanout);
@@ -2385,6 +2413,7 @@ mod tests {
                 space_graph_cache_share_bytes: 0,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
+                wal_flush_latency: None,
                 shards: 9,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
@@ -2528,6 +2557,7 @@ mod tests {
                 space_graph_cache_share_bytes: 0,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
+                wal_flush_latency: None,
                 shards: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
@@ -2757,6 +2787,7 @@ mod tests {
                 space_graph_cache_share_bytes: 0,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
+                wal_flush_latency: None,
                 shards: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
@@ -2933,7 +2964,7 @@ mod tests {
             "blocking_lanes_ceiling",
             "text_writers_per_shard",
             "embed_passes_per_shard",
-            "wal_batch_bytes",
+            "wal_flush_latency_us",
             "requests_per_shard",
             "max_requests_in_flight",
             "dispatch_permits_per_shard",
@@ -2983,16 +3014,85 @@ mod tests {
 
     #[test]
     fn the_request_lane_rule_is_the_one_the_shard_reads() {
-        assert_eq!(requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES), 15);
-        assert_eq!(requests_per_shard_for(MIN_WAL_BATCH_BYTES), 2);
-        assert_eq!(requests_per_shard_for(0), 2);
-        assert_eq!(requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES * 2), 30);
+        let ms = Duration::from_millis;
+        // One core accepting at 0.3 ms across a 1.5 ms flush, waited out
+        // twice: 0.3 + 3.0 ms in flight at 1/0.3 per ms is eleven requests.
+        assert_eq!(
+            requests_per_shard_for(1, Some(ms(1) + ms(1) / 2), Some(64)),
+            11
+        );
+        assert_eq!(
+            requests_per_shard_for(4, Some(ms(1) + ms(1) / 2), Some(64)),
+            44
+        );
+        assert_eq!(
+            requests_per_shard_for(4, Some(ms(1) + ms(1) / 2), Some(20)),
+            20
+        );
+        assert_eq!(requests_per_shard_for(4, None, Some(64)), 4);
+        assert_eq!(requests_per_shard_for(4, Some(ms(1)), None), 4);
+        assert_eq!(
+            requests_per_shard_for(1, None, None),
+            MIN_REQUESTS_PER_SHARD
+        );
+        assert_eq!(
+            requests_per_shard_for(0, Some(ms(1)), Some(0)),
+            MIN_REQUESTS_PER_SHARD
+        );
+        let input = probe(8 * GIB, 4, 1);
         assert_eq!(
             requests_per_shard_for(
-                resolve(&probe(8 * GIB, 4, 1), &Overrides::default()).wal_batch_bytes
+                4,
+                input.wal_flush_latency,
+                dispatch_slice_for(input.available_memory_bytes, 1)
             ),
-            resolve(&probe(8 * GIB, 4, 1), &Overrides::default()).requests_per_shard,
+            resolve(&input, &Overrides::default()).requests_per_shard,
         );
+    }
+
+    proptest::proptest! {
+        /// The request lane admits at least two requests, never holds more
+        /// requests in flight than the memory share pays for, holds one
+        /// request per core whenever the share pays for it, and never narrows
+        /// as the cores grow.
+        #[test]
+        fn the_request_lane_is_positive_within_the_memory_share_and_grows_with_cores(
+            cores in 1usize..512,
+            shards in 1usize..64,
+            memory in proptest::option::of(0u64..(1 << 42)),
+            flush_us in proptest::option::of(0u64..100_000),
+        ) {
+            let at = |cores: usize| {
+                resolve(
+                    &Probe {
+                        available_memory_bytes: memory,
+                        wal_flush_latency: flush_us.map(Duration::from_micros),
+                        ..probe(memory.unwrap_or(0), cores, shards)
+                    },
+                    &Overrides::default(),
+                )
+            };
+            let b = at(cores);
+            let wider = at(cores * 2);
+            let slice = dispatch_slice_for(memory, shards);
+            proptest::prop_assert!(b.requests_per_shard >= MIN_REQUESTS_PER_SHARD);
+            if let (Some(slice), Some(memory)) = (slice, memory) {
+                if slice >= MIN_REQUESTS_PER_SHARD {
+                    proptest::prop_assert!(b.requests_per_shard <= slice);
+                    proptest::prop_assert!(
+                        (b.requests_per_shard * b.shards) as u64 * REQUEST_DISPATCH_BYTES
+                            <= memory / REQUEST_DISPATCH_SHARE_DIVISOR
+                    );
+                }
+            }
+            proptest::prop_assert!(
+                b.requests_per_shard
+                    >= b.cores_per_shard.min(slice.unwrap_or(usize::MAX))
+            );
+            proptest::prop_assert!(wider.requests_per_shard >= b.requests_per_shard);
+            proptest::prop_assert!(b.dispatch_permits_per_shard >= b.requests_per_shard);
+            proptest::prop_assert_eq!(check(&b), Ok(()));
+        }
     }
 
     // -----------------------------------------------------------------
@@ -3001,14 +3101,19 @@ mod tests {
 
     #[test]
     fn the_pool_caps_resolve_against_the_two_reference_machines() {
+        // Two cores at the measured flush keep 7 requests in flight; the pool
+        // keeps its floor of endpoints warm.
         let small = resolve(&probe(512 * MIB, 2, 1), &Overrides::default());
-        assert_eq!(small.provider_transports_max, 15);
-        assert_eq!(small.tenant_llm_calls, 3);
+        assert_eq!(small.requests_per_shard, 7);
+        assert_eq!(small.provider_transports_max, MIN_PROVIDER_TRANSPORTS);
+        assert_eq!(small.tenant_llm_calls, 1);
         assert_eq!(small.tenant_llm_budget_bytes, 13_421_772);
 
+        // Nine one-core shards keep 4 each: 36 lanes.
         let large = resolve(&probe(24 * GIB, 10, 9), &Overrides::default());
-        assert_eq!(large.provider_transports_max, MAX_PROVIDER_TRANSPORTS);
-        assert_eq!(large.tenant_llm_calls, 33);
+        assert_eq!(large.requests_per_shard, 4);
+        assert_eq!(large.provider_transports_max, 36);
+        assert_eq!(large.tenant_llm_calls, 9);
         assert_eq!(large.tenant_llm_budget_bytes, 644_245_094);
     }
 
@@ -3040,11 +3145,11 @@ mod tests {
     #[test]
     fn the_narrowest_lane_still_admits_one_call_per_tenant() {
         let b = resolve(
-            &probe(512 * MIB, 1, 1),
-            &Overrides {
-                wal_batch_bytes: Some(0),
-                ..Overrides::default()
+            &Probe {
+                wal_flush_latency: None,
+                ..probe(512 * MIB, 1, 1)
             },
+            &Overrides::default(),
         );
         assert_eq!(b.requests_per_shard, 2);
         assert_eq!(
@@ -3073,6 +3178,7 @@ mod tests {
                 space_graph_cache_share_bytes: 0,
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
+                wal_flush_latency: None,
                 shards: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
@@ -3083,7 +3189,7 @@ mod tests {
             b.tenant_llm_budget_bytes,
             MIN_DERIVATION_BUDGET_BYTES / TENANT_SHARE_DIVISOR as u64
         );
-        assert_eq!(b.provider_transports_max, 15);
+        assert_eq!(b.provider_transports_max, MIN_PROVIDER_TRANSPORTS);
         check(&b).expect("an unsensed machine resolves consistently");
     }
 
@@ -3169,11 +3275,11 @@ mod tests {
     }
 
     #[test]
-    fn space_registry_the_default_lane_sizes_the_space_lane_and_readers() {
+    fn space_registry_the_request_lane_sizes_the_space_lane_and_readers() {
         // Fifteen dispatch permits: every permit may wait for a cold open, and
         // every permit plus the four background readers may read one space at
         // once.
-        let b = space_registry_at(GIB, requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES));
+        let b = space_registry_at(GIB, 15);
         assert_eq!(b.open_waiters(), 15);
         assert_eq!(b.read_capacity(), 19);
         assert_eq!(b.cold_opens(), 2);
@@ -3217,13 +3323,13 @@ mod tests {
         assert_eq!(tiny.max_resident(), 2);
 
         // At the 64 MiB cache ceiling one shard's descriptor slice binds: the
-        // default limit less a 140-descriptor reserve, quartered, is 221
-        // descriptors at two per space.
+        // default limit less a 132-descriptor reserve (13 pooled transports),
+        // quartered, is 223 descriptors at two per space.
         let huge = space_registry_at(1024 * GIB, 15);
         assert_eq!(huge.slot_cache_bytes(), 64 * MIB);
-        assert_eq!(huge.max_resident(), 110);
+        assert_eq!(huge.max_resident(), 111);
         assert_eq!(huge.segment_handles_per_slot(), 1);
-        assert_eq!(space_registry_at(u64::MAX, 15).max_resident(), 110);
+        assert_eq!(space_registry_at(u64::MAX, 15).max_resident(), 111);
     }
 
     #[test]
@@ -3364,15 +3470,16 @@ mod tests {
 
     #[test]
     fn fd_share_the_reserve_is_taken_before_the_share() {
-        // One shard with 15 pooled transports holds 64 + 16 + 15 × 4
+        // One 64-core shard at the measured flush admits 205 requests and
+        // pools the transport ceiling, so it holds 64 + 16 + 128 × 4
         // descriptors outside its resident spaces and client connections. The
-        // 15 requests it admits hold sockets counted in `max_connections`, not
+        // requests it admits hold sockets counted in `max_connections`, not
         // here.
         let one = resolve(&probe_with_fds(8 * GIB, 1, 4096), &Overrides::default());
-        assert_eq!(one.requests_per_shard, 15);
-        assert_eq!(one.provider_transports_max, 15);
-        assert_eq!(one.fd_reserve, 140);
-        assert_eq!(one.segment_handle_fd_share, (4096 - 140) / 4);
+        assert_eq!(one.requests_per_shard, 205);
+        assert_eq!(one.provider_transports_max, MAX_PROVIDER_TRANSPORTS);
+        assert_eq!(one.fd_reserve, 592);
+        assert_eq!(one.segment_handle_fd_share, (4096 - 592) / 4);
 
         // The reserve grows with the shards and the transports they pool.
         let eight = resolve(&probe_with_fds(8 * GIB, 8, 4096), &Overrides::default());
@@ -3382,7 +3489,7 @@ mod tests {
                 + 8 * FD_RESERVE_PER_SHARD
                 + eight.provider_transports_max * SOCKETS_PER_PROVIDER_TRANSPORT
         );
-        assert_eq!(eight.fd_reserve, 64 + 8 * 16 + 120 * 4);
+        assert_eq!(eight.fd_reserve, 64 + 8 * 16 + 128 * 4);
         assert!(eight.fd_reserve > one.fd_reserve);
     }
 
@@ -3458,12 +3565,12 @@ mod tests {
             small.max_connections,
             (after - small.segment_handle_fd_share) / CONNECTION_FD_DIVISOR
         );
-        assert_eq!(small.max_connections, (1024 - 140 - 221) / 2);
+        assert_eq!(small.max_connections, (1024 - 592 - 108) / 2);
 
         // A raised limit buys connections up to the ceiling and no further.
         let raised = at(4096);
         assert!(raised.max_connections > small.max_connections);
-        assert_eq!(raised.max_connections, (4096 - 140 - 989) / 2);
+        assert_eq!(raised.max_connections, (4096 - 592 - 876) / 2);
         assert_eq!(at(65_536).max_connections, MAX_CONNECTIONS);
         assert_eq!(at(usize::MAX).max_connections, MAX_CONNECTIONS);
 
@@ -3472,7 +3579,14 @@ mod tests {
         assert_eq!(at(10).max_connections, MIN_CONNECTIONS);
         assert_eq!(
             MachineBounds::default().max_connections,
-            small.max_connections
+            resolve(
+                &Probe {
+                    fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
+                    ..Probe::unconfigured()
+                },
+                &Overrides::default()
+            )
+            .max_connections
         );
     }
 
@@ -3525,11 +3639,11 @@ mod tests {
 
     #[test]
     fn slot_fds_the_handle_floor_lowers_residency_rather_than_the_limit() {
-        // 16 GiB on 8 shards at 1696 descriptors: the reserve is 672, so the
+        // 16 GiB on 8 shards at 1728 descriptors: the reserve is 704, so the
         // share is 256 and a shard's 32 hold only 16 spaces at two each,
         // though the memory pays for 48.
-        let machine = resolve(&probe_with_fds(16 * GIB, 8, 1696), &Overrides::default());
-        assert_eq!(machine.fd_reserve, 672);
+        let machine = resolve(&probe_with_fds(16 * GIB, 8, 1728), &Overrides::default());
+        assert_eq!(machine.fd_reserve, 704);
         assert_eq!(machine.segment_handle_fd_share, 256);
         let memory_only = machine.space_records_cache_share_bytes
             / slot_charge(
@@ -3545,9 +3659,10 @@ mod tests {
         assert_eq!(b.segment_handles_per_slot(), 1);
         assert_eq!(b.slot_fds(), 2);
 
-        // One shard on the same machine keeps what memory pays for and spends
-        // the spare descriptors on segment handles: 389 over 50 spaces.
-        let one = resolve(&probe_with_fds(16 * GIB, 1, 1696), &Overrides::default());
+        // One shard on the same memory keeps what memory pays for and spends
+        // the spare descriptors on segment handles: 389 over 50 spaces, once
+        // the limit covers its 592-descriptor reserve.
+        let one = resolve(&probe_with_fds(16 * GIB, 1, 2148), &Overrides::default());
         assert_eq!(one.segment_handle_fd_share, 389);
         let b = space_registry_bounds(&one, one.requests_per_shard);
         assert_eq!(b.max_resident(), 50);

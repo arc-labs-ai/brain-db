@@ -180,7 +180,7 @@ This means most operations don't cross shard boundaries. The cross-shard concurr
 
 Each shard has a concurrency budget (CPU time, memory, etc.). Brain doesn't oversubscribe:
 
-- Dispatch admission is capped by a permit count derived from the WAL group-commit batch budget — 15 in-flight requests at the 60 KiB default.
+- Dispatch admission is capped by a permit count derived from the memory share, never below the request lane that keeps the shard's cores busy across a WAL flush.
 - Readers compete for the rest.
 - Background workers yield generously.
 

@@ -181,7 +181,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Response.** Nothing is rejected locally. There is no depth limit and no overload error — concurrency is bounded structurally rather than by admission control. Each shard holds at most `max_concurrent_passes` requests open, derived from the width of the provider runtime they run on ([`02_inference_pipeline.md`](02_inference_pipeline.md) §8).
 
-There *is* an embed queue, and it is unbounded: a shard's thread-local `EMBED_QUEUE` holds every text waiting on a vector ([`04_batching_gpu.md`](04_batching_gpu.md) §3). What bounds it in practice is upstream — a shard admits at most fifteen concurrent requests at the default WAL batch budget, so no more than that many can be waiting. Nothing in the queue itself would stop growing if that bound were raised.
+There *is* an embed queue, and it is unbounded: a shard's thread-local `EMBED_QUEUE` holds every text waiting on a vector ([`04_batching_gpu.md`](04_batching_gpu.md) §3). What bounds it in practice is upstream — a shard admits at most `dispatch_permits_per_shard` concurrent requests ([`../14_concurrency/02_writer_model.md`](../14_concurrency/02_writer_model.md)), so no more than that many can be waiting. Nothing in the queue itself would stop growing if that bound were raised.
 
 Load arriving while a request is open does not open new requests beyond the bound; it **widens the next batch**, which is where the round-trip saving comes from. A saturated shard slows down instead of shedding embeds.
 

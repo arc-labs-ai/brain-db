@@ -53,8 +53,11 @@ the available memory the process senses (its cgroup limit or the host's), at
 The bound is derived from memory, not configured. `REQUEST_DISPATCH_BYTES` is
 64 KiB: 512 concurrent 1,600-byte ENCODEs raised the process's RSS by about
 30 MiB, some 60 KiB per request in flight (body, embedding, WAL record,
-response, task state). Memory that could not be sensed lands on the derivation
-lane's `requests_per_shard` (15 at the defaults), and the floor of two is the
+response, task state). Memory that could not be sensed lands on the request
+lane `requests_per_shard`: the shard's cores accept at `cores_per_shard /
+ACCEPT_CPU_PER_REQUEST`, and a request stays for its accept plus at most two WAL
+flushes, measured once at boot (Little's law), capped by the memory share and one
+per core when the flush or the memory is unknown. The floor of two is the
 smallest bound that means anything. One connection may hold
 `max_dispatched_requests`, every shard's permits together, in flight.
 

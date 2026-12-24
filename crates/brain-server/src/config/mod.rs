@@ -614,18 +614,6 @@ pub struct ShardConfig {
     pub arena_capacity_bytes: u64,
     #[serde(deserialize_with = "deserialize_human_bytes")]
     pub wal_segment_size_bytes: u64,
-    /// Bytes the WAL group-commit batch accumulates before it flushes, and
-    /// with it how many requests one shard admits and dispatches at once
-    /// (`wal_batch_bytes / 4 KiB`, never below two).
-    ///
-    /// Unset takes the shipped budget of 60 KiB, which is fifteen requests.
-    /// Raising it amortises an fsync over more records and admits more
-    /// concurrency; lowering it commits sooner. A value admitting fewer than
-    /// two requests is clamped, because one reproduces serial dispatch and
-    /// zero wedges the shard — the resolved figure is reported at boot and at
-    /// `GET /v1/bounds`.
-    #[serde(default, deserialize_with = "deserialize_optional_human_bytes")]
-    pub wal_batch_bytes: Option<u64>,
     /// The share of write embedding passes, in percent, that may send one
     /// hedge when a pass is still open past the delay the shard observed
     /// for passes of its size. `0` sends no hedge. Refused above
@@ -2315,20 +2303,6 @@ where
     parse_human_bytes(&s).map_err(serde::de::Error::custom)
 }
 
-/// Byte size for a knob the operator may leave unset, in the same spelling the
-/// required ones take.
-fn deserialize_optional_human_bytes<'de, D>(d: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<String>::deserialize(d)? {
-        None => Ok(None),
-        Some(s) => parse_human_bytes(&s)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-    }
-}
-
 /// Parse a byte size like "1GiB", "256MiB", "1024", "1MB".
 pub fn parse_human_bytes(s: &str) -> Result<u64, ConfigError> {
     let s = s.trim();
@@ -2423,11 +2397,7 @@ fn coercion_reference() -> toml::Value {
             .expect("invariant: StatementVectorsConfig serializes to TOML"),
     );
     let shard = reference["shard"].as_table_mut().expect("shard table");
-    for field in [
-        "arena_capacity_bytes",
-        "wal_segment_size_bytes",
-        "wal_batch_bytes",
-    ] {
+    for field in ["arena_capacity_bytes", "wal_segment_size_bytes"] {
         shard.insert(field.to_owned(), toml::Value::String(String::new()));
     }
     reference
@@ -2623,10 +2593,6 @@ impl Config {
 
     pub fn bounds_overrides(&self) -> brain_core::bounds::Overrides {
         brain_core::bounds::Overrides {
-            wal_batch_bytes: self
-                .shard
-                .wal_batch_bytes
-                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
             llm_fanout: self.workers.extractor.batch_size,
             inflight_memories_ceiling: self.bounds.inflight_memories_ceiling,
             derivation_preparation_bytes: self.bounds.derivation_preparation_bytes,
@@ -2655,7 +2621,6 @@ impl Config {
             shard: ShardConfig {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
-                wal_batch_bytes: None,
                 write_embed_hedge_percent: default_write_embed_hedge_percent(),
             },
             bounds: BoundsConfig::default(),

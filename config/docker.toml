@@ -99,13 +99,6 @@ allow_local_base_url = false
 # Override via BRAIN__SHARD__ARENA_CAPACITY_BYTES=4GiB at runtime.
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "64MiB"
-# wal_batch_bytes is the group-commit batch budget: bytes the WAL accumulates
-# before it flushes, and with it how many requests one shard admits and
-# dispatches at once (the budget divided by a 4 KiB record, never below two).
-# Left unset it is 60 KiB, which is fifteen requests. Raising it amortises an
-# fsync over more records and admits more concurrency; lowering it commits
-# sooner. The figure in force is reported at GET /v1/bounds.
-# wal_batch_bytes = "60KiB"
 # A write embedding pass still open past the 90th percentile this shard has
 # observed for passes of its size sends one identical pass through the same
 # embedder; the first answer is used. At most this percent of passes send one.

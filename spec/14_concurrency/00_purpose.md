@@ -159,7 +159,7 @@ The write hot path, per request:
 
 There's no lock acquisition. Steps 1–3 of two requests may overlap; step 4 cannot. The transaction body contains no await point, so once a request enters it the executor has nowhere else to go until `commit()` returns — serialization is structural, not enforced.
 
-The admission bound is derived from the WAL group-commit batch budget rather than configured on its own: `max_batch_bytes / 4 KiB`, floored at two. Two is the smallest bound that means anything — one would reproduce serial dispatch, zero would wedge the shard. At the default 60 KiB batch, the bound is 15. Widening the commit window and its batch budget widens the concurrency to match.
+The admission bound is derived, not configured: the shard's slice of a sixteenth of available memory at 64 KiB per request, never below the request lane `requests_per_shard`. The lane is Little's law over the shard's cores and its WAL: the cores accept at `cores_per_shard / ACCEPT_CPU_PER_REQUEST`, and a request stays for its accept plus at most two flushes, whose latency is measured once at boot. Both are floored at two — the smallest bound that means anything: one would reproduce serial dispatch, zero would wedge the shard. A slower device widens the lane to keep the cores busy.
 
 When every permit is out, the shard parks on its receive. It does not shed: the request stays in the channel and is served in arrival order. Parking the receive also parks the shard's cheap requests, which is deliberate — in-order service of a saturated shard is preferable to a second scheduling lane with unreasoned starvation behavior.
 

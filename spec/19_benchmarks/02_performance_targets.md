@@ -575,7 +575,7 @@ The window is what bounds the amortisation, and it is deliberately short — ten
 - A write arriving alone pays one fsync and 100 µs of waiting for company that never comes.
 - Writes arriving concurrently coalesce, up to the point where either the window closes or 60 KiB of records have accumulated.
 
-Concurrency inside the window is therefore the whole mechanism, and the shard's request admission is sized from this configuration so the two cannot drift: the in-flight bound is `max_batch_bytes / 4 KiB` — **15** at shipped defaults, with 4 KiB taken as the dominant `EncodePayload` record size — so the shard admits exactly as many concurrent requests as the fsync-amortisation window can use (`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the window and the batch budget widens the concurrency with them.
+Concurrency inside the window is therefore the whole mechanism. The shard's request lane, `requests_per_shard`, is sized by Little's law so the device always has records to amortise: the shard's cores accept at `cores_per_shard / ACCEPT_CPU_PER_REQUEST` (0.3 ms of core time per write, measured), and a request stays for its accept plus at most two WAL flushes, whose latency is measured once at boot (`brain_core::bounds::requests_per_shard_for`). A slower device widens the lane; the memory share caps it.
 
 The payoff: a batch of *n* records costs one fsync instead of *n*, so ENCODE throughput can exceed the device's raw fsync rate. The ceiling is not the device, though — see §6: a text ENCODE's dominant cost is upstream of the WAL.
 

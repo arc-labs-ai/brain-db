@@ -250,6 +250,7 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
         &brain_server::machine::probe(
             brain_server::machine::available_memory_bytes(),
             brain_server::machine::fd_soft_limit(),
+            None,
             1,
         ),
         &brain_core::bounds::Overrides::default(),

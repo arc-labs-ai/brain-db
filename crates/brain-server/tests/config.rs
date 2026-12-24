@@ -574,15 +574,6 @@ fn shipped_environment_keys_are_accepted() {
 }
 
 #[test]
-fn env_override_accepts_bare_digits_for_optional_byte_size() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_tmp(&dir, MINIMAL_CONFIG);
-    let env = HashMap::from([("BRAIN__SHARD__WAL_BATCH_BYTES".into(), "16384".into())]);
-    let (cfg, _) = Config::load_with_env(&path, &env).unwrap();
-    assert_eq!(cfg.shard.wal_batch_bytes, Some(16384));
-}
-
-#[test]
 fn env_override_replaces_string_field() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_tmp(&dir, MINIMAL_CONFIG);

@@ -57,7 +57,7 @@ mod tests {
             "blocking_lanes_ceiling",
             "text_writers_per_shard",
             "embed_passes_per_shard",
-            "wal_batch_bytes",
+            "wal_flush_latency_us",
             "requests_per_shard",
             "max_requests_in_flight",
             "classifier_batch",

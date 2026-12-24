@@ -317,7 +317,7 @@ A shard is the unit of internal scaling within a node. Targets are per-shard, as
 |---|---|---|
 | Memories per shard | 10⁶ – 10⁷ | Sweet spot is 1–10 million. Beyond 10M, TLB pressure on the arena starts to matter (see §3.3 above). |
 | Active connections per shard | up to 1000 | Each connection costs 2–4 KiB resident. 1000 connections per shard is a soft limit; spread across shards if higher. |
-| Concurrent in-flight operations per shard | 15 at the shipped defaults | A hard permit bound, not a target: `max_batch_bytes / 4 KiB`, floored at 2 — 60 KiB / 4 KiB at the defaults (`crates/brain-server/src/shard/mod.rs:4718,4725-4726`). Widening the WAL commit window and its batch budget widens this with it. Admission is in order, so a saturated shard queues rather than reordering. |
+| Concurrent in-flight operations per shard | Derived per machine | A hard permit bound, not a target: the shard's slice of a sixteenth of available memory at 64 KiB per request, never below the request lane `requests_per_shard` — the cores' accept rate (`cores_per_shard / ACCEPT_CPU_PER_REQUEST`) times an accept plus two boot-measured WAL flushes, floored at 2 (`brain_core::bounds::requests_per_shard_for`). Admission is in order, so a saturated shard queues rather than reordering. |
 
 ### 1.2 Latency
 

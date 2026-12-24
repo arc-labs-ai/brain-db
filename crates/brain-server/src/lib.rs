@@ -270,6 +270,7 @@ pub fn run() -> ExitCode {
     let memory = machine::memory_reading();
     let available = memory.map(|reading| reading.bytes);
     let fd_soft_limit = machine::fd_soft_limit();
+    let wal_flush_latency = machine::wal_flush_latency(&cfg.storage.data_dir);
     // Every sizing value this process runs with, resolved from one reading of
     // the machine and the operator's overrides. The table carries
     // the page caches, lexical writer heaps, derivation budget and every
@@ -280,7 +281,12 @@ pub fn run() -> ExitCode {
     // The whole table is logged and served at `GET /v1/bounds`, because a
     // sizing value nobody reports is one nobody can tell is wrong.
     let bounds = brain_core::bounds::resolve(
-        &machine::probe(available, fd_soft_limit, cfg.storage.shards()),
+        &machine::probe(
+            available,
+            fd_soft_limit,
+            wal_flush_latency,
+            cfg.storage.shards(),
+        ),
         &cfg.bounds_overrides(),
     );
     // Every shard keeps two spaces resident with a segment handle each, so a
@@ -313,7 +319,7 @@ pub fn run() -> ExitCode {
             blocking_lanes_ceiling = bounds.blocking_lanes_ceiling,
             text_writers_per_shard = bounds.text_writers_per_shard,
             embed_passes_per_shard = bounds.embed_passes_per_shard,
-            wal_batch_bytes = bounds.wal_batch_bytes,
+            wal_flush_latency_us = bounds.wal_flush_latency_us,
             requests_per_shard = bounds.requests_per_shard,
             max_requests_in_flight = bounds.max_requests_in_flight,
             classifier_batch = bounds.classifier_batch,
@@ -337,16 +343,6 @@ pub fn run() -> ExitCode {
             blocking_threads_total = bounds.blocking_threads_total,
             "sizing bounds resolved against this machine"
         );
-        if let Some(asked) = cfg.shard.wal_batch_bytes {
-            if asked != bounds.wal_batch_bytes as u64 {
-                tracing::warn!(
-                    requested_bytes = asked,
-                    in_force_bytes = bounds.wal_batch_bytes,
-                    requests_per_shard = bounds.requests_per_shard,
-                    "shard.wal_batch_bytes was clamped: a shard dispatching fewer than two                      requests at once reproduces serial dispatch"
-                );
-            }
-        }
     } else {
         tracing::warn!(
             in_force = ?brain_core::bounds::active(),

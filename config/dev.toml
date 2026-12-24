@@ -55,13 +55,6 @@ replica_dir = "./data/destruction-log"
 # signing_seed = "..."
 
 [shard]
-# wal_batch_bytes is the group-commit batch budget: bytes the WAL accumulates
-# before it flushes, and with it how many requests one shard admits and
-# dispatches at once (the budget divided by a 4 KiB record, never below two).
-# Left unset it is 60 KiB, which is fifteen requests. Raising it amortises an
-# fsync over more records and admits more concurrency; lowering it commits
-# sooner. The figure in force is reported at GET /v1/bounds.
-# wal_batch_bytes = "60KiB"
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "256MiB"
 

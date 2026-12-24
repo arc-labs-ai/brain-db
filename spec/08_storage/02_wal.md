@@ -176,7 +176,7 @@ Brain trusts the kernel's sync semantics. Operators are responsible for using st
 
 **No WAL throughput figure has been measured.** What bounds it is one `write_at` plus one `fdatasync` per batch, amortised across every record enqueued during the previous sync, on one shard's executor — so the ceiling is the device's sync rate times the mean batch size, and both are the deployment's.
 
-A tighter bound sits above the device: a shard admits at most 15 concurrent requests at the default batch budget (§8), so no more than that many writer batches can be inside one window regardless of offered load.
+A tighter bound sits above the device: a shard admits at most `dispatch_permits_per_shard` concurrent requests ([`../14_concurrency/02_writer_model.md`](../14_concurrency/02_writer_model.md)), so no more than that many writer batches can be inside one window regardless of offered load.
 
 The write rate is per-shard, and shards are independent (§11 under Durability), so aggregate throughput scales with the shard count until the device saturates. Measure it on the deployment rather than quoting a figure.
 
@@ -953,7 +953,7 @@ If the workload has many small writes and the group-commit window does not gathe
 - High WAL write latency.
 - Write throughput well below what the device's IOPS suggest.
 
-**There is nothing to tune.** The group-commit window and the batch budget are compiled-in defaults with no configuration path (§8 under Overview, §4 above), and the segment size key that does exist reaches nothing (§4 under Overview). Salience-update coalescing is already unconditional (§9 under Record Formats).
+**There is nothing to tune.** The group commit has no window and no batch budget (§8 under Overview); the request lane that feeds it is derived from the cores and the boot-measured flush latency, and the segment size key that does exist reaches nothing (§4 under Overview). Salience-update coalescing is already unconditional (§9 under Record Formats).
 
 What is left is structural: the shard's own dispatch bound caps how many writer batches a window can hold, so a shard that cannot fill its windows is a shard whose request concurrency is the limit, not its WAL. Add shards. Changing the window itself means changing `GroupCommitConfig::default()` and rebuilding.
 

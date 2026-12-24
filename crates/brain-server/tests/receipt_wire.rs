@@ -432,7 +432,7 @@ async fn distinct_idempotency_keys_each_ack_once_across_concurrent_writers() {
     let server = support_harness::start_with_real_keystore_from_config(
         dir.path(),
         support_harness::stub_dispatcher(),
-        |cfg| cfg.shard.wal_batch_bytes = Some(32 * 1024),
+        |_| {},
     )
     .await;
     let mut setup = connect(&server).await;

@@ -253,6 +253,62 @@ pub fn fd_soft_limit() -> Option<usize> {
     }
 }
 
+/// Timed rounds of [`wal_flush_latency`]: the fewest whose median discards
+/// one outlier on either side.
+const WAL_FLUSH_SAMPLES: usize = 3;
+
+/// The file [`wal_flush_latency`] times its flushes on, removed after the
+/// measurement.
+const WAL_FLUSH_PROBE_FILE: &str = ".wal-flush-probe";
+
+/// How long one durable WAL flush takes on the device holding `data_dir`, or
+/// `None` when the probe file could not be written, flushed or removed.
+///
+/// Each round appends one [`WAL_RECORD_BUDGET_BYTES`] record to the end of a
+/// file and `fdatasync`s it, as a group commit appends to its segment; the
+/// first round, which also creates the file, is not timed. The median of the
+/// timed rounds is returned. Taken once at boot, before the sizing table is
+/// resolved, so every bound derived from it describes one reading of the
+/// device.
+#[must_use]
+pub fn wal_flush_latency(data_dir: &std::path::Path) -> Option<std::time::Duration> {
+    let path = data_dir.join(WAL_FLUSH_PROBE_FILE);
+    let measured = time_wal_flushes(&path);
+    let removed = std::fs::remove_file(&path);
+    match (measured, removed) {
+        (Ok(latency), Ok(())) => Some(latency),
+        (Err(error), _) | (Ok(_), Err(error)) => {
+            tracing::debug!(
+                error = %error,
+                path = %path.display(),
+                "the WAL flush latency could not be measured; the request lane holds one request per core"
+            );
+            None
+        }
+    }
+}
+
+fn time_wal_flushes(path: &std::path::Path) -> std::io::Result<std::time::Duration> {
+    use std::io::Write as _;
+    let record = vec![0_u8; WAL_RECORD_BUDGET_BYTES];
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(&record)?;
+    file.sync_all()?;
+    let mut rounds = [std::time::Duration::ZERO; WAL_FLUSH_SAMPLES];
+    for round in &mut rounds {
+        let started = std::time::Instant::now();
+        file.write_all(&record)?;
+        file.sync_data()?;
+        *round = started.elapsed();
+    }
+    rounds.sort_unstable();
+    Ok(rounds[WAL_FLUSH_SAMPLES / 2])
+}
+
 /// Derivation's share of a given ceiling, before the floor.
 ///
 /// The floor on
@@ -557,8 +613,11 @@ impl BootMemory {
             .min(preparation_bytes / 2 / PREPARATION_BYTES_PER_DECLARATION_BYTE);
         parser.max_work = parser.max_work.min(preparation_bytes / 64);
 
+        // One schema page record fits the bytes the shard's request lane
+        // brings to one group commit, less one ordinary write record.
         let wal_payload_bytes = bounds
-            .wal_batch_bytes
+            .requests_per_shard
+            .saturating_mul(WAL_RECORD_BUDGET_BYTES)
             .checked_sub(WAL_RECORD_BUDGET_BYTES + HEADER_LEN + FOOTER_LEN)
             .ok_or(SchemaBudgetError::Allocation)?
             .min(MAX_PAYLOAD as usize);
@@ -873,7 +932,8 @@ pub fn resident_space_bytes_per_shard(bounds: &brain_core::bounds::MachineBounds
 /// installed. The memory cascade is the sensor's own — a cgroup v2 limit, then
 /// a cgroup v1 limit, then what the host reports available, whichever binds
 /// first — so no caller senses memory a second time. The descriptor limit is
-/// the [`fd_soft_limit`] reading taken at the same moment. The core count is
+/// the [`fd_soft_limit`] reading taken at the same moment, and the flush
+/// latency is the [`wal_flush_latency`] reading. The core count is
 /// `available_parallelism`, which honours the process's CPU quota and
 /// affinity; each shard's blocking pool is sized from it
 /// ([`brain_core::bounds::BlockingLanes`]).
@@ -881,6 +941,7 @@ pub fn resident_space_bytes_per_shard(bounds: &brain_core::bounds::MachineBounds
 pub fn probe(
     available_bytes: Option<u64>,
     fd_soft_limit: Option<usize>,
+    wal_flush_latency: Option<std::time::Duration>,
     shards: usize,
 ) -> brain_core::bounds::Probe {
     brain_core::bounds::Probe {
@@ -897,6 +958,7 @@ pub fn probe(
             .unwrap_or(0),
         embedding_cache_bytes: embed_cache_for(available_bytes),
         fd_soft_limit,
+        wal_flush_latency,
         shards,
         text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,
     }
@@ -1568,7 +1630,7 @@ mod linux {
             );
             let preparation = |bytes| {
                 brain_core::bounds::resolve(
-                    &crate::machine::probe(Some(bytes), None, 1),
+                    &crate::machine::probe(Some(bytes), None, None, 1),
                     &brain_core::bounds::Overrides::default(),
                 )
                 .derivation_preparation_bytes
@@ -1625,9 +1687,18 @@ mod tests {
 
     fn resolved(available: Option<u64>, shards: usize) -> brain_core::bounds::MachineBounds {
         brain_core::bounds::resolve(
-            &probe(available, None, shards),
+            &probe(available, None, None, shards),
             &brain_core::bounds::Overrides::default(),
         )
+    }
+
+    #[test]
+    fn the_wal_flush_probe_measures_the_data_directory_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let latency = wal_flush_latency(dir.path()).expect("a writable directory is measured");
+        assert!(latency > std::time::Duration::ZERO);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(wal_flush_latency(&dir.path().join("absent")), None);
     }
 
     #[test]
@@ -1676,7 +1747,9 @@ mod tests {
     /// the resolved table cannot see and nothing reports.
     #[test]
     fn every_share_this_sensor_computes_reaches_the_probe() {
-        let p = probe(Some(8 * GIB), Some(4096), 9);
+        let flush = std::time::Duration::from_micros(330);
+        let p = probe(Some(8 * GIB), Some(4096), Some(flush), 9);
+        assert_eq!(p.wal_flush_latency, Some(flush));
         assert_eq!(
             p.derivation_share_bytes,
             derivation_share_for(Some(8 * GIB))
@@ -1704,7 +1777,7 @@ mod tests {
     fn the_sensed_descriptor_limit_sizes_the_segment_handle_share() {
         let resolve = |fds| {
             brain_core::bounds::resolve(
-                &probe(Some(8 * GIB), fds, 2),
+                &probe(Some(8 * GIB), fds, None, 2),
                 &brain_core::bounds::Overrides::default(),
             )
         };
@@ -1814,7 +1887,7 @@ mod tests {
         let cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .ok();
-        let p = probe(available_memory_bytes(), fd_soft_limit(), 7);
+        let p = probe(available_memory_bytes(), fd_soft_limit(), None, 7);
         assert_eq!(p.shards, 7);
         assert_eq!(p.cores, cores);
         let bounds = brain_core::bounds::resolve(&p, &brain_core::bounds::Overrides::default());
@@ -1838,9 +1911,11 @@ mod tests {
     /// not refuse to start on its own derivation.
     #[test]
     fn the_resolved_table_for_this_host_is_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let flush = wal_flush_latency(dir.path());
         for shards in [1usize, 2, 9, 64] {
             let bounds = brain_core::bounds::resolve(
-                &probe(available_memory_bytes(), fd_soft_limit(), shards),
+                &probe(available_memory_bytes(), fd_soft_limit(), flush, shards),
                 &brain_core::bounds::Overrides::default(),
             );
             brain_core::bounds::check(&bounds)
@@ -2009,7 +2084,7 @@ mod tests {
             let bounds = brain_core::bounds::resolve(
                 &brain_core::bounds::Probe {
                     cores: Some(2),
-                    ..probe(available, None, shards)
+                    ..probe(available, None, None, shards)
                 },
                 &brain_core::bounds::Overrides::default(),
             );

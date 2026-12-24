@@ -389,7 +389,7 @@ Measure on the deployment hardware when sizing the write path.
 
 Multiple ENCODE operations from different agents (different shards) run independently.
 
-Within a shard they overlap. The shard admits up to 15 concurrent dispatches at the default WAL batch budget, so while one ENCODE waits on its group-commit fsync, others are appending or committing. What does *not* overlap is the redb transaction: its body holds no await, so on the shard's single-threaded executor the commits run one after another with nothing interleaved. Concurrency between requests, serialization of the transaction.
+Within a shard they overlap. The shard admits up to `dispatch_permits_per_shard` concurrent dispatches, never fewer than its request lane `requests_per_shard` (the cores' accept rate across two WAL flushes), so while one ENCODE waits on its group-commit fsync, others are appending or committing. What does *not* overlap is the redb transaction: its body holds no await, so on the shard's single-threaded executor the commits run one after another with nothing interleaved. Concurrency between requests, serialization of the transaction.
 
 The ordering consequence is worth stating plainly: two concurrent ENCODEs on one shard may be assigned LSNs in one order and commit in the other. Nothing downstream may assume LSN order implies commit order — which is why the shard's durable watermark tracks a contiguous committed prefix instead of a maximum ([14.02 §13a](../14_concurrency/02_writer_model.md)).
 
