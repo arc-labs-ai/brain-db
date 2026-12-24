@@ -728,8 +728,21 @@ async fn wait_next<T: 'static>(
     recv.or(stop).or(ctrl).or(timer).await
 }
 
+/// How long the loop sleeps before its next wake: until its commit deadline,
+/// but while no pooled writer is free at most the pool's release bound, so a
+/// waiter's release request is seen within that bound even when this
+/// indexer's own commit interval is longer.
 #[cfg(target_os = "linux")]
-const IDLE_WRITER_RELEASE_INTERVAL: Duration = Duration::from_secs(1);
+fn holder_wait(until_commit: Duration, pool: &brain_index::WriterPermits) -> Duration {
+    if pool.available() == 0 {
+        until_commit.min(pool.release_bound())
+    } else {
+        until_commit
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod holder_wait_tests;
 
 #[cfg(target_os = "linux")]
 async fn run_loop(
@@ -747,11 +760,7 @@ async fn run_loop(
     loop {
         let deadline = last_commit + policy.interval;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let remaining = if writers.indexes().writers().available() == 0 {
-            remaining.min(IDLE_WRITER_RELEASE_INTERVAL)
-        } else {
-            remaining
-        };
+        let remaining = holder_wait(remaining, writers.indexes().writers());
 
         match wait_next(&rx, &shutdown, &control, remaining).await {
             NextOp::Op(StatementTextOp::CloseSpace {

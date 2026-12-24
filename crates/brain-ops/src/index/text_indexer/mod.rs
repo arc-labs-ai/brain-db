@@ -293,11 +293,6 @@ impl Default for CommitPolicy {
     }
 }
 
-/// How long shard teardown waits for a text indexer's final commit before it
-/// stops waiting and logs. It bounds the wait rather than racing a commit of
-/// one batch.
-pub const TEARDOWN_FLUSH_WAIT: Duration = Duration::from_secs(5);
-
 impl CommitPolicy {
     /// Build from explicit values (the `[index]` config knobs
     /// `tantivy_commit_n` / `tantivy_commit_ms`, plumbed at shard
@@ -308,14 +303,28 @@ impl CommitPolicy {
     }
 }
 
-/// How long a stopping indexer keeps retrying deferred writer checkouts: the
-/// teardown wait less one writer release bound, the longest a holder of an
-/// idle writer takes to give it back. The stopping indexer's own commit
-/// interval does not shorten it. A release bound at or past the teardown wait
-/// leaves no retry.
+/// The longest a text indexer waits between two retries of a deferred writer
+/// checkout; retries back off from 25 ms by doubling up to it.
+const CHECKOUT_RETRY_CAP: Duration = Duration::from_secs(1);
+
+/// How long a stopping indexer keeps retrying deferred writer checkouts: one
+/// writer release bound, within which a holder of an idle writer sees the
+/// stopping indexer's request and gives a writer back, then one retry delay
+/// cap, within which the stopping indexer's next retry finds it. The stopping
+/// indexer's own commit interval does not shorten it.
 #[must_use]
 pub fn shutdown_retry_window(writers: &brain_index::WriterPermits) -> Duration {
-    TEARDOWN_FLUSH_WAIT.saturating_sub(writers.release_bound())
+    writers.release_bound().saturating_add(CHECKOUT_RETRY_CAP)
+}
+
+/// How long shard teardown waits for a text indexer's final commit before it
+/// stops waiting and logs: the shutdown retry window, then one more writer
+/// release bound for the commit itself, since the pool's release bound is the
+/// commit interval its indexers run, the period within which a commit policy
+/// already requires each commit to finish.
+#[must_use]
+pub fn teardown_flush_wait(writers: &brain_index::WriterPermits) -> Duration {
+    shutdown_retry_window(writers).saturating_add(writers.release_bound())
 }
 
 #[cfg(test)]

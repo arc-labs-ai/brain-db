@@ -605,8 +605,6 @@ struct MemoryWriterFields {
 const CHECKOUT_RETRIES: u32 = 8;
 #[cfg(target_os = "linux")]
 const CHECKOUT_RETRY_BASE_MS: u64 = 25;
-#[cfg(target_os = "linux")]
-const CHECKOUT_RETRY_CAP_MS: u64 = 1_000;
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -667,7 +665,8 @@ impl PendingCheckout {
             CheckoutError::CustodyUnavailable(_) | CheckoutError::Withdrawn(_)
         );
         if transient && attempts < CHECKOUT_RETRIES {
-            let delay_ms = (CHECKOUT_RETRY_BASE_MS << attempts).min(CHECKOUT_RETRY_CAP_MS);
+            let delay_ms = (CHECKOUT_RETRY_BASE_MS << attempts)
+                .min(super::CHECKOUT_RETRY_CAP.as_millis() as u64);
             *self = Self::Retry {
                 attempts: attempts + 1,
                 at: Instant::now() + Duration::from_millis(delay_ms),
@@ -999,8 +998,7 @@ async fn run_loop(
                 }
             }
             NextOp::Disconnected | NextOp::Shutdown => {
-                let retry_budget =
-                    Duration::from_millis(u64::from(CHECKOUT_RETRIES) * CHECKOUT_RETRY_CAP_MS);
+                let retry_budget = super::CHECKOUT_RETRY_CAP * CHECKOUT_RETRIES;
                 let retry_until = Instant::now()
                     + retry_budget.min(super::shutdown_retry_window(writers.indexes().writers()));
                 if let Some(flight) = repair_flight.take() {

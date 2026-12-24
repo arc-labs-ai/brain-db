@@ -7383,11 +7383,6 @@ fn spawn_shard_with_bounds(
 // Shard main loop
 // ---------------------------------------------------------------------------
 
-/// How long shard teardown waits for a lexical indexer's final commit
-/// before giving up and logging.
-const LEXICAL_FLUSH_TIMEOUT: std::time::Duration =
-    brain_ops::index::text_indexer::TEARDOWN_FLUSH_WAIT;
-
 /// The WAL configuration a shard is spawned with: the operator's segment
 /// size. A shard spawned without this ran the library default whatever the
 /// configuration said.
@@ -8679,6 +8674,8 @@ async fn shard_main_loop(
     // hung shard join, which is strictly worse. On expiry we log and move
     // on — the same posture `bootstrap::shutdown` takes when a shard join
     // times out.
+    let flush_wait =
+        brain_ops::index::text_indexer::teardown_flush_wait(shard.lexical_indexes.writers());
     for (label, slot) in [
         ("memory_text", shard.memory_text_task.take()),
         ("statement_text", shard.statement_text_task.take()),
@@ -8691,7 +8688,7 @@ async fn shard_main_loop(
         // Best-effort: if the loop already exited via `Disconnected`
         // the send fails and the join below returns immediately.
         let _ = stop.send(());
-        let flushed = glommio::timer::timeout(LEXICAL_FLUSH_TIMEOUT, async move {
+        let flushed = glommio::timer::timeout(flush_wait, async move {
             task.await;
             Ok(())
         })
@@ -8699,13 +8696,13 @@ async fn shard_main_loop(
         .is_ok();
         if !flushed && label == "statement_vector" {
             error!(
-                timeout_ms = LEXICAL_FLUSH_TIMEOUT.as_millis() as u64,
+                timeout_ms = flush_wait.as_millis() as u64,
                 "statement vector task did not stop"
             );
         } else if !flushed {
             error!(
                 indexer = label,
-                timeout_ms = LEXICAL_FLUSH_TIMEOUT.as_millis() as u64,
+                timeout_ms = flush_wait.as_millis() as u64,
                 "lexical indexer did not flush within timeout; \
                  recently indexed or deleted docs may be missing"
             );
