@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::nodes::Assertion;
 use brain_core::nodes::Polarity as AssertionPolarity;
 use brain_core::truth::{ClaimModality, Polarity, TrustTier, WriterChannel};
@@ -15,7 +16,9 @@ use redb::ReadableTable;
 use crate::assertion_ports::OwnerRefusal;
 use crate::entity::merge::MERGE_REROUTE_MAX_STATEMENTS;
 use crate::entity::subject_names::subject_name_tag;
-use crate::statement::{cell_index_resubject, cell_resettle, statement_create_resolved};
+use crate::statement::{
+    cell_index_resubject, cell_resettle, statement_create_resolved, StatementOpError,
+};
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
@@ -37,6 +40,7 @@ pub struct Filing<'a> {
     pub kind: StatementKind,
     pub assertion: &'a Assertion,
     pub evidence: EvidenceRef,
+    pub citations: &'a [EvidenceSpan],
     pub tier: TrustTier,
     pub writer: WriterChannel,
     pub asserted_by: Option<SubjectId>,
@@ -125,6 +129,17 @@ pub fn file(
     }
     let ending =
         statement_create_resolved(txn, filing.scope, filing.session, &statement, filing.at)?;
+    let id = ending.stored_id(statement.id);
+    {
+        let mut rows = txn.open_statement_rows_mut()?;
+        let id_bytes = id.to_bytes();
+        let mut row = rows
+            .get(id_bytes)?
+            .map(|row| row.value())
+            .ok_or(StatementOpError::NotFound(id))?;
+        row.extend_canonical_citations(filing.citations);
+        rows.put_graph_row(&id_bytes, &row)?;
+    }
     let (subject_name, object_text) = SpaceStatementDocument::project_text(
         &statement,
         |_| Ok::<_, SpaceDerivationError>(None),
@@ -132,7 +147,7 @@ pub fn file(
     )?
     .ok_or(OwnerRefusal::EffectsMismatch)?;
     Ok(Filed {
-        id: ending.stored_id(statement.id),
+        id,
         predicate: filing.predicate,
         predicate_name: match effect.predicate {
             ProjectedPredicate::Open => filing.assertion.predicate().map_or_else(

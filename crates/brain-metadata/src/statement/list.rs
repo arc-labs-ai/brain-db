@@ -712,7 +712,8 @@ fn statement_time_admits(m: &StatementMetadata, lo: u64, hi: u64) -> bool {
     }
 }
 
-/// A canonical row is visible only while at least one checked citation names a live memory in scope.
+/// A row is visible while one checked citation names a live memory in scope,
+/// whether its subject is an entity or literal words.
 pub fn statement_has_live_citation(
     m: &StatementMetadata,
     scope: RowScope,
@@ -721,7 +722,7 @@ pub fn statement_has_live_citation(
     if m.scope() != scope {
         return Ok(false);
     }
-    for citation in m.canonical_citations() {
+    for citation in m.listed_citations() {
         let id = citation.memory_id().to_be_bytes();
         if memories.get(id)?.is_some_and(|source| {
             let source = source.value();
@@ -1008,13 +1009,14 @@ mod tests {
     use super::*;
     use crate::schema::predicate::predicate_intern;
     use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
-    use crate::tables::memory::MemorySubject;
+    use crate::tables::memory::{flags, MemorySubject};
     use crate::tables::memory_payload::put_text_self_scoped;
-    use crate::tables::statement::OpenStatementRows;
+    use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
     use brain_core::nodes::statement::EvidenceSpan;
     use brain_core::{
-        Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryKind, NamespaceId,
-        SessionId, SourceGroup, SpaceId, StatementObject, SubjectRef, TrustTier,
+        Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, LiteralId, LiteralSubject,
+        MemoryKind, NamespaceId, SessionId, SourceGroup, SpaceId, StatementObject, SubjectRef,
+        TrustTier,
     };
 
     const T0: u64 = 1_700_000_000_000_000_000;
@@ -1029,40 +1031,38 @@ mod tests {
     }
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
+        open_db_with_source(test_scope(), source_id(), SOURCE_TEXT)
+    }
+
+    fn open_db_with_source(
+        scope: RowScope,
+        source: MemoryId,
+        text: &str,
+    ) -> (tempfile::TempDir, crate::MetadataDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::test_support::open_fixture_store(
-            dir.path().join("md.redb"),
-            test_scope().namespace_id,
-        );
-        let scope = test_scope();
-        let source = source_id();
+        let db =
+            crate::test_support::open_fixture_store(dir.path().join("md.redb"), scope.namespace_id);
         let wtxn = db.write_txn().unwrap();
         let row = MemoryMetadata::new_active(
             source,
-            NamespaceId::SYSTEM,
-            SpaceId::from(scope.space_id_bytes),
+            scope.namespace(),
+            scope.space(),
             SessionId::NONE,
-            1,
-            1,
+            source.slot(),
+            source.version(),
             Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
             TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
-            SOURCE_TEXT.len() as u32,
+            text.len().try_into().unwrap(),
             T0,
         );
         wtxn.open_table(MEMORIES_TABLE)
             .unwrap()
             .insert(source.to_be_bytes(), row)
             .unwrap();
-        put_text_self_scoped(
-            &wtxn,
-            Some(&fixture_entity_keys()),
-            source,
-            SOURCE_TEXT.as_bytes(),
-        )
-        .unwrap();
+        put_text_self_scoped(&wtxn, Some(&fixture_entity_keys()), source, text.as_bytes()).unwrap();
         wtxn.commit().unwrap();
         (dir, db)
     }
@@ -1134,6 +1134,222 @@ mod tests {
             T0,
             1,
         )
+    }
+
+    fn literal_statement_row() -> StatementMetadata {
+        let mut statement = fact(EntityId::new(), PredicateId(1), EntityId::new(), 1.0);
+        statement.subject = SubjectRef::Literal(LiteralId::from_bytes([1; 16]));
+        statement.literal_subject = LiteralSubject::new("the source", None);
+        let mut row = metadata_from_statement(&statement, test_scope());
+        row.extend_canonical_citations(&[EvidenceSpan::whole(source_id(), SOURCE_TEXT).unwrap()]);
+        row
+    }
+
+    #[test]
+    fn a_literal_subject_statement_is_listed_while_its_source_is_live() {
+        let (_dir, db) = open_db();
+        let rtxn = db.read_txn().unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        assert!(statement_row_admits(
+            &literal_statement_row(),
+            test_scope(),
+            &StatementListFilter::default(),
+            &StatementPageExtra::default(),
+            &memories,
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn a_literal_subject_statement_is_hidden_once_its_source_is_forgotten() {
+        let (_dir, db) = open_db();
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let id = source_id().to_be_bytes();
+            let mut memory = memories.get(id).unwrap().unwrap().value();
+            memory.set_flag(flags::ACTIVE, false);
+            memories.insert(id, memory).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        assert!(!statement_row_admits(
+            &literal_statement_row(),
+            test_scope(),
+            &StatementListFilter::default(),
+            &StatementPageExtra::default(),
+            &memories,
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn a_filed_literal_statement_carries_its_source_span() {
+        use brain_core::derivation_order::{DerivationStamp, OriginKey};
+        use brain_core::nodes::assertion_derivation::{
+            AssertionCandidate, AssertionCandidateParts, CandidateCitation, CandidateOutcome,
+            CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
+            ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
+            DerivationKey, DetectedSpans,
+        };
+        use brain_core::nodes::{
+            AssertionKind, AssertionPredicate, IngestedAt, Modality, Polarity, PredicateResolution,
+            Recurrence, StructuralSlot,
+        };
+        use brain_core::time::Span;
+        use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
+        use std::sync::Arc;
+
+        use crate::assertion_ports::AdmissionInput;
+        use crate::schema::declared::DeclaredSchemaIds;
+        use crate::space_schema::SchemaSnapshotLimits;
+        use crate::tables::statement::StatementCitation;
+        use crate::{
+            commit_space_derivation, DerivationOrigin, DerivationSettlement, SpaceDerivation,
+        };
+
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let scope = RowScope::new(NamespaceId(7), identity.space());
+        let source = MemoryId::pack(scope.namespace_id, 1, 1);
+        let text = "Intake note. The patient's daughter called the ward.";
+        let quote = "The patient's daughter called the ward.";
+        let span = |part: &str| {
+            let start = text.find(part).unwrap();
+            Span::new(
+                start.try_into().unwrap(),
+                (start + part.len()).try_into().unwrap(),
+            )
+            .unwrap()
+        };
+        let fact_span = span(quote);
+        let expected = EvidenceSpan::new(source, text, fact_span.start(), fact_span.end()).unwrap();
+        let (_dir, db) = open_db_with_source(scope, source, text);
+        let keys = fixture_entity_keys();
+        let txn = db.statement_write_txn().unwrap();
+        let revision = OriginKey::new(1).unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let id = source.to_be_bytes();
+            let memory = memories.get(id).unwrap().unwrap().value();
+            memories
+                .insert(id, memory.with_encoded_at_lsn(revision.lsn()))
+                .unwrap();
+        }
+        crate::extraction_queue_enqueue(&txn, source, T0).unwrap();
+
+        let vocabulary = crate::system_schema::system_declarations()
+            .unwrap()
+            .baseline()
+            .initial(identity)
+            .unwrap()
+            .compile_vocabulary(
+                &DeclaredSchemaIds::default(),
+                SchemaSnapshotLimits::EMBEDDED.view,
+            )
+            .unwrap();
+        let attempt = DerivationAttemptContext::new(
+            DerivationKey::new(source, DerivationGeneration::new(1).unwrap()).unwrap(),
+            revision.lsn(),
+            None,
+            IngestedAt::from_commit_clock(T0),
+            Arc::clone(vocabulary.schema()),
+        )
+        .unwrap();
+        let literal_role = |slot, words: &str| CandidateRole::Slot {
+            slot,
+            value: CandidateSlot::Literal {
+                text: words.into(),
+                citation: CandidateCitation::Quote(CitationRef::Text(span(words))),
+            },
+        };
+        let predicate_span = span("called");
+        let roles = vec![
+            literal_role(StructuralSlot::Subject, "The patient's daughter"),
+            literal_role(StructuralSlot::Object, "the ward"),
+        ];
+        let limits = ComposeLimits {
+            max_candidates: 1,
+            max_roles: roles.len(),
+        };
+        let candidate = AssertionCandidate::new(AssertionCandidateParts {
+            id: 1,
+            text: quote.into(),
+            span: CitationRef::Text(fact_span),
+            kind: AssertionKind::Event,
+            predicate: Some(CandidatePredicate {
+                sense: AssertionPredicate::new(
+                    "call".into(),
+                    "contact by phone".into(),
+                    Some("called".into()),
+                    Some(predicate_span),
+                    "en".into(),
+                    PredicateResolution::Open,
+                    text,
+                )
+                .unwrap(),
+                citation: Some(CitationRef::Text(predicate_span)),
+            }),
+            roles,
+            circumstances: Vec::new(),
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Single,
+            property: None,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: vocabulary.schema().schema_generation_id(),
+        })
+        .unwrap();
+        let composed = ComposedAssertions::new(
+            vec![ComposedCandidate {
+                ordinal: 1,
+                outcome: CandidateOutcome::Decoded(candidate),
+            }],
+            limits,
+        )
+        .unwrap();
+        let findings =
+            DetectedSpans::new(Vec::new(), vocabulary.detection_labels(), text, 0).unwrap();
+        let input =
+            AdmissionInput::new(identity, scope, &attempt, text, &findings, &composed).unwrap();
+        let prepared =
+            SpaceDerivation::prepare_assertions(&txn, &keys, &vocabulary, input, &|_| None)
+                .unwrap();
+        let derivation = SpaceDerivation::new(
+            identity,
+            scope.namespace(),
+            DerivationOrigin::Extraction { memory_id: source },
+            Some(FIXTURE_SUBJECT),
+            SessionId::NONE,
+            DerivationStamp::new(revision, T0).unwrap(),
+            DerivationSettlement::Assertions(prepared),
+        )
+        .unwrap();
+        let applied = commit_space_derivation(txn, &derivation, &keys, Lsn(2)).unwrap();
+        let documents = applied.into_documents();
+        let [document] = documents.as_slice() else {
+            panic!("expected one literal statement document: {documents:?}");
+        };
+        let rtxn = db.read_txn().unwrap();
+        let rows = rtxn.open_statement_rows().unwrap();
+        let row = rows.get(document.id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(
+            row.literal_subject().unwrap().words(),
+            "The patient's daughter"
+        );
+        assert!(row
+            .listed_citations()
+            .copied()
+            .eq([StatementCitation::from(expected)]));
+        assert!(row.canonical_citations().next().is_none());
     }
 
     fn create(db: &crate::MetadataDb, s: &Statement) -> StatementId {

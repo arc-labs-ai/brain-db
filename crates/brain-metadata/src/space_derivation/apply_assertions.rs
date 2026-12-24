@@ -707,6 +707,7 @@ pub fn apply_prepared_assertion_set(
                         at,
                         extractor,
                     )?,
+                    citations: &[first],
                     tier,
                     writer,
                     asserted_by: derivation.subject,

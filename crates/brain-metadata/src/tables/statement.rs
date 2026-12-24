@@ -18,6 +18,7 @@
 //! carrying confidence + timestamp + extractor, and the typed
 //! `StatementObject` encoding is done via a private rkyv shim.
 
+use self::subject_kind_byte::{ENTITY, LITERAL};
 use crate::impl_redb_rkyv_value;
 use crate::tables::scope::RowScope;
 use brain_core::nodes::statement::EvidenceSpan;
@@ -924,12 +925,25 @@ impl StatementMetadata {
             .and_then(|row| row.time(self.occurred_approximate != 0))
     }
 
-    /// Canonical citations for an entity assertion, in insertion order.
+    /// Citations that may support, facet, step or link a claim, in insertion
+    /// order. Only entity subjects qualify.
     pub fn canonical_citations(&self) -> impl Iterator<Item = &StatementCitation> {
-        let entity_fact = self.subject_kind == subject_kind_byte::ENTITY
-            && matches!(self.object_discriminant, 1 | 2);
+        self.checked_citations(self.subject_kind == ENTITY)
+    }
+
+    /// Citations that can make an entity- or literal-subject row visible in a
+    /// listing, in insertion order.
+    pub fn listed_citations(&self) -> impl Iterator<Item = &StatementCitation> {
+        self.checked_citations(matches!(self.subject_kind, ENTITY | LITERAL))
+    }
+
+    fn checked_citations(
+        &self,
+        subject_admitted: bool,
+    ) -> impl Iterator<Item = &StatementCitation> {
+        let fact_admitted = subject_admitted && matches!(self.object_discriminant, 1 | 2);
         self.citation_spans.iter().filter(move |citation| {
-            entity_fact
+            fact_admitted
                 && citation.start < citation.end
                 && citation.memory_id().namespace().raw() == self.namespace_id
                 && (self.evidence_overflow_id_bytes.is_some()
