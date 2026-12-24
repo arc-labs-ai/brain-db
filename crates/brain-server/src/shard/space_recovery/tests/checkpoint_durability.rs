@@ -673,6 +673,105 @@ fn a_crash_after_acks_before_a_checkpoint_restores_every_acked_receipt() {
     }
 }
 
+// The drain owns the WAL cell until the fixture shuts the WAL down.
+#[allow(clippy::await_holding_refcell_ref)]
+#[test]
+fn a_receipt_whose_caller_stops_waiting_is_still_applied_and_lets_the_checkpoint_pass_it() {
+    let fixture = Fixture::new();
+    let (copied, receipt, receipt_lsn) = glommio::LocalExecutorBuilder::default()
+        .spawn(move || async move {
+            let stores = stores_of(&fixture);
+            let metadata = stores.shared().clone();
+            let watermark = RedbCommittedWatermark::new();
+            let arena = Rc::new(RefCell::new(
+                ArenaFile::open(fixture.layout.arena(), SHARD, 128).unwrap(),
+            ));
+            let wal = Wal::create(fixture.layout.wal_dir(), SHARD).await.unwrap();
+            let wal = Rc::new(RefCell::new(Some(wal)));
+            let (hnsw, _) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
+            let (sink, drain) = channel_wal_sink();
+            let drain_task = {
+                let wal = wal.clone();
+                let watermark = watermark.clone();
+                glommio::spawn_local(async move {
+                    while let Ok(append) = drain.recv_async().await {
+                        let disposition = WalReplyDisposition::for_records(&append.records);
+                        let result = wal
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .append_many(append.records)
+                            .await
+                            .map_err(Into::into);
+                        disposition.complete(&watermark, append.reply, result);
+                    }
+                })
+            };
+            let ledger = Rc::new(OperationReceipts::new(
+                fixture.receipt_store(&metadata),
+                sink,
+                watermark.clone(),
+            ));
+            let snapshots = ShardSnapshotSource::new(
+                SHARD,
+                fixture.layout.root().join(SNAPSHOTS_DIR),
+                fixture.layout.metadata_db(),
+                arena,
+                wal.clone(),
+                metadata.clone(),
+                stores,
+                hnsw,
+                watermark.clone(),
+                crate::shard::rebuild::DerivedIndexes::empty(),
+            )
+            .await
+            .unwrap();
+
+            let receipt = KeyedReceipt::for_index(&fixture, 0, 0);
+            let flight = receipt.admit(&ledger).await;
+            let mut completing = Box::pin(flight.complete(receipt.receipt.clone()));
+            assert!(
+                futures_lite::future::poll_once(&mut completing)
+                    .await
+                    .is_none(),
+                "the receipt append waits for its WAL sync"
+            );
+            drop(completing);
+            assert_eq!(ledger.entries(), 0, "the receipt is not yet stored");
+
+            glommio::timer::timeout(Duration::from_secs(5), async {
+                while watermark.logged_through() == Lsn::ZERO.raw()
+                    || watermark.load() < watermark.logged_through()
+                {
+                    ledger.flush().await;
+                    glommio::timer::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(())
+            })
+            .await
+            .expect("the abandoned receipt is applied and its LSN settled");
+            let receipt_lsn = watermark.logged_through();
+            snapshots.checkpoint().await.unwrap();
+            assert_eq!(MetadataSink::durable_lsn(metadata.as_ref()), receipt_lsn);
+
+            let copied = copied_fixture(&fixture);
+            drop(ledger);
+            drain_task.await;
+            let wal = wal.borrow_mut().take().unwrap();
+            wal.shutdown().await.unwrap();
+            (copied, receipt, receipt_lsn)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    let report = replay_all(&copied);
+    assert_eq!(report.records_skipped, receipt_lsn);
+    let stores = stores_of(&copied);
+    receipt.assert_lookup(&copied.receipt_store(stores.shared()), true);
+}
+
 #[test]
 fn replaying_receipts_twice_equals_replaying_once() {
     // The shortest image leaves a nonempty receipt tail above the checkpoint.

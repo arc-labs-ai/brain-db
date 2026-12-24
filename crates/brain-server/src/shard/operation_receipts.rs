@@ -15,7 +15,7 @@ use brain_protocol::{
     ops::receipt_lookup::{ReceiptLookupBy, ReceiptLookupResponse},
     receipt::Receipt,
 };
-use brain_storage::wal::record::Lsn;
+use brain_storage::wal::record::{Lsn, WalRecord};
 use tracing::Instrument;
 
 const FLUSH_WINDOW: Duration = Duration::from_millis(5);
@@ -78,12 +78,43 @@ pub struct Flight {
 }
 
 impl Flight {
+    /// Log the operation's receipt and hand it to the ledger's flush,
+    /// returning once its WAL record is durable. The append runs as a
+    /// [`ReceiptAppend`] on a task the ledger owns, so a caller that stops
+    /// waiting never strands the record's watermark reservation.
     pub async fn complete(self, receipt: Receipt) {
+        let Some(append) = ReceiptAppend::new(self, receipt) else {
+            return;
+        };
+        glommio::spawn_local(append.run().in_current_span())
+            .detach()
+            .await;
+    }
+}
+
+/// A completed operation's receipt from its WAL append until the ledger
+/// holds it for the flush. Once the record is durable its LSN is reserved
+/// in the shard watermark, and only the flush settles that reservation,
+/// after the receipt is in the store; until then no checkpoint claims past
+/// the record. The guard owns the append's reply and the operation's key,
+/// and runs on its own task: the operation's caller going away neither
+/// drops the reply nor frees the key. If the task ends before the reply
+/// (the shard stops), the key is released and the durable record stays
+/// reserved below the checkpoint frontier, so boot replay applies it.
+struct ReceiptAppend {
+    flight: Flight,
+    receipt: Receipt,
+    at: u64,
+    record: WalRecord,
+}
+
+impl ReceiptAppend {
+    fn new(flight: Flight, receipt: Receipt) -> Option<Self> {
         let at = unix_seconds();
         let completed = CompletedReceipt::new(
-            self.key.scope.namespace,
-            self.key.scope.space,
-            self.key.key,
+            flight.key.scope.namespace,
+            flight.key.scope.space,
+            flight.key.key,
             receipt,
             at,
         );
@@ -91,26 +122,41 @@ impl Flight {
             Ok(payload) => payload.wal_record(brain_ops::clock::now_unix_nanos()),
             Err(error) => {
                 tracing::warn!(%error, "operation receipt could not be encoded");
-                return;
+                return None;
             }
         };
-        let receipt = completed.into_receipt();
-        let lsn = match self.ledger.wal.append(record).await {
+        Some(Self {
+            flight,
+            receipt: completed.into_receipt(),
+            at,
+            record,
+        })
+    }
+
+    async fn run(self) {
+        let Self {
+            flight,
+            receipt,
+            at,
+            record,
+        } = self;
+        let ledger = &flight.ledger;
+        let lsn = match ledger.wal.append(record).await {
             Ok(lsn) => lsn,
             Err(error) => {
                 tracing::warn!(%error, "operation receipt could not be appended to WAL");
                 return;
             }
         };
-        self.ledger
+        ledger
             .pending
             .borrow_mut()
-            .insert(self.key, Entry::Complete(Box::new(receipt), at, lsn));
+            .insert(flight.key, Entry::Complete(Box::new(receipt), at, lsn));
         #[cfg(feature = "telemetry")]
-        self.ledger
+        ledger
             .pending_receipts
-            .set(self.ledger.pending_receipts.get() + 1);
-        self.ledger.mark_dirty();
+            .set(ledger.pending_receipts.get() + 1);
+        ledger.mark_dirty();
     }
 }
 
