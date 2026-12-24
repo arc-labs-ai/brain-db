@@ -134,13 +134,13 @@ impl SystemItem {
         embedded: impl fmt::Display,
     ) -> SystemSchemaError {
         SystemSchemaError::Incompatible {
-            item: SystemItem {
+            item: Box::new(SystemItem {
                 qname: self.qname.clone(),
                 id: self.id,
-            },
+            }),
             field,
-            stored: stored.to_string(),
-            embedded: embedded.to_string(),
+            stored: stored.to_string().into_boxed_str(),
+            embedded: embedded.to_string().into_boxed_str(),
         }
     }
 }
@@ -178,10 +178,10 @@ pub enum SystemSchemaError {
         "{item}: field {field} is {stored} in storage and {embedded} in the embedded seed; the data dir was written by an incompatible build"
     )]
     Incompatible {
-        item: SystemItem,
+        item: Box<SystemItem>,
         field: &'static str,
-        stored: String,
-        embedded: String,
+        stored: Box<str>,
+        embedded: Box<str>,
     },
 
     #[error("redb storage error: {0}")]

@@ -7446,10 +7446,6 @@ impl RequestBoundary {
 }
 
 /// A panicking request fails that request with InternalError; the shard keeps serving.
-#[expect(
-    clippy::result_large_err,
-    reason = "The existing typed reply path consumes OpError by value."
-)]
 async fn contain_request<T>(
     op: &'static str,
     work: impl Future<Output = Result<T, OpError>>,
