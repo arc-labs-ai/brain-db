@@ -101,6 +101,13 @@ impl<'txn> RedbSpaceStats<'txn> {
         Ok(answers)
     }
 
+    /// Live row count from the statistics census, independent of facet saturation.
+    pub fn live_memory_rows(&self) -> Result<Option<u64>, SpaceStatsError> {
+        Ok(self
+            .ready_index(None)?
+            .map(|(header, _)| header.memory_census().rows))
+    }
+
     /// Read the publication marker for this exact scope and generation.
     pub fn derived_readiness(
         &self,
@@ -333,6 +340,7 @@ mod tests {
 
         let txn = db.begin_read().unwrap();
         let stats = RedbSpaceStats::new(&txn, scope());
+        assert_eq!(stats.live_memory_rows().unwrap(), Some(3));
         let dimensions = [
             StatsDimension::Tombstoned,
             StatsDimension::Session(9),

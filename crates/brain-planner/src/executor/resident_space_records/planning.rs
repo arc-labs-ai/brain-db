@@ -1,7 +1,8 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use brain_core::MemoryKind;
+use brain_core::{MemoryKind, SessionId};
+use brain_metadata::tables::lexical_postings::{LexicalTermKey, TermDigest, LEXICAL_KEY_ID_LEN};
 use brain_metadata::{LexicalAnalyzer, MissedPostings, PostingsTotals, TermSummary};
 use brain_storage::wal::Lsn;
 use parking_lot::{Mutex, RwLock};
@@ -9,6 +10,9 @@ use parking_lot::{Mutex, RwLock};
 use crate::query::{
     LexicalState, PredicateMatches, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency,
 };
+
+mod facet_counts;
+pub use facet_counts::{CurrentFacets, FacetSet, FacetTotals};
 
 #[cfg(test)]
 pub mod predicate_matches_tests;
@@ -68,6 +72,67 @@ pub enum MatchFacet {
     Kinds(KindSet),
     /// Tombstoned memories awaiting reclamation, including restorable rows.
     Forgotten,
+    /// Current memories filed under the speaker's exact normalized name.
+    Speaker(SpeakerFacet),
+    /// Current memories belonging to one session.
+    Session(SessionId),
+    /// Current memories ingested on one UTC day since the Unix epoch.
+    Day(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeakerFacet {
+    key_id: [u8; LEXICAL_KEY_ID_LEN],
+    digest: TermDigest,
+}
+
+impl SpeakerFacet {
+    pub fn new(key: &LexicalTermKey, normalized: &str) -> Self {
+        Self {
+            key_id: key.id(),
+            digest: key.speaker_digest(normalized),
+        }
+    }
+
+    pub const fn key_id(self) -> [u8; LEXICAL_KEY_ID_LEN] {
+        self.key_id
+    }
+
+    pub const fn digest(self) -> TermDigest {
+        self.digest
+    }
+}
+
+/// How a facet bounds the complete vector predicate.
+#[derive(Clone, Copy)]
+pub enum FacetPredicate {
+    Whole(MatchFacet),
+    CurrentConjunct(MatchFacet),
+    /// Kind and tombstone indexes also cover predicates outside Current.
+    OtherState(MatchFacet),
+}
+
+impl FacetPredicate {
+    pub const fn facet(self) -> MatchFacet {
+        match self {
+            Self::Whole(facet) | Self::CurrentConjunct(facet) | Self::OtherState(facet) => facet,
+        }
+    }
+
+    fn qualify(self, count: PredicateMatches) -> PredicateMatches {
+        match self {
+            Self::Whole(_) => count,
+            Self::CurrentConjunct(_) | Self::OtherState(_) => {
+                count.and(PredicateMatches::unknown())
+            }
+        }
+    }
+}
+
+impl From<MatchFacet> for FacetPredicate {
+    fn from(facet: MatchFacet) -> Self {
+        Self::Whole(facet)
+    }
 }
 
 /// O(1) planning statistics of one resident generation, published after each commit.
@@ -83,6 +148,7 @@ pub struct PlanningCounts {
     stale: bool,
     kind_counts: [Option<u64>; MEMORY_KINDS.len()],
     tombstoned: Option<u64>,
+    current_kinds: [Option<u64>; MEMORY_KINDS.len()],
 }
 
 impl PlanningCounts {
@@ -106,6 +172,7 @@ impl PlanningCounts {
             stale: false,
             kind_counts: [None; MEMORY_KINDS.len()],
             tombstoned: None,
+            current_kinds: [None; MEMORY_KINDS.len()],
         }
     }
 
@@ -120,18 +187,33 @@ impl PlanningCounts {
         self
     }
 
+    pub fn with_current_kinds(mut self, current: [Option<u64>; MEMORY_KINDS.len()]) -> Self {
+        self.current_kinds = current;
+        self
+    }
+
+    fn kinds_count(kinds: KindSet, counts: [Option<u64>; MEMORY_KINDS.len()]) -> Option<u64> {
+        MEMORY_KINDS
+            .into_iter()
+            .zip(counts)
+            .filter(|(kind, _)| kinds.contains(*kind))
+            .try_fold(0_u64, |sum, (_, count)| Some(sum.saturating_add(count?)))
+    }
+
     /// Estimate the number of rows admitted by a predicate bounded by this facet.
     pub fn predicate_matches(&self, facet: MatchFacet) -> PredicateMatches {
         if self.is_stale() {
             return PredicateMatches::unknown();
         }
         let upper = match facet {
-            MatchFacet::Kinds(kinds) => MEMORY_KINDS
-                .into_iter()
-                .zip(self.kind_counts)
-                .filter(|(kind, _)| kinds.contains(*kind))
-                .try_fold(0_u64, |sum, (_, count)| Some(sum.saturating_add(count?))),
+            MatchFacet::Kinds(kinds) => {
+                if let Some(current) = Self::kinds_count(kinds, self.current_kinds) {
+                    return PredicateMatches::exactly(current);
+                }
+                Self::kinds_count(kinds, self.kind_counts)
+            }
             MatchFacet::Forgotten => self.tombstoned,
+            MatchFacet::Speaker(_) | MatchFacet::Session(_) | MatchFacet::Day(_) => None,
         };
         upper.map_or_else(PredicateMatches::unknown, PredicateMatches::at_most)
     }
@@ -266,12 +348,32 @@ impl SlotState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FacetBuildTicket(u64);
+
+struct FacetPublication {
+    served: Option<(u64, FacetSet)>,
+    building: bool,
+    epoch: u64,
+}
+
+impl FacetPublication {
+    fn wants_build(&self) -> bool {
+        !self.building
+            && self
+                .served
+                .as_ref()
+                .is_none_or(|(_, counts)| counts.wants_build())
+    }
+}
+
 /// Planning statistics and the term summary of one resident generation.
 pub struct SpacePlanning {
     counts: RwLock<PlanningCounts>,
     // Acquire the slot before the counts when both are held.
     slot: Mutex<SlotState>,
     budget_bytes: usize,
+    facets: RwLock<FacetPublication>,
 }
 
 impl SpacePlanning {
@@ -283,6 +385,11 @@ impl SpacePlanning {
                 epoch: 0,
             }),
             budget_bytes,
+            facets: RwLock::new(FacetPublication {
+                served: None,
+                building: false,
+                epoch: 0,
+            }),
         }
     }
 
@@ -305,6 +412,113 @@ impl SpacePlanning {
 
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
+    }
+
+    pub fn term_budget_bytes(&self) -> usize {
+        // Half the planning budget covers the serving term summary and its replacement.
+        self.budget_bytes() / 2 / 2
+    }
+
+    pub fn facet_budget_bytes(&self) -> usize {
+        // A facet build can coexist with one serving set.
+        self.budget_bytes() / 2 / 2
+    }
+
+    pub fn predicate_matches(&self, predicate: FacetPredicate) -> PredicateMatches {
+        let counts = self.counts.read();
+        if counts.is_stale() {
+            return PredicateMatches::unknown();
+        }
+        let facet = predicate.facet();
+        let matches = match facet {
+            MatchFacet::Kinds(kinds) if matches!(predicate, FacetPredicate::OtherState(_)) => {
+                PlanningCounts::kinds_count(kinds, counts.kind_counts)
+                    .map_or_else(PredicateMatches::unknown, PredicateMatches::at_most)
+            }
+            MatchFacet::Kinds(_) | MatchFacet::Forgotten => counts.predicate_matches(facet),
+            _ if matches!(predicate, FacetPredicate::OtherState(_)) => PredicateMatches::unknown(),
+            _ => self
+                .facets
+                .read()
+                .served
+                .as_ref()
+                .map_or_else(PredicateMatches::unknown, |(_, facets)| {
+                    facets.predicate_matches(facet)
+                }),
+        };
+        predicate.qualify(matches)
+    }
+
+    pub fn speaker_facet(&self, normalized: &str) -> Option<MatchFacet> {
+        self.facets
+            .read()
+            .served
+            .as_ref()?
+            .1
+            .speaker_facet(normalized)
+    }
+
+    pub fn facets_wanted(&self) -> bool {
+        self.facets.read().wants_build()
+    }
+
+    pub fn facet_position(&self) -> Option<u64> {
+        self.facets
+            .read()
+            .served
+            .as_ref()
+            .map(|(position, _)| *position)
+    }
+
+    pub fn pin_facets(&self) -> Option<FacetBuildTicket> {
+        let mut state = self.facets.write();
+        if !state.wants_build() {
+            return None;
+        }
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .expect("facet build epoch exhausted");
+        state.building = true;
+        Some(FacetBuildTicket(state.epoch))
+    }
+
+    pub fn install_facets(
+        &self,
+        ticket: FacetBuildTicket,
+        position: u64,
+        counts: FacetSet,
+    ) -> bool {
+        let mut state = self.facets.write();
+        if !state.building || ticket.0 != state.epoch {
+            return false;
+        }
+        state.building = false;
+        if !counts.installable() {
+            return false;
+        }
+        state.served = Some((position, counts));
+        true
+    }
+
+    pub fn abandon_facets(&self, ticket: FacetBuildTicket) {
+        let mut state = self.facets.write();
+        if ticket.0 == state.epoch {
+            state.building = false;
+        }
+    }
+
+    pub fn discard_facets(&self) {
+        let mut state = self.facets.write();
+        state.served = None;
+        state.building = false;
+    }
+
+    pub fn advance_facets(&self, position: u64, update: impl FnOnce(&mut FacetSet)) {
+        if let Some((previous, counts)) = self.facets.write().served.as_mut() {
+            update(counts);
+            *previous = position;
+        }
     }
 
     pub fn serving(&self) -> Option<Arc<TermSummary>> {

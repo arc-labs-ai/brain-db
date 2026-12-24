@@ -316,7 +316,7 @@ pub struct ExactRecallInputs<'a> {
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
-    vector_match_facet: Option<MatchFacet>,
+    vector_match_facet: Option<super::FacetPredicate>,
     statement_vectors: Option<(&'a ResidentStatementVectors, StatementVectorWidth)>,
     answered_questions: Option<(&'a ResidentHypeVectors, StatementVectorWidth)>,
     threshold: f32,
@@ -468,8 +468,8 @@ impl<'a> ExactRecallInputs<'a> {
 
     /// Supplies the facet that bounds the recall predicate for planning and snapshot reads.
     #[must_use]
-    pub fn with_vector_match_facet(mut self, facet: MatchFacet) -> Self {
-        self.vector_match_facet = Some(facet);
+    pub fn with_vector_match_facet(mut self, facet: impl Into<super::FacetPredicate>) -> Self {
+        self.vector_match_facet = Some(facet.into());
         self
     }
 
@@ -2841,7 +2841,7 @@ impl ResidentSpaceRead {
         let vector_access = inputs.memory_access.as_ref().map(|access| {
             let stats = access.stats(&deadline);
             if let Some(facet) = inputs.vector_match_facet {
-                let matches = self.planning_counts().predicate_matches(facet);
+                let matches = self.predicate_matches(facet);
                 if matches.upper().is_some() {
                     return stats.with_admitted(AdmittedRows::Filtered {
                         matches,
@@ -5068,7 +5068,7 @@ impl<'a> VectorRows<'a, MatchFacet> {
         match (access.regime(), access.path()) {
             (VectorRegime::OverMatches { .. }, VectorPath::Exact | VectorPath::ExactBounded) => {
                 Ok(Self::Matches {
-                    members: inputs.vector_match_facet.ok_or(invalid)?,
+                    members: inputs.vector_match_facet.ok_or(invalid)?.facet(),
                 })
             }
             (

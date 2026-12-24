@@ -14,10 +14,13 @@ pub use exact_recall::{
 mod postings;
 pub use postings::ProcessLexicalAnalyzer;
 
+mod facet_snapshot;
+pub use facet_snapshot::FacetBuildJob;
+
 mod planning;
 pub use self::planning::{
-    BuildTicket, KindSet, MatchFacet, PlanningCounts, SpacePlanning, TermSummaryInstall,
-    TermSummaryState,
+    BuildTicket, FacetBuildTicket, FacetPredicate, KindSet, MatchFacet, PlanningCounts,
+    SpacePlanning, TermSummaryInstall, TermSummaryState,
 };
 
 #[cfg(test)]
@@ -54,8 +57,9 @@ use brain_metadata::space_schema::{
 #[cfg(test)]
 use brain_metadata::space_schema::{check_space_schema, commit_space_schema};
 use brain_metadata::space_stats::{
-    RedbSpaceStats, SpaceStatsError as FacetStatsError, StatsAnswer, StatsDimension, StatsProvider,
-    StatsRebuildError, StatsRebuildProgress, StatsRebuildScan, StatsRebuildWriter, StatsReconcile,
+    MemoryLifecycleState, RedbSpaceStats, SpaceStatsError as FacetStatsError, StatsAnswer,
+    StatsDimension, StatsProvider, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
+    StatsRebuildWriter, StatsReconcile,
 };
 use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
 use brain_metadata::{
@@ -717,6 +721,18 @@ impl RecordsPhaseSnapshot<'_> {
             StatsAnswer::Exact(count) => Some(count),
             StatsAnswer::Unindexed => None,
         };
+        let kinds = kinds.map(count);
+        let mut current = [None; MEMORY_KINDS.len()];
+        for (index, kind) in MEMORY_KINDS.into_iter().enumerate() {
+            if let Some(active) = kinds[index] {
+                let superseded =
+                    MemoryLifecycleState::read_superseded_kind_count(self.txn, scope, kind)
+                        .map_err(|error| {
+                            ResidentSpaceRecordsError::SearchIndex(error.to_string())
+                        })?;
+                current[index] = active.checked_sub(superseded);
+            }
+        }
         Ok(PlanningCounts::new(
             memory_rows,
             edges,
@@ -726,7 +742,8 @@ impl RecordsPhaseSnapshot<'_> {
             indexed_documents(self.txn)?,
             postings_totals(self.txn)?,
         )
-        .with_facet_counts(kinds.map(count), count(tombstoned)))
+        .with_facet_counts(kinds, count(tombstoned))
+        .with_current_kinds(current))
     }
 
     /// Candidate IDs from the facet's indexed slots, in ascending key order.
@@ -740,6 +757,17 @@ impl RecordsPhaseSnapshot<'_> {
         let (kinds, tombstoned) = match facet {
             MatchFacet::Kinds(kinds) => (Some(kinds), None),
             MatchFacet::Forgotten => (None, Some(StatsDimension::Tombstoned)),
+            MatchFacet::Session(session) => (None, Some(StatsDimension::Session(session.raw()))),
+            MatchFacet::Day(day) => (None, Some(StatsDimension::Day(day))),
+            MatchFacet::Speaker(speaker) => {
+                return Ok(
+                    brain_metadata::tables::lexical_postings::speaker_posting_members(
+                        self.txn,
+                        speaker.key_id(),
+                        speaker.digest(),
+                    )?,
+                );
+            }
         };
         let dimensions = kinds
             .into_iter()
@@ -1255,8 +1283,9 @@ pub struct StampedEncode<'a> {
 
 impl ResidentSpaceUse {
     fn committed<T, E>(&self, body: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let basis = facet_snapshot::commit_basis(&self.records.db, &self.records.planning);
         let result = body();
-        self.publish_counts(None);
+        self.publish_counts(None, basis);
         result
     }
 
@@ -1265,23 +1294,29 @@ impl ResidentSpaceUse {
         serving: Option<&Arc<TermSummary>>,
         body: impl FnOnce() -> Result<(T, u64), ResidentSpaceRecordsError>,
     ) -> Result<T, ResidentSpaceRecordsError> {
+        let basis = facet_snapshot::commit_basis(&self.records.db, &self.records.planning);
         let result = body();
         let credit = result
             .as_ref()
             .ok()
             .and_then(|(_, filed)| serving.map(|summary| (summary, *filed)));
-        self.publish_counts(credit);
+        self.publish_counts(credit, basis);
         result.map(|(value, _)| value)
     }
 
     /// Refresh the published counts on the worker that attempted the commit.
-    fn publish_counts(&self, credit: Option<(&Arc<TermSummary>, u64)>) {
-        refresh_planning(
+    fn publish_counts(
+        &self,
+        credit: Option<(&Arc<TermSummary>, u64)>,
+        basis: Result<Option<StoreRead>, ResidentSpaceRecordsError>,
+    ) {
+        refresh_planning_inner(
             &self.records.db,
             self.identity(),
             self.records.namespace,
             &self.records.planning,
             credit,
+            basis,
         );
     }
 
@@ -2453,6 +2488,16 @@ impl ResidentSpaceRead {
         self.resident.records.planning.counts()
     }
 
+    pub fn predicate_matches(&self, predicate: FacetPredicate) -> crate::query::PredicateMatches {
+        self.resident.records.planning.predicate_matches(predicate)
+    }
+
+    /// The speaker key uses the same generation key and normalizer as the recall predicate.
+    pub fn speaker_match_facet(&self, speaker: &str) -> Option<MatchFacet> {
+        let normalized = brain_core::nodes::source_context::normalize_speaker_name(speaker);
+        self.resident.records.planning.speaker_facet(&normalized)
+    }
+
     pub fn term_summary_state(&self) -> TermSummaryState {
         self.resident.records.planning.state()
     }
@@ -2794,6 +2839,7 @@ fn read_planning_counts(
     .planning_counts()
 }
 
+#[cfg(test)]
 fn refresh_planning(
     db: &MetadataDb,
     identity: SpaceIdentity,
@@ -2801,10 +2847,42 @@ fn refresh_planning(
     planning: &SpacePlanning,
     credit: Option<(&Arc<TermSummary>, u64)>,
 ) {
+    refresh_planning_inner(db, identity, namespace, planning, credit, Ok(None));
+}
+
+fn refresh_planning_inner(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    planning: &SpacePlanning,
+    credit: Option<(&Arc<TermSummary>, u64)>,
+    basis: Result<Option<StoreRead>, ResidentSpaceRecordsError>,
+) {
     if let Some((summary, filed)) = credit.filter(|(_, filed)| *filed > 0) {
         planning.credit_files(summary, filed);
     }
-    planning.publish(read_planning_counts(db, identity, namespace));
+    #[cfg(test)]
+    PLANNING_COUNT_READS.set(PLANNING_COUNT_READS.get() + 1);
+    let refreshed = (|| {
+        let txn = db.read_txn().map_err(MetadataDbError::from)?;
+        let counts = RecordsPhaseSnapshot {
+            txn: &txn,
+            identity,
+            namespace,
+        }
+        .planning_counts()?;
+        facet_snapshot::refresh(
+            basis,
+            &txn,
+            RowScope::new(namespace, identity.space()),
+            planning,
+        )?;
+        Ok::<_, ResidentSpaceRecordsError>(counts)
+    })();
+    if refreshed.is_err() {
+        planning.discard_facets();
+    }
+    planning.publish(refreshed);
 }
 
 /// A resumable scan with a pinned snapshot and its store lease.
@@ -2865,7 +2943,7 @@ fn begin_term_summary_build_in(
     };
     // Refuse an unreadable postings table before occupying the build slot.
     PostingsReader::open(&snapshot).map_err(TermSummaryError::from)?;
-    let build = TermSummaryBuild::start(snapshot, key, planning.budget_bytes())?;
+    let build = TermSummaryBuild::start(snapshot, key, planning.term_budget_bytes())?;
     let Some(ticket) = planning.pin() else {
         return Ok(None);
     };

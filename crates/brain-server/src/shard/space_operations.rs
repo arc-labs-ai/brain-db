@@ -1234,9 +1234,14 @@ impl SpaceOperations {
     ) -> Result<Arc<PublishedRead>, OpError> {
         self.stats.bind(self);
         self.lexical_publisher.bind(self);
-        self.registry
+        let published = self
+            .registry
             .published(key, class, self.wait_until(deadline))
-            .await
+            .await?;
+        if published.records().facet_counts_wanted() {
+            self.start_term_summary_build(key);
+        }
+        Ok(published)
     }
 
     /// The latest instant a request may wait for its space: its own

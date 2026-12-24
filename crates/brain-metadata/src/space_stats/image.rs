@@ -244,6 +244,7 @@ fn replace_total(old: u64, before: u64, after: u64) -> Result<u64, SpaceStatsErr
 pub struct StatsImage {
     scope: RowScope,
     slot: u64,
+    memory_id: [u8; 16],
     entries: Entries,
     census: MemoryCensus,
     tombstone: Option<TombstoneContribution>,
@@ -362,6 +363,7 @@ impl StatsImage {
         Self {
             scope: RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
             slot: row.slot_id,
+            memory_id: row.memory_id_bytes,
             entries,
             tombstone,
             lifecycle: LifecycleEntry::of(row, tombstone.is_some()),
@@ -388,6 +390,10 @@ impl StatsImage {
     }
 
     #[must_use]
+    pub const fn memory_id(&self) -> [u8; 16] {
+        self.memory_id
+    }
+
     pub const fn entries(&self) -> &Entries {
         &self.entries
     }
@@ -481,6 +487,7 @@ impl JournalEntry {
         // The journal replays bitmap banks. Lifecycle changes commit with the records.
         let bitmap_image = |mut image: StatsImage| {
             image.lifecycle = None;
+            image.memory_id = [0; 16];
             image
         };
         Ok(Self {
@@ -616,6 +623,7 @@ impl JournalEntry {
         Some(Some(StatsImage {
             scope,
             slot,
+            memory_id: [0; 16],
             entries,
             tombstone,
             lifecycle: None,

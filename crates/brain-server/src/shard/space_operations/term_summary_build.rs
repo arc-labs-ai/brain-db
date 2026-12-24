@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use brain_metadata::{BuildStep, TermSummaryError};
 use brain_planner::executor::{
-    BuildTicket, FinishedTermSummary, ResidentSpaceRecords, TermSummaryBuildJob,
-    TermSummaryInstall, WARM_ROWS_PER_STEP,
+    BuildTicket, FacetBuildJob, FacetBuildTicket, FinishedTermSummary, ResidentSpaceRecords,
+    TermSummaryBuildJob, TermSummaryInstall, WARM_ROWS_PER_STEP,
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
@@ -188,7 +188,8 @@ impl SpaceOperations {
         let Some(published) = self.registry.resident(key) else {
             return;
         };
-        if !published.records().term_summary_wanted() {
+        if !published.records().term_summary_wanted() && !published.records().facet_counts_wanted()
+        {
             return;
         }
         let Some(build) = TermSummaryBuild::for_generation(self, key, published.records()) else {
@@ -244,10 +245,54 @@ impl TermSummaryBuild {
     }
 
     async fn run(self, _seat: BuildSeat) {
+        if let Err(BuildOutcome::Failed(error)) = self.build_facets().await {
+            tracing::warn!(%error, "facet counts build failed");
+        }
         let started = Instant::now();
         let mut steps = 0;
         let outcome = self.build(&mut steps).await;
         outcome.log(steps, started.elapsed());
+    }
+
+    async fn build_facets(&self) -> Result<(), BuildOutcome> {
+        let Some(mut job) = self
+            .on_lane(|reply| TermSummaryWork::BeginFacets { reply })
+            .await?
+            .map_err(BuildOutcome::Failed)?
+        else {
+            return Ok(());
+        };
+        loop {
+            if !self.is_published() {
+                offload(&self.owner, move || drop(job)).await;
+                return Err(BuildOutcome::Withdrawn);
+            }
+            let (next, step) = offload(&self.owner, move || {
+                let step = job.step(STEP_KEYS);
+                (job, step)
+            })
+            .await;
+            job = next;
+            match step {
+                Ok(false) => glommio::yield_if_needed().await,
+                Ok(true) => break,
+                Err(error) => {
+                    let ticket = job.ticket();
+                    offload(&self.owner, move || drop(job)).await;
+                    let _ = self
+                        .on_lane(|reply| TermSummaryWork::AbandonFacets { ticket, reply })
+                        .await;
+                    return Err(BuildOutcome::Failed(error.to_string()));
+                }
+            }
+        }
+        let finished = Arc::new(Mutex::new(Some(job)));
+        self.on_lane(|reply| TermSummaryWork::InstallFacets {
+            finished: Arc::clone(&finished),
+            reply,
+        })
+        .await?
+        .map_err(BuildOutcome::Failed)
     }
 
     async fn build(&self, steps: &mut u64) -> BuildOutcome {
@@ -351,7 +396,10 @@ impl TermSummaryBuild {
         while self.is_published() {
             let (reply, answer) = oneshot::channel();
             let work = work(reply);
-            let pinned = !matches!(work, TermSummaryWork::Begin { .. });
+            let pinned = !matches!(
+                work,
+                TermSummaryWork::Begin { .. } | TermSummaryWork::BeginFacets { .. }
+            );
             let step = TermSummaryStep {
                 identity: self.identity.space(),
                 work,
@@ -423,6 +471,17 @@ pub struct TermSummaryStep {
 }
 
 enum TermSummaryWork {
+    BeginFacets {
+        reply: oneshot::Sender<Result<Option<FacetBuildJob>, String>>,
+    },
+    InstallFacets {
+        finished: Arc<Mutex<Option<FacetBuildJob>>>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    AbandonFacets {
+        ticket: FacetBuildTicket,
+        reply: oneshot::Sender<()>,
+    },
     Begin {
         reply: oneshot::Sender<Result<Option<TermSummaryBuildJob>, String>>,
     },
@@ -451,13 +510,40 @@ impl TermSummaryStep {
             let writer = match published.records().try_write(identity) {
                 Ok(writer) => writer,
                 Err(error) => {
-                    if let TermSummaryWork::Begin { reply } = work {
-                        let _ = reply.send(Err(error.to_string()));
+                    match work {
+                        TermSummaryWork::Begin { reply } => {
+                            let _ = reply.send(Err(error.to_string()));
+                        }
+                        TermSummaryWork::BeginFacets { reply } => {
+                            let _ = reply.send(Err(error.to_string()));
+                        }
+                        _ => {}
                     }
                     return;
                 }
             };
             match work {
+                TermSummaryWork::BeginFacets { reply } => {
+                    let begun = writer
+                        .begin_facet_build(published.keys().as_ref())
+                        .map_err(|error| error.to_string());
+                    drop(writer);
+                    let _ = reply.send(begun);
+                }
+                TermSummaryWork::InstallFacets { finished, reply } => {
+                    let job = finished.lock().take().expect("unsettled facet build");
+                    let result = writer
+                        .install_facet_build(job)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    drop(writer);
+                    let _ = reply.send(result);
+                }
+                TermSummaryWork::AbandonFacets { ticket, reply } => {
+                    writer.abandon_facet_build(ticket);
+                    drop(writer);
+                    let _ = reply.send(());
+                }
                 TermSummaryWork::Begin { reply } => {
                     let begun = writer
                         .begin_term_summary_build(published.keys().as_ref())

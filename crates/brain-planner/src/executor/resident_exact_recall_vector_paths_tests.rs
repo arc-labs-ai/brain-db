@@ -445,6 +445,92 @@ fn hits(output: ExactRecallOutput) -> Vec<(MemoryId, f64, Option<f32>)> {
 }
 
 #[test]
+fn a_selective_speaker_filter_plans_over_matches_and_returns_the_scan_answer() {
+    use super::super::planning::predicate_matches_tests::build_facets;
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_metadata::tables::lexical_postings::{
+        ensure_lexical_key, insert_speaker, LexicalCandidateFilter,
+    };
+
+    let (memories, query, admitted) = kind_fixture();
+    let (records, _dir, placement) = resident_with_facets(&memories, "fixture");
+    let identity = records.identity();
+    let keys = keys();
+    let speaker = SourceIdentity::new("Áda Example".into()).unwrap();
+    let another = SourceIdentity::new("Another Speaker".into()).unwrap();
+    records
+        .try_write(identity)
+        .unwrap()
+        .resident()
+        .commit_usage(placement, std::convert::identity, |txn| {
+            let key =
+                ensure_lexical_key(&txn, Some(&keys), NAMESPACE.raw(), identity.space()).unwrap();
+            for (memory, _) in &memories {
+                let id = id(memory.slot);
+                let creator = if admitted.contains(&id) {
+                    &speaker
+                } else {
+                    &another
+                };
+                insert_speaker(
+                    &txn,
+                    &keys,
+                    NAMESPACE.raw(),
+                    identity.space(),
+                    id,
+                    &key.speaker(creator),
+                )
+                .unwrap();
+            }
+            txn.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    build_facets(&records);
+
+    let read = records.try_read(identity).unwrap();
+    let name = "  A\u{301}DA   example ";
+    let facet = read.speaker_match_facet(name).unwrap();
+    let count = admitted.len() as u64;
+    assert_eq!(
+        read.predicate_matches(facet.into()),
+        PredicateMatches::exactly(count)
+    );
+    let normalized = brain_core::nodes::source_context::normalize_speaker_name(name);
+    let scope = RowScope::new(NAMESPACE, identity.space());
+    let eligible = |txn: &redb::ReadTransaction, row: &MemoryMetadata| {
+        Ok(
+            LexicalCandidateFilter::open(txn, scope, Some(&keys), None, Some(&normalized))
+                .unwrap()
+                .matches(row.memory_id())
+                .unwrap(),
+        )
+    };
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_eligibility(identity, &eligible)
+    };
+    let matched = plan_filtered_vector_recall(
+        &read,
+        inputs().with_vector_match_facet(facet),
+        memories.len(),
+        |_| true,
+    );
+    let scan = plan_filtered_vector_recall(&read, inputs(), memories.len(), |_| true);
+    let outcome = matched.vector_outcome().unwrap();
+    assert_eq!(outcome.regime, VectorRegime::OverMatches { matches: count });
+    assert_eq!(outcome.path, VectorPath::Exact);
+    assert_eq!(outcome.rows_visited(), count);
+    assert_eq!(
+        scan.vector_outcome().unwrap().regime,
+        VectorRegime::ScanFiltered
+    );
+    let matched = hits(matched);
+    assert!(!matched.is_empty());
+    assert_eq!(matched, hits(scan));
+}
+
+#[test]
 fn a_selective_kind_filter_plans_over_matches_and_returns_the_scan_answer() {
     let (memories, query, admitted) = kind_fixture();
     let (records, _dir, _placement) = resident_with_facets(&memories, "fixture");

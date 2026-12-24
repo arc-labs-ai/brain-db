@@ -469,6 +469,10 @@ pub fn record_transition(
         validate_slots(delta)?;
     }
     if let Some(image) = before.or(after) {
+        if let Some(new) = after.filter(|new| new.memory_id() != image.memory_id()) {
+            super::facet_changes::record(wtxn, new.scope(), new.memory_id())?;
+        }
+        super::facet_changes::record(wtxn, image.scope(), image.memory_id())?;
         lifecycle::record(
             wtxn,
             image.scope(),
@@ -834,6 +838,7 @@ pub fn purge_space_stats(wtxn: &WriteTransaction, scope: RowScope) -> Result<(),
     for entry in table.extract_if(lo..=hi, |_, _| true)? {
         entry?;
     }
+    super::facet_changes::purge(wtxn, scope)?;
     let mut readiness = wtxn.open_table(DERIVED_READINESS)?;
     let keys = readiness_key(scope, Uuid::nil())..=readiness_key(scope, Uuid::max());
     for entry in readiness.extract_if(keys, |_, _| true)? {

@@ -133,13 +133,20 @@ fn shape(plan: &PhysicalPlan, out: &mut Vec<String>) {
     }
 }
 
-fn plan_shape(stats: SpaceStats, rows: u64, cue: &str) -> Vec<String> {
+fn plan_shape(
+    stats: SpaceStats,
+    rows: u64,
+    cue: &str,
+    facet: Option<crate::query::PredicateMatches>,
+) -> Vec<String> {
     let config = PlannerConfig::default();
     let bound = BoundQuery::new(
         scope(),
         Some(cue),
         Some(DIMENSION),
-        RowPredicateSummary::Unfiltered,
+        facet.map_or(RowPredicateSummary::Unfiltered, |_| {
+            RowPredicateSummary::Filtered
+        }),
         10,
         Instant::now() + Duration::from_secs(60),
     )
@@ -164,6 +171,12 @@ fn plan_shape(stats: SpaceStats, rows: u64, cue: &str) -> Vec<String> {
         Duration::from_millis(500),
         NonZeroUsize::MIN,
     );
+    let access = facet.map_or(access, |matches| {
+        access.with_admitted(crate::query::AdmittedRows::Filtered {
+            matches,
+            tombstones: false,
+        })
+    });
     let context = SpacePlanContext::new(
         &config,
         stats.with_vector_access(access),
@@ -233,11 +246,48 @@ proptest! {
                     Some(expected)
                 );
                 prop_assert_eq!(stats.rows(), Some(rows));
-                observed.push(plan_shape(stats, rows, &repeated));
+                observed.push(plan_shape(stats, rows, &repeated, None));
             }
         }
         for shape in &observed[1..] {
             prop_assert_eq!(shape, &observed[0]);
         }
     }
+}
+
+#[test]
+fn facet_filtered_planning_work_is_independent_of_space_size() {
+    use super::{CurrentFacets, FacetSet, FacetTotals, MatchFacet};
+    use crate::query::PredicateMatches;
+
+    let small = 1_000;
+    let large = 1_000_000;
+    let planning = SpacePlanning::new(counts(small, 0, 0), 16_384);
+    let ticket = planning.pin_facets().unwrap();
+    let mut facets = FacetSet::new(planning.facet_budget_bytes(), None);
+    let facet = MatchFacet::Session(brain_core::SessionId(1));
+    facets.row_change(None, Some(CurrentFacets::new(1, 1)));
+    facets.reconcile(
+        FacetTotals {
+            current: Some(1),
+            speaker_postings: Some(0),
+        },
+        None,
+    );
+    assert!(planning.install_facets(ticket, 0, facets));
+
+    let before = super::super::planning_count_reads_on_this_thread();
+    let shapes = [small, large].map(|rows| {
+        planning.publish(Ok::<_, &str>(counts(rows, 0, 0)));
+        let observed = planning.predicate_matches(facet.into());
+        assert_eq!(observed, PredicateMatches::exactly(1));
+        plan_shape(
+            counts(rows, 0, 0).space_stats(None).unwrap(),
+            rows,
+            "cue",
+            Some(observed),
+        )
+    });
+    assert_eq!(shapes[0], shapes[1]);
+    assert_eq!(super::super::planning_count_reads_on_this_thread(), before);
 }

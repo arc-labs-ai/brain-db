@@ -15,6 +15,7 @@
 //! still apply, and reads of it answer [`StatsAnswer::Unindexed`] so a caller
 //! falls back to a scan rather than trusting a partial set.
 
+mod facet_changes;
 mod graph_rows;
 mod header;
 mod image;
@@ -24,6 +25,7 @@ mod reconcile;
 mod state;
 mod store;
 
+pub use facet_changes::{facet_change_position, visit_facet_changes};
 pub use graph_rows::{
     materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
     ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,

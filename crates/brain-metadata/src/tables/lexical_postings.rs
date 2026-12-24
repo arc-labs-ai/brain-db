@@ -1009,14 +1009,75 @@ fn open_speaker_name(
 
 /// Whether this generation snapshot contains any speaker postings.
 pub fn has_speaker_postings(rtxn: &redb::ReadTransaction) -> Result<bool, LexicalPostingsError> {
+    Ok(speaker_postings_total(rtxn)? != 0)
+}
+
+/// The number of live speaker postings in this generation.
+pub fn speaker_postings_total(rtxn: &redb::ReadTransaction) -> Result<u64, LexicalPostingsError> {
     match rtxn.open_table(SPEAKER_TOTAL) {
         Ok(table) => Ok(table
             .get(SINGLETON_ROW)
             .map_err(storage)?
-            .is_some_and(|row| row.value() != 0)),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            .map_or(0, |row| row.value())),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
         Err(error) => Err(storage(error)),
     }
+}
+
+/// Read the speaker digests filed for one memory, in digest order.
+pub struct SpeakerPostings {
+    forward: Option<redb::ReadOnlyMultimapTable<[u8; 16], ForwardValue>>,
+}
+
+impl SpeakerPostings {
+    pub fn open(txn: &redb::ReadTransaction) -> Result<Self, LexicalPostingsError> {
+        let forward = match txn.open_multimap_table(LEXICAL_FORWARD_TABLE) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(storage(error)),
+        };
+        Ok(Self { forward })
+    }
+
+    pub fn visit(
+        &self,
+        memory: MemoryId,
+        mut visit: impl FnMut([u8; 32]),
+    ) -> Result<(), LexicalPostingsError> {
+        if let Some(table) = &self.forward {
+            for entry in table.get(memory.to_be_bytes()).map_err(storage)? {
+                let (digest, frequency) = entry.map_err(storage)?.value();
+                if frequency == SPEAKER_MEMBERSHIP {
+                    visit(digest);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Live speaker members in ascending memory-id order. A changed key or absent table is unavailable.
+pub fn speaker_posting_members(
+    txn: &redb::ReadTransaction,
+    key_id: [u8; LEXICAL_KEY_ID_LEN],
+    digest: TermDigest,
+) -> Result<Option<Vec<MemoryId>>, LexicalPostingsError> {
+    if lexical_key_id(txn)? != Some(key_id) {
+        return Ok(None);
+    }
+    let postings = match txn.open_multimap_table(LEXICAL_POSTINGS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(storage(error)),
+    };
+    let mut ids = Vec::new();
+    for entry in postings.get(*digest.as_bytes()).map_err(storage)? {
+        let (memory, frequency) = entry.map_err(storage)?.value();
+        if frequency == SPEAKER_MEMBERSHIP {
+            ids.push(MemoryId::from_be_bytes(memory));
+        }
+    }
+    Ok(Some(ids))
 }
 
 /// Corpus tokens and counts of calls that added postings to the generation.
@@ -1756,6 +1817,43 @@ mod tests {
         let table = r.open_table(SPEAKER_NAMES).unwrap();
         let refs = table.get(digest).unwrap().map(|row| row.value().refs);
         refs
+    }
+
+    #[test]
+    fn speaker_postings_members_and_total_agree_in_a_pinned_snapshot() {
+        let (_dir, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([4; 32]);
+        let key = mint(&db, &keys);
+        file_speaker(&db, &keys, &key, memory(3), "Ada");
+        file_speaker(&db, &keys, &key, memory(1), "ADA");
+        file_speaker(&db, &keys, &key, memory(2), "Other");
+        let read = db.begin_read().unwrap();
+        let ada = key.speaker_digest("ada");
+        assert_eq!(speaker_postings_total(&read).unwrap(), 3);
+        assert_eq!(
+            speaker_posting_members(&read, key.id(), ada)
+                .unwrap()
+                .unwrap(),
+            [memory(1), memory(3)]
+        );
+        let mut forward = Vec::new();
+        SpeakerPostings::open(&read)
+            .unwrap()
+            .visit(memory(1), |digest| forward.push(digest))
+            .unwrap();
+        assert_eq!(forward, [*ada.as_bytes()]);
+        let write = db.begin_write().unwrap();
+        remove_memory(&write, memory(3)).unwrap();
+        write.commit().unwrap();
+        assert_eq!(speaker_postings_total(&read).unwrap(), 3);
+        let after = db.begin_read().unwrap();
+        assert_eq!(speaker_postings_total(&after).unwrap(), 2);
+        assert_eq!(
+            speaker_posting_members(&after, key.id(), ada)
+                .unwrap()
+                .unwrap(),
+            [memory(1)]
+        );
     }
 
     #[test]

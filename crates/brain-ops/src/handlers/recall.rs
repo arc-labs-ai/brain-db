@@ -1375,19 +1375,57 @@ impl ResidentRecall {
         if let Some((vectors, costs)) = &self.memory_access {
             inputs = inputs.with_memory_access(vectors, costs);
         }
-        if req.state == MemoryListStateWire::Forgotten {
-            inputs = inputs
-                .with_restorable_tombstones()
-                .with_vector_match_facet(brain_planner::executor::MatchFacet::Forgotten);
-        } else if !req.kinds.is_empty() {
-            let kinds = req
-                .kinds
-                .iter()
-                .copied()
-                .map(brain_core::MemoryKind::from)
-                .collect();
-            inputs =
-                inputs.with_vector_match_facet(brain_planner::executor::MatchFacet::Kinds(kinds));
+        {
+            use brain_planner::executor::{FacetPredicate, MatchFacet};
+
+            let kinds = || {
+                MatchFacet::Kinds(
+                    req.kinds
+                        .iter()
+                        .copied()
+                        .map(brain_core::MemoryKind::from)
+                        .collect(),
+                )
+            };
+            if req.state == MemoryListStateWire::Forgotten {
+                inputs = inputs
+                    .with_restorable_tombstones()
+                    .with_vector_match_facet(FacetPredicate::OtherState(MatchFacet::Forgotten));
+            } else if req.state != MemoryListStateWire::Current {
+                if !req.kinds.is_empty() {
+                    inputs = inputs.with_vector_match_facet(FacetPredicate::OtherState(kinds()));
+                }
+            } else {
+                let speaker = req
+                    .speaker
+                    .as_deref()
+                    .and_then(|name| resident.speaker_match_facet(name));
+                let session = match req.session_filter.as_deref() {
+                    Some([session]) => Some(MatchFacet::Session(brain_core::SessionId(*session))),
+                    _ => None,
+                };
+                let facet = speaker
+                    .or(session)
+                    .or_else(|| (!req.kinds.is_empty()).then(kinds));
+                if let Some(facet) = facet {
+                    let filters = [
+                        req.speaker.is_some(),
+                        req.session_filter.is_some(),
+                        !req.kinds.is_empty(),
+                        req.entity.is_some(),
+                        req.age_bound_unix_nanos.is_some(),
+                        req.as_of_record_time_unix_nanos.is_some(),
+                        req.salience_floor > 0.0,
+                        txn_context.is_some(),
+                    ];
+                    let predicate = if filters.into_iter().filter(|present| *present).count() == 1 {
+                        FacetPredicate::Whole(facet)
+                    } else {
+                        FacetPredicate::CurrentConjunct(facet)
+                    };
+                    inputs = inputs.with_vector_match_facet(predicate);
+                }
+            }
         }
         if let Some((retriever, tail)) = self
             .statement_retriever
