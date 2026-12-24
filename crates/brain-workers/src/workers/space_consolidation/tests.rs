@@ -438,6 +438,8 @@ struct FakeOwner {
     fail_summaries: Cell<Option<ConsolidationFailure>>,
     cleared: Cell<usize>,
     loads: Cell<usize>,
+    /// Every memory a commit's outcome was observed for, in order.
+    observed: RefCell<Vec<MemoryId>>,
 }
 
 impl FakeOwner {
@@ -454,6 +456,10 @@ impl FakeOwner {
 }
 
 impl SpaceConsolidationPort for FakeOwner {
+    fn observe_consolidation(&self, _: SpaceDerivationTarget, memory: MemoryId, _: StageSample) {
+        self.observed.borrow_mut().push(memory);
+    }
+
     fn pending_spaces(&self, _: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
         Box::pin(async move { Ok(self.pending.borrow().clone()) })
     }
@@ -602,6 +608,57 @@ fn pass_consolidates_settles_and_clears_the_hint() {
     assert!(owner.queue.borrow().is_empty());
     assert!(owner.pending.borrow().is_empty());
     assert_eq!(owner.commits.borrow().len(), 2);
+}
+
+/// A full load whose cluster also holds neighbours outside the loaded set
+/// commits more memories than one load reads: every one of them is settled and
+/// observed.
+#[test]
+fn a_cluster_with_unloaded_neighbours_and_a_full_load_settles_and_observes_every_memory() {
+    let clique = MUTUAL_NEIGHBOURS as u64 + 1;
+    let mut nodes: Vec<(u64, ConsolidationFacts)> = (0..clique)
+        .map(|slot| {
+            let peers: Vec<(u64, f32)> = (0..clique)
+                .filter(|peer| *peer != slot)
+                .map(|peer| (peer, 0.95))
+                .collect();
+            (slot, candidate(&peers))
+        })
+        .collect();
+    let unclustered: Vec<u64> = (0..MAX_CONSOLIDATION_LOAD as u64 - 1)
+        .map(|i| 1_000 + i)
+        .collect();
+    nodes.extend(unclustered.iter().map(|&slot| (slot, candidate(&[]))));
+    let mut queue = vec![0];
+    queue.extend(&unclustered);
+    let owner = FakeOwner::with(&queue, nodes);
+    let retry = RefCell::new(SpaceBackoff::default());
+
+    let report = pass(&owner, &retry, 64);
+
+    assert_eq!(report.consolidated, 1);
+    assert!(owner.queue.borrow().is_empty());
+    let commits = owner.commits.borrow();
+    let ConsolidationCommit::Consolidate {
+        cluster,
+        also_settles,
+    } = &commits[0]
+    else {
+        panic!("the first commit consolidates the cluster");
+    };
+    assert_eq!(cluster.sources(), (0..clique).map(mem).collect::<Vec<_>>());
+    assert_eq!(
+        *also_settles,
+        unclustered.iter().copied().map(mem).collect::<Vec<_>>()
+    );
+    assert!(cluster.sources().len() + also_settles.len() > MAX_CONSOLIDATION_LOAD);
+    let expected: Vec<MemoryId> = cluster
+        .sources()
+        .iter()
+        .chain(also_settles)
+        .copied()
+        .collect();
+    assert_eq!(*owner.observed.borrow(), expected);
 }
 
 #[test]

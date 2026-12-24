@@ -1078,10 +1078,7 @@ async fn drain_space(
                     also_settles,
                 } => (cluster.sources(), also_settles),
             };
-            let count = members.len() + additional.len();
-            let mut sources = [MemoryId::NULL; MAX_CONSOLIDATION_LOAD];
-            sources[..members.len()].copy_from_slice(members);
-            sources[members.len()..count].copy_from_slice(additional);
+            let observed: Vec<MemoryId> = members.iter().chain(additional).copied().collect();
             let cluster = match &commit {
                 ConsolidationCommit::Consolidate {
                     cluster,
@@ -1105,7 +1102,7 @@ async fn drain_space(
                 elapsed: started.elapsed(),
                 outcome,
             };
-            for &memory in &sources[..count] {
+            for &memory in &observed {
                 crate::derivation_probe::memory_stage(
                     &pass.timing,
                     memory,
