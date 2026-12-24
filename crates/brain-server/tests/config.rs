@@ -85,6 +85,27 @@ key_env = "BRAIN_EMBED_OPENAI_KEY"
 // ---------------------------------------------------------------------------
 
 #[test]
+fn listener_loopback_includes_ipv4_mapped_ipv6() {
+    let dir = tempfile::tempdir().expect("temp config directory");
+    for (addr, expected) in [
+        ("127.0.0.1:9090", true),
+        ("[::1]:9090", true),
+        ("[::ffff:127.0.0.1]:9090", true),
+        ("0.0.0.0:9090", false),
+        ("[::]:9090", false),
+        ("[::ffff:10.0.0.1]:9090", false),
+    ] {
+        let toml = MINIMAL_CONFIG.replace(
+            "listen_addr = \"127.0.0.1:9090\"",
+            &format!("listen_addr = \"{addr}\""),
+        );
+        let path = write_tmp(&dir, &toml);
+        let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).expect("config must load");
+        assert_eq!(cfg.server.listens_on_loopback(), expected, "{addr}");
+    }
+}
+
+#[test]
 fn dev_toml_round_trips_cleanly() {
     let path = dev_toml_path();
     assert!(path.exists(), "expected dev.toml at {}", path.display());
@@ -648,7 +669,7 @@ fn env_numeric_looking_secret_stays_string() {
 }
 
 #[test]
-fn credential_kek_is_trimmed_and_rejects_blank_toml() {
+fn credential_kek_is_trimmed_and_unsets_blank_toml() {
     let dir = tempfile::tempdir().unwrap();
     let kek = "a1".repeat(32);
     let path = write_tmp(
@@ -673,15 +694,12 @@ fn credential_kek_is_trimmed_and_rejects_blank_toml() {
         &dir,
         &format!("{MINIMAL_CONFIG}\n[llm.credentials]\nkek = \" \\t\\n \"\n"),
     );
-    let error = Config::load_with_env(&path, &HashMap::new()).unwrap_err();
-    assert!(matches!(
-        error,
-        ConfigError::Invariant(message) if message == "llm.credentials.kek must not be blank"
-    ));
+    let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).unwrap();
+    assert!(cfg.llm.credentials.kek.is_none());
 }
 
 #[test]
-fn signing_seed_is_trimmed_and_rejects_blank_toml() {
+fn signing_seed_is_trimmed_and_unsets_blank_toml() {
     let dir = tempfile::tempdir().unwrap();
     let seed = "b2".repeat(32);
     let path = write_tmp(
@@ -706,14 +724,19 @@ fn signing_seed_is_trimmed_and_rejects_blank_toml() {
         &dir,
         &format!("{MINIMAL_CONFIG}\n[keystore]\nsigning_seed = \" \\t\\n \"\n"),
     );
-    let error = Config::load_with_env(&path, &HashMap::new()).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ConfigError::Invariant(message) if message == "keystore.signing_seed must not be blank"
-        ),
-        "keystore.signing_seed must report the blank-field invariant"
-    );
+    let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).unwrap();
+    assert!(cfg.keystore.signing_seed.is_none());
+}
+
+#[test]
+fn whitespace_only_signing_seed_env_is_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let key = "BRAIN__KEYSTORE__SIGNING_SEED";
+    let env = HashMap::from([(key.to_owned(), " \t\n ".to_owned())]);
+    let (cfg, overrides) = Config::load_with_env(&path, &env).unwrap();
+    assert!(cfg.keystore.signing_seed.is_none());
+    assert_eq!(overrides.ignored_empty_keys, [key]);
 }
 
 #[test]

@@ -363,7 +363,7 @@ pub struct KeystoreConfig {
     pub replica_dir: Option<PathBuf>,
 
     /// The destruction log's Ed25519 signing seed, as 64 hex characters.
-    /// Surrounding whitespace is trimmed. A blank TOML seed is refused.
+    /// Surrounding whitespace is trimmed and a blank value is treated as unset.
     /// Override with `BRAIN__KEYSTORE__SIGNING_SEED`.
     ///
     /// Unset, the seed is loaded from — or created in — `dir`, exactly as
@@ -443,9 +443,9 @@ impl Default for LlmConfig {
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmCredentialsConfig {
-    /// The sealing key, as 64 hex characters. Config loading trims surrounding
-    /// whitespace and rejects a blank TOML value unless an environment override
-    /// supplies a key. Override with `BRAIN__LLM__CREDENTIALS__KEK`.
+    /// The sealing key, as 64 hex characters.
+    /// Surrounding whitespace is trimmed and a blank value is treated as unset.
+    /// Override with `BRAIN__LLM__CREDENTIALS__KEK`.
     ///
     /// Unset, Brain generates one into the data directory on first boot, so a
     /// fresh install seals tenant keys with no operator configuration. That
@@ -540,6 +540,11 @@ fn default_boot_replay_budget_ms() -> std::num::NonZeroU32 {
 }
 
 impl ServerConfig {
+    /// Whether the listener binds to loopback, including IPv4-mapped IPv6 loopback.
+    pub fn listens_on_loopback(&self) -> bool {
+        self.listen_addr.ip().to_canonical().is_loopback()
+    }
+
     /// How long a restart may spend replaying the log.
     pub fn boot_replay_budget(&self) -> std::time::Duration {
         std::time::Duration::from_millis(u64::from(self.boot_replay_budget_ms.get()))
@@ -2552,25 +2557,28 @@ impl Config {
                 message: error.message().to_owned(),
             }
         })?;
-        if let Some(toml::Value::String(token)) = value
-            .get_mut("admin")
-            .and_then(|table| table.get_mut("token"))
-        {
-            *token = token.trim().to_owned();
+        fn normalize_secret(table: Option<&mut toml::Value>, key: &str) {
+            let Some(table) = table.and_then(toml::Value::as_table_mut) else {
+                return;
+            };
+            if let Some(toml::Value::String(secret)) = table.get_mut(key) {
+                let trimmed = secret.trim();
+                if trimmed.is_empty() {
+                    table.remove(key);
+                } else if trimmed.len() != secret.len() {
+                    *secret = trimmed.to_owned();
+                }
+            }
         }
-        if let Some(toml::Value::String(kek)) = value
-            .get_mut("llm")
-            .and_then(|table| table.get_mut("credentials"))
-            .and_then(|table| table.get_mut("kek"))
-        {
-            *kek = kek.trim().to_owned();
-        }
-        if let Some(toml::Value::String(seed)) = value
-            .get_mut("keystore")
-            .and_then(|table| table.get_mut("signing_seed"))
-        {
-            *seed = seed.trim().to_owned();
-        }
+
+        normalize_secret(value.get_mut("admin"), "token");
+        normalize_secret(
+            value
+                .get_mut("llm")
+                .and_then(|table| table.get_mut("credentials")),
+            "kek",
+        );
+        normalize_secret(value.get_mut("keystore"), "signing_seed");
         let overrides = apply_env_overrides(&mut value, env)?;
         for (name, field) in [
             (
@@ -2716,16 +2724,6 @@ impl Config {
 
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
-        if self.llm.credentials.kek.as_deref() == Some("") {
-            return Err(ConfigError::Invariant(
-                "llm.credentials.kek must not be blank".into(),
-            ));
-        }
-        if self.keystore.signing_seed.as_deref() == Some("") {
-            return Err(ConfigError::Invariant(
-                "keystore.signing_seed must not be blank".into(),
-            ));
-        }
         self.retrieval.query_embed_hedge()?;
         self.shard.write_embed_hedge()?;
         let width = self.statement_vectors.width;

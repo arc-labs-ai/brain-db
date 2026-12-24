@@ -450,14 +450,7 @@ mod linux_main {
         // An operator-supplied key keeps the sealing key off Brain's disk;
         // without one Brain generates and persists its own so a fresh install
         // needs no configuration.
-        let ring = match cfg
-            .llm
-            .credentials
-            .kek
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
+        let ring = match cfg.llm.credentials.kek.as_deref() {
             Some(hex) => brain_crypto::from_supplied_hex(hex)
                 .map_err(|e| format!("`[llm.credentials] kek` is not a valid sealing key: {e}"))?,
             None => brain_crypto::load_or_create(dir)
@@ -1435,7 +1428,7 @@ mod linux_main {
             // the API key a client presents at AUTH, and every memory it
             // then reads or writes, cross the network readable. A loopback
             // listener has no such hop.
-            if !cfg.server.listen_addr.ip().is_loopback() {
+            if !cfg.server.listens_on_loopback() {
                 tracing::warn!(
                     listen_addr = %cfg.server.listen_addr,
                     "data plane is cleartext on a non-loopback address: API keys and memory \

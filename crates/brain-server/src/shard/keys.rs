@@ -451,13 +451,13 @@ pub fn open(
             })?;
     }
 
-    let seed = match cfg.signing_seed.as_deref().map(str::trim) {
-        Some(hex) if !hex.is_empty() => decode_seed(hex)?,
-        _ => load_or_create_seed(&dir)?,
+    let seed = match cfg.signing_seed.as_deref() {
+        Some(hex) => decode_seed(hex)?,
+        None => load_or_create_seed(&dir)?,
     };
     let verifier = LogSigner::from_seed(seed.as_ref())?.verifier();
 
-    let kek = match supplied_kek.map(str::trim).filter(|k| !k.is_empty()) {
+    let kek = match supplied_kek {
         Some(hex) => KekSource::Supplied(Zeroizing::new(hex.to_string())),
         None => KekSource::File(data_dir.to_path_buf()),
     };
