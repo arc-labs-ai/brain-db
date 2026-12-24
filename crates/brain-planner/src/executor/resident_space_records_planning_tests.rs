@@ -52,7 +52,7 @@ impl Fixture {
     }
 
     fn counts(&self) -> PlanningCounts {
-        read_planning_counts(&self.db, self.identity).unwrap()
+        read_planning_counts(&self.db, self.identity, NAMESPACE).unwrap()
     }
 
     fn open_planning(&self) -> SpacePlanning {
@@ -60,7 +60,7 @@ impl Fixture {
     }
 
     fn refresh(&self, planning: &SpacePlanning, credit: Option<(&Arc<TermSummary>, u64)>) {
-        refresh_planning(&self.db, self.identity, planning, credit);
+        refresh_planning(&self.db, self.identity, NAMESPACE, planning, credit);
     }
 
     fn add_memories(&self, slots: &[SlotIndex]) {
@@ -146,7 +146,7 @@ impl Fixture {
         planning: &SpacePlanning,
         finished: FinishedTermSummary,
     ) -> TermSummaryInstall {
-        install_term_summary_in(&self.db, self.identity, planning, finished).unwrap()
+        install_term_summary_in(&self.db, self.identity, NAMESPACE, planning, finished).unwrap()
     }
 
     fn build(&self, planning: &SpacePlanning) {

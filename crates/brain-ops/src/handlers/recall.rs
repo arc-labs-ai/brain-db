@@ -1376,7 +1376,18 @@ impl ResidentRecall {
             inputs = inputs.with_memory_access(vectors, costs);
         }
         if req.state == MemoryListStateWire::Forgotten {
-            inputs = inputs.with_restorable_tombstones();
+            inputs = inputs
+                .with_restorable_tombstones()
+                .with_vector_match_facet(brain_planner::executor::MatchFacet::Forgotten);
+        } else if !req.kinds.is_empty() {
+            let kinds = req
+                .kinds
+                .iter()
+                .copied()
+                .map(brain_core::MemoryKind::from)
+                .collect();
+            inputs =
+                inputs.with_vector_match_facet(brain_planner::executor::MatchFacet::Kinds(kinds));
         }
         if let Some((retriever, tail)) = self
             .statement_retriever

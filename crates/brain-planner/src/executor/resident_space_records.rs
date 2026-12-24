@@ -16,7 +16,8 @@ pub use postings::ProcessLexicalAnalyzer;
 
 mod planning;
 pub use self::planning::{
-    BuildTicket, PlanningCounts, SpacePlanning, TermSummaryInstall, TermSummaryState,
+    BuildTicket, KindSet, MatchFacet, PlanningCounts, SpacePlanning, TermSummaryInstall,
+    TermSummaryState,
 };
 
 #[cfg(test)]
@@ -53,6 +54,7 @@ use brain_metadata::space_schema::{
 #[cfg(test)]
 use brain_metadata::space_schema::{check_space_schema, commit_space_schema};
 use brain_metadata::space_stats::{
+    RedbSpaceStats, SpaceStatsError as FacetStatsError, StatsAnswer, StatsDimension, StatsProvider,
     StatsRebuildError, StatsRebuildProgress, StatsRebuildScan, StatsRebuildWriter, StatsReconcile,
 };
 use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
@@ -103,6 +105,7 @@ use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, Vecto
 use crate::recall_limits::ReverseWorkBudget;
 
 use self::exact_recall::RecallTxnOverlay;
+use self::planning::MEMORY_KINDS;
 
 use super::{
     QueryDeadline, QueryInterrupted, SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessError,
@@ -208,6 +211,8 @@ pub enum ResidentSpaceRecordsError {
     TermSummary(#[from] TermSummaryError),
     #[error("space statistics: {0}")]
     Stats(#[from] SpaceStatsError),
+    #[error(transparent)]
+    FacetStats(#[from] FacetStatsError),
     #[error("recall snapshot belongs to another generation")]
     RecallSnapshotMismatch,
     #[error(transparent)]
@@ -483,7 +488,7 @@ impl ResidentSpaceRecords {
         let (db, pin) = open(published)?;
         // The summary gets the segment-index share, one quarter of the slot page cache.
         let budget_bytes = store.segment_index_bytes().get();
-        let counts = read_planning_counts(&db, identity)?;
+        let counts = read_planning_counts(&db, identity, namespace)?;
         let planning = SpacePlanning::new(counts, budget_bytes);
         let frame_paths = pin
             .generation()
@@ -647,6 +652,7 @@ impl RecordsFrontier {
 pub struct RecordsPhaseSnapshot<'a> {
     txn: &'a redb::ReadTransaction,
     identity: SpaceIdentity,
+    namespace: NamespaceId,
 }
 
 /// One read transaction of an admitted generation, held for a whole query so
@@ -656,6 +662,7 @@ pub struct RecordsPhaseSnapshot<'a> {
 pub struct PinnedRecordsSnapshot {
     txn: brain_metadata::db::StoreRead,
     identity: SpaceIdentity,
+    namespace: NamespaceId,
 }
 
 impl PinnedRecordsSnapshot {
@@ -664,6 +671,7 @@ impl PinnedRecordsSnapshot {
         RecordsPhaseSnapshot {
             txn: &self.txn,
             identity: self.identity,
+            namespace: self.namespace,
         }
     }
 }
@@ -696,6 +704,19 @@ impl RecordsPhaseSnapshot<'_> {
             Err(LexicalPostingsError::KeyAbsent) => LexicalState::Absent,
             Err(error) => return Err(error.into()),
         };
+        let scope = RowScope::new(self.namespace, self.identity.space());
+        let dimensions: [_; MEMORY_KINDS.len() + 1] = std::array::from_fn(|index| {
+            MEMORY_KINDS
+                .get(index)
+                .copied()
+                .map_or(StatsDimension::Tombstoned, StatsDimension::for_memory_kind)
+        });
+        let [kinds @ .., tombstoned] =
+            RedbSpaceStats::new(self.txn, scope).cardinalities(dimensions)?;
+        let count = |answer| match answer {
+            StatsAnswer::Exact(count) => Some(count),
+            StatsAnswer::Unindexed => None,
+        };
         Ok(PlanningCounts::new(
             memory_rows,
             edges,
@@ -704,7 +725,52 @@ impl RecordsPhaseSnapshot<'_> {
             next_lsn.saturating_sub(1),
             indexed_documents(self.txn)?,
             postings_totals(self.txn)?,
-        ))
+        )
+        .with_facet_counts(kinds.map(count), count(tombstoned)))
+    }
+
+    /// Candidate IDs from the facet's indexed slots, in ascending key order.
+    /// If any dimension is unindexed, a full scan is required.
+    pub fn facet_matches(
+        &self,
+        facet: MatchFacet,
+    ) -> Result<Option<Vec<MemoryId>>, ResidentSpaceRecordsError> {
+        let scope = RowScope::new(self.namespace, self.identity.space());
+        let stats = RedbSpaceStats::new(self.txn, scope);
+        let (kinds, tombstoned) = match facet {
+            MatchFacet::Kinds(kinds) => (Some(kinds), None),
+            MatchFacet::Forgotten => (None, Some(StatsDimension::Tombstoned)),
+        };
+        let dimensions = kinds
+            .into_iter()
+            .flat_map(KindSet::iter)
+            .map(StatsDimension::for_memory_kind)
+            .chain(tombstoned);
+        let mut slots = None;
+        for dimension in dimensions {
+            let StatsAnswer::Exact(members) = stats.members(dimension)? else {
+                return Ok(None);
+            };
+            slots = Some(match slots {
+                Some(union) => union | members,
+                None => members,
+            });
+        }
+        let mut ids = Vec::new();
+        if let Some(slots) = slots {
+            let table = self.txn.open_table(MEMORIES_TABLE)?;
+            for slot in slots {
+                let lo = MemoryId::pack(self.namespace.raw(), slot, 0).to_be_bytes();
+                let last_version = MemoryId::pack(self.namespace.raw(), slot, u32::MAX);
+                // Include the entire reserved u16 suffix of the final version.
+                let hi = (last_version.raw() | u128::from(u16::MAX)).to_be_bytes();
+                for row in table.range(lo..=hi)? {
+                    let (key, _) = row?;
+                    ids.push(MemoryId::from_be_bytes(key.value()));
+                }
+            }
+        }
+        Ok(Some(ids))
     }
 
     /// Statistics of the generation in this snapshot: its memory rows, edges and
@@ -743,6 +809,7 @@ impl RecordsPhaseSnapshot<'_> {
         read(&RecordsPhaseSnapshot {
             txn: &txn,
             identity,
+            namespace: super::resident_space_vectors::fixture::NAMESPACE,
         })
     }
 
@@ -759,6 +826,7 @@ impl RecordsPhaseSnapshot<'_> {
         read(&RecordsPhaseSnapshot {
             txn: &txn,
             identity: resident.identity(),
+            namespace: resident.records.namespace,
         })
     }
 }
@@ -1211,6 +1279,7 @@ impl ResidentSpaceUse {
         refresh_planning(
             &self.records.db,
             self.identity(),
+            self.records.namespace,
             &self.records.planning,
             credit,
         );
@@ -1269,6 +1338,7 @@ impl ResidentSpaceUse {
         Ok(PinnedRecordsSnapshot {
             txn,
             identity: self.identity(),
+            namespace: self.records.namespace,
         })
     }
 
@@ -2634,7 +2704,13 @@ impl ResidentSpaceWrite {
         finished: FinishedTermSummary,
     ) -> Result<TermSummaryInstall, ResidentSpaceRecordsError> {
         let records = &self.resident.records;
-        install_term_summary_in(&records.db, self.identity(), &records.planning, finished)
+        install_term_summary_in(
+            &records.db,
+            self.identity(),
+            records.namespace,
+            &records.planning,
+            finished,
+        )
     }
 
     pub fn abandon_term_summary(&self, ticket: BuildTicket) {
@@ -2705,6 +2781,7 @@ fn planning_count_reads_on_this_thread() -> u64 {
 fn read_planning_counts(
     db: &MetadataDb,
     identity: SpaceIdentity,
+    namespace: NamespaceId,
 ) -> Result<PlanningCounts, ResidentSpaceRecordsError> {
     #[cfg(test)]
     PLANNING_COUNT_READS.set(PLANNING_COUNT_READS.get() + 1);
@@ -2712,6 +2789,7 @@ fn read_planning_counts(
     RecordsPhaseSnapshot {
         txn: &txn,
         identity,
+        namespace,
     }
     .planning_counts()
 }
@@ -2719,13 +2797,14 @@ fn read_planning_counts(
 fn refresh_planning(
     db: &MetadataDb,
     identity: SpaceIdentity,
+    namespace: NamespaceId,
     planning: &SpacePlanning,
     credit: Option<(&Arc<TermSummary>, u64)>,
 ) {
     if let Some((summary, filed)) = credit.filter(|(_, filed)| *filed > 0) {
         planning.credit_files(summary, filed);
     }
-    planning.publish(read_planning_counts(db, identity));
+    planning.publish(read_planning_counts(db, identity, namespace));
 }
 
 /// A resumable scan with a pinned snapshot and its store lease.
@@ -2801,6 +2880,7 @@ fn begin_term_summary_build_in(
 fn install_term_summary_in(
     db: &MetadataDb,
     identity: SpaceIdentity,
+    namespace: NamespaceId,
     planning: &SpacePlanning,
     finished: FinishedTermSummary,
 ) -> Result<TermSummaryInstall, ResidentSpaceRecordsError> {
@@ -2809,7 +2889,7 @@ fn install_term_summary_in(
         ticket,
         started,
     } = finished;
-    let counts = match read_planning_counts(db, identity) {
+    let counts = match read_planning_counts(db, identity, namespace) {
         Ok(counts) => counts,
         Err(error) => {
             planning.abandon(ticket);

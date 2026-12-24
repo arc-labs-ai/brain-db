@@ -1,16 +1,74 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
+use brain_core::MemoryKind;
 use brain_metadata::{LexicalAnalyzer, MissedPostings, PostingsTotals, TermSummary};
 use brain_storage::wal::Lsn;
 use parking_lot::{Mutex, RwLock};
 
-use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
+use crate::query::{
+    LexicalState, PredicateMatches, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency,
+};
+
+#[cfg(test)]
+pub mod predicate_matches_tests;
 
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
 mod tests;
+
+/// The durable memory kinds in facet-count array order.
+pub const MEMORY_KINDS: [MemoryKind; 3] = [
+    MemoryKind::Episodic,
+    MemoryKind::Semantic,
+    MemoryKind::Consolidated,
+];
+
+/// A set of durable memory kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KindSet(u8);
+
+impl KindSet {
+    fn contains(self, kind: MemoryKind) -> bool {
+        self.0 & Self::bit(kind) != 0
+    }
+
+    fn bit(kind: MemoryKind) -> u8 {
+        // The three durable kinds each occupy one bit.
+        match kind {
+            MemoryKind::Episodic => 1,
+            MemoryKind::Semantic => 1 << 1,
+            MemoryKind::Consolidated => 1 << 2,
+        }
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = MemoryKind> {
+        MEMORY_KINDS
+            .into_iter()
+            .filter(move |&kind| self.contains(kind))
+    }
+}
+
+impl FromIterator<MemoryKind> for KindSet {
+    fn from_iter<T: IntoIterator<Item = MemoryKind>>(kinds: T) -> Self {
+        Self(
+            kinds
+                .into_iter()
+                .fold(0, |bits, kind| bits | Self::bit(kind)),
+        )
+    }
+}
+
+/// Every row admitted by the recall's full predicate belongs to this facet.
+/// The predicate may still reject a facet member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchFacet {
+    /// Live memories of the selected kinds, including superseded rows.
+    Kinds(KindSet),
+    /// Tombstoned memories awaiting reclamation, including restorable rows.
+    Forgotten,
+}
 
 /// O(1) planning statistics of one resident generation, published after each commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +81,8 @@ pub struct PlanningCounts {
     documents: u64,
     totals: PostingsTotals,
     stale: bool,
+    kind_counts: [Option<u64>; MEMORY_KINDS.len()],
+    tombstoned: Option<u64>,
 }
 
 impl PlanningCounts {
@@ -44,7 +104,36 @@ impl PlanningCounts {
             documents,
             totals,
             stale: false,
+            kind_counts: [None; MEMORY_KINDS.len()],
+            tombstoned: None,
         }
+    }
+
+    /// Attach the facet counts from the same publication.
+    pub fn with_facet_counts(
+        mut self,
+        kind_counts: [Option<u64>; MEMORY_KINDS.len()],
+        tombstoned: Option<u64>,
+    ) -> Self {
+        self.kind_counts = kind_counts;
+        self.tombstoned = tombstoned;
+        self
+    }
+
+    /// Estimate the number of rows admitted by a predicate bounded by this facet.
+    pub fn predicate_matches(&self, facet: MatchFacet) -> PredicateMatches {
+        if self.is_stale() {
+            return PredicateMatches::unknown();
+        }
+        let upper = match facet {
+            MatchFacet::Kinds(kinds) => MEMORY_KINDS
+                .into_iter()
+                .zip(self.kind_counts)
+                .filter(|(kind, _)| kinds.contains(*kind))
+                .try_fold(0_u64, |sum, (_, count)| Some(sum.saturating_add(count?))),
+            MatchFacet::Forgotten => self.tombstoned,
+        };
+        upper.map_or_else(PredicateMatches::unknown, PredicateMatches::at_most)
     }
 
     pub fn rows(&self) -> u64 {

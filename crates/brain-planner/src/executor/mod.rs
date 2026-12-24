@@ -61,13 +61,13 @@ pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     BuildTicket, ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, EvidenceOmissions,
     ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, FinishedTermSummary, HitRowSource,
-    PathEdge, PinnedRecordsSnapshot, PlanningCounts, ProcessLexicalAnalyzer, RecallEvidence,
-    RecallLaneMetrics, RecallPlanning, RecallReadPolicy, RecalledWalk, RecordsFrontier,
-    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead,
-    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
-    ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob, TermSummaryInstall,
-    TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop,
-    WeighingAccount,
+    KindSet, MatchFacet, PathEdge, PinnedRecordsSnapshot, PlanningCounts, ProcessLexicalAnalyzer,
+    RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy, RecalledWalk,
+    RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot,
+    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
+    ResidentSpaceUse, ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob,
+    TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath,
+    WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBuildStep, AnnGraph,

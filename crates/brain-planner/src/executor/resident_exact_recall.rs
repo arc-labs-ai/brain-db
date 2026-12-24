@@ -56,7 +56,7 @@ use crate::plan::recall::{
     StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
-    AccessStrategy, BoundQuery, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget,
+    AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget,
     OperatorMetrics, PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope,
     RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorPath, VectorRegime,
     EXACT_RECALL_BUDGET, VECTOR_CANDIDATES,
@@ -316,7 +316,7 @@ pub struct ExactRecallInputs<'a> {
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
-    vector_matches: Option<&'a [MemoryId]>,
+    vector_match_facet: Option<MatchFacet>,
     statement_vectors: Option<(&'a ResidentStatementVectors, StatementVectorWidth)>,
     answered_questions: Option<(&'a ResidentHypeVectors, StatementVectorWidth)>,
     threshold: f32,
@@ -441,7 +441,7 @@ impl<'a> ExactRecallInputs<'a> {
             statements: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
             vector,
-            vector_matches: None,
+            vector_match_facet: None,
             statement_vectors: None,
             answered_questions: None,
             threshold,
@@ -466,11 +466,10 @@ impl<'a> ExactRecallInputs<'a> {
         }
     }
 
-    /// Supplies the distinct candidate ids for exact reads over matches, in ascending
-    /// key order. A counted upper bound may include ids the full predicate rejects.
+    /// Supplies the facet that bounds the recall predicate for planning and snapshot reads.
     #[must_use]
-    pub fn with_vector_matches(mut self, matches: &'a [MemoryId]) -> Self {
-        self.vector_matches = Some(matches);
+    pub fn with_vector_match_facet(mut self, facet: MatchFacet) -> Self {
+        self.vector_match_facet = Some(facet);
         self
     }
 
@@ -2314,7 +2313,7 @@ impl LaneWork {
 struct SemanticLane<'a> {
     /// The access path the plan chose for the lane.
     access: VectorAccess,
-    rows: VectorRows<'a>,
+    rows: VectorRows<'a, MatchFacet>,
     /// When the plan's share starts; the lane's own start when the plan was made elsewhere.
     share_from: Option<Instant>,
     budget: OperatorBudget,
@@ -2839,10 +2838,19 @@ impl ResidentSpaceRead {
                 .map_err(&map_error)?;
         }
         let planning_started = Instant::now();
-        let vector_access = inputs
-            .memory_access
-            .as_ref()
-            .map(|access| access.stats(&deadline));
+        let vector_access = inputs.memory_access.as_ref().map(|access| {
+            let stats = access.stats(&deadline);
+            if let Some(facet) = inputs.vector_match_facet {
+                let matches = self.planning_counts().predicate_matches(facet);
+                if matches.upper().is_some() {
+                    return stats.with_admitted(AdmittedRows::Filtered {
+                        matches,
+                        tombstones: inputs.restorable_tombstones,
+                    });
+                }
+            }
+            stats
+        });
         let stats = self
             .planning_stats(inputs.cue)
             .map_err(QueryExecutionError::from)
@@ -3274,7 +3282,26 @@ impl ResidentSpaceUse {
                         }
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
-                        let visits = lane.rows.estimated_visits(&table)?;
+                        let mut share_from = lane.share_from;
+                        let ids = match lane.rows {
+                            VectorRows::Matches { members: facet } => {
+                                share_from.get_or_insert_with(Instant::now);
+                                snapshot.facet_matches(facet)?
+                            }
+                            _ => None,
+                        };
+                        let rows = match lane.rows {
+                            VectorRows::Matches { .. } => match ids.as_deref() {
+                                Some(members) => VectorRows::Matches { members },
+                                None => {
+                                    tracing::debug!("vector match set unindexed; scanning");
+                                    VectorRows::Scan
+                                }
+                            },
+                            VectorRows::Scan => VectorRows::Scan,
+                            VectorRows::Ann { graph, ef } => VectorRows::Ann { graph, ef },
+                        };
+                        let visits = rows.estimated_visits(&table)?;
                         let mut relevance_scan =
                             inputs.answered_questions.and_then(|(questions, width)| {
                                 let (model, vector) = lane.vector;
@@ -3287,7 +3314,7 @@ impl ResidentSpaceUse {
                             });
                         let (candidates, outcome) = self.read_recall_vectors(
                             read,
-                            lane,
+                            (lane, rows, share_from),
                             accepts,
                             &mut payload_keys,
                             (work.as_mut(), relevance_scan.as_mut()),
@@ -4131,7 +4158,7 @@ impl ResidentSpaceUse {
     fn read_recall_vectors<K, F>(
         &self,
         read: RecallRead<'_>,
-        lane: &SemanticLane<'_>,
+        (lane, rows, share_from): (&SemanticLane<'_>, VectorRows<'_>, Option<Instant>),
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut RecallKeys<'_, K, F>,
         (mut work, mut relevance): (Option<&mut LaneWork>, Option<&mut RelevanceScan>),
@@ -4157,8 +4184,8 @@ impl ResidentSpaceUse {
                 run_vector_path(
                     VectorPathPlan {
                         access: lane.access,
-                        share_from: lane.share_from,
-                        rows: lane.rows,
+                        share_from,
+                        rows,
                         query: vector,
                         keep,
                     },
@@ -5024,11 +5051,10 @@ fn admits_vector_row(row: &MemoryMetadata, restorable_tombstones: bool, model: [
 
 /// The snapshot rows covered by a validated vector path.
 #[derive(Clone, Copy)]
-enum VectorRows<'a> {
+enum VectorRows<'a, M = &'a [MemoryId]> {
     Scan,
     Matches {
-        ids: &'a [MemoryId],
-        count: u64,
+        members: M,
     },
     Ann {
         graph: &'a AnnGraph,
@@ -5036,18 +5062,13 @@ enum VectorRows<'a> {
     },
 }
 
-impl<'a> VectorRows<'a> {
+impl<'a> VectorRows<'a, MatchFacet> {
     fn validate(access: VectorAccess, inputs: &'a ExactRecallInputs<'_>) -> RecallResult<Self> {
         let invalid = QueryExecutionError::InvalidRecallPlan;
         match (access.regime(), access.path()) {
-            (
-                VectorRegime::OverMatches { matches },
-                VectorPath::Exact | VectorPath::ExactBounded,
-            ) => {
-                let ids = inputs.vector_matches.ok_or(invalid)?;
+            (VectorRegime::OverMatches { .. }, VectorPath::Exact | VectorPath::ExactBounded) => {
                 Ok(Self::Matches {
-                    ids,
-                    count: matches,
+                    members: inputs.vector_match_facet.ok_or(invalid)?,
                 })
             }
             (
@@ -5073,11 +5094,13 @@ impl<'a> VectorRows<'a> {
             | (VectorRegime::Deepened { .. }, _) => Err(invalid),
         }
     }
+}
 
+impl VectorRows<'_> {
     fn estimated_visits(self, table: &MemoryTable) -> RecallResult<u64> {
         Ok(match self {
             Self::Scan => table.len().map_err(ResidentSpaceRecordsError::from)?,
-            Self::Matches { count, .. } => count,
+            Self::Matches { members } => members.len() as u64,
             Self::Ann { ef, .. } => ef.get() as u64,
         })
     }
@@ -5169,8 +5192,8 @@ fn run_vector_path(
                 }
             }
         }
-        VectorRows::Matches { ids, .. } => {
-            for &id in ids {
+        VectorRows::Matches { members } => {
+            for &id in members {
                 if !visit(id, None)? {
                     break;
                 }
@@ -5189,7 +5212,10 @@ fn run_vector_path(
         candidates,
         outcome: VectorLaneOutcome {
             path: plan.access.path(),
-            regime: plan.access.regime(),
+            regime: match (plan.rows, plan.access.regime()) {
+                (VectorRows::Scan, VectorRegime::OverMatches { .. }) => VectorRegime::ScanFiltered,
+                (_, regime) => regime,
+            },
             rows_visited,
             rows_scored,
             elapsed: started.elapsed(),

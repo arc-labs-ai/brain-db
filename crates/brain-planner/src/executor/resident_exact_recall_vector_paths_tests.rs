@@ -10,14 +10,17 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier, VECTOR_DIM};
 use brain_index::IndexParams;
 use brain_index::RankedItemId;
+use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::memory_frames::GenerationFrameReader;
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::space_stats::purge_space_stats;
+use brain_metadata::tables::memory::{restore_deadline, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{MetadataDb, RowScope, SpacePlacements};
 use brain_storage::frames::SegmentHandles;
 use brain_storage::{NamespacePaths, SpaceIdentity};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
+use super::super::planning::predicate_matches_tests::{resident_with_facets, soft_forget};
 use super::{
     admits_vector_row, exact_vector_score, run_vector_path, ExactRecallInputs, RecallPipeline,
     VectorPathPlan, VectorPathRun, VectorRows, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
@@ -27,8 +30,9 @@ use crate::executor::resident_space_vectors::fixture::{
     axis, id, keys, random, space, toward, Generation, Memory, MODEL, NAMESPACE,
 };
 use crate::executor::{
-    with_vector_snapshot, AnnBuildStep, AnnGraph, ExactRecallOutput, MemoryAnn, QueryDeadline,
-    QueryExecutionError, ResidentSpaceRead, ResidentSpaceVectors, VectorAccessCosts, VectorBudget,
+    with_vector_snapshot, AnnBuildStep, AnnGraph, ExactRecallOutput, MatchFacet, MemoryAnn,
+    QueryDeadline, QueryExecutionError, ResidentSpaceRead, ResidentSpaceVectors, VectorAccessCosts,
+    VectorBudget,
 };
 use crate::query::{
     AccessStrategy, AdmittedRows, AnnState, AnnTopK, BoundQuery, Estimate, ExactRecallPlan,
@@ -297,29 +301,44 @@ fn execute_vector_recall(
     .unwrap()
 }
 
-#[test]
-fn an_exact_read_over_counted_matches_visits_only_the_admitted_rows() {
-    // Two admitted rows in a larger space, with distinct scores to check their ranking.
-    let admitted = [id(1), id(12)];
-    let rows = 32;
+fn semantic_facet() -> MatchFacet {
+    MatchFacet::Kinds([MemoryKind::Semantic].into_iter().collect())
+}
+
+/// Distinct scores on two semantic rows in a space dominated by episodic rows.
+fn kind_fixture() -> (Vec<(Memory, MemoryKind)>, [f32; VECTOR_DIM], [MemoryId; 2]) {
     let query = axis(1);
-    let memories: Vec<_> = (1..=rows)
+    let admitted = [id(12), id(1)];
+    let memories = (1..=32)
         .map(|slot| {
-            let vector = match slot {
-                1 => toward(1, 2, 0.7),
-                12 => toward(1, 2, 0.9),
-                _ => query,
+            let (vector, kind) = match slot {
+                1 => (toward(1, 2, 0.7), MemoryKind::Semantic),
+                12 => (toward(1, 2, 0.9), MemoryKind::Semantic),
+                _ => (query, MemoryKind::Episodic),
             };
-            Memory::new(slot, vector)
+            (Memory::new(slot, vector), kind)
         })
         .collect();
-    let (records, _dir) = Generation::resident(&memories, "fixture");
+    (memories, query, admitted)
+}
+
+fn is_semantic(row: &MemoryMetadata) -> bool {
+    row.kind().is_ok_and(|kind| kind == MemoryKind::Semantic)
+}
+
+#[test]
+fn an_exact_read_over_counted_matches_visits_only_the_admitted_rows() {
+    let (memories, query, admitted) = kind_fixture();
+    let (records, _dir, _placement) = resident_with_facets(&memories, "fixture");
     let read = records.try_read(records.identity()).unwrap();
+    let facet = semantic_facet();
+    let matches = read.planning_counts().predicate_matches(facet);
+    let count = admitted.len() as u64;
     let inputs =
-        |ids| ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0).with_vector_matches(ids);
-    let plan = |time_left, matches| {
+        || ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0).with_vector_match_facet(facet);
+    let plan = |time_left| {
         VectorAccess::plan(
-            rows,
+            memories.len() as u64,
             &counted_matches(
                 stats(AnnState::Absent, Some(Duration::from_micros(1)), time_left),
                 matches,
@@ -327,53 +346,233 @@ fn an_exact_read_over_counted_matches_visits_only_the_admitted_rows() {
             NonZeroUsize::MIN,
         )
     };
-    // The upper bound also includes a row rejected by the predicate and an absent id.
-    let upper_bound = [admitted[0], id(4), admitted[1], id(rows + 1)];
-    let exact = PredicateMatches::exactly(admitted.len() as u64);
-    let accepts = |row: &MemoryMetadata| admitted.contains(&row.memory_id());
-    for (ids, count) in [
-        (admitted.as_slice(), exact),
-        (
-            upper_bound.as_slice(),
-            PredicateMatches::at_most(upper_bound.len() as u64),
-        ),
-    ] {
-        let access = plan(Duration::from_secs(30), count);
-        let matches = ids.len() as u64;
-        assert_eq!(access.path(), VectorPath::Exact);
-        assert_eq!(access.regime(), VectorRegime::OverMatches { matches });
+    let access = plan(Duration::from_secs(30));
+    assert_eq!(access.path(), VectorPath::Exact);
+    assert_eq!(
+        access.regime(),
+        VectorRegime::OverMatches { matches: count }
+    );
 
-        let output = execute_vector_recall(&read, access, inputs(ids), accepts);
-        let outcome = output.vector_outcome().unwrap();
-        assert_eq!(outcome.rows_visited(), matches);
-        assert_eq!(outcome.rows_scored(), admitted.len() as u64);
-        assert!(outcome.complete());
-        let (_, metrics) = output.into_parts();
-        let metrics = metrics.unwrap();
-        let lane = metrics.semantic().unwrap();
-        assert_eq!(lane.rows_visited(), matches);
-        let candidates = lane.candidates();
-        assert_eq!(
-            candidates.iter().map(|item| item.id).collect::<Vec<_>>(),
-            [
-                RankedItemId::Memory(admitted[1]),
-                RankedItemId::Memory(admitted[0])
-            ]
-        );
-    }
+    let output = execute_vector_recall(&read, access, inputs(), is_semantic);
+    let outcome = output.vector_outcome().unwrap();
+    assert_eq!(outcome.rows_visited(), count);
+    assert_eq!(outcome.rows_scored(), count);
+    assert!(outcome.complete());
+    let (_, metrics) = output.into_parts();
+    let metrics = metrics.unwrap();
+    let lane = metrics.semantic().unwrap();
+    assert_eq!(lane.rows_visited(), count);
+    assert_eq!(
+        lane.candidates()
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        admitted.map(RankedItemId::Memory),
+    );
 
-    let bounded = plan(Duration::ZERO, exact);
+    let bounded = plan(Duration::ZERO);
     assert_eq!(bounded.path(), VectorPath::ExactBounded);
     assert_eq!(
         bounded.regime(),
+        VectorRegime::OverMatches { matches: count }
+    );
+    let output = execute_vector_recall(&read, bounded, inputs(), is_semantic);
+    let outcome = output.vector_outcome().unwrap();
+    assert_eq!(outcome.rows_visited(), 0);
+    assert!(!outcome.complete());
+}
+
+fn plan_filtered_vector_recall(
+    read: &ResidentSpaceRead,
+    inputs: ExactRecallInputs<'_>,
+    rows: usize,
+    accepts: impl Fn(&MemoryMetadata) -> bool,
+) -> ExactRecallOutput {
+    let identity = read.identity();
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let costs = VectorAccessCosts::default();
+    // One microsecond per row for both the scan and the exact match-read estimate.
+    costs.record_exact(Duration::from_micros(rows as u64), rows as u64);
+    let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
+    let limit = 8;
+    let bound = BoundQuery::new(
+        QueryScope::from_authorized(identity),
+        Some("cue"),
+        Some(VECTOR_DIM),
+        RowPredicateSummary::Filtered,
+        limit,
+        deadline.expires_at(),
+    )
+    .unwrap();
+    let semantic = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, limit).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(semantic, limit).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let config = PlannerConfig::default();
+    read.plan_and_execute_recall(
+        deadline,
+        inputs.with_memory_access(&vectors, &costs),
+        accepts,
+        |_| Ok(keys()),
+        false,
+        (
+            |stats| {
+                let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+                Ok(
+                    PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context)
+                        .unwrap(),
+                )
+            },
+            std::convert::identity,
+        ),
+    )
+    .unwrap()
+}
+
+fn hits(output: ExactRecallOutput) -> Vec<(MemoryId, f64, Option<f32>)> {
+    output
+        .into_parts()
+        .0
+        .into_iter()
+        .map(|hit| {
+            let (row, _, ranking, _) = hit.into_parts();
+            (
+                row.memory_id(),
+                ranking.fused_score,
+                ranking.semantic_cosine(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_selective_kind_filter_plans_over_matches_and_returns_the_scan_answer() {
+    let (memories, query, admitted) = kind_fixture();
+    let (records, _dir, _placement) = resident_with_facets(&memories, "fixture");
+    let read = records.try_read(records.identity()).unwrap();
+    let inputs = || ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let matched = plan_filtered_vector_recall(
+        &read,
+        inputs().with_vector_match_facet(semantic_facet()),
+        memories.len(),
+        is_semantic,
+    );
+    let scan = plan_filtered_vector_recall(&read, inputs(), memories.len(), is_semantic);
+    let outcome = matched.vector_outcome().unwrap();
+    let count = admitted.len() as u64;
+    assert_eq!(outcome.regime, VectorRegime::OverMatches { matches: count });
+    assert_eq!(outcome.rows_visited(), count);
+    assert!(outcome.complete());
+    let scanned = scan.vector_outcome().unwrap();
+    assert_eq!(scanned.regime, VectorRegime::ScanFiltered);
+    assert_eq!(scanned.rows_visited(), memories.len() as u64);
+    assert!(scanned.complete());
+    let matched = hits(matched);
+    assert_eq!(
+        matched.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        admitted
+    );
+    assert_eq!(matched, hits(scan));
+}
+
+#[test]
+fn a_filtered_recall_without_a_count_still_scans() {
+    let (memories, query, admitted) = kind_fixture();
+    let (records, _dir, _placement) = resident_with_facets(&memories, "fixture");
+    let read = records.try_read(records.identity()).unwrap();
+    let output = plan_filtered_vector_recall(
+        &read,
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0),
+        memories.len(),
+        is_semantic,
+    );
+    let outcome = output.vector_outcome().unwrap();
+    assert_eq!(outcome.regime, VectorRegime::ScanFiltered);
+    assert_eq!(outcome.rows_visited(), memories.len() as u64);
+    assert_eq!(outcome.rows_scored(), admitted.len() as u64);
+    assert!(outcome.complete());
+}
+
+#[test]
+fn a_forgotten_facet_returns_the_restorable_memory_over_matches() {
+    let (memories, query, _) = kind_fixture();
+    let (records, _dir, placement) = resident_with_facets(&memories, "fixture");
+    let forgotten = id(memories[0].0.slot);
+    let at = memories[0].0.at + 1;
+    soft_forget(&records, placement, forgotten, at);
+    let read = records.try_read(records.identity()).unwrap();
+    let now = at + 1;
+    let eligible = |_: &redb::ReadTransaction, row: &MemoryMetadata| {
+        Ok(!row.is_active()
+            && !row.is_hard_forgotten()
+            && row
+                .tombstoned_at_unix_nanos
+                .is_some_and(|then| now < restore_deadline(then, ForgetGrace::DEFAULT.as_nanos())))
+    };
+    let inputs = ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+        .read_at(now)
+        .with_eligibility(read.identity(), &eligible)
+        .with_restorable_tombstones()
+        .with_vector_match_facet(MatchFacet::Forgotten);
+    let output = plan_filtered_vector_recall(&read, inputs, memories.len(), |_| true);
+    let outcome = output.vector_outcome().unwrap();
+    assert_eq!(outcome.regime, VectorRegime::OverMatches { matches: 1 });
+    assert_eq!(outcome.rows_visited(), 1);
+    assert!(outcome.complete());
+    assert_eq!(
+        hits(output).iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        [forgotten]
+    );
+}
+
+#[test]
+fn an_over_matches_plan_scans_when_its_facet_becomes_unindexed() {
+    let (memories, query, admitted) = kind_fixture();
+    let (records, _dir, placement) = resident_with_facets(&memories, "fixture");
+    let identity = records.identity();
+    let facet = semantic_facet();
+    let read = records.try_read(identity).unwrap();
+    let count = read.planning_counts().predicate_matches(facet);
+    let access = VectorAccess::plan(
+        memories.len() as u64,
+        &counted_matches(
+            stats(
+                AnnState::Absent,
+                Some(Duration::from_micros(1)),
+                Duration::from_secs(30),
+            ),
+            count,
+        ),
+        NonZeroUsize::MIN,
+    );
+    assert_eq!(
+        access.regime(),
         VectorRegime::OverMatches {
             matches: admitted.len() as u64
         }
     );
-    let output = execute_vector_recall(&read, bounded, inputs(&admitted), accepts);
+
+    let writer = records.try_write(identity).unwrap();
+    writer
+        .resident()
+        .commit_usage(placement, std::convert::identity, |txn| {
+            purge_space_stats(&txn, RowScope::new(NAMESPACE, identity.space())).unwrap();
+            txn.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    drop(writer);
+
+    let inputs =
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0).with_vector_match_facet(facet);
+    let output = execute_vector_recall(&read, access, inputs, is_semantic);
     let outcome = output.vector_outcome().unwrap();
-    assert_eq!(outcome.rows_visited(), 0);
-    assert!(!outcome.complete());
+    assert_eq!(outcome.regime, VectorRegime::ScanFiltered);
+    assert_eq!(outcome.rows_visited(), memories.len() as u64);
+    assert!(outcome.complete());
+    assert_eq!(
+        hits(output).iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        admitted
+    );
 }
 
 #[test]
