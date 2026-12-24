@@ -1100,7 +1100,6 @@ mod wal_replay {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "bug: WAL replay applies a space encode to the records only; its memory-text document is never published"]
     async fn an_encode_replayed_after_a_crash_reaches_the_memory_text_index() {
         let stack = Stack::new();
         let applied = synced_not_applied(&stack).await;
