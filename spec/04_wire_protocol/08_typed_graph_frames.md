@@ -779,11 +779,25 @@ Pagination is keyset (seek), keyed on the **immutable `version` number** of the 
 
 ### STATEMENT_LIST (0x0146)
 
-Lists [canonical entity-subject facts](../02_data_model/07_statement.md#canonical-entity-subject-facts)
-in the effective `(namespace, space)`. Each row has a resolved entity
-subject, a canonical predicate and typed object, and at least one live scoped
-citation. Pending subjects and occurrence, relationship and generated-question
-search documents occupy no list positions. Use opt-in
+Lists statement rows in the effective `(namespace, space)` whose subject is
+either a resolved entity ([canonical entity-subject facts](../02_data_model/07_statement.md#canonical-entity-subject-facts))
+or literal words (the view's literal flag, bit 2). Each row has a canonical
+predicate, an entity or typed scalar object, and at least one checked citation
+naming a live memory in scope. Entity- and literal-subject rows follow the same
+liveness rule: a row is listed while one cited source memory is active, in
+scope and long enough to hold the cited range, and hidden once every cited
+source is forgotten
+(`crates/brain-metadata/src/statement/list.rs:715-738`,
+`StatementMetadata::listed_citations` at
+`crates/brain-metadata/src/tables/statement.rs:934-938`). Filing a
+literal-subject statement stores the fact's source span as its citation
+(`crates/brain-metadata/src/space_derivation/apply_assertions/literal_statement.rs:132-142`).
+Listing does not make a literal claim canonical: only entity-subject citations
+support, facet, step or link a claim
+(`StatementMetadata::canonical_citations` at
+`crates/brain-metadata/src/tables/statement.rs:928-932`). Pending and
+memory subjects, and occurrence, relationship and generated-question
+search documents, occupy no list positions. Use opt-in
 [`MEMORY_INSPECT`](05_frame_layouts.md#28-memory_inspect_req-0x28) on the source memory
 for bounded samples of cited occurrence and relationship documents and their mention provenance.
 The list uses the existing `StatementView.evidence` memory reference projection.
@@ -812,9 +826,9 @@ Filter semantics:
 - `time_range_*`: for Events, matches `event_at`; for Fact / Preference, matches `valid_*` overlap with the range.
 - `only_current`: short-circuits to `superseded_by_is_null = true` predicate; equivalent to "current state" queries from [`../02_data_model/07_statement.md`](../02_data_model/07_statement.md).
 
-The server applies canonical membership and the requested filters before
+The server applies list membership and the requested filters before
 filling a page, counting rows or advancing the cursor. Skipped rows consume
-no result slots. The cursor marks the last returned canonical row when
+no result slots. The cursor marks the last returned row when
 another matching row exists, and is bound to the effective scope and filter
 set. Existing ordering, state, time and access checks apply.
 
