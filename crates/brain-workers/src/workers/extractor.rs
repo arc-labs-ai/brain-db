@@ -19095,6 +19095,15 @@ define kind audit_entry {
         /// Asserts every batch lists its members in write order. Each fixture
         /// row of one namespace is written at its slot, and its memory id
         /// grows with the slot.
+        ///
+        /// Write order within a batch is the guarantee: `commit_ordered`
+        /// sorts each batch by origin. Order across batches is not: a lane
+        /// commits results as they finish, and only a result whose
+        /// preparation depends on an earlier unseen write of its space, or on
+        /// keys a held result reads or writes, waits for exactly that
+        /// (`extractor/commit_scheduler.rs`; spec
+        /// `15_background_workers/06_typed_graph_workers.md`, space drain).
+        /// So tests compare members across batches as a set.
         fn assert_each_batch_in_write_order(batches: &[Vec<MemoryId>]) {
             for batch in batches {
                 assert!(
