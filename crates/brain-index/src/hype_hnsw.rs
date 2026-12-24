@@ -19,14 +19,15 @@
 //! - Single-owner; no concurrency wrapper (the shard wraps it in an
 //!   `Arc<RwLock<_>>` like the entity index).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use brain_core::MemoryId;
-use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
+use hnsw_rs::prelude::{DistCosine, Hnsw};
 use thiserror::Error;
 
 use crate::entity_hnsw::EntityHnswParams;
+use crate::flat::UnitDirection;
 use crate::params::{MAX_LAYER, VECTOR_DIM};
 use crate::persistence::{
     load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
@@ -289,17 +290,21 @@ impl HypeHnswIndex {
     }
 
     /// Insert or replace the vector for this exact question identity.
+    /// A vector without a searchable direction retires any existing point for this identity.
     pub fn insert(&mut self, question: HypeQuestionId, vector: &[f32; VECTOR_DIM]) {
+        self.remove(question);
+        let Some(direction) = UnitDirection::new(vector) else {
+            return;
+        };
         let internal_id = u32::try_from(self.forward.len())
             .expect("invariant: HyPE point count per shard never reaches u32::MAX");
-        self.remove(question);
         self.forward.push(question);
         self.by_memory
             .entry(question.memory_id())
             .or_default()
             .push(internal_id);
         self.inner
-            .insert_slice((vector.as_slice(), internal_id as usize));
+            .insert_slice((direction.as_slice(), internal_id as usize));
     }
 
     /// Tombstone the point for this question, if present.
@@ -321,8 +326,12 @@ impl HypeHnswIndex {
     }
 
     /// Return the best matching question per memory, ordered by descending
-    /// similarity. Resolve revisions from the caller's committed memory
-    /// snapshot. A missing revision excludes the memory.
+    /// similarity, then ascending memory id. Widen a full fetch when it
+    /// may cut a tie at the result limit. A fetch covering the graph scores
+    /// every live point by cosine similarity.
+    /// Resolve revisions from the caller's committed memory snapshot.
+    /// A missing revision excludes the memory.
+    /// Queries without a searchable direction return no hits.
     pub fn search(
         &self,
         query: &[f32; VECTOR_DIM],
@@ -345,7 +354,8 @@ impl HypeHnswIndex {
         }
         // Pull enough raw points that `k` distinct memories survive the
         // per-memory collapse below.
-        let fetch_k = k.saturating_mul(OVER_FACTOR).min(self.forward.len());
+        let node_count = self.forward.len();
+        let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(node_count);
         let ef = match ef {
             None => self.params.ef_search.max(fetch_k),
             Some(v) => {
@@ -358,44 +368,100 @@ impl HypeHnswIndex {
                 v.max(fetch_k)
             }
         };
+        let Some(direction) = UnitDirection::new(query) else {
+            return Ok(Vec::new());
+        };
 
-        let neighbours: Vec<Neighbour> = self.inner.search(query.as_slice(), fetch_k, ef);
         // Best similarity per memory.
         let mut best = HashMap::<MemoryId, (Option<u64>, Option<(HypeQuestionId, f32)>)>::new();
-        for n in neighbours {
-            let Ok(internal_id) = u32::try_from(n.d_id) else {
-                continue;
+        let mut visited = HashSet::with_capacity(fetch_k);
+        let mut out = Vec::new();
+        loop {
+            let covered = fetch_k >= node_count;
+            if covered {
+                // Keep the committed revisions and recompute the best hits.
+                for (_, hit) in best.values_mut() {
+                    *hit = None;
+                }
+            }
+            let neighbours = if covered {
+                Vec::new()
+            } else {
+                self.inner.search(
+                    direction.as_slice(),
+                    fetch_k,
+                    ef.max(fetch_k).min(node_count),
+                )
             };
-            if self.tombstones.is_set(internal_id) {
-                continue;
-            }
-            let Some(question) = self.forward.get(internal_id as usize).copied() else {
-                tracing::warn!(
-                    internal_id,
-                    "HyPE HNSW returned an internal id with no question identity; dropping"
-                );
-                continue;
+            let boundary_score = if neighbours.len() == fetch_k {
+                neighbours
+                    .last()
+                    .map(|n| 1.0 - n.distance)
+                    .filter(|score| score.is_finite())
+            } else {
+                None
             };
-            let (revision, hit) = best
-                .entry(question.memory_id())
-                .or_insert_with(|| (committed_revision(question.memory_id()), None));
-            if *revision != Some(question.revision()) {
-                continue;
+            let exact = covered
+                .then(|| self.inner.get_point_indexation())
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let Ok(vector) = <&[f32; VECTOR_DIM]>::try_from(point.get_v()) else {
+                        return None;
+                    };
+                    let stored = UnitDirection::new(vector)?;
+                    Some((point.get_origin_id(), direction.cosine(&stored)))
+                });
+            let approximate = neighbours
+                .into_iter()
+                .filter(|n| visited.insert(n.d_id))
+                .map(|n| (n.d_id, 1.0 - n.distance));
+            for (internal_id, score) in exact.chain(approximate) {
+                let Ok(internal_id) = u32::try_from(internal_id) else {
+                    continue;
+                };
+                if self.tombstones.is_set(internal_id) {
+                    continue;
+                }
+                let Some(question) = self.forward.get(internal_id as usize).copied() else {
+                    tracing::warn!(
+                        internal_id,
+                        "HyPE HNSW returned an internal id with no question identity; dropping"
+                    );
+                    continue;
+                };
+                if !score.is_finite() {
+                    continue;
+                }
+                let (revision, hit) = best
+                    .entry(question.memory_id())
+                    .or_insert_with(|| (committed_revision(question.memory_id()), None));
+                if *revision != Some(question.revision()) {
+                    continue;
+                }
+                if hit.as_ref().is_none_or(|(current, current_score)| {
+                    score > *current_score
+                        || (score == *current_score && question.ordinal() < current.ordinal())
+                }) {
+                    *hit = Some((question, score));
+                }
             }
-            let score = 1.0 - n.distance;
-            if hit.as_ref().is_none_or(|(current, current_score)| {
-                score > *current_score
-                    || (score == *current_score && question.ordinal() < current.ordinal())
-            }) {
-                *hit = Some((question, score));
+            out.clear();
+            out.extend(best.values().filter_map(|(_, hit)| *hit));
+            out.sort_unstable_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.memory_id().raw().cmp(&b.0.memory_id().raw()))
+            });
+            let live_boundary_score = out.get(k - 1).map(|hit| hit.1);
+            if out.len() >= k && live_boundary_score != boundary_score {
+                break;
             }
+            let next_fetch_k = fetch_k.saturating_mul(2).min(node_count);
+            if next_fetch_k == fetch_k {
+                break;
+            }
+            fetch_k = next_fetch_k;
         }
-
-        let mut out: Vec<_> = best.into_values().filter_map(|(_, hit)| hit).collect();
-        out.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| a.0.memory_id().raw().cmp(&b.0.memory_id().raw()))
-        });
         out.truncate(k);
         Ok(out)
     }
@@ -472,13 +538,13 @@ impl HypeHnswIndex {
         self.by_memory.clear();
         self.tombstones.clear();
 
-        let mut report = RebuildReport::default();
         for (question, vector) in points {
             self.insert(question, &vector);
-            report.inserted += 1;
         }
-        report.memories = self.by_memory.len();
-        report
+        RebuildReport {
+            inserted: self.len(),
+            memories: self.by_memory.len(),
+        }
     }
 }
 
@@ -498,6 +564,31 @@ mod tests {
 
     fn mem(slot: u64) -> MemoryId {
         MemoryId::pack(0, slot, 0)
+    }
+
+    #[test]
+    fn equal_scores_across_fetch_windows_keep_the_lowest_ids() {
+        // Keep the entire tied group within the bottom layer's edge budget.
+        let params = EntityHnswParams {
+            m: 32,
+            ..hype_default_params()
+        };
+        for seeds in [(1..=40).collect::<Vec<_>>(), (1..=40).rev().collect()] {
+            let mut idx = HypeHnswIndex::new(params).unwrap();
+            for seed in seeds {
+                let mut vector = [0.0; VECTOR_DIM];
+                vector[0] = 0.8;
+                vector[seed] = 0.6;
+                idx.insert(HypeQuestionId::new(mem(seed as u64), 1, 0), &vector);
+            }
+            let ids: Vec<_> = idx
+                .search(&one_hot(0), 3, |_| Some(1))
+                .unwrap()
+                .into_iter()
+                .map(|(question, _)| question.memory_id())
+                .collect();
+            assert_eq!(ids, [mem(1), mem(2), mem(3)]);
+        }
     }
 
     #[test]

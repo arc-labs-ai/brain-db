@@ -46,6 +46,18 @@ pub enum IdMapError {
     Exhausted,
 }
 
+#[derive(Debug, Error)]
+pub enum IdMapSnapshotError {
+    #[error("id map contains {entries} entries for {next_id} allocated internal ids")]
+    CountMismatch { entries: usize, next_id: u32 },
+    #[error("internal id {id} is outside the allocated range 0..{next_id}")]
+    IdOutOfRange { id: u32, next_id: u32 },
+    #[error("duplicate internal id {0}")]
+    DuplicateInternalId(u32),
+    #[error("duplicate memory id")]
+    DuplicateMemoryId,
+}
+
 impl IdMap {
     #[must_use]
     pub fn new() -> Self {
@@ -128,21 +140,36 @@ impl IdMap {
         self.next_id
     }
 
-    /// Re-construct an `IdMap` from a parsed snapshot's forward
-    /// entries + the recorded `next_id`. Reverse direction is rebuilt
-    /// here in O(N) so we don't have to serialise both directions.
-    pub fn from_snapshot(entries: Vec<([u8; 16], u32)>, next_id: u32) -> Self {
-        let mut forward = std::collections::HashMap::with_capacity(entries.len());
-        let mut reverse = std::collections::HashMap::with_capacity(entries.len());
-        for (key, id) in entries {
-            forward.insert(key, id);
-            reverse.insert(id, key);
+    /// Every allocated internal id names a graph node. The restored map
+    /// pairs distinct memories with exactly the internal ids in `0..next_id`.
+    pub fn from_snapshot(
+        entries: Vec<([u8; 16], u32)>,
+        next_id: u32,
+    ) -> Result<Self, IdMapSnapshotError> {
+        if entries.len() != next_id as usize {
+            return Err(IdMapSnapshotError::CountMismatch {
+                entries: entries.len(),
+                next_id,
+            });
         }
-        Self {
+        let mut forward = HashMap::with_capacity(entries.len());
+        let mut reverse = HashMap::with_capacity(entries.len());
+        for (key, id) in entries {
+            if id >= next_id {
+                return Err(IdMapSnapshotError::IdOutOfRange { id, next_id });
+            }
+            if forward.insert(key, id).is_some() {
+                return Err(IdMapSnapshotError::DuplicateMemoryId);
+            }
+            if reverse.insert(id, key).is_some() {
+                return Err(IdMapSnapshotError::DuplicateInternalId(id));
+            }
+        }
+        Ok(Self {
             forward,
             reverse,
             next_id,
-        }
+        })
     }
 }
 
@@ -152,6 +179,56 @@ mod tests {
 
     fn mid(slot: u64) -> MemoryId {
         MemoryId::pack(1, slot, 1)
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_memory_id() {
+        let key = mid(1).to_be_bytes();
+        assert!(matches!(
+            IdMap::from_snapshot(vec![(key, 0), (key, 1)], 2),
+            Err(IdMapSnapshotError::DuplicateMemoryId)
+        ));
+    }
+
+    #[test]
+    fn snapshot_rejects_id_at_cursor() {
+        assert!(matches!(
+            IdMap::from_snapshot(vec![(mid(1).to_be_bytes(), 1)], 1),
+            Err(IdMapSnapshotError::IdOutOfRange { id: 1, next_id: 1 })
+        ));
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_internal_id() {
+        assert!(matches!(
+            IdMap::from_snapshot(
+                vec![(mid(1).to_be_bytes(), 0), (mid(2).to_be_bytes(), 0)],
+                2
+            ),
+            Err(IdMapSnapshotError::DuplicateInternalId(0))
+        ));
+    }
+
+    #[test]
+    fn snapshot_rejects_missing_allocated_ids() {
+        assert!(matches!(
+            IdMap::from_snapshot(vec![], u32::MAX),
+            Err(IdMapSnapshotError::CountMismatch {
+                entries: 0,
+                next_id: u32::MAX
+            })
+        ));
+    }
+
+    #[test]
+    fn snapshot_restores_dense_shuffled_map() {
+        let entries = vec![(mid(2).to_be_bytes(), 1), (mid(1).to_be_bytes(), 0)];
+        let map = IdMap::from_snapshot(entries, 2).unwrap();
+        assert_eq!(map.next_id(), 2);
+        for (memory, id) in [(mid(1), 0), (mid(2), 1)] {
+            assert_eq!(map.lookup_forward(memory), Some(id));
+            assert_eq!(map.lookup_reverse(id), Some(memory));
+        }
     }
 
     #[test]

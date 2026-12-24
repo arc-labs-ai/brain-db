@@ -33,6 +33,14 @@ pub struct TombstoneBitmap {
     count: usize,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TombstoneSnapshotError {
+    #[error("tombstone outside the allocated range 0..{next_id}")]
+    UnallocatedId { next_id: u32 },
+    #[error("tombstone count {count} disagrees with bitmap population {population}")]
+    CountMismatch { count: u32, population: u64 },
+}
+
 impl TombstoneBitmap {
     #[must_use]
     pub fn new() -> Self {
@@ -97,13 +105,29 @@ impl TombstoneBitmap {
         &self.bits
     }
 
-    /// Re-construct a `TombstoneBitmap` from a parsed snapshot. The
-    /// `count` is taken verbatim from the snapshot rather than
-    /// re-summed; this is correct because the caller validated the
-    /// snapshot's BLAKE3 footer.
-    #[must_use]
-    pub fn from_snapshot(words: Vec<u64>, count: usize) -> Self {
-        Self { bits: words, count }
+    /// Restore a bitmap whose set bits precede the allocator cursor and match the recorded count.
+    pub fn from_snapshot(
+        words: Vec<u64>,
+        count: u32,
+        next_id: u32,
+    ) -> Result<Self, TombstoneSnapshotError> {
+        let (boundary_word, boundary_bit) = word_bit(next_id);
+        let mut population = 0;
+        for (index, &word) in words.iter().enumerate() {
+            if word != 0
+                && (index > boundary_word || (index == boundary_word && word >> boundary_bit != 0))
+            {
+                return Err(TombstoneSnapshotError::UnallocatedId { next_id });
+            }
+            population += u64::from(word.count_ones());
+        }
+        if population != u64::from(count) {
+            return Err(TombstoneSnapshotError::CountMismatch { count, population });
+        }
+        Ok(Self {
+            bits: words,
+            count: count as usize,
+        })
     }
 }
 
@@ -115,6 +139,34 @@ const fn word_bit(id: u32) -> (usize, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_rejects_bits_at_and_after_cursor() {
+        for words in [vec![1 << 5], vec![0, 1]] {
+            assert!(matches!(
+                TombstoneBitmap::from_snapshot(words, 1, 5),
+                Err(TombstoneSnapshotError::UnallocatedId { next_id: 5 })
+            ));
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_population_mismatch() {
+        assert!(matches!(
+            TombstoneBitmap::from_snapshot(vec![1 << 4], 2, 5),
+            Err(TombstoneSnapshotError::CountMismatch {
+                count: 2,
+                population: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn snapshot_accepts_last_allocated_bit_and_zero_padding() {
+        let bitmap = TombstoneBitmap::from_snapshot(vec![1 << 4, 0, 0], 1, 5).unwrap();
+        assert!(bitmap.is_set(4));
+        assert_eq!(bitmap.count(), 1);
+    }
 
     #[test]
     fn new_is_empty() {

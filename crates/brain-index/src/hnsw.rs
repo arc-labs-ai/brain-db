@@ -4,10 +4,8 @@
 //! cosine distance. Mirrors [`crate::entity_hnsw::EntityHnswIndex`] and
 //! [`crate::statement_hnsw::StatementHnswIndex`].
 //!
-//! Pure HNSW is exact and fast up to ~10M vectors per shard, which is
-//! the operating range; search returns cosine similarity directly, so
-//! nothing has to re-rank its results. This is the only index path a
-//! search takes.
+//! Search scores every stored point when the fetch window covers the graph.
+//! Smaller windows use the HNSW graph to select candidates.
 //!
 //! **Single-writer:** `insert` takes `&mut self`.
 
@@ -17,6 +15,7 @@ use brain_core::MemoryId;
 use hnsw_rs::prelude::{DistCosine, Hnsw};
 use thiserror::Error;
 
+use crate::flat::UnitDirection;
 use crate::idmap::{IdMap, IdMapError};
 use crate::params::{IndexParams, IndexParamsError, DEFAULT_CAPACITY_HINT, MAX_LAYER, VECTOR_DIM};
 use crate::tombstones::TombstoneBitmap;
@@ -59,6 +58,16 @@ pub enum HnswError {
 
     #[error("invalid snapshot: {0}")]
     SnapshotCorrupt(String),
+
+    #[error(
+        "snapshot graph uses M={snapshot_m}, ef_construction={snapshot_ef_construction}; configured M={configured_m}, ef_construction={configured_ef_construction}"
+    )]
+    SnapshotParamsMismatch {
+        snapshot_m: usize,
+        configured_m: usize,
+        snapshot_ef_construction: usize,
+        configured_ef_construction: usize,
+    },
 }
 
 impl From<IdMapError> for HnswError {
@@ -69,6 +78,14 @@ impl From<IdMapError> for HnswError {
             }
             IdMapError::Exhausted => HnswError::IdMapExhausted,
         }
+    }
+}
+
+pub fn compare_hits(a: &(MemoryId, f32), b: &(MemoryId, f32)) -> std::cmp::Ordering {
+    if a.1 == b.1 {
+        a.0.raw().cmp(&b.0.raw())
+    } else {
+        b.1.total_cmp(&a.1)
     }
 }
 
@@ -104,26 +121,48 @@ impl HnswIndex {
         })
     }
 
+    fn stored_lanes(vector: &[f32; VECTOR_DIM]) -> Option<UnitDirection> {
+        UnitDirection::new(vector)
+    }
+
+    fn direction_from_stored_lanes(lanes: &[f32]) -> Option<UnitDirection> {
+        let Ok(lanes) = <&[f32; VECTOR_DIM]>::try_from(lanes) else {
+            return None;
+        };
+        UnitDirection::new(lanes)
+    }
+
+    /// Direction used for exact scoring after the vector is stored.
+    pub fn stored_scoring_direction(vector: &[f32; VECTOR_DIM]) -> Option<UnitDirection> {
+        Self::direction_from_stored_lanes(Self::stored_lanes(vector)?.as_slice())
+    }
+
     /// Insert a full-precision vector under `memory_id`.
+    /// Vectors without a searchable direction are accepted without adding a node.
     pub fn insert(
         &mut self,
         memory_id: MemoryId,
         vector: &[f32; VECTOR_DIM],
     ) -> Result<(), HnswError> {
+        let Some(direction) = Self::stored_lanes(vector) else {
+            return Ok(());
+        };
         let internal_id = self.id_map.insert(memory_id)?;
         self.inner
-            .insert_slice((vector.as_slice(), internal_id as usize));
+            .insert_slice((direction.as_slice(), internal_id as usize));
         Ok(())
     }
 
     /// Search the `k` nearest memories to `query`, returning
-    /// `(MemoryId, cosine_similarity)` sorted descending by similarity.
-    /// Similarity = `1.0 - distance`; for L2-normalised input it lies in
-    /// `[-1, 1]` with `1.0` being identical. The score is **exact** (no
-    /// re-rank needed). Tombstoned and filtered-out ids are excluded.
+    /// `(MemoryId, cosine_similarity)` sorted by descending similarity,
+    /// then ascending id. Tombstoned and filtered-out ids are excluded.
+    /// A fetch window covering every node scores the stored directions directly.
     ///
-    /// A search evaluates at most `ef_search_max` distinct candidates in
-    /// at most two traversals. `ef` sets the first pass's search width.
+    /// A search applies the caller's filter to at most `ef_search_max` live
+    /// candidates in nearest-first order. Covered passes break admission ties
+    /// by ascending id. The beam can widen past tombstones and widens when
+    /// a full graph pass ends with the same score as the kth hit, within
+    /// the raw window and admission limits.
     #[must_use]
     pub fn search<F>(
         &self,
@@ -148,35 +187,116 @@ impl HnswIndex {
     where
         F: Fn(MemoryId) -> bool,
     {
+        self.search_live_with_work(query, k, ef, 0, |_| false, filter)
+    }
+
+    /// Search a published graph with an upper bound on externally hidden nodes.
+    /// Hidden nodes skip admission. The filter sees nearest candidates first,
+    /// with ascending-id ties on covered passes. A full graph pass widens if
+    /// its worst score ties with the kth hit, within the search limits.
+    pub fn search_live(
+        &self,
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+        ef: Option<usize>,
+        hidden_count: usize,
+        is_hidden: impl Fn(MemoryId) -> bool,
+        filter: impl Fn(MemoryId) -> bool,
+    ) -> Vec<(MemoryId, f32)> {
+        self.search_live_with_work(query, k, ef, hidden_count, is_hidden, filter)
+            .0
+    }
+
+    fn search_live_with_work(
+        &self,
+        query: &[f32; VECTOR_DIM],
+        k: usize,
+        ef: Option<usize>,
+        hidden_count: usize,
+        is_hidden: impl Fn(MemoryId) -> bool,
+        filter: impl Fn(MemoryId) -> bool,
+    ) -> (Vec<(MemoryId, f32)>, SearchWork) {
+        let node_count = self.len();
+        let tombstone_count = self.tombstone_count();
+        let ceiling = node_count
+            .saturating_sub(tombstone_count)
+            .min(self.params.ef_search_max);
+        let k = k.min(ceiling);
         let mut work = SearchWork::default();
-        if k == 0 || self.is_empty() {
+        if k == 0 {
             return (Vec::new(), work);
         }
 
-        let ceiling = self.len().min(self.params.ef_search_max);
-        let first = self
+        let Some(direction) = UnitDirection::new(query) else {
+            return (Vec::new(), work);
+        };
+
+        let raw_ceiling = ceiling
+            .saturating_add(tombstone_count)
+            .saturating_add(hidden_count)
+            .min(node_count);
+        let mut window = self
             .resolve_ef(k, ef)
             .max(k.saturating_mul(OVER_FACTOR))
             .min(ceiling);
-        let mut verdicts = HashMap::with_capacity(first);
-        let mut results = Vec::with_capacity(k.min(ceiling));
-        for window in [first, ceiling] {
+        let mut verdicts = HashMap::with_capacity(window);
+        let mut results = Vec::with_capacity(k);
+        loop {
             results.clear();
-            work.traversals += 1;
-            for n in self.inner.search(query.as_slice(), window, window) {
-                let Ok(internal_id) = u32::try_from(n.d_id) else {
-                    continue;
+            let covered = window >= node_count;
+            let neighbours = if covered {
+                Vec::new()
+            } else {
+                work.traversals += 1;
+                self.inner.search(direction.as_slice(), window, window)
+            };
+            let boundary_score = if neighbours.len() == window {
+                neighbours.last().map(|n| 1.0 - n.distance)
+            } else {
+                None
+            };
+            let live_id = |internal_id| {
+                let Ok(internal_id) = u32::try_from(internal_id) else {
+                    return None;
                 };
                 if self.tombstones.is_set(internal_id) {
-                    continue;
+                    return None;
                 }
                 let Some(memory_id) = self.id_map.lookup_reverse(internal_id) else {
                     tracing::warn!(
                         internal_id,
                         "hnsw_rs returned an internal id with no MemoryId mapping; dropping",
                     );
-                    continue;
+                    return None;
                 };
+                (!is_hidden(memory_id)).then_some((internal_id, memory_id))
+            };
+            let mut exact = Vec::new();
+            if covered {
+                exact.extend(
+                    self.inner
+                        .get_point_indexation()
+                        .into_iter()
+                        .filter_map(|point| {
+                            let (internal_id, memory_id) = live_id(point.get_origin_id())?;
+                            let stored = Self::direction_from_stored_lanes(point.get_v())?;
+                            let score = direction.cosine(&stored);
+                            score
+                                .is_finite()
+                                .then_some((internal_id, (memory_id, score)))
+                        }),
+                );
+                exact.sort_unstable_by(|(_, a), (_, b)| compare_hits(a, b));
+            }
+            let approximate = neighbours.into_iter().filter_map(|n| {
+                let score = 1.0 - n.distance;
+                if !score.is_finite() {
+                    return None;
+                }
+                let (internal_id, memory_id) = live_id(n.d_id)?;
+                Some((internal_id, (memory_id, score)))
+            });
+            for (internal_id, (memory_id, score)) in exact.into_iter().chain(approximate) {
                 let admitted = match verdicts.get(&internal_id) {
                     Some(&verdict) => verdict,
                     None if verdicts.len() < ceiling => {
@@ -187,16 +307,23 @@ impl HnswIndex {
                     None => false,
                 };
                 if admitted {
-                    results.push((memory_id, 1.0 - n.distance));
-                    if results.len() == k {
-                        break;
-                    }
+                    results.push((memory_id, score));
                 }
             }
-            if results.len() == k || window == ceiling {
+            results.sort_unstable_by(compare_hits);
+            let enough_hits = results
+                .get(k - 1)
+                .is_some_and(|hit| Some(hit.1) != boundary_score);
+            if enough_hits || window == raw_ceiling || verdicts.len() == ceiling {
                 break;
             }
+            window = if window < ceiling {
+                ceiling
+            } else {
+                window.saturating_mul(2).min(raw_ceiling)
+            };
         }
+        results.truncate(k);
         work.admission_checks = verdicts.len();
         tracing::debug!(
             admission_checks = work.admission_checks as u64,
@@ -268,6 +395,23 @@ impl HnswIndex {
     #[must_use]
     pub fn params(&self) -> IndexParams {
         self.params
+    }
+
+    /// Apply query settings to a graph built with matching construction parameters.
+    pub fn with_configured_params(mut self, configured: IndexParams) -> Result<Self, HnswError> {
+        configured.validate()?;
+        if self.params.m != configured.m
+            || self.params.ef_construction != configured.ef_construction
+        {
+            return Err(HnswError::SnapshotParamsMismatch {
+                snapshot_m: self.params.m,
+                configured_m: configured.m,
+                snapshot_ef_construction: self.params.ef_construction,
+                configured_ef_construction: configured.ef_construction,
+            });
+        }
+        self.params = configured;
+        Ok(self)
     }
 
     /// Append vectors for requested, searchable nodes in this graph.
@@ -356,6 +500,44 @@ impl HnswIndex {
 mod tests {
     use super::*;
 
+    #[test]
+    fn configured_params_apply_only_to_a_compatible_graph() {
+        let built = IndexParams::default();
+        let configured = IndexParams {
+            ef_search: 32,
+            ef_search_max: 128,
+            ef_factor: 3,
+            ..built
+        };
+        let index = HnswIndex::new(built)
+            .unwrap()
+            .with_configured_params(configured)
+            .unwrap();
+        assert_eq!(index.params(), configured);
+
+        for incompatible in [
+            IndexParams { m: 8, ..configured },
+            IndexParams {
+                ef_construction: 100,
+                ..configured
+            },
+        ] {
+            assert!(matches!(
+                HnswIndex::new(built)
+                    .unwrap()
+                    .with_configured_params(incompatible),
+                Err(HnswError::SnapshotParamsMismatch { .. })
+            ));
+        }
+        assert!(matches!(
+            index.with_configured_params(IndexParams {
+                ef_factor: 0,
+                ..configured
+            }),
+            Err(HnswError::InvalidParams(_))
+        ));
+    }
+
     /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM`, matching the entity/statement HNSW
     /// fixtures (the embedder's outputs are L2-normalised; one-hot approximates it).
@@ -394,6 +576,26 @@ mod tests {
         v[0] = (1.0 - t * t).sqrt();
         v[1 + (n % (VECTOR_DIM - 1))] = t;
         v
+    }
+
+    #[test]
+    fn tiny_directions_survive_hnsw_insert_and_search() {
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
+        for n in 0..10 {
+            index.insert(mid(n as u64), &graded(n)).unwrap();
+        }
+        for (id, n) in [(100, 0), (101, 3)] {
+            let tiny = graded(n).map(|lane| lane * 1e-21);
+            index.insert(mid(id), &tiny).unwrap();
+
+            for scale in [1e-21, 1e-22] {
+                let query = graded(n).map(|lane| lane * scale);
+                let hits = index.search_all(&query, 12, None);
+                assert!(hits.iter().all(|(_, score)| score.is_finite()));
+                let (_, score) = hits.iter().find(|(hit, _)| *hit == mid(id)).unwrap();
+                assert!((score - 1.0).abs() < 1e-5, "{hits:?}");
+            }
+        }
     }
 
     /// End-to-end scenario over the live `HnswIndex`: insert →

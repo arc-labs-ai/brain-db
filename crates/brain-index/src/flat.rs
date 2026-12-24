@@ -213,16 +213,37 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
     }
 }
 
-/// Cosine similarity of two vectors; `None` when either has a zero or
-/// non-finite norm or the result is not finite.
-pub fn cosine(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> Option<f32> {
-    let norm_a = dot(a, a).sqrt();
-    let norm_b = dot(b, b).sqrt();
-    if !usable_norm(norm_a) || !usable_norm(norm_b) {
-        return None;
+/// Unit direction of an embedding whose f32 squared norm is finite and positive.
+pub struct UnitDirection([f32; VECTOR_DIM]);
+
+impl UnitDirection {
+    pub fn new(vector: &[f32; VECTOR_DIM]) -> Option<Self> {
+        let squared_norm: f32 = vector.iter().map(|lane| lane * lane).sum();
+        if !usable_norm(squared_norm) {
+            return None;
+        }
+        let magnitude = vector
+            .iter()
+            .map(|&lane| f64::from(lane).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        Some(Self(
+            vector.map(|lane| (f64::from(lane) / magnitude) as f32),
+        ))
     }
-    let score = dot(a, b) / (norm_a * norm_b);
-    score.is_finite().then_some(score)
+
+    pub fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    pub fn cosine(&self, other: &Self) -> f32 {
+        dot(&self.0, &other.0).clamp(-1.0, 1.0)
+    }
+}
+
+/// Cosine similarity of two vectors with searchable directions.
+pub fn cosine(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> Option<f32> {
+    Some(UnitDirection::new(a)?.cosine(&UnitDirection::new(b)?))
 }
 
 fn usable_norm(norm: f32) -> bool {

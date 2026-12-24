@@ -27,10 +27,11 @@
 //!   44    4     ef_search: u32 LE
 //!   48    4     ef_search_max: u32 LE
 //!   52    4     vector_dim: u32 LE  (= D)
-//!   56    4     header_crc32c: u32 LE  (CRC32C over bytes [0..56])
-//!   ─────────────  60-byte header ends ──────────────
-//!   60    4     id_map_count: u32 LE
-//!   64   N×20   id_map entries: [u8; 16] memory_id + u32 LE internal_id
+//!   56    4     ef_factor: u32 LE
+//!   60    4     header_crc32c: u32 LE  (CRC32C over bytes [0..60])
+//!   ─────────────  64-byte header ends ──────────────
+//!   64    4     id_map_count: u32 LE
+//!   68   N×20   id_map entries: [u8; 16] memory_id + u32 LE internal_id
 //!    .    4     next_internal_id: u32 LE
 //!    .    8     tombstone_word_count: u64 LE
 //!    .   M×8   tombstone bitmap: u64 LE words
@@ -58,14 +59,14 @@
 use std::io::Read;
 
 use crate::idmap::IdMap;
-use crate::params::IndexParams;
+use crate::params::{IndexParams, IndexParamsError};
 use crate::tombstones::TombstoneBitmap;
 
 /// Magic bytes at the start of every `.brain` file.
 pub const BRAIN_MAGIC: [u8; 4] = *b"BHNS";
 
-/// Size of the fixed-width header (bytes 0..=59).
-pub const HEADER_LEN: usize = 60;
+/// Size of the fixed-width header (bytes 0..=63).
+pub const HEADER_LEN: usize = 64;
 
 /// Size of the BLAKE3-truncated footer.
 pub const FOOTER_LEN: usize = 8;
@@ -199,26 +200,21 @@ impl ParsedDerivedBody {
     /// Parses a body with fixed-width forward keys and rejects truncation or trailing bytes.
     pub fn parse(mut bytes: &[u8], key_len: usize) -> Result<Self, BodyError> {
         let source_digest = read_array_32(&mut bytes)?;
-        let count = usize::try_from(read_u32(&mut bytes)?).expect("u32 fits usize");
-        let mut forward_keys = Vec::with_capacity(count);
-        for _ in 0..count {
-            if bytes.len() < key_len {
-                return Err(BodyError::Truncated);
-            }
-            forward_keys.push(bytes[..key_len].to_vec());
-            bytes = &bytes[key_len..];
-        }
-        let word_count = usize::try_from(read_u64(&mut bytes)?).expect("u64 word count fits usize");
-        let mut tombstone_words = Vec::with_capacity(word_count);
-        for _ in 0..word_count {
-            tombstone_words.push(read_u64(&mut bytes)?);
-        }
+        let count = read_u32(&mut bytes)?;
+        let keys = take_records(&mut bytes, u64::from(count), key_len)?;
+        let word_count = read_u64(&mut bytes)?;
+        let words = take_records(&mut bytes, word_count, 8)?;
         let tombstone_set_count = read_u32(&mut bytes)?;
         let graph_hash = read_array_32(&mut bytes)?;
         let data_hash = read_array_32(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(BodyError::TrailingBytes(bytes.len()));
         }
+        let forward_keys = keys
+            .chunks_exact(key_len.max(1))
+            .map(<[u8]>::to_vec)
+            .collect();
+        let tombstone_words = decode_words(words)?;
         Ok(Self {
             source_digest,
             forward_keys,
@@ -250,6 +246,7 @@ pub struct ParamsFingerprint {
 
 impl ParamsFingerprint {
     /// Builds the persisted header fields for these graph-defining parameters.
+    /// Derived indexes record the default `ef_factor` in the header and omit it from matching.
     #[must_use]
     pub fn header(&self, shard_uuid: [u8; 16], taken_at_lsn: u64, graph_node_count: u64) -> Header {
         Header {
@@ -261,6 +258,7 @@ impl ParamsFingerprint {
             ef_search: self.ef_search,
             ef_search_max: self.ef_search_max,
             vector_dim: self.vector_dim,
+            ef_factor: IndexParams::default().ef_factor as u32,
         }
     }
     /// Reports whether a persisted header describes the same graph parameters.
@@ -285,6 +283,7 @@ pub struct Header {
     pub ef_search: u32,
     pub ef_search_max: u32,
     pub vector_dim: u32,
+    ef_factor: u32,
 }
 
 impl Header {
@@ -307,12 +306,27 @@ impl Header {
                 .expect("invariant: ef_search is small and fits in u32"),
             ef_search_max: u32::try_from(params.ef_search_max)
                 .expect("invariant: ef_search_max is small and fits in u32"),
+            ef_factor: u32::try_from(params.ef_factor)
+                .expect("invariant: ef_factor is small and fits in u32"),
             vector_dim: u32::try_from(D)
                 .expect("invariant: embedding dim is small and fits in u32"),
         }
     }
 
-    /// Serialize the header into a 60-byte buffer including the CRC.
+    /// Restore the memory graph's validated HNSW settings.
+    pub fn index_params(&self) -> Result<IndexParams, IndexParamsError> {
+        let params = IndexParams {
+            m: self.m as usize,
+            ef_construction: self.ef_construction as usize,
+            ef_search: self.ef_search as usize,
+            ef_search_max: self.ef_search_max as usize,
+            ef_factor: self.ef_factor as usize,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Serialize the header into a 64-byte buffer including the CRC.
     #[must_use]
     pub fn encode(&self) -> [u8; HEADER_LEN] {
         let mut out = [0u8; HEADER_LEN];
@@ -325,12 +339,13 @@ impl Header {
         out[44..48].copy_from_slice(&self.ef_search.to_le_bytes());
         out[48..52].copy_from_slice(&self.ef_search_max.to_le_bytes());
         out[52..56].copy_from_slice(&self.vector_dim.to_le_bytes());
-        let crc = crc32c::crc32c(&out[..56]);
-        out[56..60].copy_from_slice(&crc.to_le_bytes());
+        out[56..60].copy_from_slice(&self.ef_factor.to_le_bytes());
+        let crc = crc32c::crc32c(&out[..60]);
+        out[60..64].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
-    /// Parse and validate the header from a 60-byte prefix.
+    /// Parse and validate the header from a 64-byte prefix.
     pub fn parse(bytes: &[u8]) -> Result<Self, HeaderError> {
         if bytes.len() < HEADER_LEN {
             return Err(HeaderError::Truncated {
@@ -345,11 +360,11 @@ impl Header {
             return Err(HeaderError::BadMagic(magic));
         }
         let stored_crc = u32::from_le_bytes(
-            bytes[56..60]
+            bytes[60..64]
                 .try_into()
                 .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
         );
-        let computed_crc = crc32c::crc32c(&bytes[..56]);
+        let computed_crc = crc32c::crc32c(&bytes[..60]);
         if stored_crc != computed_crc {
             return Err(HeaderError::BadCrc {
                 expected: computed_crc,
@@ -390,6 +405,11 @@ impl Header {
                     .try_into()
                     .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
             ),
+            ef_factor: u32::from_le_bytes(
+                bytes[56..60]
+                    .try_into()
+                    .expect("invariant: HEADER_LEN length checked above guarantees these 4 bytes"),
+            ),
             vector_dim: u32::from_le_bytes(
                 bytes[52..56]
                     .try_into()
@@ -407,7 +427,7 @@ pub enum HeaderError {
 }
 
 /// Encoded payload to write into the `.brain` file body (everything
-/// between the 60-byte header and the 8-byte footer).
+/// between the 64-byte header and the 8-byte footer).
 pub struct Body {
     pub bytes: Vec<u8>,
 }
@@ -473,25 +493,24 @@ impl ParsedBody {
     /// Decode the body bytes. Caller has already validated the header
     /// and the BLAKE3 footer.
     pub fn parse(mut bytes: &[u8]) -> Result<Self, BodyError> {
-        let id_map_count = read_u32(&mut bytes)? as usize;
-        let mut id_map_entries = Vec::with_capacity(id_map_count);
-        for _ in 0..id_map_count {
-            let key = read_array_16(&mut bytes)?;
-            let value = read_u32(&mut bytes)?;
-            id_map_entries.push((key, value));
-        }
+        let id_map_count = read_u32(&mut bytes)?;
+        let mut entries = take_records(&mut bytes, u64::from(id_map_count), 20)?;
         let next_internal_id = read_u32(&mut bytes)?;
-        let tombstone_word_count = read_u64(&mut bytes)? as usize;
-        let mut tombstone_words = Vec::with_capacity(tombstone_word_count);
-        for _ in 0..tombstone_word_count {
-            tombstone_words.push(read_u64(&mut bytes)?);
-        }
+        let word_count = read_u64(&mut bytes)?;
+        let words = take_records(&mut bytes, word_count, 8)?;
         let tombstone_set_count = read_u32(&mut bytes)?;
         let graph_hash = read_array_32(&mut bytes)?;
         let data_hash = read_array_32(&mut bytes)?;
         if !bytes.is_empty() {
             return Err(BodyError::TrailingBytes(bytes.len()));
         }
+        let mut id_map_entries = Vec::with_capacity(entries.len() / 20);
+        while !entries.is_empty() {
+            let key = read_array_16(&mut entries)?;
+            let value = read_u32(&mut entries)?;
+            id_map_entries.push((key, value));
+        }
+        let tombstone_words = decode_words(words)?;
         Ok(Self {
             id_map_entries,
             next_internal_id,
@@ -507,6 +526,25 @@ impl ParsedBody {
 pub enum BodyError {
     Truncated,
     TrailingBytes(usize),
+}
+
+fn take_records<'a>(bytes: &mut &'a [u8], count: u64, width: usize) -> Result<&'a [u8], BodyError> {
+    if width == 0 && count != 0 {
+        return Err(BodyError::Truncated);
+    }
+    let count = usize::try_from(count).map_err(|_| BodyError::Truncated)?;
+    let len = count.checked_mul(width).ok_or(BodyError::Truncated)?;
+    let (records, rest) = bytes.split_at_checked(len).ok_or(BodyError::Truncated)?;
+    *bytes = rest;
+    Ok(records)
+}
+
+fn decode_words(mut bytes: &[u8]) -> Result<Vec<u64>, BodyError> {
+    let mut words = Vec::with_capacity(bytes.len() / 8);
+    while !bytes.is_empty() {
+        words.push(read_u64(&mut bytes)?);
+    }
+    Ok(words)
 }
 
 fn read_u32(bytes: &mut &[u8]) -> Result<u32, BodyError> {
@@ -694,15 +732,16 @@ pub fn load_derived_snapshot(
     if blake3_file(&dir.join(format!("{basename}.hnsw.data")))? != body.data_hash {
         return Err(SnapshotError::Corrupt("data BLAKE3 mismatch".into()));
     }
+    let next_id = u32::try_from(body.forward_keys.len())
+        .map_err(|e| SnapshotError::Corrupt(format!("wrapper key count: {e}")))?;
+    let tombstones =
+        TombstoneBitmap::from_snapshot(body.tombstone_words, body.tombstone_set_count, next_id)
+            .map_err(|e| SnapshotError::Corrupt(format!("wrapper tombstones: {e}")))?;
     let io_ref: &'static mut hnsw_rs::hnswio::HnswIo =
         Box::leak(Box::new(hnsw_rs::hnswio::HnswIo::new(dir, basename)));
     let inner = io_ref
         .load_hnsw::<f32, hnsw_rs::prelude::DistCosine>()
         .map_err(|e| SnapshotError::Corrupt(format!("hnsw_rs load: {e}")))?;
-    let tombstones = TombstoneBitmap::from_snapshot(
-        body.tombstone_words,
-        usize::try_from(body.tombstone_set_count).expect("u32 fits usize"),
-    );
     Ok(LoadedDerived {
         inner,
         forward_keys: body.forward_keys,
@@ -731,6 +770,43 @@ mod tests {
         assert_eq!(parsed.graph_node_count, 100);
         assert_eq!(parsed.m, 16);
         assert_eq!(parsed.vector_dim, brain_core::VECTOR_DIM as u32);
+    }
+
+    #[test]
+    fn header_rejects_60_byte_layout() {
+        let mut bytes = sample_header().encode();
+        bytes[..4].copy_from_slice(b"BHNS");
+        let old_crc = crc32c::crc32c(&bytes[..56]);
+        bytes[56..60].copy_from_slice(&old_crc.to_le_bytes());
+        bytes[60..64].fill(0);
+
+        assert!(matches!(
+            Header::parse(&bytes),
+            Err(HeaderError::BadCrc { .. })
+        ));
+    }
+
+    #[test]
+    fn header_index_params_reject_zero_ef_factor() {
+        let mut header = sample_header();
+        header.ef_factor = 0;
+
+        assert!(matches!(
+            header.index_params(),
+            Err(IndexParamsError::EfFactorOutOfRange(0))
+        ));
+    }
+
+    #[test]
+    fn header_round_trip_preserves_ef_factor() {
+        let params = IndexParams {
+            ef_factor: 4,
+            ..IndexParams::default()
+        };
+        let header = Header::new::<{ crate::params::VECTOR_DIM }>([0xAB; 16], 12345, 100, params);
+        let parsed = Header::parse(&header.encode()).unwrap();
+
+        assert_eq!(parsed.index_params().unwrap().ef_factor, 4);
     }
 
     #[test]
@@ -816,6 +892,38 @@ mod tests {
         split.absorb_field(b"a");
         split.absorb_field(b"b");
         assert_ne!(whole.finish(), split.finish());
+    }
+
+    #[test]
+    fn derived_body_rejects_overrunning_forward_key_count() {
+        let mut bytes = vec![0; 32];
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            ParsedDerivedBody::parse(&bytes, 4),
+            Err(BodyError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn derived_body_rejects_overflowing_tombstone_word_count() {
+        let mut bytes = vec![0; 32];
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            ParsedDerivedBody::parse(&bytes, 4),
+            Err(BodyError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn body_rejects_truncated_allocator_cursor() {
+        let mut bytes = 1_u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0; 20]);
+        bytes.extend_from_slice(&[1, 0, 0]);
+        assert!(matches!(
+            ParsedBody::parse(&bytes),
+            Err(BodyError::Truncated)
+        ));
     }
 
     #[test]

@@ -1,10 +1,9 @@
 //! Two-tier memory HNSW with an atomically published read view.
 //!
-//! Each search pins one graph epoch and its pending overlay. Both tiers
-//! score with exact cosine similarity, and pending mutations shadow
-//! published vectors for the same memory ID.
+//! Each search pins one graph epoch and its pending overlay. Pending mutations
+//! shadow published vectors for the same memory ID. Pending and covered
+//! published searches use the same exact cosine scoring.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -14,7 +13,8 @@ use arc_swap::ArcSwap;
 use brain_core::MemoryId;
 use parking_lot::Mutex;
 
-use crate::hnsw::{HnswError, HnswIndex};
+use crate::flat::UnitDirection;
+use crate::hnsw::{compare_hits, HnswError, HnswIndex};
 use crate::params::{IndexParams, VECTOR_DIM};
 use crate::tombstones::TombstoneBitmap;
 
@@ -119,11 +119,13 @@ impl SharedHnsw {
     }
 
     /// Reload a snapshot triple+wrapper into `(HnswIndex, taken_at_lsn)`.
-    /// Verifies the wrapper's magic + header CRC + footer
-    /// BLAKE3, refuses on a `shard_uuid` mismatch, then verifies each
-    /// sibling file's BLAKE3 matches the wrapper body. Any failure
-    /// returns a clear error so the caller can fall back to a fresh
-    /// rebuild.
+    ///
+    /// Verifies the wrapper's magic, checksums, shard UUID, and sibling hashes.
+    /// Installs the index parameters stored in the header. Returns
+    /// `SnapshotCorrupt` if the header's dimension differs from the build's
+    /// `VECTOR_DIM`, the header's parameters are out of range, or the graph
+    /// file's M or dimension differs from the header. The node counts in the
+    /// header, ID map, and graph description must agree.
     ///
     /// Returns the bare index rather than a wrapped `(Self, Writer)`
     /// so the caller (`spawn_shard`) can `swap()` the loaded index into
@@ -161,11 +163,39 @@ impl SharedHnsw {
                 expected_shard_uuid, header.shard_uuid
             )));
         }
+        if header.vector_dim as usize != crate::params::VECTOR_DIM {
+            return Err(HnswError::SnapshotCorrupt(format!(
+                "vector_dim mismatch: expected {}, got {}",
+                crate::params::VECTOR_DIM,
+                header.vector_dim
+            )));
+        }
+        let params = header
+            .index_params()
+            .map_err(|e| HnswError::SnapshotCorrupt(format!("wrapper params: {e}")))?;
         let body_bytes = &wrapper[HEADER_LEN..wrapper.len() - FOOTER_LEN];
         let body = ParsedBody::parse(body_bytes)
             .map_err(|e: BodyError| HnswError::SnapshotCorrupt(format!("wrapper body: {e:?}")))?;
 
-        // 2. Graph + data sibling-hash verification.
+        let entry_count = body.id_map_entries.len();
+        if header.graph_node_count != entry_count as u64 {
+            return Err(HnswError::SnapshotCorrupt(format!(
+                "node count mismatch: header has {}, ID map has {entry_count}",
+                header.graph_node_count
+            )));
+        }
+
+        // 2. Restore the wrapper's ID map and tombstones.
+        let id_map = crate::idmap::IdMap::from_snapshot(body.id_map_entries, body.next_internal_id)
+            .map_err(|e| HnswError::SnapshotCorrupt(format!("wrapper id map: {e}")))?;
+        let tombstones = crate::tombstones::TombstoneBitmap::from_snapshot(
+            body.tombstone_words,
+            body.tombstone_set_count,
+            body.next_internal_id,
+        )
+        .map_err(|e| HnswError::SnapshotCorrupt(format!("wrapper tombstones: {e}")))?;
+
+        // 3. Graph + data sibling-hash verification.
         let graph_path = dir.join(format!("{basename}.hnsw.graph"));
         let data_path = dir.join(format!("{basename}.hnsw.data"));
         let graph_hash = blake3_file(&graph_path)?;
@@ -177,7 +207,29 @@ impl SharedHnsw {
             return Err(HnswError::SnapshotCorrupt("data BLAKE3 mismatch".into()));
         }
 
-        // 3. hnsw_rs reload as the full-precision cosine graph.
+        let mut graph = std::io::BufReader::new(std::fs::File::open(&graph_path)?);
+        let description = hnsw_rs::hnswio::load_description(&mut graph)
+            .map_err(|e| HnswError::SnapshotCorrupt(format!("graph description: {e}")))?;
+        if usize::from(description.max_nb_connection) != params.m
+            || description.dimension != crate::params::VECTOR_DIM
+        {
+            return Err(HnswError::SnapshotCorrupt(format!(
+                "graph shape mismatch: expected m={} vector_dim={}, got m={} vector_dim={}",
+                params.m,
+                crate::params::VECTOR_DIM,
+                description.max_nb_connection,
+                description.dimension
+            )));
+        }
+
+        if description.nb_point != body.next_internal_id as usize {
+            return Err(HnswError::SnapshotCorrupt(format!(
+                "node count mismatch: graph has {}, ID map has {entry_count}",
+                description.nb_point
+            )));
+        }
+
+        // 4. hnsw_rs reload as the full-precision cosine graph.
         //    `load_hnsw` returns `Hnsw<'b, ...>` where `'b` is bounded by
         //    the `HnswIo`'s lifetime. Brain stores the inner Hnsw as
         //    `'static` (the `HnswIndex` contract), so we leak the io. The
@@ -190,14 +242,6 @@ impl SharedHnsw {
         let inner = io_ref
             .load_hnsw::<f32, hnsw_rs::prelude::DistCosine>()
             .map_err(|e| HnswError::SnapshotCorrupt(format!("hnsw_rs load: {e}")))?;
-
-        // 4. Rebuild IdMap + TombstoneBitmap + params.
-        let id_map = crate::idmap::IdMap::from_snapshot(body.id_map_entries, body.next_internal_id);
-        let tombstones = crate::tombstones::TombstoneBitmap::from_snapshot(
-            body.tombstone_words,
-            body.tombstone_set_count as usize,
-        );
-        let params = crate::params::IndexParams::default();
 
         // 5. Assemble. Caller decides whether to wrap with `from_index`
         //    (standalone usage / tests) or `swap` into an existing
@@ -691,10 +735,11 @@ impl SharedHnsw {
 
     /// Top-`k` nearest neighbours of `query`. Returns
     /// `(MemoryId, cosine_similarity)` pairs sorted descending by
-    /// similarity. The main graph scores exact cosine directly; the
-    /// pending buffer is brute-forced at exact cosine. Tombstoned
-    /// candidates (in either tier) are dropped; `filter` runs as an
-    /// extra predicate alongside the always-on tombstone filter.
+    /// similarity, then ascending by id. The pending buffer and covered
+    /// graph searches score exact cosine. A full graph pass widens when a
+    /// tie crosses the result limit and the search budget permits it.
+    /// Tombstoned candidates are excluded in both tiers, and `filter`
+    /// applies an additional admission predicate.
     #[must_use]
     pub fn search<F>(
         &self,
@@ -711,10 +756,19 @@ impl SharedHnsw {
         }
 
         let view = self.state.view.load_full();
-        let main_hits = view
-            .epoch
-            .index
-            .search(query, k, ef, |id| !view.shadows_published(id) && filter(id));
+        let hidden_count = view
+            .pending
+            .entries
+            .len()
+            .saturating_add(view.epoch.revoked_count.load(AtomicOrdering::Relaxed));
+        let main_hits = view.epoch.index.search_live(
+            query,
+            k,
+            ef,
+            hidden_count,
+            |id| view.shadows_published(id),
+            &filter,
+        );
         let pending_hits = Self::pending_search(&view.pending, query, k, &|id| {
             !view.epoch.is_revoked(id) && filter(id)
         });
@@ -899,10 +953,16 @@ impl SharedHnsw {
     where
         F: Fn(MemoryId) -> bool,
     {
+        let Some(query) = UnitDirection::new(query) else {
+            return Vec::new();
+        };
         let mut scored: Vec<_> = pending
             .live_vectors()
             .filter(|(id, _)| filter(*id))
-            .map(|(id, vector)| (id, dot(query, vector)))
+            .filter_map(|(id, vector)| {
+                let direction = HnswIndex::stored_scoring_direction(vector)?;
+                Some((id, query.cosine(&direction)))
+            })
             .collect();
         sort_and_truncate(&mut scored, k);
         scored
@@ -1021,16 +1081,6 @@ impl Writer {
 
 // ===== Helpers =============================================================
 
-/// Dot product of two equal-length `f32` vectors. With L2-normalised
-/// inputs (the embedder's outputs) this equals cosine similarity.
-fn dot(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> f32 {
-    let mut sum = 0.0_f32;
-    for i in 0..VECTOR_DIM {
-        sum += a[i] * b[i];
-    }
-    sum
-}
-
 /// Merge main and pending hit lists, dedupe by `MemoryId` (pending
 /// wins on collision), sort descending by similarity, truncate to `k`.
 ///
@@ -1049,11 +1099,12 @@ fn merge_dedupe_descending(
 ) -> Vec<(MemoryId, f32)> {
     use std::collections::HashMap;
     let mut by_id: HashMap<MemoryId, f32> = HashMap::with_capacity(main.len() + pending.len());
-    for (id, score) in main {
-        by_id.insert(id, score);
-    }
-    for (id, score) in pending {
-        // Pending overrides main if both present.
+    // Pending overrides main when both tiers supply a finite hit.
+    for (id, score) in main
+        .into_iter()
+        .chain(pending)
+        .filter(|(_, score)| score.is_finite())
+    {
         by_id.insert(id, score);
     }
     let mut merged: Vec<(MemoryId, f32)> = by_id.into_iter().collect();
@@ -1064,12 +1115,6 @@ fn merge_dedupe_descending(
 fn sort_and_truncate(scored: &mut Vec<(MemoryId, f32)>, k: usize) {
     scored.sort_by(compare_hits);
     scored.truncate(k);
-}
-
-fn compare_hits(a: &(MemoryId, f32), b: &(MemoryId, f32)) -> Ordering {
-    b.1.partial_cmp(&a.1)
-        .unwrap_or_else(|| b.1.total_cmp(&a.1))
-        .then_with(|| a.0.raw().cmp(&b.0.raw()))
 }
 
 #[cfg(test)]
@@ -1538,6 +1583,40 @@ mod tests {
     }
 
     #[test]
+    fn tiny_directions_agree_in_published_and_pending_search() {
+        let mut index = HnswIndex::new(IndexParams::default()).unwrap();
+        for n in 0..10 {
+            let mut vector = unit_at_angle(n as f32 / 128.0);
+            vector.swap(1, usize::from(n) + 1);
+            index.insert(mid(n), &vector).unwrap();
+        }
+        let tiny = unit_at_angle(0.0).map(|lane| lane * 1e-21);
+        index.insert(mid(100), &tiny).unwrap();
+        let (reader, mut writer) = SharedHnsw::from_index(index);
+        writer.insert(mid(101), &tiny).unwrap();
+
+        for scale in [1.0, 1e-21, 1e-22] {
+            let query = unit_at_angle(0.0).map(|lane| lane * scale);
+            let hits = reader.search_active(&query, 12, None);
+            assert!(hits.iter().all(|(_, score)| score.is_finite()));
+            for id in [mid(100), mid(101)] {
+                let (_, score) = hits.iter().find(|(hit, _)| *hit == id).unwrap();
+                assert!((score - 1.0).abs() < 1e-5, "{hits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_dedupe_discards_non_finite_scores_from_both_tiers() {
+        let main = vec![(mid(1), 0.5), (mid(2), f32::INFINITY)];
+        let pending = vec![(mid(1), f32::NAN), (mid(3), f32::NEG_INFINITY)];
+        assert_eq!(
+            merge_dedupe_descending(main, pending, 3),
+            vec![(mid(1), 0.5)]
+        );
+    }
+
+    #[test]
     fn merge_dedupe_prefers_pending_on_collision() {
         let main = vec![(mid(1), 0.5), (mid(2), 0.7)];
         let pending = vec![(mid(1), 0.95), (mid(3), 0.6)];
@@ -1905,6 +1984,67 @@ mod tests {
     // Recovery's contract is that a bad snapshot triggers the arena-
     // rebuild fallback; these tests check the "bad snapshot" detection
     // side of that contract.
+
+    #[test]
+    fn load_rejects_header_node_count_mismatch() {
+        use crate::persistence::{compute_footer, Header, FOOTER_LEN, HEADER_LEN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _w, _) = fixture_with_writes(2);
+        shared
+            .save_snapshot(dir.path(), "hnsw", 1, [0xAA; 16])
+            .unwrap();
+        let path = dir.path().join("hnsw.brain");
+        let mut wrapper = std::fs::read(&path).unwrap();
+        let mut header = Header::parse(&wrapper[..HEADER_LEN]).unwrap();
+        header.graph_node_count += 1;
+        wrapper[..HEADER_LEN].copy_from_slice(&header.encode());
+        wrapper.truncate(wrapper.len() - FOOTER_LEN);
+        let footer = compute_footer(&wrapper);
+        wrapper.extend_from_slice(&footer);
+        std::fs::write(path, wrapper).unwrap();
+
+        assert!(matches!(
+            SharedHnsw::load_snapshot(dir.path(), "hnsw", [0xAA; 16]),
+            Err(HnswError::SnapshotCorrupt(message))
+                if message == "node count mismatch: header has 3, ID map has 2"
+        ));
+    }
+
+    #[test]
+    fn load_rejects_graph_node_count_mismatch() {
+        use crate::persistence::{compute_footer, Body, Header, HEADER_LEN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _w, ids) = fixture_with_writes(2);
+        shared
+            .save_snapshot(dir.path(), "hnsw", 1, [0xAA; 16])
+            .unwrap();
+        let path = dir.path().join("hnsw.brain");
+        let saved_wrapper = std::fs::read(&path).unwrap();
+        let mut header = Header::parse(&saved_wrapper[..HEADER_LEN]).unwrap();
+        let mut id_map = crate::idmap::IdMap::new();
+        id_map.insert(ids[0]).unwrap();
+        header.graph_node_count = 1;
+        let body = Body::encode(
+            &id_map,
+            id_map.next_id(),
+            &crate::tombstones::TombstoneBitmap::new(),
+            blake3_file(&dir.path().join("hnsw.hnsw.graph")).unwrap(),
+            blake3_file(&dir.path().join("hnsw.hnsw.data")).unwrap(),
+        );
+        let mut wrapper = header.encode().to_vec();
+        wrapper.extend_from_slice(&body.bytes);
+        let footer = compute_footer(&wrapper);
+        wrapper.extend_from_slice(&footer);
+        std::fs::write(path, wrapper).unwrap();
+
+        assert!(matches!(
+            SharedHnsw::load_snapshot(dir.path(), "hnsw", [0xAA; 16]),
+            Err(HnswError::SnapshotCorrupt(message))
+                if message == "node count mismatch: graph has 2, ID map has 1"
+        ));
+    }
 
     #[test]
     fn load_rejects_truncated_brain_wrapper() {

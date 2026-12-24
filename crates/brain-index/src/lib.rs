@@ -112,6 +112,6 @@ pub use tantivy_shard::{
     LexicalScope, RankedItem, RankedItemId, RebuildReason as TantivyRebuildReason, SpaceAddress,
     SpaceLexical, SpaceLexicalStartup, StatementTail, StatementTailError, TantivyLexicalRetriever,
     WriterPermit, WriterPermits, BACKUP_SUFFIX as TANTIVY_BACKUP_SUFFIX, BRAIN_TOKENIZER_NAME,
-    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS, REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
+    DEFAULT_RESIDENT_SPACES, REBUILD_SUFFIX as TANTIVY_REBUILD_SUFFIX,
 };
 pub use tombstones::TombstoneBitmap;

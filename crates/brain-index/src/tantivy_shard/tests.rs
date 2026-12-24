@@ -11,8 +11,8 @@ use tempfile::TempDir;
 use super::{
     active_lexical_language, build_analyzer, lexical_test_admission, memory_text_schema,
     schema_payload_json, statements_schema, BrainSchemaPayload, IndexHandle, IndexStatus,
-    LexicalDirs, LexicalIndexes, LexicalScope, RebuildReason, SpaceAddress, SpaceLexical, TestDirs,
-    WriterPermits, BACKUP_SUFFIX, BRAIN_TOKENIZER_NAME, REBUILD_SUFFIX,
+    LexicalCoverage, LexicalDirs, LexicalIndexes, LexicalScope, RebuildReason, SpaceAddress,
+    SpaceLexical, TestDirs, WriterPermits, BACKUP_SUFFIX, BRAIN_TOKENIZER_NAME, REBUILD_SUFFIX,
 };
 
 /// The space most tests open.
@@ -294,6 +294,84 @@ fn commit_payload_refuses_truncation_and_foreign_fields() {
 }
 
 #[test]
+fn analyzer_fingerprint_controls_open_status() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    for changed in [false, true] {
+        let startup = SpaceLexical::open(&dirs, home()).expect("open for commit");
+        let mut writer = startup
+            .lexical
+            .memory_text
+            .index
+            .writer_with_num_threads::<TantivyDocument>(
+                1,
+                brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES as usize,
+            )
+            .expect("writer");
+        let mut payload: BrainSchemaPayload =
+            serde_json::from_str(&schema_payload_json()).expect("parse commit stamp");
+        if changed {
+            payload.analyzer_fingerprint[0] ^= 1;
+        }
+        let mut commit = writer.prepare_commit().expect("prepare commit");
+        commit.set_payload(&serde_json::to_string(&payload).expect("serialize commit stamp"));
+        commit.commit().expect("commit stamp");
+        drop(writer);
+        drop(startup);
+
+        let reopened = SpaceLexical::open(&dirs, home()).expect("reopen committed index");
+        if changed {
+            assert!(matches!(
+                reopened.memory_status,
+                IndexStatus::NeedsRebuild {
+                    reason: RebuildReason::AnalyzerChanged
+                }
+            ));
+        } else {
+            assert!(matches!(reopened.memory_status, IndexStatus::Ready));
+        }
+    }
+}
+
+#[test]
+fn replay_coverage_requires_the_active_analyzer_fingerprint() {
+    let dir = TempDir::new().expect("tempdir");
+    let dirs = TestDirs::at(dir.path());
+    let startup = SpaceLexical::open(&dirs, home()).expect("open for commit");
+    let handle = &startup.lexical.memory_text;
+    let identity = handle.identity();
+    let scope = LexicalScope::MemoryText;
+    let mut writer = handle
+        .index
+        .writer_with_num_threads::<TantivyDocument>(
+            1,
+            brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES as usize,
+        )
+        .expect("writer");
+    let coverage = LexicalCoverage::Complete(7);
+    let payload = coverage.payload(identity, scope);
+    let mut commit = writer.prepare_commit().expect("prepare matching commit");
+    commit.set_payload(&payload);
+    commit.commit().expect("commit matching stamp");
+    assert_eq!(
+        LexicalCoverage::load(&handle.index, identity, scope).expect("load matching coverage"),
+        coverage
+    );
+
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload).expect("parse commit stamp");
+    let byte = &mut payload["analyzer_fingerprint"][0];
+    *byte = serde_json::Value::from(byte.as_u64().expect("fingerprint byte") ^ 1);
+    let mut commit = writer.prepare_commit().expect("prepare mismatched commit");
+    commit.set_payload(&payload.to_string());
+    commit.commit().expect("commit mismatched stamp");
+    assert_eq!(
+        LexicalCoverage::load(&handle.index, identity, scope).expect("load mismatched coverage"),
+        LexicalCoverage::Unavailable
+    );
+}
+
+#[test]
 fn lexical_language_mismatch_requires_rebuild() {
     let dir = TempDir::new().expect("tempdir");
     let dirs = TestDirs::at(dir.path());
@@ -317,6 +395,7 @@ fn lexical_language_mismatch_requires_rebuild() {
     let mut meta: serde_json::Value = serde_json::from_slice(&raw).expect("parse metadata");
     let foreign_payload = serde_json::to_string(&BrainSchemaPayload {
         lexical_language: foreign_language.to_string(),
+        analyzer_fingerprint: super::tokenizer::active_analyzer_fingerprint(),
     })
     .expect("serialize payload");
     meta["payload"] = serde_json::Value::String(foreign_payload);

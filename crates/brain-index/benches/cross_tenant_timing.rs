@@ -46,7 +46,6 @@ use brain_core::{MemoryId, SpaceId};
 use brain_index::{
     LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
     SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits, DEFAULT_RESIDENT_SPACES,
-    DEFAULT_WRITER_PERMITS,
 };
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
@@ -112,7 +111,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
         Arc::new(TestDirs::at(root)),
         DEFAULT_RESIDENT_SPACES,
-        WriterPermits::new(DEFAULT_WRITER_PERMITS),
+        WriterPermits::new(4),
     ))
 }
 

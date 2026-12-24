@@ -107,14 +107,15 @@ A snapshot is a **triple**, because hnsw_rs's own dump is two files and Brain's 
 The wrapper is written last, so its presence is the marker for "snapshot complete", and it carries the BLAKE3 of each sibling so cross-file integrity is verifiable from the wrapper alone:
 
 ```
-[header: 60 bytes]
+[header: 64 bytes]
   magic: "BHNS"
   shard_uuid: [u8; 16]
   taken_at_lsn: u64
   graph_node_count: u64
   parameters: { m, ef_construction, ef_search, ef_search_max }
   vector_dim: u32
-  header_crc32c: u32             (CRC32C over bytes [0..56))
+  ef_factor: u32
+  header_crc32c: u32             (CRC32C over bytes [0..60))
 [id_map: count, then (memory_id, internal_id) pairs, then next_internal_id]
 [tombstones: bitmap words + set count]
 [graph_hash: BLAKE3 of hnsw.hnsw.graph]
@@ -126,13 +127,13 @@ The wrapper is written last, so its presence is the marker for "snapshot complet
 
 At startup, the shard takes the most recent snapshot directory and, if its triple loads and verifies:
 
-1. Read the wrapper header; verify magic, exact payload length, shard_uuid, header CRC, and both sibling hashes.
-2. Deserialize the graph, the id map and the tombstone bitmap, and publish it as the main graph.
+1. Verify the wrapper magic, exact payload length, shard UUID, header CRC, footer checksum, and both sibling hashes. Check that the header parameters are in range and that its vector dimension matches the build’s `VECTOR_DIM`.
+2. Check that the graph file’s M and dimension match the header. Deserialize the graph, ID map, and tombstone bitmap, then publish the index with the parameters stored in the header.
 3. Tail-replay: scan the arena and push every memory the loaded graph doesn't hold into the pending buffer. Those are the writes that landed after `taken_at_lsn`.
 4. Reconcile deletes: for every id the snapshot holds, re-tombstone the ones redb now marks inactive. The arena tail carries only active memories, so a FORGET that landed after `taken_at_lsn` is invisible to step 3 and would otherwise leave a ghost node — a live top-k slot diverging from redb indefinitely.
 5. The HNSW active set now matches redb's.
 
-Any failure along the way — no snapshot, wrong magic, malformed payload length, wrong shard_uuid, failed CRC or hash, hnsw_rs deserialization error — logs and falls through to the full rebuild. The rebuild is correct on its own; the snapshot only makes it faster.
+Any failure along the way — no snapshot, wrong magic, malformed payload length, wrong shard_uuid, failed CRC or hash, out-of-range header parameters, a dimension mismatch with the build, a graph M or dimension mismatch with the header, hnsw_rs deserialization error — logs and falls through to the full rebuild. The rebuild is correct on its own; the snapshot only makes it faster.
 
 For a snapshot covering 1M memories plus 1000 post-snapshot WAL records:
 - Snapshot deserialize: ~1-2 seconds.

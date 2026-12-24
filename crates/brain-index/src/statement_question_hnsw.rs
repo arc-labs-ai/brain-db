@@ -25,10 +25,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use brain_core::{Slot, StatementId};
-use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
+use hnsw_rs::prelude::{DistCosine, Hnsw};
 use thiserror::Error;
 
 use crate::entity_hnsw::EntityHnswParams;
+use crate::flat::UnitDirection;
 use crate::params::{MAX_LAYER, VECTOR_DIM};
 use crate::persistence::{
     load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
@@ -243,7 +244,11 @@ impl StatementQuestionHnswIndex {
 
     /// Insert one question `vector` owned by `statement_id`, tagged with the
     /// `slot` of the reified fact the question leaves unbound.
+    /// Vectors without a searchable direction leave the index unchanged.
     pub fn insert(&mut self, statement_id: StatementId, slot: Slot, vector: &[f32; VECTOR_DIM]) {
+        let Some(direction) = UnitDirection::new(vector) else {
+            return;
+        };
         let internal_id = u32::try_from(self.forward.len())
             .expect("invariant: statement-question point count never reaches u32::MAX");
         self.forward.push((statement_id, slot));
@@ -252,7 +257,7 @@ impl StatementQuestionHnswIndex {
             .or_default()
             .push(internal_id);
         self.inner
-            .insert_slice((vector.as_slice(), internal_id as usize));
+            .insert_slice((direction.as_slice(), internal_id as usize));
     }
 
     /// Whether `statement_id` already owns at least one point.
@@ -266,8 +271,12 @@ impl StatementQuestionHnswIndex {
     /// `(StatementId, Slot)` pair. A single statement's Object / Subject /
     /// Time questions are DISTINCT targets and each survives independently —
     /// collapse is per-pair, not per-statement. Returns
-    /// `(StatementId, Slot, similarity)` sorted descending. Tombstoned
-    /// points excluded.
+    /// `(StatementId, Slot, similarity)` ordered by descending similarity,
+    /// then ascending statement id and slot. Widen a full fetch when it
+    /// may cut a tie at the result limit. A fetch covering the graph scores
+    /// every live point by cosine similarity.
+    /// Tombstoned points are excluded.
+    /// Queries without a searchable direction return no hits.
     pub fn search(
         &self,
         query: &[f32; VECTOR_DIM],
@@ -298,28 +307,50 @@ impl StatementQuestionHnswIndex {
                 v
             }
         };
+        let Some(direction) = UnitDirection::new(query) else {
+            return Ok(Vec::new());
+        };
 
-        // Escalate the fetch width (and `ef`) when tombstone attrition —
-        // FORGET / supersession cascades that tombstone a statement's whole
-        // point set — starves the collapsed result. Many question points map
-        // to one `(StatementId, Slot)` target, and a single fixed fetch can
-        // collapse to fewer than `k` live targets if the nearest raw points
-        // are mostly tombstoned; widen until we have `k` live targets or the
-        // graph is exhausted. Termination is guaranteed: `fetch_k` is capped
-        // at the node count and `ef` at `ef_search_max`, and each iteration
-        // advances at least one of them until both saturate.
+        // Widen for too few live targets or a tie at the result limit.
         let total_nodes = self.forward.len();
-        let mut fetch_multiplier = OVER_FACTOR;
+        let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(total_nodes);
         let mut ef = base_ef.min(self.params.ef_search_max);
         let mut best: HashMap<(StatementId, Slot), f32> = HashMap::new();
+        let mut out = Vec::new();
         loop {
+            let covered = fetch_k >= total_nodes;
             best.clear();
-            let fetch_k = k.saturating_mul(fetch_multiplier).min(total_nodes);
-            let effective_ef = ef.max(fetch_k).min(self.params.ef_search_max);
-            let neighbours: Vec<Neighbour> =
-                self.inner.search(query.as_slice(), fetch_k, effective_ef);
-            for n in neighbours {
-                let Ok(internal_id) = u32::try_from(n.d_id) else {
+            let neighbours = if covered {
+                Vec::new()
+            } else {
+                self.inner.search(
+                    direction.as_slice(),
+                    fetch_k,
+                    ef.max(fetch_k).min(self.params.ef_search_max),
+                )
+            };
+            let boundary_score = if neighbours.len() == fetch_k {
+                neighbours
+                    .last()
+                    .map(|n| 1.0 - n.distance)
+                    .filter(|score| score.is_finite())
+            } else {
+                None
+            };
+            let exact = covered
+                .then(|| self.inner.get_point_indexation())
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let Ok(vector) = <&[f32; VECTOR_DIM]>::try_from(point.get_v()) else {
+                        return None;
+                    };
+                    let stored = UnitDirection::new(vector)?;
+                    Some((point.get_origin_id(), direction.cosine(&stored)))
+                });
+            let approximate = neighbours.into_iter().map(|n| (n.d_id, 1.0 - n.distance));
+            for (internal_id, score) in exact.chain(approximate) {
+                let Ok(internal_id) = u32::try_from(internal_id) else {
                     continue;
                 };
                 if self.tombstones.is_set(internal_id) {
@@ -328,42 +359,36 @@ impl StatementQuestionHnswIndex {
                 let Some(target) = self.forward.get(internal_id as usize).copied() else {
                     continue;
                 };
-                let sim = 1.0 - n.distance;
+                if !score.is_finite() {
+                    continue;
+                }
                 best.entry(target)
                     .and_modify(|cur| {
-                        if sim > *cur {
-                            *cur = sim;
+                        if score > *cur {
+                            *cur = score;
                         }
                     })
-                    .or_insert(sim);
+                    .or_insert(score);
             }
 
-            if best.len() >= k {
+            out.clear();
+            out.extend(best.iter().map(|(&(id, slot), &sim)| (id, slot, sim)));
+            out.sort_unstable_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.to_bytes().cmp(&b.0.to_bytes()))
+                    .then_with(|| a.1.as_u8().cmp(&b.1.as_u8()))
+            });
+            let live_boundary_score = out.get(k - 1).map(|hit| hit.2);
+            if out.len() >= k && live_boundary_score != boundary_score {
                 break;
             }
-            let fetch_saturated = fetch_k >= total_nodes;
-            let ef_saturated = effective_ef >= self.params.ef_search_max;
-            if fetch_saturated && ef_saturated {
+            let next_fetch_k = fetch_k.saturating_mul(2).min(total_nodes);
+            if next_fetch_k == fetch_k {
                 break;
             }
-            if !fetch_saturated {
-                fetch_multiplier = fetch_multiplier.saturating_mul(2);
-            }
-            if !ef_saturated {
-                ef = ef.saturating_mul(2).min(self.params.ef_search_max);
-            }
+            fetch_k = next_fetch_k;
+            ef = ef.saturating_mul(2).min(self.params.ef_search_max);
         }
-
-        let mut out: Vec<(StatementId, Slot, f32)> = best
-            .into_iter()
-            .map(|((id, slot), sim)| (id, slot, sim))
-            .collect();
-        out.sort_by(|a, b| {
-            b.2.partial_cmp(&a.2)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.to_bytes().cmp(&b.0.to_bytes()))
-                .then_with(|| a.1.as_u8().cmp(&b.1.as_u8()))
-        });
         out.truncate(k);
         Ok(out)
     }
@@ -405,9 +430,8 @@ impl StatementQuestionHnswIndex {
         self.params
     }
 
-    /// Discard the current index and re-insert every `(StatementId, Slot,
-    /// vector)` from `points`. Callers pre-filter points of tombstoned /
-    /// superseded statements.
+    /// Discard the current index and re-insert points with searchable directions.
+    /// Callers pre-filter points of tombstoned or superseded statements.
     pub fn rebuild<I>(&mut self, points: I) -> RebuildReport
     where
         I: IntoIterator<Item = (StatementId, Slot, [f32; VECTOR_DIM])>,
@@ -423,13 +447,13 @@ impl StatementQuestionHnswIndex {
         self.by_statement.clear();
         self.tombstones.clear();
 
-        let mut report = RebuildReport::default();
         for (statement_id, slot, vector) in points {
             self.insert(statement_id, slot, &vector);
-            report.inserted += 1;
         }
-        report.statements = self.by_statement.len();
-        report
+        RebuildReport {
+            inserted: self.len(),
+            statements: self.by_statement.len(),
+        }
     }
 }
 
@@ -441,6 +465,31 @@ mod tests {
         let mut v = [0.0; VECTOR_DIM];
         v[seed % VECTOR_DIM] = 1.0;
         v
+    }
+
+    #[test]
+    fn equal_scores_across_fetch_windows_keep_the_lowest_ids() {
+        // Keep the entire tied group within the bottom layer's edge budget.
+        let params = EntityHnswParams {
+            m: 32,
+            ..statement_question_default_params()
+        };
+        for seeds in [(1..=40).collect::<Vec<_>>(), (1..=40).rev().collect()] {
+            let mut idx = StatementQuestionHnswIndex::new(params).unwrap();
+            for seed in seeds {
+                let mut vector = [0.0; VECTOR_DIM];
+                vector[0] = 0.8;
+                vector[seed] = 0.6;
+                idx.insert(sid(seed as u8), Slot::Object, &vector);
+            }
+            let ids: Vec<_> = idx
+                .search(&one_hot(0), 3)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            assert_eq!(ids, [sid(1), sid(2), sid(3)]);
+        }
     }
 
     #[test]

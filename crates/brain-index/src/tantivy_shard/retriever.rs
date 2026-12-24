@@ -172,8 +172,8 @@ pub struct LexicalQuery {
     /// Pass unstemmed surface terms from `tokenizer::lexical_query_terms`.
     /// The field analyzer stems each term. Terms are combined with OR,
     /// and BM25 ranks by overall match.
-    /// `LexicalScope::StatementText` treats each term as literal text.
-    /// `LexicalScope::MemoryText` escapes query syntax and splits words at apostrophes.
+    /// Every scope treats each term as literal text. Operators such as
+    /// `AND` and patterns such as `>5` or `/usr/` carry no query syntax.
     pub terms: Vec<String>,
     /// Original cue for exact speaker-name matching in the memory scope.
     pub speaker_cue: Option<String>,
@@ -852,7 +852,7 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         if config.top_k == 0 || kinds.is_empty() {
             return Ok(Vec::new());
         }
-        let text = compose_text_input(&query.terms, &query.phrase_clauses, true);
+        let text = compose_text_input(&query.terms, &query.phrase_clauses);
         if text.is_empty() {
             return Ok(Vec::new());
         }
@@ -1011,11 +1011,7 @@ fn build_query(
     };
 
     let qp = QueryParser::for_index(searcher.index(), text_fields);
-    let text_input = compose_text_input(
-        &query.terms,
-        &query.phrase_clauses,
-        matches!(scope, LexicalScope::StatementText),
-    );
+    let text_input = compose_text_input(&query.terms, &query.phrase_clauses);
     let mut matches = Vec::new();
     if !text_input.is_empty() {
         let parsed = qp
@@ -1461,19 +1457,15 @@ fn range_query_u64(field: tantivy::schema::Field, range: &RangeInclusive<u64>) -
     ))
 }
 
-fn compose_text_input(terms: &[String], phrases: &[Vec<String>], quote_terms: bool) -> String {
+fn compose_text_input(terms: &[String], phrases: &[Vec<String>]) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(terms.len() + phrases.len());
     for t in terms {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
-            if quote_terms {
-                parts.push(format!(
-                    "\"{}\"",
-                    trimmed.replace('\\', "\\\\").replace('"', "\\\"")
-                ));
-            } else {
-                parts.push(escape_query_token(trimmed));
-            }
+            parts.push(format!(
+                "\"{}\"",
+                trimmed.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
         }
     }
     for ph in phrases {
@@ -1495,7 +1487,7 @@ fn compose_text_input(terms: &[String], phrases: &[Vec<String>], quote_terms: bo
 }
 
 /// Escape tantivy `QueryParser` syntax characters so the token is
-/// matched literally, in a bare word or inside a quoted phrase. An
+/// matched literally inside a quoted phrase. An
 /// apostrophe stays in the word it joins: the analyzer indexes "Joanna's"
 /// as one word, so the query reaches the same term and adds no stray "s".
 fn escape_query_token(s: &str) -> String {

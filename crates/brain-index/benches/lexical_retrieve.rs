@@ -27,7 +27,7 @@ use brain_core::{MemoryId, MemoryKind, SpaceId, StatementId};
 use brain_index::{
     LexicalFilters, LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
     LexicalScope, SpaceAddress, SpaceLexical, TantivyLexicalRetriever, WriterPermits,
-    DEFAULT_RESIDENT_SPACES, DEFAULT_WRITER_PERMITS,
+    DEFAULT_RESIDENT_SPACES,
 };
 use criterion::{black_box, criterion_group, Criterion};
 use tantivy::TantivyDocument;
@@ -56,7 +56,7 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
         // and reopened mid-run: a reopen hands the retriever fresh readers and
         // shows up as a latency step the bench itself caused.
         DEFAULT_RESIDENT_SPACES,
-        WriterPermits::new(DEFAULT_WRITER_PERMITS),
+        WriterPermits::new(4),
     ))
 }
 

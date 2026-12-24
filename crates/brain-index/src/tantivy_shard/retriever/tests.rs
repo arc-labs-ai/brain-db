@@ -32,7 +32,7 @@ fn registry(root: &std::path::Path) -> Arc<LexicalIndexes> {
     Arc::new(LexicalIndexes::new(
         Arc::new(TestDirs::at(root)),
         crate::tantivy_shard::DEFAULT_RESIDENT_SPACES,
-        crate::tantivy_shard::WriterPermits::new(crate::tantivy_shard::DEFAULT_WRITER_PERMITS),
+        crate::tantivy_shard::WriterPermits::new(4),
     ))
 }
 

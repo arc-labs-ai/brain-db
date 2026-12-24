@@ -156,7 +156,7 @@ Fault injection during recovery:
   refuse the segment and identify its path before replay.
 - Present a valid-checksum arena header for a different shard. Opening the
   arena must reject the shard identity.
-- Truncate the 60-byte HNSW snapshot wrapper, replace its `BHNS` type magic,
+- Truncate the 64-byte HNSW snapshot wrapper header, replace its `BHNS` type magic,
   or corrupt a checksummed byte. The reader must refuse each input. Rebuild
   from authoritative data after refusal.
 

@@ -320,7 +320,7 @@ pub struct SpaceLexicalStartup {
 /// Per-index readiness reported by [`SpaceLexical::open`].
 #[derive(Debug)]
 pub enum IndexStatus {
-    /// The committed index uses the expected schema and stemming language.
+    /// The committed index uses the expected schema, language and analyzer.
     Ready,
     /// Caller must rebuild before reads are valid.
     NeedsRebuild { reason: RebuildReason },
@@ -348,6 +348,8 @@ pub enum RebuildReason {
         found: String,
         expected: &'static str,
     },
+    /// The index terms were produced by a different analyzer.
+    AnalyzerChanged,
     /// `meta.json` payload was non-empty but could not be parsed as
     /// the brain-side wrapper. Treated as corruption.
     PayloadCorrupt(String),
@@ -578,6 +580,8 @@ pub struct BrainSchemaPayload {
     /// An index built under one language answers queries stemmed by another
     /// with terms it never stored, so a mismatch on open → `NeedsRebuild`.
     pub lexical_language: String,
+    /// Digest of the probe tokens emitted by the commit's analyzer.
+    pub analyzer_fingerprint: [u8; 32],
 }
 
 /// The complete source WAL prefix represented by an admitted searcher.
@@ -634,10 +638,15 @@ impl LexicalCoverage {
             .as_deref()
             .and_then(|payload| serde_json::from_str::<LexicalCommitPayload>(payload).ok());
         match commit {
-            Some(commit) if commit.lexical_language == active_lexical_language() => commit
-                .source
-                .filter(|stamp| stamp.owner == commit_owner(identity) && stamp.scope == scope)
-                .map_or(Self::Unavailable, |stamp| stamp.coverage),
+            Some(commit)
+                if commit.lexical_language == active_lexical_language()
+                    && commit.analyzer_fingerprint == tokenizer::active_analyzer_fingerprint() =>
+            {
+                commit
+                    .source
+                    .filter(|stamp| stamp.owner == commit_owner(identity) && stamp.scope == scope)
+                    .map_or(Self::Unavailable, |stamp| stamp.coverage)
+            }
             _ => Self::Unavailable,
         }
     }
@@ -646,6 +655,7 @@ impl LexicalCoverage {
     pub fn payload(self, identity: LexicalGenerationIdentity, scope: LexicalScope) -> String {
         serde_json::to_string(&LexicalCommitPayload {
             lexical_language: active_lexical_language().to_owned(),
+            analyzer_fingerprint: tokenizer::active_analyzer_fingerprint(),
             source: Some(LexicalCommitStamp {
                 owner: commit_owner(identity),
                 scope,
@@ -660,6 +670,7 @@ impl LexicalCoverage {
 #[serde(deny_unknown_fields)]
 struct LexicalCommitPayload {
     lexical_language: String,
+    analyzer_fingerprint: [u8; 32],
     source: Option<LexicalCommitStamp>,
 }
 
@@ -795,9 +806,9 @@ impl SpaceLexical {
         identity: LexicalGenerationIdentity,
     ) -> Result<Option<SpaceLexicalStartup>, LexicalOpenError> {
         let (memory, statements) = admit_scopes(dirs, space, identity)?;
-        let memory = open_present(&memory, &memory_text_schema(), IndexProbe::Metadata)?
+        let memory = open_present(&memory, &memory_text_schema(), IndexProbe::Live)?
             .map(|(index, status)| (IndexHandle::new(index, memory), status));
-        let statements = open_present(&statements, &statements_schema(), IndexProbe::Metadata)?
+        let statements = open_present(&statements, &statements_schema(), IndexProbe::Live)?
             .map(|(index, status)| (IndexHandle::new(index, statements), status));
         confirm_generation(dirs, space, identity)?;
         Ok(match (memory, statements) {
@@ -883,7 +894,7 @@ fn admit_scopes(
 
 #[derive(Clone, Copy)]
 enum IndexProbe {
-    Metadata,
+    Live,
     SwapCandidate,
 }
 
@@ -928,10 +939,7 @@ fn open_present(
     let meta = index
         .load_metas()
         .map_err(|error| admission.open_error(error))?;
-    let complete_components = match probe {
-        IndexProbe::Metadata => true,
-        IndexProbe::SwapCandidate => has_committed_components(admission, &index, &meta)?,
-    };
+    let complete_components = has_committed_components(admission, &index, &meta, probe)?;
     let status = if !has_manifest {
         IndexStatus::NeedsRebuild {
             reason: RebuildReason::OpenFailed("managed file manifest is missing".to_owned()),
@@ -975,7 +983,7 @@ fn open_or_create(
                     source: TantivyError::IndexAlreadyExists,
                     ..
                 },
-            ) => open_present(&admission, &schema, IndexProbe::Metadata)?.ok_or(error)?,
+            ) => open_present(&admission, &schema, IndexProbe::Live)?.ok_or(error)?,
             Err(error) => return Err(error),
         },
     };
@@ -1022,7 +1030,7 @@ impl SwapRecovery<'_> {
         }
         parent.sync_all().map_err(failure)?;
         let opened = if promoted.is_some() {
-            let opened = open_present(self.live, schema, IndexProbe::Metadata)?;
+            let opened = open_present(self.live, schema, IndexProbe::Live)?;
             if !is_completed_index(&opened) {
                 return Err(self.live.open_error(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1052,16 +1060,17 @@ fn recover_interrupted_swap<'a>(
     let probe = if has_rebuild || has_backup {
         IndexProbe::SwapCandidate
     } else {
-        IndexProbe::Metadata
+        IndexProbe::Live
     };
     let opened_live = open_present(live, schema, probe)?;
     let winner = if matches!(probe, IndexProbe::SwapCandidate) {
         let rebuild_complete = is_completed_index(&open_present(&rebuild, schema, probe)?);
         let backup_complete = is_completed_index(&open_present(&backup, schema, probe)?);
-        if is_completed_index(&opened_live) {
-            Some(SwapWinner::Live)
-        } else if rebuild_complete {
+        // A completed rebuild awaits publication. Once published, live supersedes backup.
+        if rebuild_complete {
             Some(SwapWinner::Rebuild)
+        } else if is_completed_index(&opened_live) {
+            Some(SwapWinner::Live)
         } else if backup_complete {
             Some(SwapWinner::Backup)
         } else {
@@ -1113,6 +1122,7 @@ fn has_committed_components(
     admission: &KeyedLexicalDirectory,
     index: &Index,
     meta: &IndexMeta,
+    probe: IndexProbe,
 ) -> Result<bool, LexicalOpenError> {
     let mut complete = true;
     for segment in &meta.segments {
@@ -1128,20 +1138,24 @@ fn has_committed_components(
             .into_iter()
             .chain(segment.has_deletes().then_some(SegmentComponent::Delete))
         {
-            match index
-                .directory()
-                .open_read(&segment.relative_path(component))
-            {
-                Ok(_) => {}
-                Err(OpenReadError::FileDoesNotExist(_)) => complete = false,
-                Err(error) => return Err(admission.open_error(error)),
+            let path = segment.relative_path(component);
+            let directory = index.directory();
+            let present = match probe {
+                IndexProbe::Live => directory.exists(&path),
+                IndexProbe::SwapCandidate => match directory.open_read(&path) {
+                    Ok(_) => Ok(true),
+                    Err(OpenReadError::FileDoesNotExist(_)) => Ok(false),
+                    Err(error) => Err(error),
+                },
             }
+            .map_err(|error| admission.open_error(error))?;
+            complete &= present;
         }
     }
     Ok(complete)
 }
 
-/// A committed index carries the stemming language used for its terms.
+/// Check the schema and the analyzer that produced the committed terms.
 fn inspect_index(meta: &IndexMeta, schema: &Schema) -> IndexStatus {
     if &meta.schema != schema {
         return IndexStatus::NeedsRebuild {
@@ -1161,6 +1175,11 @@ fn inspect_index(meta: &IndexMeta, schema: &Schema) -> IndexStatus {
                     found: payload.lexical_language,
                     expected: tokenizer::active_lexical_language(),
                 },
+            }
+        }
+        Ok(payload) if payload.analyzer_fingerprint != tokenizer::active_analyzer_fingerprint() => {
+            IndexStatus::NeedsRebuild {
+                reason: RebuildReason::AnalyzerChanged,
             }
         }
         Ok(_) => IndexStatus::Ready,
@@ -1205,15 +1224,6 @@ pub fn create_fresh(
         source,
     })
 }
-
-/// How many lexical writers this shard holds open at once, across every
-/// space and both scopes.
-///
-/// A writer's heap will not go below
-/// [`brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES`], so this count times the
-/// heap in force is the whole lexical writer footprint of the shard, whatever
-/// its space count.
-pub const DEFAULT_WRITER_PERMITS: usize = 4;
 
 /// A shared, non-blocking checkout pool for lexical writers. A tantivy
 /// writer's heap has a hard floor
@@ -1684,6 +1694,7 @@ impl LexicalIndexes {
 pub fn schema_payload_json() -> String {
     serde_json::to_string(&BrainSchemaPayload {
         lexical_language: tokenizer::active_lexical_language().to_string(),
+        analyzer_fingerprint: tokenizer::active_analyzer_fingerprint(),
     })
     .expect("invariant: BrainSchemaPayload always serialises")
 }

@@ -40,6 +40,8 @@ fn lexical_query_terms_keeps_protected_tokens() {
         [
             "acme-1247",
             "and",
+            "arena",
+            "brain_storage",
             "brain_storage.arena",
             "https://example.com/foo",
             "in",
@@ -422,6 +424,63 @@ fn japanese_phrase_is_retrievable_by_a_substring_of_itself() {
 }
 
 #[test]
+fn dotted_parts_use_standalone_analysis_and_share_the_whole_position() {
+    let mut tokenizer = BrainTokenizer::for_language("english");
+    for (input, expected) in [
+        (
+            "end_of.Day it",
+            &[(0, "end_of.day"), (0, "end_of"), (1, "day"), (2, "it")][..],
+        ),
+        (
+            "running_jobs.list",
+            &[(0, "running_jobs.list"), (0, "running_jobs"), (1, "list")],
+        ),
+        ("_foo.bar", &[(0, "_foo.bar"), (0, "foo"), (1, "bar")]),
+    ] {
+        let mut stream = tokenizer.token_stream(input);
+        let mut actual = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            actual.push((token.position, token.text.clone()));
+        }
+        let actual: Vec<_> = actual
+            .iter()
+            .map(|(position, text)| (*position, text.as_str()))
+            .collect();
+        assert_eq!(actual, expected, "{input}");
+    }
+}
+
+#[test]
+fn dotted_parts_match_adjacent_phrases_and_the_whole_identifier() {
+    let mut schema = Schema::builder();
+    let text_field = schema.add_text_field("text", TEXT);
+    let index = Index::create_in_ram(schema.build());
+    index
+        .tokenizers()
+        .register(BRAIN_TOKENIZER_NAME, build_analyzer());
+
+    let mut writer = index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("index writer");
+    let mut doc = TantivyDocument::default();
+    doc.add_text(text_field, "I like cats.Dogs bark.");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+
+    let reader = index.reader().expect("reader");
+    let searcher = reader.searcher();
+    let parser = QueryParser::for_index(&index, vec![text_field]);
+    for phrase in [r#""like cats""#, r#""dogs bark""#, r#""cats.dogs""#] {
+        let query = parser.parse_query(phrase).expect("parse query");
+        let hits = searcher
+            .search(&query, &TopDocs::with_limit(10).order_by_score())
+            .expect("search");
+        assert_eq!(hits.len(), 1, "{phrase}");
+    }
+}
+
+#[test]
 fn latin_query_still_matches_through_stemming() {
     let mut sb = Schema::builder();
     let text_field = sb.add_text_field("text", TEXT);
@@ -548,4 +607,100 @@ fn a_separator_at_a_word_edge_or_between_kinds_breaks_the_word() {
 #[test]
 fn an_unsegmented_run_never_joins_across_an_apostrophe() {
     assert_eq!(tokens_for("none", "東京's"), ["東京", "s"]);
+}
+
+#[test]
+fn case_fold_is_unicode_full_case_folding_with_dotted_capital_i_as_i() {
+    use std::collections::HashMap;
+
+    fn scalar(hex: &str) -> char {
+        char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()
+    }
+
+    let mut folds = HashMap::new();
+    for line in include_str!("CaseFolding.txt").lines() {
+        let entry = line.split('#').next().unwrap().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut fields = entry.split(';').map(str::trim);
+        let source = scalar(fields.next().unwrap());
+        let status = fields.next().unwrap();
+        if matches!(status, "C" | "F") {
+            let mapping: String = fields
+                .next()
+                .unwrap()
+                .split_ascii_whitespace()
+                .map(scalar)
+                .collect();
+            assert!(folds.insert(source, mapping).is_none());
+        }
+    }
+    assert_eq!(
+        folds.insert('İ', "i".to_owned()).as_deref(),
+        Some("i\u{307}")
+    );
+
+    for ch in '\0'..=char::MAX {
+        let mut utf8 = [0; 4];
+        let original = ch.encode_utf8(&mut utf8);
+        let expected = folds.get(&ch).map_or(&*original, String::as_str);
+        assert_eq!(
+            super::case_fold(original),
+            expected,
+            "U+{:04X}",
+            u32::from(ch)
+        );
+    }
+}
+
+#[test]
+fn overlong_multibyte_word_chunks_reassemble_the_folded_word() {
+    let input = "ᚠß".repeat(20_000);
+    let mut tokenizer = BrainTokenizer::for_language("none");
+    let mut stream = tokenizer.token_stream(&input);
+    let mut joined = String::new();
+    let mut position = 0;
+    while stream.advance() {
+        let token = stream.token();
+        assert!(token.text.len() <= super::MAX_TOKEN_LEN);
+        assert_eq!(token.position, position);
+        joined.push_str(&token.text);
+        position += 1;
+    }
+    assert!(position > 1);
+    assert_eq!(joined, "ᚠss".repeat(20_000));
+}
+
+#[test]
+fn overlong_dotted_identifier_chunks_and_parts_are_ordered() {
+    let identifier = format!("alpha.{}", "b".repeat(70_000));
+    let input = format!("{identifier} tail");
+    let mut tokenizer = BrainTokenizer::for_language("none");
+    let mut stream = tokenizer.token_stream(&input);
+    let mut previous_position = 0;
+    let mut first_part_position = None;
+    let mut tail_position = None;
+    let mut whole_chunks = Vec::new();
+    let whole_prefix_end = identifier.floor_char_boundary(super::MAX_TOKEN_LEN);
+    let whole_prefix = &identifier[..whole_prefix_end];
+    let whole_suffix = &identifier[whole_prefix_end..];
+
+    while stream.advance() {
+        let token = stream.token();
+        assert!(token.text.len() <= super::MAX_TOKEN_LEN);
+        assert!(token.position >= previous_position);
+        previous_position = token.position;
+        match token.text.as_str() {
+            "alpha" => first_part_position = Some(token.position),
+            "tail" => tail_position = Some(token.position),
+            text if text == whole_prefix || text == whole_suffix => {
+                whole_chunks.push(token.position);
+            }
+            _ => {}
+        }
+    }
+    let start = first_part_position.expect("first identifier part");
+    assert_eq!(whole_chunks, [start, start + 1]);
+    assert!(tail_position.expect("term after identifier") > start + 1);
 }
