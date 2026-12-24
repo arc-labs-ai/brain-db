@@ -653,9 +653,11 @@ fn return_classes(
 /// their object re-pointed and the by-object-entity index rewritten
 /// (no version bump). A self-referential row gets both.
 ///
-/// Every chain entry, including a retained entry for a reclaimed row,
-/// shifts by the same delta (the current maximum version). This preserves
-/// chain order and keeps the shifted keys disjoint from the old keys.
+/// Every chain entry, including a retained entry for a reclaimed row, is
+/// appended after the chain's current last version in chain order: the
+/// entry at position `i` takes `last + 1 + i`. This preserves chain order,
+/// keeps the new keys disjoint from the old keys, and grows the chain's
+/// versions by its entry count per merge.
 ///
 /// Every re-keyed cell is then re-resolved
 /// ([`crate::statement::cell_resettle`]), so a single-valued cell that now
@@ -741,7 +743,7 @@ fn reroute_statements(
             }
             let lo = (ns, ag, root, 0);
             let hi = (ns, ag, root, u32::MAX);
-            let Some(max_version) = chain
+            let Some(mut last_version) = chain
                 .range(lo..=hi)?
                 .next_back()
                 .transpose()?
@@ -761,11 +763,12 @@ fn reroute_statements(
                     }
                 }
                 let old_version = key.value().3;
-                let new_version = old_version.checked_add(max_version).ok_or(
+                last_version = last_version.checked_add(1).ok_or(
                     crate::statement::StatementOpError::InvalidArgument(
                         "statement chain version exceeds u32",
                     ),
                 )?;
+                let new_version = last_version;
                 chain_moves.insert(
                     id,
                     StatementReroute {
