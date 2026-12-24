@@ -236,7 +236,10 @@ fn schema_apply_err(ctx: &str, error: SchemaApplyError) -> ApplyError {
             | EntityTypeOpError::IdMarkLost,
         )
         | SchemaApplyError::Kind(
-            KindOpError::Storage(_) | KindOpError::Table(_) | KindOpError::Commit(_),
+            KindOpError::Storage(_)
+            | KindOpError::Table(_)
+            | KindOpError::Commit(_)
+            | KindOpError::IdMarkLost,
         )
         | SchemaApplyError::Hierarchy(
             HierarchyError::Storage(_) | HierarchyError::Table(_) | HierarchyError::KeyDecode(_),

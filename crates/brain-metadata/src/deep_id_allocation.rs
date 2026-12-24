@@ -11,7 +11,7 @@
 //! | extractor | `extractor_id_high_water` (u32) | refused if an extractor or extraction-audit row exists |
 //! | entity type | `entity_type_id_cursor` (u32) | refused if the registry holds an entity type |
 //! | namespace | `namespace_id_cursor` (u32) | refused if a non-system namespace binding exists |
-//! | custom statement kind | `kind_byte_cursor` (u8) | highest registered byte, never below 5 |
+//! | custom statement kind | `kind_byte_cursor` (u8) | refused if the registry holds a custom kind |
 //! | arena slot | `arena_slot_cursor` (u64) + first-run witness | refused when the witness says a cursor existed |
 //! | MemoryId version | `slot_versions` (u32 per slot, namespace store) | absent row is version 1 |
 //!
@@ -1148,15 +1148,27 @@ mod kind {
     }
 
     #[test]
-    fn a_store_without_a_kind_cursor_continues_above_its_highest_byte() {
+    fn a_store_without_a_kind_cursor_but_with_registered_kinds_refuses_a_declaration() {
         let (_dir, db) = empty_store();
-        let b = write_raw(&db, |w| {
+        write_raw(&db, |w| {
             declare(w, "investment").expect("kind");
-            declare(w, "hiring").expect("kind")
+            declare(w, "hiring").expect("kind");
         });
         write_raw(&db, |w| remove_mark(w, KIND_BYTE_CURSOR_TABLE));
-        let c = write_raw(&db, |w| declare(w, "layoff").expect("kind"));
-        assert_eq!(c, b + 1);
+        let (refused, mark) = write_raw(&db, |w| (declare(w, "layoff"), cursor(w)));
+        assert!(
+            matches!(refused, Err(KindOpError::IdMarkLost)),
+            "a lost mark refuses rather than reseeding from the registry: {refused:?}"
+        );
+        assert_eq!(mark, None, "a refusal writes no mark");
+    }
+
+    #[test]
+    fn a_store_without_a_kind_cursor_or_registered_kinds_starts_at_the_first_custom_byte() {
+        let (_dir, db) = empty_store();
+        write_raw(&db, |w| remove_mark(w, KIND_BYTE_CURSOR_TABLE));
+        let byte = write_raw(&db, |w| declare(w, "investment").expect("kind"));
+        assert_eq!(byte, StatementKind::FIRST_CUSTOM_BYTE);
     }
 }
 

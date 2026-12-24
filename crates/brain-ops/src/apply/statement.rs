@@ -335,6 +335,7 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
             fault: e.storage_fault(),
             detail,
         },
+        E::Kind(KindOpError::IdMarkLost) => ApplyError::Invariant(detail),
         E::ObjectEntityTypeMismatch { .. } => {
             ApplyError::Refused(WriteRefusal::StatementObjectTypeMismatch(detail))
         }

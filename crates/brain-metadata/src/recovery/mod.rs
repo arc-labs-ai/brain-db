@@ -336,6 +336,7 @@ impl SchemaReplayError {
                     | Hierarchy::SearchTooLarge(_),
                 ) => Refusal("hierarchy"),
                 Apply::EntityType(EntityType::IdMarkLost)
+                | Apply::Kind(Kind::IdMarkLost)
                 | Apply::Hierarchy(Hierarchy::KeyDecode(_))
                 | Apply::ExtractorEncode(_) => Corruption,
             },

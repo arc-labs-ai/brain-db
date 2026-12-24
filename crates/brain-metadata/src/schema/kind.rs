@@ -7,7 +7,7 @@
 //! pattern in [`super::predicate`].
 
 use brain_core::{KindBehavior, KindCardinality, StatementKind, TemporalModel};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 use crate::tables::id_cursor::{next_u8, KIND_BYTE_CURSOR_TABLE};
 use crate::tables::kind::{KindDefinition, KINDS_BY_BYTE_TABLE, KINDS_TABLE};
@@ -24,6 +24,12 @@ pub enum KindOpError {
     Capacity,
     #[error("kind {0:?} redeclared with conflicting behavior")]
     Conflict(String),
+    /// Refuses allocating a custom kind byte in a store whose registry holds
+    /// custom kinds but no byte mark: the mark is written with the first byte,
+    /// so its absence there means it was lost, and allocating could reissue a
+    /// byte that a statement still carries.
+    #[error("the custom kind byte mark is missing from a store that has issued custom kind bytes")]
+    IdMarkLost,
 }
 
 fn qname(namespace: &str, name: &str) -> String {
@@ -89,17 +95,23 @@ pub fn kind_intern(
     Ok(StatementKind::Custom(next_byte))
 }
 
+/// The next custom kind byte, advancing the store's byte mark.
+///
+/// A store with no mark has issued no custom kind byte, so numbering starts at
+/// [`StatementKind::FIRST_CUSTOM_BYTE`]; one with no mark whose registry holds
+/// a custom kind lost its mark and is refused.
 fn kind_next_byte(wtxn: &WriteTransaction) -> Result<u8, KindOpError> {
     let next = next_u8(
         wtxn,
         KIND_BYTE_CURSOR_TABLE,
         |wtxn| -> Result<u8, KindOpError> {
-            let highest = wtxn
-                .open_table(KINDS_BY_BYTE_TABLE)?
-                .last()?
-                .map(|(key, _)| key.value())
-                .unwrap_or(0);
-            Ok(highest.max(StatementKind::FIRST_CUSTOM_BYTE - 1))
+            if wtxn.open_table(KINDS_BY_BYTE_TABLE)?.is_empty()?
+                && wtxn.open_table(KINDS_TABLE)?.is_empty()?
+            {
+                Ok(StatementKind::FIRST_CUSTOM_BYTE - 1)
+            } else {
+                Err(KindOpError::IdMarkLost)
+            }
         },
     )?;
     next.ok_or(KindOpError::Capacity)
