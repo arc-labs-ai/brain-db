@@ -1484,6 +1484,7 @@ impl SubscriptionJournalPage {
                 | WriteEvent::HistoryChanged { memory_id, .. } => {
                     Some(MemoryId::from_be_bytes(memory_id))
                 }
+                WriteEvent::Redacted { .. } => None,
                 WriteEvent::Accepted
                 | WriteEvent::RepairStarted
                 | WriteEvent::Queued(_)

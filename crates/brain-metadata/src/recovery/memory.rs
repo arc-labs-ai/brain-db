@@ -48,6 +48,7 @@ use crate::space_derivation::remove_memory_write_identity;
 use crate::space_derivation::{admit_memory_write, apply_schema_page};
 #[cfg(target_os = "linux")]
 use crate::space_session_index::refile_session_memory;
+use crate::space_settlement::erase_memory_from_journal;
 #[cfg(target_os = "linux")]
 use crate::space_txn_receipt::{
     admin_receipt_already_applied, insert_space_admin_receipt, read_space_txn_receipt_for_repair,
@@ -3597,6 +3598,7 @@ impl MetadataDb {
                 remove_artifacts(wtxn, p.memory_id).map_err(transient)?;
                 purge_memory_source(wtxn, p.memory_id).map_err(transient)?;
                 remove_memory_write_identity(wtxn, p.memory_id).map_err(transient)?;
+                erase_memory_from_journal(wtxn, p.memory_id).map_err(transient)?;
                 memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
             }
         }

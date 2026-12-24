@@ -812,7 +812,9 @@ fn lifecycle_frame(
             )
             .map(Some);
         }
-        WriteEvent::HistoryChanged { ordinal, .. } => LifecycleState::HistoryChanged { ordinal },
+        WriteEvent::HistoryChanged { ordinal, .. } | WriteEvent::Redacted { ordinal } => {
+            LifecycleState::HistoryChanged { ordinal }
+        }
     };
     journal_frame(
         stream_id,
@@ -1178,6 +1180,81 @@ mod slot_reclaim_tests {
                     Some(cursor(item))
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redacted_journal_entry_is_a_history_change_that_names_no_memory() {
+        use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
+        use brain_metadata::{
+            append_history, read_events, test_support, HistoryChange, HistoryEvent,
+            HistoryRetention, RowScope, WriteKey,
+        };
+        use redb::{ReadableDatabase, ReadableTable};
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        let memory_id = MemoryId::pack(7, 1, 1);
+        test_support::write_memory(&txn, RowScope::from_bytes(7, [2; 16]), memory_id).unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let key = memory_id.to_be_bytes();
+            let mut row = memories.get(key).unwrap().unwrap().value();
+            row.set_flag(flags::HARD_FORGOTTEN, true);
+            memories.insert(key, row).unwrap();
+        }
+        let changes: [_; 4] = std::array::from_fn(|_| HistoryEvent {
+            change: HistoryChange::Restored,
+            by_memory: None,
+            actor: None,
+        });
+        append_history(&txn, memory_id, 10, 2, &changes, HistoryRetention::DEFAULT).unwrap();
+        txn.commit().unwrap();
+        let (_, items) = read_events(&db.begin_read().unwrap(), 0, 8)
+            .unwrap()
+            .into_parts();
+        let item = *items.last().unwrap();
+        assert_eq!(item.event(), WriteEvent::Redacted { ordinal: 3 });
+        assert_eq!(item.write(), WriteKey::new(2, 0));
+
+        let cursor = SubscriptionCursor {
+            generation: [4; 16],
+            position: item.position(),
+        };
+        let frame = lifecycle_frame(7, cursor, item, None)
+            .unwrap()
+            .expect("redacted entry should produce a lifecycle frame");
+        let event: SubscriptionEvent = ciborium::from_reader(frame.payload.as_slice()).unwrap();
+        let Some(SubscriptionJournalEvent::Lifecycle(lifecycle)) = event.journal.as_deref() else {
+            panic!("expected a lifecycle journal event");
+        };
+        assert_eq!(lifecycle.cursor, cursor);
+        assert_eq!(lifecycle.write_lsn, item.write().lsn());
+        assert_eq!(lifecycle.member, item.write().member());
+        assert_eq!(lifecycle.memory_id, None);
+        assert_eq!(
+            lifecycle.state,
+            LifecycleState::HistoryChanged { ordinal: 3 }
+        );
+
+        let (hub, _) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        for filtered in [false, true] {
+            let mut filter = ParsedFilter::default();
+            if filtered {
+                filter.memory_ids = Some([memory_id].into_iter().collect());
+            }
+            let slot = registry.reserve(7, SpaceId::NIL).unwrap();
+            let (tx, rx) = flume::unbounded();
+            assert!(slot
+                .deliver_journal_entry(&filter, cursor, item, None, None, async |frame| {
+                    Ok(slot.enqueue(&tx, frame, Some(cursor), false).await)
+                })
+                .await
+                .unwrap());
+            assert_eq!(rx.len(), usize::from(!filtered));
         }
     }
 

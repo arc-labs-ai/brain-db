@@ -14,8 +14,8 @@ pub mod observations;
 
 use observations::{register, Observation};
 
-#[cfg(target_os = "linux")]
 use crate::space_history::HistoryForgetMode;
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::{PublishedSpaceRecords, SpaceRecordsError};
 
 type RootKey = (u64, u32);
@@ -531,6 +531,50 @@ pub enum WriteEvent {
         memory_id: [u8; 16],
         ordinal: u16,
     },
+    /// A hard-forgotten memory’s history notice keeps its journal position, write, attempt and time and names no memory.
+    Redacted {
+        ordinal: u16,
+    },
+}
+
+impl WriteEvent {
+    fn redact_erased_memory(
+        self,
+        mut is_erased: impl FnMut([u8; 16]) -> Result<bool, SettlementError>,
+    ) -> Result<Self, SettlementError> {
+        match self {
+            Self::Superseded {
+                memory_id,
+                by_memory,
+                ordinal,
+            } => {
+                if is_erased(memory_id)? {
+                    return Ok(Self::Redacted { ordinal });
+                }
+                let by_memory = match by_memory {
+                    Some(replacement) if is_erased(replacement)? => None,
+                    other => other,
+                };
+                Ok(Self::Superseded {
+                    memory_id,
+                    by_memory,
+                    ordinal,
+                })
+            }
+            Self::Forgotten {
+                memory_id,
+                mode: HistoryForgetMode::Soft,
+                ordinal,
+            }
+            | Self::Restored { memory_id, ordinal }
+            | Self::HistoryChanged { memory_id, ordinal }
+                if is_erased(memory_id)? =>
+            {
+                Ok(Self::Redacted { ordinal })
+            }
+            _ => Ok(self),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -737,7 +781,8 @@ impl MemoryPipeline {
             WriteEvent::Superseded { .. }
             | WriteEvent::Forgotten { .. }
             | WriteEvent::Restored { .. }
-            | WriteEvent::HistoryChanged { .. } => return Ok(()),
+            | WriteEvent::HistoryChanged { .. }
+            | WriteEvent::Redacted { .. } => return Ok(()),
             WriteEvent::Queued(obligation) => {
                 let outstanding = &mut self.outstanding[obligation.stage.index()];
                 *outstanding = outstanding
@@ -1621,6 +1666,45 @@ fn skipped_extraction(
         .and_then(|pipeline| pipeline.skipped_extraction()))
 }
 
+/// Remove references to a hard-forgotten memory from retained journal rows.
+pub fn erase_memory_from_journal(
+    txn: &WriteTransaction,
+    memory_id: brain_core::MemoryId,
+) -> Result<(), SettlementError> {
+    let memory_id = memory_id.to_be_bytes();
+    let mut has_summary = false;
+    let mut has_journal = false;
+    for table in txn.list_tables()? {
+        has_summary |= table.name() == SUMMARY.name();
+        has_journal |= table.name() == JOURNAL.name();
+    }
+    match (has_summary, has_journal) {
+        (false, false) => return Ok(()),
+        (true, true) => {}
+        _ => return Err(SettlementError::Inconsistent),
+    }
+    let summary = decode_summary(&txn.open_table(SUMMARY)?)?;
+    let mut journal = txn.open_table(JOURNAL)?;
+    for position in (summary.journal_floor()..summary.tail).map(|previous| previous + 1) {
+        let mut item = {
+            let row = journal
+                .get(position)?
+                .ok_or(SettlementError::Inconsistent)?;
+            decode_journal_item(row.value())?
+        };
+        if item.position != position {
+            return Err(SettlementError::Inconsistent);
+        }
+        let event = item.event.redact_erased_memory(|id| Ok(id == memory_id))?;
+        if event != item.event {
+            item.event = event;
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&item)?;
+            journal.insert(position, bytes.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
 /// Append notices for history changes admitted by the history replay guard.
 pub fn append_history_notices(
     txn: &WriteTransaction,
@@ -1634,7 +1718,13 @@ pub fn append_history_notices(
     }
     let mut table = txn.open_table(SUMMARY)?;
     let mut summary = decode_summary(&table)?;
+    let memories = txn.open_table(MEMORIES_TABLE)?;
     summary.append_events(txn, events, |position, event| {
+        let event = event.redact_erased_memory(|id| {
+            Ok(memories
+                .get(id)?
+                .is_some_and(|row| row.value().is_hard_forgotten()))
+        })?;
         Ok(JournalItem {
             position,
             write: operation,
@@ -1924,6 +2014,142 @@ mod tests {
     use redb::{Database, ReadableDatabase, ReadableTableMetadata};
 
     use super::*;
+
+    #[test]
+    fn a_hard_forget_redacts_every_journal_entry_naming_the_memory_but_its_forget() {
+        use crate::tables::memory::flags;
+        use brain_core::MemoryId;
+
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let erased = MemoryId::pack(7, 1, 1);
+        let empty = db.begin_write().unwrap();
+        erase_memory_from_journal(&empty, erased).unwrap();
+        empty.commit().unwrap();
+        assert_eq!(
+            read_events(&db.begin_read().unwrap(), 0, 32)
+                .unwrap()
+                .into_parts(),
+            (None, Vec::new())
+        );
+
+        let memory_id = erased.to_be_bytes();
+        let kept = MemoryId::pack(7, 2, 1).to_be_bytes();
+        let original_write = WriteKey::new(1, 2);
+        let forget_write = WriteKey::new(2, 3);
+        let kept_superseded = WriteEvent::Superseded {
+            memory_id: kept,
+            by_memory: Some(memory_id),
+            ordinal: 4,
+        };
+        let hard_forget = WriteEvent::Forgotten {
+            memory_id,
+            mode: HistoryForgetMode::Hard,
+            ordinal: 0,
+        };
+
+        let txn = db.begin_write().unwrap();
+        crate::test_support::write_memory(&txn, crate::RowScope::from_bytes(7, [2; 16]), erased)
+            .unwrap();
+        append_history_notices(
+            &txn,
+            original_write,
+            10,
+            [
+                WriteEvent::HistoryChanged {
+                    memory_id,
+                    ordinal: 0,
+                },
+                WriteEvent::Superseded {
+                    memory_id,
+                    by_memory: Some(kept),
+                    ordinal: 1,
+                },
+                WriteEvent::Forgotten {
+                    memory_id,
+                    mode: HistoryForgetMode::Soft,
+                    ordinal: 2,
+                },
+                WriteEvent::Restored {
+                    memory_id,
+                    ordinal: 3,
+                },
+                kept_superseded,
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = memories.get(memory_id).unwrap().unwrap().value();
+            row.set_flag(flags::HARD_FORGOTTEN, true);
+            memories.insert(memory_id, row).unwrap();
+        }
+        erase_memory_from_journal(&txn, erased).unwrap();
+        append_history_notices(
+            &txn,
+            forget_write,
+            20,
+            [
+                hard_forget,
+                WriteEvent::HistoryChanged {
+                    memory_id,
+                    ordinal: 1,
+                },
+                kept_superseded,
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let items = || {
+            let read = db.begin_read().unwrap();
+            let (missed, items) = read_events(&read, 0, 32).unwrap().into_parts();
+            assert_eq!(missed, None);
+            items
+        };
+        let before_replay = items();
+        let kept_redacted = WriteEvent::Superseded {
+            memory_id: kept,
+            by_memory: None,
+            ordinal: 4,
+        };
+        assert_eq!(
+            before_replay
+                .iter()
+                .map(|item| item.event())
+                .collect::<Vec<_>>(),
+            [
+                WriteEvent::Redacted { ordinal: 0 },
+                WriteEvent::Redacted { ordinal: 1 },
+                WriteEvent::Redacted { ordinal: 2 },
+                WriteEvent::Redacted { ordinal: 3 },
+                kept_redacted,
+                hard_forget,
+                WriteEvent::Redacted { ordinal: 1 },
+                kept_redacted,
+            ],
+        );
+        for (index, item) in before_replay.iter().enumerate() {
+            assert_eq!(item.position(), index as u64 + 1);
+            assert_eq!(item.attempt(), 0);
+            let (write, time) = if index < 5 {
+                (original_write, 10)
+            } else {
+                (forget_write, 20)
+            };
+            assert_eq!(item.write(), write);
+            assert_eq!(item.at_unix_nanos(), Some(time));
+        }
+
+        let replay = db.begin_write().unwrap();
+        erase_memory_from_journal(&replay, erased).unwrap();
+        replay.commit().unwrap();
+        assert_eq!(items(), before_replay);
+    }
 
     #[test]
     fn a_terminal_failure_does_not_hold_the_watermark_below_later_processed_writes() {

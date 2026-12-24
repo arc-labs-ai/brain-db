@@ -386,7 +386,6 @@ mod filters {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "bug: after a hard forget the write's history_changed journal entry still names the erased memory while its other lifecycle entries no longer do"]
     async fn a_memory_filter_after_a_hard_forget_sees_only_the_forget_and_no_history_names_it() {
         let node = Node::start().await;
         let mut client = node.client().await;
