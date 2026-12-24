@@ -102,6 +102,11 @@ impl StatedInterval {
         self.interval
     }
 
+    #[must_use]
+    pub const fn precision(self) -> TimePrecision {
+        self.precision
+    }
+
     /// Whether the stated time names one calendar day or a part of one.
     ///
     /// A precision rule, not a tuned bound: a day is the finest unit a date

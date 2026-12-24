@@ -7,25 +7,29 @@
 //! one range read bounded by [`MAX_OCCURRENCE_LOOKUP`], the event store's
 //! visit bound for any one posting lookup; the window is the composer's own
 //! configured context ([`PrecedingTurns::MAX`]), not a bound of its own.
+//! Candidates are compared from the event store's compared witnesses, the
+//! match's fields stored inline by event, so a resolve reads one range per
+//! candidate occurrence and decodes no stored witness.
 //! The first match in that order names the
 //! occurrence, so the earliest telling in the window keeps its identity
 //! whichever witness is told again.
 
 use brain_core::nodes::statement::EvidenceSpan;
-use brain_core::nodes::{MentionParticipant, OccurrenceMatch, OccurrenceMention};
+use brain_core::nodes::{OccurrenceMatch, OccurrenceMention};
 use redb::StorageError;
 
+use super::occurrence_witnesses::ComparedWitnesses;
 use super::{
-    corruption, participant_key, EventId, EventIdentity, EventMember, EventMemberTime,
-    EventProjection, EventRole, MemberKey, PostingDimension, PostingKey, ReadableTable, RowScope,
-    StorageResult, WriteTransaction, FIRST_MEMBER, MAX_OCCURRENCE_LOOKUP, MEMBERS, POSTINGS, TIMES,
+    corruption, participant_key, EventId, EventIdentity, EventMember, EventProjection, EventRole,
+    Id, MemberKey, PostingDimension, PostingKey, ReadableTable, RowScope, StorageResult,
+    WriteTransaction, FIRST_MEMBER, MAX_OCCURRENCE_LOOKUP, MEMBERS, POSTINGS, TIMES,
 };
 use crate::set_members::{refile_occurrence_class, RecentOccurrences};
 use crate::tables::memory::{
     session_neighbours, SessionSide, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use brain_core::nodes::PrecedingTurns;
-use brain_core::{EntityTypeId, MemoryId, PredicateId};
+use brain_core::{EntityTypeId, MemoryId};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included};
 
@@ -61,21 +65,15 @@ impl OccurrenceTelling {
         {
             return Ok(telling);
         }
-        let members = txn.open_table(MEMBERS)?;
         let postings = txn.open_table(POSTINGS)?;
+        let witnesses = ComparedWitnesses::open(txn, scope, mention.sense())?;
         let mut cache = HashMap::new();
-        let events = candidates(txn, &members, &postings, scope, mention, &mut cache)?;
+        let events = candidates(txn, &witnesses, &postings, scope, mention, &mut cache)?;
         for event in events {
             let mut matches = Vec::new();
-            witnesses_of(
-                &members,
-                &postings,
-                scope,
-                mention.sense(),
-                event,
-                &mut cache,
-                |witness| matches.push(OccurrenceMatch::of(witness, mention)),
-            )?;
+            witnesses_of(&witnesses, event, &mut cache, |witness| {
+                matches.push(OccurrenceMatch::of(witness, mention));
+            })?;
             if matches.contains(&OccurrenceMatch::Distinct) {
                 continue;
             }
@@ -144,75 +142,25 @@ pub fn discourse_window(txn: &WriteTransaction, memory: MemoryId) -> StorageResu
     Ok(window)
 }
 
-/// The stored witness under `key` as the occurrence match reads it; `None`
-/// for an authored event, which no telling joins.
-fn mention_of(key: MemberKey, member: &EventMember) -> StorageResult<Option<OccurrenceMention>> {
-    let EventMemberTime::Assertion { packed, .. } = member.time else {
-        return Ok(None);
-    };
-    let witness = member.occurrence(key);
-    let participants = member
-        .body
-        .participants
-        .iter()
-        .map(|&(entity, role)| MentionParticipant {
-            role,
-            entity,
-            named: member.body.named.contains(&entity),
-        });
-    Ok(Some(OccurrenceMention::new(
-        member.body.predicate,
-        MemoryId::from_be_bytes((key.0).0),
-        participants,
-        packed.stated_interval()?,
-        [],
-        witness.standing,
-    )))
-}
-
-fn load_mention(
-    members: &impl ReadableTable<MemberKey, &'static [u8]>,
-    scope: RowScope,
-    sense: PredicateId,
-    key: MemberKey,
-) -> StorageResult<Option<OccurrenceMention>> {
-    let Some(row) = members.get(key)? else {
-        return Ok(None);
-    };
-    let member = EventMember::decode(row.value())?;
-    if member.body.predicate != sense || !scope.owns(member.body.namespace, member.body.space) {
-        return Ok(None);
-    }
-    mention_of(key, &member)
-}
-
 /// The stored witnesses of `event` under the telling's sense, at most
-/// [`MAX_OCCURRENCE_LOOKUP`]: one range of the event's postings.
+/// [`MAX_OCCURRENCE_LOOKUP`]: one range read of the event's compared
+/// witnesses, each decoded once per resolve.
 fn witnesses_of(
-    members: &impl ReadableTable<MemberKey, &'static [u8]>,
-    postings: &impl ReadableTable<PostingKey<'static>, ()>,
-    scope: RowScope,
-    sense: PredicateId,
+    witnesses: &ComparedWitnesses<impl ReadableTable<(Id, MemberKey), &'static [u8]>>,
     event: EventId,
     cache: &mut HashMap<MemberKey, Option<OccurrenceMention>>,
     mut visit: impl FnMut(&OccurrenceMention),
 ) -> StorageResult<()> {
-    let bytes = event.to_bytes();
-    let lookup = PostingDimension::Event.key(&bytes);
-    let tag = EventProjection::Event.tag();
-    let lower = Included((lookup, tag, &[][..], FIRST_MEMBER));
-    let upper = Excluded((lookup, tag + 1, &[][..], FIRST_MEMBER));
-    for row in postings.range((lower, upper))?.take(MAX_OCCURRENCE_LOOKUP) {
-        let key = row?.0.value().3;
+    witnesses.of_event(event, MAX_OCCURRENCE_LOOKUP, |key, decode| {
         let witness = match cache.entry(key) {
             Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => slot.insert(load_mention(members, scope, sense, key)?),
+            Entry::Vacant(slot) => slot.insert(decode()?),
         };
         if let Some(witness) = witness {
             visit(witness);
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Every stored witness a telling could join, each read once, in the order
@@ -221,7 +169,7 @@ fn witnesses_of(
 /// witness of each occurrence its agents hold under its sense.
 fn candidates(
     txn: &WriteTransaction,
-    members: &impl ReadableTable<MemberKey, &'static [u8]>,
+    witnesses: &ComparedWitnesses<impl ReadableTable<(Id, MemberKey), &'static [u8]>>,
     postings: &impl ReadableTable<PostingKey<'static>, ()>,
     scope: RowScope,
     mention: &OccurrenceMention,
@@ -229,9 +177,11 @@ fn candidates(
 ) -> StorageResult<Vec<EventId>> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
-    let mut take = |key: MemberKey| -> StorageResult<()> {
+    let mut take = |key: MemberKey,
+                    load: &mut dyn FnMut() -> StorageResult<Option<OccurrenceMention>>|
+     -> StorageResult<()> {
         if let Entry::Vacant(slot) = cache.entry(key) {
-            let candidate = load_mention(members, scope, mention.sense(), key)?;
+            let candidate = load()?;
             let event = EventId::from_bytes(key.1);
             if candidate.is_some() && seen.insert(event) {
                 found.push(event);
@@ -241,24 +191,14 @@ fn candidates(
         Ok(())
     };
     let event = EventProjection::Event.tag();
-    let prefixed =
-        |dimension: PostingDimension, bytes: &[u8], limit| -> StorageResult<Vec<MemberKey>> {
-            let lookup = dimension.key(bytes);
-            let lower = Included((lookup, event, &[][..], FIRST_MEMBER));
-            let upper = Excluded((lookup, event + 1, &[][..], FIRST_MEMBER));
-            let mut keys = Vec::new();
-            for row in postings.range((lower, upper))?.take(limit) {
-                keys.push(row?.0.value().3);
-            }
-            Ok(keys)
-        };
     for memory in mention.window() {
-        for key in prefixed(
-            PostingDimension::Source,
-            &memory.to_be_bytes(),
-            MAX_OCCURRENCE_LOOKUP,
-        )? {
-            take(key)?;
+        let bytes = memory.to_be_bytes();
+        let lookup = PostingDimension::Source.key(&bytes);
+        let lower = Included((lookup, event, &[][..], FIRST_MEMBER));
+        let upper = Excluded((lookup, event + 1, &[][..], FIRST_MEMBER));
+        for row in postings.range((lower, upper))?.take(MAX_OCCURRENCE_LOOKUP) {
+            let key = row?.0.value().3;
+            take(key, &mut || witnesses.get(key))?;
         }
     }
     if let Some(stated) = mention.stated().filter(|stated| stated.is_day_or_finer()) {
@@ -272,16 +212,15 @@ fn candidates(
         {
             let (key, end) = row?;
             if end.value() > interval.start_unix_nanos() {
-                take(key.value().1)?;
+                let key = key.value().1;
+                take(key, &mut || witnesses.get(key))?;
             }
         }
     }
     let recent = RecentOccurrences::open(txn)?;
     for agent in mention.agents() {
         for event in recent.candidates(scope, agent, mention.sense(), MAX_OCCURRENCE_LOOKUP)? {
-            if let Some(&key) = prefixed(PostingDimension::Event, &event.to_bytes(), 1)?.first() {
-                take(key)?;
-            }
+            witnesses.of_event(event, 1, |key, decode| take(key, decode))?;
         }
     }
     Ok(found)
@@ -342,8 +281,12 @@ mod tests {
     use brain_core::time::{TimePoint, TimePrecision};
     use brain_core::{EntityId, StatementObject};
 
+    use brain_core::nodes::MentionParticipant;
+    use brain_core::PredicateId;
+
     use super::super::{
-        update_postings, EventMemberBody, EventPostingTime, RelationQualification, PRECISIONS,
+        update_postings, EventMemberBody, EventMemberTime, EventPostingTime, RelationQualification,
+        PRECISIONS,
     };
     use super::*;
 
@@ -452,11 +395,11 @@ mod tests {
             drop(members);
             txn.commit().unwrap();
             let txn = db.begin_write().unwrap();
-            let members = txn.open_table(MEMBERS).unwrap();
+            let witnesses = ComparedWitnesses::open(&txn, scope, sense).unwrap();
             let postings = txn.open_table(POSTINGS).unwrap();
             let actual = candidates(
                 &txn,
-                &members,
+                &witnesses,
                 &postings,
                 scope,
                 &mention,

@@ -24,6 +24,7 @@ use crate::tables::scope::RowScope;
 use crate::tables::statement::{decode_object, OpenStatementRows};
 
 mod identity;
+mod occurrence_witnesses;
 
 pub use identity::{discourse_window, refile_theme_class, OccurrenceTelling};
 
@@ -913,6 +914,7 @@ fn update_postings(
         }
         Ok(())
     })?;
+    occurrence_witnesses::update(txn, key, member, insert)?;
     member.refile_time(txn, key, insert)
 }
 
