@@ -1692,6 +1692,7 @@ fn txn_reader_foreign_generation_counts_no_read() {
                         .identity(),
                     fixture.first
                 );
+                planning_builds_settled(&owner, key).await;
             }
             let before = owner.registry_sample();
             let result = owner

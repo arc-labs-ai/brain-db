@@ -761,6 +761,7 @@ fn derivation_read_refused_at_permit_counts_nothing() {
             .published(key, JobClass::Foreground, None)
             .await
             .unwrap();
+        planning_builds_settled(&owner, key).await;
         owner.registry.refuse_next_read_as_draining();
 
         let before = owner.registry_sample();
