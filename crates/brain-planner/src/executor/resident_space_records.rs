@@ -14,14 +14,25 @@ pub use exact_recall::{
 mod postings;
 pub use postings::ProcessLexicalAnalyzer;
 
+mod planning;
+use self::planning::{
+    BuildTicket, PlanningCounts, SpacePlanning, TermSummaryInstall, TermSummaryState,
+};
+
+#[cfg(test)]
+#[path = "resident_space_records_planning_tests.rs"]
+mod planning_tests;
+
 #[cfg(test)]
 #[path = "resident_space_records_tests.rs"]
 mod tests;
 
+use brain_metadata::db::StoreRead;
 use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
@@ -46,9 +57,9 @@ use brain_metadata::space_stats::{
 };
 use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
 use brain_metadata::{
-    commit_space_claim,
+    commit_space_claim, indexed_documents, lexical_key,
     memory_frames::{GenerationFrameReader, MemoryFrameSink},
-    read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
+    postings_totals, read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
     require_lexical_key,
     tables::edge::{
@@ -64,14 +75,15 @@ use brain_metadata::{
     tables::next_lsn::NEXT_LSN_TABLE,
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
-    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest, EntityKeys,
-    ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalIndexing,
-    LexicalPostingsError, MemberCommit, MemoryPayloadError, MetadataDb, MetadataDbError,
-    PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt,
-    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption, SpaceDerivationError,
-    SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay, SpacePlacement,
-    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
-    SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
+    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, BuildStep, ContentHitRequest,
+    EntityKeys, ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalAnalyzer,
+    LexicalIndexing, LexicalPostingsError, MemberCommit, MemoryPayloadError, MetadataDb,
+    MetadataDbError, PostingsReader, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
+    SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay,
+    SpacePlacement, SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt,
+    SpaceTxnReceiptError, SubjectDataKeys, SubjectId, SubjectKeyState, TermSummary,
+    TermSummaryBuild, TermSummaryError, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
@@ -85,7 +97,7 @@ use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity,
 };
 use parking_lot::Mutex;
-use redb::{ReadableTable, ReadableTableMetadata};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 use crate::query::{
     LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorAccessStats, VectorResidency,
@@ -194,6 +206,8 @@ pub enum ResidentSpaceRecordsError {
     SearchWithdrawn(#[source] brain_index::LexicalError),
     #[error("lexical postings: {0}")]
     LexicalPostings(#[from] LexicalPostingsError),
+    #[error(transparent)]
+    TermSummary(#[from] TermSummaryError),
     #[error("space statistics: {0}")]
     Stats(#[from] SpaceStatsError),
     #[error("recall snapshot belongs to another generation")]
@@ -222,16 +236,18 @@ impl ResidentSpaceRecordsError {
         )
     }
 
-    /// The read met a vocabulary row the engine itself names wrongly: an
-    /// identifier no registry accepts, or a name bound to a conflicting row.
-    /// Storage answered; retrying the same read meets the same fault.
+    /// The read met an invalid vocabulary row or a storage fault while
+    /// preparing the term summary.
     #[must_use]
     pub fn is_internal_fault(&self) -> bool {
         use brain_metadata::relation::types::RelationTypeOpError;
         use brain_metadata::schema::predicate::PredicateOpError;
         matches!(
             self,
-            Self::RecallPredicate(
+            Self::TermSummary(
+                TermSummaryError::Storage(_)
+                    | TermSummaryError::Postings(LexicalPostingsError::Storage(_))
+            ) | Self::RecallPredicate(
                 PredicateOpError::InvalidIdentifier { .. } | PredicateOpError::AlreadyExists { .. }
             ) | Self::RecallRelationType(
                 RelationTypeOpError::InvalidIdentifier { .. }
@@ -359,6 +375,7 @@ struct Records {
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
     admission: SpaceAccessAdmission,
+    planning: SpacePlanning,
 }
 
 fn require_stats_generation(admission: &SpaceAccessAdmission) -> Result<(), StatsRebuildError> {
@@ -466,6 +483,10 @@ impl ResidentSpaceRecords {
         }
         let access = SpaceAccessGate::new(identity, readers);
         let (db, pin) = open(published)?;
+        // The summary gets the segment-index share, one quarter of the slot page cache.
+        let budget_bytes = store.segment_index_bytes().get();
+        let counts = read_planning_counts(&db, identity)?;
+        let planning = SpacePlanning::new(counts, budget_bytes);
         let frame_paths = pin
             .generation()
             .frame_paths()
@@ -480,6 +501,7 @@ impl ResidentSpaceRecords {
                 pin,
                 namespace,
                 admission: access.admission(),
+                planning,
             }),
             access,
         })
@@ -655,6 +677,26 @@ impl RecordsPhaseSnapshot<'_> {
             next_lsn,
             memory_rows,
         })
+    }
+
+    pub fn planning_counts(&self) -> Result<PlanningCounts, ResidentSpaceRecordsError> {
+        let frontier = self.frontier()?;
+        let edges = table_len(self.txn.open_table(EDGES_TABLE))?;
+        let claims = table_len(brain_metadata::space_stats::statement_snapshot(self.txn))?;
+        let lexical = match require_lexical_key(self.txn) {
+            Ok(()) => LexicalState::Ready,
+            Err(LexicalPostingsError::KeyAbsent) => LexicalState::Absent,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(PlanningCounts::new(
+            frontier.memory_rows(),
+            edges,
+            claims,
+            lexical,
+            frontier.applied_lsn(),
+            indexed_documents(self.txn)?,
+            postings_totals(self.txn)?,
+        ))
     }
 
     /// Statistics of the generation in this snapshot: its memory rows, edges and
@@ -1164,6 +1206,23 @@ pub struct StampedEncode<'a> {
 }
 
 impl ResidentSpaceUse {
+    fn publish_counts(&self, credit: Option<(&Arc<TermSummary>, u64)>) {
+        refresh_planning(
+            &self.records.db,
+            self.identity(),
+            &self.records.planning,
+            credit,
+        );
+    }
+
+    pub fn discard_term_summary(&self, reason: &'static str) {
+        self.records.planning.discard(reason);
+    }
+
+    pub fn term_summary_wanted(&self) -> bool {
+        self.records.planning.wants_build()
+    }
+
     fn check_search_row(
         &self,
         id: MemoryId,
@@ -1421,6 +1480,7 @@ impl ResidentSpaceUse {
             active,
         )?;
         let outcome = commit_space_claim(txn, claim, lsn, keys)?;
+        self.publish_counts(None);
         Ok(outcome.into_receipt())
     }
 
@@ -1460,7 +1520,9 @@ impl ResidentSpaceUse {
                     .map_err(ResidentSpaceRecordsError::from)?;
                 Ok(txn)
             });
-        commit(owned.map_err(map_error)?)
+        let result = commit(owned.map_err(map_error)?)?;
+        self.publish_counts(None);
+        Ok(result)
     }
 
     /// Hands `commit` the generation's records and a write transaction of
@@ -1472,10 +1534,12 @@ impl ResidentSpaceUse {
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
         commit: impl FnOnce(&MetadataDb, StatementWriteTransaction) -> Result<T, E>,
     ) -> Result<T, E> {
-        commit(
+        let result = commit(
             &self.records.db,
             self.owned_write_txn(active).map_err(map_error)?,
-        )
+        )?;
+        self.publish_counts(None);
+        Ok(result)
     }
 
     /// Answers what committing `edit` would answer, and writes nothing. An
@@ -1506,14 +1570,16 @@ impl ResidentSpaceUse {
         keys: &dyn EntityKeys,
     ) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
         let txn = self.owned_write_txn(active)?;
-        commit_edit_in(
+        let outcome = commit_edit_in(
             txn,
             self.identity(),
             self.records.namespace,
             edit,
             keys,
             lsn,
-        )
+        )?;
+        self.publish_counts(None);
+        Ok(outcome)
     }
 
     /// Seals the activation against the current placement and accepted write frontier.
@@ -1559,7 +1625,9 @@ impl ResidentSpaceUse {
             record.local_namespace(),
         )?;
         let txn = self.owned_write_txn(active)?;
-        Ok(apply_schema_activation(txn, record, lsn, limits)?)
+        let outcome = apply_schema_activation(txn, record, lsn, limits)?;
+        self.publish_counts(None);
+        Ok(outcome)
     }
 
     /// Up to `limit` usage rows of this space in ascending memory order,
@@ -1648,7 +1716,7 @@ impl ResidentSpaceUse {
         keys: &dyn EntityKeys,
     ) -> Result<Vec<MemberCommit>, ResidentSpaceRecordsError> {
         let records = &self.records;
-        commit_derivations_in(
+        let outcomes = commit_derivations_in(
             || {
                 let txn = records
                     .db
@@ -1664,7 +1732,9 @@ impl ResidentSpaceUse {
             derivations,
             keys,
             lsn,
-        )
+        )?;
+        self.publish_counts(None);
+        Ok(outcomes)
     }
 
     /// At most `limit` queued memories and their enqueue timestamps, in
@@ -1740,14 +1810,16 @@ impl ResidentSpaceUse {
         has_active_schema: bool,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Option<SpaceEncodeReplay>, ResidentSpaceRecordsError> {
-        Ok(self.records.pin.commit_content_hit_with_keys(
+        let replay = self.records.pin.commit_content_hit_with_keys(
             &self.records.db,
             self.records.namespace,
             active,
             request,
             has_active_schema,
             keys,
-        )?)
+        )?;
+        self.publish_counts(None);
+        Ok(replay)
     }
 
     /// Apply a synced ENCODE using the held generation engine and descriptor.
@@ -1759,9 +1831,10 @@ impl ResidentSpaceUse {
         payload: &SpaceEncodePayload,
         keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
+        let serving = self.records.planning.serving();
         let analyzer = postings::ProcessLexicalAnalyzer;
-        let lexical = LexicalIndexing::new(&analyzer, keys);
-        Ok(self.records.pin.commit_space_encode_indexed(
+        let lexical = indexing(&analyzer, keys, serving.as_deref());
+        let receipt = self.records.pin.commit_space_encode_indexed(
             &self.records.db,
             self.records.namespace,
             active,
@@ -1769,7 +1842,10 @@ impl ResidentSpaceUse {
             payload,
             keys,
             Some(&lexical),
-        )?)
+        )?;
+        let filed = lexical.filed();
+        self.publish_counts(serving.as_ref().map(|summary| (summary, filed)));
+        Ok(receipt)
     }
 
     /// Apply fresh ENCODE under the observed schema. Its synced LSN is the
@@ -1782,6 +1858,7 @@ impl ResidentSpaceUse {
         keys: &dyn SubjectDataKeys,
         generation: SchemaGenerationId,
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
+        let serving = self.records.planning.serving();
         let txn = self.owned_write_txn(active)?;
         {
             let generations = txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
@@ -1791,7 +1868,7 @@ impl ResidentSpaceUse {
             }
         }
         let analyzer = postings::ProcessLexicalAnalyzer;
-        let lexical = LexicalIndexing::new(&analyzer, keys);
+        let lexical = indexing(&analyzer, keys, serving.as_deref());
         let receipt = self.records.pin.write_space_encode_stored(
             &self.records.db,
             &txn,
@@ -1802,6 +1879,8 @@ impl ResidentSpaceUse {
             Some(&lexical),
         )?;
         txn.commit().map_err(MetadataDbError::from)?;
+        let filed = lexical.filed();
+        self.publish_counts(serving.as_ref().map(|summary| (summary, filed)));
         Ok(receipt)
     }
 
@@ -1813,6 +1892,7 @@ impl ResidentSpaceUse {
         active: SpacePlacement,
         run: &[StampedEncode<'_>],
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let serving = self.records.planning.serving();
         let txn = self.owned_write_txn(active)?;
         let current = txn
             .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
@@ -1820,11 +1900,12 @@ impl ResidentSpaceUse {
             .map(|row| row.value().1);
         let analyzer = postings::ProcessLexicalAnalyzer;
         let mut receipts = Vec::with_capacity(run.len());
+        let mut filed = 0u64;
         for encode in run {
             if current != Some(*encode.generation.as_bytes()) {
                 return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
             }
-            let lexical = LexicalIndexing::new(&analyzer, encode.keys);
+            let lexical = indexing(&analyzer, encode.keys, serving.as_deref());
             receipts.push(self.records.pin.write_space_encode_stored(
                 &self.records.db,
                 &txn,
@@ -1834,8 +1915,10 @@ impl ResidentSpaceUse {
                 encode.keys,
                 Some(&lexical),
             )?);
+            filed = filed.saturating_add(lexical.filed());
         }
         txn.commit().map_err(MetadataDbError::from)?;
+        self.publish_counts(serving.as_ref().map(|summary| (summary, filed)));
         Ok(receipts)
     }
 
@@ -1852,9 +1935,10 @@ impl ResidentSpaceUse {
         step: &SpaceConsolidation,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<ConsolidationCommitted, ResidentSpaceRecordsError> {
+        let serving = self.records.planning.serving();
         let analyzer = postings::ProcessLexicalAnalyzer;
-        let lexical = keys.map(|keys| LexicalIndexing::new(&analyzer, keys));
-        Ok(self.records.pin.commit_space_consolidation(
+        let lexical = keys.map(|keys| indexing(&analyzer, keys, serving.as_deref()));
+        let outcome = self.records.pin.commit_space_consolidation(
             &self.records.db,
             self.records.namespace,
             active,
@@ -1862,7 +1946,10 @@ impl ResidentSpaceUse {
             step,
             keys,
             lexical.as_ref(),
-        )?)
+        )?;
+        let filed = lexical.as_ref().map_or(0, LexicalIndexing::filed);
+        self.publish_counts(serving.as_ref().map(|summary| (summary, filed)));
+        Ok(outcome)
     }
 
     /// Apply the synced transaction, including schema-page requeues, in the
@@ -1874,20 +1961,19 @@ impl ResidentSpaceUse {
         transaction: &SpaceTransactionPayload,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let serving = self.records.planning.serving();
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = keys.map(|keys| indexing(&analyzer, keys, serving.as_deref()));
         let receipts = match keys {
-            Some(keys) => {
-                let analyzer = postings::ProcessLexicalAnalyzer;
-                let lexical = LexicalIndexing::new(&analyzer, keys);
-                self.records.pin.commit_space_transaction_indexed(
-                    &self.records.db,
-                    self.records.namespace,
-                    active,
-                    lsn,
-                    transaction,
-                    keys,
-                    Some(&lexical),
-                )?
-            }
+            Some(keys) => self.records.pin.commit_space_transaction_indexed(
+                &self.records.db,
+                self.records.namespace,
+                active,
+                lsn,
+                transaction,
+                keys,
+                lexical.as_ref(),
+            )?,
             None => self.records.pin.commit_space_transaction_without_keys(
                 &self.records.db,
                 self.records.namespace,
@@ -1896,6 +1982,8 @@ impl ResidentSpaceUse {
                 transaction,
             )?,
         };
+        let filed = lexical.as_ref().map_or(0, LexicalIndexing::filed);
+        self.publish_counts(serving.as_ref().map(|summary| (summary, filed)));
         Ok(receipts)
     }
 
@@ -2286,6 +2374,22 @@ impl ResidentSpaceRead {
         scan.run(&records.pin, &records.db, file, grant)
     }
 
+    pub fn planning_stats(&self, cue: &str) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        Ok(self
+            .resident
+            .records
+            .planning
+            .stats(cue, &postings::ProcessLexicalAnalyzer)?)
+    }
+
+    pub fn planning_counts(&self) -> PlanningCounts {
+        self.resident.records.planning.counts()
+    }
+
+    pub fn term_summary_state(&self) -> TermSummaryState {
+        self.resident.records.planning.state()
+    }
+
     /// Statistics with the lexical estimate of `cue`; see [`ResidentSpaceUse::stats_for`].
     pub fn stats_for<K: SubjectDataKeys>(
         &self,
@@ -2518,6 +2622,34 @@ impl ResidentSpaceWrite {
         self.resident.identity()
     }
 
+    /// Pin the build snapshot under this generation's write permit.
+    pub fn begin_term_summary_build(
+        &self,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<Option<TermSummaryBuildJob>, ResidentSpaceRecordsError> {
+        let records = &self.resident.records;
+        begin_term_summary_build_in(
+            &records.db,
+            self.identity(),
+            &records.planning,
+            keys,
+            records.namespace.raw(),
+        )
+    }
+
+    /// Install against counts read under the same write permit.
+    pub fn install_term_summary(
+        &self,
+        finished: FinishedTermSummary,
+    ) -> Result<TermSummaryInstall, ResidentSpaceRecordsError> {
+        let records = &self.resident.records;
+        install_term_summary_in(&records.db, self.identity(), &records.planning, finished)
+    }
+
+    pub fn abandon_term_summary(&self, ticket: BuildTicket) {
+        self.resident.records.planning.abandon(ticket);
+    }
+
     /// Start an attempt under the counted writer on a blocking worker.
     pub fn begin_stats_rebuild(
         &self,
@@ -2555,6 +2687,158 @@ impl ResidentSpaceWrite {
     pub fn resident(&self) -> &ResidentSpaceUse {
         &self.resident
     }
+}
+
+impl Drop for ResidentSpaceWrite {
+    /// Writers run on blocking workers. Refresh while the write permit still
+    /// covers commits made directly through the generation's store.
+    fn drop(&mut self) {
+        self.resident.publish_counts(None);
+    }
+}
+
+fn indexing<'a>(
+    analyzer: &'a dyn LexicalAnalyzer,
+    keys: &'a dyn SubjectDataKeys,
+    serving: Option<&'a TermSummary>,
+) -> LexicalIndexing<'a> {
+    let lexical = LexicalIndexing::new(analyzer, keys);
+    match serving {
+        Some(summary) => lexical.with_term_summary(summary),
+        None => lexical,
+    }
+}
+
+fn read_planning_counts(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+) -> Result<PlanningCounts, ResidentSpaceRecordsError> {
+    let txn = db.read_txn().map_err(MetadataDbError::from)?;
+    RecordsPhaseSnapshot {
+        txn: &txn,
+        identity,
+    }
+    .planning_counts()
+}
+
+fn refresh_planning(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    planning: &SpacePlanning,
+    credit: Option<(&Arc<TermSummary>, u64)>,
+) {
+    if let Some((summary, filed)) = credit.filter(|(_, filed)| *filed > 0) {
+        planning.credit_files(summary, filed);
+    }
+    planning.publish(read_planning_counts(db, identity));
+}
+
+/// A resumable scan with a pinned snapshot and its store lease.
+pub struct TermSummaryBuildJob {
+    build: TermSummaryBuild,
+    ticket: BuildTicket,
+    started: Instant,
+    _lease: StoreRead,
+}
+
+impl TermSummaryBuildJob {
+    pub fn step(&mut self, keys: NonZeroUsize) -> Result<BuildStep, TermSummaryError> {
+        self.build.step(keys)
+    }
+
+    pub fn finish(self) -> Result<FinishedTermSummary, (BuildTicket, TermSummaryError)> {
+        let summary = self.build.finish().map_err(|error| (self.ticket, error))?;
+        Ok(FinishedTermSummary {
+            summary,
+            ticket: self.ticket,
+            started: self.started,
+        })
+    }
+
+    pub fn ticket(&self) -> BuildTicket {
+        self.ticket
+    }
+}
+
+pub struct FinishedTermSummary {
+    summary: TermSummary,
+    ticket: BuildTicket,
+    started: Instant,
+}
+
+fn begin_term_summary_build_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    planning: &SpacePlanning,
+    keys: &dyn SubjectDataKeys,
+    namespace_id: u32,
+) -> Result<Option<TermSummaryBuildJob>, ResidentSpaceRecordsError> {
+    if !planning.wants_build() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let _lease = db
+        .read_txn()
+        .map_err(|error| TermSummaryError::Storage(error.to_string()))?;
+    let snapshot = db
+        .db()
+        .begin_read()
+        .map_err(|error| TermSummaryError::Storage(error.to_string()))?;
+    let key = match lexical_key(&snapshot, Some(keys), namespace_id, identity.space()) {
+        Ok(key) => key,
+        Err(LexicalPostingsError::KeyAbsent) => return Ok(None),
+        Err(error) => return Err(TermSummaryError::from(error).into()),
+    };
+    // Refuse an unreadable postings table before occupying the build slot.
+    PostingsReader::open(&snapshot).map_err(TermSummaryError::from)?;
+    let build = TermSummaryBuild::start(snapshot, key, planning.budget_bytes())?;
+    let Some(ticket) = planning.pin() else {
+        return Ok(None);
+    };
+    Ok(Some(TermSummaryBuildJob {
+        build,
+        ticket,
+        started,
+        _lease,
+    }))
+}
+
+fn install_term_summary_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    planning: &SpacePlanning,
+    finished: FinishedTermSummary,
+) -> Result<TermSummaryInstall, ResidentSpaceRecordsError> {
+    let FinishedTermSummary {
+        summary,
+        ticket,
+        started,
+    } = finished;
+    let counts = match read_planning_counts(db, identity) {
+        Ok(counts) => counts,
+        Err(error) => {
+            planning.abandon(ticket);
+            return Err(error);
+        }
+    };
+    let tracked = summary.tracked();
+    let min_count = summary.min_count();
+    let bytes = summary.bytes();
+    let basis = summary.basis();
+    let installed = planning.install(ticket, summary, counts);
+    if installed == TermSummaryInstall::Installed {
+        let slack = counts.totals().filed() - basis.filed();
+        tracing::debug!(
+            keys = tracked,
+            min_count,
+            bytes,
+            documents = basis.documents(),
+            slack,
+            build_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "term summary ready"
+        );
+    }
+    Ok(installed)
 }
 
 fn require_derivation_owner(
