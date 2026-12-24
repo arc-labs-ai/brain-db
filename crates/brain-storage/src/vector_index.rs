@@ -19,6 +19,12 @@
 //! read is checked against the CRC32C its pointer carries.
 //! Opening is idempotent: a second open finds nothing to repair.
 //!
+//! **A probe keeps its segments through completion.** Its [`SegmentSet`]
+//! holds the descriptors for its view. A retired segment is released on the
+//! last pin's drop. The build seat removes it through
+//! [`VectorIndexStore::retire_segment`] after the descriptor closes, and the
+//! store refuses removal while the published chain still names the segment.
+//!
 //! **An index answers only for the generation it was built from.** The
 //! manifest binds namespace, space, generation, the records file identity and
 //! the embedding model fingerprint; opening under any other binding refuses.
@@ -32,6 +38,7 @@
 
 mod chunks;
 mod manifest;
+mod segment_pins;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -49,6 +56,9 @@ pub use chunks::{
 pub use manifest::{
     BindingField, IndexBinding, Manifest, ManifestChain, ManifestDraft, ManifestError,
     ManifestKind, MANIFEST_MAGIC,
+};
+pub use segment_pins::{
+    ReleasedSegment, SegmentPinError, SegmentRegistry, SegmentReleaseQueue, SegmentSet,
 };
 
 /// A refused index operation.
