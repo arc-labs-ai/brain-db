@@ -27,6 +27,7 @@ pub struct SessionView {
 /// space explicitly; idempotent. `session_id = 0` names no session and is
 /// refused.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
     pub session_id: WireSessionId,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -57,6 +58,7 @@ pub const SESSION_LIST_MAX_LIMIT: u32 = 1000;
 /// `SESSION_LIST_REQ`. One page of one `(namespace, space)`'s sessions,
 /// most recently active first (ties by session id, highest first).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionListRequest {
     /// Page size, validated server-side to `1..=SESSION_LIST_MAX_LIMIT`.
     pub limit: u32,
@@ -92,6 +94,7 @@ pub struct SessionGetRequest {
 /// to soft (7-day grace); `hard = true` zeroes immediately. `session_id = 0`
 /// names no session and is refused.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionDeleteRequest {
     pub session_id: WireSessionId,
     /// `true` ⇒ hard tombstone (immediate); `false` (default) ⇒ soft.

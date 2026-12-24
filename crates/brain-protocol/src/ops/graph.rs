@@ -302,6 +302,7 @@ impl<'de> Deserialize<'de> for GraphEdge {
 /// back after changing a toggle or the filter is rejected, because the
 /// resumed page would otherwise belong to a differently-shaped export.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphFetchRequest {
     /// Most rows — nodes plus edges — on one page, in `1..=500`.
     pub limit: u32,

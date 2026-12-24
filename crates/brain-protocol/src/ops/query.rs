@@ -21,6 +21,7 @@ use crate::ActAs;
 /// Inclusive-start / inclusive-end window. `None` bounds =
 /// open-ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimeRangeWire {
     pub from_unix_ms: Option<u64>,
     pub to_unix_ms: Option<u64>,
@@ -44,6 +45,7 @@ pub enum RetrieverSelectionWire {
 
 /// Per-query fusion override.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FusionConfigWire {
     /// RRF constant. Applies to non-RRF fusion methods (e.g. relative-score);
     /// for the default RRF path the executor derives an adaptive `k` from the
@@ -60,6 +62,7 @@ pub struct FusionConfigWire {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     pub text: String,
     #[serde(with = "crate::cbor::opt_byte_array16")]
@@ -96,6 +99,7 @@ pub struct QueryRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryExplainRequest {
     pub query: QueryRequest,
     /// Effective identity this explain runs as, on behalf of the
@@ -113,6 +117,7 @@ pub struct QueryExplainRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryTraceRequest {
     pub query: QueryRequest,
     /// Effective identity this trace runs as, on behalf of the

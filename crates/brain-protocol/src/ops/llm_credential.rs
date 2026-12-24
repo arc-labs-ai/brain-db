@@ -57,6 +57,7 @@ pub struct LlmCredentialView {
 /// on arrival, bound to the namespace and provider, and the plaintext is not
 /// retained.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmCredentialPutRequest {
     /// The wire dialect this endpoint speaks: `"openai"` or `"anthropic"`.
     /// It decides how the request is framed and how the key is presented,
@@ -120,6 +121,7 @@ pub struct LlmCredentialPutResponse {
 /// `LLM_CREDENTIAL_GET_REQ`. Reports the credential installed for the
 /// authenticated namespace.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmCredentialGetRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
@@ -139,6 +141,7 @@ pub struct LlmCredentialGetResponse {
 
 /// `LLM_CREDENTIAL_DELETE_REQ`. Removes the authenticated namespace's key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmCredentialDeleteRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
@@ -177,6 +180,7 @@ pub enum VerifyOutcome {
 /// This exists because the alternative first signal of a bad key is thin
 /// recall, several derivation stages downstream, where nobody is looking.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmCredentialVerifyRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,

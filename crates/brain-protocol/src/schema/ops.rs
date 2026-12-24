@@ -74,6 +74,7 @@ pub struct SchemaUploadRequest {
 
 /// `SCHEMA_GET` (`0x0121`). `version == 0` → active version.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaGetRequest {
     pub namespace: String,
     pub version: u32,
@@ -88,6 +89,7 @@ pub struct SchemaGetRequest {
 
 /// `SCHEMA_LIST` (`0x0122`). A zero limit requests all remaining entries.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaListRequest {
     pub namespace: String,
     pub limit: u32,
@@ -103,6 +105,7 @@ pub struct SchemaListRequest {
 
 /// `SCHEMA_VALIDATE` (`0x0123`). Dry-run; never touches storage.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaValidateRequest {
     pub schema_document: String,
     /// Optional effective identity (`act_as`), on behalf of the
@@ -138,6 +141,7 @@ pub struct SchemaValidateRequest {
 /// reach is wider than the scope it names has no safe meaning, so it
 /// isn't offered: REPLACE always acts on the namespace base.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaReplaceRequest {
     /// Schema DSL source text. Must declare the same namespace as
     /// the wire `namespace` field, or the handler rejects with
@@ -200,6 +204,7 @@ pub mod schema_drop_target {
 /// a space-scoped drop to remove. DROP always acts on the namespace
 /// base.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaDropRequest {
     /// Namespace the target lives in. MUST equal the caller's own
     /// namespace, or the handler rejects with `Unauthorized`.

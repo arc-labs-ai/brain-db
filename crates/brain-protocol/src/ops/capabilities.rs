@@ -18,6 +18,7 @@
 /// empty bytes. With `act_as` absent the body is the empty CBOR map
 /// (`0xA0`), byte-identical to the historical field-less request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetCapabilitiesRequest {
     /// Optional effective identity (`act_as`) the snapshot is computed
     /// for, on behalf of the authenticated connection principal. The only

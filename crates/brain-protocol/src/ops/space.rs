@@ -44,6 +44,7 @@ impl ExtractionMode {
 /// `SPACE_CREATE_REQ`. Provisions the caller's effective space explicitly;
 /// idempotent (a create for an existing space returns the existing row).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceCreateRequest {
     /// Opaque caller metadata blob (quota hints, labels). `None` for a bare
     /// provision.
@@ -86,6 +87,7 @@ pub const SPACE_LIST_MAX_SPACES: usize = 200;
 /// `SPACE_LIST_REQ`. One page of the caller's namespace's spaces, in space
 /// id order.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceListRequest {
     /// Page size, validated server-side to `1..=SPACE_LIST_MAX_LIMIT`.
     pub limit: u32,
@@ -122,6 +124,7 @@ pub struct SpaceListResponse {
 /// `SPACE_DELETE_REQ`. GDPR erasure of the caller's effective space: removes
 /// every row under `(namespace, space)`. Hard/immediate.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceDeleteRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,

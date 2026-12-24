@@ -64,6 +64,7 @@ pub struct EmbedCredentialView {
 /// Brain seals the key on arrival, bound to the namespace, the provider and
 /// the embedding purpose, and the plaintext is not retained.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbedCredentialPutRequest {
     /// The name of an entry in the operator's embedding-provider registry.
     /// That entry fixes the endpoint, the model, the width and the vector
@@ -131,6 +132,7 @@ pub enum EmbedCredentialProbeOutcome {
 /// `EMBED_CREDENTIAL_GET_REQ`. Reports the embedding credential the
 /// authenticated namespace resolves.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbedCredentialGetRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
@@ -151,6 +153,7 @@ pub struct EmbedCredentialGetResponse {
 /// `EMBED_CREDENTIAL_DELETE_REQ`. Removes the authenticated namespace's
 /// embedding key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbedCredentialDeleteRequest {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,

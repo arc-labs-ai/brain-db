@@ -11,6 +11,11 @@
 //! Encoding is reproducible-deterministic: a given value always encodes
 //! to the same bytes (fixed struct field order, shortest-form integers
 //! from `ciborium`), which is what the conformance corpus pins.
+//!
+//! Before deserializing a body, decoding returns `MalformedPayload` for
+//! byte-string map keys, indefinite strings with indefinite or mismatched
+//! major-type chunks, reserved head forms, and nesting past 256 levels.
+//! Tags do not count toward nesting.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -35,27 +40,133 @@ pub fn write_cbor<T: Serialize>(value: &T, buffer: &mut Vec<u8>) {
 /// Decode a CBOR `T` from `bytes`, requiring that the whole buffer is
 /// consumed. Trailing bytes after a complete CBOR item mean a malformed
 /// frame (non-vector payloads have no trailing section). Any decode
-/// error maps to [`ProtocolError::MalformedPayload`].
+/// error maps to [`ProtocolError::MalformedPayload`]. Before deserialization,
+/// the decoder refuses byte-string map keys, indefinite strings with
+/// indefinite or mismatched major-type chunks, reserved head forms, and
+/// nesting past 256 levels. Tags do not count toward nesting.
 pub fn from_cbor_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let value: T = ciborium::from_reader(&mut cursor)
-        .map_err(|e| ProtocolError::MalformedPayload(format!("CBOR decode failed: {e}")))?;
-    if (cursor.position() as usize) != bytes.len() {
+    let item = cbor_item_prefix(bytes)?;
+    if item.len() != bytes.len() {
         return Err(ProtocolError::MalformedPayload(
             "trailing bytes after CBOR payload".into(),
         ));
     }
-    Ok(value)
+    decode_item(item)
 }
 
 /// Decode a CBOR `T` from the front of `bytes` and return how many bytes
 /// the CBOR section consumed, so the caller can read a trailing raw
 /// section (e.g. an embedding vector) from `bytes[consumed..]`.
+/// Before deserialization, the decoder returns
+/// [`ProtocolError::MalformedPayload`] for byte-string map keys, indefinite
+/// strings with indefinite or mismatched major-type chunks, reserved head
+/// forms, and nesting past 256 levels. Tags do not count toward nesting.
 pub fn from_cbor_prefix<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), ProtocolError> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let value: T = ciborium::from_reader(&mut cursor)
+    let item = cbor_item_prefix(bytes)?;
+    Ok((decode_item(item)?, item.len()))
+}
+
+fn decode_item<T: DeserializeOwned>(mut item: &[u8]) -> Result<T, ProtocolError> {
+    let value = ciborium::from_reader(&mut item)
         .map_err(|e| ProtocolError::MalformedPayload(format!("CBOR decode failed: {e}")))?;
-    Ok((value, cursor.position() as usize))
+    if !item.is_empty() {
+        return Err(ProtocolError::MalformedPayload(
+            "unconsumed bytes inside CBOR item".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn cbor_item_prefix(bytes: &[u8]) -> Result<&[u8], ProtocolError> {
+    const MAX_DEPTH: usize = 256;
+    let mut input = bytes;
+    walk_item(&mut input, MAX_DEPTH, ItemRole::Value)
+        .map_err(|reason| ProtocolError::MalformedPayload(reason.into()))?;
+    Ok(&bytes[..bytes.len() - input.len()])
+}
+
+enum ItemRole {
+    MapKey,
+    Value,
+}
+
+fn walk_item(input: &mut &[u8], depth: usize, role: ItemRole) -> Result<(), &'static str> {
+    if depth == 0 {
+        return Err("CBOR nesting limit exceeded");
+    }
+    let (major, argument) = loop {
+        match read_head(input)? {
+            (6, Some(_)) => continue,
+            head => break head,
+        }
+    };
+    if major == 2 && matches!(role, ItemRole::MapKey) {
+        return Err("CBOR map key cannot be a byte string");
+    }
+    match (major, argument) {
+        (0 | 1 | 7, Some(_)) => Ok(()),
+        (2 | 3, Some(len)) => skip_string(input, len),
+        (2 | 3, None) => {
+            while !consume_break(input) {
+                let (chunk_major, len) = read_head(input)?;
+                let len = len
+                    .filter(|_| chunk_major == major)
+                    .ok_or("indefinite CBOR string requires definite chunks of the same type")?;
+                skip_string(input, len)?;
+            }
+            Ok(())
+        }
+        (4 | 5, count) => {
+            let mut remaining = count;
+            loop {
+                match remaining {
+                    Some(0) => break,
+                    Some(n) => remaining = Some(n - 1),
+                    None if consume_break(input) => break,
+                    None => {}
+                }
+                if major == 5 {
+                    walk_item(input, depth - 1, ItemRole::MapKey)?;
+                }
+                walk_item(input, depth - 1, ItemRole::Value)?;
+            }
+            Ok(())
+        }
+        _ => Err("invalid indefinite CBOR item"),
+    }
+}
+
+fn read_head(input: &mut &[u8]) -> Result<(u8, Option<u64>), &'static str> {
+    let (&head, rest) = input.split_first().ok_or("truncated CBOR item")?;
+    *input = rest;
+    let argument = match head & 31 {
+        n @ 0..=23 => Some(u64::from(n)),
+        n @ 24..=27 => {
+            let width = 1 << (n - 24);
+            let (argument, rest) = input.split_at_checked(width).ok_or("truncated CBOR head")?;
+            *input = rest;
+            let mut bytes = [0; 8];
+            bytes[8 - width..].copy_from_slice(argument);
+            Some(u64::from_be_bytes(bytes))
+        }
+        31 => None,
+        _ => return Err("reserved CBOR additional information"),
+    };
+    Ok((head >> 5, argument))
+}
+
+fn skip_string(input: &mut &[u8], len: u64) -> Result<(), &'static str> {
+    let len = usize::try_from(len).map_err(|_| "CBOR string length out of range")?;
+    *input = input.get(len..).ok_or("truncated CBOR string")?;
+    Ok(())
+}
+
+fn consume_break(input: &mut &[u8]) -> bool {
+    if let Some((&0xff, rest)) = input.split_first() {
+        *input = rest;
+        return true;
+    }
+    false
 }
 
 /// Pack an `f32` slice into a contiguous little-endian byte vector for
@@ -130,11 +241,8 @@ pub mod vec_byte_array16 {
                 const PREALLOC_CAP: usize = 64;
                 let hint = seq.size_hint().unwrap_or(0).min(PREALLOC_CAP);
                 let mut out = Vec::with_capacity(hint);
-                while let Some(b) = seq.next_element::<serde_bytes::ByteBuf>()? {
-                    let arr: [u8; 16] = b.as_ref().try_into().map_err(|_| {
-                        serde::de::Error::invalid_length(b.len(), &"exactly 16 bytes")
-                    })?;
-                    out.push(arr);
+                while let Some(super::ByteArray16(id)) = seq.next_element()? {
+                    out.push(id);
                 }
                 Ok(out)
             }
@@ -203,19 +311,13 @@ pub mod opt_byte_array16 {
         D: Deserializer<'de>,
     {
         use serde::Deserialize as _;
-        let opt: Option<serde_bytes::ByteBuf> = Option::deserialize(deserializer)?;
-        match opt {
-            None => Ok(None),
-            Some(b) => {
-                let arr: [u8; 16] = b
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| serde::de::Error::invalid_length(b.len(), &"exactly 16 bytes"))?;
-                Ok(Some(arr))
-            }
-        }
+        let id = Option::<super::ByteArray16>::deserialize(deserializer)?;
+        Ok(id.map(|super::ByteArray16(bytes)| bytes))
     }
 }
+
+#[derive(serde::Deserialize)]
+struct ByteArray16(#[serde(with = "byte_array16")] [u8; 16]);
 
 /// A 16-byte wire id, accepting a CBOR byte string only.
 pub mod byte_array16 {
@@ -243,7 +345,7 @@ pub mod byte_array16 {
             }
         }
 
-        deserializer.deserialize_bytes(IdVisitor)
+        deserializer.deserialize_any(IdVisitor)
     }
 }
 

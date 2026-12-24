@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{envelope::ServerRequestId, ops::memory::ActAs, receipt::Receipt};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReceiptLookupRequest {
     pub by: ReceiptLookupBy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,6 +20,7 @@ pub enum ReceiptLookupBy {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LookupKeys {
     #[serde(default, with = "crate::cbor::opt_strict_byte_array16")]
     idempotency_key: Option<[u8; 16]>,

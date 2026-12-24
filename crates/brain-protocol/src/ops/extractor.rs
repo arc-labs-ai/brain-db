@@ -15,6 +15,7 @@ pub const EXTRACTOR_LIST_MAX_SCAN: usize = 4096;
 /// space resolves, in qualified-name order: the effective namespace's and the
 /// system namespace's, a space's own declaration shadowing its namespace's.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractorListRequest {
     /// Page size, validated server-side to `1..=EXTRACTOR_LIST_MAX_LIMIT`.
     pub limit: u32,

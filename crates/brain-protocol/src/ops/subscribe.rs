@@ -23,6 +23,7 @@ pub struct SubscribeRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscriptionFilter {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub kinds: Option<Vec<MemoryKindWire>>,
@@ -40,12 +41,14 @@ pub struct SubscriptionFilter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimilarityFilter {
     pub reference_memory_id: WireMemoryId,
     pub threshold: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnsubscribeRequest {
     pub target_stream_id: u32,
 }
@@ -118,8 +121,9 @@ impl SubscriptionEvent {
 
 /// An exclusive resume position in one exact space generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscriptionCursor {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub generation: WireUuid,
     pub position: u64,
 }
@@ -250,7 +254,7 @@ pub struct DerivationUsage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LifecycleObligation {
     pub stage: LifecycleStage,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub item: WireUuid,
     pub token: u64,
 }
@@ -270,10 +274,10 @@ pub struct LaggedEvent {
 pub struct EdgeEventPayload {
     /// `0` = Memory, `1` = Entity — matches the `NodeRef::tag()` byte.
     pub from_kind: u8,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub from_id: WireUuid,
     pub to_kind: u8,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub to_id: WireUuid,
     /// `0` = Builtin memory-graph kind, `1` = Mentions, `2` = Typed
     /// relation. Matches `EdgeKindRef` discriminator.
@@ -354,7 +358,7 @@ pub enum GraphEventPayload {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityCreatedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
     pub canonical_name: String,
@@ -362,7 +366,7 @@ pub struct EntityCreatedEvent {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityUpdatedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
     /// `None` when the entity renders unnamed.
@@ -372,7 +376,7 @@ pub struct EntityUpdatedEvent {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityRenamedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     /// The name a read rendered before and after the rename; `None` where
     /// the entity rendered unnamed.
@@ -383,11 +387,11 @@ pub struct EntityRenamedEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityMergedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub survivor: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub merged: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
     pub confidence: f32,
     pub statements_rerouted: u32,
@@ -396,17 +400,17 @@ pub struct EntityMergedEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityUnmergedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub restored_entity_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub from_survivor: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityTombstonedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub reason: String,
 }
@@ -417,11 +421,11 @@ pub struct EntityTombstonedEvent {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementCreatedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// 1=Fact, 2=Preference, 3=Event.
     pub kind: u8,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub predicate: String,
     pub confidence: f32,
@@ -432,17 +436,17 @@ pub struct StatementCreatedEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatementSupersededEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub old_statement_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub new_statement_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementTombstonedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     pub reason: String,
 }
@@ -453,26 +457,26 @@ pub struct StatementTombstonedEvent {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationCreatedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
     pub relation_type: String,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub from: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub to: WireUuid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelationSupersededEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub old_relation_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub new_relation_id: WireUuid,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RelationTombstonedEvent {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
     pub reason: String,
 }

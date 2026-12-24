@@ -156,6 +156,7 @@ pub enum EvidenceRefWire {
 /// `0` = absent. `event_at_unix_nanos` MUST be non-zero iff
 /// `kind == Event`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementCreateRequest {
     pub kind: StatementKindWire,
     #[serde(with = "serde_bytes")]
@@ -186,6 +187,7 @@ pub struct StatementCreateRequest {
 
 /// `STATEMENT_GET` (`0x0141`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementGetRequest {
     #[serde(with = "serde_bytes")]
     pub statement_id: WireUuid,
@@ -207,6 +209,7 @@ pub struct StatementGetRequest {
 /// Server runs CREATE for `new_statement` then links the old + new
 /// atomically inside one redb txn.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_statement_id: WireUuid,
@@ -230,6 +233,7 @@ pub struct StatementSupersedeRequest {
 /// 3=SchemaInvalidation / 4=ExtractorRetraction`. `reason_message`
 /// is capped at 4 KiB by the validator.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementTombstoneRequest {
     #[serde(with = "serde_bytes")]
     pub statement_id: WireUuid,
@@ -249,6 +253,7 @@ pub struct StatementTombstoneRequest {
 /// the grace period. Distinct from `STATEMENT_TOMBSTONE` in that
 /// retracted statements are excluded from `STATEMENT_HISTORY`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementRetractRequest {
     #[serde(with = "serde_bytes")]
     pub statement_id: WireUuid,
@@ -277,6 +282,7 @@ pub struct StatementRetractRequest {
 /// contest. Defeating a `CURATED` claim therefore needs `CURATED`, whichever
 /// side of the contest that claim is on.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementResolveConflictRequest {
     #[serde(with = "serde_bytes")]
     pub survivor_statement_id: WireUuid,
@@ -307,6 +313,7 @@ pub struct StatementResolveConflictRequest {
 /// same gate as the other three currency-moving operations: `RESOLVE` plus
 /// the highest trust tier present in the affected cell.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementVoidRequest {
     #[serde(with = "serde_bytes")]
     pub statement_id: WireUuid,
@@ -331,6 +338,7 @@ pub struct StatementVoidRequest {
 /// defeat a curated claim, and the tier a re-tier moves is exactly what the
 /// other three operations are gated against.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementRetierRequest {
     #[serde(with = "serde_bytes")]
     pub statement_id: WireUuid,
@@ -355,6 +363,7 @@ pub struct StatementRetierRequest {
 /// is keyset on the immutable chain `version`; echoing a cursor back with a
 /// different `include_tombstoned` is rejected `stale_cursor`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementHistoryRequest {
     #[serde(with = "serde_bytes")]
     pub anchor_id: WireUuid,
@@ -383,6 +392,7 @@ pub struct StatementHistoryRequest {
 /// `limit` must be in `1..=1000`. Use an empty `cursor` for the first page
 /// and echo `next_cursor` with the same filters to continue.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatementListRequest {
     #[serde(with = "serde_bytes")]
     pub subject: WireUuid,

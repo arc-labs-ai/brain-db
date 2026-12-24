@@ -19,6 +19,7 @@ use crate::ops::statement::EvidenceRefWire;
 /// `"namespace:name"` form. With a definition, an unmatched surface is retained
 /// as a directed open label on a `brain:related_to` edge.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationCreateRequest {
     pub relation_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +50,7 @@ pub struct RelationCreateRequest {
 
 /// `RELATION_GET` (`0x0151`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationGetRequest {
     #[serde(with = "serde_bytes")]
     pub relation_id: WireUuid,
@@ -64,6 +66,7 @@ pub struct RelationGetRequest {
 
 /// `RELATION_SUPERSEDE` (`0x0152`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_relation_id: WireUuid,
@@ -89,6 +92,7 @@ pub struct RelationSupersedeRequest {
 /// relation and a retired statement the same way. `reason_message` is the
 /// free-text note and is capped at 4 KiB by the validator.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationTombstoneRequest {
     #[serde(with = "serde_bytes")]
     pub relation_id: WireUuid,
@@ -108,6 +112,7 @@ pub struct RelationTombstoneRequest {
 /// label; otherwise only edges whose open label has the same canonical form
 /// (see [`ValidityFilterWire`] for `validity`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationListFromRequest {
     #[serde(with = "serde_bytes")]
     pub from_entity: WireUuid,
@@ -129,6 +134,7 @@ pub struct RelationListFromRequest {
 ///
 /// Identical shape to LIST_FROM but anchors on `to_entity`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationListToRequest {
     #[serde(with = "serde_bytes")]
     pub to_entity: WireUuid,
@@ -154,6 +160,7 @@ pub struct RelationListToRequest {
 /// empty for any; a non-empty list admits an edge matching one entry.
 /// `validity` admits only edges whose validity window passes it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelationTraverseRequest {
     #[serde(with = "serde_bytes")]
     pub start_entity: WireUuid,

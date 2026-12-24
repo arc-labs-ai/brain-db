@@ -11,6 +11,7 @@ use crate::ops::memory::ActAs;
 /// accessors are a follow-up). `aliases` are stored verbatim,
 /// normalized inside the handler.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityCreateRequest {
     pub entity_type_id: u32,
     pub canonical_name: String,
@@ -33,6 +34,7 @@ pub struct EntityCreateRequest {
 
 /// `ENTITY_GET` (0x0131).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityGetRequest {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
@@ -51,6 +53,7 @@ pub struct EntityGetRequest {
 /// handler reads the current row, applies the delta, and writes back
 /// inside one redb transaction (per `brain-metadata::entity_ops::entity_update`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityUpdateRequest {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
@@ -88,6 +91,7 @@ pub struct EntityRenameRequest {
 
 /// `ENTITY_MERGE` (0x0134).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityMergeRequest {
     #[serde(with = "serde_bytes")]
     pub survivor: WireUuid,
@@ -106,6 +110,7 @@ pub struct EntityMergeRequest {
 /// `ENTITY_UNMERGE` (0x0135).
 /// No longer `Copy`: the `act_as` selector owns two `String`s.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityUnmergeRequest {
     #[serde(with = "serde_bytes")]
     pub merged_entity: WireUuid,
@@ -119,6 +124,7 @@ pub struct EntityUnmergeRequest {
 
 /// `ENTITY_RESOLVE` (0x0136).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityResolveRequest {
     pub candidate_name: String,
     pub resolution_context: String,
@@ -138,6 +144,7 @@ pub struct EntityResolveRequest {
 
 /// `ENTITY_LIST` (0x0137).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityListRequest {
     /// The EntityTypeId to enumerate; `0` enumerates every type of the space.
     pub entity_type_id: u32,
@@ -169,6 +176,7 @@ pub struct EntityListRequest {
 
 /// `ENTITY_TOMBSTONE` (0x0138).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityTombstoneRequest {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
@@ -470,6 +478,7 @@ pub const ENTITY_TYPE_LIST_MAX_SCAN: usize = 4096;
 /// space's own, its namespace's and the built-ins, the narrowest scope's
 /// type winning a name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityTypeListRequest {
     /// Page size, validated server-side to `1..=ENTITY_TYPE_LIST_MAX_LIMIT`.
     pub limit: u32,

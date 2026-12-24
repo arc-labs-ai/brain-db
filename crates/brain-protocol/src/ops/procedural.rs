@@ -19,8 +19,9 @@ use crate::ActAs;
 /// - `categories` — local or qualified predicate names with ASCII case folding.
 ///   An empty list selects every category.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaterializeProceduralRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: WireUuid,
     pub session_filter: Option<Vec<WireSessionId>>,
     pub top_k: u32,

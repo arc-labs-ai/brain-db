@@ -13,6 +13,7 @@ use crate::envelope::request::{WireMemoryId, WireUuid};
 /// Already-extracted memories are still re-enqueued — the worker's own
 /// `skip_already_extracted` audit probe deduplicates downstream.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractBackfillRequest {
     pub selector: BackfillSelector,
 }
@@ -44,6 +45,7 @@ pub struct ExtractBackfillResponse {
 /// Fact-vs-Fact contradictions awaiting operator reconciliation. A
 /// `limit` of 0 means the server default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminListPendingContradictionsRequest {
     pub limit: u32,
 }
@@ -52,9 +54,9 @@ pub struct AdminListPendingContradictionsRequest {
 /// `(subject, predicate)` with distinct objects.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContradictionAuditView {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject_id: WireUuid,
     pub predicate_id: u32,
     #[serde(with = "crate::cbor::vec_byte_array16")]
@@ -76,6 +78,7 @@ pub struct AdminListPendingContradictionsResponse {
 /// Pending entity-merge proposals. A `limit` of 0 means the server
 /// default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminListMergeProposalsRequest {
     pub limit: u32,
 }
@@ -86,11 +89,11 @@ pub struct AdminListMergeProposalsRequest {
 /// survives is decided only if the proposal is approved.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MergeProposalView {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub proposal_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub source_entity: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub candidate_entity: WireUuid,
     /// Resolver score at the time the proposal was parked.
     pub confidence: f32,
@@ -120,8 +123,9 @@ pub struct AdminListMergeProposalsResponse {
 /// one transaction. Refused when the proposal is unknown to the caller's
 /// scope or already terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminApproveMergeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub proposal_id: WireUuid,
 }
 
@@ -129,9 +133,9 @@ pub struct AdminApproveMergeRequest {
 /// merge-log row the merge wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdminApproveMergeResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub proposal_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
 }
 
@@ -140,14 +144,15 @@ pub struct AdminApproveMergeResponse {
 /// Refused when the proposal is unknown to the caller's scope or already
 /// terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminRejectMergeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub proposal_id: WireUuid,
 }
 
 /// `ADMIN_REJECT_MERGE` (0x01F2) response — the proposal stamped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AdminRejectMergeResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub proposal_id: WireUuid,
 }

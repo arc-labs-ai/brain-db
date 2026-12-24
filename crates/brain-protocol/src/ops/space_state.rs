@@ -8,6 +8,7 @@ use crate::ops::space::ExtractionMode;
 use crate::shared::enums::{LifecycleFailureCause, LifecycleStage};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceStateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_as: Option<ActAs>,
@@ -24,6 +25,7 @@ pub struct SpaceStateResponse {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceStatusRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_as: Option<ActAs>,
