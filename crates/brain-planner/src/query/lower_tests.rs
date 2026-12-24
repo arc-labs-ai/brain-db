@@ -872,7 +872,7 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
                 .unwrap();
                 assert_eq!(
                     vector_leaf(unplanned.pipeline().unwrap()),
-                    (VectorAccess::unplanned(), Estimate::Exact(rows))
+                    (VectorAccess::unplanned(), Estimate::Estimated(rows))
                 );
                 let with_access =
                     observed(rows, rows, LexicalState::Ready).with_vector_access(stats);
@@ -881,7 +881,7 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
                     vector_leaf(chosen.pipeline().unwrap()),
                     (
                         VectorAccess::plan(rows, &stats.for_filtered_read(), limit),
-                        Estimate::Exact(rows)
+                        Estimate::Estimated(rows)
                     )
                 );
             }
@@ -999,7 +999,7 @@ fn vector_leaf(plan: &PhysicalPlan) -> (VectorAccess, Estimate) {
 }
 
 #[test]
-fn planned_scan_leaves_carry_exact_estimates() {
+fn planned_scan_leaves_estimate_from_the_published_counts() {
     let bound = bound(3, Some(384));
     for (rows, vector_rows) in [(0, 0), (10, 7), (1_000_009, 1_000_000)] {
         let plan = planned(
@@ -1014,7 +1014,7 @@ fn planned_scan_leaves_carry_exact_estimates() {
             vec![
                 (
                     AccessStrategy::Vector(VectorAccess::unplanned()),
-                    Estimate::Exact(vector_rows)
+                    Estimate::Estimated(vector_rows)
                 ),
                 (
                     AccessStrategy::GenerationPostings,
@@ -1079,7 +1079,7 @@ fn unknown_stats_lower_exactly_as_without_stats() {
         assert_ne!(known, before);
         let known_text = known
             .explain(bound.limit(), None, &no_stats)
-            .replace("estimate=exact(7)", "estimate=unknown")
+            .replace("estimate=estimated(7)", "estimate=unknown")
             .replace("estimate=estimated(10)", "estimate=unknown")
             .replace("estimate=estimated(3)", "estimate=unknown");
         assert_eq!(known_text, before.explain(bound.limit(), None, &no_stats));

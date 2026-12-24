@@ -539,7 +539,7 @@ fn lower_lane(
             (
                 AccessStrategy::Vector(access),
                 OperatorBudget::new(0, VECTOR_CANDIDATES, 0, 0),
-                rows.map_or(Estimate::Unknown, Estimate::Exact),
+                rows.map_or(Estimate::Unknown, Estimate::Estimated),
             )
         }
         LogicalPlan::LexicalTopK(_) => {

@@ -2338,9 +2338,7 @@ fn memories_recall_row_snapshot_through_recall() {
         let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
         let limited = LogicalPlan::Limit(Limit::new(ranked, 2).unwrap());
         let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-        let stats = resident
-            .stats_for(cue, published.payload_key_loader(space))
-            .unwrap();
+        let stats = resident.planning_stats(cue).unwrap();
         let config = PlannerConfig::default();
         let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
         let plan =
@@ -2494,9 +2492,7 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
             let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
             let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-            let stats = resident
-                .stats_for(cue, published.payload_key_loader(space))
-                .unwrap();
+            let stats = resident.planning_stats(cue).unwrap();
             let config = PlannerConfig::default();
             let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
             let plan =
