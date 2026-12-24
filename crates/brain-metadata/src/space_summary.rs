@@ -8,15 +8,17 @@
 //! generation's registry row. A generation with no summary — resident, or
 //! last stopped without a close — is read from its own records.
 //!
-//! A summary also holds the stamp of the generation's oldest retained
-//! history entry, so history expiry leaves a closed generation closed until
-//! that entry is due.
+//! A summary holds the generation's oldest retained history stamp and
+//! oldest tombstone instant. Maintenance can leave a closed generation
+//! closed until it has work due.
 //!
 //! A summary is keyed like its space's placement and removed in the same
 //! transaction as that placement.
 
 use brain_storage::SpaceIdentity;
 
+use crate::cascade::ForgetGrace;
+use crate::tables::memory::restore_deadline;
 use crate::HistoryRetention;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -27,8 +29,8 @@ type Key = [u8; 32];
 const SUMMARIES: TableDefinition<'static, &'static Key, &'static [u8]> =
     TableDefinition::new("space_summaries");
 /// generation (16) | created (8) | last active (8) | memories (8) | sessions (4)
-/// | holds history (1) | oldest history stamp (8)
-const FIXED_LEN: usize = 53;
+/// | holds history (1) | oldest history stamp (8) | holds tombstone (1) | oldest tombstone (8)
+const FIXED_LEN: usize = 62;
 
 /// The registry row a SPACE_LIST row shows for one space generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +41,7 @@ pub struct SpaceSummary {
     memory_count: u64,
     session_count: u32,
     oldest_history_stamp: Option<u64>,
+    oldest_tombstone: Option<u64>,
 }
 
 impl SpaceSummary {
@@ -50,6 +53,7 @@ impl SpaceSummary {
         memory_count: u64,
         session_count: u32,
         oldest_history_stamp: Option<u64>,
+        oldest_tombstone: Option<u64>,
     ) -> Self {
         Self {
             space,
@@ -58,6 +62,7 @@ impl SpaceSummary {
             memory_count,
             session_count,
             oldest_history_stamp,
+            oldest_tombstone,
         }
     }
 
@@ -67,6 +72,13 @@ impl SpaceSummary {
     pub fn holds_expired_history(&self, retention: HistoryRetention, now: u64) -> bool {
         self.oldest_history_stamp
             .is_some_and(|stamp| retention.has_expired(stamp, now))
+    }
+
+    /// Whether the oldest tombstone has reached its restore deadline.
+    #[must_use]
+    pub fn holds_reclaimable(&self, grace: ForgetGrace, now: u64) -> bool {
+        self.oldest_tombstone
+            .is_some_and(|stamp| now >= restore_deadline(stamp, grace.as_nanos()))
     }
 
     /// The space string the registry holds; empty for a key-bound space
@@ -221,6 +233,8 @@ fn encode(identity: SpaceIdentity, summary: &SpaceSummary) -> Vec<u8> {
     bytes.extend(summary.session_count.to_be_bytes());
     bytes.push(u8::from(summary.oldest_history_stamp.is_some()));
     bytes.extend(summary.oldest_history_stamp.unwrap_or(0).to_be_bytes());
+    bytes.push(u8::from(summary.oldest_tombstone.is_some()));
+    bytes.extend(summary.oldest_tombstone.unwrap_or(0).to_be_bytes());
     bytes.extend(summary.space.as_bytes());
     bytes
 }
@@ -249,6 +263,11 @@ fn decode(
         1 => Some(u64_at(45)),
         _ => return Err(SpaceSummaryError::Corrupt),
     };
+    let oldest_tombstone = match bytes[53] {
+        0 => None,
+        1 => Some(u64_at(54)),
+        _ => return Err(SpaceSummaryError::Corrupt),
+    };
     let space = std::str::from_utf8(&bytes[FIXED_LEN..])
         .map_err(|_| SpaceSummaryError::Corrupt)?
         .to_owned();
@@ -259,6 +278,7 @@ fn decode(
         memory_count: u64_at(32),
         session_count: u32::from_be_bytes(sessions),
         oldest_history_stamp,
+        oldest_tombstone,
     }))
 }
 
@@ -279,7 +299,7 @@ mod tests {
     }
 
     fn summary(space: &str, memories: u64) -> SpaceSummary {
-        SpaceSummary::new(space.into(), 10, 20, memories, 3, Some(memories))
+        SpaceSummary::new(space.into(), 10, 20, memories, 3, Some(memories), None)
     }
 
     fn database() -> (tempfile::TempDir, Database) {
@@ -340,8 +360,8 @@ mod tests {
     fn a_summary_holds_expired_history_only_once_its_oldest_entry_is_due() {
         let (_dir, db) = database();
         let summaries = SpaceSummaries::new(&db);
-        let none = SpaceSummary::new("empty".into(), 1, 2, 0, 0, None);
-        let held = SpaceSummary::new("held".into(), 1, 2, 4, 0, Some(30));
+        let none = SpaceSummary::new("empty".into(), 1, 2, 0, 0, None, None);
+        let held = SpaceSummary::new("held".into(), 1, 2, 4, 0, Some(30), None);
         summaries
             .record(&[
                 (identity(1, 1), none.clone()),
@@ -360,6 +380,28 @@ mod tests {
         assert!(!none.holds_expired_history(retention, u64::MAX));
         assert!(!held.holds_expired_history(retention, 40));
         assert!(held.holds_expired_history(retention, 41));
+    }
+
+    #[test]
+    fn tombstone_instants_round_trip() {
+        let identity = identity(1, 1);
+        for tombstone in [None, Some(0), Some(30)] {
+            let summary = SpaceSummary::new("held".into(), 1, 2, 4, 0, Some(20), tombstone);
+            assert_eq!(
+                decode(identity, &encode(identity, &summary)).unwrap(),
+                Some(summary)
+            );
+        }
+    }
+
+    #[test]
+    fn a_summary_holds_reclaimable_tombstones_at_the_deadline() {
+        let none = SpaceSummary::new("empty".into(), 1, 2, 0, 0, None, None);
+        let held = SpaceSummary::new("held".into(), 1, 2, 4, 0, None, Some(30));
+        let grace = ForgetGrace::new(std::time::Duration::from_nanos(10)).unwrap();
+        assert!(!none.holds_reclaimable(grace, u64::MAX));
+        assert!(!held.holds_reclaimable(grace, 39));
+        assert!(held.holds_reclaimable(grace, 40));
     }
 
     #[test]

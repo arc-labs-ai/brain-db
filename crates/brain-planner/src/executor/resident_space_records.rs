@@ -2457,6 +2457,13 @@ impl ResidentSpaceUse {
         brain_metadata::oldest_history_stamp(&txn)
             .map_err(|error| SpaceRecordsError::from(error).into())
     }
+
+    /// The oldest tombstone instant in this generation's space.
+    pub fn oldest_tombstone(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        Ok(brain_metadata::space_stats::oldest_tombstone(&txn, scope)?)
+    }
 }
 
 /// A counted reader of one published generation: the shared records and one
@@ -2741,6 +2748,10 @@ impl ResidentSpaceRead {
 
     pub fn oldest_history_stamp(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
         self.resident.oldest_history_stamp()
+    }
+
+    pub fn oldest_tombstone(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+        self.resident.oldest_tombstone()
     }
 
     pub fn read_active_creation(

@@ -997,7 +997,7 @@ mod tests {
         let sibling = identity(2, 1);
         let active = activate(&db, target);
         let sibling_active = activate(&db, sibling);
-        let summary = crate::SpaceSummary::new("listed".into(), 1, 2, 3, 4, None);
+        let summary = crate::SpaceSummary::new("listed".into(), 1, 2, 3, 4, None, None);
         let summaries = crate::SpaceSummaries::new(&db);
         summaries
             .record(&[(target, summary.clone()), (sibling, summary.clone())])
