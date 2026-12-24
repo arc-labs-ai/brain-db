@@ -3,8 +3,8 @@
 //! flag (rung 2), plus the refinement walk the second one feeds.
 //!
 //! Each test is named for the property it protects, and asserts the
-//! mechanism rather than a message: a stored flag, a refused write, a walk
-//! that stops where the cap says it stops.
+//! mechanism rather than a message: a stored flag, a refused write, or
+//! reachability along declared refinement edges.
 
 use brain_core::truth::ladder::Refinement;
 use brain_core::{
@@ -17,7 +17,7 @@ use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::schema::apply::SchemaApplyError;
 use brain_metadata::schema::hierarchy::{
     hierarchy_edge_closes_cycle, hierarchy_relation_type_ids, relation_type_set_hierarchy,
-    DeclaredHierarchy, DeclaredHierarchyW, HierarchyError, HIERARCHY_DEPTH_CAP,
+    DeclaredHierarchy, DeclaredHierarchyW, HierarchyError,
 };
 use brain_metadata::schema::predicate::{
     predicate_id_by_qname, predicate_is_volatile, predicate_is_volatile_wtxn,
@@ -30,6 +30,7 @@ use brain_metadata::RelationAttribution;
 use brain_metadata::{relation_create, DeclScope, MetadataDb, RelationOpError, RowScope};
 use brain_metadata::{relation_get, statement_get, PredicateQnames, RelationTypeQnames};
 use brain_protocol::schema::{parse_schema, validate, ValidatedSchema};
+use proptest::prelude::*;
 use redb::ReadableTable;
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -589,37 +590,18 @@ fn flagging_a_type_whose_edges_already_cycle_is_refused() {
     assert!(hierarchy_relation_type_ids(&rtxn).unwrap().is_empty());
 }
 
-/// A cycle longer than the depth cap is still detected, because admission is
-/// a reachability test rather than a depth probe. The same pair is beyond the
-/// REFINEMENT walk's cap — so a check that reused that cap would admit this
-/// edge, and every edge of every longer cycle, one at a time.
 #[test]
-fn a_cycle_longer_than_the_depth_cap_is_still_detected() {
+fn an_edge_that_closes_a_cycle_through_a_long_chain_is_refused() {
     let (_d, db) = open_db();
     let t = intern_type(&db, "within");
     flag_hierarchy(&db, t, Some(TrustTier::Curated)).expect("admitted");
 
-    let edges = usize::from(HIERARCHY_DEPTH_CAP) + 1;
+    let edges = 64;
     let ids = chain(&db, t, edges);
     let (first, last) = (ids[0], ids[edges]);
 
-    // The depth-capped walk cannot see this far, which is what makes the
-    // distinction load-bearing.
-    let rtxn = db.read_txn().unwrap();
-    let h = DeclaredHierarchy::open(&rtxn, scope()).unwrap();
-    assert!(
-        !h.entity_refines(first, last).unwrap(),
-        "the capped walk must not reach past {HIERARCHY_DEPTH_CAP} edges"
-    );
-    drop(h);
-    drop(rtxn);
-
-    // The unbounded admission test does.
     let wtxn = db.write_txn().unwrap();
-    assert!(
-        hierarchy_edge_closes_cycle(&wtxn, scope(), t, last, first).unwrap(),
-        "admission must be unbounded reachability, not a depth probe"
-    );
+    assert!(hierarchy_edge_closes_cycle(&wtxn, scope(), t, last, first).unwrap());
     drop(wtxn);
 
     let err = add_edge(&db, t, last, first).expect_err("the long cycle is refused");
@@ -668,38 +650,31 @@ fn a_cycle_across_two_hierarchy_types_is_refused() {
 // §6a — the refinement walk.
 // ---------------------------------------------------------------------------
 
-/// The walk finds a coarser ancestor within the cap and does not beyond it.
-/// §15's hierarchy depth cap bounds latency on the correction path; a true
-/// refinement deeper than the cap is reported as unrelated, which reaches a
-/// later rung rather than a wrong answer.
-#[test]
-fn the_refinement_walk_finds_a_parent_within_the_cap_and_not_beyond() {
-    let (_d, db) = open_db();
-    let t = intern_type(&db, "within");
-    flag_hierarchy(&db, t, Some(TrustTier::Curated)).expect("admitted");
+proptest! {
+    #[test]
+    fn a_refinement_is_found_however_deep_the_declared_chain(edges in 1usize..=64) {
+        let (_d, db) = open_db();
+        let t = intern_type(&db, "within");
+        flag_hierarchy(&db, t, Some(TrustTier::Curated)).expect("admitted");
+        let ids = chain(&db, t, edges);
+        let leaf = obj(ids[0]);
+        let root = obj(ids[edges]);
 
-    let cap = usize::from(HIERARCHY_DEPTH_CAP);
-    let ids = chain(&db, t, cap + 1);
+        let rtxn = db.read_txn().unwrap();
+        let read = DeclaredHierarchy::open(&rtxn, scope()).unwrap();
+        let wtxn = db.write_txn().unwrap();
+        let write = DeclaredHierarchyW::open(&wtxn, scope()).unwrap();
 
-    let rtxn = db.read_txn().unwrap();
-    let h = DeclaredHierarchy::open(&rtxn, scope()).unwrap();
-
-    assert!(
-        h.refines(&obj(ids[0]), &obj(ids[1])),
-        "one edge up is a refinement"
-    );
-    assert!(
-        h.refines(&obj(ids[0]), &obj(ids[cap])),
-        "exactly {cap} edges up is still within the cap"
-    );
-    assert!(
-        !h.refines(&obj(ids[0]), &obj(ids[cap + 1])),
-        "one edge past the cap is reported as unrelated"
-    );
-    assert!(
-        !h.refines(&obj(ids[1]), &obj(ids[0])),
-        "refinement is directional: the coarser does not refine the finer"
-    );
+        let hierarchies: [&dyn Refinement; 2] = [&read, &write];
+        for hierarchy in hierarchies {
+            for &ancestor in &ids[1..] {
+                prop_assert!(hierarchy.refines(&leaf, &obj(ancestor)));
+            }
+            for &descendant in &ids[..edges] {
+                prop_assert!(!hierarchy.refines(&root, &obj(descendant)));
+            }
+        }
+    }
 }
 
 /// With no declared hierarchy nothing refines anything, so an absent ontology

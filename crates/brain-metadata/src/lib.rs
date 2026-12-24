@@ -265,7 +265,7 @@ pub use schema::declared::{
 };
 pub use schema::hierarchy::{
     hierarchy_relation_type_ids, hierarchy_relation_type_ids_wtxn, relation_type_set_hierarchy,
-    DeclaredHierarchy, DeclaredHierarchyW, HierarchyError, HIERARCHY_DEPTH_CAP,
+    DeclaredHierarchy, DeclaredHierarchyW, HierarchyError,
 };
 pub use schema::kind::{
     kind_behavior, kind_intern, kind_list, render_declared_kinds_block, KindOpError,

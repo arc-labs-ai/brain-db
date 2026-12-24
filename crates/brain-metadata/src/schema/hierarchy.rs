@@ -3,7 +3,7 @@
 //!
 //! A tenant marks one or more of its own relation types a **hierarchy**. An
 //! edge `A → B` of such a type means A is finer than B, so `refines(A, B)` is
-//! a bounded upward walk over hierarchy-flagged edges from A looking for B.
+//! an upward reachability walk over hierarchy-flagged edges from A looking for B.
 //! There is no separate ontology store: the edges are ordinary typed relations
 //! and the flag lives on the relation-type registry row.
 //!
@@ -33,11 +33,8 @@
 //!   a type whose edges already exist. Checking only the first lets a type be
 //!   flagged after its cycle is built, and the cycle is then admitted with no
 //!   check at all.
-//! - **The check is a reachability test, never a depth probe.** A cycle longer
-//!   than the depth cap is still a cycle: each of its edges passes a bounded
-//!   probe, so a capped search admits it one edge at a time. The walk the
-//!   LADDER takes is depth-capped, for latency; the walk that admits an edge
-//!   is not.
+//! - **Edge admission and refinement search at any depth.** Each walk visits
+//!   an entity at most once and stops if it exceeds the visited-entity limit.
 //!
 //! Absence of a hierarchy degrades precision, never correctness: with no
 //! flagged type nothing refines anything and the ladder passes to world time.
@@ -56,20 +53,8 @@ use crate::tables::relation_type::{
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
-// Constants (§15).
+// Search limit.
 // ---------------------------------------------------------------------------
-
-/// §15's **hierarchy depth cap**, in edges: how far the refinement walk climbs
-/// before giving up. Separate from §6's evidence-DAG depth cap because the two
-/// measure different things — the deepest declared hierarchy against the
-/// deepest derivation chain — and the hierarchy owns this one so the ladder
-/// never has to carry it.
-///
-/// Set too shallow, a true refinement is reported as a contradiction. The
-/// value is not yet measured against a real declared hierarchy; it matches the
-/// traversal module's `MAX_DEPTH`, which is the deepest walk this engine
-/// serves anywhere else.
-pub const HIERARCHY_DEPTH_CAP: u8 = 5;
 
 /// Hard bound on nodes visited by one acyclicity or refinement search, so a
 /// hub entity cannot turn an admission check into an unbounded scan. Reaching
@@ -237,9 +222,7 @@ pub fn hierarchy_relation_type_ids(
 /// truth from it.
 ///
 /// A self-edge is a cycle of length one. Otherwise the test asks whether `to`
-/// already reaches `from` over hierarchy edges, with no depth bound — a cycle
-/// longer than [`HIERARCHY_DEPTH_CAP`] is still a cycle, and a bounded probe
-/// would admit each of its edges in turn.
+/// already reaches `from` over hierarchy edges at any depth.
 ///
 /// # Errors
 /// Propagates a storage failure, or [`HierarchyError::SearchTooLarge`] when
@@ -260,7 +243,7 @@ pub fn hierarchy_edge_closes_cycle(
     }
     let edges = wtxn.open_table(EDGES_TABLE)?;
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    reaches(&edges, &sidecar, &types, scope, to, from, None)
+    reaches(&edges, &sidecar, &types, scope, to, from)
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +253,8 @@ pub fn hierarchy_edge_closes_cycle(
 /// The declared hierarchy of one scope, as the resolution ladder reads it.
 ///
 /// Implements [`Refinement`]: `refines(finer, coarser)` climbs from `finer`
-/// over hierarchy-flagged edges looking for `coarser`, at most
-/// [`HIERARCHY_DEPTH_CAP`] edges.
+/// over hierarchy-flagged edges looking for `coarser` at any depth, subject
+/// to the visited-entity limit.
 ///
 /// **Only entity objects participate, and no other kind of object refines
 /// anything at all.** §6a offers literals interval containment and nothing
@@ -314,7 +297,7 @@ impl DeclaredHierarchy {
         self.types.is_empty()
     }
 
-    /// `refines`, on entity ids rather than statement objects.
+    /// Whether `coarser` is an ancestor of `finer` at any depth.
     ///
     /// # Errors
     /// Propagates a storage failure, or [`HierarchyError::SearchTooLarge`].
@@ -333,7 +316,6 @@ impl DeclaredHierarchy {
             self.scope,
             finer,
             coarser,
-            Some(HIERARCHY_DEPTH_CAP),
         )
     }
 }
@@ -399,7 +381,7 @@ impl<'t> DeclaredHierarchyW<'t> {
         self.types.is_empty()
     }
 
-    /// `refines`, on entity ids rather than statement objects.
+    /// Whether `coarser` is an ancestor of `finer` at any depth.
     ///
     /// # Errors
     /// Propagates a storage failure, or [`HierarchyError::SearchTooLarge`].
@@ -413,15 +395,7 @@ impl<'t> DeclaredHierarchyW<'t> {
         }
         let edges = self.wtxn.open_table(EDGES_TABLE)?;
         let sidecar = self.wtxn.open_table(RELATION_METADATA_TABLE)?;
-        reaches(
-            &edges,
-            &sidecar,
-            &self.types,
-            self.scope,
-            finer,
-            coarser,
-            Some(HIERARCHY_DEPTH_CAP),
-        )
+        reaches(&edges, &sidecar, &self.types, self.scope, finer, coarser)
     }
 }
 
@@ -504,10 +478,9 @@ where
 
 /// Whether `target` is reachable from `start` over hierarchy edges.
 ///
-/// `max_depth = None` is an unbounded reachability test, which is what the
-/// acyclicity rule requires. `Some(cap)` bounds the refinement walk's latency,
-/// and a true refinement deeper than the cap is reported as unrelated — §15's
-/// "too shallow: a true refinement is reported as a contradiction".
+/// Searches upwards in breadth-first order, visiting each entity at most once.
+/// Returns [`HierarchyError::SearchTooLarge`] if the visited-entity limit is
+/// exceeded before the search settles.
 fn reaches<E, S>(
     edges: &E,
     sidecar: &S,
@@ -515,7 +488,6 @@ fn reaches<E, S>(
     scope: RowScope,
     start: EntityId,
     target: EntityId,
-    max_depth: Option<u8>,
 ) -> Result<bool, HierarchyError>
 where
     E: ReadableTable<&'static [u8], EdgeData>,
@@ -525,11 +497,8 @@ where
         return Ok(true);
     }
     let mut seen: HashSet<EntityId> = HashSet::from([start]);
-    let mut frontier: VecDeque<(EntityId, u8)> = VecDeque::from([(start, 0u8)]);
-    while let Some((node, depth)) = frontier.pop_front() {
-        if max_depth.is_some_and(|cap| depth >= cap) {
-            continue;
-        }
+    let mut frontier = VecDeque::from([start]);
+    while let Some(node) = frontier.pop_front() {
         for next in coarser_than(edges, sidecar, types, scope, node)? {
             if next == target {
                 return Ok(true);
@@ -538,7 +507,7 @@ where
                 if seen.len() > MAX_VISITED {
                     return Err(HierarchyError::SearchTooLarge(MAX_VISITED));
                 }
-                frontier.push_back((next, depth + 1));
+                frontier.push_back(next);
             }
         }
     }
@@ -667,16 +636,14 @@ mod tests {
         assert_eq!(first_cycle(&g), None);
     }
 
-    /// A cycle longer than the refinement depth cap is still found: the search
-    /// is unbounded reachability, so no cycle length escapes it.
     #[test]
-    fn a_cycle_longer_than_the_depth_cap_is_found() {
-        let len = HIERARCHY_DEPTH_CAP + 4;
+    fn a_cycle_through_a_long_chain_is_found() {
+        let len = 64;
         let mut edges: Vec<(u8, u8)> = (1..len).map(|i| (i, i + 1)).collect();
         edges.push((len, 1));
         assert!(
             first_cycle(&graph(&edges)).is_some(),
-            "a {len}-node cycle must be detected past a cap of {HIERARCHY_DEPTH_CAP}"
+            "a {len}-node cycle must be detected"
         );
     }
 
