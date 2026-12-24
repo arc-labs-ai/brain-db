@@ -14,7 +14,7 @@ The exact scan has no index to race: it reads the generation's sealed vector fra
 
 `MemoryAnn` has two locks, and no code holds the graph lock while taking the slot lock (`memory_ann.rs:488-494`):
 
-- the **slot lock** (`Mutex<Slot>`), held only to read or move the state (`Absent`, `Wanted`, `Building`, `Ready`, `OverBudget`);
+- the **slot lock** (`Mutex<Slot>`), held only to read or move the state (`Absent`, `Wanted`, `Building`, `Ready`, `OverBudget`, `Refused`);
 - the **graph lock** (`RwLock<GraphState>` inside `AnnGraph`, `memory_ann.rs:212-213`): a probe takes it shared (`memory_ann.rs:273-283`); a build step, an admit and a retire take it exclusive.
 
 The budget's graph list is a third, short `Mutex` held only to collect candidates for eviction (`memory_ann.rs:105-129`); eviction takes a graph's lock with `try_write` and skips a graph whose lock is held, so it never waits on another graph (`memory_ann.rs:256-269`). Reservations are an atomic add checked against the capacity (`memory_ann.rs:141-148`).

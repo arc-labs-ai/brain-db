@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use brain_index::{ivf::chunk::DecodedChunk, HnswIndex};
+use brain_index::{ivf::chunk::DecodedChunk, CompactHnsw};
 use brain_storage::vector_index::ChunkPointer;
 use parking_lot::Mutex;
 
@@ -149,7 +149,7 @@ impl Gdsf {
 /// The graph side of eviction. The cache may attempt to detach a graph under
 /// its lock, and drops the detached index before releasing its charge.
 pub trait GraphEviction {
-    fn evict(graph: &Arc<Self>, before: Option<u64>) -> Option<HnswIndex>;
+    fn evict(graph: &Arc<Self>, before: Option<u64>) -> Option<CompactHnsw>;
     fn release_evicted(&self);
 }
 
@@ -200,6 +200,12 @@ impl VectorBudget {
     /// Bytes charged to decoded chunks still in the cache.
     pub fn cached_bytes(&self) -> u64 {
         self.cached.load(Ordering::Acquire)
+    }
+
+    /// The bytes the budget can give unpinned structures: its capacity less the
+    /// pinned bytes, which no eviction frees. An index needing more cannot fit.
+    pub fn unpinned(&self) -> u64 {
+        self.capacity.saturating_sub(self.pinned())
     }
 
     /// Whether pinned bytes leave room to retry `DiskIvf::begin_load` from
@@ -523,8 +529,8 @@ mod tests {
         axis, identity, Generation, Memory, ALICE,
     };
     use super::super::resident_space_vectors::{
-        ann_bytes_per_node, AnnBuildStep, Calibration, DiskIvf, DiskIvfState, DiskIvfView, ListRow,
-        ManifestOpenRefused, ManifestOpener, ManifestPayload, MemoryAnn,
+        ann_bytes_per_node, AnnBuildStart, AnnBuildStep, Calibration, DiskIvf, DiskIvfState,
+        DiskIvfView, ListRow, ManifestOpenRefused, ManifestOpener, ManifestPayload, MemoryAnn,
     };
     use super::*;
     use crate::query::AnnState;
@@ -666,8 +672,8 @@ mod tests {
         let chunk = decoded(1);
         let budget = VectorBudget::new(node_bytes + keys.len() as u64 * charge(&chunk));
 
-        ann.want();
-        assert!(ann.begin_build(&budget));
+        ann.want(1);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
         let step = generation
             .snapshot(|snapshot| ann.build_step(snapshot))
             .unwrap();

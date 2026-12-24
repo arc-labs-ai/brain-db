@@ -10,7 +10,10 @@ No failure of an index fails a recall or a write. Every index is derived from th
 
 **Failure mode.** The shard's `VectorBudget` cannot hold the generation's graph.
 
-**Response.** A build step short of bytes requests one eviction pass in GDSF
+**Response.** An index whose rows × `ann_bytes_per_node` exceed the budget's
+capacity less its pinned bytes is `Refused` before any build work; the plan
+carries the refusal in EXPLAIN and wants the index again once its rows fit.
+A build step short of bytes requests one eviction pass in GDSF
 order. Eligible entries are unheld chunks and finished, unpinned graphs last
 probed before the build began. If the step still cannot finish, the index
 moves to `OverBudget` and releases its reservation. A later want rebuilds it

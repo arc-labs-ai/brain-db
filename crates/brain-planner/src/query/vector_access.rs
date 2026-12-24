@@ -29,8 +29,11 @@ pub enum AnnState {
     Building,
     /// An index answers: `nodes` vectors inserted, `tombstoned` of them retired since.
     Ready { nodes: u64, tombstoned: u64 },
-    /// The space's vectors do not fit the shard's index budget.
+    /// A build ran out of budget while other indexes held bytes; the index was dropped and is
+    /// built again once they hold fewer.
     OverBudget,
+    /// The budget refused the index before any build work: its rows cannot fit.
+    Refused(AnnRefusal),
 }
 
 impl AnnState {
@@ -39,8 +42,72 @@ impl AnnState {
     pub const fn live_nodes(self) -> u64 {
         match self {
             Self::Ready { nodes, tombstoned } => nodes.saturating_sub(tombstoned),
-            Self::Absent | Self::Building | Self::OverBudget => 0,
+            Self::Absent | Self::Building | Self::OverBudget | Self::Refused(_) => 0,
         }
+    }
+}
+
+/// Why the shard's index budget refuses an in-memory index before it is built: `rows` nodes
+/// of `bytes_per_node` need more than the `available` bytes, the budget's capacity less the
+/// bytes other structures hold pinned, which no eviction can free.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnnRefusal {
+    rows: u64,
+    bytes_per_node: u64,
+    available: u64,
+}
+
+impl AnnRefusal {
+    /// Admit `rows` nodes of `bytes_per_node` into `available` bytes, or the refusal saying
+    /// why they cannot fit.
+    ///
+    /// # Errors
+    /// The nodes need more than `available` bytes.
+    pub const fn check(rows: u64, bytes_per_node: u64, available: u64) -> Result<(), Self> {
+        let refusal = Self {
+            rows,
+            bytes_per_node,
+            available,
+        };
+        if refusal.needed() <= available {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
+    }
+
+    /// The same refused rows against the `available` bytes now; [`Self::fits`]
+    /// then says whether they would be admitted.
+    #[must_use]
+    pub const fn with_available(self, available: u64) -> Self {
+        Self { available, ..self }
+    }
+
+    /// Whether `rows` nodes fit the bytes that were available at the refusal.
+    #[must_use]
+    pub const fn fits(&self, rows: u64) -> bool {
+        rows.saturating_mul(self.bytes_per_node) <= self.available
+    }
+
+    #[must_use]
+    pub const fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn bytes_per_node(&self) -> u64 {
+        self.bytes_per_node
+    }
+
+    /// Bytes the refused rows need.
+    #[must_use]
+    pub const fn needed(&self) -> u64 {
+        self.rows.saturating_mul(self.bytes_per_node)
+    }
+
+    #[must_use]
+    pub const fn available(&self) -> u64 {
+        self.available
     }
 }
 
@@ -550,9 +617,21 @@ impl VectorRegime {
     }
 }
 
+/// What a plan asks of the space's in-memory index for later plans.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexRequest {
+    /// Nothing: the plan probes the index, or no probe would save material time.
+    Unneeded,
+    /// Build the index: a probe would save material time over the scan.
+    Wanted,
+    /// The budget refused the index and the space's rows still cannot fit it, so the lane
+    /// stays exact for that reason.
+    Refused(AnnRefusal),
+}
+
 /// The memory-vector lane's planned access: its path, the rows it plans over, its estimated
-/// cost and deadline share, filter regime, whether the share cut the IVF depth, and whether
-/// the space should build an in-memory index.
+/// cost and deadline share, filter regime, whether the share cut the IVF depth, and what it
+/// asks of the space's in-memory index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VectorAccess {
     path: VectorPath,
@@ -560,7 +639,7 @@ pub struct VectorAccess {
     rows: Option<u64>,
     estimate: Option<Duration>,
     share: Option<Duration>,
-    ann_wanted: bool,
+    index: IndexRequest,
     capped_by_share: bool,
 }
 
@@ -574,7 +653,7 @@ impl VectorAccess {
             rows: None,
             estimate: None,
             share: None,
-            ann_wanted: false,
+            index: IndexRequest::Unneeded,
             capped_by_share: false,
         }
     }
@@ -583,7 +662,9 @@ impl VectorAccess {
     ///
     /// A current read costs the scan and probes of ready indexes. The scan may request an
     /// ANN index if the probe would save more than the space's measured rest spread or the
-    /// scan exceeds its share. Until the spread is measured only the latter qualifies.
+    /// scan exceeds its share. Until the spread is measured only the latter qualifies. An
+    /// index the budget refused is requested again only once the rows fit the bytes the
+    /// refusal found; until then the plan carries the refusal instead of a request.
     ///
     /// A filtered or non-Current read scans when no conjunct is counted. Counted reads
     /// choose the cheapest of a scan, exact scoring over matches, a deepened ANN probe
@@ -645,7 +726,7 @@ impl VectorAccess {
             rows: Some(rows),
             estimate,
             share: Some(share),
-            ann_wanted: false,
+            index: IndexRequest::Unneeded,
             capped_by_share: false,
         }
     }
@@ -681,10 +762,16 @@ impl VectorAccess {
             || costs
                 .rest_spread
                 .is_some_and(|spread| exact.saturating_sub(probe) > spread);
-        let ann_wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
-            && material
-            && probe < exact;
-        Self { ann_wanted, ..scan }
+        let index = match stats.ann {
+            AnnState::Refused(refusal) if !refusal.fits(rows) => IndexRequest::Refused(refusal),
+            AnnState::Absent | AnnState::OverBudget | AnnState::Refused(_)
+                if material && probe < exact =>
+            {
+                IndexRequest::Wanted
+            }
+            _ => IndexRequest::Unneeded,
+        };
+        Self { index, ..scan }
     }
 
     fn plan_filtered(
@@ -801,7 +888,7 @@ impl VectorAccess {
             rows: Some(rows),
             estimate: Some(estimate),
             share: Some(share_of(Some(estimate), stats.costs.rest, stats.time_left)),
-            ann_wanted: false,
+            index: IndexRequest::Unneeded,
             capped_by_share: false,
         }
     }
@@ -835,7 +922,13 @@ impl VectorAccess {
     /// Whether the space should build an index for later plans.
     #[must_use]
     pub const fn ann_wanted(&self) -> bool {
-        self.ann_wanted
+        matches!(self.index, IndexRequest::Wanted)
+    }
+
+    /// What the plan asks of the space's in-memory index.
+    #[must_use]
+    pub const fn index_request(&self) -> IndexRequest {
+        self.index
     }
 
     /// Whether the share cut the IVF probe below its target depth for this read.
@@ -893,7 +986,7 @@ impl IvfProbe {
             }),
             share: Some(share),
             capped_by_share,
-            ann_wanted: false,
+            index: IndexRequest::Unneeded,
         }
     }
 }
@@ -1936,8 +2029,9 @@ mod tests {
         let small = VectorAccess::plan(100, &stats, NonZeroUsize::MIN);
         assert_eq!(small.path(), VectorPath::Exact);
         assert!(!small.ann_wanted());
-        // An index refused for budget is asked for again; the index decides whether bytes freed.
-        let refused = VectorAccess::plan(
+        // An index a build dropped for budget is asked for again; the index decides whether
+        // bytes freed.
+        let dropped = VectorAccess::plan(
             10_000,
             &VectorAccessStats::new(
                 AnnState::OverBudget,
@@ -1947,6 +2041,35 @@ mod tests {
             ),
             NonZeroUsize::MIN,
         );
-        assert!(refused.ann_wanted());
+        assert!(dropped.ann_wanted());
+    }
+
+    #[test]
+    fn an_index_refused_before_its_build_is_not_requested_until_its_rows_fit() {
+        let costs = VectorCosts::new(
+            Some(Duration::from_micros(5)),
+            None,
+            Some(Duration::from_millis(100)),
+        )
+        .with_rest_spread(Duration::from_millis(2));
+        let refusal = AnnRefusal::check(10_000, 100, 500_000).unwrap_err();
+        assert_eq!(refusal.needed(), 1_000_000);
+        let stats = VectorAccessStats::new(
+            AnnState::Refused(refusal),
+            costs,
+            Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+
+        let refused = VectorAccess::plan(10_000, &stats, NonZeroUsize::MIN);
+        assert_eq!(refused.path(), VectorPath::Exact);
+        assert!(!refused.ann_wanted());
+        assert_eq!(refused.index_request(), IndexRequest::Refused(refusal));
+
+        // Half the rows fit the bytes the refusal found, and the scan still costs a
+        // material share: the index is requested again.
+        let shrunk = VectorAccess::plan(5_000, &stats, NonZeroUsize::MIN);
+        assert!(shrunk.ann_wanted());
+        assert_eq!(shrunk.index_request(), IndexRequest::Wanted);
     }
 }

@@ -7,7 +7,7 @@ Persistence and maintenance. Every vector index is derived state. The first part
 | Event | Exact scan | RAM ANN | Disk IVF |
 |---|---|---|---|
 | Generation becomes resident | nothing to load | `Absent` | `Loading` once planned: the first recall that plans it reads the manifest |
-| Scan dearer than a probe, by more than noise or past its share | runs (`exact` or `exact-bounded`) and sets `ann_wanted` | built in background steps when the rows fit the vector budget | built in background steps when they can never fit, or the budget refuses the RAM ANN |
+| Scan dearer than a probe, by more than noise or past its share | runs (`exact` or `exact-bounded`) and sets `ann_wanted` | built in background steps when the rows fit the vector budget; `Refused` before any build when they cannot | built in background steps when they can never fit, or the budget refuses the RAM ANN |
 | Vector record commits | reads it from the committed pointers | admits the vectors | appends codes to the list tails |
 | Forget, supersede, reclaim | the re-read refuses the row | tombstones the node | raises the list's dead count; compaction at `dead_bytes ≥ live_bytes` |
 | Subject erased | the key is gone; rows fail to open | dropped to `Absent` | chunks under the key fail to open; the domain's cached chunks are dropped |

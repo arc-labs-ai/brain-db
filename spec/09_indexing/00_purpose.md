@@ -48,7 +48,7 @@ An index that has not admitted a committed row yet can only miss it.
 | Tier | Structure | Resident | Persisted | Result |
 |---|---|---|---|---|
 | **Exact** | none: scan the generation's vector frames | the slot's warm set | nothing to persist | exact |
-| **RAM ANN** | `MemoryAnn`: `hnsw_rs` graph with full-precision nodes | the whole graph, `VECTOR_DIM × 4 + 2·m × 16` bytes per node (4,608 B at `VECTOR_DIM` 1024, `m` 16) | no; `Absent` after a restart, rebuilt on demand | approximate candidates, exact re-scores |
+| **RAM ANN** | `MemoryAnn`: `hnsw_rs` graph whose nodes hold 1-bit RaBitQ codes | the whole graph, `ann_bytes_per_node` = code record + `2·m × 16` bytes per node (648 B at `VECTOR_DIM` 1024, `m` 16) | no; `Absent` after a restart, rebuilt on demand | approximate candidates, exact re-scores |
 | **Disk IVF** | `DiskIvf`: resident centroids and list directory over sealed 1-bit RaBitQ code chunks | about 2 B per memory, plus cached chunks and tails | yes; manifest and chunk segments beside the space's lexical indexes | approximate candidates, exact rerank from the frames |
 
 Rules ([`06_persistence.md §2`](06_persistence.md)):
@@ -57,7 +57,9 @@ Rules ([`06_persistence.md §2`](06_persistence.md)):
   for one (`ann_wanted`) only when a scan's estimate is dearer than a probe's
   by more than recall-to-recall noise, or does not fit its share.
 - **RAM ANN** when the generation's rows × node bytes fit what the shard's
-  budget has not reserved for other generations.
+  budget has not reserved for other generations. Rows × node bytes above the
+  budget's capacity less its pinned bytes are `Refused` before any build work,
+  and the plan's EXPLAIN carries the refusal.
 - **Disk IVF** when they can never fit the budget, or the budget refuses the
   RAM ANN (`OverBudget`).
 - **Back to RAM ANN** only at half the budget; the factor of two bounds
@@ -143,7 +145,9 @@ Every resident reservation is RAII and released when its structure drops.
 A RAM ANN refused by the budget first evicts finished indexes last probed
 before it began, least recently probed first; when nothing colder remains it
 moves to `OverBudget`, which is retryable once other indexes release bytes.
-The budget is never exceeded.
+An index whose rows × node bytes exceed the budget's capacity less its pinned
+bytes is refused before its build (`Refused`) and wanted again once its rows
+fit. The budget is never exceeded.
 
 ## 7. The shard-level HNSW corpora
 

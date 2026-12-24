@@ -394,6 +394,12 @@ impl RabitqCode {
     pub fn code_norm(&self) -> f32 {
         self.factors.code_norm()
     }
+
+    /// Half-width of the code's confidence interval on the inner product of its unit residual
+    /// with an exact unit query: RaBitQ Thm 3.2 at [`BOUND_EPSILON0`].
+    pub fn inner_product_half_width(&self) -> f64 {
+        self.factors.bound_width()
+    }
 }
 
 /// Codes vectors against rotated centroids under one rotation and width.

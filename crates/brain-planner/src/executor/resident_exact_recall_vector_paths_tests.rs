@@ -31,10 +31,11 @@ use crate::executor::resident_space_vectors::fixture::{
     axis, id, keys, random, space, toward, Generation, Memory, MODEL, NAMESPACE,
 };
 use crate::executor::{
-    with_vector_snapshot, AnnBuildStep, AnnGraph, ExactRecallOutput, MatchFacet, MemoryAnn,
-    PlannedSpaceRecall, PreparedVectorLane, ProbeCandidates, ProbeOutcome, QueryDeadline,
-    QueryExecutionError, RecallSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
-    ResidentSpaceVectors, VectorAccessCosts, VectorBudget,
+    ann_bytes_per_node, with_vector_snapshot, AnnBuildStart, AnnBuildStep, AnnGraph,
+    ExactRecallOutput, MatchFacet, MemoryAnn, PlannedSpaceRecall, PreparedVectorLane,
+    ProbeCandidates, ProbeOutcome, QueryDeadline, QueryExecutionError, RecallSnapshot,
+    ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors, VectorAccessCosts,
+    VectorBudget,
 };
 use crate::query::{
     AccessStrategy, AdmittedRows, AnnState, AnnTopK, BoundQuery, Estimate, ExactRecallPlan,
@@ -44,19 +45,23 @@ use crate::query::{
     EXACT_RECALL_BUDGET,
 };
 
-/// The narrowest accepted graph, so debug builds insert quickly.
+/// The shipped neighbour count with the narrowest accepted construction beam, so debug builds
+/// insert quickly and a graph over codes keeps every node of a crowded cluster reachable.
 fn narrow() -> IndexParams {
     IndexParams {
-        m: 4,
         ef_construction: 50,
         ..IndexParams::default()
     }
 }
 
-/// Builds `ann` over `g` until it leaves `Building`, under a budget no test space fills.
-fn build(g: &Generation, ann: &MemoryAnn) {
-    ann.want();
-    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
+/// Builds `ann` over `g`'s `rows` rows until it leaves `Building`, under a budget no test
+/// space fills.
+fn build(g: &Generation, ann: &MemoryAnn, rows: u64) {
+    ann.want(rows);
+    assert_eq!(
+        ann.begin_build(&VectorBudget::new(u64::MAX)),
+        AnnBuildStart::Started
+    );
     loop {
         match g.snapshot(|s| ann.build_step(s)).unwrap() {
             AnnBuildStep::Building { .. } => {}
@@ -71,7 +76,7 @@ fn indexed(memories: &[Memory]) -> (Generation, MemoryAnn) {
     let g = Generation::new(1);
     g.add(memories);
     let ann = MemoryAnn::new(g.identity, narrow()).unwrap();
-    build(&g, &ann);
+    build(&g, &ann, memories.len() as u64);
     (g, ann)
 }
 
@@ -85,7 +90,7 @@ fn stats(ann: AnnState, exact_row: Option<Duration>, time_left: Duration) -> Vec
 }
 
 /// Plans a lane over `g`'s rows whose measured probe is cheaper than the exact scan, so a
-/// ready index is probed.
+/// ready index is probed, under a deadline that does not bind, so the lane answers in full.
 fn ann_plan(rows: u64, ann: &MemoryAnn, limit: NonZeroUsize) -> VectorAccess {
     let access = VectorAccess::plan(
         rows,
@@ -96,7 +101,7 @@ fn ann_plan(rows: u64, ann: &MemoryAnn, limit: NonZeroUsize) -> VectorAccess {
                 Some(Duration::from_millis(1)),
                 None,
             ),
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             NonZeroUsize::new(narrow().ef_search).unwrap(),
         ),
         limit,
@@ -242,8 +247,11 @@ fn an_index_path_executes_only_over_the_index_it_was_planned_on() {
     let read = records.try_read(identity).unwrap();
     let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
     let ann = vectors.memory_ann();
-    ann.want();
-    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
+    ann.want(memories.len() as u64);
+    assert_eq!(
+        ann.begin_build(&VectorBudget::new(u64::MAX)),
+        AnnBuildStart::Started
+    );
     loop {
         match with_vector_snapshot(&read, &keys(), |snapshot| ann.build_step(snapshot)).unwrap() {
             AnnBuildStep::Building { .. } => {}
@@ -718,8 +726,11 @@ fn a_deepened_beam_probes_with_the_widened_ef() {
     let read = records.try_read(identity).unwrap();
     let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
     let ann = vectors.memory_ann();
-    ann.want();
-    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
+    ann.want(memories.len() as u64);
+    assert_eq!(
+        ann.begin_build(&VectorBudget::new(u64::MAX)),
+        AnnBuildStart::Started
+    );
     loop {
         match with_vector_snapshot(&read, &keys(), |snapshot| ann.build_step(snapshot)).unwrap() {
             AnnBuildStep::Building { .. } => {}
@@ -765,9 +776,12 @@ fn a_deepened_beam_probes_with_the_widened_ef() {
     });
     let outcome = output.vector_outcome().unwrap();
     assert!(outcome.complete());
-    assert_eq!(outcome.rows_visited(), ef.get() as u64);
-    assert!(outcome.rows_visited() > base.vector_outcome().unwrap().rows_visited());
     let pin = ann.pin();
+    let depth = |ef| pin.graph().unwrap().probe(&query, ef).len() as u64;
+    // Every candidate the probe returns for the widened beam is visited.
+    assert_eq!(outcome.rows_visited(), depth(ef));
+    assert_eq!(base.vector_outcome().unwrap().rows_visited(), depth(beam));
+    assert!(outcome.rows_visited() > base.vector_outcome().unwrap().rows_visited());
     let expected: Vec<_> = pin
         .graph()
         .unwrap()
@@ -1521,6 +1535,58 @@ fn exact_and_ann_agree_on_the_top_hit_for_separated_vectors() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A budget that holds every row's one-bit code but not a quarter of its `f32` vectors: the index is built, the plan probes it, and the lane's ranking over the probe's
+/// candidates, each re-scored exactly, is the exact scan's. The space holds more rows than
+/// the widest probe window, so a probe never visits them all.
+#[test]
+fn an_index_that_fits_the_budget_only_as_codes_serves_ann_recall_with_the_exact_ranking() {
+    let rows = narrow().ef_search_max as u64 + 100;
+    let memories: Vec<_> = (1..=rows)
+        .map(|slot| Memory::new(slot, random(slot)))
+        .collect();
+    let g = Generation::new(1);
+    g.add(&memories);
+    let ann = MemoryAnn::new(g.identity, narrow()).unwrap();
+    let budget = VectorBudget::new(rows * ann_bytes_per_node(narrow()));
+    assert!(budget.capacity() < rows * (VECTOR_DIM * std::mem::size_of::<f32>()) as u64 / 4);
+    ann.want(rows);
+    assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
+    while let AnnBuildStep::Building { .. } = g.snapshot(|s| ann.build_step(s)).unwrap() {}
+    assert_eq!(ann.pin().state().live_nodes(), rows);
+
+    let limit = NonZeroUsize::new(10).unwrap();
+    let pin = ann.pin();
+    for seed in [3, 29, 101, 977] {
+        let query = toward(1, 2, 0.5);
+        let query = if seed == 3 {
+            query
+        } else {
+            random(seed + rows)
+        };
+        let probe = ann_plan(rows, &ann, limit);
+        let (approximate, _) = carry_out(
+            &g,
+            probe,
+            pin.graph().map(Arc::as_ref),
+            &query,
+            Duration::ZERO,
+        );
+        let (exact, _) = carry_out(&g, VectorAccess::unplanned(), None, &query, Duration::ZERO);
+        assert_eq!(approximate.outcome.path(), probe.path());
+        assert!(approximate.outcome.rows_visited() < rows);
+        let top = |run: &VectorPathRun| {
+            let mut ranked = run.candidates.clone();
+            ranked.sort_unstable_by(super::lane_order);
+            ranked.truncate(limit.get());
+            ranked
+                .into_iter()
+                .map(|item| (item.id, item.score))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(top(&approximate), top(&exact), "seed {seed}");
+    }
 }
 
 #[test]

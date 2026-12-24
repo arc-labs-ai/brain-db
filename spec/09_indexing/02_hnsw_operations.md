@@ -4,11 +4,11 @@ Insertion, search, and deletion. The first part specifies them on the RAM ANN of
 
 ## The RAM ANN of an exact space
 
-`MemoryAnn` (`brain-planner` `executor/resident_space_vectors/memory_ann.rs`) holds one `hnsw_rs` graph per resident generation, with the memory parameters of [`01_hnsw_basics.md §15`](01_hnsw_basics.md). Its states are `Absent → Wanted → Building → Ready`, plus `OverBudget`; `Wanted` reads as `Building` to the planner.
+`MemoryAnn` (`brain-planner` `executor/resident_space_vectors/memory_ann.rs`) holds one `CompactHnsw` graph of 1-bit codes per resident generation, with the memory parameters of [`01_hnsw_basics.md §15`](01_hnsw_basics.md). Its states are `Absent → Wanted → Building → Ready`, plus `OverBudget` and `Refused`; `Wanted` reads as `Building` to the planner.
 
 ### R1. Build
 
-A plan that wants an index (`ann_wanted`) moves it from `Absent` to `Wanted`. After the recall, one builder per generation moves it to `Building` and runs as a background job: each step reads the next `WARM_ROWS_PER_STEP` rows after its cursor over `MEMORIES_TABLE` from one vector snapshot and inserts the active rows that have a usable vector. Inserts take the graph's write lock outside the slot lock, so the generation's frame reader stays free for recalls while the graph grows. The last step leaves the index `Ready`. One INFO line per build reports `nodes`, `build_ms` and the outcome.
+A plan that wants an index (`ann_wanted`) moves it from `Absent` to `Wanted` with the rows it planned over. After the recall, one builder per generation admits it: when rows × `ann_bytes_per_node` exceed the budget's capacity less its pinned bytes, the index moves to `Refused` before any build work, holds no byte and logs one INFO line with the rows, needed and available bytes. While refused, the planner does not want it and its EXPLAIN line ends `index=refused(rows=… bytes_per_node=… needed_bytes=… available_bytes=…)`; once the rows fit the bytes available now (fewer rows, or pinned bytes released), the plan wants it again and the next admission builds it. An admitted index moves to `Building` and runs as a background job: each step reads the next `WARM_ROWS_PER_STEP` rows after its cursor over `MEMORIES_TABLE` from one vector snapshot and inserts the active rows that have a usable vector. Inserts take the graph's write lock outside the slot lock, so the generation's frame reader stays free for recalls while the graph grows. The last step leaves the index `Ready`. One INFO line per build reports `nodes`, `build_ms` and the outcome.
 
 ### R2. Insert
 
@@ -18,7 +18,7 @@ Every node reserves `ann_bytes_per_node` of the shard's vector budget ([`00_purp
 
 ### R3. Probe
 
-A probe returns the ids of up to `ef` nodes nearest the query, nearest first; tombstoned nodes are never returned. The plan sets `ef = ⌈max(limit, ef_search) × nodes ÷ live⌉`, clamped to the node count, so tombstones are paid for by a wider beam; a beam wider than `ef_search_max` is never planned, and the exact scan runs instead.
+A probe returns candidates for the `ef` nodes nearest the query, nearest estimate first; tombstoned nodes are never returned. It returns every node whose estimated distance is within `2·W` of the `ef`-th smallest estimate, `W` the widest RaBitQ half-width among the graph's codes (Thm 3.2 at ε₀ = 1.9). When every top-`ef` node's estimate lies within its interval, each is returned, so the expected share the rule loses is at most the interval's two-sided tail (about 5.7%) plus what the graph search misses. The search window doubles from `ef` until its farthest estimate passes that threshold, up to `max(ef, ef_search_max)` nodes. The plan sets `ef = ⌈max(limit, ef_search) × nodes ÷ live⌉`, clamped to the node count, so tombstones are paid for by a wider beam; a beam wider than `ef_search_max` is never planned, and the exact scan runs instead.
 
 **The probe never vouches for a row.** Each returned id is re-read from the query's `MEMORIES_TABLE` snapshot (liveness, `admits_row`, model fingerprint, the caller's predicate) and scored from its sealed vector with its subject's key, through the same row routine the exact scan uses. A forgotten, tombstoned, erased or not-yet-visible memory never surfaces. A read with a row predicate, or for a memory state other than current, never probes.
 

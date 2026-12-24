@@ -2,7 +2,7 @@
 //! only when a plan asked for it, at most once per generation, charged to the
 //! shard's index budget, and counted in the shard's footprint once built.
 
-use brain_planner::executor::{ann_bytes_per_node, ResidentSpaceVectors};
+use brain_planner::executor::{ann_bytes_per_node, AnnBuildStart, ResidentSpaceVectors};
 use brain_planner::query::AnnState;
 
 use super::derivation::encode;
@@ -73,10 +73,11 @@ fn a_wanted_index_is_built_once_in_the_background_over_every_active_vector() {
             "an index no plan asked for is never built"
         );
 
-        ann.want();
+        ann.want(3);
         owner.start_memory_ann_build(key, &vectors);
-        assert!(
-            !ann.begin_build(&owner.vector_budget),
+        assert_eq!(
+            ann.begin_build(&owner.vector_budget),
+            AnnBuildStart::NotWanted,
             "the started build is the generation's only one"
         );
         assert_eq!(
@@ -97,24 +98,21 @@ fn a_wanted_index_is_built_once_in_the_background_over_every_active_vector() {
 }
 
 #[test]
-fn an_index_past_the_shard_budget_is_dropped_and_releases_its_bytes() {
+fn an_index_past_the_shard_budget_is_refused_before_its_build_and_holds_no_bytes() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let one_node = ann_bytes_per_node(brain_index::IndexParams::default());
         let (owner, drain) = owner_with_vector_budget(&fixture, one_node);
         let (key, vectors) = three_memories(&fixture, &owner, &drain).await;
 
-        vectors.memory_ann().want();
+        vectors.memory_ann().want(3);
         owner.start_memory_ann_build(key, &vectors);
-        assert_eq!(settled(&vectors).await, AnnState::OverBudget);
-        // The build step that was refused holds the dropped graph until it
-        // returns.
-        for _ in 0..1000 {
-            if owner.vector_budget.reserved() == 0 {
-                break;
-            }
-            glommio::timer::sleep(Duration::from_millis(1)).await;
-        }
+        let AnnState::Refused(refusal) = vectors.memory_ann().pin().state() else {
+            panic!("three nodes cannot fit a one-node budget");
+        };
+        assert_eq!(refusal.rows(), 3);
+        assert_eq!(refusal.needed(), 3 * one_node);
+        assert_eq!(refusal.available(), one_node);
         assert_eq!(owner.vector_budget.reserved(), 0);
         assert_eq!(owner.registry_sample().footprint().bytes()[4].1, 0);
         drop(vectors);

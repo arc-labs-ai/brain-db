@@ -6,7 +6,7 @@ use super::logical::LogicalPlan;
 use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
-use super::vector_access::{VectorAccess, VectorPath, VectorRegime};
+use super::vector_access::{IndexRequest, VectorAccess, VectorPath, VectorRegime};
 
 impl LogicalPlan {
     /// Render the scoped operator tree using only plan metadata.
@@ -229,7 +229,8 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
     }
 }
 
-/// The planned path and probe depth, rows it plans over, estimated cost and deadline share.
+/// The planned path and probe depth, rows it plans over, estimated cost and deadline share,
+/// filter regime, and the budget's refusal of an in-memory index when that keeps it exact.
 fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Result {
     let path = access.path();
     write!(output, "Access strategy=Vector path={}", path.name())?;
@@ -263,6 +264,17 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
         VectorRegime::Unfiltered
         | VectorRegime::ScanFiltered
         | VectorRegime::Deepened { extra_round: false } => Ok(()),
+    }?;
+    match access.index_request() {
+        IndexRequest::Refused(refusal) => write!(
+            output,
+            " index=refused(rows={} bytes_per_node={} needed_bytes={} available_bytes={})",
+            refusal.rows(),
+            refusal.bytes_per_node(),
+            refusal.needed(),
+            refusal.available()
+        ),
+        IndexRequest::Unneeded | IndexRequest::Wanted => Ok(()),
     }
 }
 

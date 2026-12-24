@@ -3443,10 +3443,12 @@ impl ResidentSpaceUse {
                     let mut semantic_relevance = SemanticRelevance::default();
                     let limit = pipeline.limit.get();
                     if let Some(lane) = &pipeline.semantic {
-                        if lane.access.ann_wanted() {
-                            if let Some(access) = &inputs.memory_access {
-                                access.vectors.memory_ann().want();
-                            }
+                        if let (true, Some(rows), Some(access)) = (
+                            lane.access.ann_wanted(),
+                            lane.access.rows(),
+                            &inputs.memory_access,
+                        ) {
+                            access.vectors.memory_ann().want(rows);
                         }
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);

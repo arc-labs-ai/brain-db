@@ -9,8 +9,9 @@
 use brain_index::IndexParams;
 use brain_planner::executor::ann_bytes_per_node;
 
-/// Model 2 charges the resident memory index's node size per vector.
-pub const COST_MODEL: u16 = 2;
+/// Model 3 charges the resident memory index's node size per vector, a node
+/// holding its vector's one-bit code and neighbour list.
+pub const COST_MODEL: u16 = 3;
 
 /// Charge for one resident vector at the per-space memory index's node size.
 #[must_use]

@@ -71,8 +71,8 @@ pub use resident_space_records::{
     WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
-    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBuildStep, AnnGraph,
-    AnnStepRead, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange,
+    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBuildStart, AnnBuildStep,
+    AnnGraph, AnnStepRead, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange,
     MemoryRevision, PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
     ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
     StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementVisibility,

@@ -1,7 +1,8 @@
 //! The background build of a resident generation's memory ANN index.
 //!
 //! A recall whose plan asked for the index starts at most one build per
-//! generation (`MemoryAnn::begin_build` admits one caller). The build reads
+//! generation (`MemoryAnn::begin_build` admits one caller, and refuses an index
+//! whose rows cannot fit the shard's budget before any build work). The build reads
 //! the generation's memory rows in steps, each step on the blocking pool
 //! under its own reader and vector snapshot, so the shard executor only
 //! awaits it. Between steps the build holds no reader: the space may be
@@ -12,7 +13,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_planner::executor::{
-    with_vector_snapshot, AnnBuildStep, AnnStepRead, ResidentSpaceVectors, SpaceVectorsError,
+    with_vector_snapshot, AnnBuildStart, AnnBuildStep, AnnStepRead, ResidentSpaceVectors,
+    SpaceVectorsError,
 };
 use tracing::Instrument;
 
@@ -90,20 +92,36 @@ impl BuildSummary {
 
 impl SpaceOperations {
     /// Start the memory ANN build of `vectors`' generation in the background
-    /// when its index was asked for and no build of it runs yet.
+    /// when its index was asked for, fits the shard's budget, and no build of
+    /// it runs yet. A refused index changes how the generation's recalls run,
+    /// so its refusal is logged once, when it is decided.
     pub fn start_memory_ann_build(
         self: &Arc<Self>,
         key: SlotKey,
         vectors: &Arc<ResidentSpaceVectors>,
     ) {
-        if !vectors.memory_ann().begin_build(&self.vector_budget) {
-            return;
-        }
         let span = tracing::debug_span!(
             "space.memory_ann_build",
             namespace_id = key.namespace().raw(),
             space_id = %key.space().0,
         );
+        match vectors.memory_ann().begin_build(&self.vector_budget) {
+            AnnBuildStart::Started => {}
+            AnnBuildStart::Refused(refusal) => {
+                span.in_scope(|| {
+                    tracing::info!(
+                        outcome = "refused",
+                        rows = refusal.rows(),
+                        bytes_per_node = refusal.bytes_per_node(),
+                        needed_bytes = refusal.needed(),
+                        available_bytes = refusal.available(),
+                        "memory ann index refused"
+                    );
+                });
+                return;
+            }
+            AnnBuildStart::NotWanted => return,
+        }
         glommio::spawn_local(
             build_memory_ann(Arc::downgrade(self), key, Arc::downgrade(vectors)).instrument(span),
         )

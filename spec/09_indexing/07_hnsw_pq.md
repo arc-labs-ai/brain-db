@@ -44,7 +44,7 @@ never swaps a path at execution.
 | Disk: `MEMORY_IVF_LIST` entry | 20 (+ B-tree overhead) | ~40 MB |
 | RAM: centroids + directory | ~2 | ~2 MB |
 | RAM: cached chunks | bounded by `VectorBudget`, not per memory | |
-| RAM ANN node (for comparison) | 4,608 | 4.6 GB |
+| RAM ANN node (for comparison) | 648 | 648 MB |
 
 ## 3. Codes
 

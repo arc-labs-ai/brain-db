@@ -27,6 +27,7 @@
 #![deny(unsafe_code)]
 
 pub mod adjacency;
+pub mod compact_hnsw;
 pub mod entity_hnsw;
 pub mod flat;
 pub mod graph_frontier;
@@ -49,6 +50,7 @@ pub mod statement_question_hnsw;
 pub mod tantivy_shard;
 pub mod tombstones;
 
+pub use compact_hnsw::{CompactHnsw, CompactHnswError};
 pub use entity_hnsw::{
     EntityHnswError, EntityHnswIndex, EntityHnswParams, EntityVectorIndex,
     RebuildReport as EntityRebuildReport,

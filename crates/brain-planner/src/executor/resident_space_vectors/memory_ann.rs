@@ -2,22 +2,29 @@
 //! resident space generation.
 //!
 //! The index exists on demand: a plan that wants it moves it from `Absent` to
-//! `Wanted`, one builder moves it to `Building` and inserts the generation's
-//! active vectors in steps of [`WARM_ROWS_PER_STEP`] rows, and the last step
-//! leaves it `Ready`. Committed writes admit their vectors into a building or
-//! ready index; retired memories are tombstoned and a probe never returns a
+//! `Wanted` with the space's row count, one builder admits it against the
+//! shard's budget and moves it to `Building`, inserting the generation's active
+//! vectors in steps of [`WARM_ROWS_PER_STEP`] rows, and the last step leaves it
+//! `Ready`. Committed writes admit their vectors into a building or ready
+//! index; retired memories are tombstoned and a probe never returns a
 //! tombstoned node. An invalidation (a restore or a subject erase) drops the
 //! index, so no plaintext of an erased subject stays resident.
 //!
-//! Every node reserves [`ann_bytes_per_node`] bytes of the shard's
-//! [`VectorBudget`]. A step that runs out of room requests eviction once for
-//! its remaining nodes. Finished indexes last probed before the index began
-//! can be evicted in cache priority order and read as `Absent` afterwards.
-//! If the step cannot finish, the index moves to `OverBudget` and is dropped.
-//! A later want rebuilds it once other indexes release bytes. A dropped graph releases every
-//! byte it reserved. Plaintext
-//! vectors live only in memory and are never persisted; after a restart the
-//! generation starts `Absent`.
+//! The graph keeps each node's one-bit RaBitQ code, not its vector
+//! ([`CompactHnsw`]), and every node reserves [`ann_bytes_per_node`] bytes of
+//! the shard's [`VectorBudget`]. Before any build work, rows × bytes per node
+//! is compared with the bytes the budget can ever give the index, its capacity
+//! less what other structures hold pinned: an index that cannot fit is
+//! `Refused` with that reason and builds nothing. A later want admits it once
+//! its rows fit the bytes then available.
+//!
+//! A step that runs out of room requests eviction once for its remaining
+//! nodes. Finished indexes last probed before the index began can be evicted
+//! in cache priority order and read as `Absent` afterwards. If the step cannot
+//! finish, the index moves to `OverBudget` and is dropped. A later want
+//! rebuilds it once other indexes release bytes. A dropped graph releases every
+//! byte it reserved. Plaintext vectors live only in memory and are never
+//! persisted; after a restart the generation starts `Absent`.
 //!
 //! The index can only miss a memory, never vouch for one: callers re-read and
 //! re-score every probed id from their own snapshot.
@@ -29,7 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, VECTOR_DIM};
-use brain_index::{HnswError, HnswIndex, IndexParams, IndexParamsError};
+use brain_index::{CompactHnsw, CompactHnswError, IndexParams, IndexParamsError};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_storage::SpaceIdentity;
 use parking_lot::{Mutex, RwLock};
@@ -37,23 +44,15 @@ use redb::ReadableTable;
 
 use super::{SpaceVectorSnapshot, SpaceVectorsError, WARM_ROWS_PER_STEP};
 use crate::executor::vector_cache::{GraphEviction, Reservation, VectorBudget};
-use crate::query::AnnState;
+use crate::query::{AnnRefusal, AnnState};
 
-/// Bytes one index node keeps resident: its full-precision vector
-/// (`VECTOR_DIM` `f32` lanes) plus its layer-0 neighbour list of `2·m`
-/// entries, each an id, a distance and the pointer that holds them, rounded
-/// to 16 bytes. Upper layers hold a geometrically shrinking share of nodes
-/// and are covered by that rounding.
+/// Bytes one index node keeps resident: its one-bit code record and its layer-0
+/// neighbour list ([`brain_index::compact_hnsw::bytes_per_node`]), 648 bytes at
+/// `VECTOR_DIM` 1024 and `m` 16.
 #[must_use]
 pub fn ann_bytes_per_node(params: IndexParams) -> u64 {
-    let vector = (VECTOR_DIM * std::mem::size_of::<f32>()) as u64;
-    let neighbours = 2 * params.m as u64 * NEIGHBOUR_ENTRY_BYTES;
-    vector + neighbours
+    brain_index::compact_hnsw::bytes_per_node(params)
 }
-
-/// One layer-0 neighbour entry: a 4-byte internal id, a 4-byte distance and
-/// an 8-byte pointer to the shared neighbour record.
-const NEIGHBOUR_ENTRY_BYTES: u64 = 16;
 
 /// Bytes one withheld id costs: a B-tree node keeps at least half its key
 /// slots filled, so each key costs at most twice its size.
@@ -64,7 +63,7 @@ const WITHHELD_ID_BYTES: u64 = 2 * std::mem::size_of::<MemoryId>() as u64;
 struct OverBudget;
 
 struct GraphState {
-    index: HnswIndex,
+    index: CompactHnsw,
     /// While the index builds: ids retired before the build inserted them,
     /// which no build step may insert. `None` once the build finished.
     withheld: Option<BTreeSet<MemoryId>>,
@@ -78,8 +77,8 @@ impl GraphState {
     }
 }
 
-/// One HNSW graph over a generation's memory vectors and the budget bytes its
-/// nodes hold.
+/// One HNSW graph over the codes of a generation's memory vectors and the
+/// budget bytes its nodes hold.
 pub struct AnnGraph {
     state: RwLock<Option<GraphState>>,
     pin_gate: Mutex<()>,
@@ -96,8 +95,12 @@ pub struct AnnGraph {
 }
 
 impl AnnGraph {
-    fn new(params: IndexParams, budget: &Arc<VectorBudget>) -> Result<Self, HnswError> {
-        let index = HnswIndex::new(params)?;
+    fn new(
+        params: IndexParams,
+        seed: u64,
+        budget: &Arc<VectorBudget>,
+    ) -> Result<Self, CompactHnswError> {
+        let index = CompactHnsw::new(params, seed)?;
         let reservation = Reservation::new(budget);
         let created = reservation.now();
         Ok(Self {
@@ -126,7 +129,8 @@ impl AnnGraph {
         (!graph.evicted()).then(|| Arc::clone(graph))
     }
 
-    /// The ids of up to `ef` nodes nearest to `query`, nearest first;
+    /// The candidates for the `ef` nodes nearest to `query`, nearest estimate
+    /// first, under the graph's rescore-depth rule ([`CompactHnsw::probe`]);
     /// tombstoned nodes are never returned.
     pub fn probe(&self, query: &[f32; VECTOR_DIM], ef: NonZeroUsize) -> Vec<MemoryId> {
         let now = self.reservation.now();
@@ -136,12 +140,7 @@ impl AnnGraph {
         let Some(state) = state.as_ref() else {
             return Vec::new();
         };
-        state
-            .index
-            .search(query, ef.get(), Some(ef.get()), |_| true)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect()
+        state.index.probe(query, ef)
     }
 
     /// Vectors inserted, tombstoned or not.
@@ -192,8 +191,9 @@ impl AnnGraph {
                 }
             }
             if state.index.insert(id, vector).is_err() {
-                // Only an exhausted internal id space refuses a new id: the
-                // graph cannot grow further.
+                // A scorable vector always has a code, so only an exhausted
+                // internal id space refuses a new id: the graph cannot grow
+                // further.
                 self.reservation.shrink(self.bytes_per_node);
                 return Err(OverBudget);
             }
@@ -277,7 +277,7 @@ impl AnnGraph {
 }
 
 impl GraphEviction for AnnGraph {
-    fn evict(graph: &Arc<Self>, before: Option<u64>) -> Option<HnswIndex> {
+    fn evict(graph: &Arc<Self>, before: Option<u64>) -> Option<CompactHnsw> {
         let _gate = graph.pin_gate.try_lock()?;
         // Only the slot and this attempt may hold an unpinned graph.
         if Arc::strong_count(graph) > 2
@@ -362,9 +362,30 @@ pub enum AnnBuildStep {
     Idle,
 }
 
+/// What asking to start a build found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnBuildStart {
+    /// The caller runs the build.
+    Started,
+    /// The budget can never hold the index's rows; nothing was built.
+    Refused(AnnRefusal),
+    /// No build is wanted, or another caller already started it.
+    NotWanted,
+}
+
+/// The rotation of a generation's codes: drawn from its incarnation id, so two
+/// generations never share one. Every seed gives a uniformly random rotation.
+fn rotation_seed(identity: SpaceIdentity) -> u64 {
+    let (high, low) = identity.generation().as_u64_pair();
+    high ^ low
+}
+
 enum Slot {
     Absent,
-    Wanted,
+    /// A plan asked for the index over `rows` rows; the builder admits it.
+    Wanted {
+        rows: u64,
+    },
     Building {
         graph: Arc<AnnGraph>,
         after: Option<MemoryId>,
@@ -375,6 +396,12 @@ enum Slot {
     OverBudget {
         budget: Arc<VectorBudget>,
         others: u64,
+    },
+    /// The budget refused the index before its build: its rows cannot fit the
+    /// bytes `budget` can give it. It is wanted again once they fit.
+    Refused {
+        budget: Arc<VectorBudget>,
+        refusal: AnnRefusal,
     },
 }
 
@@ -389,7 +416,9 @@ impl Slot {
     fn graph(&self) -> Option<&Arc<AnnGraph>> {
         match self {
             Self::Building { graph, .. } | Self::Ready(graph) => Some(graph),
-            Self::Absent | Self::Wanted | Self::OverBudget { .. } => None,
+            Self::Absent | Self::Wanted { .. } | Self::OverBudget { .. } | Self::Refused { .. } => {
+                None
+            }
         }
     }
 
@@ -434,7 +463,7 @@ impl MemoryAnn {
                 state: AnnState::Absent,
                 graph: None,
             },
-            Slot::Wanted | Slot::Building { .. } => PinnedAnn {
+            Slot::Wanted { .. } | Slot::Building { .. } => PinnedAnn {
                 state: AnnState::Building,
                 graph: None,
             },
@@ -459,38 +488,60 @@ impl MemoryAnn {
                 state: AnnState::OverBudget,
                 graph: None,
             },
+            Slot::Refused { budget, refusal } => PinnedAnn {
+                state: AnnState::Refused(refusal.with_available(budget.unpinned())),
+                graph: None,
+            },
         }
     }
 
-    /// Ask for a build: an absent index moves, and so does one refused for budget once the
-    /// other indexes hold fewer bytes than when it was refused.
-    pub fn want(&self) {
+    /// Ask for a build over the space's `rows` rows: an absent or evicted index
+    /// moves, one dropped by its build once the other indexes hold fewer bytes
+    /// than when it was dropped, and one refused before its build once `rows`
+    /// fit the bytes its budget can give it now.
+    pub fn want(&self, rows: u64) {
         let mut slot = self.slot.lock();
         let retry = match &*slot {
-            Slot::Absent => true,
+            Slot::Absent | Slot::Wanted { .. } => true,
             Slot::Ready(graph) => graph.evicted(),
             Slot::OverBudget { budget, others } => budget.reserved() < *others,
-            Slot::Wanted | Slot::Building { .. } => false,
+            Slot::Refused { budget, .. } => {
+                AnnRefusal::check(rows, self.bytes_per_node(), budget.unpinned()).is_ok()
+            }
+            Slot::Building { .. } => false,
         };
         if retry {
-            *slot = Slot::Wanted;
+            *slot = Slot::Wanted { rows };
         }
     }
 
-    /// Start the wanted build, charging `budget`; `true` for exactly one
-    /// caller per wanted build.
-    pub fn begin_build(&self, budget: &Arc<VectorBudget>) -> bool {
+    /// Admit the wanted build against `budget` and start it, charging the
+    /// budget per node. Exactly one caller per wanted build gets
+    /// [`AnnBuildStart::Started`]; rows that cannot fit the bytes the budget can
+    /// give the index are refused here, before any build work.
+    pub fn begin_build(&self, budget: &Arc<VectorBudget>) -> AnnBuildStart {
         let mut slot = self.slot.lock();
-        if !matches!(*slot, Slot::Wanted) {
-            return false;
+        let Slot::Wanted { rows } = *slot else {
+            return AnnBuildStart::NotWanted;
+        };
+        if let Err(refusal) = AnnRefusal::check(rows, self.bytes_per_node(), budget.unpinned()) {
+            *slot = Slot::Refused {
+                budget: Arc::clone(budget),
+                refusal,
+            };
+            return AnnBuildStart::Refused(refusal);
         }
         let graph = Arc::new(
-            AnnGraph::new(self.params, budget)
+            AnnGraph::new(self.params, rotation_seed(self.identity), budget)
                 .expect("parameters were validated when the index was created"),
         );
         graph.reservation.register_graph(&graph, graph.created);
         *slot = Slot::Building { graph, after: None };
-        true
+        AnnBuildStart::Started
+    }
+
+    fn bytes_per_node(&self) -> u64 {
+        ann_bytes_per_node(self.params)
     }
 
     /// [`Self::read_step`] then [`Self::absorb`] in one call.
@@ -522,7 +573,9 @@ impl MemoryAnn {
             Slot::Building { graph, after } => (Arc::clone(graph), *after),
             Slot::Ready(_) => return Ok(AnnStepRead::Finished(AnnBuildStep::Ready)),
             Slot::OverBudget { .. } => return Ok(AnnStepRead::Finished(AnnBuildStep::OverBudget)),
-            Slot::Absent | Slot::Wanted => return Ok(AnnStepRead::Finished(AnnBuildStep::Idle)),
+            Slot::Absent | Slot::Wanted { .. } | Slot::Refused { .. } => {
+                return Ok(AnnStepRead::Finished(AnnBuildStep::Idle))
+            }
         };
         let table = snapshot.txn.open_table(MEMORIES_TABLE)?;
         let lower = from.map_or(std::ops::Bound::Unbounded, |id| {
@@ -655,8 +708,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::super::fixture::*;
-    use super::super::ResidentSpaceVectors;
+    use super::super::{ResidentSpaceVectors, ViewBudget};
     use super::*;
+    use crate::query::{IndexRequest, VectorAccess, VectorAccessStats, VectorCosts};
 
     /// The narrowest accepted graph, so debug builds insert quickly.
     fn narrow() -> IndexParams {
@@ -692,9 +746,10 @@ mod tests {
         }
     }
 
-    fn start(ann: &MemoryAnn, budget: &Arc<VectorBudget>) {
-        ann.want();
-        assert!(ann.begin_build(budget));
+    /// Want the index over `rows` rows and start its build.
+    fn start(ann: &MemoryAnn, budget: &Arc<VectorBudget>, rows: u64) {
+        ann.want(rows);
+        assert_eq!(ann.begin_build(budget), AnnBuildStart::Started);
     }
 
     fn graph(ann: &MemoryAnn) -> Arc<AnnGraph> {
@@ -725,7 +780,7 @@ mod tests {
         let ann = ann_of(&g);
         let budget = ample();
         assert_eq!(ann.pin().state(), AnnState::Absent);
-        start(&ann, &budget);
+        start(&ann, &budget, rows);
         assert_eq!(ann.pin().state(), AnnState::Building);
 
         assert_eq!(
@@ -765,7 +820,7 @@ mod tests {
         );
         let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
         let budget = ample();
-        start(v.memory_ann(), &budget);
+        start(v.memory_ann(), &budget, 6);
         assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
 
         let change = v.begin_memory_change();
@@ -795,7 +850,7 @@ mod tests {
         );
         let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
         let budget = ample();
-        start(v.memory_ann(), &budget);
+        start(v.memory_ann(), &budget, 4);
         assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
         assert!(budget.reserved() > 0);
 
@@ -805,9 +860,12 @@ mod tests {
         assert_eq!(v.memory_ann().pin().state(), AnnState::Absent);
         assert_eq!(budget.reserved(), 0);
         assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Idle]);
-        assert!(!v.memory_ann().begin_build(&budget));
+        assert_eq!(
+            v.memory_ann().begin_build(&budget),
+            AnnBuildStart::NotWanted
+        );
 
-        start(v.memory_ann(), &budget);
+        start(v.memory_ann(), &budget, 4);
         assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
         assert_eq!(
             v.memory_ann().pin().state(),
@@ -824,7 +882,7 @@ mod tests {
         g.add(&[Memory::new(1, axis(1))]);
         let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
         let budget = ample();
-        start(v.memory_ann(), &budget);
+        start(v.memory_ann(), &budget, 1);
         assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
 
         drop(v.begin_memory_change());
@@ -833,8 +891,9 @@ mod tests {
         assert_eq!(budget.reserved(), 0);
     }
 
+    /// The plan saw three rows; two more committed before the build read them.
     #[test]
-    fn an_index_past_its_budget_is_dropped_and_releases_its_bytes() {
+    fn an_index_that_outgrows_the_rows_it_was_admitted_for_is_dropped_and_releases_its_bytes() {
         let g = Generation::new(1);
         g.add(
             &(1..=5)
@@ -843,15 +902,123 @@ mod tests {
         );
         let ann = ann_of(&g);
         let budget = VectorBudget::new(3 * node_bytes());
-        start(&ann, &budget);
+        start(&ann, &budget, 3);
 
         assert_eq!(build(&g, &ann), [AnnBuildStep::OverBudget]);
         assert_eq!(ann.pin().state(), AnnState::OverBudget);
         assert!(ann.pin().graph().is_none());
         assert_eq!(budget.reserved(), 0);
-        ann.want();
-        assert!(!ann.begin_build(&budget));
+        ann.want(3);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::NotWanted);
         assert_eq!(ann.pin().state(), AnnState::OverBudget);
+    }
+
+    #[test]
+    fn an_index_whose_rows_cannot_fit_is_refused_before_any_build_work() {
+        // A finished index of two nodes sits in a budget of three; the space wants five.
+        let other = Generation::new(1);
+        other.add(&[Memory::new(1, axis(1)), Memory::new(2, axis(2))]);
+        let g = Generation::new(2);
+        g.add(
+            &(1..=5)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let budget = VectorBudget::new(3 * node_bytes());
+        let other_ann = ann_of(&other);
+        start(&other_ann, &budget, 2);
+        assert_eq!(build(&other, &other_ann), [AnnBuildStep::Ready]);
+        let ann = ann_of(&g);
+
+        ann.want(5);
+        let AnnBuildStart::Refused(refusal) = ann.begin_build(&budget) else {
+            panic!("five nodes cannot fit a budget of three");
+        };
+        assert_eq!(refusal.rows(), 5);
+        assert_eq!(refusal.needed(), 5 * node_bytes());
+        assert_eq!(refusal.available(), 3 * node_bytes());
+        assert_eq!(ann.pin().state(), AnnState::Refused(refusal));
+        // No graph was made, no node reserved and nothing evicted for it.
+        assert!(ann.pin().graph().is_none());
+        assert_eq!(budget.eviction_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.reserved(), 2 * node_bytes());
+        assert!(matches!(
+            other_ann.pin().state(),
+            AnnState::Ready { nodes: 2, .. }
+        ));
+        assert_eq!(build(&g, &ann), [AnnBuildStep::Idle]);
+        ann.want(5);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::NotWanted);
+
+        // The plan over the refused index stays exact and carries the refusal.
+        let plan = VectorAccess::plan(
+            5,
+            &VectorAccessStats::new(
+                ann.pin().state(),
+                VectorCosts::new(
+                    Some(Duration::from_secs(1)),
+                    None,
+                    Some(Duration::from_millis(1)),
+                ),
+                Duration::from_secs(1),
+                NonZeroUsize::new(narrow().ef_search).unwrap(),
+            ),
+            NonZeroUsize::MIN,
+        );
+        assert!(!plan.ann_wanted());
+        assert_eq!(plan.index_request(), IndexRequest::Refused(refusal));
+    }
+
+    #[test]
+    fn a_refused_index_is_built_once_its_rows_fit() {
+        let g = Generation::new(1);
+        g.add(
+            &(1..=5)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let budget = VectorBudget::new(3 * node_bytes());
+        let ann = ann_of(&g);
+        ann.want(5);
+        assert!(matches!(
+            ann.begin_build(&budget),
+            AnnBuildStart::Refused(_)
+        ));
+
+        // Two memories are forgotten: the three left fit.
+        g.forget(4);
+        g.forget(5);
+        ann.want(3);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
+        assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
+        assert_eq!(ann.pin().state().live_nodes(), 3);
+    }
+
+    #[test]
+    fn a_refused_index_is_built_once_pinned_bytes_release_room() {
+        let g = Generation::new(1);
+        g.add(
+            &(1..=3)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let budget = VectorBudget::new(4 * node_bytes());
+        let pinned = budget.pin(2 * node_bytes()).unwrap();
+        let ann = ann_of(&g);
+        ann.want(3);
+        let AnnBuildStart::Refused(refusal) = ann.begin_build(&budget) else {
+            panic!("three nodes cannot fit the two left unpinned");
+        };
+        assert!(!refusal.fits(3));
+
+        drop(pinned);
+        let AnnState::Refused(now) = ann.pin().state() else {
+            panic!("the index stays refused until it is wanted again");
+        };
+        assert!(now.fits(3));
+        ann.want(3);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
+        assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
     }
 
     /// A shard's index memory goes to the index in use: a build past the budget evicts a
@@ -873,12 +1040,12 @@ mod tests {
         );
         let budget = VectorBudget::new(4 * node_bytes());
         let cold_ann = ann_of(&cold);
-        start(&cold_ann, &budget);
+        start(&cold_ann, &budget, 3);
         assert_eq!(build(&cold, &cold_ann), [AnnBuildStep::Ready]);
         assert_eq!(budget.reserved(), 3 * node_bytes());
 
         let hot_ann = ann_of(&hot);
-        start(&hot_ann, &budget);
+        start(&hot_ann, &budget, 3);
         assert_eq!(build(&hot, &hot_ann), [AnnBuildStep::Ready]);
 
         assert_eq!(budget.reserved(), 3 * node_bytes());
@@ -887,7 +1054,7 @@ mod tests {
             hot_ann.pin().state(),
             AnnState::Ready { nodes: 3, .. }
         ));
-        cold_ann.want();
+        cold_ann.want(3);
         assert_eq!(cold_ann.pin().state(), AnnState::Building);
     }
 
@@ -915,14 +1082,15 @@ mod tests {
                 });
                 (result, graph.nodes())
             };
-            start(&warm, &budget);
+            start(&warm, &budget, rows);
             assert_eq!(step(&warm, rows), (AnnBuildStep::Ready, rows));
-            start(&cold, &budget);
+            start(&cold, &budget, rows);
             assert_eq!(step(&cold, rows), (AnnBuildStep::Ready, rows));
             graph(&warm).probe(&axis(1), ef(1));
             assert_eq!(budget.reserved(), budget.capacity());
 
-            start(&target, &budget);
+            // The plan admitted the rows it saw; the step brings more.
+            start(&target, &budget, rows);
             assert_eq!(budget.eviction_attempts.load(Ordering::Relaxed), 0);
             let (result, inserted) = step(&target, incoming);
             assert_eq!(budget.eviction_attempts.load(Ordering::Relaxed), 1);
@@ -960,20 +1128,20 @@ mod tests {
         );
         let budget = VectorBudget::new(4 * node_bytes());
         let other_ann = ann_of(&other);
-        start(&other_ann, &budget);
+        start(&other_ann, &budget, 2);
         assert_eq!(build(&other, &other_ann), [AnnBuildStep::Ready]);
         // The finished index is probed after the refused build began, so it is not evicted.
         let ann = ann_of(&g);
-        start(&ann, &budget);
+        start(&ann, &budget, 3);
         let _probed = graph(&other_ann).probe(&axis(1), ef(1));
         assert_eq!(build(&g, &ann), [AnnBuildStep::OverBudget]);
-        ann.want();
+        ann.want(3);
         assert_eq!(ann.pin().state(), AnnState::OverBudget);
 
         other_ann.invalidate();
         assert_eq!(budget.reserved(), 0);
-        ann.want();
-        assert!(ann.begin_build(&budget));
+        ann.want(3);
+        assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
         assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
     }
 
@@ -983,7 +1151,7 @@ mod tests {
         g.add(&[Memory::new(1, axis(1))]);
         let ann = ann_of(&g);
         let budget = VectorBudget::new(2 * node_bytes());
-        start(&ann, &budget);
+        start(&ann, &budget, 1);
         assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
 
         ann.admit([(id(2), &axis(2))]);
@@ -994,13 +1162,16 @@ mod tests {
         assert_eq!(budget.reserved(), 0);
     }
 
+    /// A node holds its one-bit code (`VECTOR_DIM / 8` sign bytes, the alignment and the
+    /// record tag) and its `2·m` neighbour entries, never its `f32` vector: 648 bytes at the
+    /// default `m` 16, against 4,608 bytes when it held the vector.
     #[test]
-    fn ann_bytes_per_node_counts_the_vector_and_its_neighbour_list() {
+    fn a_memory_index_node_charges_its_code_and_neighbour_list_not_its_vector() {
         let params = IndexParams::default();
-        assert_eq!(
-            ann_bytes_per_node(params),
-            (VECTOR_DIM * 4) as u64 + 2 * params.m as u64 * 16
-        );
+        let code = VECTOR_DIM as u64 / 8 + 4 + 4;
+        assert_eq!(ann_bytes_per_node(params), code + 2 * params.m as u64 * 16);
+        assert_eq!(ann_bytes_per_node(params), 648);
+        assert!(ann_bytes_per_node(params) * 7 < (VECTOR_DIM * 4) as u64 + 2 * 16 * 16);
     }
 
     /// When a generated memory is retired relative to the index's build.
@@ -1060,9 +1231,9 @@ mod tests {
             let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
             let budget = ample();
 
-            v.memory_ann().want();
+            v.memory_ann().want(plan.len() as u64);
             forget_through(&v, &g, &slots_of(&plan, |r| matches!(r, Retire::BeforeBuild)));
-            prop_assert!(v.memory_ann().begin_build(&budget));
+            prop_assert_eq!(v.memory_ann().begin_build(&budget), AnnBuildStart::Started);
             let during = slots_of(&plan, |r| matches!(r, Retire::DuringBuild));
             let step = g.snapshot(|stale| {
                 forget_through(&v, &g, &during);
@@ -1095,11 +1266,13 @@ mod tests {
             g.add(&(1..=rows).map(|slot| Memory::new(slot, random(slot))).collect::<Vec<_>>());
             let budget = VectorBudget::new(fit * node_bytes() + spare % node_bytes());
             let ann = ann_of(&g);
-            start(&ann, &budget);
+            ann.want(rows);
+            let started = ann.begin_build(&budget);
             let steps = build(&g, &ann);
             prop_assert!(budget.reserved() <= budget.capacity());
             prop_assert_eq!(budget.reserved(), ann.bytes());
             if rows <= fit {
+                prop_assert_eq!(started, AnnBuildStart::Started);
                 prop_assert_eq!(steps, vec![AnnBuildStep::Ready]);
                 prop_assert_eq!(budget.reserved(), rows * node_bytes());
                 let pinned = ann.pin();
@@ -1107,12 +1280,15 @@ mod tests {
                 prop_assert_eq!(budget.reserved(), rows * node_bytes());
                 drop(pinned);
             } else {
-                prop_assert_eq!(steps, vec![AnnBuildStep::OverBudget]);
+                prop_assert!(matches!(started, AnnBuildStart::Refused(refusal) if refusal.rows() == rows));
+                prop_assert_eq!(steps, vec![AnnBuildStep::Idle]);
+                prop_assert!(matches!(ann.pin().state(), AnnState::Refused(_)));
             }
             prop_assert_eq!(budget.reserved(), 0);
 
             let again = ann_of(&g);
-            start(&again, &budget);
+            again.want(rows);
+            again.begin_build(&budget);
             build(&g, &again);
             drop(again);
             prop_assert_eq!(budget.reserved(), 0);
@@ -1127,7 +1303,7 @@ mod tests {
             g.add(&(1..=initial).map(|slot| Memory::new(slot, random(slot))).collect::<Vec<_>>());
             let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
             let budget = ample();
-            start(v.memory_ann(), &budget);
+            start(v.memory_ann(), &budget, initial);
             prop_assert_eq!(build(&g, v.memory_ann()), vec![AnnBuildStep::Ready]);
 
             let mut live: std::collections::BTreeSet<u64> = (1..=initial).collect();

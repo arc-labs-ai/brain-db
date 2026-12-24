@@ -138,9 +138,9 @@ The hnsw_rs implementation stores:
 - A mapping from HNSW-internal ID to MemoryId (and vice versa).
 - For each layer, an array of edge lists.
 
-For an N=1M index with `M=16`, total HNSW graph structure is ~150 MB. The id map adds its own cost: `IdMap` keeps two `HashMap`s — `[u8; 16] → u32` forward and `u32 → [u8; 16]` reverse — so ~40 bytes of payload per memory before hashing overhead. On top of both, `hnsw_rs` stores its own `Vec<f32>` copy of every vector: 4 KiB per memory at `VECTOR_DIM` 1024, which dominates the index's footprint.
+For an N=1M index with `M=16`, total HNSW graph structure is ~150 MB. The id map adds its own cost: `IdMap` keeps two `HashMap`s — `[u8; 16] → u32` forward and `u32 → [u8; 16]` reverse — so ~40 bytes of payload per memory before hashing overhead. On top of both, a full-precision `hnsw_rs` graph stores its own `Vec<f32>` copy of every vector: 4 KiB per memory at `VECTOR_DIM` 1024, which dominates the index's footprint.
 
-The RAM ANN charges each node `ann_bytes_per_node` = `VECTOR_DIM × 4 + 2·m × 16` against the shard's vector budget: the full-precision vector plus a layer-0 neighbour list of `2·m` entries (id, distance and pointer, rounded to 16 B); upper layers are covered by the rounding. At `m` 16 that is 4,608 B per node, about 4.6 GB at 1M rows, which is why a space that large is served from disk.
+The RAM ANN of an exact space (`CompactHnsw`, `brain-index` `compact_hnsw.rs`) does not store that copy. Each node holds the 1-bit RaBitQ code of its vector's direction under a seeded random rotation (`VECTOR_DIM / 8` sign bytes) and the code's alignment. The graph is built on code-to-code distances `1 − cos(π · hamming / D)` and probed with RaBitQ's estimator of the exact query against each code. The index charges each node `ann_bytes_per_node` = code record + `2·m × 16` against the shard's vector budget: the code record is 136 B at `VECTOR_DIM` 1024 (128 sign bytes, the 4-byte alignment and the record tag), and the layer-0 neighbour list holds `2·m` entries (id, distance and pointer, rounded to 16 B); upper layers are covered by the rounding. At `m` 16 that is 648 B per node, about 650 MB at 1M rows, against 4,608 B when a node held its vector.
 
 ### 11. Insertion order matters (a little)
 

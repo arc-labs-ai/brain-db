@@ -6,9 +6,9 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::super::{
-    AdmittedRows, AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand,
-    Hydrate, IvfAccess, IvfCosts, IvfReady, LexicalTopK, Limit, OperatorBudget, PredicateMatches,
-    TxnOverlay, VectorAccessStats, VectorCosts,
+    AdmittedRows, AnnRefusal, AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse,
+    GraphExpand, Hydrate, IvfAccess, IvfCosts, IvfReady, LexicalTopK, Limit, OperatorBudget,
+    PredicateMatches, TxnOverlay, VectorAccessStats, VectorCosts,
 };
 use super::*;
 
@@ -406,7 +406,7 @@ fn exact_recall_explain_renders_each_cost() {
 }
 
 #[test]
-fn explain_shows_the_planned_vector_path_with_its_estimate_and_share() {
+fn explain_shows_the_planned_vector_path_with_its_estimate_share_and_index_refusal() {
     let bound = bound("cue", &[1.0]);
     let rows = 10_000;
     let ef_search = NonZeroUsize::new(16).unwrap();
@@ -434,8 +434,28 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_and_share() {
         ),
         NonZeroUsize::MIN,
     );
+    // A budget that holds a thousand nodes refuses the space's ten thousand before a build.
+    let refusal = AnnRefusal::check(rows, 648, 648 * 1_000).unwrap_err();
+    let refused = VectorAccess::plan(
+        rows,
+        &VectorAccessStats::new(
+            AnnState::Refused(refusal),
+            stats.costs(),
+            stats.time_left(),
+            ef_search,
+        ),
+        NonZeroUsize::MIN,
+    );
     let micros = |value: Option<Duration>| value.unwrap().as_micros();
     for (access, expected) in [
+        (
+            refused,
+            format!(
+                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={} regime=unfiltered index=refused(rows={rows} bytes_per_node=648 needed_bytes=6480000 available_bytes=648000)",
+                micros(refused.estimate()),
+                micros(refused.share()),
+            ),
+        ),
         (
             ann,
             format!(
