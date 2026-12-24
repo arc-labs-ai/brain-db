@@ -2153,8 +2153,7 @@ enum GraphRequest {
 }
 
 impl GraphRequest {
-    /// Refuses a request whose shape no generation accepts: an invalid field,
-    /// or relation properties.
+    /// Refuses invalid fields, self-relations, and relation properties.
     fn prepare(body: brain_protocol::envelope::request::RequestBody) -> Result<Self, OpError> {
         use brain_protocol::envelope::request::RequestBody;
         let request = match body {
@@ -2164,6 +2163,11 @@ impl GraphRequest {
             }
             RequestBody::RelationCreate(request) => {
                 brain_ops::handlers::relation::validate_relation_create_request(&request)?;
+                if request.from_entity == request.to_entity {
+                    return Err(OpError::InvalidRequest(
+                        "from_entity and to_entity must differ".into(),
+                    ));
+                }
                 if !request.properties_blob.is_empty() {
                     return Err(OpError::ExactSpaceUnsupported(
                         ExactSpaceRefusal::relation_properties("RELATION_CREATE"),

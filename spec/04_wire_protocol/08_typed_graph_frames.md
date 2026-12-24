@@ -1041,6 +1041,7 @@ pub struct RelationCreateResponse {
 - `ENTITY_NOT_FOUND`, `ENTITY_TYPE_MISMATCH`.
 - `CardinalityViolation` (`0x0065`) — write would violate the declared cardinality of a schema-declared relation type.
 - `INVALID_ARGUMENT` — malformed `relation_type` qname, malformed `properties_blob`, confidence out of `[0, 1]`.
+- `INVALID_ARGUMENT` — `from_entity` equals `to_entity` in an exact space. The server refuses the request before appending it to the WAL and records the refusal in its receipt.
 
 ### RELATION_GET (0x0151)
 

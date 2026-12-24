@@ -26,7 +26,7 @@ use brain_metadata::{
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::list_page::{page_limit, space_cursor, SpaceFilter};
-use brain_ops::handlers::txn::TxnAuthority;
+use brain_ops::handlers::txn::{TxnAuthority, TxnRequestScope};
 use brain_ops::index::text_indexer::memory::{
     MemoryDocument, MemoryLexicalBatch, MemoryLexicalDelta,
 };
@@ -677,7 +677,9 @@ impl SpaceOperations {
     /// an identity, so on the connection that began a delegated transaction
     /// it runs as the delegated space and subject pinned at TXN_BEGIN; only
     /// that connection, whose credential held the delegation at begin, finds
-    /// the transaction. Every other caller runs as itself.
+    /// the transaction. A caller without that transaction on its connection
+    /// receives TxnNotFound if its own scope resolves to no space. Otherwise
+    /// it runs as itself.
     async fn transaction_caller(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -687,14 +689,25 @@ impl SpaceOperations {
         if caller.delegated {
             return Ok(caller);
         }
-        let Ok(authority) = store.scoped_authority_for_connection(txn_id, caller.connection_id)
-        else {
-            return Ok(caller);
+        let authority = match store.scoped_authority_for_connection(txn_id, caller.connection_id) {
+            Ok(authority) => authority,
+            Err(OpError::TxnNotFound) => {
+                return match self.slot_key(&caller).await {
+                    Ok(_) => Ok(caller),
+                    Err(OpError::Unauthorized(_) | OpError::NotFound { .. }) => {
+                        Err(OpError::TxnNotFound)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
         };
         if authority.tier() != TrustTier::Observed {
             return Ok(caller);
         }
+        let span = tracing::Span::current();
         let namespace = brain_blocking::spawn(move || {
+            let _entered = span.enter();
             self.namespace_name(authority.namespace())
                 .map(|name| (name, authority))
         })
@@ -714,7 +727,8 @@ impl SpaceOperations {
 
     /// Revalidate a transaction request against its authenticated caller and
     /// the still-active physical generation pinned when it began.
-    pub async fn authorize_transaction_request(
+    #[cfg(test)]
+    async fn authorize_transaction_request(
         self: Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
@@ -758,23 +772,29 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<(SlotKey, TxnAuthority), OpError> {
-        let key = self.slot_key(&caller).await?;
+        let (key, request) = self.transaction_scope(caller).await?;
         let span = tracing::Span::current();
         let authority = brain_blocking::spawn(move || {
-            span.in_scope(|| {
-                let request = brain_ops::handlers::txn::TxnRequestScope::new(
-                    key.namespace(),
-                    caller.space_id,
-                    caller.space_string.clone(),
-                    caller.mention_subject(),
-                    caller.trust_tier(),
-                    caller.connection_id,
-                )?;
-                store.scoped_authority_for_request(txn_id, &request)
-            })
+            span.in_scope(|| store.scoped_authority_for_request(txn_id, &request))
         })
         .await?;
         Ok((key, authority))
+    }
+
+    async fn transaction_scope(
+        self: &Arc<Self>,
+        caller: RequestCaller,
+    ) -> Result<(SlotKey, TxnRequestScope), OpError> {
+        let key = self.slot_key(&caller).await?;
+        let request = TxnRequestScope::new(
+            key.namespace(),
+            caller.space_id,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            caller.connection_id,
+        )?;
+        Ok((key, request))
     }
 
     async fn event_cursor_binding(
@@ -816,11 +836,12 @@ impl SpaceOperations {
             .clone()
             .transaction_caller(caller, transaction_id, Arc::clone(&store))
             .await?;
-        let authority = self
-            .clone()
-            .authorize_transaction_request(caller, transaction_id, Arc::clone(&store))
-            .await?;
-        store.abort_scoped(transaction_id, &authority)
+        let (_, request) = self.transaction_scope(caller).await?;
+        let span = tracing::Span::current();
+        brain_blocking::spawn(move || {
+            span.in_scope(|| store.abort_for_request(transaction_id, &request))
+        })
+        .await
     }
 
     /// SPACE_DELETE of the caller's exact space: retire its Active generation
@@ -1537,7 +1558,6 @@ impl SpaceOperations {
                 committed_at,
                 notifications,
                 derivation_record,
-                can_project_memory: true,
             });
         }
         faulted
@@ -1566,8 +1586,6 @@ impl SpaceOperations {
         } else {
             outcome
         };
-        let can_project_memory =
-            !matches!(&pending, PendingWrite::Graph(..) | PendingWrite::Edit(..));
         let ((effect, answer), observations) = capture(|| match pending {
             PendingWrite::Derivations(pending, reply) => {
                 let ctx = held.ctx(key, self.write_env());
@@ -1587,7 +1605,6 @@ impl SpaceOperations {
             committed_at: Instant::now(),
             notifications,
             derivation_record,
-            can_project_memory,
         });
         faulted
     }
@@ -1609,7 +1626,6 @@ impl SpaceOperations {
             committed_at,
             notifications,
             derivation_record,
-            can_project_memory,
         } = applied;
         let identity = published.identity();
         self.derivation_timing.measured(key, &observations);
@@ -1635,7 +1651,7 @@ impl SpaceOperations {
                 };
                 let mut leaves_lexical_changes =
                     lexical.iter().any(LexicalChange::changes_statements);
-                let lexically_filed = if can_project_memory && self.lexical.memory_enabled() {
+                let lexically_filed = if self.lexical.memory_enabled() {
                     self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
                         .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))
                         .is_ok()
@@ -2463,7 +2479,6 @@ struct AppliedWrite {
     committed_at: Instant,
     notifications: writes::LaneNotifications,
     derivation_record: Option<DerivationRecord>,
-    can_project_memory: bool,
 }
 
 /// `writes`' records, in staging order, and each write as it waits for its
@@ -2821,6 +2836,10 @@ fn require_scope(caller: &RequestCaller) -> Result<(), OpError> {
 }
 
 fn now_unix_nanos() -> Result<u64, OpError> {
+    #[cfg(feature = "deterministic-test-hooks")]
+    if let Some(pinned) = super::deterministic_hooks::request_clock::pinned() {
+        return Ok(pinned);
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(unavailable)?

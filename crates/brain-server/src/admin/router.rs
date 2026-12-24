@@ -16,8 +16,9 @@
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
+use brain_http::problem::problem;
 use brain_http::router::Router;
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
@@ -36,14 +37,13 @@ pub fn build_public(state: Arc<AdminState>) -> Router<Incoming> {
 
 /// Build the authenticated `/v1/*` operator router.
 pub fn build_admin(state: Arc<AdminState>) -> Router<Incoming> {
-    let r = Router::new();
-    attach_v1_routes(r, state)
+    with_admin_gate(Router::new(), state)
 }
 
 /// Test-only: register everything on one router. Production uses two
 /// separate routers via [`build_public`] + [`build_admin`].
 pub fn build_unified(state: Arc<AdminState>) -> Router<Incoming> {
-    attach_v1_routes(build_public(state.clone()), state)
+    with_admin_gate(build_public(state.clone()), state)
 }
 
 /// Register the liveness and shard readiness probes.
@@ -70,15 +70,39 @@ fn admin_authorized(req: &Request<Incoming>, state: &AdminState) -> bool {
         return false;
     };
     // protocol-token: HTTP Authorization scheme (RFC 6750)
-    let Some(presented) = value.strip_prefix("Bearer ") else {
+    let Some((scheme, presented)) = value.split_once(' ') else {
         return false;
     };
+    let presented = presented.trim_start_matches(' ');
+    if !scheme.eq_ignore_ascii_case("Bearer") || presented.is_empty() {
+        return false;
+    }
     crate::admin::util::constant_time_eq(presented.as_bytes(), expected.as_bytes())
 }
 
-/// Register every `/v1/*` route on `r`. Shared between
-/// [`build_admin`] and [`build_unified`]. Every route is gated on the
-/// operator admin secret.
+/// Authenticate the operator before dispatching requests in the `/v1` namespace.
+fn with_admin_gate(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
+    let routes = Arc::new(attach_v1_routes(Router::new(), state.clone()));
+    r.fallback(move |req| {
+        let path = req.uri().path();
+        let refusal = if path != "/v1" && !path.starts_with("/v1/") {
+            Some(problem(StatusCode::NOT_FOUND, "no such route"))
+        } else if !admin_authorized(&req, &state) {
+            Some(crate::admin::util::unauthorized())
+        } else {
+            None
+        };
+        let routes = routes.clone();
+        async move {
+            match refusal {
+                Some(response) => Ok(response),
+                None => Ok(routes.dispatch(req).await),
+            }
+        }
+    })
+}
+
+/// Register the operator routes behind the admin gate.
 fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
     let r = with_state(
         r,
@@ -312,9 +336,7 @@ async fn reanchor_route(
     custody::reanchor_with(req, state.custody_reanchor.clone()).await
 }
 
-/// Register an exact-match route bound to an `Arc<AdminState>`. Routes
-/// under `/v1` are gated on the operator admin secret; public routes
-/// (`/healthz`, `/readyz`, `/metrics`) are not.
+/// Register an exact-match route bound to an `Arc<AdminState>`.
 fn with_state<F, Fut>(
     r: Router<Incoming>,
     method: Method,
@@ -326,20 +348,10 @@ where
     F: Fn(Request<Incoming>, Arc<AdminState>) -> Fut + Send + Sync + Copy + 'static,
     Fut: std::future::Future<Output = brain_http::Result<Response<ResponseBody>>> + Send + 'static,
 {
-    let gated = path.starts_with("/v1");
-    r.route(method, path, move |req| {
-        let s = state.clone();
-        async move {
-            if gated && !admin_authorized(&req, &s) {
-                return Ok(crate::admin::util::unauthorized());
-            }
-            handler(req, s).await
-        }
-    })
+    r.route(method, path, move |req| handler(req, state.clone()))
 }
 
-/// Register a prefix-match route bound to an `Arc<AdminState>`. Routes
-/// under `/v1` are gated on the operator admin secret.
+/// Register a prefix-match route bound to an `Arc<AdminState>`.
 fn with_state_prefix<F, Fut>(
     r: Router<Incoming>,
     method: Method,
@@ -351,14 +363,5 @@ where
     F: Fn(Request<Incoming>, Arc<AdminState>) -> Fut + Send + Sync + Copy + 'static,
     Fut: std::future::Future<Output = brain_http::Result<Response<ResponseBody>>> + Send + 'static,
 {
-    let gated = prefix.starts_with("/v1");
-    r.route_prefix(method, prefix, move |req| {
-        let s = state.clone();
-        async move {
-            if gated && !admin_authorized(&req, &s) {
-                return Ok(crate::admin::util::unauthorized());
-            }
-            handler(req, s).await
-        }
-    })
+    r.route_prefix(method, prefix, move |req| handler(req, state.clone()))
 }

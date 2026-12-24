@@ -259,11 +259,22 @@ impl ProcessingFlow {
         over_disk.max(over_pace).max(over_lexical)
     }
 
+    /// The longest a write waits while a test holds this shard's lag above
+    /// budget.
+    #[cfg(feature = "deterministic-test-hooks")]
+    fn held(&self) -> Option<Duration> {
+        self.data_dir
+            .as_deref()
+            .and_then(crate::shard::deterministic_hooks::processing_lag::held)
+    }
+
     /// Wait until `key` lags within budget, or refuse at `deadline`.
     pub async fn admit(&self, key: SlotKey, deadline: Instant) -> Result<(), OpError> {
         loop {
             let seen = self.drained.epoch();
             let excess = self.excess(key);
+            #[cfg(feature = "deterministic-test-hooks")]
+            let excess = self.held().map_or(excess, |_| excess.max(1));
             if excess == 0 {
                 return Ok(());
             }
@@ -365,6 +376,11 @@ impl SpaceOperations {
             let flow = Arc::clone(&self.flow);
             brain_blocking::spawn(move || flow.measure_budget()).await;
         }
+        #[cfg(feature = "deterministic-test-hooks")]
+        let deadline = self
+            .flow
+            .held()
+            .map_or(deadline, |wait| deadline.min(Instant::now() + wait));
         self.flow.admit(key, deadline).await
     }
 

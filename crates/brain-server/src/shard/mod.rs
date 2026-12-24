@@ -68,7 +68,11 @@ use redb::ReadableTable;
 mod adapters;
 mod cpu_profile;
 pub mod credential_resolver;
+#[cfg(test)]
+mod deep_dispatch_permit;
 mod derived_sweep;
+#[cfg(feature = "deterministic-test-hooks")]
+pub mod deterministic_hooks;
 pub mod keys;
 pub mod llm_bridge;
 pub mod llm_setup;
@@ -231,7 +235,7 @@ enum ShardRequest {
     /// records in order, rebuild its derived indexes, then admit operations.
     LiftQuarantine {
         namespace: brain_storage::NamespaceUuid,
-        reply_tx: Sender<Result<quarantine::LiftOutcome, String>>,
+        reply_tx: Sender<Result<quarantine::LiftOutcome, ShardError>>,
     },
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
@@ -262,7 +266,7 @@ enum ShardRequest {
     /// shard's namespace stores. Used by metrics and the debug snapshot.
     /// A sample includes whether it covers the whole namespace catalog.
     ExtractionBacklog {
-        reply_tx: Sender<Option<ExtractionBacklogSnapshot>>,
+        reply_tx: Sender<Result<Option<ExtractionBacklogSnapshot>, ShardError>>,
     },
     /// Snapshot the predicate review queue — the qnames this shard's
     /// corpus coined that no schema declared, with sighting counts.
@@ -1769,6 +1773,9 @@ pub enum ShardError {
     #[error("shard has shut down or is unreachable")]
     ShardDisconnected,
 
+    #[error("shard request panicked")]
+    RequestPanicked,
+
     #[error("custody quarantine lift failed: {0}")]
     QuarantineLift(String),
 
@@ -2235,10 +2242,16 @@ impl ShardHandle {
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         let job: SubscriptionReadJob = Box::new(move |spaces| {
-            Box::pin(dispatch_reply(reply_tx, true, "SUBSCRIBE", async move {
+            let work = async move {
                 let admitted = spaces.subscription_read(&caller).await?;
                 brain_ops::dispatch::blocking_storage(move || read(admitted)).await
-            }))
+            };
+            Box::pin(dispatch_reply(
+                reply_tx,
+                true,
+                "SUBSCRIBE",
+                contain_request("SUBSCRIBE", work),
+            ))
         });
         self.tx
             .send_async(ShardRequest::SubscriptionRead(job))
@@ -2479,7 +2492,7 @@ impl ShardHandle {
         reply_rx
             .recv_async()
             .await
-            .map_err(|_| ShardError::ShardDisconnected)
+            .map_err(|_| ShardError::ShardDisconnected)?
     }
 
     /// Snapshot this shard's predicate review queue: `(qname, count)`
@@ -2703,10 +2716,7 @@ impl ShardHandle {
                 reply_tx,
             })
             .map_err(|_| ShardError::ShardDisconnected)?;
-        reply_rx
-            .recv()
-            .map_err(|_| ShardError::ShardDisconnected)?
-            .map_err(ShardError::QuarantineLift)
+        reply_rx.recv().map_err(|_| ShardError::ShardDisconnected)?
     }
 
     /// Send a native request and its authenticated effective caller to the shard.
@@ -4154,9 +4164,10 @@ fn rebuild_lexical_snapshot(
         |txn, scope| {
             let snapshot = RebuildSnapshot::new(identity, scope, txn, read.keys())
                 .map_err(|error| error.to_string())?;
-            let memory = rebuild_memory_text(dirs, &snapshot).map_err(|error| error.to_string())?;
-            let statements =
-                rebuild_statements(dirs, &snapshot).map_err(|error| error.to_string())?;
+            let memory = rebuild_memory_text(dirs, indexes.writers(), &snapshot)
+                .map_err(|error| error.to_string())?;
+            let statements = rebuild_statements(dirs, indexes.writers(), &snapshot)
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>(memory.rows_processed + statements.rows_processed)
         },
     );
@@ -5457,6 +5468,13 @@ fn configure_shard_metadata(
     }
 }
 
+fn shard_lexical_indexes(
+    dirs: Arc<brain_ops::index::text_indexer::ShardLexicalDirs>,
+    bounds: &brain_core::bounds::MachineBounds,
+) -> Arc<brain_index::LexicalIndexes> {
+    brain_ops::index::text_indexer::lexical_indexes_sized(dirs, bounds.text_writers_per_shard)
+}
+
 fn spawn_shard_with_bounds(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
@@ -5753,7 +5771,7 @@ fn spawn_shard_with_bounds(
         brain_core::bounds::SlotStoreBounds::for_machine(bounds),
     ));
     let lexical_dirs = lexical_keys.dirs();
-    let lexical_indexes = brain_ops::index::text_indexer::lexical_indexes(lexical_dirs.clone());
+    let lexical_indexes = shard_lexical_indexes(lexical_dirs.clone(), bounds);
     // Every on-disk namespace must finish recovery before it can serve.
     // Catalog entries without directories have no rows to recover.
     let tenant_stores = rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
@@ -6704,7 +6722,7 @@ fn spawn_shard_with_bounds(
                 let _entered = recovery_span.enter();
                 clean_interrupted_snapshots(&memory_snapshots_root);
                 let (snapshot, snapshot_dir) =
-                    load_memory_snapshot(&memory_snapshots_root, shard_uuid);
+                    load_memory_snapshot(&memory_snapshots_root, shard_uuid, params);
                 let started = std::time::Instant::now();
                 let scan = source.snapshot_vectors()?;
                 let (index, summary) = recover_memory_index(params, snapshot, scan)?;
@@ -7386,8 +7404,77 @@ fn dispatch_permit_channel(capacity: usize) -> (Sender<()>, Receiver<()>) {
     (tx, rx)
 }
 
+/// One admitted request's dispatch permit. Drop returns it on completion,
+/// panic or cancellation without blocking the executor.
+struct DispatchPermit(Sender<()>);
+
+impl Drop for DispatchPermit {
+    fn drop(&mut self) {
+        match self.0.try_send(()) {
+            Ok(()) => {}
+            Err(flume::TrySendError::Disconnected(())) => {
+                // All receivers are gone, so no request is waiting for admission.
+            }
+            Err(flume::TrySendError::Full(())) => {
+                // Capacity is the shard's permit count. A full channel means
+                // a permit was returned twice.
+                tracing::error!("dispatch permit channel full on return");
+            }
+        }
+    }
+}
+
+struct RequestBoundary;
+
+impl RequestBoundary {
+    async fn run<F: Future>(work: F) -> Result<F::Output, brain_core::ContainedPanic> {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| match brain_core::contain(|| work.as_mut().poll(cx)) {
+            Ok(poll) => poll.map(Ok),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        })
+        .await
+    }
+
+    fn report(op: &'static str, panic: &brain_core::ContainedPanic) {
+        let unknown = "unknown";
+        let site: &dyn std::fmt::Display = match panic.site() {
+            Some(site) => site,
+            None => &unknown,
+        };
+        tracing::error!(op, site = %site, "shard request panicked");
+    }
+}
+
+/// A panicking request fails that request with InternalError; the shard keeps serving.
+#[expect(
+    clippy::result_large_err,
+    reason = "The existing typed reply path consumes OpError by value."
+)]
+async fn contain_request<T>(
+    op: &'static str,
+    work: impl Future<Output = Result<T, OpError>>,
+) -> Result<T, OpError> {
+    match RequestBoundary::run(work).await {
+        Ok(result) => result,
+        Err(panic) => {
+            RequestBoundary::report(op, &panic);
+            Err(OpError::Internal("shard request panicked".into()))
+        }
+    }
+}
+
+async fn contain_admin_request<T>(
+    op: &'static str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    contain_request(op, async { Ok(work.await) })
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 /// Admit one request and detach it onto this shard's local executor. The
-/// permit is held until the supplied future has completely finished.
+/// request owns the permit until it completes, panics or is dropped.
 ///
 /// The request is queued behind the admitting task and first polled by the
 /// executor's run loop, never on the admitting task's stack, so a request's
@@ -7398,13 +7485,22 @@ where
     F: FnOnce() -> Fut + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    let _ = permit_rx.recv_async().await;
-    let request = async move {
+    permit_rx
+        .recv_async()
+        .await
+        .expect("the dispatch permit sender is live");
+    let permit = DispatchPermit(permit_tx);
+    let work = Box::pin(async move {
+        let _permit = permit;
         future_factory().await;
-        let _ = permit_tx.send_async(()).await;
+    });
+    let request = async move {
+        if let Err(panic) = RequestBoundary::run(work).await {
+            RequestBoundary::report("dispatch", &panic);
+        }
     };
     let queue = glommio::executor().current_task_queue();
-    glommio::spawn_local_into(Box::pin(request).in_current_span(), queue)
+    glommio::spawn_local_into(request.in_current_span(), queue)
         .expect("the admitting task's own queue exists")
         .detach();
 }
@@ -7552,10 +7648,13 @@ async fn shard_main_loop(
                 worker_status.dispatch(snap, hnsw_depth, pending_work, reply_tx);
             }
             ShardRequest::TakeSnapshot { reply_tx } => {
-                let result = match shard.snapshot_source.take_snapshot().await {
-                    Ok(id) => Ok(id.0),
-                    Err(e) => Err(e.to_string()),
-                };
+                let result = contain_admin_request("TakeSnapshot", async {
+                    match shard.snapshot_source.take_snapshot().await {
+                        Ok(id) => Ok(id.0),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("TakeSnapshot reply dropped (caller gone)");
                 }
@@ -7564,30 +7663,36 @@ async fn shard_main_loop(
                 if reply_tx.is_disconnected() {
                     continue;
                 }
-                let result = match shard.snapshot_source.list_snapshots().await {
-                    Ok(descs) => Ok(descs
-                        .into_iter()
-                        .map(|d| SnapshotInfo {
-                            id: d.id.0,
-                            taken_at_unix_nanos: d.taken_at_unix_nanos,
-                            size_bytes: d.size_bytes,
-                        })
-                        .collect()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let result = contain_admin_request("ListSnapshots", async {
+                    match shard.snapshot_source.list_snapshots().await {
+                        Ok(descs) => Ok(descs
+                            .into_iter()
+                            .map(|d| SnapshotInfo {
+                                id: d.id.0,
+                                taken_at_unix_nanos: d.taken_at_unix_nanos,
+                                size_bytes: d.size_bytes,
+                            })
+                            .collect()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("ListSnapshots reply dropped (caller gone)");
                 }
             }
             ShardRequest::DeleteSnapshot { id, reply_tx } => {
-                let result = match shard
-                    .snapshot_source
-                    .delete_snapshot(brain_workers::snapshot::SnapshotId(id))
-                    .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let result = contain_admin_request("DeleteSnapshot", async {
+                    match shard
+                        .snapshot_source
+                        .delete_snapshot(brain_workers::snapshot::SnapshotId(id))
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("DeleteSnapshot reply dropped (caller gone)");
                 }
@@ -7681,10 +7786,14 @@ async fn shard_main_loop(
                 let stores = shard.ops.executor.stores.clone();
                 let spaces = shard.space_operations.derivation_backlog().clone();
                 let span = tracing::Span::current();
-                let backlog = brain_blocking::spawn(move || {
-                    span.in_scope(|| extraction_backlog(&stores, &spaces))
+                let backlog = contain_request("ExtractionBacklog", async {
+                    Ok(brain_blocking::spawn(move || {
+                        span.in_scope(|| extraction_backlog(&stores, &spaces))
+                    })
+                    .await)
                 })
-                .await;
+                .await
+                .map_err(|_| ShardError::RequestPanicked);
                 if reply_tx.send_async(backlog).await.is_err() {
                     debug!("ExtractionBacklog reply dropped (caller gone)");
                 }
@@ -7744,12 +7853,15 @@ async fn shard_main_loop(
                 selector,
                 reply_tx,
             } => {
-                let out = shard
-                    .space_operations
-                    .clone()
-                    .requeue_derivations(namespace, space, requeue_selector(selector))
-                    .await
-                    .map_err(|error| format!("extract backfill: {error}"));
+                let out = contain_admin_request("ExtractBackfill", async {
+                    shard
+                        .space_operations
+                        .clone()
+                        .requeue_derivations(namespace, space, requeue_selector(selector))
+                        .await
+                        .map_err(|error| format!("extract backfill: {error}"))
+                })
+                .await;
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("ExtractBackfill reply dropped (caller gone)");
                 }
@@ -7760,12 +7872,15 @@ async fn shard_main_loop(
                 memory_id,
                 reply_tx,
             } => {
-                let out = shard
-                    .space_operations
-                    .clone()
-                    .restore_memory(namespace, space, memory_id)
-                    .await
-                    .map_err(|error| format!("restore: {error}"));
+                let out = contain_admin_request("RestoreMemory", async {
+                    shard
+                        .space_operations
+                        .clone()
+                        .restore_memory(namespace, space, memory_id)
+                        .await
+                        .map_err(|error| format!("restore: {error}"))
+                })
+                .await;
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("RestoreMemory reply dropped (caller gone)");
                 }
@@ -7779,11 +7894,17 @@ async fn shard_main_loop(
             } => {
                 let space_operations = shard.space_operations.clone();
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
-                    dispatch_reply(reply_tx, false, "EraseSpaceSubject", async move {
+                    let work = async move {
                         space_operations
                             .erase_space_subject(namespace, space, subject, request_id)
                             .await
-                    })
+                    };
+                    dispatch_reply(
+                        reply_tx,
+                        false,
+                        "EraseSpaceSubject",
+                        contain_request("EraseSpaceSubject", work),
+                    )
                 })
                 .await;
             }
@@ -7823,13 +7944,19 @@ async fn shard_main_loop(
                 }
             }
             ShardRequest::RebuildHnsw { reply_tx } => {
-                let result = shard.do_rebuild_memory().await;
+                let result = contain_admin_request("RebuildHnsw", shard.do_rebuild_memory()).await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("RebuildHnsw reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildIndex { target, reply_tx } => {
-                let result = shard.do_rebuild_index(target).await;
+                let result = contain_admin_request("RebuildIndex", async {
+                    #[cfg(feature = "deterministic-test-hooks")]
+                    deterministic_hooks::request_panic::Request::RebuildIndex
+                        .panic_if_armed(&shard.shard_root);
+                    shard.do_rebuild_index(target).await
+                })
+                .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("RebuildIndex reply dropped (caller gone)");
                 }
@@ -7841,7 +7968,15 @@ async fn shard_main_loop(
                 let job = shard.quarantine_lift_job();
                 glommio::spawn_local(
                     async move {
-                        let result = job.run(namespace).await;
+                        let result = contain_request("LiftQuarantine", async move {
+                            #[cfg(feature = "deterministic-test-hooks")]
+                            deterministic_hooks::request_panic::Request::LiftQuarantine
+                                .panic_if_armed(&job.shard_root);
+                            Ok(job.run(namespace).await.map_err(ShardError::QuarantineLift))
+                        })
+                        .await
+                        .map_err(|_| ShardError::RequestPanicked)
+                        .and_then(|result| result);
                         if reply_tx.send_async(result).await.is_err() {
                             debug!("LiftQuarantine reply dropped (caller gone)");
                         }
@@ -7863,6 +7998,8 @@ async fn shard_main_loop(
                     .txn_store
                     .abort_orphaned_for_connection(connection_id)
                     .len();
+                #[cfg(feature = "deterministic-test-hooks")]
+                deterministic_hooks::commit_hold::record_sweep(&shard.shard_root, aborted);
                 if reply_tx.send_async(aborted).await.is_err() {
                     debug!("AbortOrphanedTxns reply dropped (caller gone)");
                 }
@@ -7902,6 +8039,8 @@ async fn shard_main_loop(
                 let ops = shard.ops.clone();
                 let space_operations = shard.space_operations.clone();
                 let publication_cache = shard.publication_cache.clone();
+                #[cfg(feature = "deterministic-test-hooks")]
+                let shard_root = shard.shard_root.clone();
                 let writer = shard.writer.clone();
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
@@ -7963,7 +8102,10 @@ async fn shard_main_loop(
                         let mut original = None;
                         let mut admin_replay = None;
                         let embed_usage = brain_embed::usage::EmbedUsageMeter::new();
-                        let result = brain_embed::usage::UsageScope::new(Arc::clone(&embed_usage), async {
+                        let result = contain_request("DispatchOp", std::pin::pin!(brain_embed::usage::UsageScope::new(Arc::clone(&embed_usage), async {
+                        #[cfg(feature = "deterministic-test-hooks")]
+                        deterministic_hooks::request_panic::Request::DispatchOp
+                            .panic_if_armed(&shard_root);
                         let route = NativeRoute::for_caller(req, &caller);
                         clock.mark(Stage::Route);
                         let route = route?;
@@ -8322,7 +8464,7 @@ async fn shard_main_loop(
                                     )),
                             },
                         }
-                        }).await;
+                        }))).await;
                         if result.is_ok() && !matches!(opcode, brain_protocol::Opcode::EncodeReq | brain_protocol::Opcode::RecallReq) {
                             clock.mark(Stage::Execute);
                         }
@@ -8441,7 +8583,7 @@ async fn shard_main_loop(
     opener_stop.set(true);
     opener.await;
 
-    // Every detached dispatch returns its permit as its final statement, so holding all
+    // Every detached dispatch returns its permit on drop, so holding all
     // max_in_flight permits proves that no dispatch is still in flight; no task-handle
     // bookkeeping is needed. This must complete before teardown begins because the
     // scheduler drain assumes no further background jobs will be enqueued, and the final
@@ -8672,9 +8814,16 @@ fn clean_interrupted_snapshots(root: &Path) {
 /// outcome: loaded (DEBUG), no snapshot (INFO) or a fault (WARN with the
 /// cause). Returns the graph, if restored, and the bundle directory the
 /// derived indexes restore from; a discovery fault yields neither.
-fn load_memory_snapshot(root: &Path, shard_uuid: [u8; 16]) -> (Option<HnswIndex>, Option<PathBuf>) {
+fn load_memory_snapshot(
+    root: &Path,
+    shard_uuid: [u8; 16],
+    configured: IndexParams,
+) -> (Option<HnswIndex>, Option<PathBuf>) {
     let (outcome, bundle_dir) = match find_latest_snapshot_dir(root) {
-        Ok(Some((dir, manifest))) => (read_memory_snapshot(&dir, &manifest, shard_uuid), Some(dir)),
+        Ok(Some((dir, manifest))) => (
+            read_memory_snapshot(&dir, &manifest, shard_uuid, configured),
+            Some(dir),
+        ),
         Ok(None) => (Ok(None), None),
         Err(error) => (Err(HnswError::SnapshotIo(error)), None),
     };
@@ -8685,6 +8834,21 @@ fn load_memory_snapshot(root: &Path, shard_uuid: [u8; 16]) -> (Option<HnswIndex>
         }
         Ok(None) => {
             info!("memory HNSW no snapshot");
+            None
+        }
+        Err(HnswError::SnapshotParamsMismatch {
+            snapshot_m,
+            configured_m,
+            snapshot_ef_construction,
+            configured_ef_construction,
+        }) => {
+            warn!(
+                snapshot_m,
+                configured_m,
+                snapshot_ef_construction,
+                configured_ef_construction,
+                "memory HNSW snapshot parameters changed; rebuilding"
+            );
             None
         }
         Err(error) => {
@@ -8700,6 +8864,7 @@ fn read_memory_snapshot(
     dir: &Path,
     manifest: &snapshot_manifest::SnapshotManifest,
     shard_uuid: [u8; 16],
+    configured: IndexParams,
 ) -> Result<Option<(HnswIndex, u64)>, HnswError> {
     if !manifest.memory_graph_present() {
         debug!(
@@ -8708,7 +8873,11 @@ fn read_memory_snapshot(
         );
         return Ok(None);
     }
-    SharedHnsw::load_snapshot(dir, "hnsw", shard_uuid).map(Some)
+    let (index, taken_at_lsn) = SharedHnsw::load_snapshot(dir, "hnsw", shard_uuid)?;
+    Ok(Some((
+        index.with_configured_params(configured)?,
+        taken_at_lsn,
+    )))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -9538,13 +9707,21 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(CountWarnings(warnings.clone()));
         tracing::subscriber::with_default(subscriber, || {
             clean_interrupted_snapshots(root.path());
-            assert!(load_memory_snapshot(root.path(), [0; 16]).0.is_none());
+            assert!(
+                load_memory_snapshot(root.path(), [0; 16], IndexParams::default())
+                    .0
+                    .is_none()
+            );
             assert_eq!(warnings.load(Ordering::Relaxed), 0);
 
             let broken = root.path().join(format!("{:020}", 2));
             write_snapshot_manifest(&broken, 2, true);
             clean_interrupted_snapshots(root.path());
-            assert!(load_memory_snapshot(root.path(), [0; 16]).0.is_none());
+            assert!(
+                load_memory_snapshot(root.path(), [0; 16], IndexParams::default())
+                    .0
+                    .is_none()
+            );
             assert_eq!(warnings.load(Ordering::Relaxed), 1);
         });
     }
@@ -9585,7 +9762,7 @@ mod tests {
         .unwrap();
 
         clean_interrupted_snapshots(root.path());
-        let (snapshot, dir) = load_memory_snapshot(root.path(), [0; 16]);
+        let (snapshot, dir) = load_memory_snapshot(root.path(), [0; 16], IndexParams::default());
         assert_eq!(dir, Some(complete));
         assert_eq!(snapshot.unwrap().len(), 1);
         assert!(!partial.exists());
@@ -11975,7 +12152,7 @@ mod tests {
                 }
             };
             let events = crate::logging::capture_json(|| {
-                let (snapshot, _) = load_memory_snapshot(snapshots_root, [7; 16]);
+                let (snapshot, _) = load_memory_snapshot(snapshots_root, [7; 16], params);
                 assert!(snapshot.is_none());
                 let scan = brain_workers::hnsw_maint::RebuildScan::new(vec![(id, vector)]);
                 let (index, summary) = recover_memory_index(params, snapshot, scan).unwrap();
@@ -12052,7 +12229,8 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::IsADirectory);
             let cause = error.to_string();
             let events = crate::logging::capture_json(|| {
-                let (snapshot, bundle_dir) = load_memory_snapshot(root.path(), [7; 16]);
+                let (snapshot, bundle_dir) =
+                    load_memory_snapshot(root.path(), [7; 16], IndexParams::default());
                 assert!(snapshot.is_none());
                 assert!(bundle_dir.is_none());
 
@@ -12186,6 +12364,25 @@ mod tests {
         let bounds = fixture_namespace_bounds(capacity);
         let boot = crate::machine::reserve_boot_memory(None, &bounds).unwrap();
         ShardRuntimeMemory::from_boot(&boot, 0).namespace_store_partition(&bounds)
+    }
+
+    #[test]
+    fn shard_lexical_writer_pool_capacity_matches_machine_bounds() {
+        let dir = TempDir::new().unwrap();
+        let catalog = brain_storage::NamespaceCatalog::reconcile(dir.path(), &[]).unwrap();
+        let dirs = brain_ops::test_support::lexical_dirs_for_tests(catalog, []);
+        for count in [1, 3] {
+            let bounds = brain_core::bounds::MachineBounds {
+                text_writers_per_shard: count,
+                ..*brain_core::bounds::active()
+            };
+            assert_eq!(
+                shard_lexical_indexes(dirs.clone(), &bounds)
+                    .writers()
+                    .total(),
+                count
+            );
+        }
     }
 
     #[test]

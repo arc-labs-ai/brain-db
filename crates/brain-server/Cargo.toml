@@ -25,6 +25,9 @@ telemetry = ["brain-telemetry/telemetry", "brain-storage/telemetry", "dep:reqwes
 summarizer-llm = []
 summarizer-ollama = ["dep:reqwest"]
 wal-crash-test-hooks = []
+# Test-only seams: a pinnable request clock, a held processing lag and a held
+# Committing window (`shard::deterministic_hooks`). Off in every real build.
+deterministic-test-hooks = []
 
 [dependencies]
 # The import set is kept minimal so this crate compiles on non-Linux hosts.

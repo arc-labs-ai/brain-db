@@ -889,3 +889,137 @@ async fn server_ping_fires_after_idle_timeout() {
 
     server.stop().await;
 }
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_request_panic_returns_internal_and_shard_serves_on() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_name = "request-panic";
+    let space_id = brain_core::SpaceId::derive_from_string("test", space_name).into();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos() as u64;
+    let key = server
+        .auth_store
+        .mint_with_space_name(
+            [0; 16],
+            [0; 16],
+            "test".to_owned(),
+            space_id,
+            Some(space_name.to_owned()),
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            now,
+        )
+        .expect("mint named space key");
+    complete_handshake(&mut client, key.secret_bytes.as_ref()).await;
+
+    let create = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
+    });
+    Request::DispatchOp
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm native request panic");
+    for stream_id in [1, 3] {
+        send_frame(
+            &mut client,
+            Frame::new(
+                Opcode::SpaceCreateReq.as_u16(),
+                FLAG_EOS,
+                stream_id,
+                create.encode(),
+            ),
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(10), read_one_frame(&mut client))
+            .await
+            .expect("native reply deadline")
+            .expect("read native reply");
+        assert_eq!(reply.header.stream_id_u32(), stream_id);
+        let opcode = if stream_id == 1 {
+            Opcode::Error
+        } else {
+            Opcode::SpaceCreateResp
+        };
+        assert_eq!(reply.header.opcode_u16(), opcode.as_u16());
+        match ResponseBody::decode(opcode, support_harness::operation_frame_body(&reply))
+            .expect("decode native reply")
+        {
+            ResponseBody::Error(error) => {
+                assert_eq!(error.code, ErrorCodeWire::Internal);
+                assert_eq!(
+                    error.category,
+                    brain_protocol::shared::enums::ErrorCategoryWire::Internal
+                );
+                assert_eq!(error.retry_after_ms, None);
+            }
+            ResponseBody::SpaceCreate(created) => assert!(created.created),
+            other => panic!("unexpected native reply: {other:?}"),
+        }
+    }
+    server.stop().await;
+}
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_index_panic_returns_request_error_and_shard_serves_on() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let shard = &server.handles[0];
+    let target = shard::RebuildTarget::MemoryHnsw;
+    Request::RebuildIndex
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm rebuild panic");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let result = shard.rebuild_index(target).await;
+        assert!(
+            matches!(&result, Err(shard::ShardError::Snapshot(message))
+                if message.contains("shard request panicked")),
+            "expected a rebuild request error, got {result:?}"
+        );
+        shard
+            .rebuild_index(target)
+            .await
+            .expect("next rebuild succeeds");
+    })
+    .await
+    .expect("rebuild replies before deadline");
+    server.stop().await;
+}
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lift_quarantine_panic_returns_request_error_and_shard_serves_on() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let shard = server.handles[0].clone();
+    Request::LiftQuarantine
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm quarantine lift panic");
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            shard.lift_quarantine(brain_storage::NamespaceUuid::allocate())
+        }),
+    )
+    .await
+    .expect("quarantine lift replies before deadline")
+    .expect("join quarantine lift caller");
+    assert!(
+        matches!(&result, Err(shard::ShardError::RequestPanicked)),
+        "expected a quarantine lift request error, got {result:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), server.handles[0].ping())
+        .await
+        .expect("shard ping replies before deadline")
+        .expect("shard still serves");
+    server.stop().await;
+}

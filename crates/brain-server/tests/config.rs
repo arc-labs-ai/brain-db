@@ -641,7 +641,79 @@ fn env_numeric_looking_secret_stays_string() {
     env.insert("BRAIN__LLM__CREDENTIALS__KEK".into(), "99999".into());
     let (cfg, _) = Config::load_with_env(&path, &env).expect("digit secrets must load as strings");
     assert_eq!(cfg.admin.token.as_deref(), Some("48291057"));
-    assert_eq!(cfg.llm.credentials.kek.as_deref(), Some("99999"));
+    assert!(
+        cfg.llm.credentials.kek.as_deref() == Some("99999"),
+        "llm.credentials.kek must preserve a digit-only environment value"
+    );
+}
+
+#[test]
+fn credential_kek_is_trimmed_and_rejects_blank_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let kek = "a1".repeat(32);
+    let path = write_tmp(
+        &dir,
+        &format!("{MINIMAL_CONFIG}\n[llm.credentials]\nkek = \"{kek}\\n\"\n"),
+    );
+    let (from_toml, _) = Config::load_with_env(&path, &HashMap::new()).unwrap();
+
+    write_tmp(&dir, MINIMAL_CONFIG);
+    let env = HashMap::from([("BRAIN__LLM__CREDENTIALS__KEK".into(), format!(" {kek} "))]);
+    let (from_env, _) = Config::load_with_env(&path, &env).unwrap();
+    assert!(
+        from_toml.llm.credentials.kek.as_deref() == Some(kek.as_str()),
+        "llm.credentials.kek must trim trailing whitespace in TOML"
+    );
+    assert!(
+        from_toml.llm.credentials.kek == from_env.llm.credentials.kek,
+        "llm.credentials.kek must match across TOML and environment input"
+    );
+
+    write_tmp(
+        &dir,
+        &format!("{MINIMAL_CONFIG}\n[llm.credentials]\nkek = \" \\t\\n \"\n"),
+    );
+    let error = Config::load_with_env(&path, &HashMap::new()).unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Invariant(message) if message == "llm.credentials.kek must not be blank"
+    ));
+}
+
+#[test]
+fn signing_seed_is_trimmed_and_rejects_blank_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = "b2".repeat(32);
+    let path = write_tmp(
+        &dir,
+        &format!("{MINIMAL_CONFIG}\n[keystore]\nsigning_seed = \"{seed}\\n\"\n"),
+    );
+    let (from_toml, _) = Config::load_with_env(&path, &HashMap::new()).unwrap();
+
+    write_tmp(&dir, MINIMAL_CONFIG);
+    let env = HashMap::from([("BRAIN__KEYSTORE__SIGNING_SEED".into(), format!(" {seed} "))]);
+    let (from_env, _) = Config::load_with_env(&path, &env).unwrap();
+    assert!(
+        from_toml.keystore.signing_seed.as_deref() == Some(seed.as_str()),
+        "keystore.signing_seed must trim trailing whitespace in TOML"
+    );
+    assert!(
+        from_toml.keystore.signing_seed == from_env.keystore.signing_seed,
+        "keystore.signing_seed must match across TOML and environment input"
+    );
+
+    write_tmp(
+        &dir,
+        &format!("{MINIMAL_CONFIG}\n[keystore]\nsigning_seed = \" \\t\\n \"\n"),
+    );
+    let error = Config::load_with_env(&path, &HashMap::new()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConfigError::Invariant(message) if message == "keystore.signing_seed must not be blank"
+        ),
+        "keystore.signing_seed must report the blank-field invariant"
+    );
 }
 
 #[test]
@@ -667,15 +739,24 @@ fn env_numeric_field_still_accepts_numeric_override() {
 
 #[test]
 fn env_wrong_typed_numeric_field_still_errors() {
-    // A non-numeric value for a genuinely numeric field must still fail
-    // fast — the string-preserving fix only covers string-typed targets.
+    // Refuse a non-numeric value for a numeric field and name the variable.
     let dir = tempfile::tempdir().unwrap();
     let path = write_tmp(&dir, MINIMAL_CONFIG);
-    let mut env = HashMap::new();
-    env.insert("BRAIN__STORAGE__SHARD_COUNT".into(), "notanumber".into());
-    let err = Config::load_with_env(&path, &env)
-        .expect_err("a string for a numeric field must fail deserialization");
-    assert!(matches!(err, ConfigError::Validate { .. }), "got: {err:?}");
+    for key in ["BRAIN__STORAGE__SHARD_COUNT", "BRAIN__Storage__Shard_Count"] {
+        let env = HashMap::from([(key.to_owned(), "notanumber".to_owned())]);
+        let err = Config::load_with_env(&path, &env)
+            .expect_err("a string for a numeric field must fail deserialization");
+        assert!(matches!(err, ConfigError::Validate { .. }), "got: {err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(key),
+            "expected override {key} in {message}"
+        );
+        assert!(
+            !message.contains("notanumber"),
+            "error exposes the override value"
+        );
+    }
 }
 
 #[test]
@@ -843,11 +924,7 @@ fn an_embedder_section_refuses_every_field_it_does_not_have() {
             "[embedder]\nkind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"\n\n[embedder.unexpected_table]\nenabled = true\n",
         ),
     ] {
-        let cfg_toml =
-            MINIMAL_CONFIG.replace(
-                EMBEDDER_SECTION,
-                section,
-            );
+        let cfg_toml = MINIMAL_CONFIG.replace(EMBEDDER_SECTION, section);
         let path = write_tmp(&dir, &cfg_toml);
         let err = Config::load_with_env(&path, &HashMap::new())
             .expect_err(label)

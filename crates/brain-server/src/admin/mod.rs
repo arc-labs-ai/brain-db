@@ -22,9 +22,12 @@
 //!   `BRAIN__ADMIN__TOKEN`) presented as `Authorization: Bearer <token>`.
 //!   Boot preflight refuses to start the server without a nonblank token.
 //!
-//! Unknown paths → `404 Not Found`. Routes
-//! that exist on the "other" listener also 404 — `/v1/workers` on
-//! `metrics_addr` and `/metrics` on `admin_addr` both fail closed.
+//! The admin listener returns `401 Unauthorized` for unauthenticated requests
+//! to `/v1` and paths under `/v1/`, regardless of method or route registration.
+//! Authenticated requests reach routing, which returns `404 Not Found` for
+//! unknown paths and `405 Method Not Allowed` for unsupported methods on a
+//! registered path. `/v1/workers` on `metrics_addr` and `/metrics` on
+//! `admin_addr` both return 404.
 //!
 //! [`AdminServer::new`] mounts both sets on one listener. Test-only;
 //! production must not use it.

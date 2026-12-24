@@ -441,8 +441,8 @@ impl Drop for Seat {
 }
 
 impl EventPages {
-    /// Leases for at most `read_capacity` (and never more than 32) parked
-    /// pages, each held for `idle_lease` after its page completes.
+    /// Running and parked pages share at most 32 leases and leave one
+    /// read permit for ordinary reads. Parked leases last for `idle_lease`.
     pub fn new(read_capacity: SpaceReadCapacity, idle_lease: Duration) -> Result<Self, OpError> {
         let secret = CURSOR_SECRET
             .get_or_init(brain_crypto::generate_kek)
@@ -450,7 +450,7 @@ impl EventPages {
             .map_err(|error| OpError::Internal(format!("event cursor key setup: {error}")))?;
         Ok(Self {
             secret,
-            capacity: MAX_LEASES.min(read_capacity.get()),
+            capacity: MAX_LEASES.min(read_capacity.get().saturating_sub(1)),
             idle_lease,
             leases: Mutex::default(),
         })
@@ -590,7 +590,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let (published, read) = self
             .acquire_read(
                 binding.key,
-                JobClass::Foreground,
+                JobClass::Background,
                 open_until,
                 Some(deadline),
             )

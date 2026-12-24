@@ -3,7 +3,8 @@
 //! # Precedence
 //!
 //! From lowest to highest: compiled defaults < TOML file < `BRAIN__`
-//! process environment overrides. Blank override values are ignored.
+//! process environment overrides. Override values are trimmed of surrounding
+//! whitespace before use. Blank values are ignored.
 //! The TOML path is selected in this order: `--config`, nonblank
 //! `BRAIN_CONFIG`, then `config/dev.toml` relative to the working directory.
 //! Env overrides follow the `BRAIN__SECTION__FIELD=value` pattern
@@ -362,6 +363,7 @@ pub struct KeystoreConfig {
     pub replica_dir: Option<PathBuf>,
 
     /// The destruction log's Ed25519 signing seed, as 64 hex characters.
+    /// Surrounding whitespace is trimmed. A blank TOML seed is refused.
     /// Override with `BRAIN__KEYSTORE__SIGNING_SEED`.
     ///
     /// Unset, the seed is loaded from — or created in — `dir`, exactly as
@@ -441,8 +443,9 @@ impl Default for LlmConfig {
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmCredentialsConfig {
-    /// The sealing key, as 64 hex characters. Override with
-    /// `BRAIN__LLM__CREDENTIALS__KEK`.
+    /// The sealing key, as 64 hex characters. Config loading trims surrounding
+    /// whitespace and rejects a blank TOML value unless an environment override
+    /// supplies a key. Override with `BRAIN__LLM__CREDENTIALS__KEK`.
     ///
     /// Unset, Brain generates one into the data directory on first boot, so a
     /// fresh install seals tenant keys with no operator configuration. That
@@ -805,7 +808,7 @@ impl OpenaiEmbedderConfig {
                     "`[embedder]` names no key source; set exactly one of `key_env` \
                      or `key_file`"
                         .to_owned(),
-                ))
+                ));
             }
         };
         let key = key.trim().to_owned();
@@ -2119,8 +2122,9 @@ fn default_service_name() -> String {
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Required operator secret. Every admin HTTP request must present it as
-    /// `Authorization: Bearer <token>`. Startup preflight rejects a missing
-    /// or blank token.
+    /// `Authorization: Bearer <token>`. Loading trims surrounding whitespace
+    /// so startup preflight and the admin gate use the same secret.
+    /// Startup preflight rejects a missing or blank token.
     #[serde(default)]
     pub token: Option<String>,
 }
@@ -2255,11 +2259,12 @@ pub enum ConfigError {
         message: String,
     },
 
-    #[error("config validation error at {path}: {source}")]
+    #[error("config validation error at {path}: {}", validation_detail(.override_key.as_deref(), .source))]
     Validate {
         path: PathBuf,
+        override_key: Option<String>,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
 
     #[error("{0} does not name a config field")]
@@ -2268,7 +2273,9 @@ pub enum ConfigError {
     #[error("{} required settings are missing", .0.len())]
     MissingRequired(Vec<String>),
 
-    #[error("bad byte suffix: '{0}' (expected one of: KiB, MiB, GiB, TiB, KB, MB, GB, B, or bare digits)")]
+    #[error(
+        "bad byte suffix: '{0}' (expected one of: KiB, MiB, GiB, TiB, KB, MB, GB, B, or bare digits)"
+    )]
     BadByteSuffix(String),
 
     #[error("byte value '{0}' is not a valid unsigned integer")]
@@ -2279,6 +2286,14 @@ pub enum ConfigError {
 
     #[error("invalid config: {0}")]
     Invariant(String),
+}
+
+fn validation_detail(key: Option<&str>, source: &toml::de::Error) -> String {
+    match key {
+        // Report the override key without exposing its value.
+        Some(key) => format!("invalid value for override {key}"),
+        None => source.to_string(),
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -2342,6 +2357,24 @@ pub struct EnvOverrides {
     pub ignored_empty_keys: Vec<String>,
 }
 
+impl EnvOverrides {
+    fn key_for_validation_error(&self, error: &toml::de::Error) -> Option<&str> {
+        let rendered = error.to_string();
+        // Spanless TOML validation errors append the field path (toml_edit 0.22.27, src/error.rs:128–130).
+        let field = rendered
+            .strip_prefix(error.message())?
+            .trim()
+            .strip_prefix("in `")?
+            .strip_suffix('`')?;
+        let key = format!("BRAIN__{}", field.replace('.', "__"));
+        self.override_keys
+            .iter()
+            .rev()
+            .find(|applied| applied.eq_ignore_ascii_case(&key))
+            .map(String::as_str)
+    }
+}
+
 /// Apply overrides to scalar fields, preserving TOML values for blank inputs.
 fn apply_env_overrides(
     value: &mut toml::Value,
@@ -2364,8 +2397,8 @@ fn apply_env_overrides(
             return Err(ConfigError::UnknownEnvKey(key.clone()));
         }
 
-        let val = &env[key];
-        if val.trim().is_empty() {
+        let val = env[key].trim();
+        if val.is_empty() {
             overrides.ignored_empty_keys.push(key.clone());
         } else {
             set_path(value, &path, val, &reference);
@@ -2434,7 +2467,7 @@ fn reference_leaf_is_string(reference: &toml::Value, path: &[String]) -> bool {
     )
 }
 
-/// Coerce a raw env-var string to the most specific TOML scalar that fits.
+/// Coerce a trimmed env-var string to the most specific TOML scalar that fits.
 /// When `force_string` is set the value is kept verbatim as a `String` — this
 /// is how string-typed targets (secrets, model ids, addresses, paths) accept
 /// values that happen to look numeric or boolean. Byte-size strings (e.g.
@@ -2519,6 +2552,25 @@ impl Config {
                 message: error.message().to_owned(),
             }
         })?;
+        if let Some(toml::Value::String(token)) = value
+            .get_mut("admin")
+            .and_then(|table| table.get_mut("token"))
+        {
+            *token = token.trim().to_owned();
+        }
+        if let Some(toml::Value::String(kek)) = value
+            .get_mut("llm")
+            .and_then(|table| table.get_mut("credentials"))
+            .and_then(|table| table.get_mut("kek"))
+        {
+            *kek = kek.trim().to_owned();
+        }
+        if let Some(toml::Value::String(seed)) = value
+            .get_mut("keystore")
+            .and_then(|table| table.get_mut("signing_seed"))
+        {
+            *seed = seed.trim().to_owned();
+        }
         let overrides = apply_env_overrides(&mut value, env)?;
         for (name, field) in [
             (
@@ -2545,7 +2597,10 @@ impl Config {
         }
         let cfg: Config = value.try_into().map_err(|source| ConfigError::Validate {
             path: path.to_owned(),
-            source,
+            override_key: overrides
+                .key_for_validation_error(&source)
+                .map(str::to_owned),
+            source: Box::new(source),
         })?;
         cfg.validate_post()?;
         Ok((cfg, overrides))
@@ -2661,6 +2716,16 @@ impl Config {
 
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
+        if self.llm.credentials.kek.as_deref() == Some("") {
+            return Err(ConfigError::Invariant(
+                "llm.credentials.kek must not be blank".into(),
+            ));
+        }
+        if self.keystore.signing_seed.as_deref() == Some("") {
+            return Err(ConfigError::Invariant(
+                "keystore.signing_seed must not be blank".into(),
+            ));
+        }
         self.retrieval.query_embed_hedge()?;
         self.shard.write_embed_hedge()?;
         let width = self.statement_vectors.width;

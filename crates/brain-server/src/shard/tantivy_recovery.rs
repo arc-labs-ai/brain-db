@@ -8,11 +8,13 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, SpaceId};
 use brain_crypto::sealed::{DerivedLexicalFile, DerivedLexicalRecord, DerivedLexicalScope};
 use brain_crypto::{GenerationBindingId, KeystoreError, SealedSecret};
+use brain_index::tantivy_shard::LexicalCoverage;
 use brain_index::{
     IndexStatus, LexicalCipher, LexicalCipherError, LexicalDirs, LexicalFileRecord,
     LexicalGenerationIdentity, LexicalIndexes, LexicalOpenError, LexicalRecordKind, LexicalScope,
     SpaceAddress, SpaceLexical, TantivyRebuildReason,
 };
+use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
     select_active_space, ActiveSpaceSelectionError, GenerationKeyError, GenerationLexicalKey,
     GenerationReadKeys, MetadataDb, PlacementState, PublishedSpaceRecords, RowScope,
@@ -25,6 +27,7 @@ use brain_ops::index::text_indexer::{
 use brain_planner::executor::context::NamespaceStores;
 use brain_storage::layout::{MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR};
 use brain_storage::{NamespacePaths, SpaceGenerationPaths, SpaceIdentity};
+use redb::ReadableTable;
 use tantivy::directory::error::OpenReadError;
 use tantivy::TantivyError;
 use thiserror::Error;
@@ -133,8 +136,13 @@ enum RebuildCause {
     Open,
     Schema,
     Language,
+    Analyzer,
     Commit,
     RecordsReconciled,
+    CoverageBehindRecords {
+        index_lsn: Option<u64>,
+        records_lsn: u64,
+    },
 }
 
 impl RebuildCause {
@@ -144,8 +152,10 @@ impl RebuildCause {
             Self::Open => "incomplete_index",
             Self::Schema => "schema_mismatch",
             Self::Language => "language_mismatch",
+            Self::Analyzer => "analyzer_changed",
             Self::Commit => "invalid_commit",
             Self::RecordsReconciled => "records_reconciled",
+            Self::CoverageBehindRecords { .. } => "coverage_behind_records",
         }
     }
 }
@@ -157,6 +167,7 @@ impl From<TantivyRebuildReason> for RebuildCause {
             TantivyRebuildReason::OpenFailed(_) => Self::Open,
             TantivyRebuildReason::SchemaMismatch => Self::Schema,
             TantivyRebuildReason::LexicalLanguageMismatch { .. } => Self::Language,
+            TantivyRebuildReason::AnalyzerChanged => Self::Analyzer,
             TantivyRebuildReason::PayloadCorrupt(_) => Self::Commit,
         }
     }
@@ -201,11 +212,20 @@ impl RecoverySummary {
             return;
         }
         self.rebuilt += 1;
+        let (index_lsn, records_lsn) = match cause {
+            RebuildCause::CoverageBehindRecords {
+                index_lsn,
+                records_lsn,
+            } => (index_lsn, Some(records_lsn)),
+            _ => (None, None),
+        };
         tracing::warn!(
             namespace = space.namespace().raw(),
             space = %space.space().0,
             scope = scope_name(report.scope),
             reason = cause.name(),
+            index_lsn = index_lsn,
+            records_lsn = records_lsn,
             rows = report.rows_processed,
             duration_ms = report.duration.as_millis() as u64,
             "lexical index rebuilt",
@@ -603,7 +623,7 @@ impl GenerationLexical {
 
         let physical = lexical_identity(identity).map_err(|error| placement_error(space, error))?;
         let opened = SpaceLexical::open_generation(recovery.dirs, space, physical)?;
-        let memory = rebuild_cause(
+        let mut memory = rebuild_cause(
             recovery.dirs,
             opened.memory_status,
             &opened.lexical.memory_text,
@@ -618,10 +638,7 @@ impl GenerationLexical {
         } else {
             statements
         };
-        drop(opened.lexical);
-        recovery.indexes.release(space);
-
-        if memory.is_some() || statements.is_some() {
+        {
             let pinned = self
                 .pin(space, control, placement, &custody)?
                 .open_clean_pinned(self.bounds.page_cache_bytes())
@@ -630,19 +647,45 @@ impl GenerationLexical {
                 .0
                 .read_txn()
                 .map_err(|error| placement_error(space, error))?;
-            let source = RebuildSnapshot::new(
-                identity,
-                RowScope::new(space.namespace(), space.space()),
-                &txn,
-                &keys,
-            )?;
-            if let Some(reason) = memory {
-                let report = rebuild_memory_text(recovery.dirs, &source).map_err(rebuild_error)?;
-                recovery.summary.record_rebuild(space, reason, report);
+            if memory.is_none() {
+                let records_lsn = txn
+                    .open_table(NEXT_LSN_TABLE)
+                    .map_err(|error| placement_error(space, error))?
+                    .get(())
+                    .map_err(|error| placement_error(space, error))?
+                    .map_or(0, |row| row.value().saturating_sub(1));
+                let handle = &opened.lexical.memory_text;
+                let path = recovery.dirs.dir(space, handle.scope)?;
+                let coverage = LexicalCoverage::load(&handle.index, physical, handle.scope)
+                    .map_err(|source| LexicalOpenError::Open {
+                        space,
+                        scope: handle.scope,
+                        path,
+                        source,
+                    })?;
+                memory = coverage_rebuild_cause(coverage, records_lsn);
             }
-            if let Some(reason) = statements {
-                let report = rebuild_statements(recovery.dirs, &source).map_err(rebuild_error)?;
-                recovery.summary.record_rebuild(space, reason, report);
+            drop(opened.lexical);
+            recovery.indexes.release(space);
+            if memory.is_some() || statements.is_some() {
+                let source = RebuildSnapshot::new(
+                    identity,
+                    RowScope::new(space.namespace(), space.space()),
+                    &txn,
+                    &keys,
+                )?;
+                if let Some(reason) = memory {
+                    let report =
+                        rebuild_memory_text(recovery.dirs, recovery.indexes.writers(), &source)
+                            .map_err(rebuild_error)?;
+                    recovery.summary.record_rebuild(space, reason, report);
+                }
+                if let Some(reason) = statements {
+                    let report =
+                        rebuild_statements(recovery.dirs, recovery.indexes.writers(), &source)
+                            .map_err(rebuild_error)?;
+                    recovery.summary.record_rebuild(space, reason, report);
+                }
             }
         }
         recovery
@@ -885,6 +928,18 @@ fn rebuild_error(error: RebuildError) -> RecoveryError {
     }
 }
 
+fn coverage_rebuild_cause(coverage: LexicalCoverage, records_lsn: u64) -> Option<RebuildCause> {
+    let index_lsn = match coverage {
+        LexicalCoverage::Complete(index_lsn) if index_lsn < records_lsn => Some(index_lsn),
+        LexicalCoverage::Unavailable if records_lsn > 0 => None,
+        _ => return None,
+    };
+    Some(RebuildCause::CoverageBehindRecords {
+        index_lsn,
+        records_lsn,
+    })
+}
+
 fn rebuild_cause(
     dirs: &dyn LexicalDirs,
     status: IndexStatus,
@@ -1020,3 +1075,20 @@ impl<'a> LexicalRecovery<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::{coverage_rebuild_cause, LexicalCoverage, RebuildCause};
+
+    #[test]
+    fn unavailable_coverage_requires_rebuild_for_committed_records() {
+        assert!(matches!(
+            coverage_rebuild_cause(LexicalCoverage::Unavailable, 1),
+            Some(RebuildCause::CoverageBehindRecords {
+                index_lsn: None,
+                records_lsn: 1,
+            })
+        ));
+        assert!(coverage_rebuild_cause(LexicalCoverage::Unavailable, 0).is_none());
+    }
+}

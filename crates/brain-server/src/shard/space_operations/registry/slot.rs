@@ -603,9 +603,10 @@ pub enum SlotReadError {
 impl From<SlotReadError> for OpError {
     fn from(error: SlotReadError) -> Self {
         match error {
-            SlotReadError::Draining => OpError::NamespaceStorageUnavailable {
-                detail: error.to_string(),
-            },
+            SlotReadError::Draining => OpError::space_records(
+                ResidentSpaceRecordsError::Access(SpaceAccessError::Draining),
+                OpError::RecallRecords,
+            ),
             SlotReadError::Refused(_) => OpError::Internal(error.to_string()),
         }
     }

@@ -258,6 +258,15 @@ async fn http_request(addr: SocketAddr, method: &str, path: &str) -> (u16, Strin
     let req = format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.expect("send");
     stream.flush().await.expect("flush");
+    read_http_response(stream).await
+}
+
+/// Single-shot authenticated request. Returns status, headers and body.
+async fn http_request_authed(addr: SocketAddr, method: &str, path: &str) -> (u16, String, String) {
+    read_http_response(open_authed_request(addr, method, path).await).await
+}
+
+async fn read_http_response(mut stream: TcpStream) -> (u16, String, String) {
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read");
     let response = std::str::from_utf8(&buf).expect("UTF-8 response");
@@ -2363,6 +2372,16 @@ async fn admin_shard_routes_are_read_only() {
     let path = "/v1/shards";
 
     let (code, headers, body) = http_request(addr, "POST", path).await;
+    assert_eq!(code, 401, "{body}");
+    assert!(
+        !headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .any(|(name, _)| name.eq_ignore_ascii_case("allow")),
+        "{headers}"
+    );
+
+    let (code, headers, body) = http_request_authed(addr, "POST", path).await;
     assert_eq!(code, 405, "{body}");
     assert!(
         headers
