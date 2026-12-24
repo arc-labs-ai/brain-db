@@ -267,7 +267,7 @@ Each type's payload format is specified below.
 
 ### 4. Flags byte
 
-The `flags` byte defines **no** bit: every bit is reserved and written zero. A typed space record (`0x65..=0x70`) carrying a non-zero flags byte is refused at recovery.
+The `flags` byte defines **no** bit: every bit is reserved and written zero. Recovery refuses non-zero flags on typed space records (`0x65..=0x70`) and operation receipts (`0x71`).
 
 That is the whole of the flags byte. There is no transaction-membership bit, no coalescing bit and no replayed bit:
 
@@ -607,6 +607,7 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x66 | SPACE_TRANSACTION | exact-space transaction, including source-aware ENCODE, grouped memory lifecycle (§6), session, schema-page requeue and backfill members |
 | 0x68 | SPACE_DERIVATION | generation-scoped assertion publication or settlement, or a separately authored graph write |
 | 0x6C | SPACE_SCHEMA | checked schema activation and initial rebuild state |
+| 0x71 | OPERATION_RECEIPT | one completed keyed operation's receipt |
 
 `SpaceDerivationPayload` is the sole WAL carrier that publishes assertion
 sets. Its sealed extraction entry carries `AssertionSetRows`, the shared
@@ -740,6 +741,28 @@ redb tables (see [`../10_metadata/02_table_layout.md`](../10_metadata/02_table_l
 §14) if missing or corrupt.
 
 A replay failure caused by the **record's own illegality** — a create the API already refused — is a skip, not corruption; see [`04_recovery.md`](04_recovery.md) §5a. The distinction is what keeps one legitimately-refused request from making a shard permanently unbootable.
+
+### 22. OPERATION_RECEIPT payload
+
+| Field | Encoding |
+|---|---|
+| Namespace ID | 16 bytes |
+| Space ID | 16 bytes |
+| Idempotency key | 16 bytes |
+| Completion time | `u64` little-endian Unix seconds |
+| Receipt length | `u32` little-endian byte count |
+| Receipt | That many bytes of CBOR |
+
+The receipt must be nonempty and the complete payload must fit the WAL payload
+limit. The record header carries the low 64 bits of the space ID. The shard's
+receipt ledger durably appends the record after the keyed operation completes
+and before it sends the reply. The record stands alone outside transaction
+envelopes. A receipt encoding or append failure releases the key for a retry.
+
+The receipt store commits non-durably. A shard checkpoint makes those commits
+durable. Recovery re-applies every receipt above the checkpoint's
+`durable_lsn` and keeps an existing live receipt for the same key.
+
 
 ## Durability
 

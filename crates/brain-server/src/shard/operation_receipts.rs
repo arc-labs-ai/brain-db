@@ -9,12 +9,13 @@ use std::{
 };
 
 use brain_metadata::receipt_store::{CompletedReceipt, ReceiptStore};
-use brain_ops::OpError;
+use brain_ops::{writer::WalSink, OpError, RedbCommittedWatermark};
 use brain_protocol::{
     envelope::ServerRequestId,
     ops::receipt_lookup::{ReceiptLookupBy, ReceiptLookupResponse},
     receipt::Receipt,
 };
+use brain_storage::wal::record::Lsn;
 use tracing::Instrument;
 
 const FLUSH_WINDOW: Duration = Duration::from_millis(5);
@@ -42,11 +43,13 @@ enum Entry {
     Resolving(ServerRequestId),
     /// The key's operation is running.
     InFlight(ServerRequestId),
-    Complete(Box<Receipt>, u64),
+    Complete(Box<Receipt>, u64, Lsn),
 }
 
 pub struct OperationReceipts {
     store: Arc<ReceiptStore>,
+    wal: Arc<dyn WalSink>,
+    watermark: RedbCommittedWatermark,
     pending: RefCell<HashMap<Key, Entry>>,
     #[cfg(feature = "telemetry")]
     pending_receipts: Cell<usize>,
@@ -75,11 +78,34 @@ pub struct Flight {
 }
 
 impl Flight {
-    pub fn complete(self, receipt: Receipt) {
+    pub async fn complete(self, receipt: Receipt) {
+        let at = unix_seconds();
+        let completed = CompletedReceipt::new(
+            self.key.scope.namespace,
+            self.key.scope.space,
+            self.key.key,
+            receipt,
+            at,
+        );
+        let record = match completed.to_wal() {
+            Ok(payload) => payload.wal_record(brain_ops::clock::now_unix_nanos()),
+            Err(error) => {
+                tracing::warn!(%error, "operation receipt could not be encoded");
+                return;
+            }
+        };
+        let receipt = completed.into_receipt();
+        let lsn = match self.ledger.wal.append(record).await {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                tracing::warn!(%error, "operation receipt could not be appended to WAL");
+                return;
+            }
+        };
         self.ledger
             .pending
             .borrow_mut()
-            .insert(self.key, Entry::Complete(Box::new(receipt), unix_seconds()));
+            .insert(self.key, Entry::Complete(Box::new(receipt), at, lsn));
         #[cfg(feature = "telemetry")]
         self.ledger
             .pending_receipts
@@ -104,10 +130,16 @@ impl Drop for Flight {
 }
 
 impl OperationReceipts {
-    pub fn new(store: Arc<ReceiptStore>) -> Self {
+    pub fn new(
+        store: Arc<ReceiptStore>,
+        wal: Arc<dyn WalSink>,
+        watermark: RedbCommittedWatermark,
+    ) -> Self {
         Self {
-            entries: Cell::new(store.entries_at_open()),
+            entries: Cell::new(store.startup_entries()),
             store,
+            wal,
+            watermark,
             pending: RefCell::new(HashMap::with_capacity(ReceiptStore::BATCH_LIMIT)),
             #[cfg(feature = "telemetry")]
             pending_receipts: Cell::new(0),
@@ -171,7 +203,7 @@ impl OperationReceipts {
         poll_fn(|cx| match self.pending.borrow().get(key) {
             None => Poll::Ready(None),
             Some(Entry::InFlight(_)) => Poll::Ready(Some(Admission::InFlight)),
-            Some(Entry::Complete(receipt, _)) => {
+            Some(Entry::Complete(receipt, _, _)) => {
                 Poll::Ready(Some(Admission::Existing(receipt.clone())))
             }
             Some(Entry::Resolving(_)) => {
@@ -239,7 +271,7 @@ impl OperationReceipts {
                     let request_id = match entry {
                         Entry::Resolving(_) => return None,
                         Entry::InFlight(request_id) => *request_id,
-                        Entry::Complete(receipt, _) => receipt.server_request_id,
+                        Entry::Complete(receipt, _, _) => receipt.server_request_id,
                     };
                     (id == request_id).then_some(entry)
                 }),
@@ -249,7 +281,7 @@ impl OperationReceipts {
             entry.and_then(|entry| match entry {
                 Entry::Resolving(_) => None,
                 Entry::InFlight(_) => Some(ReceiptLookupResponse::InFlight),
-                Entry::Complete(receipt, _) => Some(ReceiptLookupResponse::Found {
+                Entry::Complete(receipt, _, _) => Some(ReceiptLookupResponse::Found {
                     receipt: receipt.clone(),
                 }),
             })
@@ -329,20 +361,30 @@ impl OperationReceipts {
     pub async fn flush(&self) {
         self.flush_at.set(None);
         drop(self.flush_waiter.take());
-        let mut completed = Vec::new();
-        let mut batch = Vec::new();
-        for (&key, entry) in &*self.pending.borrow() {
-            if let Entry::Complete(receipt, at) = entry {
-                completed.push(key);
-                batch.push(CompletedReceipt::new(
-                    key.scope.namespace,
-                    key.scope.space,
-                    key.key,
-                    receipt.as_ref().clone(),
-                    *at,
-                ));
+        let (positions, batch): (Vec<_>, Vec<_>) = {
+            let pending = self.pending.borrow();
+            let mut completed = Vec::new();
+            for (&key, entry) in &*pending {
+                if let Entry::Complete(receipt, at, lsn) = entry {
+                    completed.push((*lsn, key, receipt.as_ref(), *at));
+                }
             }
-        }
+            // Capacity eviction must observe the same insertion order as WAL replay.
+            completed.sort_unstable_by_key(|(lsn, _, _, _)| lsn.raw());
+            completed
+                .into_iter()
+                .map(|(lsn, key, receipt, at)| {
+                    let receipt = CompletedReceipt::new(
+                        key.scope.namespace,
+                        key.scope.space,
+                        key.key,
+                        receipt.clone(),
+                        at,
+                    );
+                    ((lsn, key), receipt)
+                })
+                .unzip()
+        };
         if batch.is_empty() {
             return;
         }
@@ -362,8 +404,9 @@ impl OperationReceipts {
                 let mut pending = self.pending.borrow_mut();
                 #[cfg(feature = "telemetry")]
                 self.pending_receipts
-                    .set(self.pending_receipts.get() - completed.len());
-                for key in completed {
+                    .set(self.pending_receipts.get() - positions.len());
+                for (lsn, key) in positions {
+                    self.watermark.commit(lsn.raw(), lsn.raw());
                     pending.remove(&key);
                 }
                 drop(pending);
@@ -386,7 +429,7 @@ impl brain_telemetry::MemoryFootprint for OperationReceipts {
     }
 }
 
-fn unix_seconds() -> u64 {
+pub fn unix_seconds() -> u64 {
     match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_secs(),
         Err(error) => {
@@ -398,22 +441,61 @@ fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{future::Future, num::NonZeroU64, pin::Pin};
+
+    use brain_ops::writer::{NoopWalSink, WalSinkError};
+    use brain_storage::wal::record::WalRecord;
 
     use brain_protocol::receipt::ReceiptOutcome;
     use glommio::{timer, LocalExecutorBuilder};
 
     use super::*;
 
+    struct ReservingWal {
+        inner: NoopWalSink,
+        watermark: RedbCommittedWatermark,
+    }
+
+    impl WalSink for ReservingWal {
+        fn append<'a>(
+            &'a self,
+            record: WalRecord,
+        ) -> Pin<Box<dyn Future<Output = Result<Lsn, WalSinkError>> + Send + 'a>> {
+            Box::pin(async move {
+                let lsn = self.inner.append(record).await?;
+                self.watermark.reserve(lsn.raw(), lsn.raw());
+                Ok(lsn)
+            })
+        }
+
+        fn append_many<'a>(
+            &'a self,
+            records: Vec<WalRecord>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Lsn>, WalSinkError>> + Send + 'a>> {
+            Box::pin(async move {
+                let lsns = self.inner.append_many(records).await?;
+                if let Some((first, last)) = lsns.first().zip(lsns.last()) {
+                    self.watermark.reserve(first.raw(), last.raw());
+                }
+                Ok(lsns)
+            })
+        }
+    }
+
     fn open_ledger(dir: &tempfile::TempDir) -> Rc<OperationReceipts> {
         let store = ReceiptStore::open(
             &dir.path().join("receipts.redb"),
             NonZeroU64::new(16).unwrap(),
             NonZeroU64::new(60).unwrap(),
-            &brain_metadata::CheckpointDurability::default(),
+            &Arc::default(),
         )
         .expect("open receipt store");
-        Rc::new(OperationReceipts::new(Arc::new(store)))
+        let watermark = RedbCommittedWatermark::new();
+        let wal = Arc::new(ReservingWal {
+            inner: NoopWalSink::new(),
+            watermark: watermark.clone(),
+        });
+        Rc::new(OperationReceipts::new(Arc::new(store), wal, watermark))
     }
 
     #[cfg(feature = "telemetry")]
@@ -436,7 +518,9 @@ mod tests {
                     panic!("expected new receipt flight");
                 };
                 assert_eq!(ledger.memory_bytes(), baseline);
-                flight.complete(Receipt::new(1, id, ReceiptOutcome::Ok));
+                flight
+                    .complete(Receipt::new(1, id, ReceiptOutcome::Ok))
+                    .await;
                 assert_eq!(
                     ledger.memory_bytes() - baseline,
                     std::mem::size_of::<Receipt>() as u64
@@ -465,7 +549,9 @@ mod tests {
                 else {
                     panic!("expected a new flight");
                 };
-                flight.complete(Receipt::new(1, original, ReceiptOutcome::Ok));
+                flight
+                    .complete(Receipt::new(1, original, ReceiptOutcome::Ok))
+                    .await;
                 ledger.flush().await;
                 assert_eq!(ledger.entries(), 1, "the receipt is only on disk");
 
@@ -592,16 +678,17 @@ mod tests {
                 let before = Instant::now();
                 let mut flights = flights.into_iter();
                 let (first, receipt) = flights.next().unwrap();
-                first.complete(receipt);
+                first.complete(receipt).await;
                 let deadline = ledger.flush_at.get().expect("first receipt arms a flush");
                 let after = Instant::now();
                 assert!(deadline >= before + Duration::from_millis(5));
                 assert!(deadline <= after + Duration::from_millis(5));
                 for (flight, receipt) in flights {
-                    flight.complete(receipt);
+                    flight.complete(receipt).await;
                     assert_eq!(ledger.flush_at.get(), Some(deadline));
                 }
                 assert_eq!(ledger.flushes.get(), 0);
+                assert_eq!(ledger.watermark.load(), Lsn::ZERO.raw());
 
                 timer::timeout(Duration::from_secs(2), async {
                     while ledger.entries() < u64::from(COUNT) {
@@ -611,6 +698,7 @@ mod tests {
                 })
                 .await
                 .expect("receipt batch commits");
+                assert_eq!(ledger.watermark.load(), u64::from(COUNT));
                 assert_eq!(ledger.flushes.get(), 1);
                 assert_eq!(ledger.flush_at.get(), None);
                 let timer_wakeups = ledger.timer_wakeups.get();
