@@ -29,6 +29,12 @@ impl ComposeWindowLimits {
     }
 }
 
+/// Counts one token per four ASCII bytes (rounded up) and one per non-ASCII code point.
+#[must_use]
+pub fn estimate_tokens(text: &str) -> usize {
+    TokenEstimate::default().including(text).tokens()
+}
+
 pub fn sentence_spans(text: &str) -> impl Iterator<Item = Span> + '_ {
     let mut offset = 0;
     text.split_sentence_bounds().filter_map(move |sentence| {
@@ -94,7 +100,7 @@ impl TokenEstimate {
 
 /// Groups whole sentences within the estimated budget. An oversized sentence stays intact.
 pub fn plan(text: &str, limits: ComposeWindowLimits) -> Result<Vec<Span>, ComposeFailure> {
-    if TokenEstimate::default().including(text).tokens() <= limits.tokens {
+    if estimate_tokens(text) <= limits.tokens {
         return Ok(Vec::new());
     }
     let mut windows = Vec::new();

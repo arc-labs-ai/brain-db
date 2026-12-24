@@ -29,10 +29,11 @@ use serde_json::Value;
 
 use super::{
     collect_prior_entities, find_unfilled_placeholder, parse_verdict, relative_time_hint,
-    render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner, LLM_INPUT_TOKEN_BUDGET,
+    render_full_prompt, render_prompt, render_prompt_with_context, truncate_chars, LlmExtractor,
+    LlmExtractorInner, LLM_INPUT_TOKEN_BUDGET,
 };
 use crate::framework::assertion_stages::{
-    ComposeInput, ComposeStageLimits, DetectInput, DetectLimits, MemoryOrigin,
+    estimate_tokens, ComposeInput, ComposeStageLimits, DetectInput, DetectLimits, MemoryOrigin,
 };
 use crate::framework::extractor::{
     ExtractionContext, ExtractionStatus, Extractor, ExtractorContext, NeighborMemory,
@@ -1575,6 +1576,56 @@ fn extract_with_context_drops_lowest_similarity_neighbors_when_over_budget() {
         stats.approx_input_tokens,
     );
     assert!(body.contains("## Recent context"));
+}
+
+#[test]
+fn drops_cjk_summary_when_over_prompt_budget() {
+    let memory_id = brain_core::MemoryId::pack(0, 1, 0);
+    let memory_text = "m".repeat(14_800);
+    let context = ExtractorContext {
+        neighbors: Vec::new(),
+        summary: Some("記".repeat(400)),
+    };
+
+    let (body, stats) =
+        render_prompt_with_context("{TEXT}", &memory_text, &[], Some(&context), 0, memory_id);
+
+    assert!(!stats.summary_included, "CJK summary must be dropped");
+    assert!(!body.contains("## Rolling summary"));
+    assert!(body.contains(&memory_text));
+    assert!(stats.approx_input_tokens <= LLM_INPUT_TOKEN_BUDGET);
+}
+
+#[test]
+fn drops_cjk_neighbors_when_over_prompt_budget() {
+    let memory_id = MemoryId::pack(0, 1, 0);
+    let memory_text = "m".repeat(11_000);
+    let neighbor_text = "記".repeat(150);
+    let context = ExtractorContext {
+        neighbors: (0..12)
+            .map(|i| neighbor(&neighbor_text, 1.0 - i as f32 * 0.02, 0))
+            .collect(),
+        summary: None,
+    };
+    let all_neighbors: Vec<_> = context.neighbors.iter().collect();
+    let full_body = render_full_prompt(
+        "{TEXT}",
+        &memory_text,
+        &[],
+        &all_neighbors,
+        None,
+        0,
+        memory_id,
+    );
+    assert!(full_body.chars().count().div_ceil(4) as u64 <= LLM_INPUT_TOKEN_BUDGET);
+    assert!(estimate_tokens(&full_body) as u64 > LLM_INPUT_TOKEN_BUDGET);
+
+    let (_, stats) =
+        render_prompt_with_context("{TEXT}", &memory_text, &[], Some(&context), 0, memory_id);
+
+    assert!(stats.neighbors_included < context.neighbors.len());
+    assert!(stats.neighbors_included > 0);
+    assert!(stats.approx_input_tokens <= LLM_INPUT_TOKEN_BUDGET);
 }
 
 #[test]

@@ -46,7 +46,9 @@ use serde_json::Value;
 
 use super::cache::{cache_get, cache_put};
 use super::validation::{parse_freeform, FreeformError, ResponseSchema};
-use crate::framework::assertion_stages::{ComposeInput, ComposePort, StageFuture, StageOutput};
+use crate::framework::assertion_stages::{
+    estimate_tokens, ComposeInput, ComposePort, StageFuture, StageOutput,
+};
 use crate::framework::extractor::ExtractionOverflow;
 use crate::framework::extractor::{
     ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
@@ -482,7 +484,7 @@ impl LlmExtractor {
         // message and is never cached — that's the surface area that
         // carries the bounded inferential context.
         append_turn_speaker(&mut user_body, speaker);
-        stats.approx_input_tokens = approx_tokens_of(&user_body);
+        stats.approx_input_tokens = estimate_tokens(&user_body) as u64;
         let request = LlmRequest {
             model: model.to_string(),
             system_blocks: build_extractor_system_blocks(inner.examples.as_ref()),
@@ -1006,10 +1008,8 @@ pub struct BuildRequestStats {
     /// when the summary was absent, when the worker chose not to
     /// pass one, or when the budget gate dropped it.
     pub summary_included: bool,
-    /// Approximate input-token count of the final request, computed
-    /// via `LlmRequest::approx_input_tokens()` semantics
-    /// (`chars / 4`). The worker observes this on the
-    /// `llm_tokens_per_query` histogram.
+    /// Estimated tokens in the user message. Counts ASCII bytes in groups
+    /// of four (rounded up) and one token per non-ASCII code point.
     pub approx_input_tokens: u64,
 }
 
@@ -1168,7 +1168,7 @@ pub fn render_prompt_with_context(
     // inside the budget).
     let Some(ec) = extractor_context.filter(|c| !c.is_empty()) else {
         let body = render_prompt(template, memory_text, prior_entities, memory_id);
-        let approx_input_tokens = approx_tokens_of(&body);
+        let approx_input_tokens = estimate_tokens(&body) as u64;
         return (
             body,
             BuildRequestStats {
@@ -1220,7 +1220,7 @@ pub fn render_prompt_with_context(
             now_unix_nanos,
             memory_id,
         );
-        let tokens = approx_tokens_of(&body);
+        let tokens = estimate_tokens(&body) as u64;
         if tokens <= LLM_INPUT_TOKEN_BUDGET {
             return (
                 body,
@@ -1251,16 +1251,6 @@ pub fn render_prompt_with_context(
         }
         included -= 1;
     }
-}
-
-/// Approximate input tokens for `s` using the same `chars / 4`
-/// heuristic [`LlmRequest::approx_input_tokens`] uses. The system
-/// blocks contribute a fixed cost across every call (cached after
-/// the first); the per-call budget is dominated by the user message
-/// so estimating off the user body alone is conservative enough for
-/// gating.
-fn approx_tokens_of(s: &str) -> u64 {
-    (s.chars().count() as u64) / 4
 }
 
 /// Render the operator-declared prompt template against the runtime

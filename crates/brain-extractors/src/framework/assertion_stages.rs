@@ -29,7 +29,9 @@ pub use pipeline::{
     compose_windows, extract_assertions, extract_assertions_observed, ComposeWindowsError,
     ExtractionObservation, ExtractionPlan, MisfiledObject,
 };
-pub use windows::{sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS};
+pub use windows::{
+    estimate_tokens, sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS,
+};
 
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 

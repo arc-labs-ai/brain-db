@@ -856,7 +856,8 @@ pub struct NeighborMemory {
   passed `None`. The field is where one would land if a summarizer were wired.
 
 The hard cap is `LLM_INPUT_TOKEN_BUDGET = 4_000` approximate input tokens,
-counted as characters over four. Over budget, the prompt builder trims in a
+counted as ASCII bytes divided by four and rounded up, plus one token per
+non-ASCII character. Over budget, the prompt builder trims in a
 fixed order: **first the summary, then neighbors from the tail** — lowest
 similarity first, which is why the list is re-sorted by descending score before
 the loop. The memory text and the prior-entity block are the inviolable floor:
