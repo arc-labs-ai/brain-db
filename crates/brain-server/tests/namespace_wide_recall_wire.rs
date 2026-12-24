@@ -390,7 +390,10 @@ async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
     let (opcode, body) = round_trip(
         &mut acme,
         11,
-        RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
+        RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnAbortResp.as_u16(), "{body:?}");

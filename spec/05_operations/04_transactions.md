@@ -47,16 +47,28 @@ is on whatever shard the caller's space hashes to and it cannot be anywhere
 else.
 
 `TXN_BEGIN` carries no `space_id` (the connection's identity supplies it) and no
-`request_id` (the id *is* the key). `act_as` is fixed here and governs the whole
-transaction: `TXN_COMMIT` and `TXN_ABORT` carry no `act_as` of their own, so
-every buffered write commits under the identity the begin established.
+`request_id` (the id *is* the key). TXN_BEGIN fixes the delegation for the whole
+transaction. TXN_COMMIT and TXN_ABORT accept an optional `act_as`. The selector
+passes the same ACT_AS, `may_act` and grant checks as TXN_BEGIN, routes the
+request to its namespace's shard and resolves the transaction's space.
+A selector resolving a different space yields `TxnNotFound`. For an open
+transaction, TXN_COMMIT and TXN_ABORT require the full authority fixed by
+TXN_BEGIN (identity, namespace, space ID, space name, subject and trust tier)
+and the connection that began it. A mismatch in either yields `TxnNotFound`.
+Once the transaction is committed, any authorized commit for its `txn_id`
+that resolves its space returns the durable receipt.
+
+Without `act_as`, a commit uses the delegation fixed by TXN_BEGIN on the same
+connection, or the caller's own key-bound scope if there is no such delegation.
+A delegated client retrying a commit on a new connection must restate the
+selector to reach the receipt.
 
 The transaction is single-shard. Cross-shard transactions are not supported.
 
 ## 3. TXN_COMMIT
 
 ```
-TXN_COMMIT(txn_id) → TxnCommitResponse
+TXN_COMMIT(txn_id, act_as?) → TxnCommitResponse
 ```
 
 Brain:
@@ -79,7 +91,7 @@ see §18 for what that means for a retry.
 ## 4. TXN_ABORT
 
 ```
-TXN_ABORT(txn_id) → TxnAbortResponse
+TXN_ABORT(txn_id, act_as?) → TxnAbortResponse
 ```
 
 Brain:
@@ -191,8 +203,14 @@ protocol commitment, and keeping it static avoids a config key nobody tunes.
 
 ### `TxnNotFound` (0x0054)
 
-The `txn_id` never existed on this server. Distinct from the expiry case so a
-client can tell "I made this up" from "I was too slow".
+The server returns `TxnNotFound` for an unknown `txn_id` or when a commit or
+abort resolves a different space. For an open transaction, it also returns
+`TxnNotFound` if the request's authority (identity, namespace, space ID,
+space name, subject or trust tier) differs from the authority fixed by
+[`TXN_BEGIN`](#2-txn_begin), or if the request comes from a different
+connection. These cases share the same error to conceal whether the
+transaction exists in another scope. `TransactionTimeout` reports expiry
+for a transaction the caller can address.
 
 ### `TransactionTimeout` (0x0062)
 
@@ -306,13 +324,13 @@ stamps their idempotency rows inside the same redb write transaction that
 applies their phases — so a crash between "phases applied" and "idempotency
 stamped" is impossible.
 
-**`TxnCommitRequest` carries only `txn_id`.** There is no commit-level RequestId
-and therefore no cached commit response to replay. What protects a retry is the
-state machine: the first commit moves the transaction to `Committing` and then
-`Committed`, so a second `TXN_COMMIT` on the same id finds a transaction that is
-no longer `Active` and fails with `TransactionTimeout` (0x0062) rather than
-committing twice. A client that loses the ack learns the commit landed by
-reading the writes, not by replaying the commit.
+`TxnCommitRequest` carries `txn_id` and an optional `act_as`. There is no
+commit-level RequestId. The first commit moves the transaction from `Active`
+to `Committing` and then `Committed`. A retry in the same scope uses the
+durable receipt keyed by `txn_id` to replay the committed result without
+applying the writes again. After a restart, a commit finds the receipt by
+identifying its space through `act_as` or a space-bound key, and TXN_BEGIN
+for that id in the space is refused with `InvalidArgument`.
 
 ## 19. Visibility timing
 

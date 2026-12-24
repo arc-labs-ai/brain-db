@@ -175,6 +175,7 @@ mod open {
 
 mod receipts {
     use super::*;
+    use crate::fixture::{commit_as, commit_undelegated, OTHER};
 
     /// A FORGET of an already-forgotten memory is folded away at commit,
     /// leaving a transaction with no member to persist.
@@ -227,7 +228,6 @@ mod receipts {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "bug: a COMMIT naming no space, from a principal whose own scope resolves no space, cannot reach a durable receipt after a restart (R14 part 2: txn_id → space index)"]
     async fn an_empty_commit_answers_its_receipt_and_refuses_its_id_after_a_restart() {
         let mut node = Node::start().await;
         let (_, txn, committed) = empty_commit(&mut node.client().await).await;
@@ -242,6 +242,43 @@ mod receipts {
             .await
             .expect_err("a committed id is never admitted again");
         assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
+        node.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_naming_another_space_finds_no_transaction() {
+        let node = Node::start().await;
+        node.create(OTHER).await;
+        let mut client = node.client().await;
+        let txn = txn_id();
+        begin(&mut client, txn).await.expect("TXN_BEGIN");
+        let memory = encode(&mut client, SPACE, 0, "The kiosk takes cards.", Some(txn))
+            .await
+            .expect("buffered ENCODE")
+            .memory_id;
+        let error = commit_as(&mut client, txn, OTHER)
+            .await
+            .expect_err("another space cannot commit the transaction");
+        assert_eq!(error.code, ErrorCodeWire::TxnNotFound, "{error:?}");
+        assert_absent(&mut client, SPACE, memory).await;
+
+        let committed = commit(&mut client, txn).await.expect("TXN_COMMIT");
+        assert_eq!(committed.operations_applied, 1);
+        get(&mut client, SPACE, memory).await.expect("MEMORY_GET");
+        node.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_undelegated_commit_after_a_restart_finds_no_transaction() {
+        let mut node = Node::start().await;
+        let (_, txn, committed) = empty_commit(&mut node.client().await).await;
+        node.reopen_clean().await;
+        let mut client = node.client().await;
+        let error = commit_undelegated(&mut client, txn)
+            .await
+            .expect_err("the caller's own scope cannot find the delegated receipt");
+        assert_eq!(error.code, ErrorCodeWire::TxnNotFound, "{error:?}");
+        assert_eq!(commit(&mut client, txn).await, Ok(committed));
         node.finish().await;
     }
 

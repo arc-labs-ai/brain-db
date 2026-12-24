@@ -53,7 +53,10 @@ async fn seed(client: &mut Client) {
             assert!(matches!(encoded, ResponseBody::Encode(_)), "{encoded:?}");
         }
         let (_, committed) = client
-            .call(RequestBody::TxnCommit(TxnCommitRequest { txn_id }))
+            .call(RequestBody::TxnCommit(TxnCommitRequest {
+                txn_id,
+                act_as: None,
+            }))
             .await;
         let ResponseBody::TxnCommit(committed) = committed else {
             panic!("benchmark TXN_COMMIT failed: {committed:?}");

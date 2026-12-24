@@ -717,7 +717,10 @@ mod commit_window {
     const SWEEP_ROOM: Duration = Duration::from_millis(500);
 
     fn commit_req(txn_id: [u8; 16]) -> RequestBody {
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id })
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        })
     }
 
     /// Accepted journal events per memory of `members`, from a stopped server.

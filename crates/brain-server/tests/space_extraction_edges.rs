@@ -737,6 +737,7 @@ async fn transaction_members_extract_after_commit_only() {
         .memory_id;
     let (opcode, body) = owner
         .call(RequestBody::TxnAbort(TxnAbortRequest {
+            act_as: None,
             txn_id: aborted_txn,
         }))
         .await;
@@ -777,6 +778,7 @@ async fn transaction_members_extract_after_commit_only() {
         .memory_id;
     let (opcode, body) = owner
         .call(RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: committed_txn,
         }))
         .await;

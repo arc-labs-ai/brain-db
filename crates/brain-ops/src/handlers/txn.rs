@@ -2903,17 +2903,23 @@ mod tests {
             let abort_id = [32; 16];
             let claimed_id = [33; 16];
             let active_id = [34; 16];
-            let commit_req = TxnCommitRequest { txn_id: commit_id };
-            let abort_req = TxnAbortRequest { txn_id: abort_id };
+            let commit_req = || TxnCommitRequest {
+                txn_id: commit_id,
+                act_as: None,
+            };
+            let abort_req = || TxnAbortRequest {
+                txn_id: abort_id,
+                act_as: None,
+            };
             begin_for_test(test_begin_request(commit_id), [0; 16], &ctx)
                 .await
                 .unwrap();
-            let committed = commit_for_test(commit_req, &ctx).await.unwrap();
+            let committed = commit_for_test(commit_req(), &ctx).await.unwrap();
             assert_eq!(committed.committed_at_unix_nanos, clock.unix_nanos());
             begin_for_test(test_begin_request(abort_id), [0; 16], &ctx)
                 .await
                 .unwrap();
-            let aborted = abort_for_test(abort_req, &ctx).await.unwrap();
+            let aborted = abort_for_test(abort_req(), &ctx).await.unwrap();
             let short_begin = |txn_id| TxnBeginRequest {
                 timeout_seconds: 1,
                 ..test_begin_request(txn_id)
@@ -2925,23 +2931,35 @@ mod tests {
                 .await
                 .unwrap();
 
-            let claimed =
-                commit_while_claimed(TxnCommitRequest { txn_id: claimed_id }, &ctx, || async {
+            let claimed = commit_while_claimed(
+                TxnCommitRequest {
+                    txn_id: claimed_id,
+                    act_as: None,
+                },
+                &ctx,
+                || async {
                     clock.advance(Duration::from_secs(1));
                     assert!(matches!(
-                        commit_for_test(TxnCommitRequest { txn_id: active_id }, &ctx).await,
+                        commit_for_test(
+                            TxnCommitRequest {
+                                txn_id: active_id,
+                                act_as: None
+                            },
+                            &ctx
+                        )
+                        .await,
                         Err(OpError::TxnExpired)
                     ));
                     clock.set_unix(0);
                     clock.advance(Duration::from_nanos(28_999_999_999));
-                    let replay = commit_for_test(commit_req, &ctx).await.unwrap();
+                    let replay = commit_for_test(commit_req(), &ctx).await.unwrap();
                     assert_eq!(
                         replay.committed_at_unix_nanos,
                         committed.committed_at_unix_nanos
                     );
                     assert_eq!(replay.operations_applied, committed.operations_applied);
                     assert_eq!(
-                        abort_for_test(abort_req, &ctx)
+                        abort_for_test(abort_req(), &ctx)
                             .await
                             .unwrap()
                             .operations_discarded,
@@ -2950,43 +2968,75 @@ mod tests {
                     clock.set_unix(u64::MAX);
                     clock.advance(Duration::from_nanos(1));
                     assert!(matches!(
-                        commit_for_test(commit_req, &ctx).await,
+                        commit_for_test(commit_req(), &ctx).await,
                         Err(OpError::TxnNotFound)
                     ));
                     assert!(matches!(
-                        abort_for_test(abort_req, &ctx).await,
+                        abort_for_test(abort_req(), &ctx).await,
                         Err(OpError::TxnNotFound)
                     ));
                     assert!(matches!(
-                        abort_for_test(TxnAbortRequest { txn_id: claimed_id }, &ctx).await,
+                        abort_for_test(
+                            TxnAbortRequest {
+                                txn_id: claimed_id,
+                                act_as: None
+                            },
+                            &ctx
+                        )
+                        .await,
                         Err(OpError::TxnExpired)
                     ));
                     clock.advance(Duration::from_secs(1));
                     assert!(matches!(
-                        commit_for_test(TxnCommitRequest { txn_id: active_id }, &ctx).await,
+                        commit_for_test(
+                            TxnCommitRequest {
+                                txn_id: active_id,
+                                act_as: None
+                            },
+                            &ctx
+                        )
+                        .await,
                         Err(OpError::TxnNotFound)
                     ));
                     Ok(())
-                })
-                .await
-                .unwrap();
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(claimed.committed_at_unix_nanos, u64::MAX);
             assert_eq!(
-                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx)
-                    .await
-                    .unwrap()
-                    .committed_at_unix_nanos,
+                commit_for_test(
+                    TxnCommitRequest {
+                        txn_id: claimed_id,
+                        act_as: None
+                    },
+                    &ctx
+                )
+                .await
+                .unwrap()
+                .committed_at_unix_nanos,
                 u64::MAX
             );
             clock.advance(Duration::from_nanos(29_999_999_999));
-            assert!(
-                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx)
-                    .await
-                    .is_ok()
-            );
+            assert!(commit_for_test(
+                TxnCommitRequest {
+                    txn_id: claimed_id,
+                    act_as: None
+                },
+                &ctx
+            )
+            .await
+            .is_ok());
             clock.advance(Duration::from_nanos(1));
             assert!(matches!(
-                commit_for_test(TxnCommitRequest { txn_id: claimed_id }, &ctx).await,
+                commit_for_test(
+                    TxnCommitRequest {
+                        txn_id: claimed_id,
+                        act_as: None
+                    },
+                    &ctx
+                )
+                .await,
                 Err(OpError::TxnNotFound)
             ));
         });
@@ -3140,9 +3190,12 @@ mod tests {
                 store.entries.lock().sizes(),
                 (MAX_TXN_ENTRIES, 0, MAX_TXN_ENTRIES)
             );
-            let oldest = TxnCommitRequest { txn_id: oldest_id };
+            let oldest = || TxnCommitRequest {
+                txn_id: oldest_id,
+                act_as: None,
+            };
             assert_eq!(
-                commit_for_test(oldest, &ctx)
+                commit_for_test(oldest(), &ctx)
                     .await
                     .unwrap()
                     .committed_at_unix_nanos,
@@ -3158,16 +3211,29 @@ mod tests {
                 (MAX_TXN_ENTRIES, 1, MAX_TXN_ENTRIES - 1)
             );
             assert!(matches!(
-                commit_for_test(oldest, &ctx).await,
+                commit_for_test(oldest(), &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
             assert!(matches!(
-                abort_for_test(TxnAbortRequest { txn_id: oldest_id }, &ctx).await,
+                abort_for_test(
+                    TxnAbortRequest {
+                        txn_id: oldest_id,
+                        act_as: None
+                    },
+                    &ctx
+                )
+                .await,
                 Err(OpError::TxnNotFound)
             ));
-            let younger = commit_for_test(TxnCommitRequest { txn_id: younger_id }, &ctx)
-                .await
-                .unwrap();
+            let younger = commit_for_test(
+                TxnCommitRequest {
+                    txn_id: younger_id,
+                    act_as: None,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
             assert_eq!(younger.txn_id, younger_id);
             assert_eq!(younger.committed_at_unix_nanos, base + 1);
         });
@@ -3238,6 +3304,7 @@ mod tests {
 
             let commit = TxnCommitRequest {
                 txn_id: committing.txn_id,
+                act_as: None,
             };
             let commit_ctx = &a;
             commit_while_claimed(commit, commit_ctx, || async move {
@@ -3268,11 +3335,12 @@ mod tests {
                 Err(OpError::NamespaceTxnQuota { .. })
             ));
 
-            let abort = TxnAbortRequest {
+            let abort = || TxnAbortRequest {
                 txn_id: aborting.txn_id,
+                act_as: None,
             };
-            abort_for_test(abort, &a).await.unwrap();
-            abort_for_test(abort, &a).await.unwrap();
+            abort_for_test(abort(), &a).await.unwrap();
+            abort_for_test(abort(), &a).await.unwrap();
             begin_numbered(quota + 1, MAX_TIMEOUT_SECONDS, &a)
                 .await
                 .unwrap();
@@ -3340,14 +3408,17 @@ mod tests {
                 assert!(entries.get(&fresh_id).is_none());
             }
 
-            let abort = TxnAbortRequest { txn_id: first_id };
-            abort_for_test(abort, &ctx).await.unwrap();
+            let abort = || TxnAbortRequest {
+                txn_id: first_id,
+                act_as: None,
+            };
+            abort_for_test(abort(), &ctx).await.unwrap();
             let admitted = begin_for_test(begin(fresh_id), [0; 16], &ctx)
                 .await
                 .unwrap();
             assert_eq!(admitted.txn_id, fresh_id);
             assert!(matches!(
-                abort_for_test(abort, &ctx).await,
+                abort_for_test(abort(), &ctx).await,
                 Err(OpError::TxnNotFound)
             ));
             assert_eq!(

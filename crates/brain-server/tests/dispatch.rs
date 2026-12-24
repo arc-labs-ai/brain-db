@@ -451,6 +451,7 @@ async fn namespace_txn_quota_refusals_release_connection_routes() {
     }
 
     let abort = RequestBody::TxnAbort(TxnAbortRequest {
+        act_as: None,
         txn_id: 1u128.to_be_bytes(),
     });
     let reply = exchange(&mut client, stream(last_refusal + 1), abort).await;

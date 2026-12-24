@@ -810,7 +810,10 @@ async fn overlay_identity(wire: &mut WireClient, source: u128, peer: u128) {
         })
     );
     let aborted = wire
-        .call(RequestBody::TxnAbort(TxnAbortRequest { txn_id }))
+        .call(RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        }))
         .await;
     assert!(
         matches!(aborted.body, ResponseBody::TxnAbort(response) if response.operations_discarded == 2)

@@ -1069,12 +1069,18 @@ mod major_types {
             (
                 Opcode::TxnCommit,
                 "txn_id",
-                RequestBody::TxnCommit(TxnCommitRequest { txn_id: id }),
+                RequestBody::TxnCommit(TxnCommitRequest {
+                    txn_id: id,
+                    act_as: None,
+                }),
             ),
             (
                 Opcode::TxnAbort,
                 "txn_id",
-                RequestBody::TxnAbort(TxnAbortRequest { txn_id: id }),
+                RequestBody::TxnAbort(TxnAbortRequest {
+                    txn_id: id,
+                    act_as: None,
+                }),
             ),
             (
                 Opcode::AdminApproveMergeReq,
@@ -2247,8 +2253,14 @@ mod round_trip {
                 timeout_seconds: u32::MAX,
                 act_as: Some(act_as()),
             }),
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id: [0xff; 16] }),
-            RequestBody::TxnAbort(TxnAbortRequest { txn_id: [0; 16] }),
+            RequestBody::TxnCommit(TxnCommitRequest {
+                txn_id: [0xff; 16],
+                act_as: None,
+            }),
+            RequestBody::TxnAbort(TxnAbortRequest {
+                txn_id: [0; 16],
+                act_as: None,
+            }),
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: Some(Vec::new()),
                 act_as: None,

@@ -86,14 +86,10 @@ pub struct ConnState {
     /// a `TXN_BEGIN` was sent we sweep, so a txn that did open is never
     /// missed even if its response never made it back.
     pub opened_txn: bool,
-    /// Per-connection transaction affinity: which shard each `txn_id` was
-    /// begun on. A delegated (`act_as`) `TXN_BEGIN` routes to the target
-    /// space's shard, but `TXN_COMMIT` / `TXN_ABORT` carry no `act_as` and
-    /// would otherwise route to the connection's own bound shard — a
-    /// different shard on a multi-shard deployment, where the txn was never
-    /// begun (the commit fails as `TxnNotFound`). The `TxnStore` is
-    /// per-shard, so a txn's whole lifecycle must land on one shard. This
-    /// router records the begin-time shard and pins the commit/abort to it.
+    /// Per-connection shard affinity for transactions opened by TXN_BEGIN.
+    /// TXN_COMMIT and TXN_ABORT use the recorded shard when present. Without
+    /// a route, they use the namespace named by `act_as` or the bound shard
+    /// when no selector is supplied.
     pub txn_shards: TxnShardRouter,
     /// Whether this connection's transport protects its contents (TLS, mTLS,
     /// or a loopback peer). Set once at accept and never changed.
@@ -750,15 +746,8 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
             }
         }
     }
-    // Transaction shard affinity. A txn's `TxnStore` lives on the shard the
-    // `TXN_BEGIN` landed on; a delegated begin routes to the target space's
-    // shard (via `pick_target_shard`'s `act_as` branch), but the matching
-    // `TXN_COMMIT` / `TXN_ABORT` carry no `act_as`, so without pinning they
-    // route to the connection's own bound shard and miss the txn entirely
-    // (`TxnNotFound`) whenever those two shards differ. Record the begin-time
-    // shard here and route the commit/abort back to it. A non-delegated txn
-    // (begin and commit both on the bound shard) is unaffected — the lookup
-    // returns the same shard the fallthrough would have picked.
+    // Pin TXN_COMMIT and TXN_ABORT to the TXN_BEGIN shard when a route exists.
+    // Otherwise use the shard selected for the request's namespace.
     match &req {
         RequestBody::TxnBegin(r) => {
             // Reject at the active-route cap instead of evicting a live txn
@@ -2370,12 +2359,109 @@ mod tests {
         }
     }
 
-    /// A delegated (`act_as`) transaction whose target NAMESPACE lands on a
-    /// different shard than the connection's bound shard: the `TXN_BEGIN`
-    /// routes to the target namespace's shard, and the subsequent
-    /// `TXN_COMMIT` / `TXN_ABORT` — which carry no `act_as` — must be
-    /// pinned to that same shard rather than falling back to the bound
-    /// shard (where the txn was never begun, yielding `TxnNotFound`).
+    /// A TXN_COMMIT or TXN_ABORT whose act_as names a namespace on another shard, on a connection with no route for its txn, dispatches to that namespace's shard.
+    #[test]
+    fn delegated_txn_commit_without_a_route_lands_on_the_act_as_shard() {
+        use brain_protocol::envelope::request::{TxnAbortRequest, TxnCommitRequest};
+
+        let topology = test_topology_shards(8);
+        let routing = topology.routing.load_full();
+        let bound_shard = routing.shard_for_namespace("acme");
+        let namespace = (0..10_000)
+            .map(|i| format!("target-ns-{i}"))
+            .find(|ns| routing.shard_for_namespace(ns) != bound_shard)
+            .expect("a namespace on another shard");
+        let target_shard = routing.shard_for_namespace(&namespace);
+        let minted = topology
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                vec![namespace.clone()],
+                1,
+            )
+            .unwrap();
+        let act_as = brain_protocol::ActAs {
+            namespace,
+            space: "space-0".into(),
+            subject: String::new(),
+            grant: bits::STANDARD_SPACE,
+        };
+        let txn_id = [0x5a; 16];
+        for request in [
+            RequestBody::TxnCommit(TxnCommitRequest {
+                txn_id,
+                act_as: Some(act_as.clone()),
+            }),
+            RequestBody::TxnAbort(TxnAbortRequest {
+                txn_id,
+                act_as: Some(act_as),
+            }),
+        ] {
+            let mut state = establish(&topology, minted.secret_bytes.to_vec());
+            assert_eq!(state.txn_shards.route(&txn_id), None);
+            let frame = operation_frame(request.opcode().as_u16(), 1, &request);
+            let Action::OpDispatch(op) = dispatch_frame(frame, &mut state, &topology) else {
+                panic!("expected dispatch for {:?}", request.opcode());
+            };
+            assert_eq!(op.target_shard, target_shard, "{:?}", request.opcode());
+        }
+    }
+
+    /// A TXN_COMMIT act_as without the ACT_AS grant, or naming a namespace outside may_act, is refused inline with ActAsDenied and never dispatched.
+    #[test]
+    fn txn_commit_act_as_is_gated_like_begin() {
+        use brain_protocol::envelope::request::TxnCommitRequest;
+
+        let topology = test_topology_shards(8);
+        let request = RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: [0x5a; 16],
+            act_as: Some(brain_protocol::ActAs {
+                namespace: "target".into(),
+                space: "space-0".into(),
+                subject: String::new(),
+                grant: bits::STANDARD_SPACE,
+            }),
+        });
+
+        for (case, permissions, allowed_namespace) in [
+            ("missing ACT_AS", bits::STANDARD_SPACE, "target"),
+            (
+                "namespace outside may_act",
+                bits::STANDARD_SPACE | bits::ACT_AS,
+                "other",
+            ),
+        ] {
+            let scope = RequestScope {
+                permissions,
+                may_act: vec![allowed_namespace.into()],
+                ..test_scope()
+            };
+            let mut state = ConnState::new(true);
+            state.phase = ConnPhase::Established {
+                bound_shard: topology
+                    .routing
+                    .load()
+                    .shard_for_namespace(&scope.namespace),
+                live_revocation: LiveRevocation::new(scope.key_hash, topology.auth_store.clone()),
+                scope,
+            };
+            let frame = operation_frame(request.opcode().as_u16(), 1, &request);
+            let Action::Inline(response) = dispatch_frame(frame, &mut state, &topology) else {
+                panic!("{case}: expected inline refusal");
+            };
+            assert_eq!(
+                error_code_of(&response),
+                ErrorCodeWire::ActAsDenied as u16,
+                "{case}"
+            );
+        }
+    }
+
+    /// A delegated TXN_BEGIN pins selector-free terminal requests to its shard.
     #[test]
     fn delegated_txn_commit_abort_pin_to_begin_shard() {
         const SHARDS: u16 = 8;
@@ -2454,8 +2540,10 @@ mod tests {
 
         // TXN_COMMIT carries no act_as → must be pinned to the begin shard,
         // NOT the bound shard.
-        let commit =
-            RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
+        let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        });
         let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => {
@@ -2471,8 +2559,10 @@ mod tests {
         // A retried commit under the same txn_id still routes to the begin
         // shard — the affinity entry is retained so the cached replay
         // response is reachable.
-        let commit =
-            RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
+        let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        });
         let frame = operation_frame(Opcode::TxnCommit.as_u16(), 5, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => assert_eq!(op.target_shard, target_shard),
@@ -2480,8 +2570,10 @@ mod tests {
         }
 
         // TXN_ABORT for the same txn is likewise pinned to the begin shard.
-        let abort =
-            RequestBody::TxnAbort(brain_protocol::envelope::request::TxnAbortRequest { txn_id });
+        let abort = RequestBody::TxnAbort(brain_protocol::envelope::request::TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        });
         let frame = operation_frame(Opcode::TxnAbort.as_u16(), 7, &abort);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => {
@@ -2808,6 +2900,7 @@ mod tests {
         // A commit for a still-open txn is unaffected — it routes to that txn's
         // begin shard, never misrouted or dropped.
         let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+            act_as: None,
             txn_id: first_open,
         });
         let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
@@ -2963,8 +3056,14 @@ mod tests {
             )
             .unwrap()
         };
-        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
-        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        let commit = RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        });
         for (opcode, request, response) in [
             (
                 Opcode::TxnCommit,
@@ -3090,8 +3189,14 @@ mod tests {
                 },
             )))
         };
-        let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
-        let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
+        let commit = RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        });
+        let abort = RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        });
         let dispatch = |state: &mut ConnState, opcode: Opcode, req: &RequestBody, cell: &str| {
             let frame = operation_frame(opcode.as_u16(), 1, req);
             let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
@@ -3489,6 +3594,7 @@ mod tests {
             _ => panic!("not established"),
         };
         let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+            act_as: None,
             txn_id: [0x11; 16],
         });
         let frame = operation_frame(Opcode::TxnCommit.as_u16(), 1, &commit);
@@ -3627,8 +3733,10 @@ mod tests {
         ));
         assert!(state.txn_shards.active.contains_key(&txn_id));
 
-        let commit =
-            RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
+        let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        });
         let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
         assert!(matches!(
             dispatch_frame(frame, &mut state, &topo),
@@ -3675,6 +3783,7 @@ mod tests {
             counts: Arc::new(crate::metrics::request::RequestMetrics::new()),
             stream_id: 3,
             req: RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+                act_as: None,
                 txn_id: [0x9c; 16],
             }),
             target_shard: 0,

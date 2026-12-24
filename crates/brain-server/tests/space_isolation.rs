@@ -434,7 +434,10 @@ async fn native_txn_operation_admission() {
     let (opcode, response) = round_trip(
         &mut target,
         21,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(
@@ -599,7 +602,10 @@ async fn native_txn_admission_refusal_retry() {
     let (opcode, body) = round_trip(
         &mut target,
         11,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16(), "{body:?}");
@@ -865,7 +871,10 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut target,
         21,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id: target_txn }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: target_txn,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
@@ -910,6 +919,7 @@ async fn native_txn_precommitted_targets() {
         &mut sibling,
         15,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: sibling_txn,
         }),
     )
@@ -1067,7 +1077,10 @@ async fn native_txn_forget_high_degree() {
     let (opcode, body) = round_trip(
         &mut client,
         9,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
@@ -1299,7 +1312,10 @@ async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
         .into_iter()
         .map(OperationRequest::from)
         .chain([OperationRequest::from(RequestBody::TxnCommit(
-            TxnCommitRequest { txn_id },
+            TxnCommitRequest {
+                txn_id,
+                act_as: None,
+            },
         ))]);
     for (index, request) in requests.enumerate() {
         let operation = request.0.opcode();
@@ -1415,7 +1431,10 @@ async fn assert_foreign_preview_matches_absent() {
     let (opcode, body) = round_trip(
         &mut client,
         15,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16(), "{body:?}");
@@ -1910,7 +1929,10 @@ impl TxnRecallFixture {
         let response = round_trip(
             client,
             stream_id,
-            RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
+            RequestBody::TxnAbort(TxnAbortRequest {
+                txn_id,
+                act_as: None,
+            }),
         )
         .await;
         assert_eq!(
@@ -2209,7 +2231,10 @@ async fn txn_recall_write_hits_queue_deadline_while_pending_child() {
             round_trip(
                 &mut a,
                 7,
-                RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+                RequestBody::TxnCommit(TxnCommitRequest {
+                    txn_id,
+                    act_as: None,
+                }),
             )
             .await
         }
@@ -2756,7 +2781,10 @@ async fn native_txn_encode_commit_isolated() {
     let (opcode, body) = round_trip(
         &mut client,
         7,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
@@ -2796,6 +2824,7 @@ async fn native_txn_encode_commit_isolated() {
         &mut sibling_client,
         7,
         RequestBody::TxnAbort(TxnAbortRequest {
+            act_as: None,
             txn_id: sibling_txn,
         }),
     )
@@ -3458,6 +3487,7 @@ async fn native_txn_restart_child() {
         &mut a,
         15,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: CRASH_TXN_ID,
         }),
     )
@@ -3585,6 +3615,7 @@ async fn native_txn_restart() {
         &mut a,
         17,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: CRASH_TXN_ID,
         }),
     )
@@ -3601,6 +3632,7 @@ async fn native_txn_restart() {
         &mut a,
         19,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: CRASH_TXN_ID,
         }),
     )
@@ -3618,6 +3650,7 @@ async fn native_txn_restart() {
         &mut b,
         3,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: CRASH_TXN_ID,
         }),
     )
@@ -3888,6 +3921,7 @@ async fn native_txn_forget_only_restart_child() {
         &mut a,
         9,
         RequestBody::TxnCommit(TxnCommitRequest {
+            act_as: None,
             txn_id: CRASH_FORGET_ONLY_TXN_ID,
         }),
     )

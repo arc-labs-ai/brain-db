@@ -314,7 +314,10 @@ async fn created_at_and_ingested_at_are_distinct() {
     });
     let txn_id = [3; 16];
     let txn_encode = encode_request(TXN, &depot_time, Some(txn_id));
-    let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
+    let commit = RequestBody::TxnCommit(TxnCommitRequest {
+        txn_id,
+        act_as: None,
+    });
     let encode_key = Some([1; 16]);
 
     client.refuse_client_ingestion_stamp(&encode).await;

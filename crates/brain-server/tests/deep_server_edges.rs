@@ -973,6 +973,7 @@ mod connection {
 
         let (opcode, committed) = wire
             .call(brain_protocol::RequestBody::TxnCommit(TxnCommitRequest {
+                act_as: None,
                 txn_id,
             }))
             .await;

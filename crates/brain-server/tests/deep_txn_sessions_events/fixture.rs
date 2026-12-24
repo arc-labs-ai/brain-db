@@ -374,8 +374,31 @@ pub async fn commit(
     client: &mut Client,
     txn: [u8; 16],
 ) -> Result<TxnCommitResponse, ErrorResponse> {
+    commit_as(client, txn, SPACE).await
+}
+
+pub async fn commit_as(
+    client: &mut Client,
+    txn: [u8; 16],
+    space: Space,
+) -> Result<TxnCommitResponse, ErrorResponse> {
+    send_commit(client, txn, space.act_as(SUBJECT)).await
+}
+
+pub async fn commit_undelegated(
+    client: &mut Client,
+    txn: [u8; 16],
+) -> Result<TxnCommitResponse, ErrorResponse> {
+    send_commit(client, txn, None).await
+}
+
+async fn send_commit(
+    client: &mut Client,
+    txn_id: [u8; 16],
+    act_as: Option<ActAs>,
+) -> Result<TxnCommitResponse, ErrorResponse> {
     match client
-        .call_admitted(RequestBody::TxnCommit(TxnCommitRequest { txn_id: txn }))
+        .call_admitted(RequestBody::TxnCommit(TxnCommitRequest { txn_id, act_as }))
         .await
     {
         (_, ResponseBody::TxnCommit(committed)) => Ok(committed),
@@ -385,7 +408,10 @@ pub async fn commit(
 
 pub async fn abort(client: &mut Client, txn: [u8; 16]) -> Result<TxnAbortResponse, ErrorResponse> {
     match client
-        .call_admitted(RequestBody::TxnAbort(TxnAbortRequest { txn_id: txn }))
+        .call_admitted(RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id: txn,
+            act_as: SPACE.act_as(SUBJECT),
+        }))
         .await
     {
         (_, ResponseBody::TxnAbort(aborted)) => Ok(aborted),

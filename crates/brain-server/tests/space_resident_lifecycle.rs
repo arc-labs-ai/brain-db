@@ -8487,7 +8487,7 @@ mod native_encode_owner {
             staged.memory_id
         );
         assert!(matches!(
-            owner.call(RequestBody::TxnCommit(TxnCommitRequest { txn_id: TXN })).await.unwrap(),
+            owner.call(RequestBody::TxnCommit(TxnCommitRequest { txn_id: TXN, act_as: None })).await.unwrap(),
             ResponseBody::TxnCommit(response) if response.operations_applied == 1
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -8519,7 +8519,7 @@ mod native_encode_owner {
             ));
         }
         assert!(matches!(
-            owner.call(RequestBody::TxnAbort(TxnAbortRequest { txn_id: TXN })).await.unwrap(),
+            owner.call(RequestBody::TxnAbort(TxnAbortRequest { txn_id: TXN, act_as: None })).await.unwrap(),
             ResponseBody::TxnAbort(response) if response.operations_discarded == 0
         ));
         assert_eq!(owner.operator.embedded(), ["operator memory"]);

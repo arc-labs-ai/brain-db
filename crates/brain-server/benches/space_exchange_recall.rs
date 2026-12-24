@@ -158,7 +158,10 @@ mod linux {
                 assert!(matches!(written, ResponseBody::Encode(_)), "{written:?}");
             }
             let (_, committed) = client
-                .call(RequestBody::TxnCommit(TxnCommitRequest { txn_id }))
+                .call(RequestBody::TxnCommit(TxnCommitRequest {
+                    txn_id,
+                    act_as: None,
+                }))
                 .await;
             let ResponseBody::TxnCommit(committed) = committed else {
                 panic!("commit benchmark turns: {committed:?}");

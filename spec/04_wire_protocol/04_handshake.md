@@ -320,7 +320,15 @@ Absent (`None`) is the normal case: the op runs as the connection principal's ow
 
 `act_as` **never appears in the AUTH frame.** Identity at AUTH is still key-derived and non-negotiable (§10); putting an identity *selector* in AUTH would re-introduce client-claimed identity, which §10 forbids. `act_as` is not a claim of who the caller *is* — the caller has already proven that as the service principal — it is a privileged request to run *as someone else*, honored only because the proven principal holds `can_act_as`. For the same reason, the §10 rule that rejects a redundant self-`space_id`/`namespace` on a request is unaffected: `act_as` is not a redundant restatement of the connection's own identity, it is a distinct, privilege-gated impersonation selector.
 
-**A structural note on `SUBSCRIBE`.** `SUBSCRIBE`, `UNSUBSCRIBE` and `CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so each resolves the effective identity explicitly in its own branch rather than inheriting it from the shared mechanism. See [`../05_operations/05_subscribe.md`](../05_operations/05_subscribe.md) §22. `TXN_BEGIN` carries `act_as`; `TXN_COMMIT` and `TXN_ABORT` do not. Delegation is fixed at begin and applies to the whole transaction — every buffered write commits under the identity the begin established.
+**A structural note on `SUBSCRIBE`.** `SUBSCRIBE`, `UNSUBSCRIBE` and `CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so each resolves the effective identity explicitly in its own branch rather than inheriting it from the shared mechanism. See [`../05_operations/05_subscribe.md`](../05_operations/05_subscribe.md) §22.
+
+**Transaction delegation.** TXN_BEGIN fixes the delegation for the whole
+transaction. TXN_COMMIT and TXN_ABORT accept an optional `act_as`, subject to
+the same ACT_AS, `may_act` and grant checks as TXN_BEGIN. An open transaction
+requires the authority and connection from TXN_BEGIN. An authorized commit
+can replay a durable receipt by resolving its space and supplying its
+`txn_id`. See the
+[transaction scope rules](../05_operations/04_transactions.md#2-txn_begin).
 
 ### 10a.3 Invariants
 

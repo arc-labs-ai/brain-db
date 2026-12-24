@@ -175,7 +175,10 @@ async fn commit(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) -> u32
     let (opcode, body) = round_trip(
         client,
         stream_id,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     match body {

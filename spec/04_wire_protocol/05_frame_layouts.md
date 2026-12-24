@@ -35,11 +35,11 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 | Relation | `RELATION_CREATE`, `RELATION_GET`, `RELATION_SUPERSEDE`, `RELATION_TOMBSTONE`, `RELATION_LIST_FROM`, `RELATION_LIST_TO`, `RELATION_TRAVERSE` |
 | Query / graph | `QUERY_EXPLAIN`, `QUERY_TRACE`, `GRAPH_FETCH`, `MATERIALIZE_PROCEDURAL` |
 | Introspection | `GET_CAPABILITIES`, `EXTRACTOR_LIST` |
-| Streaming / txn | `SUBSCRIBE`, `TXN_BEGIN` |
+| Streaming / txn | `SUBSCRIBE`, `TXN_BEGIN`, `TXN_COMMIT`, `TXN_ABORT` |
 
 It is honored only if the connection principal holds `can_act_as` and `act_as.namespace` is within its `may_act` allowlist — otherwise the op is rejected with `ActAsDenied` (see [`07_error_handling.md`](07_error_handling.md) §3.3). Every schema namespace check binds to the effective namespace, and `GET_CAPABILITIES.schema_namespaces` is filtered to the (effective) caller's own namespace for every caller.
 
-`act_as` is **absent** from these frames: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
+`act_as` is **absent** from these frames: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
 
 **Delegated grant.** `ActAs` carries a third, optional key, `grant: u32` (omitted from the CBOR map when `0`, defaulted to `0` when absent, so a two-key selector is byte-identical to the historical form). A delegated op always runs with the fixed `STANDARD_SPACE` mask; `grant` lets the trusted delegator add the **delegable** bits — `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — for that one op: `effective = STANDARD_SPACE | (grant & delegator_permissions & (SCHEMA_UPLOAD | ADMIN))`. A grant naming any other bit (including `ACT_AS`), or a bit the connection principal does not itself hold, is rejected with `ActAsDenied`. Whether a tenant's role allows schema rights is the delegator's decision; Brain only guarantees the delegator can never hand out more than it holds.
 
@@ -415,15 +415,23 @@ Notes:
 
 - The client supplies the `txn_id` (typically UUIDv7).
 - The server validates that `txn_id` isn't already in use within the space.
-- `act_as` is accepted here and **only** here in the transaction family: `TXN_BEGIN` binds the transaction to an effective identity, and `TXN_COMMIT` / `TXN_ABORT` inherit it from the open transaction rather than re-asserting it.
+- TXN_BEGIN fixes the transaction's effective identity. TXN_COMMIT and TXN_ABORT may restate it with `act_as`, which routes the request to the selector's namespace shard and resolves the receipt's space. See the [transaction scope rules](../05_operations/04_transactions.md#2-txn_begin).
 
 ### 10. TXN_COMMIT (0x41)
 
 ```rust
 struct TxnCommitRequest {
     txn_id: TxnId,
+    act_as: Option<ActAs>,                   // optional; see transaction scope rules
 }
 ```
+
+Omit `act_as` on the wire when unset. A supplied selector follows the
+[transaction scope rules](../05_operations/04_transactions.md#2-txn_begin)
+and must pass the same ACT_AS, `may_act` and grant checks as TXN_BEGIN.
+For an open transaction, a mismatch in the authority or connection from
+TXN_BEGIN yields `TxnNotFound`. An authorized commit can replay a durable
+receipt by resolving its space and supplying its `txn_id`.
 
 The server applies all buffered operations from this transaction atomically. If commit fails (e.g., a conflict), `ERROR` is returned.
 
@@ -432,8 +440,15 @@ The server applies all buffered operations from this transaction atomically. If 
 ```rust
 struct TxnAbortRequest {
     txn_id: TxnId,
+    act_as: Option<ActAs>,                   // optional; see transaction scope rules
 }
 ```
+
+Omit `act_as` on the wire when unset. A supplied selector follows the
+[transaction scope rules](../05_operations/04_transactions.md#2-txn_begin)
+and must pass the same ACT_AS, `may_act` and grant checks as TXN_BEGIN.
+A mismatch in the authority or connection from TXN_BEGIN yields
+`TxnNotFound`.
 
 All buffered operations are discarded.
 
@@ -972,19 +987,21 @@ a new key (`LlmCredentialBaseUrlKeyRequired`, `0x0068`). The submitted URL must
 also pass Brain's URL policy. A supplied empty string is an invalid key.
 
 VERIFY checks a snapshot of the stored row using authenticated `GET <base>/models`.
-HTTP 404 or 405 on that route triggers one minimal completion against the
-stored model, using `POST <base>/chat/completions` for OpenAI or
-`POST <base>/messages` for Anthropic. The shared provider policy rejects
-redirects and checks resolved addresses before connection. One 10-second
-deadline covers admission and both requests. Successful provider responses
-are judged by status. The models route can establish key acceptance without
-exercising a completion.
+A 2xx model list confirms the stored model if it contains it, or establishes
+its absence if it omits the model and `has_more` is unset or false. An
+undecodable list, a list that exceeds the 1 MiB body limit, or a list that
+omits the model and sets `has_more: true` triggers one minimal completion.
+HTTP 400, 404 or 405 from `/models` also triggers the completion, using
+`POST <base>/chat/completions` for OpenAI or `POST <base>/messages` for
+Anthropic. The shared provider policy rejects redirects and checks resolved
+addresses before connection. One 10-second deadline covers admission and
+both requests.
 
 | Wire outcome | Meaning |
 |---|---|
-| `ok` | The models request or fallback completion returned 2xx. |
+| `ok` | A 2xx model list contains the stored model, or the fallback completion returned 2xx. |
 | `unauthorized` | Provider HTTP 401 or 403, or the saved key cannot be used as an authentication header. |
-| `not_found` | The fallback completion returned HTTP 404 or 405. |
+| `not_found` | A 2xx model list omits the stored model and has no further page, or the fallback completion returned HTTP 400, 404 or 405. |
 | `unreachable` | Other network failures or provider statuses that could not establish the check. |
 | `refused_by_policy` | The saved API URL, a resolved address, or an HTTP redirect was refused. |
 | `tls_error` | The transport reported a TLS protocol or certificate error. |

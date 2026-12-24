@@ -127,7 +127,8 @@ fn a_chunked_id_counts_its_joined_length() {
     assert_eq!(
         RequestBody::decode(Opcode::TxnCommit, &id),
         Ok(RequestBody::TxnCommit(TxnCommitRequest {
-            txn_id: expected
+            txn_id: expected,
+            act_as: None
         }))
     );
     for (case, chunks) in [

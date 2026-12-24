@@ -513,7 +513,10 @@ async fn claim_write_ignores_open_transaction() {
     let (opcode, body) = round_trip(
         &mut client,
         9,
-        RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
+        RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnAbortResp.as_u16(), "{body:?}");

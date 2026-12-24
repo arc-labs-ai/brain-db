@@ -9317,6 +9317,7 @@ mod tests {
             std::time::Duration::from_secs(2),
             fixture.handle().dispatch_op(
                 RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
+                    act_as: None,
                     txn_id: [91; 16],
                 }),
                 brain_ops::RequestCaller::for_tests(),

@@ -680,13 +680,10 @@ impl SpaceOperations {
         self.registry.release_fault(fault)
     }
 
-    /// The identity a TXN_COMMIT or TXN_ABORT runs as. Neither request names
-    /// an identity, so on the connection that began a delegated transaction
-    /// it runs as the delegated space and subject pinned at TXN_BEGIN; only
-    /// that connection, whose credential held the delegation at begin, finds
-    /// the transaction. A caller without that transaction on its connection
-    /// receives TxnNotFound if its own scope resolves to no space. Otherwise
-    /// it runs as itself.
+    /// TXN_COMMIT and TXN_ABORT use the selector's delegated scope when
+    /// supplied. The space must match TXN_BEGIN, and a live transaction
+    /// requires the full begin authority. With no selector, use the pinned
+    /// delegation or the caller's own space scope.
     async fn transaction_caller(
         self: Arc<Self>,
         caller: RequestCaller,

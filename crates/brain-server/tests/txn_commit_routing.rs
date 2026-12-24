@@ -163,7 +163,10 @@ async fn commit_receipt(
     let (opcode, body) = round_trip(
         client,
         stream_id,
-        RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::TxnCommitResp.as_u16(), "{body:?}");

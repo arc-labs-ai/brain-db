@@ -658,12 +658,10 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::EmbedCredentialPut(r) => r.act_as.as_ref(),
         RequestBody::EmbedCredentialGet(r) => r.act_as.as_ref(),
         RequestBody::EmbedCredentialDelete(r) => r.act_as.as_ref(),
-        // Delegation is established once, at begin, and is fixed for the
-        // life of the txn: TXN_BEGIN carries the `act_as` and every write
-        // buffered under this txn commits as that identity. TXN_COMMIT /
-        // TXN_ABORT deliberately carry none — the commit runs under the
-        // identity the begin fixed, not a fresh selector on the commit.
+        // Commit and abort may restate the identity fixed at begin.
         RequestBody::TxnBegin(r) => r.act_as.as_ref(),
+        RequestBody::TxnCommit(r) => r.act_as.as_ref(),
+        RequestBody::TxnAbort(r) => r.act_as.as_ref(),
         // Capability introspection and the schema family. A shared-pool
         // gateway needs these to run as the tenant: capabilities filters
         // `schema_namespaces` to the effective namespace, and every schema
@@ -721,17 +719,12 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         //   - Handshake and stream control (HELLO, AUTH, PING, CLIENT_PONG,
         //     BYE, UNSUBSCRIBE, CANCEL_STREAM). These are properties of the
         //     connection itself; there is no data to scope.
-        //   - TXN_COMMIT / TXN_ABORT. Delegation is established once at
-        //     TXN_BEGIN and fixed for the life of the txn, so a selector on
-        //     the commit would be a second, conflicting answer.
         //   - The ADMIN_* family. Operator ops against the deployment, not
         //     tenant data — they are gated on ADMIN on the connection
         //     principal and deliberately have no delegated form.
         RequestBody::Hello(_) => None,
         RequestBody::Auth(_) => None,
         RequestBody::Unsubscribe(_) => None,
-        RequestBody::TxnCommit(_) => None,
-        RequestBody::TxnAbort(_) => None,
         RequestBody::CancelStream(_) => None,
         RequestBody::Ping(_) => None,
         RequestBody::ClientPong(_) => None,
@@ -1096,8 +1089,14 @@ mod tests {
                 grant: 0,
             }),
         }));
-        round_trip(RequestBody::TxnCommit(TxnCommitRequest { txn_id: id }));
-        round_trip(RequestBody::TxnAbort(TxnAbortRequest { txn_id: id }));
+        round_trip(RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: id,
+            act_as: None,
+        }));
+        round_trip(RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id: id,
+            act_as: None,
+        }));
     }
 
     #[test]
@@ -1746,12 +1745,24 @@ mod tests {
         });
         assert!(act_as_of(&txn_begin).is_none());
 
-        // TXN_COMMIT never carries a selector of its own — the identity is
-        // fixed at begin.
-        let txn_commit = RequestBody::TxnCommit(TxnCommitRequest {
-            txn_id: sample_uuid(1),
-        });
-        assert!(act_as_of(&txn_commit).is_none());
+        let selector = ActAs {
+            namespace: "acme".into(),
+            space: "acme:space".into(),
+            subject: String::new(),
+            grant: 0,
+        };
+        for expected in [None, Some(&selector)] {
+            let txn_commit = RequestBody::TxnCommit(TxnCommitRequest {
+                txn_id: sample_uuid(1),
+                act_as: expected.cloned(),
+            });
+            let txn_abort = RequestBody::TxnAbort(TxnAbortRequest {
+                txn_id: sample_uuid(1),
+                act_as: expected.cloned(),
+            });
+            assert_eq!(act_as_of(&txn_commit), expected);
+            assert_eq!(act_as_of(&txn_abort), expected);
+        }
 
         // Op that does not carry an `act_as` field at all.
         let ping = RequestBody::Ping(PingRequest {

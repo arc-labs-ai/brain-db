@@ -169,7 +169,10 @@ async fn memories_committed_in_one_transaction_list_once_each_with_ties_broken_b
     }
     let (_, response) = run
         .client()
-        .call_admitted(RequestBody::TxnCommit(TxnCommitRequest { txn_id }))
+        .call_admitted(RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }))
         .await;
     let ResponseBody::TxnCommit(committed) = response else {
         panic!("TXN_COMMIT: {response:?}");

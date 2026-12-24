@@ -337,6 +337,26 @@ fn payload_json<E: Serialize, P: Serialize>(envelope: Option<&E>, body: &P) -> S
     }
 }
 
+#[test]
+fn txn_commit_and_abort_round_trip_with_act_as() {
+    let body = [
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id: [0x88; 16],
+            act_as: sample_encode_act_as().act_as,
+        }),
+        RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id: [0x88; 16],
+            act_as: sample_encode_act_as().act_as,
+        }),
+    ];
+    for request in body {
+        assert_eq!(
+            RequestBody::decode(request.opcode(), &request.encode()),
+            Ok(request)
+        );
+    }
+}
+
 fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
     let envelope = request_envelope(opcode);
@@ -5848,20 +5868,26 @@ define predicate calibrated {
         RequestBody::TxnBegin(txn_begin_req.clone()),
         &txn_begin_req,
     ));
-    // COMMIT and ABORT are byte-identical single-field maps; the opcode is the
+    // Without a selector, COMMIT and ABORT have identical bodies. The opcode is the
     // whole discriminator. Both fixtures exist precisely so an SDK that routes
     // one to the other's opcode is caught by the manifest, not by the bytes.
-    let txn_commit_req = TxnCommitRequest { txn_id: TXN_ID };
+    let txn_commit_req = || TxnCommitRequest {
+        txn_id: TXN_ID,
+        act_as: None,
+    };
     cases.push(req_case(
         "req_txn_commit",
-        RequestBody::TxnCommit(txn_commit_req),
-        &txn_commit_req,
+        RequestBody::TxnCommit(txn_commit_req()),
+        &txn_commit_req(),
     ));
-    let txn_abort_req = TxnAbortRequest { txn_id: TXN_ID };
+    let txn_abort_req = || TxnAbortRequest {
+        txn_id: TXN_ID,
+        act_as: None,
+    };
     cases.push(req_case(
         "req_txn_abort",
-        RequestBody::TxnAbort(txn_abort_req),
-        &txn_abort_req,
+        RequestBody::TxnAbort(txn_abort_req()),
+        &txn_abort_req(),
     ));
 
     // ---- Subscription ----
