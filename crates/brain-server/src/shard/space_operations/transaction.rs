@@ -8,7 +8,7 @@ use std::sync::Arc;
 use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId, TrustTier};
 use brain_metadata::GenerationRootKeys;
 use brain_ops::handlers::forget::exact_forget_outcome;
-use brain_ops::handlers::txn::{TxnAuthority, TxnBuffer, TxnBufferOperation};
+use brain_ops::handlers::txn::{TxnAuthority, TxnBuffer, TxnBufferOperation, TxnSizeRefusal};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
@@ -21,9 +21,10 @@ use brain_protocol::EncodeResponse;
 use brain_storage::wal::{
     payload::{
         ForgetPayload, ForgetReason, LinkPayload, SpaceTransactionOperation,
-        SpaceTransactionPayload, UnlinkPayload,
+        SpaceTransactionPayload, SpaceTransactionPayloadError, UnlinkPayload,
+        MAX_SPACE_TRANSACTION_OPS,
     },
-    Lsn,
+    Lsn, MAX_PAYLOAD,
 };
 use brain_storage::SpaceIdentity;
 
@@ -56,8 +57,8 @@ pub enum SettledTransaction {
 }
 
 /// TXN_COMMIT of a scoped transaction by its effective caller. The commit
-/// claims the transaction's buffer while it stages; any refusal after the
-/// claim restores the buffer, so the transaction stays open and retryable.
+/// claims the transaction's buffer while staging. A size refusal ends the
+/// transaction and is replayed on retry. Other staging refusals restore the buffer.
 pub struct TransactionWrite {
     caller: RequestCaller,
     transaction_id: [u8; 16],
@@ -81,7 +82,7 @@ pub struct PendingTransaction {
     lexical: Vec<LexicalChange>,
 }
 
-/// The record a claimed transaction with members to persist appends.
+/// The record and apply state for a claimed transaction.
 struct ClaimedAppend {
     payload: SpaceTransactionPayload,
     keys: Option<PayloadKeys>,
@@ -135,8 +136,8 @@ impl SpaceOperations {
 
 impl TransactionWrite {
     /// Answer a committed transaction's receipt, or claim its buffer, fold
-    /// its members against the generation and yield its WAL record. A
-    /// transaction with no member left to persist commits without a record.
+    /// its members against the generation and yield its WAL record even if
+    /// every member folds away.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<TxnCommitResponse, PendingTransaction> {
         self.try_stage(ctx).into()
     }
@@ -179,39 +180,29 @@ impl TransactionWrite {
                 (buffer, authority)
             }
         };
-        let claimed = claimed_members(ctx, &buffer, &authority, transaction_id);
-        let (payload, keys, lexical, operations_applied, committed_at_unix_nanos) = match claimed {
-            Ok(Some(ClaimedAppend {
-                payload,
-                keys,
-                lexical,
-                operations_applied,
-                committed_at_unix_nanos,
-            })) => (
-                payload,
-                keys,
-                lexical,
-                operations_applied,
-                committed_at_unix_nanos,
-            ),
-            Ok(None) => {
-                let committed_at_unix_nanos = now_unix_nanos()?;
-                store.mark_scoped_committed(
-                    transaction_id,
-                    &authority,
-                    brain_ops::handlers::txn::TxnFinalCommit {
-                        committed_at_unix_nanos,
-                        operations_applied: 0,
-                    },
-                )?;
-                return Ok(Stage::Answer(Ok(TxnCommitResponse {
-                    txn_id: transaction_id,
-                    committed_at_unix_nanos,
-                    operations_applied: 0,
-                })));
-            }
+        #[cfg(feature = "deterministic-test-hooks")]
+        crate::shard::deterministic_hooks::commit_hold::hold_if_requested(
+            ctx.stores().catalog().shard_root(),
+        );
+        let ClaimedAppend {
+            payload,
+            keys,
+            lexical,
+            operations_applied,
+            committed_at_unix_nanos,
+        } = match claimed_members(ctx, &buffer, &authority, transaction_id) {
+            Ok(claimed) => claimed,
             Err(error) => {
-                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                if let Some(refusal) = TxnSizeRefusal::from_error(&error) {
+                    store.refuse_scoped_commit(
+                        transaction_id,
+                        &authority,
+                        buffer.ops_count(),
+                        refusal,
+                    )?;
+                } else {
+                    store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                }
                 return Err(error.into());
             }
         };
@@ -236,15 +227,14 @@ impl TransactionWrite {
 
 /// Fold a claimed buffer's members against the generation and build its
 /// WAL payload, admitting the payload key its ENCODE members need and
-/// marking the space for derivation when it has any. `None` when no member
-/// is left to persist. Every refusal leaves the buffer for the caller to
-/// restore.
+/// marking the space for derivation when it has any. The caller settles
+/// the claimed buffer on refusal.
 fn claimed_members(
     ctx: &mut LaneCtx<'_>,
     buffer: &TxnBuffer,
     authority: &TxnAuthority,
     transaction_id: [u8; 16],
-) -> Result<Option<ClaimedAppend>, OpError> {
+) -> Result<ClaimedAppend, OpError> {
     let identity = authority.identity();
     if authority.namespace() != ctx.namespace() || ctx.identity() != identity {
         return Err(OpError::TxnNotFound);
@@ -252,9 +242,6 @@ fn claimed_members(
     let operations = CommitMembers::fold(buffer, ctx.reader(), identity)?;
     let operations_applied = u32::try_from(operations.len())
         .map_err(|_| OpError::Internal("transaction member count overflow".into()))?;
-    if operations_applied == 0 {
-        return Ok(None);
-    }
     let committed_at_unix_nanos = now_unix_nanos()?;
     let subject = authority.subject();
     if buffer.encodes.iter().any(|entry| {
@@ -293,13 +280,13 @@ fn claimed_members(
         ctx.mark_derivation()?;
         ctx.mark_links()?;
     }
-    Ok(Some(ClaimedAppend {
+    Ok(ClaimedAppend {
         payload,
         keys,
         lexical,
         operations_applied,
         committed_at_unix_nanos,
-    }))
+    })
 }
 
 impl SingleWrite {
@@ -598,13 +585,24 @@ fn space_transaction_payload(
         )?);
     }
 
-    let payload = SpaceTransactionPayload::new_group(
+    let payload = SpaceTransactionPayload::new_group_in(
         identity,
+        namespace,
         transaction_id,
         committed_at_unix_nanos,
         members,
     )
-    .map_err(unavailable)?;
+    .map_err(|error| match error {
+        SpaceTransactionPayloadError::TooLarge(bytes) => OpError::TransactionWalPayloadTooLarge {
+            bytes,
+            limit: MAX_PAYLOAD,
+        },
+        SpaceTransactionPayloadError::TooManyOperations(ops) => OpError::TransactionTooLarge {
+            ops: u32::try_from(ops).unwrap_or(u32::MAX),
+            cap: u32::try_from(MAX_SPACE_TRANSACTION_OPS).unwrap_or(u32::MAX),
+        },
+        error => unavailable(error),
+    })?;
     Ok((payload, lexical))
 }
 

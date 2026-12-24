@@ -189,8 +189,6 @@ pub enum SpaceTxnReceiptError {
     MissingLsn,
     #[error("transaction receipt requires a commit timestamp")]
     MissingCommitTime,
-    #[error("transaction receipt requires at least one applied operation")]
-    EmptyTransaction,
     #[error("transaction receipt has an invalid fixed encoding")]
     InvalidEncoding,
     #[error("transaction receipt operation count exceeds u32")]
@@ -264,9 +262,6 @@ impl SpaceTxnReceipt {
         }
         if committed_at_unix_nanos == 0 {
             return Err(SpaceTxnReceiptError::MissingCommitTime);
-        }
-        if operations_applied == 0 {
-            return Err(SpaceTxnReceiptError::EmptyTransaction);
         }
         Ok(Self {
             identity,
@@ -585,7 +580,6 @@ mod tests {
             ([0; 32], Lsn(7), 99, 3, "digest"),
             ([0xB2; 32], Lsn(0), 99, 3, "lsn"),
             ([0xB2; 32], Lsn(7), 0, 3, "time"),
-            ([0xB2; 32], Lsn(7), 99, 0, "operations"),
         ] {
             let result = SpaceTxnReceipt::new(owner, transaction_id, digest, lsn, time, operations);
             assert!(result.is_err(), "invalid {expected} must be refused");
@@ -594,6 +588,10 @@ mod tests {
             SpaceTxnReceipt::new(owner, TxnId(uuid::Uuid::nil()), [0xB2; 32], Lsn(7), 99, 1)
                 .is_err()
         );
+        let empty = SpaceTxnReceipt::new(owner, transaction_id, [0xB2; 32], Lsn(7), 99, 0).unwrap();
+        let decoded = SpaceTxnReceipt::decode(&empty.encode()).unwrap();
+        assert_eq!(decoded.operations_applied(), 0);
+        assert_eq!(decoded, empty);
     }
 
     #[test]

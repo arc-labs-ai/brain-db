@@ -1404,7 +1404,7 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
 
     let fixture = Fixture::new();
     run_on_shard(move || async move {
-        let (owner, _) = fixture.owner();
+        let (owner, drain) = fixture.owner();
         let store = Arc::new(TxnStore::new());
         let connection_id = [0xa1; 16];
         let delegated = fixture
@@ -1454,9 +1454,13 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
             .commit_transaction(other_connection, committed, Arc::clone(&store))
             .await
             .is_err());
-        let response = owner
-            .clone()
-            .commit_transaction(connection, committed, Arc::clone(&store))
+        let committing = glommio::spawn_local(owner.clone().commit_transaction(
+            connection,
+            committed,
+            Arc::clone(&store),
+        ));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(1));
+        let response = committing
             .await
             .expect("the beginning connection commits under the delegated scope");
         assert_eq!(response.txn_id, committed);
@@ -1602,7 +1606,7 @@ fn read_refused_at_permit_counts_nothing() {
             if draining {
                 // The published handle pins the records, so inject the typed
                 // permit refusal at the boundary where the registry handles it.
-                owner.registry.refuse_next_read_as_draining();
+                owner.registry.refuse_next_reads_as_draining(2);
             } else {
                 for _ in 0..published.records().read_capacity().get() {
                     held_reads.push(published.read().unwrap());
@@ -1627,11 +1631,8 @@ fn read_refused_at_permit_counts_nothing() {
                 .await
                 .unwrap_err();
             match (draining, &error) {
-                (true, OpError::NamespaceStorageUnavailable { detail }) => {
-                    assert_eq!(detail, "space generation is draining");
-                }
                 (
-                    false,
+                    _,
                     OpError::SpaceWriteBackpressure {
                         cause: BackpressureCause::Busy,
                         ..
@@ -1646,6 +1647,36 @@ fn read_refused_at_permit_counts_nothing() {
             );
         }
         drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn read_refused_at_permit_counts_nothing_until_reresolve_admits_it() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let caller = fixture.first_party_caller(fixture.first);
+        let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
+        drop(
+            owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap(),
+        );
+
+        owner.registry.refuse_next_reads_as_draining(1);
+        let read = owner
+            .registry
+            .acquire_read(
+                key,
+                JobClass::Foreground,
+                std::time::Instant::now() + Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("one draining refusal must be retried");
+        drop(read);
         owner.close().await;
     });
 }
@@ -1710,6 +1741,97 @@ fn txn_reader_foreign_generation_counts_no_read() {
                 "{state} space",
             );
             assert!(matches!(result, Err(OpError::TxnNotFound)), "{state} space");
+        }
+        owner.close().await;
+    });
+}
+
+#[test]
+fn txn_terminal_reader_counts_no_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use brain_ops::{clock::TxnClock, handlers::txn::ScopedCommitClaim, TxnStore};
+
+    struct TestClock {
+        start: Instant,
+        advanced: AtomicBool,
+    }
+
+    impl TxnClock for TestClock {
+        fn monotonic_now(&self) -> Instant {
+            if self.advanced.load(Ordering::Relaxed) {
+                self.start + Duration::from_secs(2)
+            } else {
+                self.start
+            }
+        }
+
+        fn unix_nanos(&self) -> u64 {
+            1
+        }
+    }
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let connection_id = [0xaa; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let authority = TxnAuthority::new(
+            fixture.first,
+            fixture.namespace,
+            caller.space_id,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+        let clock = Arc::new(TestClock {
+            start: Instant::now(),
+            advanced: AtomicBool::new(false),
+        });
+        let store = Arc::new(TxnStore::with_clock(clock.clone()));
+        let aborted = [0xab; 16];
+        let expired = [0xac; 16];
+        let committing = [0xad; 16];
+        for (txn_id, timeout) in [(aborted, 30), (expired, 1), (committing, 30)] {
+            store
+                .begin_scoped(txn_id, timeout, authority.clone())
+                .unwrap();
+        }
+        owner
+            .clone()
+            .abort_transaction(caller.clone(), aborted, Arc::clone(&store))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .claim_scoped_for_commit(committing, &authority)
+                .unwrap(),
+            ScopedCommitClaim::Claimed { .. }
+        ));
+        clock.advanced.store(true, Ordering::Relaxed);
+
+        for (state, txn_id) in [
+            ("aborted", aborted),
+            ("expired", expired),
+            ("committing", committing),
+        ] {
+            let reads_before = owner.registry_sample().reads();
+            let result = owner
+                .clone()
+                .authorize_transaction_request_with_reader(
+                    caller.clone(),
+                    txn_id,
+                    Arc::clone(&store),
+                    TransactionReaderPurpose::Query,
+                )
+                .await;
+            assert_eq!(owner.registry_sample().reads(), reads_before, "{state}");
+            assert!(matches!(result, Err(OpError::TxnExpired)), "{state}");
         }
         owner.close().await;
     });
@@ -6670,20 +6792,28 @@ fn txn_forget_all_members_dropped() {
             .commit_applied(0xD5, Vec::new(), vec![harness.forget(95, 0xD6)])
             .await;
 
-        let committed = harness
-            .owner
-            .clone()
-            .commit_transaction(
-                harness.caller.clone(),
-                transaction_id,
-                Arc::clone(&harness.store),
-            )
-            .await
-            .unwrap();
+        let committing = glommio::spawn_local(harness.owner.clone().commit_transaction(
+            harness.caller.clone(),
+            transaction_id,
+            Arc::clone(&harness.store),
+        ));
+        let message = harness.drain.recv_async().await.unwrap();
+        let [record] = message.records.as_slice() else {
+            panic!("an all-dropped commit appends exactly one frame");
+        };
+        assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
+        let payload =
+            brain_storage::wal::payload::SpaceTransactionPayload::decode(&record.payload).unwrap();
+        assert!(
+            payload.members().is_empty(),
+            "an all-dropped commit appends a zero-member frame"
+        );
+        deliver(message, &harness.owner, Lsn(harness.next_lsn));
+        let committed = committing.await.unwrap();
         assert_eq!(committed.operations_applied, 0);
         assert!(
             harness.drain.try_recv().is_err(),
-            "an all-dropped commit appends no frame"
+            "an all-dropped commit appends exactly one frame"
         );
         harness.owner.close().await;
     });

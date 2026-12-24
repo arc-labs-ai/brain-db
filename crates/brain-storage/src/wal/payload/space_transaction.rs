@@ -14,7 +14,7 @@ use super::{
 };
 
 const MARKER: &[u8] = b"space-native-transaction\0";
-const SCHEMA: u8 = 5;
+const SCHEMA: u8 = 6;
 const MEMBER_HEADER_BYTES: usize = 1 + 16 + 32 + 8 + 4;
 pub const SESSION_TITLE_MAX_BYTES: usize = 256;
 pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
@@ -1040,6 +1040,28 @@ impl SpaceTransactionPayload {
         committed_at_unix_nanos: u64,
         members: Vec<SpaceTransactionOperation>,
     ) -> Result<Self, SpaceTransactionPayloadError> {
+        let first = members
+            .first()
+            .ok_or(SpaceTransactionPayloadError::Invalid(
+                "empty operation group",
+            ))?;
+        let local_namespace = first.local_namespace();
+        Self::new_group_in(
+            identity,
+            local_namespace,
+            transaction_id,
+            committed_at_unix_nanos,
+            members,
+        )
+    }
+
+    pub fn new_group_in(
+        identity: SpaceIdentity,
+        local_namespace: NamespaceId,
+        transaction_id: TxnId,
+        committed_at_unix_nanos: u64,
+        members: Vec<SpaceTransactionOperation>,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
         if transaction_id.0.is_nil() {
             return Err(SpaceTransactionPayloadError::Invalid("nil transaction ID"));
         }
@@ -1048,12 +1070,6 @@ impl SpaceTransactionPayload {
                 "zero commit timestamp",
             ));
         }
-        let first = members
-            .first()
-            .ok_or(SpaceTransactionPayloadError::Invalid(
-                "empty operation group",
-            ))?;
-        let local_namespace = first.local_namespace();
         if local_namespace.is_system() {
             return Err(SpaceTransactionPayloadError::Invalid(
                 "transaction belongs to the system namespace",
@@ -1068,7 +1084,7 @@ impl SpaceTransactionPayload {
         let mut memory_ids = HashSet::with_capacity(members.len());
         let mut request_ids = HashSet::with_capacity(members.len());
         let mut encode_subject: Option<Option<[u8; 16]>> = None;
-        let mut encoded_len = MARKER.len() + 1 + 16 * 4 + 8 + 4;
+        let mut encoded_len = MARKER.len() + 1 + 16 * 4 + 4 + 8 + 4;
         let mut operations = Vec::new();
         for member in &members {
             if member.timestamp_ns() > committed_at_unix_nanos {
@@ -1277,6 +1293,7 @@ impl SpaceTransactionPayload {
         out.extend_from_slice(self.identity.space().0.as_bytes());
         out.extend_from_slice(self.identity.generation().as_bytes());
         out.extend_from_slice(self.transaction_id.0.as_bytes());
+        out.extend_from_slice(&self.local_namespace.raw().to_le_bytes());
         out.extend_from_slice(&self.committed_at_unix_nanos.to_le_bytes());
         out.extend_from_slice(&(self.members.len() as u32).to_le_bytes());
         for operation in &self.members {
@@ -1329,17 +1346,17 @@ impl SpaceTransactionPayload {
                 .array16()
                 .map_err(|_| SpaceTransactionPayloadError::Truncated)?,
         ));
+        let local_namespace = NamespaceId::from(
+            reader
+                .u32_le()
+                .map_err(|_| SpaceTransactionPayloadError::Truncated)?,
+        );
         let committed_at_unix_nanos = reader
             .u64_le()
             .map_err(|_| SpaceTransactionPayloadError::Truncated)?;
         let count = reader
             .u32_le()
             .map_err(|_| SpaceTransactionPayloadError::Truncated)? as usize;
-        if count == 0 {
-            return Err(SpaceTransactionPayloadError::Invalid(
-                "empty operation group",
-            ));
-        }
         if count > MAX_SPACE_TRANSACTION_OPS {
             return Err(SpaceTransactionPayloadError::TooManyOperations(count));
         }
@@ -1367,7 +1384,13 @@ impl SpaceTransactionPayload {
                 "trailing transaction bytes",
             ));
         }
-        Self::new_group(identity, transaction_id, committed_at_unix_nanos, members)
+        Self::new_group_in(
+            identity,
+            local_namespace,
+            transaction_id,
+            committed_at_unix_nanos,
+            members,
+        )
     }
 
     #[must_use]
@@ -1461,6 +1484,42 @@ mod tests {
             request_byte,
             sealed_text_len,
         )
+    }
+
+    #[test]
+    fn zero_member_group_round_trips() {
+        let payload = SpaceTransactionPayload::new_group_in(
+            fixture_identity(4, 5),
+            NamespaceId::from(7),
+            TxnId(Uuid::from_bytes([6; 16])),
+            100,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            SpaceTransactionPayload::decode(&payload.encode_to_bytes()).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn group_header_namespace_must_match_its_member() {
+        let identity = fixture_identity(4, 5);
+        let payload = SpaceTransactionPayload::new(
+            identity,
+            TxnId(Uuid::from_bytes([6; 16])),
+            vec![operation(identity, 1, 8, 48)],
+        )
+        .unwrap();
+        let mut bytes = payload.encode_to_bytes();
+        let namespace_offset = MARKER.len() + 1 + 16 * 4;
+        bytes[namespace_offset..namespace_offset + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            SpaceTransactionPayload::decode(&bytes),
+            Err(SpaceTransactionPayloadError::Invalid(
+                "operation belongs to another registry namespace"
+            ))
+        ));
     }
 
     #[test]
