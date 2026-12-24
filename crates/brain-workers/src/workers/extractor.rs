@@ -16943,6 +16943,9 @@ define kind audit_entry {
             head_snapshot: RefCell<Option<Vec<SpaceDerivationInput>>>,
             tracked_probes: RefCell<HashMap<SpaceDerivationTarget, usize>>,
             commit_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
+            /// An answer replacing the next commit of one target's batch.
+            target_commit_answers:
+                RefCell<HashMap<SpaceDerivationTarget, SpaceDerivationPortError>>,
             commit_fault: Cell<Option<fn() -> SpaceDerivationPortError>>,
             refused_targets: RefCell<HashSet<SpaceDerivationTarget>>,
             member_refusals: RefCell<HashMap<MemoryId, String>>,
@@ -16984,6 +16987,7 @@ define kind audit_entry {
                     head_snapshot: RefCell::new(None),
                     tracked_probes: RefCell::new(HashMap::new()),
                     commit_answers: RefCell::new(VecDeque::new()),
+                    target_commit_answers: RefCell::new(HashMap::new()),
                     commit_fault: Cell::new(None),
                     refused_targets: RefCell::new(HashSet::new()),
                     member_refusals: RefCell::new(HashMap::new()),
@@ -17209,6 +17213,9 @@ define kind audit_entry {
                         .borrow_mut()
                         .extend(members.iter().map(|_| at));
                     if let Some(answer) = self.commit_answers.borrow_mut().pop_front() {
+                        return Err(answer);
+                    }
+                    if let Some(answer) = self.target_commit_answers.borrow_mut().remove(&target) {
                         return Err(answer);
                     }
                     if let Some(fault) = self.commit_fault.get() {
@@ -18020,17 +18027,14 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || composer.active.get() == 3).await;
                 assert_eq!(composer.active.get(), 3);
 
                 release[&3].try_send(Ok(())).unwrap();
                 release[&1].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.finished.borrow(), [3, 1]);
+                poll_until(cycle.as_mut(), || !port.batches().is_empty()).await;
+                assert_eq!(sorted(&composer.finished), [1, 3]);
+                assert!(!composer.finished.borrow().contains(&2));
                 assert_eq!(
                     port.batches(),
                     [vec![complete_member(3), complete_member(1)]],
@@ -18061,31 +18065,39 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || composer.active.get() == 3).await;
                 release[&2]
                     .try_send(Err(ComposeFailure::LimitExceeded))
                     .unwrap();
                 release[&3].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.finished.borrow(), [2, 3]);
+                // The failure settles once its attempt is durable, which can be
+                // after the result beside it has committed.
+                poll_until(cycle.as_mut(), || port.batches().concat().len() == 2).await;
+                assert_eq!(sorted(&composer.finished), [2, 3]);
                 let failed = Member {
                     memory_id: input(2).memory_id(),
                     abandoned: Some("assertion composition failed".into()),
                     entities: 0,
                 };
-                assert_eq!(port.batches(), [vec![failed.clone(), complete_member(3)]]);
+                let mut committed = port.batches().concat();
+                committed.sort_by_key(|member| member.memory_id);
+                assert_eq!(
+                    committed,
+                    [failed, complete_member(3)],
+                    "the failed receipt and the result beside it commit without waiting \
+                     for the earlier write"
+                );
+                assert_each_batch_in_write_order(&batch_ids(&port));
+                assert!(!composer.finished.borrow().contains(&1));
+                let before = port.batches().len();
                 release[&1].try_send(Ok(())).unwrap();
 
                 let report = cycle.await;
                 assert_eq!((report.settled, report.abandoned), (3, 1));
-                assert_eq!(
-                    port.batches(),
-                    [vec![failed, complete_member(3)], vec![complete_member(1)]]
-                );
+                let batches = port.batches();
+                assert_eq!(batches.len(), before + 1);
+                assert_eq!(batches[before..], [vec![complete_member(1)]]);
+                assert_each_batch_in_write_order(&batch_ids(&port));
                 let failed = port.failure_receipts.borrow();
                 assert_eq!(failed.len(), 1);
                 assert_eq!(failed[0].0, input(2).memory_id());
@@ -18190,24 +18202,21 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.started.borrow(), [1, 2]);
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(sorted(&composer.started), [1, 2]);
                 release[&2].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || !port.batches().is_empty()).await;
                 assert_eq!(*composer.finished.borrow(), [2]);
                 assert_eq!(port.batches(), [vec![complete_member(2)]]);
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 3).await;
+                settle(cycle.as_mut()).await;
                 assert_eq!(
-                    *composer.started.borrow(),
-                    [1, 2, 3],
+                    composer.started.borrow()[2..],
+                    [3],
                     "a committed result frees its permit for the next memory"
                 );
+                assert_eq!(sorted(&composer.started), [1, 2, 3]);
 
                 for slot in [1, 3, 4, 5] {
                     release[&slot].try_send(Ok(())).unwrap();
@@ -18228,7 +18237,9 @@ define kind audit_entry {
                 vec![(target(), (1..=3).map(input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
-                let deadline = CycleDeadline::new(Instant::now(), Duration::from_millis(100));
+                // Ten settle intervals: the admitted memories start composing
+                // and the bound is shown to hold well before the deadline.
+                let deadline = CycleDeadline::new(Instant::now(), SETTLE * 10);
                 let mut cycle = std::pin::pin!(run_space_phase(
                     &env.worker,
                     &env.ctx,
@@ -18236,10 +18247,10 @@ define kind audit_entry {
                     deadline,
                     || 0
                 ));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.started.borrow(), [1, 2]);
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                assert!(!deadline.expired());
+                assert_eq!(sorted(&composer.started), [1, 2]);
                 glommio::timer::sleep(deadline.remaining() + Duration::from_millis(1)).await;
                 assert!(deadline.expired());
                 release[&1].try_send(Ok(())).unwrap();
@@ -18249,7 +18260,7 @@ define kind audit_entry {
                 // The third memory's bytes never fit beside the first two, so
                 // it was never loaded and stays queued.
                 assert_eq!((report.settled, report.deferred), (2, 0));
-                assert_eq!(*composer.finished.borrow(), [1, 2]);
+                assert_eq!(sorted(&composer.finished), [1, 2]);
                 assert_eq!(port.queued(target()), [input(3).memory_id()]);
             });
         }
@@ -18268,19 +18279,23 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.started.borrow(), [1, 4]);
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(sorted(&composer.started), [1, 4]);
                 release[&4].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || port.queued(other()).is_empty()).await;
+                let commits: Vec<_> = port
+                    .calls()
+                    .into_iter()
+                    .filter(|call| matches!(call, Call::CommitBatch(..)))
+                    .collect();
                 assert_eq!(
-                    port.calls().last(),
-                    Some(&Call::CommitBatch(other(), vec![complete_member(4)]))
+                    commits,
+                    [Call::CommitBatch(other(), vec![complete_member(4)])],
+                    "the small space commits while the busy space still composes"
                 );
                 assert!(port.queued(other()).is_empty());
+                assert!(!composer.finished.borrow().contains(&1));
                 for slot in 1..=3 {
                     release[&slot].try_send(Ok(())).unwrap();
                 }
@@ -18306,17 +18321,14 @@ define kind audit_entry {
                 assert!(port.calls().is_empty());
 
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 400_000_000));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || !composer.started.borrow().is_empty()).await;
+                settle(cycle.as_mut()).await;
                 assert_eq!(*composer.started.borrow(), [1]);
                 release[&1].try_send(Ok(())).unwrap();
-                for _ in 0..3 {
-                    assert!(futures_lite::future::poll_once(cycle.as_mut())
-                        .await
-                        .is_none());
-                }
-                assert_eq!(*composer.started.borrow(), [1, 2, 3]);
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 3).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(composer.started.borrow()[0], 1);
+                assert_eq!(sorted(&composer.started), [1, 2, 3]);
                 assert_eq!(composer.active.get(), 2);
                 for slot in [2, 3] {
                     release[&slot].try_send(Ok(())).unwrap();
@@ -18377,17 +18389,15 @@ define kind audit_entry {
             glommio::LocalExecutor::default().run(async {
                 release[&1].try_send(Ok(())).unwrap();
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                for _ in 0..3 {
-                    assert!(futures_lite::future::poll_once(cycle.as_mut())
-                        .await
-                        .is_none());
-                }
+                poll_until(cycle.as_mut(), || {
+                    !port.batches().is_empty() && composer.active.get() == 2
+                })
+                .await;
+                settle(cycle.as_mut()).await;
                 assert_eq!(port.batches(), [vec![complete_member(1)]]);
                 assert_eq!(composer.active.get(), 2);
                 release[&3].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || port.batches().len() == 2).await;
                 assert_eq!(composer.active.get(), 1);
                 assert_eq!(
                     port.batches(),
@@ -18508,19 +18518,19 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.started.borrow(), [1, 2]);
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(sorted(&composer.started), [1, 2]);
                 release[&1].try_send(Ok(())).unwrap();
-                for _ in 0..3 {
-                    assert!(futures_lite::future::poll_once(cycle.as_mut())
-                        .await
-                        .is_none());
-                }
+                poll_until(cycle.as_mut(), || {
+                    !port.batches().is_empty() && composer.started.borrow().len() == 3
+                })
+                .await;
+                settle(cycle.as_mut()).await;
                 assert_eq!(port.batches(), [vec![complete_member(1)]]);
                 assert_eq!(port.calls_during_pipeline.get(), 1);
-                assert_eq!(*composer.started.borrow(), [1, 2, 3]);
+                assert_eq!(composer.started.borrow()[2..], [3]);
+                assert_eq!(sorted(&composer.started), [1, 2, 3]);
                 for slot in [2, 3] {
                     release[&slot].try_send(Ok(())).unwrap();
                 }
@@ -18620,7 +18630,13 @@ define kind audit_entry {
             assert_eq!(composer.peak.get(), 1 + LATER_WRITES as usize);
             assert!(composer.peak_at.get() < LATENCY);
             assert!(wall < LATENCY * 3 / 2, "wall {wall:?}");
+            // The earlier memory finishes first; the later writes commit as
+            // they finish, each batch in write order.
             let committed: Vec<_> = port.commits().iter().map(|entry| entry.0).collect();
+            assert_eq!(committed.first(), Some(&input(1).memory_id()));
+            assert_each_batch_in_write_order(&batch_ids(&port));
+            let mut committed = committed;
+            committed.sort_unstable();
             assert_eq!(
                 committed,
                 (1..=1 + LATER_WRITES)
@@ -18779,18 +18795,22 @@ define kind audit_entry {
             }
         }
 
-        /// Each space's memories commit once, in write order, in batches no
-        /// larger than one write record.
+        /// Each space's memories commit once, each batch in write order, in
+        /// batches no larger than one write record. Results commit as they
+        /// finish, so the order across batches follows when each finished.
         fn assert_committed_in_order(writes: &SixtyWrites) {
             let targets = spaces(4);
             let expected = queues_over(&targets, SIXTY_PER_SPACE);
             for (target, inputs) in expected {
-                let committed: Vec<MemoryId> = writes
+                let batches: Vec<Vec<MemoryId>> = writes
                     .commits
                     .iter()
                     .filter(|(space, _)| *space == target)
-                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .map(|(_, ids)| ids.clone())
                     .collect();
+                assert_each_batch_in_write_order(&batches);
+                let mut committed = batches.concat();
+                committed.sort_unstable();
                 let written: Vec<MemoryId> =
                     inputs.iter().map(SpaceDerivationInput::memory_id).collect();
                 assert_eq!(committed, written);
@@ -19007,21 +19027,116 @@ define kind audit_entry {
             assert_eq!((report.settled, report.loaded_peak), (5, 3));
         }
 
+        /// How long one step of a test waits for the run to reach a state.
+        /// Before a memory composes, and before a failure settles, the run
+        /// waits on blocking-pool jobs: a few redb transactions of at most
+        /// one fsync each. This bound leaves orders of magnitude of headroom
+        /// over that on a loaded host, so only a run that never gets there
+        /// fails it.
+        const STEP_DEADLINE: Duration = Duration::from_secs(5);
+
+        /// The pause between two polls of a waiting step: one timer tick, in
+        /// which the blocking pool's threads finish their jobs.
+        const STEP_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+        /// How long a test keeps polling to show that a bound holds once the
+        /// run reached its expected state: many times the blocking read an
+        /// admission makes before its composition starts, so an admission
+        /// past the bound would have started within it.
+        const SETTLE: Duration = Duration::from_millis(100);
+
         /// Polls the run until `ready` holds; the run must not end first.
         async fn poll_until(
             mut run: std::pin::Pin<&mut impl std::future::Future<Output = SpacePhaseReport>>,
             ready: impl Fn() -> bool,
         ) {
-            for _ in 0..64 {
+            let deadline = Instant::now() + STEP_DEADLINE;
+            while !ready() {
+                assert!(
+                    futures_lite::future::poll_once(run.as_mut())
+                        .await
+                        .is_none(),
+                    "the run ended before it reached the expected state"
+                );
                 if ready() {
                     return;
                 }
-                assert!(futures_lite::future::poll_once(run.as_mut())
-                    .await
-                    .is_none());
-                futures_lite::future::yield_now().await;
+                assert!(
+                    Instant::now() < deadline,
+                    "the run never reached the expected state within {STEP_DEADLINE:?}"
+                );
+                glommio::timer::sleep(STEP_POLL_INTERVAL).await;
             }
-            assert!(ready(), "the run never reached the expected state");
+        }
+
+        /// Keeps polling the run for [`SETTLE`]; the run must not end meanwhile.
+        async fn settle(
+            mut run: std::pin::Pin<&mut impl std::future::Future<Output = SpacePhaseReport>>,
+        ) {
+            let until = Instant::now() + SETTLE;
+            while Instant::now() < until {
+                assert!(
+                    futures_lite::future::poll_once(run.as_mut())
+                        .await
+                        .is_none(),
+                    "the run ended while it settled"
+                );
+                glommio::timer::sleep(STEP_POLL_INTERVAL).await;
+            }
+        }
+
+        /// The slots `started` holds, in slot order.
+        fn sorted(started: &RefCell<Vec<u64>>) -> Vec<u64> {
+            let mut slots = started.borrow().clone();
+            slots.sort_unstable();
+            slots
+        }
+
+        /// Asserts every batch lists its members in write order. Each fixture
+        /// row of one namespace is written at its slot, and its memory id
+        /// grows with the slot.
+        fn assert_each_batch_in_write_order(batches: &[Vec<MemoryId>]) {
+            for batch in batches {
+                assert!(
+                    batch.windows(2).all(|pair| pair[0] < pair[1]),
+                    "a batch out of write order: {batches:?}"
+                );
+            }
+        }
+
+        /// Runs one phase at `now` in which `composing` memories compose:
+        /// once they all compose, and the bound is shown to hold, their gates
+        /// open together, so their results are ready in one step.
+        async fn run_releasing_together(
+            env: &Env,
+            port: &FakePort,
+            now: u64,
+            composer: &GatedComposer,
+            release: &BTreeMap<u64, flume::Sender<ComposeResult>>,
+            composing: usize,
+        ) -> SpacePhaseReport {
+            let mut cycle = std::pin::pin!(run_phase(env, port, || now));
+            if composing > 0 {
+                poll_until(cycle.as_mut(), || composer.active.get() == composing).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(composer.active.get(), composing);
+                let started = composer.started.borrow().clone();
+                let finished = composer.finished.borrow().clone();
+                for (slot, gate) in release {
+                    let count = |slots: &[u64]| slots.iter().filter(|s| *s == slot).count();
+                    if count(&started) > count(&finished) {
+                        gate.try_send(Ok(())).unwrap();
+                    }
+                }
+            }
+            cycle.await
+        }
+
+        fn batch_ids(port: &FakePort) -> Vec<Vec<MemoryId>> {
+            port.batches()
+                .iter()
+                .map(|batch| batch.iter().map(|member| member.memory_id).collect())
+                .collect()
         }
 
         /// A slow memory never holds the rest back: while it composes, each
@@ -19566,7 +19681,11 @@ define kind audit_entry {
                 let second = run_phase(&env, &port, || 0).await;
                 assert_eq!(second.settled, 2);
             });
-            assert_eq!(*composer.started.borrow(), [1, 2, 1]);
+            // Members admitted together start in either order; member 2 is
+            // composed once and member 1 again after its deferral.
+            let mut started = composer.started.borrow().clone();
+            started.sort_unstable();
+            assert_eq!(started, [1, 1, 2]);
             assert_eq!(env.detector.runs.get(), 3);
             assert_eq!(
                 port.commits(),
@@ -19668,17 +19787,13 @@ define kind audit_entry {
                     retries.admit(small, small_memory).unwrap();
                 }
                 let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                let mut started = composer.started.borrow().clone();
-                started.sort_unstable();
+                poll_until(cycle.as_mut(), || composer.started.borrow().len() == 2).await;
+                settle(cycle.as_mut()).await;
+                let started = sorted(&composer.started);
                 assert_eq!(started.len(), 2);
                 assert_eq!(started[1], 5);
                 release[&5].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
+                poll_until(cycle.as_mut(), || port.queued(small).is_empty()).await;
                 assert!(port.queued(small).is_empty());
                 for slot in 1..=4 {
                     release[&slot].try_send(Ok(())).unwrap();
@@ -19702,17 +19817,25 @@ define kind audit_entry {
             assert!(port.queued(target()).is_empty());
         }
 
-        /// Fresh memories go to the owner in queue order, in batches
-        /// of at most one derivation record's members.
+        /// Fresh memories whose results are ready together go to the owner in
+        /// queue order, in batches of at most one derivation record's members.
         #[test]
         fn space_drain_keeps_ordered_batches_within_the_record_limit() {
-            let env = setup(None);
+            let mut env = setup(None);
             let count = MAX_DERIVATIONS_PER_RECORD as u64 + 4;
+            let (composer, release) = GatedComposer::install(&mut env, 1..=count);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=count).map(input).collect())],
             );
-            let report = phase(&env, &port);
+            let report = glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
+                poll_until(cycle.as_mut(), || composer.active.get() == count as usize).await;
+                for gate in release.values() {
+                    gate.try_send(Ok(())).unwrap();
+                }
+                cycle.await
+            });
             assert_eq!(report.settled, count as usize);
             assert!(report.batches >= 2);
             assert!(port
@@ -19738,13 +19861,27 @@ define kind audit_entry {
 
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(4));
+            let (composer, release) = GatedComposer::install(&mut env, 1..=8);
             let port = FakePort::new(env.running.clone(), queues());
-            port.commit_answers.borrow_mut().push_back(queue_full(250));
-            let report = phase(&env, &port);
+            port.target_commit_answers
+                .borrow_mut()
+                .insert(target(), queue_full(250));
+            // The four admitted memories finish together, so the first space's
+            // two results meet the full queue in one batch.
+            let report = glommio::LocalExecutor::default().run(async {
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
+                poll_until(cycle.as_mut(), || composer.active.get() == 4).await;
+                settle(cycle.as_mut()).await;
+                assert_eq!(composer.active.get(), 4);
+                for gate in release.values() {
+                    gate.try_send(Ok(())).unwrap();
+                }
+                cycle.await
+            });
             assert!(report.queue_full);
             assert_eq!(report.max_retry_after_ms, 250);
             assert_eq!(report.settled, 2);
-            assert_eq!(env.runs.load(Ordering::SeqCst), 4);
+            assert_eq!(composer.started.borrow().len(), 4);
             assert_eq!(
                 port.queued(target()),
                 (1..=5)
@@ -19844,7 +19981,8 @@ define kind audit_entry {
 
         #[test]
         fn space_drain_owner_fault_backoff_waits_and_resets() {
-            let env = setup(None);
+            let mut env = setup(None);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=2);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2)])],
@@ -19872,7 +20010,19 @@ define kind audit_entry {
                             .borrow_mut()
                             .push_back(SpaceDerivationPortError::Refused("batch refused".into()));
                     }
-                    let report = run_phase(&env, &port, || due).await;
+                    let report = if due == SECOND_NS {
+                        run_phase(&env, &port, || due).await
+                    } else {
+                        // Both memories compose; their results are ready together.
+                        let mut cycle = std::pin::pin!(run_phase(&env, &port, || due));
+                        let started = composer.started.borrow().len();
+                        poll_until(cycle.as_mut(), || composer.active.get() == 2).await;
+                        assert_eq!(composer.started.borrow().len(), started + 2);
+                        for gate in release.values() {
+                            gate.try_send(Ok(())).unwrap();
+                        }
+                        cycle.await
+                    };
                     if due == SECOND_NS {
                         assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
                     } else {
@@ -19920,7 +20070,10 @@ define kind audit_entry {
 
         fn assert_whole_commit_spends_budget(fault: fn() -> SpaceDerivationPortError) {
             for count in [1, 3] {
-                let env = setup(None);
+                let mut env = setup(None);
+                // The composed memories' results are ready together, so one
+                // refused commit answers for all of them.
+                let (composer, release) = GatedComposer::install(&mut env, 1..=count);
                 let port = FakePort::new(
                     env.running.clone(),
                     vec![(target(), (1..=count).map(input).collect())],
@@ -19932,7 +20085,11 @@ define kind audit_entry {
                 glommio::LocalExecutor::default().run(async {
                     let mut now = 0;
                     for round in 0..budget + 4 {
-                        let report = run_phase(&env, &port, || now).await;
+                        let composing = if round < budget { count as usize } else { 0 };
+                        let report = run_releasing_together(
+                            &env, &port, now, &composer, &release, composing,
+                        )
+                        .await;
                         assert_eq!(report.settled, 0);
                         let expected: Vec<_> = (1..=count)
                             .map(|slot| {
@@ -19950,7 +20107,7 @@ define kind audit_entry {
                         assert_eq!(port.batches(), vec![expected]);
                         port.take_calls();
                         assert_eq!(
-                            env.runs.load(Ordering::SeqCst),
+                            composer.started.borrow().len(),
                             count as usize * (round + 1).min(budget) as usize,
                             "active attempts compose once; abandonment retries only settle"
                         );
@@ -20204,7 +20361,10 @@ define kind audit_entry {
 
             let start = APPLY_FAILURE_STATE_TTL_NANOS;
             for free in 0..=2 {
-                let env = setup(None);
+                let mut env = setup(None);
+                // While memories compose, their results are ready together, so
+                // one refused commit answers for every composed member.
+                let gated = (free != 0).then(|| GatedComposer::install(&mut env, 1..=free));
                 let cap = SPACE_RETRY_ORDINARY_CAPACITY as u64;
                 let queue = [input(1), input(2)]
                     .into_iter()
@@ -20280,6 +20440,7 @@ define kind audit_entry {
                         );
                         assert_eq!(env.runs.load(Ordering::SeqCst), 2);
                     } else {
+                        let (composer, release) = gated.as_ref().unwrap();
                         for round in 0..budget + 4 {
                             let now = if round == 0 {
                                 start
@@ -20288,7 +20449,11 @@ define kind audit_entry {
                                     + APPLY_FAILURE_STATE_TTL_NANOS
                                     + u64::from(round) * 60 * SECOND_NS
                             };
-                            let report = run_phase(&env, &port, || now).await;
+                            let composing = if round < budget { free as usize } else { 0 };
+                            let report = run_releasing_together(
+                                &env, &port, now, composer, release, composing,
+                            )
+                            .await;
                             assert_eq!(report.deferred, 2 - free as usize);
                             assert!(report.backing_off > 0);
                             if round == 0 {
@@ -20314,7 +20479,7 @@ define kind audit_entry {
                                 .collect();
                             assert_eq!(port.batches(), vec![expected]);
                             assert_eq!(
-                                env.runs.load(Ordering::SeqCst),
+                                composer.started.borrow().len(),
                                 free as usize * (round + 1).min(budget) as usize,
                                 "active attempts compose once; abandonment retries only settle"
                             );
