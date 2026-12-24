@@ -222,6 +222,10 @@ fn purge_adjacent_edges(
 /// reflects the surviving evidence at reclaim time. When only metadata-free
 /// citations survive, freeze the prior aggregate if it carried confidence.
 /// Exhausted evidence tombstones the claim.
+/// Reclaim and the FORGET cascade both rescore through `rescore_after_removal`,
+/// and the first to run removes the memory's evidence, so a statement ends with
+/// the same evidence and tombstone whichever runs first; its confidence is
+/// scored at that removal's instant.
 /// Cross-scope hits leave the foreign statement and its index entry untouched.
 fn strip_evidence_rows(
     wtxn: &StatementWriteTransaction,

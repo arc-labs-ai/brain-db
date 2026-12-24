@@ -16,8 +16,10 @@ lock-free `arc-swap` two-tier main/pending publication model so reads never
 block on writes: a flush publishes a whole new generation through `ArcSwap`, and
 the generation it displaced is freed by its own `Arc` refcount once the last
 reader holding it is done. It also provides the lexical (BM25) index via
-`tantivy` with a Brain-specific analyzer (URL/code-ID preservation, Porter
-stemming, NFKC normalization), tombstone tracking, and the
+`tantivy` with a Brain-specific analyzer (NFKC normalization with zero-width
+joiners removed, URL/code-ID preservation, full Unicode case folding, Snowball
+stemming in the configured language, oversized terms split into
+`MAX_TOKEN_LEN` chunks), tombstone tracking, and the
 semantic/lexical/graph retrievers. It is a closed leaf:
 vectors in, candidates out — no dependency on `brain-storage` or
 `brain-metadata`.

@@ -283,10 +283,14 @@ impl V1Route {
     }
 }
 
-/// Every route `attach_v1_routes` registers, in registration order.
+/// Every route `attach_v1_routes` registers, in registration order: 31,
+/// 23 exact and 8 prefix.
 ///
-/// Also refuses a registration that bypasses `with_state` /
-/// `with_state_prefix`, the two helpers that apply the gate.
+/// The operator gate is applied once, by the `with_admin_gate` fallback
+/// that authenticates every `/v1` request before dispatching into these
+/// routes; `with_state` / `with_state_prefix` only bind `AdminState`.
+/// Refuses a registration made without those two helpers, which this
+/// parser could not enumerate.
 fn registered_v1_routes() -> Vec<V1Route> {
     let start = ROUTER_SOURCE
         .find("fn attach_v1_routes(")

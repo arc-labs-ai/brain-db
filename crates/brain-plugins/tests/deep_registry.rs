@@ -6,7 +6,8 @@
 //!   with `PluginError::Panicked` and is not registered; a plugin whose
 //!   `shutdown` panics does not stop `shutdown_all` from reaching every
 //!   other plugin, and the panic does not escape. This is the crate's
-//!   "every plugin call is wrapped in catch_unwind" contract.
+//!   "every plugin call goes through `call_plugin`, which contains panics
+//!   with `brain_core::contain`" contract.
 //! - **Connector ids:** a second connector with a registered id is refused
 //!   with `DuplicateId` before its `initialize` runs, and the first one
 //!   keeps serving fetches.

@@ -26,8 +26,9 @@ flume = { workspace = true }
 tantivy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Brain-side analyzer (URL + code-ID preservation + Porter English
-# stemming + NFC normalization). Registered under tantivy's `"default"`
+# Brain-side analyzer (NFKC normalization with zero-width joiners removed,
+# URL + code-ID preservation, full Unicode case folding, Snowball stemming
+# in the configured language, terms split into MAX_TOKEN_LEN chunks). Registered under tantivy's `"default"`
 # analyzer name. The indexed-form stamp is derived from the analyzer's term
 # output, so adopting or changing an analyzer moves it automatically.
 regex = { workspace = true }
