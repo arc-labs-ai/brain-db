@@ -10,7 +10,10 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use brain_llm::providers::negotiation::{error_body, MAX_ERROR_BODY_BYTES};
+use brain_llm::providers::negotiation::{
+    error_body, JSON_STRING_ESCAPE_MAX_EXPANSION, MAX_ERROR_BODY_BYTES,
+};
+use brain_planner::MAX_TEXT_BYTES;
 use brain_workers::{Summarizer, SummarizerError};
 use serde::Serialize;
 use tracing::warn;
@@ -18,7 +21,35 @@ use tracing::warn;
 use crate::consolidation_prompt::combined_prompt;
 use crate::llm::bridge::{BridgePayload, SummarizerBridge};
 
-const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes one `context` entry takes in the response JSON: a token id is a
+/// llama.cpp `llama_token`, an `int32_t`
+/// (<https://github.com/ggml-org/llama.cpp/blob/master/include/llama.h>), so
+/// its decimal form is at most ten digits, plus the separating comma.
+const CONTEXT_ENTRY_MAX_BYTES: usize = 11;
+
+/// The response's fixed members besides `response`, `context` and the echoed
+/// model: `created_at` (RFC 3339), `done`, `done_reason` and the token counts
+/// and nanosecond durations, each a Go `int64` of at most twenty digits
+/// (<https://github.com/ollama/ollama/blob/main/docs/api.md#generate-a-completion>).
+/// The API documents fewer than sixteen such members and none, key and value
+/// together, reaches sixty-four bytes; sixteen of sixty-four bytes bounds them.
+const FIXED_MEMBERS_MAX_BYTES: usize = 16 * 64;
+
+/// The most bytes a successful `/api/generate` answer to `body` can occupy.
+///
+/// The summary becomes memory text, so an answer longer than
+/// [`MAX_TEXT_BYTES`] (wire spec, ENCODE `text`) is one Brain could never
+/// store; as a JSON string it occupies at most that times
+/// [`JSON_STRING_ESCAPE_MAX_EXPANSION`]. The `context` array holds one token
+/// id per token of prompt and answer, and every token encodes at least one
+/// byte, so it holds at most one entry per byte of both. The echoed model name
+/// is escaped like any string, and the remaining members are fixed.
+fn response_body_cap(body: &OllamaBody) -> usize {
+    let summary = MAX_TEXT_BYTES * JSON_STRING_ESCAPE_MAX_EXPANSION;
+    let context = (body.prompt.len() + MAX_TEXT_BYTES) * CONTEXT_ENTRY_MAX_BYTES;
+    let model = body.model.len() * JSON_STRING_ESCAPE_MAX_EXPANSION;
+    summary + context + model + FIXED_MEMBERS_MAX_BYTES
+}
 
 pub struct OllamaSummarizer {
     base_url: String,
@@ -107,6 +138,7 @@ pub async fn execute(
     timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
     let OllamaRequest { url, body } = req;
+    let cap = response_body_cap(&body);
     let endpoint = brain_llm::egress::global()
         .parse_url(&url)
         .map_err(|error| SummarizerError::Failed(error.to_string()))?;
@@ -136,26 +168,29 @@ pub async fn execute(
             "ollama {status}: {truncated}"
         )));
     }
-    success_body(resp)
+    success_body(resp, cap)
         .await
         .map_err(|error| SummarizerError::Failed(error.to_string()))
 }
 
 #[derive(Debug, thiserror::Error)]
 enum OllamaResponseError {
-    #[error("ollama response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes")]
-    TooLarge,
+    #[error("ollama response body exceeds {0} bytes")]
+    TooLarge(usize),
     #[error("ollama response body read: {0}")]
     Read(#[from] reqwest::Error),
     #[error("ollama response JSON parse: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-async fn success_body(mut response: reqwest::Response) -> Result<String, OllamaResponseError> {
+async fn success_body(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<String, OllamaResponseError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > MAX_RESPONSE_BODY_BYTES - body.len() {
-            return Err(OllamaResponseError::TooLarge);
+        if chunk.len() > cap - body.len() {
+            return Err(OllamaResponseError::TooLarge(cap));
         }
         body.extend_from_slice(&chunk);
     }
@@ -174,6 +209,15 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    fn test_body() -> OllamaBody {
+        OllamaBody {
+            model: "test".into(),
+            prompt: "summarize".into(),
+            stream: false,
+            options: OllamaOptions { temperature: 0.0 },
+        }
+    }
+
     async fn execute_against(
         status: &str,
         total: usize,
@@ -184,12 +228,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let request = OllamaRequest {
             url: format!("http://{}/api/generate", listener.local_addr().unwrap()),
-            body: OllamaBody {
-                model: "test".into(),
-                prompt: "summarize".into(),
-                stream: false,
-                options: OllamaOptions { temperature: 0.0 },
-            },
+            body: test_body(),
         };
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -232,17 +271,59 @@ mod tests {
         result
     }
 
+    /// The success cap follows the request: each prompt byte may add one
+    /// `context` entry, and the summary allowance is the memory text cap,
+    /// fully escaped.
+    #[test]
+    fn the_ollama_response_cap_is_derived_from_the_memory_text_cap_and_the_prompt() {
+        let body = test_body();
+        let mut longer = test_body();
+        longer.prompt.push_str(&"x".repeat(100));
+        assert_eq!(
+            response_body_cap(&longer) - response_body_cap(&body),
+            100 * CONTEXT_ENTRY_MAX_BYTES
+        );
+        assert_eq!(
+            response_body_cap(&body),
+            MAX_TEXT_BYTES * JSON_STRING_ESCAPE_MAX_EXPANSION
+                + (body.prompt.len() + MAX_TEXT_BYTES) * CONTEXT_ENTRY_MAX_BYTES
+                + body.model.len() * JSON_STRING_ESCAPE_MAX_EXPANSION
+                + FIXED_MEMBERS_MAX_BYTES
+        );
+        assert_eq!(
+            i32::MAX.to_string().len() + ",".len(),
+            CONTEXT_ENTRY_MAX_BYTES
+        );
+    }
+
     #[tokio::test]
     async fn an_oversized_ollama_body_is_refused() {
-        let prefix = vec![b' '; MAX_RESPONSE_BODY_BYTES + 1];
+        let cap = response_body_cap(&test_body());
+        let prefix = vec![b' '; cap + 1];
         for total in [prefix.len() + 1, prefix.len() * 2] {
             let result = execute_against("200 OK", total, &prefix).await;
             assert!(matches!(
                 result,
                 Err(SummarizerError::Failed(message))
-                    if message == format!("ollama response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes")
+                    if message == format!("ollama response body exceeds {cap} bytes")
             ));
         }
+    }
+
+    /// A summary at the memory text cap, written entirely in escapes, with a
+    /// `context` entry per byte of prompt and summary, is one Brain can store,
+    /// so its answer is read.
+    #[tokio::test]
+    async fn an_ollama_answer_carrying_a_storable_summary_is_read() {
+        let summary = "\\u0001".repeat(MAX_TEXT_BYTES);
+        let context =
+            vec![i32::MAX.to_string(); test_body().prompt.len() + MAX_TEXT_BYTES].join(",");
+        let body = format!(
+            r#"{{"model":"test","created_at":"2023-08-04T19:22:45.499127Z","response":"{summary}","done":true,"context":[{context}],"total_duration":1,"eval_count":1}}"#
+        );
+        assert!(body.len() <= response_body_cap(&test_body()));
+        let result = execute_against("200 OK", body.len(), body.as_bytes()).await;
+        assert_eq!(result.unwrap(), "\u{1}".repeat(MAX_TEXT_BYTES));
     }
 
     #[tokio::test]

@@ -26,12 +26,30 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
+use brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES;
 use parking_lot::RwLock;
 
 use crate::error::LlmError;
 
+/// The most bytes one source byte occupies inside a JSON string: a control
+/// character must be written as the six-byte escape `\u00XX` (RFC 8259 §7,
+/// <https://www.rfc-editor.org/rfc/rfc8259#section-7>). Every other escape,
+/// and a code point written as `\uXXXX` or a surrogate pair, takes at most six
+/// bytes per byte of its UTF-8 form.
+pub const JSON_STRING_ESCAPE_MAX_EXPANSION: usize = 6;
+
 /// Maximum bytes read from a provider error envelope by default.
-pub const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+///
+/// What Brain takes from an error envelope is its diagnostic, relayed to the
+/// caller under the wire spec's free-form text cap (§16.9.1,
+/// [`FREE_FORM_TEXT_MAX_BYTES`]). The envelope carries that message as a JSON
+/// string, so the message alone may occupy the cap times
+/// [`JSON_STRING_ESCAPE_MAX_EXPANSION`]. The envelope's other members are
+/// machine identifiers (an error `type`, `code` or `param`) and its structure,
+/// budgeted together at one more free-form text cap. A body larger than this
+/// cannot be an envelope Brain would relay in full, and is not read.
+pub const MAX_ERROR_BODY_BYTES: usize =
+    FREE_FORM_TEXT_MAX_BYTES * (JSON_STRING_ESCAPE_MAX_EXPANSION + 1);
 
 /// A request feature a model may refuse.
 ///
@@ -657,6 +675,57 @@ mod tests {
             LlmError::ProviderError { status: 400, message } if !message.contains("tool_choice")
         ));
         assert_eq!(scripted.attempts().len(), 1);
+    }
+
+    /// The error-body cap is the escaped relayed diagnostic plus one more
+    /// free-form cap for the rest of the envelope, so moving the spec's
+    /// free-form cap moves it.
+    #[test]
+    fn the_error_body_cap_is_the_escaped_free_form_diagnostic_plus_its_envelope() {
+        assert_eq!(
+            MAX_ERROR_BODY_BYTES,
+            FREE_FORM_TEXT_MAX_BYTES * JSON_STRING_ESCAPE_MAX_EXPANSION + FREE_FORM_TEXT_MAX_BYTES
+        );
+        assert_eq!(
+            "\u{1}".len() * JSON_STRING_ESCAPE_MAX_EXPANSION,
+            serde_json::to_string("\u{1}").unwrap().len() - 2,
+            "a control character is the worst-case JSON string escape"
+        );
+    }
+
+    /// A refusal envelope whose message is a full relayed diagnostic written
+    /// entirely in escapes is still read, so its refusal is still negotiated.
+    #[tokio::test]
+    async fn a_refusal_envelope_carrying_a_fully_escaped_diagnostic_is_read() {
+        let memo = RefusalMemo::new();
+        let head = "tool_choice is not supported";
+        let message = format!(
+            "{head}{}",
+            "\u{1}".repeat(FREE_FORM_TEXT_MAX_BYTES - head.len())
+        );
+        assert_eq!(message.len(), FREE_FORM_TEXT_MAX_BYTES);
+        let refusal = serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": "tool_choice",
+                "code": "unsupported_parameter",
+            }
+        })
+        .to_string();
+        assert!(
+            refusal.len()
+                > (FREE_FORM_TEXT_MAX_BYTES - head.len()) * JSON_STRING_ESCAPE_MAX_EXPANSION
+        );
+        let scripted = Scripted::new(vec![(400, &refusal), (200, "ok")]);
+        let mut body = Body::asking_for_everything("m");
+
+        let outcome = negotiate(&memo, &scripted, &mut body)
+            .await
+            .expect("the refusal is read and the call retried");
+
+        assert_eq!(outcome.response.status(), 200);
+        assert!(outcome.relaxed.contains(Feature::SchemaEnforcement));
     }
 
     /// The whole point: a model that refuses a feature is asked again without
