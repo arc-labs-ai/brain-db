@@ -49,8 +49,8 @@ use crate::StatementWriteTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::{
-    canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef, RelationId,
-    RelationTypeId, StatementId, StatementObject,
+    canonical_pair, Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef,
+    RelationId, RelationTypeId, StatementId, StatementObject,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -59,7 +59,9 @@ use super::ops::{
 };
 use super::trigram::TrigramOpError;
 use super::wtxn_rows::mention_records_identity;
-use crate::relation::ops::{relation_settlement_restore, RelationOpError};
+use crate::relation::ops::{
+    relation_settle_merged_slots, relation_settlement_restore, RelationOpError,
+};
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
 use crate::tables::entity_class::ClassTagWriter;
@@ -73,6 +75,7 @@ use crate::tables::merge::{
     StatementReroute, ACTIVE_MERGE_BY_ENTITY_TABLE, MERGE_LOG_TABLE,
 };
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
+use crate::tables::relation_type::RELATION_TYPES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, encode_object, object_index_bounds, object_index_key_of, OpenStatementRows,
@@ -368,6 +371,12 @@ pub fn merge_entity(
         now_unix_nanos,
     )?;
     let rerouted_relations = reroute_relations(wtxn, scope, merged, survivor_row.entity_id_bytes)?;
+    let rerouted_ids: Vec<_> = rerouted_relations
+        .iter()
+        .map(|record| RelationId::from(record.relation_id_bytes))
+        .collect();
+    let settled_relations =
+        relation_settle_merged_slots(wtxn, scope, &rerouted_ids, now_unix_nanos)?;
     let statements_rerouted = u32::try_from(rerouted_statements.len()).unwrap_or(u32::MAX);
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
@@ -410,6 +419,7 @@ pub fn merge_entity(
     audit.relations_rerouted = relations_rerouted;
     audit.rerouted_statements = rerouted_statements;
     audit.rerouted_relations = rerouted_relations;
+    audit.settled_relations = settled_relations;
     audit.rerouted_contests = rerouted_contests;
     audit.resettled_cells = resettled_cells;
     audit.moved_classes = moved_classes;
@@ -1312,6 +1322,7 @@ fn reroute_relations(
     let mut edges = wtxn.open_table(EDGES_TABLE)?;
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
+    let types = wtxn.open_table(RELATION_TYPES_TABLE)?;
     for (rel_id, mut m) in affected {
         let from_changed = m.from_tag == entity_tag && m.from_bytes == merged_b;
         let to_changed = m.to_tag == entity_tag && m.to_bytes == merged_b;
@@ -1345,8 +1356,16 @@ fn reroute_relations(
         m.to_bytes = new_to;
         sidecar.put_graph_row(wtxn, &rel_id.to_bytes(), &m)?;
 
-        // Reversible merges retain both relation IDs when a qualified tuple collides.
-        if let Some(dupe) = find_current_duplicate(&edges, &sidecar, &m, rel_id)? {
+        // ManyToMany qualified duplicates stay current and are logged. relation_settle_merged_slots settles single-valued slots.
+        let duplicate = if m.is_current()
+            && types.get(&m.relation_type_id)?.is_some_and(|row| {
+                Cardinality::from_u8(row.value().cardinality) == Some(Cardinality::ManyToMany)
+            }) {
+            find_current_duplicate(&edges, &sidecar, &m, rel_id)?
+        } else {
+            None
+        };
+        if let Some(dupe) = duplicate {
             tracing::debug!(
                 target: "brain_metadata::merge",
                 relation = %rel_id.0.simple(),
@@ -1655,9 +1674,8 @@ mod tests {
     use crate::tables::statement::{object_index_bounds, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
     use crate::MetadataDb;
     use brain_core::{
-        Cardinality, Entity, EntityType, EvidenceRef, ExtractorId, PredicateId, Relation,
-        RelationId, RelationTypeId, Statement, StatementId, StatementKind, StatementObject,
-        SubjectRef,
+        Entity, EntityType, EvidenceRef, ExtractorId, PredicateId, Relation, RelationId,
+        RelationTypeId, Statement, StatementId, StatementKind, StatementObject, SubjectRef,
     };
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -2886,77 +2904,153 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unmerge_restores_settled_relation_to_its_original_slot() {
-        use crate::relation::ops::relation_settle_in_place;
-
-        let dir = TempDir::new().unwrap();
-        let mut db = fresh_db(&dir);
-        let survivor = person("Survivor");
-        let merged = person("Merged");
-        let survivor_target = person("Survivor Employer");
-        let merged_target = person("Merged Employer");
-        for entity in [&survivor, &merged, &survivor_target, &merged_target] {
-            put(&mut db, entity);
+    fn employment_pair(db: &mut MetadataDb) -> (Relation, Relation) {
+        let worker_a = person("Worker A");
+        let worker_b = person("Worker B");
+        let employer_a = person("Employer A");
+        let employer_b = person("Employer B");
+        for entity in [&worker_a, &worker_b, &employer_a, &employer_b] {
+            put(db, entity);
         }
-        let relation_type = {
-            let txn = db.write_txn().unwrap();
-            let id = relation_type_intern(
-                &txn,
-                crate::tables::scope::DeclScope::base("test"),
-                "works_at",
-                None,
-                None,
-                Cardinality::ManyToOne,
-                false,
-                1,
-                "",
+        let txn = db.write_txn().unwrap();
+        let relation_type = relation_type_intern(
+            &txn,
+            crate::tables::scope::DeclScope::base("test"),
+            "works_at",
+            None,
+            None,
+            Cardinality::ManyToOne,
+            false,
+            1,
+            "",
+            NOW,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let employment = |worker: EntityId, employer: EntityId, start| {
+            let mut relation = Relation::new_root(
+                RelationId::new(),
+                relation_type,
+                worker,
+                employer,
+                0.9,
+                vec![],
+                ExtractorId::from(0),
                 NOW,
-            )
-            .unwrap();
-            txn.commit().unwrap();
-            id
+                false,
+            );
+            relation.valid_from_unix_nanos = Some(start);
+            put_relation(db, &relation);
+            relation
         };
-        let holder = make_relation(&db, relation_type, survivor.id, survivor_target.id, false);
-        let loser = make_relation(&db, relation_type, merged.id, merged_target.id, false);
-        let scope = test_scope();
-        do_merge(&db, survivor.id, merged.id);
+        (
+            employment(worker_a.id, employer_a.id, NOW - 2),
+            employment(worker_b.id, employer_b.id, NOW - 1),
+        )
+    }
 
-        {
-            let txn = db.write_txn().unwrap();
-            let key = find_active_audit(&txn, scope, merged.id).unwrap();
-            let settlement =
-                relation_settle_in_place(&txn, scope, loser, holder, Some(LATER)).unwrap();
-            {
-                let mut log = txn.open_table(MERGE_LOG_TABLE).unwrap();
-                let mut audit = log.get(&key).unwrap().unwrap().value();
-                audit.settled_relations.push(settlement);
-                log.insert(&key, &audit).unwrap();
-            }
-            txn.commit().unwrap();
-        }
-        {
-            let txn = db.statement_write_txn().unwrap();
-            unmerge_entity(&txn, merged.id, MergeActor::System, LATER + 1).unwrap();
-            txn.commit().unwrap();
-        }
-
+    fn assert_current_employment(db: &MetadataDb, worker: EntityId, expected: &Relation) {
         let txn = db.read_txn().unwrap();
-        let restored = relation_get(&txn, loser).unwrap().unwrap();
-        assert!(restored.is_current(LATER + 1));
-        assert_eq!(restored.from_entity, merged.id);
-        assert_eq!(restored.superseded_by, None);
-        assert_eq!(restored.valid_to_unix_nanos, None);
         let filter = RelationListFilter {
-            relation_type: Some(relation_type),
+            relation_type: Some(expected.relation_type),
             current_only: true,
             limit: 0,
         };
-        for (entity, expected) in [(merged.id, loser), (survivor.id, holder)] {
-            let current = relation_list_from(&txn, scope, entity, &filter).unwrap();
-            assert_eq!(current.len(), 1);
-            assert_eq!(current[0].id, expected);
+        let current = relation_list_from(&txn, test_scope(), worker, &filter).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].id, expected.id);
+    }
+
+    #[test]
+    fn later_relation_start_holds_whichever_entity_survives() {
+        for newer_survives in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let (older, newer) = employment_pair(&mut db);
+            let (survivor, merged) = if newer_survives {
+                (newer.from_entity, older.from_entity)
+            } else {
+                (older.from_entity, newer.from_entity)
+            };
+
+            do_merge(&db, survivor, merged);
+
+            assert_current_employment(&db, survivor, &newer);
+            let txn = db.read_txn().unwrap();
+            let settled = relation_get(&txn, older.id).unwrap().unwrap();
+            assert_eq!(settled.from_entity, survivor);
+            assert_eq!(settled.superseded_by, Some(newer.id));
+            assert_eq!(settled.valid_to_unix_nanos, newer.valid_from_unix_nanos);
         }
+    }
+
+    #[test]
+    fn unmerge_restores_settled_relation_to_its_original_slot() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let (older, newer) = employment_pair(&mut db);
+        do_merge(&db, newer.from_entity, older.from_entity);
+        assert_current_employment(&db, newer.from_entity, &newer);
+
+        let txn = db.statement_write_txn().unwrap();
+        unmerge_entity(&txn, older.from_entity, MergeActor::System, LATER + 1).unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.read_txn().unwrap();
+        let restored = relation_get(&txn, older.id).unwrap().unwrap();
+        assert!(restored.is_current(LATER + 1));
+        assert_eq!(restored.from_entity, older.from_entity);
+        assert_eq!(restored.superseded_by, None);
+        assert_eq!(restored.valid_to_unix_nanos, None);
+        assert_current_employment(&db, older.from_entity, &older);
+        assert_current_employment(&db, newer.from_entity, &newer);
+    }
+
+    #[test]
+    fn unmerge_keeps_a_later_write_in_the_survivors_slot() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let (older, newer) = employment_pair(&mut db);
+        let employer = person("Employer C");
+        put(&mut db, &employer);
+        do_merge(&db, older.from_entity, newer.from_entity);
+
+        let replacement = Relation::new_root(
+            RelationId::new(),
+            older.relation_type,
+            older.from_entity,
+            employer.id,
+            0.9,
+            vec![],
+            ExtractorId::from(0),
+            LATER + 1,
+            false,
+        );
+        let txn = db.write_txn().unwrap();
+        let replacement_id = relation_create(
+            &txn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::NONE,
+            &replacement,
+            LATER + 1,
+        )
+        .unwrap();
+        assert_eq!(replacement_id, replacement.id);
+        txn.commit().unwrap();
+
+        let txn = db.statement_write_txn().unwrap();
+        unmerge_entity(&txn, newer.from_entity, MergeActor::System, LATER + 2).unwrap();
+        txn.commit().unwrap();
+
+        assert_current_employment(&db, older.from_entity, &replacement);
+        let txn = db.read_txn().unwrap();
+        let settled = relation_get(&txn, older.id).unwrap().unwrap();
+        assert_eq!(settled.superseded_by, Some(newer.id));
+        let displaced = relation_get(&txn, newer.id).unwrap().unwrap();
+        assert_eq!(displaced.from_entity, newer.from_entity);
+        assert_eq!(displaced.superseded_by, Some(replacement.id));
     }
 
     #[test]

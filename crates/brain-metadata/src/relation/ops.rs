@@ -56,7 +56,9 @@ use super::edge_log::{self, EdgeGroup, EdgeLogEntry, RelationOrder};
 mod edge_refold;
 mod slot_settle;
 
-pub use slot_settle::{relation_settle_in_place, relation_settlement_restore};
+pub use slot_settle::{
+    relation_settle_in_place, relation_settle_merged_slots, relation_settlement_restore,
+};
 
 // ---------------------------------------------------------------------------
 // Errors.

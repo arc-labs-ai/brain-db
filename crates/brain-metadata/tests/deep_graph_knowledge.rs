@@ -1114,10 +1114,8 @@ mod relation {
         ids
     }
 
-    /// A merge that leaves two current ManyToOne relations on the survivor
-    /// still lets the next write settle the side to exactly one.
+    /// A merge settles the ManyToOne slot before the next write.
     #[test]
-    #[ignore = "bug: merge reroutes without re-settling cardinality, so the next create meets 2 conflicts and is refused CardinalityViolation (BRN-749)"]
     fn a_many_to_one_relation_can_still_be_updated_after_a_merge_doubled_it() {
         let (_dir, db) = open_db();
         let a = put_entity(&db, "Worker A");
@@ -1130,17 +1128,17 @@ mod relation {
         let by = create_relation(&db, &new_relation(works_at, b, y, false));
 
         merge(&db, a, b, T0 + SECOND);
-        let mut after_merge: Vec<RelationId> = current_from(&db, a, works_at)
-            .iter()
-            .map(|r| r.id)
-            .collect();
-        after_merge.sort_by_key(|id| id.to_bytes());
-        let mut both = vec![ax, by];
-        both.sort_by_key(|id| id.to_bytes());
-        assert_eq!(
-            after_merge, both,
-            "both rerouted relations are filed under A"
-        );
+        let after_merge = current_from(&db, a, works_at);
+        assert_eq!(after_merge.len(), 1);
+        let holder = after_merge[0].id;
+        let loser = match holder {
+            id if id == ax => by,
+            id if id == by => ax,
+            _ => panic!("unexpected slot holder {holder:?}"),
+        };
+        let settled = relation(&db, loser);
+        assert_eq!(settled.from_entity, a);
+        assert_eq!(settled.superseded_by, Some(holder));
         assert!(edges_of(&db, b, true).is_empty());
 
         let az = try_create_relation(&db, &new_relation(works_at, a, z, false))
