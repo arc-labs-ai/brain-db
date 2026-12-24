@@ -1,0 +1,571 @@
+//! The pending rows of a published IVF view, split by the tail encode watermark.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the disk IVF driver and encode job will use the tail API"
+    )
+)]
+
+use std::collections::{hash_map::Entry, HashMap};
+use std::error::Error;
+use std::mem::size_of;
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use brain_core::{MemoryId, VECTOR_DIM};
+use brain_index::ivf::squared_distance;
+use brain_index::rabitq::{
+    write_block, CodeBits, CodeBlock, CodeFactors, ListQuery, RabitqCode, RabitqEncoder,
+    RabitqError, RabitqQuery, RerankSet, RotatedCentroid, Rotation, BLOCK_CODES,
+};
+use brain_metadata::tables::vector_pointer::VectorPointer;
+
+use super::disk_ivf::{DiskIvfView, KeyDomain, PinnedBytes, ViewBudget};
+
+/// A vector pointer's position in append order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PointerPosition(u64, u64, u16);
+
+impl From<VectorPointer> for PointerPosition {
+    fn from(pointer: VectorPointer) -> Self {
+        Self(pointer.segment, pointer.frame_offset, pointer.row_index())
+    }
+}
+
+impl PointerPosition {
+    /// Segment, frame offset and row index, in order.
+    pub fn components(self) -> (u64, u64, u16) {
+        (self.0, self.1, self.2)
+    }
+}
+
+/// The exclusive position from which to read pending rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeWatermark {
+    NothingEncoded,
+    After(PointerPosition),
+}
+
+impl EncodeWatermark {
+    fn position(self) -> Option<PointerPosition> {
+        match self {
+            Self::NothingEncoded => None,
+            Self::After(position) => Some(position),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingVectorRow {
+    memory: MemoryId,
+    domain: KeyDomain,
+    position: PointerPosition,
+}
+
+impl PendingVectorRow {
+    pub fn new(memory: MemoryId, domain: KeyDomain, position: PointerPosition) -> Self {
+        Self {
+            memory,
+            domain,
+            position,
+        }
+    }
+
+    pub fn memory(self) -> MemoryId {
+        self.memory
+    }
+
+    pub fn domain(self) -> KeyDomain {
+        self.domain
+    }
+
+    pub fn position(self) -> PointerPosition {
+        self.position
+    }
+}
+
+/// A bounded prefix and the exact count beyond that prefix in the same snapshot.
+pub struct PendingBatch {
+    rows: Vec<PendingVectorRow>,
+    rows_left: u64,
+}
+
+impl PendingBatch {
+    pub fn new(rows: Vec<PendingVectorRow>, rows_left: u64) -> Self {
+        Self { rows, rows_left }
+    }
+
+    pub fn rows(&self) -> &[PendingVectorRow] {
+        &self.rows
+    }
+
+    pub fn rows_left(&self) -> u64 {
+        self.rows_left
+    }
+
+    fn follows(&self, after: EncodeWatermark, limit: usize) -> bool {
+        let mut previous = after.position();
+        self.rows.len() <= limit
+            && (self.rows_left == 0 || self.rows.len() == limit)
+            && self.rows.iter().all(|row| {
+                let position = Some(row.position());
+                let advances = position > previous;
+                previous = position;
+                advances
+            })
+    }
+
+    fn watermark(&self, after: EncodeWatermark) -> EncodeWatermark {
+        self.rows
+            .last()
+            .map_or(after, |row| EncodeWatermark::After(row.position()))
+    }
+}
+
+/// Pending pointers and vector reads from one records snapshot.
+pub trait PendingRows {
+    type Error: Error + 'static;
+
+    /// Return the first `limit` committed rows strictly after `after`, in pointer order.
+    /// A row is pending if it has no placement at or below `manifest_sequence`. This
+    /// includes placements at a newer sequence. The remaining count covers the same
+    /// range and sequence, even when the limit is zero. The adapter must obtain
+    /// the count without walking the placed rows or enumerating the omitted suffix.
+    fn pending(
+        &self,
+        manifest_sequence: u64,
+        after: EncodeWatermark,
+        limit: usize,
+    ) -> Result<PendingBatch, Self::Error>;
+
+    /// Read one vector batch, returning exactly one vector per row in input order.
+    fn read_vectors(
+        &self,
+        rows: &[PendingVectorRow],
+    ) -> Result<Vec<[f32; VECTOR_DIM]>, Self::Error>;
+}
+
+/// The most L0 codes that fit the measured probe estimate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct L0Cap(u64);
+
+impl L0Cap {
+    /// A missing or zero estimate or code cost provides no cap.
+    pub fn from_costs(
+        ivf_estimate: Option<Duration>,
+        code_score: Option<Duration>,
+    ) -> Option<Self> {
+        let estimate = ivf_estimate?.as_nanos();
+        if estimate == 0 {
+            return None;
+        }
+        let codes = estimate.checked_div(code_score?.as_nanos())?;
+        Some(Self(u64::try_from(codes).unwrap_or(u64::MAX)))
+    }
+
+    pub fn codes(self) -> u64 {
+        self.0
+    }
+
+    pub fn checkpoint_due(self, tail_codes: u64) -> bool {
+        tail_codes >= self.0
+    }
+
+    pub fn compaction_due(self, l0_codes: u64) -> bool {
+        l0_codes > self.0
+    }
+}
+
+/// The number of exact rows the lane share can pay for after the IVF probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BacklogBound(usize);
+
+impl BacklogBound {
+    /// A missing estimate or a missing or zero exact-row cost promises no rows.
+    pub fn from_costs(
+        lane_share: Duration,
+        ivf_estimate: Option<Duration>,
+        exact_row: Option<Duration>,
+    ) -> Option<Self> {
+        let remaining = lane_share.saturating_sub(ivf_estimate?).as_nanos();
+        let rows = remaining.checked_div(exact_row?.as_nanos())?;
+        Some(Self(usize::try_from(rows).unwrap_or(usize::MAX)))
+    }
+
+    pub fn rows(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TailError<E: Error + 'static> {
+    #[error("cannot enumerate pending vector rows: {0}")]
+    Pending(#[source] E),
+    #[error("cannot read pending vector batch: {0}")]
+    Vectors(#[source] E),
+    #[error("pending rows are not a bounded, strictly ascending prefix after the watermark")]
+    InvalidPrefix,
+    #[error("pending vector batch returned {actual} vectors for {expected} rows")]
+    VectorCount { expected: usize, actual: usize },
+    #[error("cannot encode a pending vector without a live IVF centroid")]
+    NoLiveCentroid,
+    #[error("cannot score a finite squared distance for memory {memory:?}")]
+    NonFiniteDistance { memory: MemoryId },
+    #[error("cannot encode a pending vector: {0}")]
+    Code(#[from] RabitqError),
+    #[error("tail code bytes exceed the budget counter's range")]
+    ByteCountOverflow,
+    #[error("IVF tails cannot pin {bytes} bytes for {domain:?}")]
+    OverBudget { domain: KeyDomain, bytes: u64 },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TailScoreError {
+    #[error("tail manifest {expected} differs from probe manifest {actual}")]
+    ManifestSequence { expected: u64, actual: u64 },
+    #[error("tail list {list} is unavailable in the probe view")]
+    ListUnavailable { list: usize },
+    #[error(transparent)]
+    Code(#[from] RabitqError),
+}
+
+/// An exact candidate from the pending rows past the watermark.
+pub struct BacklogCandidate {
+    row: PendingVectorRow,
+    squared_distance: f32,
+}
+
+impl BacklogCandidate {
+    pub fn row(&self) -> PendingVectorRow {
+        self.row
+    }
+
+    pub fn squared_distance(&self) -> f32 {
+        self.squared_distance
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BacklogOutcome {
+    Complete,
+    /// `rows_left` pending rows lie strictly after the returned continuation.
+    Partial {
+        after: EncodeWatermark,
+        rows_left: NonZeroU64,
+    },
+}
+
+pub struct BacklogScan {
+    candidates: Vec<BacklogCandidate>,
+    outcome: BacklogOutcome,
+}
+
+impl BacklogScan {
+    pub fn into_parts(self) -> (Vec<BacklogCandidate>, BacklogOutcome) {
+        (self.candidates, self.outcome)
+    }
+}
+
+/// A packed code, its four f32 factors, and a 16-byte memory ID. The
+/// per-entry budget includes the owned code's pointer, width and padding.
+struct TailEntry {
+    id: [u8; size_of::<MemoryId>()],
+    code: RabitqCode,
+}
+
+impl TailEntry {
+    fn bytes(bits: CodeBits) -> u64 {
+        (size_of::<Self>() + bits.code_bytes()) as u64
+    }
+
+    fn factors(&self) -> Result<CodeFactors, RabitqError> {
+        CodeFactors::new(
+            self.code.residual_length(),
+            self.code.alignment(),
+            self.code.xbar_rc(),
+            self.code.code_norm(),
+        )
+    }
+}
+
+type ListTails<C> = HashMap<usize, HashMap<KeyDomain, C>>;
+
+/// Pinned tail codes for one view of one resident generation.
+pub struct DiskIvfTails {
+    sequence: u64,
+    watermark: EncodeWatermark,
+    bits: CodeBits,
+    len: usize,
+    lists: ListTails<Box<[TailEntry]>>,
+    reservations: HashMap<KeyDomain, PinnedBytes>,
+}
+
+impl DiskIvfTails {
+    /// Rebuild the bounded pending prefix in one vector batch. The snapshot
+    /// belongs to the view's generation and has reconciled published placements
+    /// through its sequence. A missing bound admits zero tail rows.
+    pub fn rebuild<P: PendingRows>(
+        view: &DiskIvfView,
+        pending: &P,
+        budget: &dyn ViewBudget,
+        bound: Option<BacklogBound>,
+        bits: CodeBits,
+    ) -> Result<Self, TailError<P::Error>> {
+        let mut tails = Self {
+            sequence: view.sequence(),
+            watermark: EncodeWatermark::NothingEncoded,
+            bits,
+            len: 0,
+            lists: HashMap::new(),
+            reservations: HashMap::new(),
+        };
+        let limit = bound.map_or(0, BacklogBound::rows);
+        if limit == 0 {
+            return Ok(tails);
+        }
+
+        let batch = pending_batch(pending, tails.sequence, tails.watermark, limit)?;
+        if batch.rows().is_empty() {
+            return Ok(tails);
+        }
+        if view.lists() == 0 {
+            return Err(TailError::NoLiveCentroid);
+        }
+
+        tails.reservations = pin_domains::<P::Error>(budget, bits, &batch.rows)?;
+        let vectors = read_vectors(pending, &batch.rows)?;
+        let encoder = RabitqEncoder::new(Rotation::from_seed(view.rotation_seed()), bits);
+        let mut rotated = HashMap::new();
+        let mut lists: ListTails<Vec<TailEntry>> = HashMap::new();
+        for (row, vector) in batch.rows.iter().zip(&vectors) {
+            let (list, centroid, distance) =
+                nearest_live_list(view, vector).ok_or(TailError::NoLiveCentroid)?;
+            if !distance.is_finite() {
+                return Err(TailError::NonFiniteDistance {
+                    memory: row.memory(),
+                });
+            }
+            let rotated = match rotated.entry(list) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(RotatedCentroid::new(encoder.rotation(), centroid)?)
+                }
+            };
+            let code = encoder.encode(vector, rotated)?;
+            lists
+                .entry(list)
+                .or_default()
+                .entry(row.domain())
+                .or_default()
+                .push(TailEntry {
+                    id: row.memory().to_be_bytes(),
+                    code,
+                });
+        }
+        tails.lists = lists
+            .into_iter()
+            .map(|(list, domains)| {
+                (
+                    list,
+                    domains
+                        .into_iter()
+                        .map(|(domain, rows)| (domain, rows.into_boxed_slice()))
+                        .collect(),
+                )
+            })
+            .collect();
+        tails.watermark = batch.watermark(tails.watermark);
+        tails.len = batch.rows.len();
+        Ok(tails)
+    }
+
+    pub fn watermark(&self) -> EncodeWatermark {
+        self.watermark
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Score every tail, including lists outside the probe's selected depth.
+    /// The driver supplies the same generation's view and rotation used for chunks.
+    pub fn score(
+        &self,
+        view: &DiskIvfView,
+        rotation: &Rotation,
+        query: &RabitqQuery,
+        rerank: &mut RerankSet<MemoryId>,
+    ) -> Result<(), TailScoreError> {
+        if view.sequence() != self.sequence {
+            return Err(TailScoreError::ManifestSequence {
+                expected: self.sequence,
+                actual: view.sequence(),
+            });
+        }
+        if rotation.seed() != view.rotation_seed() {
+            return Err(RabitqError::RotationMismatch {
+                code: view.rotation_seed(),
+                query: rotation.seed(),
+            }
+            .into());
+        }
+        let mut bytes = Vec::new();
+        for (&list, domains) in &self.lists {
+            let centroid = view
+                .centroids()
+                .get(list)
+                .zip(view.list_metadata().get(list))
+                .filter(|(_, metadata)| !metadata.removed())
+                .map(|(centroid, _)| centroid)
+                .ok_or(TailScoreError::ListUnavailable { list })?;
+            let centroid = RotatedCentroid::new(rotation, centroid)?;
+            let scorer = ListQuery::new(query, &centroid)?;
+            for entries in domains.values() {
+                for entries in entries.chunks(BLOCK_CODES) {
+                    let mut codes = [&entries[0].code; BLOCK_CODES];
+                    for (slot, entry) in codes.iter_mut().zip(entries) {
+                        *slot = &entry.code;
+                    }
+                    bytes.clear();
+                    write_block(self.bits, &codes[..entries.len()], &mut bytes)?;
+                    let block = CodeBlock::new(self.bits, &bytes, entries.len())?;
+                    for (slot, entry) in entries.iter().enumerate() {
+                        let code = block.code(slot, entry.factors()?)?;
+                        rerank.push(scorer.score(&code), MemoryId::from_be_bytes(entry.id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the domain's codes before releasing its reservation. The watermark
+    /// still describes the encoded prefix of the original snapshot.
+    pub fn forget_domain(&mut self, domain: KeyDomain) -> usize {
+        let Some(reservation) = self.reservations.remove(&domain) else {
+            return 0;
+        };
+        let mut removed = 0;
+        self.lists.retain(|_, domains| {
+            removed += domains.remove(&domain).map_or(0, |entries| entries.len());
+            !domains.is_empty()
+        });
+        self.len -= removed;
+        drop(reservation);
+        removed
+    }
+
+    /// Scan the pending suffix using the current recall's bound. A missing
+    /// bound reads no vectors and reports partial whenever the suffix contains rows.
+    pub fn scan_backlog<P: PendingRows>(
+        &self,
+        pending: &P,
+        bound: Option<BacklogBound>,
+        query: &[f32; VECTOR_DIM],
+    ) -> Result<BacklogScan, TailError<P::Error>> {
+        let limit = bound.map_or(0, BacklogBound::rows);
+        let batch = pending_batch(pending, self.sequence, self.watermark, limit)?;
+        let outcome = match NonZeroU64::new(batch.rows_left()) {
+            None => BacklogOutcome::Complete,
+            Some(rows_left) => BacklogOutcome::Partial {
+                after: batch.watermark(self.watermark),
+                rows_left,
+            },
+        };
+        let vectors = read_vectors(pending, &batch.rows)?;
+        let mut candidates = Vec::with_capacity(batch.rows.len());
+        for (row, vector) in batch.rows.into_iter().zip(&vectors) {
+            let squared_distance = squared_distance(query, vector);
+            if !squared_distance.is_finite() {
+                return Err(TailError::NonFiniteDistance {
+                    memory: row.memory(),
+                });
+            }
+            candidates.push(BacklogCandidate {
+                row,
+                squared_distance,
+            });
+        }
+        Ok(BacklogScan {
+            candidates,
+            outcome,
+        })
+    }
+}
+
+fn pending_batch<P: PendingRows>(
+    pending: &P,
+    sequence: u64,
+    after: EncodeWatermark,
+    limit: usize,
+) -> Result<PendingBatch, TailError<P::Error>> {
+    let batch = pending
+        .pending(sequence, after, limit)
+        .map_err(TailError::Pending)?;
+    if !batch.follows(after, limit) {
+        return Err(TailError::InvalidPrefix);
+    }
+    Ok(batch)
+}
+
+fn read_vectors<P: PendingRows>(
+    pending: &P,
+    rows: &[PendingVectorRow],
+) -> Result<Vec<[f32; VECTOR_DIM]>, TailError<P::Error>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vectors = pending.read_vectors(rows).map_err(TailError::Vectors)?;
+    if vectors.len() != rows.len() {
+        return Err(TailError::VectorCount {
+            expected: rows.len(),
+            actual: vectors.len(),
+        });
+    }
+    Ok(vectors)
+}
+
+fn pin_domains<E: Error + 'static>(
+    budget: &dyn ViewBudget,
+    bits: CodeBits,
+    rows: &[PendingVectorRow],
+) -> Result<HashMap<KeyDomain, PinnedBytes>, TailError<E>> {
+    let mut counts = HashMap::<_, u64>::new();
+    for row in rows {
+        *counts.entry(row.domain()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(domain, count)| {
+            let bytes = count
+                .checked_mul(TailEntry::bytes(bits))
+                .ok_or(TailError::ByteCountOverflow)?;
+            let pin = budget
+                .pin(bytes)
+                .ok_or(TailError::OverBudget { domain, bytes })?;
+            Ok((domain, pin))
+        })
+        .collect()
+}
+
+fn nearest_live_list<'a>(
+    view: &'a DiskIvfView,
+    vector: &[f32; VECTOR_DIM],
+) -> Option<(usize, &'a [f32; VECTOR_DIM], f32)> {
+    view.centroids()
+        .iter()
+        .zip(view.list_metadata())
+        .enumerate()
+        .filter(|(_, (_, metadata))| !metadata.removed())
+        .map(|(list, (centroid, _))| (list, centroid, squared_distance(vector, centroid)))
+        .min_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+}
+
+#[cfg(test)]
+mod tests;

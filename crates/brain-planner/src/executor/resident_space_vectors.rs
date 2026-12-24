@@ -46,6 +46,7 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod disk_ivf;
+mod disk_ivf_tail;
 mod hype;
 mod memory_ann;
 mod recall_costs;
@@ -61,6 +62,15 @@ pub use disk_ivf::{
     CorruptCause, DiskIvf, DiskIvfList, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain,
     L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused, ManifestOpener, ManifestPayload,
     PayloadError, PayloadRefusal, PinnedBytes, ViewBudget, ViewLoadError,
+};
+
+#[expect(
+    unused_imports,
+    reason = "the executor facade exposes these when disk IVF tails are wired"
+)]
+pub use disk_ivf_tail::{
+    BacklogBound, BacklogCandidate, BacklogOutcome, BacklogScan, DiskIvfTails, EncodeWatermark,
+    L0Cap, PendingBatch, PendingRows, PendingVectorRow, PointerPosition, TailError, TailScoreError,
 };
 
 use recall_costs::SpaceRecallCosts;
