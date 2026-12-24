@@ -8,7 +8,7 @@ use std::ops::Bound;
 
 use brain_core::{ExtractorId, ExtractorKind};
 use brain_protocol::schema::validator::validate_schema_name;
-use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
 
 use crate::scope_merge::merge_page;
 use crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE;
@@ -150,8 +150,14 @@ pub fn extractor_intern(
         let mut t = wtxn.open_table(EXTRACTORS_TABLE)?;
         let row = t
             .get(&id_raw)?
-            .map(|g| g.value())
-            .expect("qname index points to a missing row — file is corrupt");
+            .ok_or_else(|| {
+                redb::StorageError::Corrupted(format!(
+                    "{} key ({space:?}, {q:?}) points to missing {} key {id_raw}",
+                    EXTRACTORS_BY_SCOPE_TABLE.name(),
+                    EXTRACTORS_TABLE.name(),
+                ))
+            })?
+            .value();
         if definition_matches(&row, kind, &definition_blob) {
             if row.schema_version < schema_version {
                 let restamped = ExtractorDefinition {
@@ -228,7 +234,8 @@ fn extractor_next_id(wtxn: &WriteTransaction) -> Result<u32, ExtractorOpError> {
 }
 
 /// Update a SYSTEM-namespace extractor's definition and version in place,
-/// preserving its id. A missing row or an exact match is a no-op.
+/// preserving its id. An unregistered name or an exact match is a no-op.
+/// An index entry whose row is missing is refused as storage corruption.
 /// Only the reserved system namespace accepts updates through this function.
 ///
 /// # Errors
@@ -253,10 +260,16 @@ pub fn extractor_replace_system_definition(
         return Ok(false);
     };
     let mut t = wtxn.open_table(EXTRACTORS_TABLE)?;
-    let current = t.get(&id_raw)?.map(|g| g.value());
-    let Some(mut row) = current else {
-        return Ok(false);
-    };
+    let mut row = t
+        .get(&id_raw)?
+        .ok_or_else(|| {
+            redb::StorageError::Corrupted(format!(
+                "{} key ({SPACE_BASE:?}, {q:?}) points to missing {} key {id_raw}",
+                EXTRACTORS_BY_SCOPE_TABLE.name(),
+                EXTRACTORS_TABLE.name(),
+            ))
+        })?
+        .value();
     if definition_matches(&row, kind, &definition_blob) && row.schema_version == schema_version {
         return Ok(false);
     }
@@ -1153,10 +1166,9 @@ mod tests {
         );
     }
 
-    /// A store with no recorded mark continues numbering above the
-    /// extractors already persisted, so ids cannot clash.
+    /// A store with existing extractors refuses new ids if its high-water mark is missing.
     #[test]
-    fn seeding_extractors_without_a_high_water_mark_continues_above_live_ids() {
+    fn allocating_an_extractor_id_without_a_high_water_mark_refuses_when_rows_exist() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir);
         {
@@ -1184,16 +1196,22 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        let next = {
-            let wtxn = db.begin_write().unwrap();
-            let id = intern_pattern(&wtxn, "acme", "gamma", b"blob").unwrap();
-            wtxn.commit().unwrap();
-            id
-        };
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
+        let wtxn = db.begin_write().unwrap();
+        assert!(matches!(
+            intern_pattern(&wtxn, "acme", "gamma", b"blob"),
+            Err(ExtractorOpError::IdMarkLost)
+        ));
+        drop(wtxn);
+
+        let wtxn = db.begin_write().unwrap();
+        assert!(scope_get_exact_wtxn(&wtxn, "acme:gamma", SPACE_BASE)
+            .unwrap()
+            .is_none());
+        assert!(wtxn
+            .open_table(EXTRACTOR_ID_HIGH_WATER_TABLE)
+            .unwrap()
+            .get(&())
+            .unwrap()
+            .is_none());
     }
 }
