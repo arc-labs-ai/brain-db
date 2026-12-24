@@ -459,7 +459,7 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_share_and_index_refus
         (
             ann,
             format!(
-                "Access strategy=Vector path=ann ef={ef_search} rows={rows} estimate_us={} share_us={} regime=unfiltered",
+                "Access strategy=Vector path=ann ef={ef_search} rescore_rows={ef_search} rows={rows} estimate_us={} share_us={} regime=unfiltered",
                 micros(ann.estimate()),
                 micros(ann.share()),
             ),

@@ -4344,7 +4344,7 @@ pub mod tests {
             let planned = VectorAccess::plan(rows, &access, limit);
             let mut line = format!("Access strategy=Vector path={}", planned.path().name());
             if let VectorPath::Ann { ef } = planned.path() {
-                line.push_str(&format!(" ef={ef}"));
+                line.push_str(&format!(" ef={ef} rescore_rows={ef}"));
             }
             line.push_str(&format!(
                 " rows={rows} estimate_us={} share_us={} regime=unfiltered",

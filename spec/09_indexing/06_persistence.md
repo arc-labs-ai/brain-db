@@ -17,7 +17,7 @@ and the planner's choice are in [`07_hnsw_pq.md`](07_hnsw_pq.md).
 | Tier | Structure | Resident | On disk | Survives restart |
 |---|---|---|---|---|
 | **Exact** | none: the exact scan over the generation's vector frames | nothing beyond the slot's warm set | the vector frames | nothing to survive |
-| **RAM ANN** | `MemoryAnn`: an `hnsw_rs` graph whose nodes hold 1-bit RaBitQ codes | the whole graph | nothing | no; rebuilt on demand |
+| **RAM ANN** | `MemoryAnn`: an `hnsw_rs` graph whose nodes hold 8-bit RaBitQ codes | the whole graph | nothing | no; rebuilt on demand |
 | **Disk IVF** | `DiskIvf`: resident centroids and list directory over sealed RaBitQ code chunks, reranked from the vector frames | manifest (centroids + directory), unflushed tails, cached chunks | manifest, chunk segments, vector frames | yes; restart loads the manifest and rebuilds only the tail |
 
 A generation holds at most one RAM ANN and one disk IVF. Which of them it
@@ -33,7 +33,7 @@ point and cannot be batched or bounded.
 
 Let `n` be the generation's vector rows (an O(1) count held by the resident
 records), `A` the shard's `VectorBudget` (§8) and `ann_bytes_per_node` the
-RAM ANN node size from its layout (code record + `2·m × 16`, 648 B at `m` 16).
+RAM ANN node size from its layout (code record + half-width + `2·m × 16`, 1,556 B at `m` 16).
 
 - **No index** while the exact scan is the cheaper path. The planner asks for
   an index (`ann_wanted`) only when a scan's estimate exceeds a probe's

@@ -329,10 +329,18 @@ impl CodeFactors {
 
     /// Half-width of the code's interval in inner-product units.
     fn bound_width(&self) -> f64 {
-        let a = f64::from(self.alignment);
-        (1.0 - a * a).max(0.0).sqrt() / a * f64::from(BOUND_EPSILON0)
-            / ((VECTOR_DIM - 1) as f64).sqrt()
+        interval_half_width(self.alignment)
     }
+}
+
+/// Half-width of the confidence interval, in inner-product units, of the estimate a code of
+/// `alignment` (the cosine between its grid vector and the unit residual it codes) gives for
+/// the inner product of that residual with an exact unit query: RaBitQ Thm 3.2 at
+/// [`BOUND_EPSILON0`], `ε₀ · √(1 − a²) / (a · √(D − 1))`.
+#[must_use]
+pub fn interval_half_width(alignment: f32) -> f64 {
+    let a = f64::from(alignment);
+    (1.0 - a * a).max(0.0).sqrt() / a * f64::from(BOUND_EPSILON0) / ((VECTOR_DIM - 1) as f64).sqrt()
 }
 
 /// Owned code for one vector against its centroid.

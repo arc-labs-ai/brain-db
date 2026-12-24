@@ -47,6 +47,38 @@ impl AnnState {
     }
 }
 
+/// The rows a probe of the space's in-memory index returns for exact re-scoring per candidate
+/// it is asked for, summed over the index's probes. A probe asked for `k` candidates returns the
+/// nodes whose code interval reaches the k-th smallest upper end
+/// ([`brain_index::CompactHnsw::probe`]): at least the `k` nodes that set the threshold, plus the
+/// nodes whose intervals overlap it, which the code width bounds and the data's spacing decides.
+/// The index measures that spacing on every probe; before its first probe the plan expects the
+/// `k` rows the threshold is set by.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RescoreDepth {
+    asked: u64,
+    returned: u64,
+}
+
+impl RescoreDepth {
+    /// Probes that asked for `asked` candidates in all and returned `returned` rows.
+    #[must_use]
+    pub const fn measured(asked: u64, returned: u64) -> Self {
+        Self { asked, returned }
+    }
+
+    /// The rows a probe asked for `beam` candidates is expected to re-score: `beam` scaled by
+    /// the measured rows per asked candidate, rounded up; `beam` itself before any probe.
+    #[must_use]
+    pub fn expected_rows(self, beam: NonZeroUsize) -> u64 {
+        let beam = beam.get() as u64;
+        match NonZeroU64::new(self.asked) {
+            Some(asked) => scale_ceil(beam, self.returned, asked),
+            None => beam,
+        }
+    }
+}
+
 /// Why the shard's index budget refuses an in-memory index before it is built: `rows` nodes
 /// of `bytes_per_node` need more than the `available` bytes, the budget's capacity less the
 /// bytes other structures hold pinned, which no eviction can free.
@@ -469,6 +501,8 @@ pub struct VectorAccessStats {
     ef_search: NonZeroUsize,
     /// The widest beam the index runs; `None` when it runs any beam.
     max_beam: Option<NonZeroUsize>,
+    /// The ready index's measured rows re-scored per asked candidate.
+    rescore: RescoreDepth,
     admitted: AdmittedRows,
 }
 
@@ -487,8 +521,20 @@ impl VectorAccessStats {
             time_left,
             ef_search,
             max_beam: None,
+            rescore: RescoreDepth::measured(0, 0),
             admitted: AdmittedRows::Current,
         }
+    }
+
+    /// The same statistics for an index whose probes re-score `rescore` rows per candidate.
+    #[must_use]
+    pub const fn with_rescore_depth(self, rescore: RescoreDepth) -> Self {
+        Self { rescore, ..self }
+    }
+
+    #[must_use]
+    pub const fn rescore_depth(&self) -> RescoreDepth {
+        self.rescore
     }
 
     /// The same statistics for an index that runs no beam wider than `max_beam`.
@@ -637,6 +683,8 @@ pub struct VectorAccess {
     path: VectorPath,
     regime: VectorRegime,
     rows: Option<u64>,
+    /// The rows an index probe is expected to re-score exactly; `None` off the ANN path.
+    rescore_rows: Option<u64>,
     estimate: Option<Duration>,
     share: Option<Duration>,
     index: IndexRequest,
@@ -651,6 +699,7 @@ impl VectorAccess {
             path: VectorPath::Exact,
             regime: VectorRegime::Unfiltered,
             rows: None,
+            rescore_rows: None,
             estimate: None,
             share: None,
             index: IndexRequest::Unneeded,
@@ -724,6 +773,7 @@ impl VectorAccess {
             },
             regime,
             rows: Some(rows),
+            rescore_rows: None,
             estimate,
             share: Some(share),
             index: IndexRequest::Unneeded,
@@ -741,7 +791,7 @@ impl VectorAccess {
         let exact = scaled(exact_row, rows);
         let scan = || Self::exact_plan(rows, stats, Some(exact), VectorRegime::Unfiltered);
         let ann = probe_beam(stats, limit)
-            .map(|ef| (ef, probe_estimate(costs, ef)))
+            .map(|ef| (ef, probe_estimate(stats, ef)))
             .filter(|&(_, probe)| probe < exact);
         if let IvfAccess::Ready(ready) = stats.ivf {
             let ivf = IvfProbe {
@@ -757,7 +807,7 @@ impl VectorAccess {
             return Self::ann_plan(rows, stats, ef, probe, VectorRegime::Unfiltered);
         }
         let scan = scan();
-        let probe = probe_estimate(costs, unwidened_beam(stats, limit));
+        let probe = probe_estimate(stats, unwidened_beam(stats, limit));
         let material = scan.path == VectorPath::ExactBounded
             || costs
                 .rest_spread
@@ -886,6 +936,7 @@ impl VectorAccess {
             path: VectorPath::Ann { ef },
             regime,
             rows: Some(rows),
+            rescore_rows: Some(stats.rescore.expected_rows(ef)),
             estimate: Some(estimate),
             share: Some(share_of(Some(estimate), stats.costs.rest, stats.time_left)),
             index: IndexRequest::Unneeded,
@@ -911,6 +962,13 @@ impl VectorAccess {
     #[must_use]
     pub const fn estimate(&self) -> Option<Duration> {
         self.estimate
+    }
+
+    /// The rows the planned index probe is expected to re-score exactly; `None` off the ANN
+    /// path.
+    #[must_use]
+    pub const fn rescore_rows(&self) -> Option<u64> {
+        self.rescore_rows
     }
 
     /// The time the lane may spend; `None` runs to the request deadline.
@@ -979,6 +1037,7 @@ impl IvfProbe {
             path: VectorPath::Ivf { lists },
             regime: self.regime,
             rows: Some(rows),
+            rescore_rows: None,
             estimate: Some(if capped_by_share {
                 self.estimate.duration_at(depth)
             } else {
@@ -1260,19 +1319,21 @@ fn deepened_ann(
     }
     // Each additional beam candidate incurs the same probe and re-score cost.
     let widened = NonZeroUsize::new(usize::try_from(widened).ok()?)?;
-    Some((
-        ef,
-        scaled_duration(probe_estimate(stats.costs, widened), inverse),
-    ))
+    Some((ef, scaled_duration(probe_estimate(stats, widened), inverse)))
 }
 
-/// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, `ef`
-/// exact rows (each candidate is re-read and re-scored like a scanned row). Callers hold a
+/// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, the rows
+/// the index is expected to re-score for that beam ([`RescoreDepth::expected_rows`]) at the
+/// exact row cost (each candidate is re-read and re-scored like a scanned row). Callers hold a
 /// measured per-row cost.
-fn probe_estimate(costs: VectorCosts, ef: NonZeroUsize) -> Duration {
-    costs
-        .ann_probe
-        .unwrap_or_else(|| scaled(costs.exact_row.unwrap_or_default(), ef.get() as u64))
+fn probe_estimate(stats: &VectorAccessStats, ef: NonZeroUsize) -> Duration {
+    let costs = stats.costs;
+    costs.ann_probe.unwrap_or_else(|| {
+        scaled(
+            costs.exact_row.unwrap_or_default(),
+            stats.rescore.expected_rows(ef),
+        )
+    })
 }
 
 /// `per_row` × `rows`, saturating.
@@ -1335,14 +1396,16 @@ mod tests {
             cost(),
             0u64..60_000_000,
             1usize..1000,
+            (0u64..10_000, 0u64..100_000),
         )
-            .prop_map(|(ann, row, probe, rest, micros, ef)| {
+            .prop_map(|(ann, row, probe, rest, micros, ef, (asked, returned))| {
                 VectorAccessStats::new(
                     ann,
                     VectorCosts::new(row, probe, rest),
                     Duration::from_micros(micros),
                     NonZeroUsize::new(ef).unwrap(),
                 )
+                .with_rescore_depth(RescoreDepth::measured(asked, returned))
             })
     }
 
@@ -1818,7 +1881,7 @@ mod tests {
             };
             let exact = exact_row.as_nanos() * u128::from(rows);
             let ivf_numerator = u128::from(codes) * u128::from(code_nanos) * u128::from(depth);
-            let ann = probe_beam(&stats, limit).map(|ef| probe_estimate(costs, ef).as_nanos());
+            let ann = probe_beam(&stats, limit).map(|ef| probe_estimate(&stats, ef).as_nanos());
             if exact * u128::from(lists) <= ivf_numerator && ann.is_none_or(|probe| exact <= probe) {
                 prop_assert!(matches!(VectorAccess::plan(rows, &stats, limit).path(),
                     VectorPath::Exact | VectorPath::ExactBounded));
@@ -1853,7 +1916,7 @@ mod tests {
             let exact = stats.costs().exact_row().map(|row| scaled(row, rows));
             let exact_share = share_of(exact, stats.costs().rest(), stats.time_left());
             let cheaper_probe = exact.zip(probe_beam(&stats, limit)).and_then(|(exact, ef)| {
-                (probe_estimate(stats.costs(), ef) < exact).then_some(ef)
+                (probe_estimate(&stats, ef) < exact).then_some(ef)
             });
             match access.path() {
                 VectorPath::Exact => {
@@ -1875,7 +1938,7 @@ mod tests {
             if access.ann_wanted() {
                 prop_assert!(matches!(stats.ann(), AnnState::Absent | AnnState::OverBudget));
                 prop_assert_eq!(stats.admitted(), AdmittedRows::Current);
-                let probe = probe_estimate(stats.costs(), unwidened_beam(&stats, limit));
+                let probe = probe_estimate(&stats, unwidened_beam(&stats, limit));
                 let exact = exact.unwrap();
                 prop_assert!(probe < exact);
                 prop_assert!(
@@ -1974,6 +2037,58 @@ mod tests {
             let live_in_beam = (ef.get() as u64).saturating_mul(live) / nodes;
             prop_assert!(live_in_beam + 1 >= expected);
         }
+    }
+
+    /// Until the shard has measured a probe's time, the plan costs a probe as the rows the index
+    /// expects it to re-score at the exact row cost: the beam before the index's first probe,
+    /// the beam scaled by its measured rows per asked candidate after. A measured probe time is
+    /// the estimate whatever the depth; the expected rows ride on the plan either way.
+    #[test]
+    fn an_unmeasured_probe_costs_the_rows_the_index_expects_to_rescore() {
+        let rows = 1_000_000;
+        let ef = NonZeroUsize::new(64).unwrap();
+        let stats = VectorAccessStats::new(
+            AnnState::Ready {
+                nodes: rows,
+                tombstoned: 0,
+            },
+            VectorCosts::new(Some(Duration::from_micros(1)), None, None),
+            Duration::from_secs(10),
+            ef,
+        );
+        let before = VectorAccess::plan(rows, &stats, NonZeroUsize::MIN);
+        assert_eq!(before.path(), VectorPath::Ann { ef });
+        assert_eq!(before.rescore_rows(), Some(64));
+        assert_eq!(before.estimate(), Some(Duration::from_micros(64)));
+
+        // Probes asked for 640 candidates in all returned 1,040 rows, 1.625 per candidate.
+        let measured = stats.with_rescore_depth(RescoreDepth::measured(640, 1_040));
+        let after = VectorAccess::plan(rows, &measured, NonZeroUsize::MIN);
+        assert_eq!(after.path(), VectorPath::Ann { ef });
+        assert_eq!(after.rescore_rows(), Some(104));
+        assert_eq!(after.estimate(), Some(Duration::from_micros(104)));
+
+        let timed = VectorAccessStats::new(
+            stats.ann(),
+            VectorCosts::new(
+                Some(Duration::from_micros(1)),
+                Some(Duration::from_micros(7)),
+                None,
+            ),
+            stats.time_left(),
+            ef,
+        )
+        .with_rescore_depth(RescoreDepth::measured(640, 1_040));
+        let timed = VectorAccess::plan(rows, &timed, NonZeroUsize::MIN);
+        assert_eq!(timed.estimate(), Some(Duration::from_micros(7)));
+        assert_eq!(timed.rescore_rows(), Some(104));
+
+        let scan = VectorAccess::plan(
+            rows,
+            &VectorAccessStats::new(AnnState::Absent, stats.costs(), stats.time_left(), ef),
+            NonZeroUsize::MIN,
+        );
+        assert_eq!(scan.rescore_rows(), None);
     }
 
     #[test]

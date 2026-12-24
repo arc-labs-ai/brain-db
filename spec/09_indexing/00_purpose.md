@@ -48,7 +48,7 @@ An index that has not admitted a committed row yet can only miss it.
 | Tier | Structure | Resident | Persisted | Result |
 |---|---|---|---|---|
 | **Exact** | none: scan the generation's vector frames | the slot's warm set | nothing to persist | exact |
-| **RAM ANN** | `MemoryAnn`: `hnsw_rs` graph whose nodes hold 1-bit RaBitQ codes | the whole graph, `ann_bytes_per_node` = code record + `2·m × 16` bytes per node (648 B at `VECTOR_DIM` 1024, `m` 16) | no; `Absent` after a restart, rebuilt on demand | approximate candidates, exact re-scores |
+| **RAM ANN** | `MemoryAnn`: `hnsw_rs` graph whose nodes hold 8-bit RaBitQ codes | the whole graph, `ann_bytes_per_node` = code record + half-width + `2·m × 16` bytes per node (1,556 B at `VECTOR_DIM` 1024, `m` 16) | no; `Absent` after a restart, rebuilt on demand | approximate candidates, exact re-scores |
 | **Disk IVF** | `DiskIvf`: resident centroids and list directory over sealed 1-bit RaBitQ code chunks | about 2 B per memory, plus cached chunks and tails | yes; manifest and chunk segments beside the space's lexical indexes | approximate candidates, exact rerank from the frames |
 
 Rules ([`06_persistence.md §2`](06_persistence.md)):

@@ -107,7 +107,8 @@ impl VectorAccessCosts {
     }
 
     /// What the planner reads to choose the memory-vector lane's path over `vectors`: the
-    /// pinned index state, shard-wide row and probe estimates, time left, and probe beam.
+    /// pinned index state, shard-wide row and probe estimates, time left, probe beam, and the
+    /// index's measured rows re-scored per asked candidate.
     /// The space generation's rest estimate includes its mean absolute deviation. The
     /// deviation is also the rest spread, which is unknown until two samples are measured.
     #[must_use]
@@ -126,7 +127,8 @@ impl VectorAccessCosts {
             Some(spread) => costs.with_rest_spread(spread),
             None => costs,
         };
-        let stats = VectorAccessStats::new(ann, costs, time_left, ef_search);
+        let stats = VectorAccessStats::new(ann, costs, time_left, ef_search)
+            .with_rescore_depth(vectors.memory_ann().rescore_depth());
         match NonZeroUsize::new(params.ef_search_max) {
             Some(max_beam) => stats.with_max_beam(max_beam),
             None => stats,

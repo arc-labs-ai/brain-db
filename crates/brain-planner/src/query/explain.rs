@@ -229,13 +229,19 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
     }
 }
 
-/// The planned path and probe depth, rows it plans over, estimated cost and deadline share,
-/// filter regime, and the budget's refusal of an in-memory index when that keeps it exact.
+/// The planned path and probe depth with the rows a probe is expected to re-score, rows it plans
+/// over, estimated cost and deadline share, filter regime, and the budget's refusal of an
+/// in-memory index when that keeps it exact.
 fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Result {
     let path = access.path();
     write!(output, "Access strategy=Vector path={}", path.name())?;
     match path {
-        VectorPath::Ann { ef } => write!(output, " ef={ef}")?,
+        VectorPath::Ann { ef } => {
+            write!(output, " ef={ef}")?;
+            if let Some(rows) = access.rescore_rows() {
+                write!(output, " rescore_rows={rows}")?;
+            }
+        }
         VectorPath::Ivf { lists } => write!(output, " lists={lists}")?,
         VectorPath::Exact | VectorPath::ExactBounded => {}
     }

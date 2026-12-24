@@ -1,28 +1,40 @@
-//! `CompactHnsw`: an HNSW graph over memory vectors that keeps each node's one-bit RaBitQ
+//! `CompactHnsw`: an HNSW graph over memory vectors that keeps each node's eight-bit RaBitQ
 //! code instead of its vector.
 //!
-//! A node holds the sign of every lane of its direction after a seeded random rotation
-//! (`VECTOR_DIM / 8` bytes, the one-bit RaBitQ code against a zero centroid) and the code's
-//! alignment. [`bytes_per_node`] is what one node charges.
+//! A node holds its direction after a seeded random rotation, coded on the Extended RaBitQ grid
+//! at [`NODE_CODE_BITS`] bits per lane against a zero centroid (one level byte per lane), the
+//! level sum, the grid vector's length and the code's estimator scale. [`bytes_per_node`] is what
+//! one node charges.
 //!
-//! **Construction** compares two codes. Each rotated lane is a hyperplane through the origin
-//! drawn by a uniformly random rotation, so two directions at angle θ differ in a lane's sign
-//! with probability θ/π, and the graph orders neighbours by `1 − cos(π · hamming / D)`
-//! (Charikar, STOC'02, §3).
+//! **Code width.** A code's interval half-width on the inner product with an exact unit query is
+//! `ε₀ · √(1 − a²) / (a · √(D − 1))`, `a` the cosine between the grid vector and the direction it
+//! codes (RaBitQ, arXiv 2405.12497, Thm 3.2). Each extra bit per lane roughly halves
+//! `√(1 − a²) / a` (Extended RaBitQ, arXiv 2409.09913, §3). At `D` = 1024 a one-bit code's
+//! half-width is near 0.045 in cosine distance, wider than the spacing of near-duplicate
+//! memories; at eight bits, the widest grid a level byte holds ([`CodeBits::MAX`]), it is about
+//! 128 times narrower, so the rows a probe re-scores past `k` stay few on near-duplicates. A node
+//! is `VECTOR_DIM` level bytes plus its factors and neighbour list, about a third of a node
+//! holding its `f32` vector.
+//!
+//! **Construction** compares two codes by the cosine of their grid vectors, which at eight bits
+//! is within the code interval of the cosine of the directions they code.
 //!
 //! **A probe** compares the exact rotated query with each code by RaBitQ's estimator
-//! `⟨o, q⟩ ≈ ⟨x̄, q′⟩ / (‖x̄‖ · alignment)`, whose error lies within the code's half-width
-//! at confidence ε₀ ([`crate::rabitq::BOUND_EPSILON0`]; RaBitQ, arXiv 2405.12497, Thm 3.2).
+//! `⟨o, q⟩ ≈ ⟨ȳ, q⟩ / (‖ȳ‖ · a)`, whose error lies within the code's own half-width at
+//! confidence ε₀ ([`crate::rabitq::BOUND_EPSILON0`]).
 //!
-//! **Rescore depth.** A probe for `k` candidates returns every node whose estimate is within
-//! `2·W` of the k-th smallest estimate it found, `W` the widest half-width among the graph's
-//! codes. When every top-k node's estimate lies within its interval, each of them qualifies:
-//! the k-th smallest estimate is at least `d_k − W` and a top-k node's estimate at most
-//! `d_k + W`, `d_k` the k-th smallest true distance. A node lies outside its interval at the
-//! two-sided normal tail of ε₀, so the expected share of the top k the rule loses is at most
-//! that tail (2·(1 − Φ(1.9)) ≈ 5.7%), plus what the graph search itself misses. The window the
-//! graph searches doubles from `k` until its farthest estimate is past the threshold, up to
-//! `max(k, ef_search_max)` nodes; the repeated searches cost at most twice the final window.
+//! **Rescore depth.** Each node found carries the interval `[estimate − w, estimate + w]` of its
+//! cosine distance, `w` its own half-width. A probe for `k` candidates returns every node whose
+//! interval's lower end is at most the k-th smallest upper end it found. When every top-k node's
+//! distance lies within its interval, each of them qualifies: at least `k` nodes have upper ends
+//! at most `d_k`, the k-th smallest true distance, and a top-k node's lower end is at most its
+//! distance. A node lies outside its interval at the two-sided normal tail of ε₀, so the expected
+//! share of the top k the rule loses is at most that tail (2·(1 − Φ(1.9)) ≈ 5.7%), plus what the
+//! graph search itself misses. A node outside the top k is re-scored only when its interval
+//! overlaps the k-th's, so the rows a probe re-scores beyond `k` shrink with the code width. The
+//! window the graph searches doubles from `k` while a node it has not reached could still
+//! qualify (the farthest estimate found, less the widest half-width, is within the threshold), up
+//! to `max(k, ef_search_max)` nodes; the repeated searches cost at most twice the final window.
 //!
 //! The probe never vouches for a node: callers re-read and re-score every returned id
 //! exactly, so the final ranking over the returned candidates is exact.
@@ -37,43 +49,32 @@ use thiserror::Error;
 
 use crate::idmap::{IdMap, IdMapError};
 use crate::params::{IndexParams, IndexParamsError, DEFAULT_CAPACITY_HINT, MAX_LAYER, VECTOR_DIM};
-use crate::rabitq::{CodeBits, RabitqEncoder, RabitqError, RotatedCentroid, Rotation};
+use crate::rabitq::{interval_half_width, CodeBits, RabitqError, Rotation};
 use crate::tombstones::TombstoneBitmap;
 
-/// Bytes of a one-bit code: one sign bit per lane.
-const SIGN_BYTES: usize = VECTOR_DIM / u8::BITS as usize;
-
-/// The one-bit grid vector has every lane at ±1/2, so its length is √D / 2.
-const GRID_NORM: f32 = 0.5 * VECTOR_DIM.isqrt() as f32;
-
-const _: () = assert!(
-    VECTOR_DIM.isqrt() * VECTOR_DIM.isqrt() == VECTOR_DIM,
-    "the grid norm is computed from an exact square root of the lane count"
-);
+/// Bits per lane of a node's code: the widest Extended RaBitQ grid a level byte holds
+/// ([`CodeBits::MAX`]), which keeps the code interval narrower than the distances between
+/// near-duplicate memories (module docs, "Code width").
+pub const NODE_CODE_BITS: u8 = CodeBits::MAX;
 
 /// The cosine distance between opposite directions, the largest any comparison returns.
 const MAX_DISTANCE: f32 = 2.0;
-
-/// A probe's lookup table groups four lanes, one nibble of a code byte (the 4-bit shuffle
-/// grouping of FastScan, André et al., VLDB'15, §4): 16 partial sums per group.
-const GROUP_LANES: usize = 4;
-const GROUPS: usize = VECTOR_DIM / GROUP_LANES;
-const GROUP_PATTERNS: usize = 1 << GROUP_LANES;
 
 /// One layer-0 neighbour entry: a 4-byte internal id, a 4-byte distance and an 8-byte pointer
 /// to the shared neighbour record.
 pub const NEIGHBOUR_ENTRY_BYTES: u64 = 16;
 
-/// Bytes one node keeps resident: its code record (the `VECTOR_DIM / 8` sign bytes, the
-/// alignment and the record's variant tag, padded to its alignment) plus its layer-0
-/// neighbour list of `2·m` entries of [`NEIGHBOUR_ENTRY_BYTES`]. Upper layers hold a
-/// geometrically shrinking share of nodes and are covered by the entry rounding. At
-/// `VECTOR_DIM` 1024 and `m` 16 that is 136 + 512 = 648 bytes, against 4,096 bytes for the
-/// node's `f32` vector alone.
+/// Bytes one node keeps resident: its code record (the `VECTOR_DIM` level bytes, the grid length
+/// and estimator scale and the record's variant tag, padded to its alignment), its interval
+/// half-width, and its layer-0 neighbour list of `2·m` entries of [`NEIGHBOUR_ENTRY_BYTES`].
+/// Upper layers hold a geometrically shrinking share of nodes and are covered by the entry
+/// rounding. At `VECTOR_DIM` 1024 and `m` 16 that is 1,040 + 4 + 512 = 1,556 bytes, against
+/// 4,608 bytes for a node holding its `f32` vector.
 #[must_use]
 pub fn bytes_per_node(params: IndexParams) -> u64 {
     let code = std::mem::size_of::<GraphPoint>() as u64;
-    code + 2 * params.m as u64 * NEIGHBOUR_ENTRY_BYTES
+    let width = std::mem::size_of::<f32>() as u64;
+    code + width + 2 * params.m as u64 * NEIGHBOUR_ENTRY_BYTES
 }
 
 #[derive(Debug, Error)]
@@ -109,45 +110,146 @@ impl From<IdMapError> for CompactHnswError {
 }
 
 /// What the graph stores and compares: a node's code, or the query a probe compares with it.
+/// Every stored point is a node, held inline so a node costs its code record and no allocation;
+/// the transient query is boxed.
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the graph stores only the large variant, so boxing it adds a pointer and an allocation per node"
+)]
 enum GraphPoint {
-    Node(SignCode),
+    Node(LevelCode),
     Query(Box<RotatedQuery>),
 }
 
-/// The one-bit RaBitQ code of a direction: lane `i`'s sign bit is bit `i % 8` of byte `i / 8`.
-#[derive(Clone, Copy)]
-struct SignCode {
-    signs: [u8; SIGN_BYTES],
-    /// Cosine between the code's grid vector and the rotated direction it codes, in (0, 1].
-    alignment: f32,
+/// The Extended RaBitQ code of a direction: lane `i`'s grid value is `levels[i] − offset`,
+/// `offset` = `(2^bits − 1) / 2` of the graph's code width.
+#[derive(Clone)]
+struct LevelCode {
+    levels: [u8; VECTOR_DIM],
+    /// Sum of the levels.
+    level_sum: u32,
+    /// Length of the grid vector.
+    norm: f32,
+    /// `1 / (norm · alignment)`, alignment the cosine between the grid vector and the rotated
+    /// direction it codes, in (0, 1].
+    scale: f32,
 }
 
-impl SignCode {
-    /// `1 − cos(π · hamming / D)`: the cosine distance of the angle the sign disagreements
-    /// estimate.
-    fn angle_distance(&self, other: &Self) -> f32 {
-        let hamming: u32 = self
-            .signs
+impl LevelCode {
+    /// The code of the rotated unit direction `unit` on the grid of `bits` per lane, and its
+    /// alignment.
+    ///
+    /// A lane of magnitude `|u|` takes grid magnitude `m + 1/2` with
+    /// `m = min(⌊t·|u|⌋, 2^(bits−1) − 1)` and `u`'s sign; the rescaling `t` is the one whose grid
+    /// vector is closest in direction to `unit` (Extended RaBitQ, arXiv 2409.09913, §3.2). Below
+    /// `1 / max|u|` and above `(2^(bits−1) − 1) / min|u|` every lane holds one magnitude, so the
+    /// search runs a golden-section search on `ln t` between them, keeping the best rescaling it
+    /// evaluates, until the bracket's ends code every lane within one magnitude step of each
+    /// other. One evaluation is one pass over the lanes. The code's interval is computed from the
+    /// alignment it reached, so a rescaling short of the optimum widens the interval and never
+    /// breaks it.
+    fn new(unit: &[f32; VECTOR_DIM], bits: CodeBits) -> (Self, f32) {
+        let top = 1_u32 << (bits.get() - 1);
+        let ceiling = f64::from(top - 1);
+        let magnitude = |t: f64, lane: f32| (t * f64::from(lane.abs())).floor().min(ceiling);
+        let cosine = |t: f64| {
+            let (mut dot, mut squared) = (0.0_f64, 0.0_f64);
+            for &lane in unit {
+                let grid = magnitude(t, lane) + 0.5;
+                dot += grid * f64::from(lane.abs());
+                squared += grid * grid;
+            }
+            dot / squared.sqrt()
+        };
+        let (largest, smallest) = unit
             .iter()
-            .zip(&other.signs)
-            .map(|(a, b)| (a ^ b).count_ones())
-            .sum();
-        let angle = std::f64::consts::PI * f64::from(hamming) / VECTOR_DIM as f64;
-        (1.0 - angle.cos()) as f32
+            .map(|lane| f64::from(lane.abs()))
+            .filter(|&lane| lane > 0.0)
+            .fold((0.0_f64, f64::INFINITY), |(hi, lo), lane| {
+                (hi.max(lane), lo.min(lane))
+            });
+        let mut best = (0.0_f64, cosine(0.0));
+        if top > 1 && largest > 0.0 {
+            let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
+            let (mut lo, mut hi) = ((1.0 / largest).ln(), (ceiling / smallest).ln());
+            let probe = |log_t: f64, best: &mut (f64, f64)| {
+                let value = cosine(log_t.exp());
+                if value > best.1 {
+                    *best = (log_t.exp(), value);
+                }
+                value
+            };
+            let mut left = hi - ratio * (hi - lo);
+            let mut right = lo + ratio * (hi - lo);
+            let (mut at_left, mut at_right) = (probe(left, &mut best), probe(right, &mut best));
+            while (hi.exp() - lo.exp()) * largest >= 1.0 {
+                if at_left < at_right {
+                    lo = left;
+                    left = right;
+                    at_left = at_right;
+                    right = lo + ratio * (hi - lo);
+                    at_right = probe(right, &mut best);
+                } else {
+                    hi = right;
+                    right = left;
+                    at_right = at_left;
+                    left = hi - ratio * (hi - lo);
+                    at_left = probe(left, &mut best);
+                }
+            }
+        }
+        let (t, alignment) = best;
+        let mut levels = [0_u8; VECTOR_DIM];
+        let (mut squared, mut level_sum) = (0.0_f64, 0_u32);
+        for (level, &lane) in levels.iter_mut().zip(unit) {
+            let m = magnitude(t, lane) as u32;
+            let stored = if lane >= 0.0 { top + m } else { top - 1 - m };
+            // A level is below 2^bits ≤ 256.
+            *level = stored as u8;
+            level_sum += stored;
+            let grid = f64::from(m) + 0.5;
+            squared += grid * grid;
+        }
+        let norm = squared.sqrt() as f32;
+        let alignment = alignment.min(1.0) as f32;
+        let code = Self {
+            levels,
+            level_sum,
+            norm,
+            scale: 1.0 / (norm * alignment),
+        };
+        (code, alignment)
+    }
+
+    /// `1 − cos` of the two grid vectors.
+    fn grid_distance(&self, other: &Self, offset: f32) -> f32 {
+        let mut dot = 0_u32;
+        for (&a, &b) in self.levels.iter().zip(&other.levels) {
+            dot += u32::from(a) * u32::from(b);
+        }
+        // Σ (a − o)(b − o) = Σ ab − o · Σ (a + b) + D · o².
+        let offset = f64::from(offset);
+        let sum = f64::from(self.level_sum) + f64::from(other.level_sum);
+        let grid = f64::from(dot) - offset * sum + VECTOR_DIM as f64 * offset * offset;
+        let cosine = grid / (f64::from(self.norm) * f64::from(other.norm));
+        if cosine.is_finite() {
+            (1.0 - cosine.clamp(-1.0, 1.0)) as f32
+        } else {
+            MAX_DISTANCE
+        }
     }
 
     /// RaBitQ's estimate of the cosine distance from `query`: the grid vector's projection on
-    /// the rotated unit query, divided by the grid length and the alignment. One table lookup
-    /// per nibble sums the query lanes whose sign bits are set.
-    fn estimate(&self, query: &RotatedQuery) -> f32 {
-        let mut positive = 0.0_f32;
-        for (pair, &signs) in query.sums.as_chunks::<2>().0.iter().zip(&self.signs) {
-            positive += pair[0][usize::from(signs & 0x0F)] + pair[1][usize::from(signs >> 4)];
-        }
-        // Set lanes sit at +1/2 and clear lanes at −1/2.
-        let projection = positive - 0.5 * query.sum;
-        let inner = (projection / (GRID_NORM * self.alignment)).clamp(-1.0, 1.0);
+    /// the rotated unit query, divided by the grid length and the alignment.
+    fn estimate(&self, query: &RotatedQuery, offset: f32) -> f32 {
+        let dot: f32 = self
+            .levels
+            .iter()
+            .zip(query.lanes.iter())
+            .map(|(&level, &lane)| f32::from(level) * lane)
+            .sum();
+        let inner = ((dot - offset * query.sum) * self.scale).clamp(-1.0, 1.0);
         if inner.is_finite() {
             1.0 - inner
         } else {
@@ -156,40 +258,29 @@ impl SignCode {
     }
 }
 
-/// A probe's query under the graph's rotation: for each group of four lanes, the sum of the
-/// unit query's lanes selected by every 4-bit pattern, and the sum of all its lanes.
+/// A probe's query under the graph's rotation: its unit lanes and their sum.
 #[derive(Clone)]
 struct RotatedQuery {
-    sums: [[f32; GROUP_PATTERNS]; GROUPS],
+    lanes: [f32; VECTOR_DIM],
     sum: f32,
 }
 
-impl RotatedQuery {
-    fn new(lanes: &[f32; VECTOR_DIM]) -> Self {
-        let mut sums = [[0.0_f32; GROUP_PATTERNS]; GROUPS];
-        for (table, group) in sums.iter_mut().zip(lanes.as_chunks::<GROUP_LANES>().0) {
-            for pattern in 1..GROUP_PATTERNS {
-                table[pattern] =
-                    table[pattern & (pattern - 1)] + group[pattern.trailing_zeros() as usize];
-            }
-        }
-        Self {
-            sums,
-            sum: lanes.iter().sum(),
-        }
-    }
+/// Compares codes and queries on the grid of one code width.
+#[derive(Clone, Copy)]
+struct CodeDistance {
+    /// `(2^bits − 1) / 2`: a stored level minus this is its grid value.
+    offset: f32,
 }
-
-#[derive(Clone, Copy, Default)]
-struct CodeDistance;
 
 impl Distance<GraphPoint> for CodeDistance {
     fn eval(&self, a: &[GraphPoint], b: &[GraphPoint]) -> f32 {
         match (a.first(), b.first()) {
-            (Some(GraphPoint::Node(a)), Some(GraphPoint::Node(b))) => a.angle_distance(b),
+            (Some(GraphPoint::Node(a)), Some(GraphPoint::Node(b))) => {
+                a.grid_distance(b, self.offset)
+            }
             (Some(GraphPoint::Query(query)), Some(GraphPoint::Node(code)))
             | (Some(GraphPoint::Node(code)), Some(GraphPoint::Query(query))) => {
-                code.estimate(query)
+                code.estimate(query, self.offset)
             }
             // The graph stores nodes only, so it never compares two queries or an empty point.
             _ => MAX_DISTANCE,
@@ -197,39 +288,49 @@ impl Distance<GraphPoint> for CodeDistance {
     }
 }
 
-/// HNSW over one-bit codes of memory vectors. Every returned id is a candidate to re-score.
+/// HNSW over eight-bit codes of memory vectors. Every returned id is a candidate to re-score.
 pub struct CompactHnsw {
     inner: Hnsw<'static, GraphPoint, CodeDistance>,
     params: IndexParams,
-    encoder: RabitqEncoder,
-    origin: RotatedCentroid,
+    rotation: Rotation,
+    bits: CodeBits,
     id_map: IdMap,
     tombstones: TombstoneBitmap,
-    /// The widest inner-product half-width among the inserted codes.
+    /// Each node's cosine-distance half-width, by internal id.
+    widths: Vec<f32>,
+    /// The widest half-width among the inserted codes.
     widest: f32,
 }
 
 impl CompactHnsw {
     /// An empty graph whose codes use the rotation of `seed`.
     pub fn new(params: IndexParams, seed: u64) -> Result<Self, CompactHnswError> {
+        Self::with_code_bits(params, seed, CodeBits::new(NODE_CODE_BITS)?)
+    }
+
+    fn with_code_bits(
+        params: IndexParams,
+        seed: u64,
+        bits: CodeBits,
+    ) -> Result<Self, CompactHnswError> {
         params.validate()?;
         let rotation = Rotation::from_seed(seed);
-        let origin = RotatedCentroid::new(&rotation, &[0.0; VECTOR_DIM])?;
-        let encoder = RabitqEncoder::new(rotation, CodeBits::new(1)?);
+        let offset = (f32::from(1_u16 << bits.get()) - 1.0) / 2.0;
         let inner = Hnsw::new(
             params.m,
             DEFAULT_CAPACITY_HINT,
             MAX_LAYER,
             params.ef_construction,
-            CodeDistance,
+            CodeDistance { offset },
         );
         Ok(Self {
             inner,
             params,
-            encoder,
-            origin,
+            rotation,
+            bits,
             id_map: IdMap::new(),
             tombstones: TombstoneBitmap::new(),
+            widths: Vec::new(),
             widest: 0.0,
         })
     }
@@ -245,20 +346,24 @@ impl CompactHnsw {
                 memory_id_bytes: memory_id.to_be_bytes(),
             });
         }
-        let code = self.encoder.encode(vector, &self.origin)?;
-        if code.residual_length() == 0.0 {
-            return Err(CompactHnswError::NoDirection);
+        if let Some(lane) = vector.iter().position(|x| !x.is_finite()) {
+            return Err(RabitqError::NonFiniteLane { lane }.into());
         }
-        let mut signs = [0_u8; SIGN_BYTES];
-        signs.copy_from_slice(code.planes());
-        let node = GraphPoint::Node(SignCode {
-            signs,
-            alignment: code.alignment(),
-        });
+        let unit = self
+            .rotated_unit(vector)
+            .ok_or(CompactHnswError::NoDirection)?;
+        let (code, alignment) = LevelCode::new(&unit, self.bits);
+        let node = GraphPoint::Node(code);
+        let width = interval_half_width(alignment) as f32;
         let internal = self.id_map.insert(memory_id)?;
+        let slot = internal as usize;
+        if self.widths.len() <= slot {
+            self.widths.resize(slot + 1, 0.0);
+        }
+        self.widths[slot] = width;
         self.inner
             .insert_slice((std::slice::from_ref(&node), internal as usize));
-        self.widest = self.widest.max(code.inner_product_half_width() as f32);
+        self.widest = self.widest.max(width);
         Ok(())
     }
 
@@ -279,28 +384,30 @@ impl CompactHnsw {
         loop {
             let mut found = self.inner.search(&point, window, window);
             found.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-            let live: Vec<(MemoryId, f32)> = found
+            let live: Vec<(MemoryId, f32, f32)> = found
                 .iter()
                 .filter_map(|n| {
                     let internal = u32::try_from(n.d_id).ok()?;
                     if self.tombstones.is_set(internal) {
                         return None;
                     }
-                    Some((self.id_map.lookup_reverse(internal)?, n.distance))
+                    let width = *self.widths.get(n.d_id)?;
+                    Some((self.id_map.lookup_reverse(internal)?, n.distance, width))
                 })
                 .collect();
-            let threshold = live
-                .get(k.get() - 1)
-                .map_or(f32::INFINITY, |&(_, kth)| kth + 2.0 * self.widest);
-            let reach = found.last().map_or(f32::INFINITY, |n| n.distance);
-            if found.len() == window && window < cap && reach <= threshold {
+            let threshold = kth_upper_end(&live, k);
+            // A node the search has not reached estimates no nearer than the farthest it found.
+            let unreached = found
+                .last()
+                .map_or(f32::NEG_INFINITY, |n| n.distance - self.widest);
+            if found.len() == window && window < cap && unreached <= threshold {
                 window = window.saturating_mul(2).min(cap);
                 continue;
             }
             return live
                 .into_iter()
-                .take_while(|&(_, estimate)| estimate <= threshold)
-                .map(|(id, _)| id)
+                .filter(|&(_, estimate, width)| estimate - width <= threshold)
+                .map(|(id, _, _)| id)
                 .collect();
         }
     }
@@ -347,9 +454,9 @@ impl CompactHnsw {
         self.params
     }
 
-    /// `query`'s unit direction under the graph's rotation; `None` when it has none.
-    fn rotated_query(&self, query: &[f32; VECTOR_DIM]) -> Option<RotatedQuery> {
-        let norm = query
+    /// `vector`'s unit direction under the graph's rotation; `None` when it has none.
+    fn rotated_unit(&self, vector: &[f32; VECTOR_DIM]) -> Option<[f32; VECTOR_DIM]> {
+        let norm = vector
             .iter()
             .map(|&x| f64::from(x) * f64::from(x))
             .sum::<f64>()
@@ -357,165 +464,31 @@ impl CompactHnsw {
         if !(norm.is_finite() && norm > 0.0) {
             return None;
         }
-        let mut lanes = query.map(|x| (f64::from(x) / norm) as f32);
-        self.encoder.rotation().apply(&mut lanes);
-        if lanes.iter().any(|x| !x.is_finite()) {
-            return None;
-        }
-        Some(RotatedQuery::new(&lanes))
+        let mut lanes = vector.map(|x| (f64::from(x) / norm) as f32);
+        self.rotation.apply(&mut lanes);
+        lanes.iter().all(|x| x.is_finite()).then_some(lanes)
     }
+
+    fn rotated_query(&self, query: &[f32; VECTOR_DIM]) -> Option<RotatedQuery> {
+        let lanes = self.rotated_unit(query)?;
+        Some(RotatedQuery {
+            lanes,
+            sum: lanes.iter().sum(),
+        })
+    }
+}
+
+/// The k-th smallest upper end `estimate + width` among `live`; infinite when fewer than `k`
+/// nodes are live, so every live node qualifies.
+fn kth_upper_end(live: &[(MemoryId, f32, f32)], k: NonZeroUsize) -> f32 {
+    if live.len() < k.get() {
+        return f32::INFINITY;
+    }
+    let mut upper: Vec<f32> = live.iter().map(|&(_, e, w)| e + w).collect();
+    let (_, kth, _) = upper.select_nth_unstable_by(k.get() - 1, f32::total_cmp);
+    *kth
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::flat::cosine;
-
-    /// A deterministic stream of standard normal draws (splitmix64, Box-Muller).
-    struct Normal(u64);
-
-    impl Normal {
-        fn uniform(&mut self) -> f64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            // The top 53 bits, shifted into (0, 1].
-            ((z >> 11) as f64 + 1.0) / (1_u64 << 53) as f64
-        }
-
-        fn draw(&mut self) -> f32 {
-            let (u, v) = (self.uniform(), self.uniform());
-            ((-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
-        }
-
-        fn unit(&mut self) -> [f32; VECTOR_DIM] {
-            let mut v = [0.0_f32; VECTOR_DIM];
-            v.iter_mut().for_each(|x| *x = self.draw());
-            normalise(v)
-        }
-
-        /// `center` plus noise of expected length `spread`, normalised.
-        fn near(&mut self, center: &[f32; VECTOR_DIM], spread: f32) -> [f32; VECTOR_DIM] {
-            let scale = spread / (VECTOR_DIM as f32).sqrt();
-            let mut v = *center;
-            v.iter_mut().for_each(|x| *x += scale * self.draw());
-            normalise(v)
-        }
-    }
-
-    fn normalise(mut v: [f32; VECTOR_DIM]) -> [f32; VECTOR_DIM] {
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        v.iter_mut().for_each(|x| *x /= norm);
-        v
-    }
-
-    fn id(n: u64) -> MemoryId {
-        MemoryId::from_be_bytes(u128::from(n).to_be_bytes())
-    }
-
-    /// The `k` ids of `ids` with the highest exact cosine to `query`.
-    fn exact_top(
-        rows: &[(MemoryId, [f32; VECTOR_DIM])],
-        ids: impl IntoIterator<Item = MemoryId>,
-        query: &[f32; VECTOR_DIM],
-        k: usize,
-    ) -> Vec<MemoryId> {
-        let mut scored: Vec<(f32, MemoryId)> = ids
-            .into_iter()
-            .map(|id| {
-                let vector = &rows.iter().find(|(row, _)| *row == id).unwrap().1;
-                (cosine(query, vector).unwrap(), id)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.truncate(k);
-        scored.into_iter().map(|(_, id)| id).collect()
-    }
-
-    #[test]
-    fn a_node_holds_its_one_bit_code_and_neighbour_list_not_its_vector() {
-        let params = IndexParams::default();
-        assert_eq!(SIGN_BYTES, CodeBits::new(1).unwrap().code_bytes());
-        assert_eq!(bytes_per_node(params), 136 + 2 * 16 * NEIGHBOUR_ENTRY_BYTES);
-        assert_eq!(bytes_per_node(params), 648);
-        assert!(bytes_per_node(params) < (VECTOR_DIM * std::mem::size_of::<f32>()) as u64);
-    }
-
-    /// Recall@10 of a probe re-scored exactly, against the exact top 10, over a generated set
-    /// where half the rows crowd ten tight clusters: at least one minus the code interval's
-    /// two-sided tail at ε₀ (2·(1 − Φ(1.9)) ≈ 0.0574, standard normal table).
-    #[test]
-    fn exactly_rescored_probes_keep_recall_at_10_within_the_code_interval_bound() {
-        const TAIL: f64 = 0.0574;
-        let k = NonZeroUsize::new(10).unwrap();
-        let mut normal = Normal(0x5EED);
-        let centers: Vec<_> = (0..10).map(|_| normal.unit()).collect();
-        let rows: Vec<(MemoryId, [f32; VECTOR_DIM])> = (0..1_500_u64)
-            .map(|n| {
-                let vector = if n % 2 == 0 {
-                    normal.near(&centers[(n / 2 % 10) as usize], 0.5)
-                } else {
-                    normal.unit()
-                };
-                (id(n), vector)
-            })
-            .collect();
-        let mut graph = CompactHnsw::new(IndexParams::default(), 7).unwrap();
-        for (id, vector) in &rows {
-            graph.insert(*id, vector).unwrap();
-        }
-
-        let queries: Vec<_> = (0..40)
-            .map(|q| {
-                if q % 4 == 3 {
-                    rows[q * 37].1
-                } else {
-                    normal.near(&centers[q % 10], 0.5)
-                }
-            })
-            .collect();
-        let mut found = 0;
-        for query in &queries {
-            let truth = exact_top(&rows, rows.iter().map(|(id, _)| *id), query, k.get());
-            let probed = graph.probe(query, k);
-            let rescored = exact_top(&rows, probed, query, k.get());
-            found += truth.iter().filter(|id| rescored.contains(id)).count();
-        }
-        let recall = found as f64 / (queries.len() * k.get()) as f64;
-        assert!(recall >= 1.0 - TAIL, "recall@10 {recall}");
-    }
-
-    #[test]
-    fn a_tombstoned_node_is_never_probed_and_the_rest_still_are() {
-        let mut normal = Normal(11);
-        let rows: Vec<_> = (0..64_u64).map(|n| (id(n), normal.unit())).collect();
-        let mut graph = CompactHnsw::new(IndexParams::default(), 3).unwrap();
-        for (id, vector) in &rows {
-            graph.insert(*id, vector).unwrap();
-        }
-        for (id, _) in rows.iter().step_by(3) {
-            graph.mark_tombstoned(*id).unwrap();
-        }
-        let all = NonZeroUsize::new(rows.len()).unwrap();
-        for (id, vector) in &rows {
-            let probed = graph.probe(vector, all);
-            assert_eq!(probed.contains(id), !graph.is_tombstoned(*id));
-            assert!(probed.iter().all(|probed| !graph.is_tombstoned(*probed)));
-        }
-    }
-
-    #[test]
-    fn a_vector_without_a_direction_is_refused_and_takes_no_id() {
-        let mut graph = CompactHnsw::new(IndexParams::default(), 1).unwrap();
-        assert!(matches!(
-            graph.insert(id(1), &[0.0; VECTOR_DIM]),
-            Err(CompactHnswError::NoDirection)
-        ));
-        assert!(graph.is_empty());
-        assert!(graph
-            .probe(&[0.0; VECTOR_DIM], NonZeroUsize::MIN)
-            .is_empty());
-    }
-}
+#[path = "compact_hnsw_tests.rs"]
+mod tests;

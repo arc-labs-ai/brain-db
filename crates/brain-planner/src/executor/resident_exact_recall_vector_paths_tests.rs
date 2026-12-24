@@ -1537,7 +1537,7 @@ fn exact_and_ann_agree_on_the_top_hit_for_separated_vectors() {
         .unwrap();
 }
 
-/// A budget that holds every row's one-bit code but not a quarter of its `f32` vectors: the index is built, the plan probes it, and the lane's ranking over the probe's
+/// A budget that holds every row's eight-bit code but not half of its `f32` vectors: the index is built, the plan probes it, and the lane's ranking over the probe's
 /// candidates, each re-scored exactly, is the exact scan's. The space holds more rows than
 /// the widest probe window, so a probe never visits them all.
 #[test]
@@ -1550,7 +1550,7 @@ fn an_index_that_fits_the_budget_only_as_codes_serves_ann_recall_with_the_exact_
     g.add(&memories);
     let ann = MemoryAnn::new(g.identity, narrow()).unwrap();
     let budget = VectorBudget::new(rows * ann_bytes_per_node(narrow()));
-    assert!(budget.capacity() < rows * (VECTOR_DIM * std::mem::size_of::<f32>()) as u64 / 4);
+    assert!(budget.capacity() < rows * (VECTOR_DIM * std::mem::size_of::<f32>()) as u64 / 2);
     ann.want(rows);
     assert_eq!(ann.begin_build(&budget), AnnBuildStart::Started);
     while let AnnBuildStep::Building { .. } = g.snapshot(|s| ann.build_step(s)).unwrap() {}

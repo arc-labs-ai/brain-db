@@ -10,7 +10,7 @@
 //! tombstoned node. An invalidation (a restore or a subject erase) drops the
 //! index, so no plaintext of an erased subject stays resident.
 //!
-//! The graph keeps each node's one-bit RaBitQ code, not its vector
+//! The graph keeps each node's eight-bit RaBitQ code, not its vector
 //! ([`CompactHnsw`]), and every node reserves [`ann_bytes_per_node`] bytes of
 //! the shard's [`VectorBudget`]. Before any build work, rows × bytes per node
 //! is compared with the bytes the budget can ever give the index, its capacity
@@ -27,7 +27,9 @@
 //! persisted; after a restart the generation starts `Absent`.
 //!
 //! The index can only miss a memory, never vouch for one: callers re-read and
-//! re-score every probed id from their own snapshot.
+//! re-score every probed id from their own snapshot. Each graph counts the
+//! candidates its probes were asked for and the rows they returned, so plans
+//! expect the rows a probe re-scores ([`MemoryAnn::rescore_depth`]).
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -44,11 +46,12 @@ use redb::ReadableTable;
 
 use super::{SpaceVectorSnapshot, SpaceVectorsError, WARM_ROWS_PER_STEP};
 use crate::executor::vector_cache::{GraphEviction, Reservation, VectorBudget};
-use crate::query::{AnnRefusal, AnnState};
+use crate::query::{AnnRefusal, AnnState, RescoreDepth};
 
-/// Bytes one index node keeps resident: its one-bit code record and its layer-0
-/// neighbour list ([`brain_index::compact_hnsw::bytes_per_node`]), 648 bytes at
-/// `VECTOR_DIM` 1024 and `m` 16.
+/// Bytes one index node keeps resident: its eight-bit code record, its interval
+/// half-width and its layer-0 neighbour list
+/// ([`brain_index::compact_hnsw::bytes_per_node`]), 1,556 bytes at `VECTOR_DIM`
+/// 1024 and `m` 16.
 #[must_use]
 pub fn ann_bytes_per_node(params: IndexParams) -> u64 {
     brain_index::compact_hnsw::bytes_per_node(params)
@@ -87,6 +90,9 @@ pub struct AnnGraph {
     bytes_per_node: u64,
     nodes: AtomicU64,
     tombstoned: AtomicU64,
+    /// Candidates the graph's probes were asked for, and the rows they returned.
+    probe_asked: AtomicU64,
+    probe_returned: AtomicU64,
     /// Budget clock at creation and at the last probe.
     created: u64,
     last_used: AtomicU64,
@@ -114,6 +120,8 @@ impl AnnGraph {
             bytes_per_node: ann_bytes_per_node(params),
             nodes: AtomicU64::new(0),
             tombstoned: AtomicU64::new(0),
+            probe_asked: AtomicU64::new(0),
+            probe_returned: AtomicU64::new(0),
             created,
             last_used: AtomicU64::new(created),
             evicted: AtomicBool::new(false),
@@ -140,7 +148,20 @@ impl AnnGraph {
         let Some(state) = state.as_ref() else {
             return Vec::new();
         };
-        state.index.probe(query, ef)
+        let probed = state.index.probe(query, ef);
+        self.probe_asked
+            .fetch_add(ef.get() as u64, Ordering::Relaxed);
+        self.probe_returned
+            .fetch_add(probed.len() as u64, Ordering::Relaxed);
+        probed
+    }
+
+    /// The rows the graph's probes returned per candidate they were asked for.
+    pub fn rescore_depth(&self) -> RescoreDepth {
+        RescoreDepth::measured(
+            self.probe_asked.load(Ordering::Relaxed),
+            self.probe_returned.load(Ordering::Relaxed),
+        )
     }
 
     /// Vectors inserted, tombstoned or not.
@@ -455,6 +476,15 @@ impl MemoryAnn {
         self.params
     }
 
+    /// The graph's rows re-scored per asked candidate; unmeasured before its first probe or
+    /// while no graph exists.
+    pub fn rescore_depth(&self) -> RescoreDepth {
+        self.slot
+            .lock()
+            .graph()
+            .map_or_else(RescoreDepth::default, |graph| graph.rescore_depth())
+    }
+
     /// The index's state now, with the graph when it answers probes.
     pub fn pin(&self) -> PinnedAnn {
         let mut slot = self.slot.lock();
@@ -710,7 +740,7 @@ mod tests {
     use super::super::fixture::*;
     use super::super::{ResidentSpaceVectors, ViewBudget};
     use super::*;
-    use crate::query::{IndexRequest, VectorAccess, VectorAccessStats, VectorCosts};
+    use crate::query::{IndexRequest, VectorAccess, VectorAccessStats, VectorCosts, VectorPath};
 
     /// The narrowest accepted graph, so debug builds insert quickly.
     fn narrow() -> IndexParams {
@@ -1162,16 +1192,86 @@ mod tests {
         assert_eq!(budget.reserved(), 0);
     }
 
-    /// A node holds its one-bit code (`VECTOR_DIM / 8` sign bytes, the alignment and the
-    /// record tag) and its `2·m` neighbour entries, never its `f32` vector: 648 bytes at the
-    /// default `m` 16, against 4,608 bytes when it held the vector.
+    /// A node holds its eight-bit code (`VECTOR_DIM` level bytes, the grid length, the
+    /// estimator scale and the record tag, padded to the record's 8-byte alignment), its
+    /// interval half-width and its `2·m` neighbour entries, never its `f32` vector: 1,556 bytes
+    /// at the default `m` 16, against 4,608 bytes when it held the vector.
     #[test]
     fn a_memory_index_node_charges_its_code_and_neighbour_list_not_its_vector() {
         let params = IndexParams::default();
-        let code = VECTOR_DIM as u64 / 8 + 4 + 4;
+        let code = (VECTOR_DIM as u64 + 4 + 4 + 8).next_multiple_of(8) + 4;
         assert_eq!(ann_bytes_per_node(params), code + 2 * params.m as u64 * 16);
-        assert_eq!(ann_bytes_per_node(params), 648);
-        assert!(ann_bytes_per_node(params) * 7 < (VECTOR_DIM * 4) as u64 + 2 * 16 * 16);
+        assert_eq!(ann_bytes_per_node(params), 1_556);
+        assert!(ann_bytes_per_node(params) * 2 < (VECTOR_DIM * 4) as u64 + 2 * 16 * 16);
+    }
+
+    /// The plan expects the rows a probe re-scores: the beam before the index's first probe,
+    /// the beam scaled by the rows its probes re-scored per asked candidate after. On a set whose
+    /// clusters of near-duplicates hold more than twice the beam, either expectation is within a
+    /// factor of two of every probe's measured rows.
+    #[test]
+    fn the_planned_probe_expects_within_a_factor_of_two_the_rows_its_probes_rescore() {
+        let unit = |v: [f32; VECTOR_DIM]| {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.map(|x| x / norm)
+        };
+        let centers: Vec<_> = (0..5).map(|c| unit(random(0xC0FF_EE00 + c))).collect();
+        // A unit centre plus noise of length 0.5.
+        let near = |center: usize, seed: u64| {
+            let mut v = centers[center];
+            v.iter_mut()
+                .zip(unit(random(seed)))
+                .for_each(|(x, noise)| *x += 0.5 * noise);
+            v
+        };
+        // Half the rows crowd five clusters of 180.
+        let rows = 1_800_u64;
+        let g = Generation::new(1);
+        g.add(
+            &(1..=rows)
+                .map(|slot| {
+                    let vector = if slot % 2 == 0 {
+                        near((slot / 2 % 5) as usize, slot)
+                    } else {
+                        random(slot)
+                    };
+                    Memory::new(slot, vector)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let ann = ann_of(&g);
+        start(&ann, &ample(), rows);
+        assert_eq!(build(&g, &ann).last(), Some(&AnnBuildStep::Ready));
+
+        let beam = NonZeroUsize::new(narrow().ef_search).unwrap();
+        let planned = |ann: &MemoryAnn| {
+            let stats = VectorAccessStats::new(
+                ann.pin().state(),
+                VectorCosts::new(Some(Duration::from_micros(1)), None, None),
+                Duration::from_secs(10),
+                beam,
+            )
+            .with_rescore_depth(ann.rescore_depth());
+            let plan = VectorAccess::plan(rows, &stats, NonZeroUsize::MIN);
+            assert_eq!(plan.path(), VectorPath::Ann { ef: beam });
+            plan.rescore_rows().unwrap()
+        };
+        let before = planned(&ann);
+        assert_eq!(before, beam.get() as u64);
+
+        let graph = graph(&ann);
+        let measured: Vec<u64> = (0..12_u64)
+            .map(|q| graph.probe(&near((q % 5) as usize, 0xFEED + q), beam).len() as u64)
+            .collect();
+        let after = planned(&ann);
+        for rows in measured {
+            for expected in [before, after] {
+                assert!(
+                    rows <= 2 * expected && expected <= 2 * rows,
+                    "planned {expected} rows, a probe re-scored {rows}"
+                );
+            }
+        }
     }
 
     /// When a generated memory is retired relative to the index's build.
