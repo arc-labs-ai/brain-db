@@ -436,6 +436,7 @@
           "latency_micros": 850,
           "planned": {
             "path": 1,
+            "regime": 4,
             "ef": 64,
             "rows": 9000,
             "estimate_micros": 700,
@@ -476,6 +477,7 @@
           "latency_micros": 2000,
           "planned": {
             "path": 2,
+            "regime": 0,
             "ef": null,
             "rows": 5000,
             "estimate_micros": 3300,

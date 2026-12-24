@@ -52,6 +52,7 @@ use brain_protocol::envelope::response::{
     RecallTraceGap, RecallTraceReadStrategy, RecallTraceRerank, RecallTraceResolution,
     RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
     RecallTraceSpaceRead, RecallTraceStatementSource, RecallTraceVectorPath, RecallTraceVectorPlan,
+    RecallTraceVectorRegime,
 };
 use brain_protocol::ops::memory::{
     validate_event_operator, validate_time_window, EventIncompleteReasonWire, EventOperandWire,
@@ -826,10 +827,10 @@ pub fn explain_resident_recall_with_stats(
     mut req: RecallRequest,
     identity: brain_storage::SpaceIdentity,
     deadline: Instant,
-    stats_for: impl FnOnce(&str) -> Result<SpaceStats, OpError>,
+    planning_stats: impl FnOnce(&str) -> Result<SpaceStats, OpError>,
 ) -> Result<brain_protocol::QueryExplainResponse, OpError> {
     let claim = refuse_unsupported_resident_recall(&mut req)?;
-    let stats = stats_for(&req.cue_text)?;
+    let stats = planning_stats(&req.cue_text)?;
     let config = PlannerConfig::default();
     let context = recall_plan_context(&config, stats);
     let (limit, known) = exact_resident_recall_plan(
@@ -1451,6 +1452,7 @@ impl ResidentRecall {
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
             planning: output.planning(),
             binding: output.binding(),
+            slots_partial: output.binding_stop().is_some(),
         };
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
@@ -1643,6 +1645,7 @@ impl ResidentRecall {
         frame.degraded = recall_degraded(
             self.cue_embed.semantic_unavailable,
             vector.outcome,
+            vector.slots_partial,
             walk_deadline,
         );
         if let Some(trace) = frame.trace.as_mut() {
@@ -1691,6 +1694,8 @@ struct VectorRead {
     planning: Option<RecallPlanning>,
     /// How long the bind stage took; binding is the recall's first execution stage.
     binding: Option<Duration>,
+    /// The bind stage stopped at its share or the deadline before every slot was bound.
+    slots_partial: bool,
 }
 
 /// What the memory-vector lane carried out, as the frame and its trace report it.
@@ -1716,11 +1721,13 @@ impl From<VectorLaneOutcome> for VectorReadOutcome {
 }
 
 /// The frame's degraded marker: the one losing the most information among a cue read
-/// without the semantic lane, a semantic lane that stopped at its share, a semantic lane
-/// whose candidates came from the approximate index, and a graph walk cut at the deadline.
+/// without the semantic lane, a semantic lane that stopped at its share, a slot binding
+/// that stopped before every slot was bound, a semantic lane whose candidates came from
+/// the approximate index, and a graph walk cut at the deadline.
 fn recall_degraded(
     semantic_unavailable: bool,
     vector: Option<VectorReadOutcome>,
+    slots_partial: bool,
     walk_deadline: bool,
 ) -> Option<RecallDegradedWire> {
     let semantic = if semantic_unavailable {
@@ -1734,9 +1741,11 @@ fn recall_degraded(
             VectorPath::Exact | VectorPath::ExactBounded => None,
         })
     };
+    let slots = slots_partial.then_some(RecallDegradedWire::SlotsPartial);
     let walk = walk_deadline.then_some(RecallDegradedWire::GraphWalk);
     semantic
         .into_iter()
+        .chain(slots)
         .chain(walk)
         .max_by_key(|marker| marker.severity())
 }
@@ -1756,8 +1765,16 @@ fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
         VectorPath::Ivf { .. } => (RecallTraceVectorPath::Ann, None),
         VectorPath::ExactBounded => (RecallTraceVectorPath::ExactBounded, None),
     };
+    let regime = match access.regime() {
+        VectorRegime::Unfiltered => RecallTraceVectorRegime::Unfiltered,
+        VectorRegime::ScanFiltered => RecallTraceVectorRegime::ScanFiltered,
+        VectorRegime::OverMatches { .. } => RecallTraceVectorRegime::OverMatches,
+        VectorRegime::MatchAware { .. } => RecallTraceVectorRegime::MatchAware,
+        VectorRegime::Deepened { .. } => RecallTraceVectorRegime::Deepened,
+    };
     RecallTraceVectorPlan {
         path,
+        regime,
         ef,
         rows: match access.regime() {
             VectorRegime::OverMatches { matches } | VectorRegime::MatchAware { matches } => {
@@ -2214,7 +2231,7 @@ fn resident_recall_trace(
         plan_stats_micros: vector
             .planning
             .map(|planning| micros(planning.statistics())),
-        plan_bind_micros: vector.binding.map(micros),
+        bind_micros: vector.binding.map(micros),
         fusion,
         assembly: RecallTraceAssembly {
             graph_only: memory_ids_wire(stages.graph_only),
@@ -3478,31 +3495,39 @@ pub mod tests {
             for walk in [false, true] {
                 for complete in [false, true] {
                     let read = Some(lane(path, complete));
-                    assert_eq!(
-                        recall_degraded(true, read, walk),
-                        Some(RecallDegradedWire::SemanticUnavailable)
-                    );
-                    let expected = if !complete {
-                        Some(RecallDegradedWire::SemanticPartial)
-                    } else if path == ann || path == ivf {
-                        Some(RecallDegradedWire::SemanticApproximate)
-                    } else if walk {
-                        Some(RecallDegradedWire::GraphWalk)
-                    } else {
-                        None
-                    };
-                    assert_eq!(
-                        recall_degraded(false, read, walk),
-                        expected,
-                        "{path:?} complete={complete} walk={walk}"
-                    );
+                    for slots in [false, true] {
+                        assert_eq!(
+                            recall_degraded(true, read, slots, walk),
+                            Some(RecallDegradedWire::SemanticUnavailable)
+                        );
+                        let expected = if !complete {
+                            Some(RecallDegradedWire::SemanticPartial)
+                        } else if slots {
+                            Some(RecallDegradedWire::SlotsPartial)
+                        } else if path == ann || path == ivf {
+                            Some(RecallDegradedWire::SemanticApproximate)
+                        } else if walk {
+                            Some(RecallDegradedWire::GraphWalk)
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            recall_degraded(false, read, slots, walk),
+                            expected,
+                            "{path:?} complete={complete} slots={slots} walk={walk}"
+                        );
+                    }
                 }
             }
         }
-        assert_eq!(recall_degraded(false, None, false), None);
+        assert_eq!(recall_degraded(false, None, false, false), None);
         assert_eq!(
-            recall_degraded(false, None, true),
+            recall_degraded(false, None, false, true),
             Some(RecallDegradedWire::GraphWalk)
+        );
+        assert_eq!(
+            recall_degraded(false, None, true, true),
+            Some(RecallDegradedWire::SlotsPartial)
         );
     }
 
@@ -3642,6 +3667,7 @@ pub mod tests {
             }),
             planning: None,
             binding: None,
+            slots_partial: false,
         };
         let trace = resident_recall_trace(Some(stages), space, cue_embed, vector, ids, &answer);
         let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();
@@ -3690,6 +3716,7 @@ pub mod tests {
                 latency_micros: 450,
                 planned: Some(RecallTraceVectorPlan {
                     path: RecallTraceVectorPath::ExactBounded,
+                    regime: RecallTraceVectorRegime::Unfiltered,
                     ef: None,
                     rows: Some(84),
                     estimate_micros: Some(840),

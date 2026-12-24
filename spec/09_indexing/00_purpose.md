@@ -103,16 +103,17 @@ Its only early stop is the share's end, reported as incomplete.
 | `SemanticApproximate` | the lane's candidates came from an approximate index (`ann` or `ivf`); ranks and scores of returned memories are exact |
 | `SemanticPartial` | the lane read part of the space: an exact path stopped at its share, or an `ivf` path's share ended before its rerank |
 | `SemanticUnavailable` | no semantic lane ran (embedder down) |
+| `SlotsPartial` | binding the cue's subject slots stopped at its share or work allowance before every slot was bound |
 
 Precedence, most information lost first: `SemanticUnavailable`,
-`SemanticPartial`, `SemanticApproximate`, `GraphWalk`.
+`SemanticPartial`, `SlotsPartial`, `SemanticApproximate`, `GraphWalk`.
 
 ## 5. Planned versus executed
 
 **QUERY_EXPLAIN** prints the planned access line:
 
 ```
-Access strategy=Vector path=ann ef=64 rows=10000 estimate_us=… share_us=…
+Access strategy=Vector path=ann ef=64 rows=10000 estimate_us=… share_us=… regime=unfiltered
 Access strategy=Vector path=ivf lists=12/487 rerank_est=38 io_rounds=2 estimate_us=… share_us=…
 ```
 
@@ -120,7 +121,7 @@ Access strategy=Vector path=ivf lists=12/487 rerank_est=38 io_rounds=2 estimate_
 
 | Side | Fields |
 |---|---|
-| planned | `path`, `ef`, `rows`, `estimate_micros`, `share_micros`, `index_wanted` |
+| planned | `path`, `regime` (`Unfiltered`, `ScanFiltered`, `OverMatches`, `MatchAware`, `Deepened`), `ef`, `rows`, `estimate_micros`, `share_micros`, `index_wanted` |
 | executed | `strategy` (`Rescore` for exact paths, `ResidentHnsw` for `ann`, `DiskIvf` for `ivf`), `coverage` (`Covered` when the path ran to its end, `Behind` when it stopped at its share), `rows_visited`, `rows_scored`, `frames_opened`, `latency_micros` |
 
 The disk path adds `lists_read`, `chunks_opened`, `codes_scored`,

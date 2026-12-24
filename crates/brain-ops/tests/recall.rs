@@ -83,9 +83,9 @@ use brain_protocol::ops::memory::{
     MemberRoleWire, RelationClassWire, SetReadingKindWire,
 };
 use brain_protocol::ops::memory::{
-    MultihopRecallTrace, RecallTraceAdmission, RecallTraceLane, RecallTraceRefusal,
-    RecallTraceSlot, RecallTraceSlotResolution, RecallTraceStatementBucket, RecallTraceStop,
-    RecallTraceWork, TraceEvidenceId,
+    MultihopRecallTrace, RecallDegradedWire, RecallTraceAdmission, RecallTraceLane,
+    RecallTraceRefusal, RecallTraceSlot, RecallTraceSlotResolution, RecallTraceStatementBucket,
+    RecallTraceStop, RecallTraceWork, TraceEvidenceId,
 };
 use brain_protocol::{AnswerShapeWire, ResolvedCell, RetrieverNameWire, WantWire};
 use brain_storage::SpaceGenerationPaths;
@@ -1784,8 +1784,13 @@ fn binds_subject(trace: &MultihopRecallTrace, entity: EntityId) -> bool {
         })
 }
 
+/// A corpus whose cue is embedded, so the semantic lane runs and the frame's degraded
+/// marker reports the bind stage.
 fn seeded_binding_corpus() -> (Corpus, EntityId) {
-    let corpus = Corpus::new();
+    let corpus = Corpus(Fixture::for_spaces(
+        Arc::new(MockDispatcher),
+        &["recall", "sibling"],
+    ));
     let space = corpus.0.space;
     let source = corpus.seed(PASSAGE, 42);
     let db = redb::Database::open(corpus.0.paths.records()).unwrap();
@@ -1827,12 +1832,12 @@ fn the_bind_stage_records_its_time_outside_planning() {
 
         assert!(costs.bind_estimate().is_some());
         assert!(binds_subject(multihop(&frame), subject));
-        assert!(frame.trace.as_ref().unwrap().plan_bind_micros.is_some());
+        assert!(frame.trace.as_ref().unwrap().bind_micros.is_some());
     });
 }
 
 #[test]
-fn slot_binding_past_its_share_answers_with_partial_slots() {
+fn slot_binding_past_its_share_answers_with_partial_slots_marked_slots_partial() {
     run_in_glommio(|| async {
         let (corpus, subject) = seeded_binding_corpus();
         let (vectors, costs) = binding_access(&corpus);
@@ -1840,13 +1845,15 @@ fn slot_binding_past_its_share_answers_with_partial_slots() {
             .await
             .unwrap();
         assert!(binds_subject(multihop(&control), subject));
+        assert_ne!(control.degraded, Some(RecallDegradedWire::SlotsPartial));
 
         let (vectors, costs) = binding_access(&corpus);
+        // The measured vector lane claims nearly all of the request's time, so binding's share
+        // ends before its first probe while the lane still reads every row.
         costs.record_bind(Duration::from_nanos(1));
+        costs.record_exact(Duration::from_secs(3600), 1);
         for _ in 0..2 {
-            vectors
-                .recall_costs()
-                .record_rest(Duration::from_secs(3600));
+            vectors.recall_costs().record_rest(Duration::from_nanos(1));
         }
         let before = costs.bind_estimate();
         let frame = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
@@ -1854,6 +1861,7 @@ fn slot_binding_past_its_share_answers_with_partial_slots() {
             .unwrap();
 
         assert!(!binds_subject(multihop(&frame), subject));
+        assert_eq!(frame.degraded, Some(RecallDegradedWire::SlotsPartial));
         assert_ne!(costs.bind_estimate(), before);
     });
 }
@@ -1870,7 +1878,7 @@ fn a_recall_without_a_cue_charges_no_binding() {
             .unwrap();
 
         assert_eq!(costs.bind_estimate(), None);
-        assert_eq!(frame.trace.as_ref().unwrap().plan_bind_micros, None);
+        assert_eq!(frame.trace.as_ref().unwrap().bind_micros, None);
     });
 }
 

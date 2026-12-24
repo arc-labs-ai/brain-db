@@ -183,7 +183,7 @@ The RAM ANN path reports strategy `ResidentHnsw`; the exact paths report
 | `SemanticPartial` | the semantic lane read part of the space: an exact path stopped at its share, or an `ivf` path's share ended before round 2 |
 
 Precedence, most information lost first: `SemanticUnavailable`,
-`SemanticPartial`, `SemanticApproximate`, `GraphWalk`.
+`SemanticPartial`, `SlotsPartial`, `SemanticApproximate`, `GraphWalk`.
 
 ## 8. Accuracy
 

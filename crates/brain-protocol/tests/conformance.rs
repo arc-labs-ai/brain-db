@@ -2806,6 +2806,17 @@ define predicate calibrated {
         ResponseBody::Recall(recall_semantic_approximate.clone()),
         &recall_semantic_approximate,
     ));
+    // The same answer when binding the cue's subject slots stopped at its share
+    // of the deadline before every slot was bound.
+    let recall_slots_partial = RecallResponseFrame {
+        degraded: Some(brain_protocol::ops::memory::RecallDegradedWire::SlotsPartial),
+        ..recall_resp.clone()
+    };
+    cases.push(resp_case(
+        "resp_recall_slots_partial",
+        ResponseBody::Recall(recall_slots_partial.clone()),
+        &recall_slots_partial,
+    ));
     // The explicit "nothing": a declared cell whose last current claim was
     // superseded. Read from the cell index, so it is never a retrieval
     // shortfall and is reported as an EMPTY response.
@@ -3031,7 +3042,7 @@ define predicate calibrated {
             total_latency_ms: 4.75,
             plan_micros: None,
             plan_stats_micros: None,
-            plan_bind_micros: None,
+            bind_micros: None,
             fusion: None,
             space_reads: Vec::new(),
             assembly: RecallTraceAssembly {
@@ -3096,6 +3107,7 @@ define predicate calibrated {
         use brain_protocol::ops::memory::{
             RecallDegradedWire, RecallTraceCoverage, RecallTraceReadStrategy, RecallTraceSpaceRead,
             RecallTraceSpaceTip, RecallTraceVectorPath, RecallTraceVectorPlan,
+            RecallTraceVectorRegime,
         };
         let mut frame = RecallResponseFrame {
             degraded: Some(RecallDegradedWire::SemanticPartial),
@@ -3118,6 +3130,7 @@ define predicate calibrated {
                 latency_micros: 850,
                 planned: Some(RecallTraceVectorPlan {
                     path: RecallTraceVectorPath::Ann,
+                    regime: RecallTraceVectorRegime::Deepened,
                     ef: Some(64),
                     rows: Some(9_000),
                     estimate_micros: Some(700),
@@ -3141,6 +3154,7 @@ define predicate calibrated {
                 latency_micros: 2_000,
                 planned: Some(RecallTraceVectorPlan {
                     path: RecallTraceVectorPath::ExactBounded,
+                    regime: RecallTraceVectorRegime::Unfiltered,
                     ef: None,
                     rows: Some(5_000),
                     estimate_micros: Some(3_300),

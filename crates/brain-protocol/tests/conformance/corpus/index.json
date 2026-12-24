@@ -216,6 +216,12 @@
     "payload_len": 2939
   },
   {
+    "name": "resp_recall_slots_partial",
+    "opcode": "0x00A1",
+    "kind": "response",
+    "payload_len": 2939
+  },
+  {
     "name": "resp_recall_empty",
     "opcode": "0x00A1",
     "kind": "response",
@@ -237,7 +243,7 @@
     "name": "resp_recall_trace_space_reads",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 4408
+    "payload_len": 4424
   },
   {
     "name": "resp_forget",

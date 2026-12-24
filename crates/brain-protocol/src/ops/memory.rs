@@ -2360,19 +2360,26 @@ pub enum RecallDegradedWire {
     /// returned memory was re-read and re-scored exactly. Reported over
     /// `GraphWalk`.
     SemanticApproximate = 3,
+    /// Binding the cue's subject slots against the space's inventory stopped at
+    /// its share of the deadline or its work allowance before every slot was
+    /// bound: a memory reached only through an unbound slot can be missing from
+    /// the answer. Every returned memory's rank and score are exact. Reported
+    /// over `SemanticApproximate` and `GraphWalk`.
+    SlotsPartial = 4,
 }
 
 impl RecallDegradedWire {
     /// Orders markers by how much of the answer they leave unread: a frame
     /// reports the greatest one that applies (`SemanticUnavailable` >
-    /// `SemanticPartial` > `SemanticApproximate` > `GraphWalk`).
+    /// `SemanticPartial` > `SlotsPartial` > `SemanticApproximate` > `GraphWalk`).
     #[must_use]
     pub const fn severity(self) -> u8 {
         match self {
             Self::GraphWalk => 0,
             Self::SemanticApproximate => 1,
-            Self::SemanticPartial => 2,
-            Self::SemanticUnavailable => 3,
+            Self::SlotsPartial => 2,
+            Self::SemanticPartial => 3,
+            Self::SemanticUnavailable => 4,
         }
     }
 }
@@ -2821,10 +2828,11 @@ pub struct RecallTrace {
     /// The part of `plan_micros` spent reading the space's statistics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_stats_micros: Option<u64>,
-    /// The part of `plan_micros` spent binding the cue's subject slots against the space's
-    /// inventory.
+    /// Wall-time in microseconds of the bind stage, the recall's first execution stage:
+    /// binding the cue's subject slots against the space's inventory. Not part of
+    /// `plan_micros`. Absent when the recall planned no binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_bind_micros: Option<u64>,
+    pub bind_micros: Option<u64>,
     /// Full-detail mode only: per-fused-item score breakdown by
     /// contributing lane. `None` when trace detail wasn't requested or
     /// fusion produced nothing.
@@ -3069,11 +3077,14 @@ pub struct RecallTraceSpaceRead {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceVectorPlan {
     pub path: RecallTraceVectorPath,
+    /// Which rows feed the path and how the read's filter is applied.
+    pub regime: RecallTraceVectorRegime,
     /// The probe beam of an `Ann` path; absent on an exact path.
     pub ef: Option<u32>,
-    /// Committed memory rows the plan counted; a transaction's own pending
-    /// writes are scored beside them and not counted. Absent when the plan had
-    /// no row count.
+    /// Committed memory rows the plan counted: the counted matches for an
+    /// `OverMatches` or `MatchAware` regime, else the space's rows. A
+    /// transaction's own pending writes are scored beside them and not counted.
+    /// Absent when the plan had no row count.
     pub rows: Option<u64>,
     /// The planned cost of the path in microseconds: the whole exact scan for
     /// `Exact` and `ExactBounded`, one probe with its re-scores for `Ann`.
@@ -3085,6 +3096,25 @@ pub struct RecallTraceVectorPlan {
     /// The plan asked for the space's approximate index to be built for later
     /// reads.
     pub index_wanted: bool,
+}
+
+/// Which rows feed a planned memory-vector read and how its filter is applied.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceVectorRegime {
+    /// The read admits every row of the path.
+    Unfiltered = 0,
+    /// An exact scan whose filter drops excluded rows.
+    ScanFiltered = 1,
+    /// Only the counted matches are read and scored exactly.
+    OverMatches = 2,
+    /// The index probes only lists holding admitted rows and scores admitted keys.
+    MatchAware = 3,
+    /// The index probe is deepened by the filter's inverse selectivity and its
+    /// re-read is post-filtered.
+    Deepened = 4,
 }
 
 /// How a planned memory-vector read takes rows from the space.
@@ -4515,6 +4545,7 @@ mod serde_smoke {
         let ranked = [
             RecallDegradedWire::GraphWalk,
             RecallDegradedWire::SemanticApproximate,
+            RecallDegradedWire::SlotsPartial,
             RecallDegradedWire::SemanticPartial,
             RecallDegradedWire::SemanticUnavailable,
         ];
@@ -4526,6 +4557,7 @@ mod serde_smoke {
             (RecallDegradedWire::GraphWalk, 1),
             (RecallDegradedWire::SemanticPartial, 2),
             (RecallDegradedWire::SemanticApproximate, 3),
+            (RecallDegradedWire::SlotsPartial, 4),
         ] {
             assert_eq!(to_cbor_bytes(&marker), vec![code]);
             assert_eq!(
@@ -4533,7 +4565,7 @@ mod serde_smoke {
                 marker
             );
         }
-        assert!(from_cbor_bytes::<RecallDegradedWire>(&[4]).is_err());
+        assert!(from_cbor_bytes::<RecallDegradedWire>(&[5]).is_err());
     }
 
     #[test]
@@ -4555,6 +4587,7 @@ mod serde_smoke {
             latency_micros: 80,
             planned: Some(RecallTraceVectorPlan {
                 path: RecallTraceVectorPath::ExactBounded,
+                regime: RecallTraceVectorRegime::OverMatches,
                 ef: None,
                 rows: Some(300),
                 estimate_micros: Some(9_000),
@@ -4570,6 +4603,20 @@ mod serde_smoke {
         assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
         assert_eq!(to_cbor_bytes(&RecallTraceVectorPath::ExactBounded), vec![2]);
         assert!(from_cbor_bytes::<RecallTraceVectorPath>(&[3]).is_err());
+        for (regime, code) in [
+            (RecallTraceVectorRegime::Unfiltered, 0),
+            (RecallTraceVectorRegime::ScanFiltered, 1),
+            (RecallTraceVectorRegime::OverMatches, 2),
+            (RecallTraceVectorRegime::MatchAware, 3),
+            (RecallTraceVectorRegime::Deepened, 4),
+        ] {
+            assert_eq!(to_cbor_bytes(&regime), vec![code]);
+            assert_eq!(
+                from_cbor_bytes::<RecallTraceVectorRegime>(&[code]).unwrap(),
+                regime
+            );
+        }
+        assert!(from_cbor_bytes::<RecallTraceVectorRegime>(&[5]).is_err());
         assert!(from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).is_err());
         assert!(from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).is_err());
     }
