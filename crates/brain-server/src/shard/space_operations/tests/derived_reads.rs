@@ -762,7 +762,7 @@ fn derivation_read_refused_at_permit_counts_nothing() {
             .await
             .unwrap();
         planning_builds_settled(&owner, key).await;
-        owner.registry.refuse_next_read_as_draining();
+        owner.registry.refuse_next_reads_as_draining(2);
 
         let before = owner.registry_sample();
         let error = owner
@@ -771,8 +771,7 @@ fn derivation_read_refused_at_permit_counts_nothing() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, SpaceDerivationPortError::Unavailable(detail)
-                if detail == "storage for this namespace is temporarily unavailable; retry: space generation is draining"),
+            matches!(error, SpaceDerivationPortError::QueueFull { retry_after_ms } if retry_after_ms > 0),
             "{error:?}"
         );
         assert_eq!(

@@ -23,6 +23,8 @@
 //! then a lane's background seat line. None of them is held across I/O on an
 //! executor thread or an `.await`.
 
+#[cfg(test)]
+mod deep_concurrency_limits;
 mod event_pages;
 mod hints;
 mod metrics;
@@ -456,7 +458,7 @@ pub struct SpaceRegistry<J: LaneWork> {
     /// shard restarts.
     faults: Mutex<FaultRecords>,
     #[cfg(test)]
-    next_read_refusal: Mutex<Option<slot::SlotReadError>>,
+    remaining_read_drains: Mutex<usize>,
     #[cfg(test)]
     admissions: Mutex<Option<flume::Sender<LaneArrival>>>,
 }
@@ -511,7 +513,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             closing: AtomicBool::new(false),
             faults: Mutex::new(FaultRecords::default()),
             #[cfg(test)]
-            next_read_refusal: Mutex::default(),
+            remaining_read_drains: Mutex::default(),
             #[cfg(test)]
             admissions: Mutex::default(),
         })
@@ -572,19 +574,21 @@ impl<J: LaneWork> SpaceRegistry<J> {
         deadline: Instant,
         query_deadline: Option<&brain_planner::executor::QueryDeadline>,
     ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
-        let (_slot, published, acquisition) = self.resolve(key, deadline, None, class).await?;
-        if let Some(deadline) = query_deadline {
-            deadline.check().map_err(OpError::RecallInterrupted)?;
-        }
-        let read = self
-            .admit_read(&published, Some(acquisition))
-            .map_err(|error| match error {
-                slot::SlotReadError::Refused(
+        let mut retried = false;
+        loop {
+            let (_slot, published, acquisition) = self.resolve(key, deadline, None, class).await?;
+            if let Some(deadline) = query_deadline {
+                deadline.check().map_err(OpError::RecallInterrupted)?;
+            }
+            match self.admit_read(&published, Some(acquisition)) {
+                Ok(read) => return Ok((published, read)),
+                Err(slot::SlotReadError::Draining) if !retried => retried = true,
+                Err(slot::SlotReadError::Refused(
                     cause @ ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
-                ) => OpError::space_records(cause, OpError::RecallRecords),
-                other => other.into(),
-            })?;
-        Ok((published, read))
+                )) => return Err(OpError::space_records(cause, OpError::RecallRecords)),
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     fn admit_read(
@@ -593,14 +597,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
         counted: Option<ReadAcquisition>,
     ) -> Result<SlotRead, slot::SlotReadError> {
         #[cfg(test)]
-        let permit = self
-            .next_read_refusal
-            .lock()
-            .take()
-            .map_or_else(|| published.read(), Err);
-        #[cfg(not(test))]
-        let permit = published.read();
-        let read = permit?;
+        {
+            let mut remaining = self.remaining_read_drains.lock();
+            if *remaining != 0 {
+                *remaining -= 1;
+                return Err(slot::SlotReadError::Draining);
+            }
+        }
+        let read = published.read()?;
         if let Some(acquisition) = counted {
             self.metrics.read_acquired(acquisition);
         }
@@ -625,11 +629,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     #[cfg(test)]
     pub fn refuse_next_read_as_draining(&self) {
-        assert!(self
-            .next_read_refusal
-            .lock()
-            .replace(slot::SlotReadError::Draining)
-            .is_none());
+        self.refuse_next_reads_as_draining(1);
+    }
+
+    #[cfg(test)]
+    pub fn refuse_next_reads_as_draining(&self, count: usize) {
+        let mut remaining = self.remaining_read_drains.lock();
+        assert_eq!(*remaining, 0);
+        *remaining = count;
     }
 
     /// Admit a reader of the transaction's generation and count it for queries.
