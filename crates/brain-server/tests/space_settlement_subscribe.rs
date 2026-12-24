@@ -18,15 +18,16 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    ActAs, CancelStreamRequest, CancellationReason, EncodeRequest, ErrorCodeWire, Frame,
+    ActAs, CancelStreamRequest, CancellationReason, EncodeRequest, ErrorCodeWire, EventType, Frame,
     LifecycleEvent, LifecycleObligation, LifecycleStage, LifecycleState, Opcode,
     SpaceStatusFailure, SpaceStatusRequest, SpaceStatusResponse, SubscribeRequest,
-    SubscriptionCursor, SubscriptionFilter, SubscriptionJournalEvent, UnsubscribeRequest, WaitMode,
+    SubscriptionCursor, SubscriptionEvent, SubscriptionFilter, SubscriptionJournalEvent,
+    UnsubscribeRequest, WaitMode,
 };
 use brain_server::config;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 mod support_compose;
 mod support_derived;
@@ -163,20 +164,26 @@ impl Peer {
         id
     }
 
+    /// The next journal event on `stream`. The stream also carries the
+    /// space's business events, which have no journal entry and are passed
+    /// over.
     async fn journal(&mut self, stream: u32) -> SubscriptionJournalEvent {
-        let frame = self.read().await;
-        assert_eq!(frame.header.stream_id_u32(), stream);
-        assert_eq!(frame.header.flags_u8() & FLAG_EOS, 0);
-        let ResponseBody::SubscribeEvent(event) = decode(&frame) else {
-            panic!("expected bare subscription event");
-        };
-        let journal = event
-            .journal
-            .expect("lifecycle or lag event despite business filter");
-        if matches!(journal.as_ref(), SubscriptionJournalEvent::Lagged(_)) {
-            assert_eq!(event.memory_id, None, "lag events carry no memory id");
+        loop {
+            let frame = self.read().await;
+            assert_eq!(frame.header.stream_id_u32(), stream);
+            assert_eq!(frame.header.flags_u8() & FLAG_EOS, 0);
+            let ResponseBody::SubscribeEvent(event) = decode(&frame) else {
+                panic!("expected bare subscription event");
+            };
+            let Some(journal) = event.journal else {
+                assert_business_event(&event);
+                continue;
+            };
+            if matches!(journal.as_ref(), SubscriptionJournalEvent::Lagged(_)) {
+                assert_eq!(event.memory_id, None, "lag events carry no memory id");
+            }
+            return *journal;
         }
-        *journal
     }
 
     async fn lifecycle(&mut self, stream: u32) -> LifecycleEvent {
@@ -186,9 +193,17 @@ impl Peer {
         }
     }
 
+    /// No journal event arrives within [`QUIET`]; business events of the
+    /// subscribed space may still arrive and are passed over.
     async fn quiet(&mut self) {
-        if let Ok(frame) = timeout(QUIET, read_one_frame(&mut self.socket)).await {
-            panic!("expected a quiet stream, got {:?}", decode(&frame));
+        let end = Instant::now() + QUIET;
+        while let Ok(frame) = timeout_at(end, read_one_frame(&mut self.socket)).await {
+            match decode(&frame) {
+                ResponseBody::SubscribeEvent(event) if event.journal.is_none() => {
+                    assert_business_event(&event);
+                }
+                other => panic!("expected a quiet journal, got {other:?}"),
+            }
         }
     }
 
@@ -242,6 +257,17 @@ fn decode(frame: &Frame) -> ResponseBody {
     ResponseBody::decode(opcode, operation_frame_body(frame)).expect("decode response")
 }
 
+/// A business event is a live memory change: never a lag notice, and never
+/// carrying a journal cursor.
+fn assert_business_event(event: &SubscriptionEvent) {
+    assert!(event.journal.is_none());
+    assert_ne!(
+        event.event_type,
+        EventType::Lagged,
+        "lag notices are journal events"
+    );
+}
+
 fn status_request(act_as: Option<ActAs>) -> RequestBody {
     RequestBody::SpaceStatus(SpaceStatusRequest { act_as })
 }
@@ -252,9 +278,9 @@ fn subscription(
     from_cursor: Option<SubscriptionCursor>,
 ) -> RequestBody {
     RequestBody::Subscribe(SubscribeRequest {
-        // No memory kind matches an empty kind list, so the stream carries
-        // only the space's journal: lifecycle and lag events. A memory-id
-        // filter would narrow the journal too, to those memories' writes.
+        // An empty kind list imposes no kind filter, so the stream carries
+        // the space's journal (lifecycle and lag events) and its business
+        // events. A memory-id filter would narrow both to those memories.
         filter: SubscriptionFilter {
             session_filter: None,
             kinds: Some(Vec::new()),
