@@ -14,8 +14,20 @@ use crate::tables::statement::EvidenceEntryRow;
 use brain_core::{EntityId, MergeId};
 use redb::TableDefinition;
 
-pub const MERGE_LOG_TABLE: TableDefinition<'static, (u32, [u8; 16], u64, [u8; 16]), MergeRecord> =
+pub type MergeLogKey = (u32, [u8; 16], u64, [u8; 16]);
+
+pub const MERGE_LOG_TABLE: TableDefinition<'static, MergeLogKey, MergeRecord> =
     TableDefinition::new("merge_log");
+
+type ScopedMergedEntity = (u32, [u8; 16], [u8; 16]);
+type MergeAuditLocation = (u64, [u8; 16]);
+
+/// The audit timestamp and merge ID for each entity with a live redirect.
+pub const ACTIVE_MERGE_BY_ENTITY_TABLE: TableDefinition<
+    'static,
+    ScopedMergedEntity,
+    MergeAuditLocation,
+> = TableDefinition::new("active_merge_by_entity");
 
 /// Overflow rows for merges that re-routed many statements / relations
 /// — the re-routed-id lists live here when they don't fit inline.
@@ -150,10 +162,7 @@ pub struct ValidityBound {
     pub valid_to_after: u64,
 }
 
-/// One relation re-routed off the merged entity during a merge. Stores
-/// both the pre- and post-merge endpoints so unmerge can unlink the
-/// survivor-side edge rows and relink the original merged-side ones
-/// exactly, without recomputing symmetric canonicalisation.
+/// The endpoint changes made by one merge and its remaining symmetric claims.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct RelationReroute {
     pub relation_id_bytes: [u8; 16],
@@ -165,6 +174,90 @@ pub struct RelationReroute {
     pub from_changed: u8,
     /// `1` iff the `to` endpoint was re-pointed merged → survivor.
     pub to_changed: u8,
+    symmetric_claims: u8,
+}
+
+impl RelationReroute {
+    pub fn new(
+        relation_id_bytes: [u8; 16],
+        (old_from_bytes, old_to_bytes): ([u8; 16], [u8; 16]),
+        (new_from_bytes, new_to_bytes): ([u8; 16], [u8; 16]),
+        (from_changed, to_changed): (bool, bool),
+        symmetric: bool,
+    ) -> Self {
+        let (from_changed, to_changed) = (u8::from(from_changed), u8::from(to_changed));
+        Self {
+            relation_id_bytes,
+            old_from_bytes,
+            old_to_bytes,
+            new_from_bytes,
+            new_to_bytes,
+            from_changed,
+            to_changed,
+            symmetric_claims: if symmetric {
+                from_changed + to_changed
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn symmetric_claims(&self) -> u8 {
+        self.symmetric_claims
+    }
+
+    /// An endpoint restored below this merge leaves its claim here.
+    pub fn release_symmetric_claims(&mut self, count: u8) {
+        self.symmetric_claims = self.symmetric_claims.saturating_sub(count);
+    }
+}
+
+/// The currency and validity diff for a relation moved off its slot by a merge.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct RelationSettlement {
+    relation_id_bytes: [u8; 16],
+    holder_bytes: [u8; 16],
+    superseded_by_before: Option<[u8; 16]>,
+    valid_to_before: Option<u64>,
+    valid_to_after: Option<u64>,
+}
+
+impl RelationSettlement {
+    pub fn new(
+        relation_id_bytes: [u8; 16],
+        holder_bytes: [u8; 16],
+        superseded_by_before: Option<[u8; 16]>,
+        valid_to_before: Option<u64>,
+        valid_to_after: Option<u64>,
+    ) -> Self {
+        Self {
+            relation_id_bytes,
+            holder_bytes,
+            superseded_by_before,
+            valid_to_before,
+            valid_to_after,
+        }
+    }
+
+    pub fn relation_id_bytes(&self) -> [u8; 16] {
+        self.relation_id_bytes
+    }
+
+    pub fn holder_bytes(&self) -> [u8; 16] {
+        self.holder_bytes
+    }
+
+    pub fn superseded_by_before(&self) -> Option<[u8; 16]> {
+        self.superseded_by_before
+    }
+
+    pub fn valid_to_before(&self) -> Option<u64> {
+        self.valid_to_before
+    }
+
+    pub fn valid_to_after(&self) -> Option<u64> {
+        self.valid_to_after
+    }
 }
 
 /// One class tag a merge moved from the merged entity onto the survivor.
@@ -215,6 +308,8 @@ pub struct MergeRecord {
     pub rerouted_statements: Vec<StatementReroute>,
     /// Per-row relation re-route diff.
     pub rerouted_relations: Vec<RelationReroute>,
+    /// Relations moved off their slots, in settlement order.
+    pub settled_relations: Vec<RelationSettlement>,
     /// Per-cell contest re-key diff. One entry per cell whose open contest
     /// the merge moved onto the survivor; empty when no rerouted claim's
     /// cell was contested.
@@ -274,6 +369,7 @@ impl MergeRecord {
             relations_rerouted: 0,
             rerouted_statements: Vec::new(),
             rerouted_relations: Vec::new(),
+            settled_relations: Vec::new(),
             rerouted_contests: Vec::new(),
             resettled_cells: Vec::new(),
             moved_classes: Vec::new(),
@@ -374,7 +470,14 @@ mod tests {
     fn merge_record_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-        let rec = sample_record();
+        let mut rec = sample_record();
+        rec.settled_relations.push(RelationSettlement::new(
+            [1; 16],
+            [2; 16],
+            None,
+            None,
+            Some(42),
+        ));
         let key = (
             1u32,
             [7u8; 16],
@@ -392,6 +495,7 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(MERGE_LOG_TABLE).unwrap();
         let got = t.get(&key).unwrap().unwrap().value();
+        assert_eq!(got.settled_relations, rec.settled_relations);
         assert_eq!(got, rec);
         assert_eq!(got.survivor(), rec.survivor());
         assert_eq!(got.merged(), rec.merged());

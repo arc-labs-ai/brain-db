@@ -437,6 +437,8 @@ The row is not a summary. It carries the **exact per-row diff** a merge applied,
 
 `actor_kind` is `SYSTEM` 0 (the resolver or a background worker) or `SPACE` 1 (an operator acting over the wire), with `actor_space_bytes` naming the space in the latter case. `AttributeConflictRecord` records each conflicting attribute with the `policy` that decided it — `SURVIVOR_WINS` 1, `MERGED_WINS` 2, `NEWEST_WINS` 3, `CONCAT_TEXT` 4, `REJECT_MERGE` 5 — and the `outcome` that followed: `KEPT_SURVIVOR` 1, `REPLACED_WITH_MERGED` 2, `CONCATENATED` 3. Both byte sets are stable.
 
+Unmerge finds the merged entity's live audit through `active_merge_by_entity`, which maps `(namespace, space, merged_entity)` to `(timestamp, merge_id)`. A merge writes the entry, and an unmerge or space erase removes it. A symmetric relation's reroute counts the endpoints the merge still owns. When an unmerge returns an endpoint, every still-active merge above it in the chain gives up one claim for that relation, so unmerging in any order restores each endpoint to its owner.
+
 ### 5.1 `ENTITY_MERGE_AUDIT_OVERFLOW`
 
 ```rust

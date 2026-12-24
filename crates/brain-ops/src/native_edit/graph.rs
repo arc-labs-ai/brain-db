@@ -342,6 +342,7 @@ pub fn merge_refusal(error: EntityMergeOpError) -> OpError {
             detail: format!("{id:?}"),
         },
         E::EntityOp(inner) => OpError::from(inner),
+        E::RelationOp(inner) => relation_refusal(inner),
         E::TypeMismatch { survivor, merged } if survivor != merged => OpError::Refused(
             WriteRefusal::EntityTypeMismatch("entities have different types".into()),
         ),

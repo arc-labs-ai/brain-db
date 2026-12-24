@@ -54,6 +54,9 @@ use crate::tables::space::{space_key, SPACES_TABLE};
 use super::edge_log::{self, EdgeGroup, EdgeLogEntry, RelationOrder};
 
 mod edge_refold;
+mod slot_settle;
+
+pub use slot_settle::{relation_settle_in_place, relation_settlement_restore};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -157,6 +160,16 @@ pub struct RelationListFilter {
     pub limit: usize,
 }
 
+impl RelationListFilter {
+    fn row_cap(&self) -> usize {
+        if self.limit == 0 {
+            DEFAULT_LIST_LIMIT
+        } else {
+            self.limit.min(DEFAULT_LIST_LIMIT)
+        }
+    }
+}
+
 pub const DEFAULT_LIST_LIMIT: usize = 1_000;
 
 type Id = [u8; 16];
@@ -179,13 +192,23 @@ pub fn relation_endpoint_is_live(
     scope: RowScope,
     entity: EntityId,
 ) -> Result<bool, redb::StorageError> {
-    Ok(entities.get(entity.to_bytes())?.is_some_and(|row| {
-        let row = row.value();
-        row.scope() == scope
-            && !row.is_tombstoned()
-            && !row.is_orphaned()
-            && row.merged_into().is_none()
-    }))
+    Ok(live_endpoint(entities, scope, entity)?.is_some())
+}
+
+fn live_endpoint(
+    entities: &impl ReadableTable<Id, EntityMetadata>,
+    scope: RowScope,
+    entity: EntityId,
+) -> Result<Option<EntityMetadata>, redb::StorageError> {
+    Ok(entities
+        .get(entity.to_bytes())?
+        .map(|row| row.value())
+        .filter(|row| {
+            row.scope() == scope
+                && !row.is_tombstoned()
+                && !row.is_orphaned()
+                && row.merged_into().is_none()
+        }))
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +329,7 @@ pub fn relation_list_from(
         entity,
         filter,
         /* outgoing */ true,
+        filter.row_cap(),
         |_| true,
     )
 }
@@ -323,6 +347,7 @@ pub fn relation_list_to(
         entity,
         filter,
         /* outgoing */ false,
+        filter.row_cap(),
         |_| true,
     )
 }
@@ -346,11 +371,7 @@ pub fn relation_list_in_session(
     filter: &RelationListFilter,
     include_tombstoned: bool,
 ) -> Result<Vec<Relation>, RelationOpError> {
-    let cap = if filter.limit == 0 {
-        DEFAULT_LIST_LIMIT
-    } else {
-        filter.limit.min(DEFAULT_LIST_LIMIT)
-    };
+    let cap = filter.row_cap();
     let ns = scope.namespace_id;
     let ag = scope.space_id_bytes;
     let want = session.raw();
@@ -388,7 +409,8 @@ pub fn relation_list_in_session(
 }
 
 /// The relations one traversal step may follow from `entity`: those of an
-/// admitted type whose qualification `qualified` follows.
+/// admitted type whose qualification `qualified` follows. Reads one extra
+/// row to detect whether the directional cap omitted any rows.
 pub fn relation_list_for_expansion(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -398,10 +420,18 @@ pub fn relation_list_for_expansion(
     type_filter: impl Fn(RelationTypeId) -> bool,
     qualified: super::traversal::QualifiedEdges,
 ) -> Result<Vec<Relation>, RelationOpError> {
-    list_directional(rtxn, scope, entity, filter, outgoing, |row| {
-        type_filter(RelationTypeId::from(row.relation_type_id))
-            && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
-    })
+    list_directional(
+        rtxn,
+        scope,
+        entity,
+        filter,
+        outgoing,
+        filter.row_cap() + 1,
+        |row| {
+            type_filter(RelationTypeId::from(row.relation_type_id))
+                && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
+        },
+    )
 }
 
 fn list_directional(
@@ -410,14 +440,9 @@ fn list_directional(
     entity: EntityId,
     filter: &RelationListFilter,
     outgoing: bool,
+    cap: usize,
     include: impl Fn(&RelationMetadata) -> bool,
 ) -> Result<Vec<Relation>, RelationOpError> {
-    let cap = if filter.limit == 0 {
-        DEFAULT_LIST_LIMIT
-    } else {
-        filter.limit.min(DEFAULT_LIST_LIMIT)
-    };
-
     let kind_filter = filter.relation_type.map(EdgeKindRef::Typed);
     let anchor = NodeRef::Entity(entity);
     let (lo, hi) = edge::range_bounds(anchor, kind_filter);
@@ -767,8 +792,8 @@ pub fn current_relations_for_memory(
 
 /// Create a new relation.
 ///
-/// Both endpoints must reside in the caller's exact namespace and space.
-/// An absent or non-resident endpoint returns [`RelationOpError::UnknownEntity`]
+/// Both endpoints must be live and unmerged in the caller's exact scope.
+/// An unavailable endpoint returns [`RelationOpError::UnknownEntity`]
 /// with the same id, so a refusal reveals no entity in another scope.
 /// Attribution and keying scope mismatches are refused before endpoint
 /// resolution, regardless of whether either endpoint exists.
@@ -845,8 +870,8 @@ pub fn relation_create_ordered(
 
     require_attribution_scope(scope, attribution)?;
 
-    let from_entity_type = require_entity_exists(wtxn, scope, r.from_entity)?;
-    let to_entity_type = require_entity_exists(wtxn, scope, r.to_entity)?;
+    let from_entity_type = require_live_endpoint(wtxn, scope, r.from_entity)?;
+    let to_entity_type = require_live_endpoint(wtxn, scope, r.to_entity)?;
     let declared = lookup_type(wtxn, r.relation_type)?;
     let cardinality = declared.cardinality;
     // A labelled edge has a direction unless its label says otherwise or the
@@ -1092,8 +1117,8 @@ fn settle_relation(
 
 /// Supersede `old_id` with `new_relation`.
 ///
-/// Both replacement endpoints must reside in the caller's exact scope;
-/// absent and non-resident endpoints return [`RelationOpError::UnknownEntity`].
+/// Both replacement endpoints must be live and unmerged in the caller's exact scope;
+/// unavailable endpoints return [`RelationOpError::UnknownEntity`].
 /// The replacement must connect the same entities in the same order, with
 /// either order accepted for a symmetric relation.
 ///
@@ -1177,8 +1202,8 @@ fn supersede_relation(
     if scope != old.scope() {
         return Err(RelationOpError::NotFound(old_id));
     }
-    require_entity_exists(wtxn, scope, new_relation.from_entity)?;
-    require_entity_exists(wtxn, scope, new_relation.to_entity)?;
+    require_live_endpoint(wtxn, scope, new_relation.from_entity)?;
+    require_live_endpoint(wtxn, scope, new_relation.to_entity)?;
     if old.is_tombstoned() {
         return Err(RelationOpError::AlreadyTombstoned(old_id));
     }
@@ -1343,24 +1368,20 @@ fn require_attribution_scope(
     }
 }
 
-/// Return the type of an endpoint resident in the caller's exact scope.
+/// Return the type of a live, unmerged endpoint in the caller's exact scope.
 ///
-/// Missing and non-resident ids receive the same refusal and id payload.
+/// Unavailable endpoints receive the same refusal and id payload.
 /// An ordinary entity references the knowledge base through
 /// [`crate::tables::entity::EntityMetadata::kb_ref_bytes`]; that pointer does
 /// not make the knowledge-space entity a resident endpoint. A relation may
 /// name a knowledge-space endpoint only when it is itself in that space.
-fn require_entity_exists(
+fn require_live_endpoint(
     wtxn: &WriteTransaction,
     scope: RowScope,
     id: EntityId,
 ) -> Result<EntityTypeId, RelationOpError> {
-    use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-    let t = wtxn.open_table(ENTITIES_TABLE)?;
-    let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
-    let row = row
-        .filter(|row| row.scope() == scope)
-        .ok_or(RelationOpError::UnknownEntity(id))?;
+    let entities = wtxn.open_table(crate::tables::entity::ENTITIES_TABLE)?;
+    let row = live_endpoint(&entities, scope, id)?.ok_or(RelationOpError::UnknownEntity(id))?;
     Ok(EntityTypeId::from(row.entity_type_id))
 }
 

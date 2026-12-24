@@ -18,7 +18,7 @@
 //! - generation-local distinct-entity counts for memories citing both sides.
 //! - the merged entity's class tags, moved onto the survivor, so a merged
 //!   entity holds no class tag and the survivor is tagged with the union.
-//! - `merge_log` audit row.
+//! - `merge_log` audit row and its active-merge index entry.
 //!
 //! ## Bounds
 //!
@@ -46,7 +46,7 @@
 
 use crate::space_stats::GraphRowTable;
 use crate::StatementWriteTransaction;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::{
     canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef, RelationId,
@@ -59,6 +59,7 @@ use super::ops::{
 };
 use super::trigram::TrigramOpError;
 use super::wtxn_rows::mention_records_identity;
+use crate::relation::ops::{relation_settlement_restore, RelationOpError};
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
 use crate::tables::entity_class::ClassTagWriter;
@@ -68,15 +69,15 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::merge::{
-    actor_kind, CellResettle, ClassMove, ContestReroute, MergeRecord, RelationReroute,
-    StatementReroute, MERGE_LOG_TABLE,
+    actor_kind, CellResettle, ClassMove, ContestReroute, MergeLogKey, MergeRecord, RelationReroute,
+    StatementReroute, ACTIVE_MERGE_BY_ENTITY_TABLE, MERGE_LOG_TABLE,
 };
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    encode_object, object_index_bounds, object_index_key_of, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENT_CHAIN_TABLE,
+    cell_index_bounds, encode_object, object_index_bounds, object_index_key_of, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
@@ -138,6 +139,10 @@ pub enum EntityMergeOpError {
     /// claims it absorbed, so the whole merge fails instead.
     #[error("statement op: {0}")]
     StatementOp(#[from] crate::statement::StatementOpError),
+
+    /// A settled relation could not be judged or restored, so the unmerge fails.
+    #[error("relation settlement: {0}")]
+    RelationOp(#[from] RelationOpError),
 
     #[error("entity {0:?} not found")]
     EntityNotFound(EntityId),
@@ -421,6 +426,11 @@ pub fn merge_entity(
         )?;
     }
 
+    wtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE)?.insert(
+        &(scope.namespace_id, scope.space_id_bytes, merged.to_bytes()),
+        &(now_unix_nanos, audit.merge_id_bytes),
+    )?;
+
     Ok(MergeOutcome {
         merge_id,
         statements_rerouted,
@@ -440,6 +450,7 @@ pub fn merge_entity(
 /// the currency it had, and re-points every re-routed statement / relation
 /// back to the merged entity using the audit's recorded diff.
 ///
+/// Refuses a tombstoned merged entity or current survivor before audit replay.
 /// Returns the survivor's `EntityId` for caller convenience.
 pub fn unmerge_entity(
     wtxn: &StatementWriteTransaction,
@@ -448,15 +459,21 @@ pub fn unmerge_entity(
     now_unix_nanos: u64,
 ) -> Result<EntityId, EntityMergeOpError> {
     let merged_row = load_entity(wtxn, merged)?;
+    if merged_row.flags & flags::TOMBSTONED != 0 {
+        return Err(EntityMergeOpError::Tombstoned(merged));
+    }
     let survivor_id_bytes = merged_row
         .merged_into_bytes
         .ok_or(EntityMergeOpError::NotMerged(merged))?;
     let survivor: EntityId = survivor_id_bytes.into();
-    let survivor_row = load_entity(wtxn, survivor)?;
+    let (current_survivor, current_survivor_row) = resolve_merge_endpoint(wtxn, survivor)?;
+    if current_survivor_row.flags & flags::TOMBSTONED != 0 {
+        return Err(EntityMergeOpError::Tombstoned(current_survivor));
+    }
     // Both rows share the owning scope (a merge never crosses tenants).
     let scope = merged_row.scope();
 
-    // Find the most recent active audit row for this merged entity.
+    // Load the audit for the merged entity's live redirect.
     let audit_key = find_active_audit(wtxn, scope, merged)?;
     let mut audit = {
         let t = wtxn.open_table(MERGE_LOG_TABLE)?;
@@ -471,8 +488,17 @@ pub fn unmerge_entity(
         return Err(EntityMergeOpError::OutOfGracePeriod);
     }
 
+    let ancestor_audits = if audit
+        .rerouted_relations
+        .iter()
+        .any(|record| record.symmetric_claims() > 0)
+    {
+        load_ancestor_audits(wtxn, scope, survivor, current_survivor)?
+    } else {
+        Vec::new()
+    };
+
     // Remove the redirect to restore the merged entity as a separate entity.
-    let survivor_next = survivor_row.clone();
     let mut merged_next = merged_row.clone();
     merged_next.merged_into_bytes = None;
     merged_next.flags &= !flags::MERGED;
@@ -480,19 +506,40 @@ pub fn unmerge_entity(
     // 5a. Return every claim the merge's re-resolution moved, while the
     //     claims still sit in the survivor's cells.
     for cell in audit.resettled_cells.iter().rev() {
-        crate::statement::cell_resettle_revert(wtxn, scope, survivor, cell)?;
+        crate::statement::cell_resettle_revert(wtxn, scope, current_survivor, cell)?;
     }
 
     // 5b. Re-point every re-routed statement / relation back to the merged
     //     entity (exact reversal driven by the audit's recorded diff).
-    reverse_statement_reroutes(wtxn, scope, &audit.rerouted_statements, merged, survivor)?;
-    reverse_relation_reroutes(wtxn, &audit.rerouted_relations)?;
-    reverse_contest_reroutes(wtxn, scope, &audit.rerouted_contests, merged, survivor)?;
+    let moved_predicates = reverse_statement_reroutes(
+        wtxn,
+        scope,
+        &audit.rerouted_statements,
+        merged,
+        current_survivor,
+    )?;
+    let chain_roots =
+        unmerged_cell_chains(wtxn, scope, merged, current_survivor, &moved_predicates)?;
+    for root in chain_roots {
+        split_unmerged_statement_chain(wtxn, scope, root, merged, now_unix_nanos)?;
+    }
+    let released =
+        reverse_relation_reroutes(wtxn, &audit.rerouted_relations, merged, current_survivor)?;
+    release_ancestor_relation_claims(wtxn, ancestor_audits, &released)?;
+    for settlement in audit.settled_relations.iter().rev() {
+        relation_settlement_restore(wtxn, scope, settlement)?;
+    }
+    reverse_contest_reroutes(
+        wtxn,
+        scope,
+        &audit.rerouted_contests,
+        merged,
+        current_survivor,
+    )?;
 
-    // 6. Write both rows back.
+    // Restore the merged entity row.
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.put_graph_row(wtxn, &survivor_next.entity_id_bytes, &survivor_next)?;
         t.put_graph_row(wtxn, &merged_next.entity_id_bytes, &merged_next)?;
     }
     {
@@ -512,6 +559,12 @@ pub fn unmerge_entity(
         let mut t = wtxn.open_table(MERGE_LOG_TABLE)?;
         t.insert(&audit_key, &audit)?;
     }
+
+    wtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE)?.remove(&(
+        scope.namespace_id,
+        scope.space_id_bytes,
+        merged.to_bytes(),
+    ))?;
 
     Ok(survivor)
 }
@@ -862,7 +915,7 @@ fn require_fan_in_bound(
 fn adjust_merged_memory_entity_counts(
     wtxn: &WriteTransaction,
     scope: RowScope,
-    mut survivor: EntityId,
+    survivor: EntityId,
     merged: EntityId,
     delta: i64,
 ) -> Result<(), EntityMergeOpError> {
@@ -870,20 +923,8 @@ fn adjust_merged_memory_entity_counts(
     let Some(identity) = mention_records_identity(wtxn, scope).map_err(EntityOpError::from)? else {
         return Ok(());
     };
-    // The direct survivor may itself have been merged before this unmerge.
-    let direct_survivor = survivor;
-    let mut hops = 0;
-    let survivor_is_person = loop {
-        let row = load_entity(wtxn, survivor)?;
-        let Some(next) = row.merged_into() else {
-            break row.is_person();
-        };
-        if hops == MERGE_REDIRECT_MAX_HOPS {
-            return Err(EntityOpError::MergeRedirectCycle(direct_survivor).into());
-        }
-        survivor = next;
-        hops += 1;
-    };
+    let (survivor, survivor_row) = resolve_merge_endpoint(wtxn, survivor)?;
+    let survivor_is_person = survivor_row.is_person();
     let merged_is_person = load_entity(wtxn, merged)?.is_person();
     let survivor_tree = entity_merged_from_inside_wtxn(wtxn, scope, survivor)?;
     let merged_tree = entity_merged_from_inside_wtxn(wtxn, scope, merged)?;
@@ -975,9 +1016,10 @@ fn reverse_statement_reroutes(
     records: &[StatementReroute],
     merged: EntityId,
     survivor: EntityId,
-) -> Result<(), EntityMergeOpError> {
+) -> Result<BTreeSet<u32>, EntityMergeOpError> {
+    let mut moved_predicates = BTreeSet::new();
     if records.is_empty() {
-        return Ok(());
+        return Ok(moved_predicates);
     }
     let ns = scope.namespace_id;
     let ag = scope.space_id_bytes;
@@ -994,13 +1036,20 @@ fn reverse_statement_reroutes(
             continue;
         };
 
-        if r.object_changed != 0 {
-            byo.remove(&object_index_key_of(&m, survivor_b))?;
+        let current_object_key = object_index_key_of(&m, survivor_b);
+        let move_object = r.object_changed != 0 && byo.get(&current_object_key)?.is_some();
+        let move_subject = r.subject_changed != 0 && m.subject_entity_bytes == survivor_b;
+        if !move_object && !move_subject {
+            continue;
+        }
+
+        if move_object {
+            byo.remove(&current_object_key)?;
             byo.insert(&object_index_key_of(&m, merged_b), &m.statement_id_bytes)?;
             m.object_blob = encode_object(&StatementObject::Entity(merged));
         }
 
-        if r.subject_changed != 0 {
+        if move_subject {
             bys.remove(&(
                 ns,
                 ag,
@@ -1039,19 +1088,155 @@ fn reverse_statement_reroutes(
                 &m.statement_id_bytes,
             )?;
 
-            if r.new_version != r.old_version {
-                cht.remove(&(ns, ag, r.chain_root_bytes, r.new_version))?;
+            if m.version != r.old_version {
+                cht.remove(&(ns, ag, m.chain_root_bytes, m.version))?;
                 cht.insert(
-                    &(ns, ag, r.chain_root_bytes, r.old_version),
+                    &(ns, ag, m.chain_root_bytes, r.old_version),
                     &m.statement_id_bytes,
                 )?;
             }
 
+            moved_predicates.insert(m.predicate_id);
             m.subject_entity_bytes = merged_b;
             m.version = r.old_version;
         }
 
         st.put_graph_row(&m.statement_id_bytes, &m)?;
+    }
+    Ok(moved_predicates)
+}
+
+/// Include both cells' histories so a supersession link between separate
+/// chains is removed from the survivor even when its claim never moved.
+fn unmerged_cell_chains(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    merged: EntityId,
+    survivor: EntityId,
+    predicates: &BTreeSet<u32>,
+) -> Result<BTreeSet<[u8; 16]>, EntityMergeOpError> {
+    let mut roots = BTreeSet::new();
+    if predicates.is_empty() {
+        return Ok(roots);
+    }
+    let cells = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+    let statements = wtxn.open_statement_rows()?;
+    for predicate in predicates {
+        for subject in [merged, survivor] {
+            let (lo, hi) = cell_index_bounds(scope, subject.to_bytes(), *predicate);
+            for entry in cells.range(lo..=hi)? {
+                let (_, id) = entry?;
+                let id = id.value();
+                let row = statements
+                    .get(&id)?
+                    .map(|guard| guard.value())
+                    .ok_or(crate::statement::StatementOpError::NotFound(id.into()))?;
+                roots.insert(row.chain_root_bytes);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Split a history into subject-local chains and reopen the returned claim
+/// when its superseder belongs to the other subject.
+fn split_unmerged_statement_chain(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    root: [u8; 16],
+    restored: EntityId,
+    now_unix_nanos: u64,
+) -> Result<(), EntityMergeOpError> {
+    use crate::statement::{resolve::currency_byte, StatementOpError};
+
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let mut chain = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+    let mut statements = wtxn.open_statement_rows_mut()?;
+    let mut rows = Vec::new();
+    for entry in chain.range((ns, space, root, 0)..=(ns, space, root, u32::MAX))? {
+        let (_, id) = entry?;
+        let id = id.value();
+        let row = statements
+            .get(id)?
+            .map(|guard| guard.value())
+            .ok_or(StatementOpError::NotFound(id.into()))?;
+        rows.push(row);
+    }
+
+    let mut segment_root = root;
+    let mut first_version = None;
+    let mut prior_subject = None;
+    for mut row in rows {
+        let subject = (row.subject_kind, row.subject_entity_bytes);
+        let prior_links = (row.supersedes_bytes, row.superseded_by_bytes);
+        if prior_subject.is_some_and(|prior| prior != subject) {
+            segment_root = row.statement_id_bytes;
+            first_version = Some(row.version);
+        }
+        prior_subject = Some(subject);
+
+        if let Some(id) = row.supersedes_bytes {
+            if let Some(prior) = statements.get(id)?.map(|guard| guard.value()) {
+                if subject != (prior.subject_kind, prior.subject_entity_bytes) {
+                    row.supersedes_bytes = None;
+                }
+            }
+        }
+        if let Some(id) = row.superseded_by_bytes {
+            if let Some(next) = statements.get(id)?.map(|guard| guard.value()) {
+                if subject != (next.subject_kind, next.subject_entity_bytes) {
+                    row.superseded_by_bytes = None;
+                    if row.subject_entity_bytes == restored.to_bytes()
+                        && row.tombstoned == 0
+                        && row.currency == currency_byte::SUPERSEDED
+                    {
+                        row.currency = currency_byte::CURRENT;
+                        row.is_current = 1;
+                        row.state_since_unix_nanos = now_unix_nanos;
+                        row.record_invalidated_at_unix_nanos = None;
+                        if row.valid_to_unix_nanos
+                            == Some(
+                                next.valid_from_unix_nanos
+                                    .unwrap_or(next.extracted_at_unix_nanos),
+                            )
+                        {
+                            row.valid_to_unix_nanos = None;
+                        }
+                        crate::statement::flip_by_subject_to_current(
+                            wtxn,
+                            scope,
+                            row.subject_entity_bytes,
+                            row.kind,
+                            row.predicate_id,
+                            &row.statement_id_bytes,
+                        )?;
+                        crate::statement::add_to_predicate_index(
+                            wtxn,
+                            scope,
+                            row.predicate_id,
+                            row.kind,
+                            row.confidence,
+                            &row.statement_id_bytes,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if let Some(first_version) = first_version {
+            chain.remove(&(ns, space, root, row.version))?;
+            row.chain_root_bytes = segment_root;
+            row.version = row.version - first_version + 1;
+            chain.insert(
+                &(ns, space, segment_root, row.version),
+                &row.statement_id_bytes,
+            )?;
+        }
+        if first_version.is_some() || prior_links != (row.supersedes_bytes, row.superseded_by_bytes)
+        {
+            statements.put_graph_row(&row.statement_id_bytes, &row)?;
+        }
     }
     Ok(())
 }
@@ -1170,52 +1355,132 @@ fn reroute_relations(
             );
         }
 
-        records.push(RelationReroute {
-            relation_id_bytes: rel_id.to_bytes(),
-            old_from_bytes: old_from,
-            old_to_bytes: old_to,
-            new_from_bytes: new_from,
-            new_to_bytes: new_to,
-            from_changed: u8::from(from_changed),
-            to_changed: u8::from(to_changed),
-        });
+        records.push(RelationReroute::new(
+            rel_id.to_bytes(),
+            (old_from, old_to),
+            (new_from, new_to),
+            (from_changed, to_changed),
+            m.is_symmetric(),
+        ));
     }
     Ok(records)
 }
 
-/// Reverse [`reroute_relations`]: unlink the survivor-side edge rows and
-/// relink the original merged-side ones, then restore the sidecar
-/// endpoints.
+/// Restore the endpoints owned by this audit that still sit on the survivor.
 fn reverse_relation_reroutes(
     wtxn: &WriteTransaction,
     records: &[RelationReroute],
-) -> Result<(), EntityMergeOpError> {
+    merged: EntityId,
+    current_survivor: EntityId,
+) -> Result<BTreeMap<[u8; 16], u8>, EntityMergeOpError> {
+    let mut released = BTreeMap::new();
     if records.is_empty() {
-        return Ok(());
+        return Ok(released);
     }
     let mut edges = wtxn.open_table(EDGES_TABLE)?;
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for r in records {
-        let Some(mut m) = sidecar.get(&r.relation_id_bytes)?.map(|g| g.value()) else {
+    let merged = merged.to_bytes();
+    let survivor = current_survivor.to_bytes();
+    for record in records {
+        let relation_id = record.relation_id_bytes;
+        let Some(mut m) = sidecar.get(&relation_id)?.map(|g| g.value()) else {
             continue;
         };
-        let rel_id = RelationId::from(r.relation_id_bytes);
-        // Current endpoints are the post-merge ones; relink to the
-        // recorded originals.
+        let mut from = m.from_bytes;
+        let mut to = m.to_bytes;
+        if m.is_symmetric() {
+            let claims = record.symmetric_claims();
+            let mut remaining = claims;
+            for endpoint in [&mut from, &mut to] {
+                if *endpoint == survivor && remaining > 0 {
+                    *endpoint = merged;
+                    remaining -= 1;
+                }
+            }
+            if remaining < claims {
+                released.insert(relation_id, claims - remaining);
+            }
+            let (first, second) = canonical_pair(EntityId::from(from), EntityId::from(to));
+            (from, to) = (first.to_bytes(), second.to_bytes());
+        } else {
+            if record.from_changed != 0 && from == survivor {
+                from = merged;
+            }
+            if record.to_changed != 0 && to == survivor {
+                to = merged;
+            }
+        }
+        if (from, to) == (m.from_bytes, m.to_bytes) {
+            continue;
+        }
         rewrite_relation_edges(
             &mut edges,
             &mut reverse,
             &m,
-            rel_id,
-            r.new_from_bytes,
-            r.new_to_bytes,
-            r.old_from_bytes,
-            r.old_to_bytes,
+            RelationId::from(relation_id),
+            m.from_bytes,
+            m.to_bytes,
+            from,
+            to,
         )?;
-        m.from_bytes = r.old_from_bytes;
-        m.to_bytes = r.old_to_bytes;
-        sidecar.put_graph_row(wtxn, &r.relation_id_bytes, &m)?;
+        m.from_bytes = from;
+        m.to_bytes = to;
+        sidecar.put_graph_row(wtxn, &relation_id, &m)?;
+    }
+    Ok(released)
+}
+
+/// Read the indexed audits on the live path to the root before changing rows.
+fn load_ancestor_audits(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    mut ancestor: EntityId,
+    root: EntityId,
+) -> Result<Vec<(MergeLogKey, MergeRecord)>, EntityMergeOpError> {
+    let mut audits = Vec::new();
+    if ancestor == root {
+        return Ok(audits);
+    }
+    let log = wtxn.open_table(MERGE_LOG_TABLE)?;
+    for _ in 0..MERGE_REDIRECT_MAX_HOPS {
+        let key = find_active_audit(wtxn, scope, ancestor)?;
+        let audit = log
+            .get(&key)?
+            .map(|row| row.value())
+            .ok_or(EntityMergeOpError::AuditMissing(ancestor))?;
+        ancestor = audit.survivor();
+        audits.push((key, audit));
+        if ancestor == root {
+            return Ok(audits);
+        }
+    }
+    Err(EntityOpError::MergeRedirectCycle(ancestor).into())
+}
+
+/// Drop restored endpoints from each merge on the live path to the root.
+fn release_ancestor_relation_claims(
+    wtxn: &WriteTransaction,
+    audits: Vec<(MergeLogKey, MergeRecord)>,
+    released: &BTreeMap<[u8; 16], u8>,
+) -> Result<(), EntityMergeOpError> {
+    if released.is_empty() || audits.is_empty() {
+        return Ok(());
+    }
+    let mut log = wtxn.open_table(MERGE_LOG_TABLE)?;
+    for (key, mut audit) in audits {
+        let mut changed = false;
+        for record in &mut audit.rerouted_relations {
+            if let Some(&count) = released.get(&record.relation_id_bytes) {
+                if record.symmetric_claims() > 0 {
+                    record.release_symmetric_claims(count);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            log.insert(&key, &audit)?;
+        }
     }
     Ok(())
 }
@@ -1250,16 +1515,17 @@ fn rewrite_relation_edges(
     .encode();
     let data = edges.get(existing_key.as_slice())?.map(|g| g.value());
 
+    // Forgotten relations have no direction postings until their evidence is restored.
+    let Some(data) = data else {
+        return Ok(());
+    };
+
     let symmetric = m.is_symmetric();
     edge::unlink(edges, reverse, old_from_n, kind, old_to_n, disamb)?;
     if symmetric && old_from != old_to {
         edge::unlink(edges, reverse, old_to_n, kind, old_from_n, disamb)?;
     }
 
-    // Forgotten relations have no direction postings until their evidence is restored.
-    let Some(data) = data else {
-        return Ok(());
-    };
     let new_from_n = NodeRef::Entity(EntityId::from(new_from));
     let new_to_n = NodeRef::Entity(EntityId::from(new_to));
     edge::link(edges, reverse, new_from_n, kind, new_to_n, disamb, &data)?;
@@ -1325,34 +1591,42 @@ fn load_entity(
     row.ok_or(EntityMergeOpError::EntityNotFound(id))
 }
 
-/// Scan the merge log for the active (`unmerged_at == 0`,
-/// `finalized == 0`) audit row whose `merged_bytes` matches. The
-/// substrate's single-writer-per-shard discipline guarantees only one
-/// active audit can exist per merged entity at a time (a second merge
-/// would fail the `merged.merged_into.is_none()` pre-condition).
-fn find_active_audit(
+/// Resolve a redirect chain to its current survivor.
+fn resolve_merge_endpoint(
     wtxn: &WriteTransaction,
-    scope: crate::tables::scope::RowScope,
-    merged: EntityId,
-) -> Result<(u32, [u8; 16], u64, [u8; 16]), EntityMergeOpError> {
-    let merged_bytes = merged.to_bytes();
-    let t = wtxn.open_table(MERGE_LOG_TABLE)?;
-    for entry in t.range(
-        (scope.namespace_id, scope.space_id_bytes, 0u64, [0u8; 16])
-            ..=(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                u64::MAX,
-                [0xFFu8; 16],
-            ),
-    )? {
-        let (k, v) = entry?;
-        let row = v.value();
-        if row.merged_bytes == merged_bytes && !row.is_unmerged() && !row.is_finalized() {
-            return Ok(k.value());
+    start: EntityId,
+) -> Result<(EntityId, EntityMetadata), EntityMergeOpError> {
+    let mut entity = start;
+    for hops in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let row = load_entity(wtxn, entity)?;
+        match row.merged_into() {
+            Some(next) if hops < MERGE_REDIRECT_MAX_HOPS => {
+                entity = next;
+            }
+            Some(_) => break,
+            None => return Ok((entity, row)),
         }
     }
-    Err(EntityMergeOpError::AuditMissing(merged))
+    Err(EntityOpError::MergeRedirectCycle(start).into())
+}
+
+/// Locate the audit for the merged entity's live redirect.
+fn find_active_audit(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    merged: EntityId,
+) -> Result<MergeLogKey, EntityMergeOpError> {
+    let index = wtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE)?;
+    let (timestamp, merge_id) = index
+        .get(&(scope.namespace_id, scope.space_id_bytes, merged.to_bytes()))?
+        .map(|entry| entry.value())
+        .ok_or(EntityMergeOpError::AuditMissing(merged))?;
+    Ok((
+        scope.namespace_id,
+        scope.space_id_bytes,
+        timestamp,
+        merge_id,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1659,7 @@ mod tests {
         RelationId, RelationTypeId, Statement, StatementId, StatementKind, StatementObject,
         SubjectRef,
     };
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -1859,18 +2134,220 @@ mod tests {
             NOW,
             symmetric,
         );
+        put_relation(db, &r)
+    }
+
+    fn put_relation(db: &MetadataDb, relation: &Relation) -> RelationId {
         let wtxn = db.write_txn().unwrap();
         let id = relation_create(
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
             brain_core::SessionId::NONE,
-            &r,
+            relation,
             NOW,
         )
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    fn assert_relation_layout(
+        db: &MetadataDb,
+        id: RelationId,
+        endpoints: (EntityId, EntityId),
+        postings: &[(EntityId, EntityId)],
+    ) {
+        let txn = db.read_txn().unwrap();
+        let row = relation_get(&txn, id).unwrap().unwrap();
+        assert_eq!((row.from_entity, row.to_entity), endpoints);
+        for (table, reverse) in [(EDGES_TABLE, false), (EDGES_REVERSE_TABLE, true)] {
+            let table = txn.open_table(table).unwrap();
+            let actual: BTreeSet<_> = table
+                .iter()
+                .unwrap()
+                .map(|entry| EdgeKey::decode(entry.unwrap().0.value()).unwrap())
+                .filter(|key| key.disambiguator == id.to_bytes())
+                .map(|key| {
+                    if reverse {
+                        (key.to, key.from)
+                    } else {
+                        (key.from, key.to)
+                    }
+                })
+                .collect();
+            let expected = postings
+                .iter()
+                .map(|&(from, to)| (NodeRef::Entity(from), NodeRef::Entity(to)))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn unmerge_restores_forgotten_relation_endpoints_before_evidence_reverts() {
+        use crate::cascade::{cascade_forget_to_relations, cascade_revert_forget, UndoWriteCtx};
+
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let [a, b, x] = ["A", "B", "X"].map(|name| {
+            let entity = person(name);
+            put(&mut db, &entity);
+            entity.id
+        });
+        let memory = MemoryId::from_raw(4242);
+        let kind = intern_rel_type(&db, "knows", false);
+        let relation = Relation::new_root(
+            RelationId::new(),
+            kind,
+            a,
+            x,
+            0.9,
+            vec![memory],
+            ExtractorId::from(0),
+            NOW,
+            false,
+        );
+        let id = put_relation(&db, &relation);
+        assert_relation_layout(&db, id, (a, x), &[(a, x)]);
+
+        let txn = db.statement_write_txn().unwrap();
+        cascade_forget_to_relations(
+            &txn,
+            test_scope(),
+            memory,
+            NOW + 1,
+            Some(UndoWriteCtx {
+                grace_expiry_unix_nanos: LATER + 1_000,
+            }),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        do_merge(&db, b, a);
+        assert_relation_layout(&db, id, (b, x), &[]);
+        unmerge(&db, a);
+        assert_relation_layout(&db, id, (a, x), &[]);
+
+        let txn = db.statement_write_txn().unwrap();
+        cascade_revert_forget(&txn, test_scope(), memory, LATER + 2, 256).unwrap();
+        txn.commit().unwrap();
+        assert_relation_layout(&db, id, (a, x), &[(a, x)]);
+    }
+
+    #[test]
+    fn unmerge_restores_relation_endpoints_in_both_same_instant_audit_orders() {
+        let mut audit_orders = BTreeSet::new();
+        for round in 0..16 {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let [a, b, c, x] = [(1, "A"), (2, "B"), (3, "C"), (4, "X")].map(|(offset, name)| {
+                let mut entity = person(name);
+                entity.id = EntityId::from([round * 4 + offset; 16]);
+                put(&mut db, &entity);
+                entity.id
+            });
+            let directed = intern_rel_type(&db, "knows", false);
+            let symmetric = intern_rel_type(&db, "partners", true);
+            let ax = make_relation(&db, directed, a, x, false);
+            let ab = make_relation(&db, symmetric, a, b, true);
+
+            let inner = do_merge(&db, b, a);
+            let outer = do_merge(&db, c, b);
+            audit_orders.insert(inner.merge_id.to_bytes().cmp(&outer.merge_id.to_bytes()));
+            assert_relation_layout(&db, ab, (c, c), &[(c, c)]);
+
+            unmerge(&db, a);
+            assert_relation_layout(&db, ax, (a, x), &[(a, x)]);
+            assert_relation_layout(&db, ab, canonical_pair(a, c), &[(a, c), (c, a)]);
+
+            unmerge(&db, b);
+            assert_relation_layout(&db, ax, (a, x), &[(a, x)]);
+            assert_relation_layout(&db, ab, canonical_pair(a, b), &[(a, b), (b, a)]);
+        }
+        assert_eq!(
+            audit_orders,
+            [std::cmp::Ordering::Less, std::cmp::Ordering::Greater].into()
+        );
+    }
+
+    fn active_merged_entities(db: &MetadataDb) -> BTreeSet<[u8; 16]> {
+        let scope = test_scope();
+        let rtxn = db.read_txn().unwrap();
+        let index = rtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE).unwrap();
+        index
+            .range(
+                (scope.namespace_id, scope.space_id_bytes, [0u8; 16])
+                    ..=(scope.namespace_id, scope.space_id_bytes, [0xFFu8; 16]),
+            )
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value().2)
+            .collect()
+    }
+
+    #[test]
+    fn unmerge_preserves_the_roots_symmetric_endpoint_in_both_orders() {
+        for inner_first in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let [a, b, c] = ["A", "B", "C"].map(|name| {
+                let entity = person(name);
+                put(&mut db, &entity);
+                entity.id
+            });
+            let symmetric = intern_rel_type(&db, "partners", true);
+            let ac = make_relation(&db, symmetric, a, c, true);
+
+            do_merge(&db, b, a);
+            do_merge(&db, c, b);
+            assert_relation_layout(&db, ac, (c, c), &[(c, c)]);
+            assert_eq!(
+                active_merged_entities(&db),
+                [a.to_bytes(), b.to_bytes()].into()
+            );
+
+            let [first, second] = if inner_first { [a, b] } else { [b, a] };
+            unmerge(&db, first);
+            assert_relation_layout(&db, ac, canonical_pair(first, c), &[(first, c), (c, first)]);
+            unmerge(&db, second);
+            assert_relation_layout(&db, ac, canonical_pair(a, c), &[(a, c), (c, a)]);
+            assert!(active_merged_entities(&db).is_empty());
+        }
+    }
+
+    #[test]
+    fn unmerging_a_three_merge_chain_in_any_order_keeps_the_roots_symmetric_endpoint() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let [a, b, c, d] = ["A", "B", "C", "D"].map(|name| {
+                let entity = person(name);
+                put(&mut db, &entity);
+                entity.id
+            });
+            let symmetric = intern_rel_type(&db, "partners", true);
+            let ad = make_relation(&db, symmetric, a, d, true);
+
+            do_merge(&db, b, a);
+            do_merge(&db, c, b);
+            do_merge(&db, d, c);
+            assert_relation_layout(&db, ad, (d, d), &[(d, d)]);
+
+            let merged = [a, b, c];
+            for index in order {
+                unmerge(&db, merged[index]);
+            }
+
+            assert_relation_layout(&db, ad, canonical_pair(a, d), &[(a, d), (d, a)]);
+            assert!(active_merged_entities(&db).is_empty(), "order {order:?}");
+        }
     }
 
     fn tag_class(db: &MetadataDb, entity: EntityId, class: u32) {
@@ -2407,6 +2884,79 @@ mod tests {
                 .id,
             c.id
         );
+    }
+
+    #[test]
+    fn unmerge_restores_settled_relation_to_its_original_slot() {
+        use crate::relation::ops::relation_settle_in_place;
+
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("Survivor");
+        let merged = person("Merged");
+        let survivor_target = person("Survivor Employer");
+        let merged_target = person("Merged Employer");
+        for entity in [&survivor, &merged, &survivor_target, &merged_target] {
+            put(&mut db, entity);
+        }
+        let relation_type = {
+            let txn = db.write_txn().unwrap();
+            let id = relation_type_intern(
+                &txn,
+                crate::tables::scope::DeclScope::base("test"),
+                "works_at",
+                None,
+                None,
+                Cardinality::ManyToOne,
+                false,
+                1,
+                "",
+                NOW,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            id
+        };
+        let holder = make_relation(&db, relation_type, survivor.id, survivor_target.id, false);
+        let loser = make_relation(&db, relation_type, merged.id, merged_target.id, false);
+        let scope = test_scope();
+        do_merge(&db, survivor.id, merged.id);
+
+        {
+            let txn = db.write_txn().unwrap();
+            let key = find_active_audit(&txn, scope, merged.id).unwrap();
+            let settlement =
+                relation_settle_in_place(&txn, scope, loser, holder, Some(LATER)).unwrap();
+            {
+                let mut log = txn.open_table(MERGE_LOG_TABLE).unwrap();
+                let mut audit = log.get(&key).unwrap().unwrap().value();
+                audit.settled_relations.push(settlement);
+                log.insert(&key, &audit).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        {
+            let txn = db.statement_write_txn().unwrap();
+            unmerge_entity(&txn, merged.id, MergeActor::System, LATER + 1).unwrap();
+            txn.commit().unwrap();
+        }
+
+        let txn = db.read_txn().unwrap();
+        let restored = relation_get(&txn, loser).unwrap().unwrap();
+        assert!(restored.is_current(LATER + 1));
+        assert_eq!(restored.from_entity, merged.id);
+        assert_eq!(restored.superseded_by, None);
+        assert_eq!(restored.valid_to_unix_nanos, None);
+        let filter = RelationListFilter {
+            relation_type: Some(relation_type),
+            current_only: true,
+            limit: 0,
+        };
+        for (entity, expected) in [(merged.id, loser), (survivor.id, holder)] {
+            let current = relation_list_from(&txn, scope, entity, &filter).unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].id, expected);
+        }
     }
 
     #[test]

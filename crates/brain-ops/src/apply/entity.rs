@@ -23,6 +23,7 @@ use brain_metadata::entity::ops::{
 };
 use brain_metadata::entity::review::{proposal_get_inside_wtxn, update_proposal_status};
 use brain_metadata::entity::trigram::TrigramOpError;
+use brain_metadata::relation::ops::RelationOpError;
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use brain_metadata::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionPayload, MentionStorageError,
@@ -116,13 +117,13 @@ fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
         | E::BoundExceeded(_) => {
             ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!("{ctx}: {e}")))
         }
-        E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {
-            ApplyError::storage(ctx, &error)
-        }
-        E::Table(error) | E::TrigramOp(TrigramOpError::Table(error)) => {
-            ApplyError::storage(ctx, &error)
-        }
-        E::EdgeOp(_) | E::EdgeKey(_) | E::StatementOp(_) => {
+        E::Storage(error)
+        | E::TrigramOp(TrigramOpError::Storage(error))
+        | E::RelationOp(RelationOpError::Storage(error)) => ApplyError::storage(ctx, &error),
+        E::Table(error)
+        | E::TrigramOp(TrigramOpError::Table(error))
+        | E::RelationOp(RelationOpError::Table(error)) => ApplyError::storage(ctx, &error),
+        E::EdgeOp(_) | E::EdgeKey(_) | E::StatementOp(_) | E::RelationOp(_) => {
             ApplyError::Metadata(format!("{ctx}: {e}"))
         }
     }

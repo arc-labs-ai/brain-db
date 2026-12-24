@@ -86,7 +86,9 @@ use crate::tables::memory::{
 };
 use crate::tables::memory_payload::remove_artifacts;
 use crate::tables::memory_source::purge_memory_source;
-use crate::tables::merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
+use crate::tables::merge::{
+    ACTIVE_MERGE_BY_ENTITY_TABLE, ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE,
+};
 use crate::tables::merge_review_queue::{
     proposal_status, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
 };
@@ -1173,7 +1175,7 @@ fn purge_scoped_indexes(
 /// inside the space, so none of it outlives the space.
 /// Remove the space's audit and review trail: the resolver's record of the
 /// surface forms it was asked to resolve, the entity-merge history with its
-/// overflow chunks, and the merge proposals parked for review.
+/// overflow chunks and active-merge index, and the merge proposals parked for review.
 ///
 /// Every row here names rows inside the space — a surface form, a merged
 /// entity, a proposal's pair — so none of it outlives the space. The
@@ -1195,6 +1197,12 @@ fn purge_audit_trail(
         MERGE_LOG_TABLE,
         (namespace_id, space_id, 0u64, [0u8; 16]),
         (namespace_id, space_id, u64::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ACTIVE_MERGE_BY_ENTITY_TABLE,
+        (namespace_id, space_id, [0u8; 16]),
+        (namespace_id, space_id, [0xFFu8; 16])
     );
     purge_range!(
         wtxn,
@@ -2370,6 +2378,13 @@ mod tests {
             .expect("merge log")
             .insert(&(namespace_id, space, T0, merge_id.to_bytes()), &merge)
             .expect("merge row");
+        wtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE)
+            .expect("active merge index")
+            .insert(
+                &(namespace_id, space, entities[1]),
+                &(T0, merge_id.to_bytes()),
+            )
+            .expect("active merge row");
         wtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW)
             .expect("merge overflow")
             .insert(
@@ -3365,6 +3380,7 @@ mod tests {
             ),
             count!("entity_resolution_audit", ENTITY_RESOLUTION_AUDIT_TABLE),
             count!("merge_log", MERGE_LOG_TABLE),
+            count!("active_merge_by_entity", ACTIVE_MERGE_BY_ENTITY_TABLE),
             count!("entity_merge_audit_overflow", ENTITY_MERGE_AUDIT_OVERFLOW),
             count!("merge_review_queue", MERGE_REVIEW_QUEUE_TABLE),
             count!("merge_review_by_status", MERGE_REVIEW_BY_STATUS_TABLE),
@@ -3878,7 +3894,7 @@ mod tests {
 
     /// The merge log carries the aliases and operator reason a merge folded
     /// in, and names the entities it merged. An erase leaves neither the
-    /// record, its overflow chunks, nor the survivor's merged-from rows.
+    /// record, its active index entry, its overflow chunks, nor its merged-from rows.
     #[test]
     fn an_erased_space_leaves_no_merge_history() {
         let (_dir, db) = open_db();
@@ -3905,6 +3921,26 @@ mod tests {
                 "the erased space's own string survived in a merge record"
             );
         }
+        let active = rtxn.open_table(ACTIVE_MERGE_BY_ENTITY_TABLE).unwrap();
+        assert_eq!(
+            active
+                .get(&(sibling.namespace_id, sibling.space, sibling.entities[1]))
+                .unwrap()
+                .map(|entry| entry.value()),
+            Some((T0, sibling.merge_id)),
+            "a surviving space keeps its active merge entry"
+        );
+        assert!(
+            active
+                .range(
+                    (doomed.namespace_id, doomed.space, [0u8; 16])
+                        ..=(doomed.namespace_id, doomed.space, [0xFFu8; 16]),
+                )
+                .unwrap()
+                .next()
+                .is_none(),
+            "an active merge entry of the erased space survived"
+        );
         let merged_from = rtxn.open_table(ENTITY_MERGED_FROM_TABLE).unwrap();
         assert!(
             merged_from

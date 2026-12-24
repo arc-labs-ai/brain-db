@@ -1084,6 +1084,7 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
         | EntityMergeOpError::EdgeOp(_)
         | EntityMergeOpError::EdgeKey(_)
         | EntityMergeOpError::EntityOp(_)
+        | EntityMergeOpError::RelationOp(_)
         | EntityMergeOpError::StatementOp(_) => false,
     }
 }
