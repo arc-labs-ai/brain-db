@@ -1753,7 +1753,7 @@ mod evidence {
         let wtxn = db.statement_write_txn().unwrap();
         let out = cascade_revert_forget(&wtxn, scope(), memory, at, 256).unwrap();
         wtxn.commit().unwrap();
-        u64::from(out.statements_reverted)
+        out.statements_reverted
     }
 
     #[test]
