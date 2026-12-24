@@ -1710,8 +1710,8 @@ pub struct SlotBinding {
     stop: Option<SlotStop>,
 }
 
-/// How long a planned recall took to plan: the space statistics read from the snapshot
-/// and the total time through lowering.
+/// How long a planned recall took to plan: the in-memory space statistics read
+/// and the total through lowering. Planning finishes before the recall's snapshot opens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecallPlanning {
     statistics: Duration,
@@ -2805,13 +2805,16 @@ fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
 }
 
 impl ResidentSpaceRead {
-    /// Lower and execute on the same records snapshot and authorized overlay.
+    /// Plans from the space's published planning statistics before the snapshot opens,
+    /// then binds and executes on one snapshot and authorized overlay. A recall on a
+    /// space with an absent term summary marks it wanted for the shard's build job.
+    /// The lexical leaf plans from the row bound until the summary is ready.
     pub fn plan_and_execute_recall<K, E>(
         &self,
         deadline: QueryDeadline,
         mut inputs: ExactRecallInputs<'_>,
         accepts: impl Fn(&MemoryMetadata) -> bool,
-        mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         capture_trace: bool,
         (plan, map_error): (
             impl FnOnce(SpaceStats) -> Result<PlannedRecall, E>,
@@ -2832,36 +2835,29 @@ impl ResidentSpaceRead {
                 .check_generation(self.identity())
                 .map_err(&map_error)?;
         }
+        let planning_started = Instant::now();
+        let vector_access = inputs
+            .memory_access
+            .as_ref()
+            .map(|access| access.stats(&deadline));
+        let stats = self
+            .planning_stats(inputs.cue)
+            .map_err(QueryExecutionError::from)
+            .map_err(&map_error)?;
+        let stats = match vector_access {
+            Some(access) => stats.with_vector_access(access),
+            None => stats,
+        };
+        let statistics = planning_started.elapsed();
+        let planned = plan(stats)?;
+        let planning = RecallPlanning {
+            statistics,
+            total: planning_started.elapsed(),
+        };
         context
             .with_snapshot(|snapshot| {
                 let check = inputs.candidate_check(snapshot.txn);
                 let accepts = |row: &MemoryMetadata| accepts(row) && check.accepts(row);
-                let planning_started = Instant::now();
-                let vector_access = inputs
-                    .memory_access
-                    .as_ref()
-                    .map(|access| access.stats(&deadline));
-                let stats = snapshot.recall_stats(
-                    |txn| {
-                        super::postings::cue_document_frequency(
-                            txn,
-                            inputs.cue,
-                            &mut keys,
-                            resident.records.namespace.raw(),
-                            self.identity().space(),
-                        )
-                    },
-                    vector_access,
-                )?;
-                let statistics = planning_started.elapsed();
-                let planned = match plan(stats) {
-                    Ok(planned) => planned,
-                    Err(error) => return Ok(Err(error)),
-                };
-                let planning = RecallPlanning {
-                    statistics,
-                    total: planning_started.elapsed(),
-                };
                 let admitted =
                     resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
                 let (work, binding) = match planned.ranked_plan() {
@@ -2910,9 +2906,9 @@ impl ResidentSpaceRead {
                     );
                 }
                 check.check()?;
-                Ok(Ok(output))
+                Ok(output)
             })
-            .map_err(map_error)?
+            .map_err(map_error)
     }
 }
 

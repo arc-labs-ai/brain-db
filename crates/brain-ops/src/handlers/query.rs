@@ -17,16 +17,14 @@ pub const MAX_EXPLICIT_RETRIEVERS: usize = 3;
 pub const MAX_SESSION_FILTER: usize = 1024;
 
 /// Lower the exact passage plan for the admitted generation against the
-/// statistics RECALL plans with, the cue's term document frequency included. The
-/// plan carries row estimates and its cost, and a plan RECALL would refuse is
-/// refused with the same error. `keys(None)` opens the space key. With `memory` the
-/// memory-vector lane shows the access path RECALL would choose now.
-pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
+/// published statistics RECALL plans with. The plan carries row and cost estimates
+/// and returns the same planning errors as RECALL. With `memory`, the memory-vector
+/// lane shows the access path RECALL would choose now.
+pub fn handle_query_explain(
     req: QueryExplainRequest,
     resident: &brain_planner::executor::ResidentSpaceRead,
     memory: Option<crate::handlers::recall::MemoryVectorAccess<'_>>,
     deadline: std::time::Instant,
-    keys: impl FnOnce(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
 ) -> Result<QueryExplainResponse, OpError> {
     let query = req.query;
     if let RetrieverSelectionWire::Explicit(lanes) = &query.retrievers {
@@ -84,7 +82,7 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         resident.identity(),
         deadline,
         |cue| {
-            let stats = crate::handlers::recall::resident_recall_stats(resident, cue, keys)?;
+            let stats = crate::handlers::recall::resident_recall_stats(resident, cue)?;
             Ok(match memory {
                 Some(memory) => stats.with_vector_access(memory.stats(deadline)),
                 None => stats,

@@ -2,18 +2,18 @@
 //! size: an exact scan bounded by its share of the deadline, or a probe of the generation's
 //! index whose every candidate is re-read and re-scored from the snapshot.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::bounds::SlotStoreBounds;
-use brain_core::{MemoryId, SpaceId, VECTOR_DIM};
+use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier, VECTOR_DIM};
 use brain_index::IndexParams;
 use brain_metadata::memory_frames::GenerationFrameReader;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::RowScope;
+use brain_metadata::{MetadataDb, RowScope, SpacePlacements};
 use brain_storage::frames::SegmentHandles;
-use brain_storage::SpaceIdentity;
+use brain_storage::{NamespacePaths, SpaceIdentity};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
@@ -342,6 +342,144 @@ fn a_small_space_recall_completes_its_semantic_lane_after_large_recalls_on_the_s
     assert_eq!(answer.into_parts().0.len(), limit);
     assert!(small.recall_costs().rest().0.is_some());
     assert_eq!(large.recall_costs().rest(), large_rest);
+}
+
+#[test]
+fn a_recall_plans_before_its_snapshot_opens() {
+    let cue = "fixture";
+    let query = axis(1);
+    let (records, dir) = Generation::resident(&[Memory::new(1, query)], cue);
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let namespace = NamespacePaths::at(dir.path(), identity.namespace());
+    let control = MetadataDb::open(namespace.metadata_db()).unwrap();
+    let placement = SpacePlacements::new(control.db(), identity.namespace(), NonZeroU64::MIN)
+        .unwrap()
+        .lookup(identity.space())
+        .unwrap()
+        .unwrap();
+
+    let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
+    let scope = QueryScope::from_authorized(identity);
+    let limit = NonZeroUsize::MIN.get();
+    let bound = BoundQuery::new(
+        scope,
+        Some(cue),
+        Some(VECTOR_DIM),
+        RowPredicateSummary::Unfiltered,
+        limit,
+        deadline.expires_at(),
+    )
+    .unwrap();
+    let semantic = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, limit).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(semantic, limit).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let costs = VectorAccessCosts::default();
+    let inputs = ExactRecallInputs::new(cue, Some((MODEL, &query)), 0.0)
+        .with_memory_access(&vectors, &costs);
+    let config = PlannerConfig::default();
+    let answer = read
+        .plan_and_execute_recall(
+            deadline,
+            inputs,
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            (
+                |stats| {
+                    assert_eq!(stats.rows(), Some(1));
+                    let writer = records.try_write(identity).unwrap();
+                    writer.resident().commit_with_records(
+                        placement,
+                        QueryExecutionError::from,
+                        |_, txn| {
+                            let memory = id(2);
+                            let row = MemoryMetadata::new_active(
+                                memory,
+                                NAMESPACE,
+                                identity.space(),
+                                SessionId(1),
+                                2,
+                                1,
+                                None,
+                                TrustTier::Observed,
+                                MemoryKind::Episodic,
+                                [0; 16],
+                                0.5,
+                                0,
+                                1,
+                            );
+                            txn.open_table(MEMORIES_TABLE)
+                                .unwrap()
+                                .insert(memory.to_be_bytes(), &row)
+                                .unwrap();
+                            txn.commit().unwrap();
+                            Ok(())
+                        },
+                    )?;
+                    let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+                    Ok(
+                        PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context)
+                            .unwrap(),
+                    )
+                },
+                std::convert::identity,
+            ),
+        )
+        .unwrap();
+
+    let lane = answer
+        .vector_outcome()
+        .expect("the recall ran its semantic lane");
+    assert_eq!(lane.path(), VectorPath::Exact);
+    assert!(lane.complete());
+    assert_eq!(lane.rows_visited(), 2);
+}
+
+#[test]
+fn recall_planning_reads_no_store() {
+    let stats = include_str!("resident_space_records/planning.rs");
+    for forbidden in [
+        "redb",
+        "ReadTransaction",
+        "StoreRead",
+        "RecordsPhaseSnapshot",
+        "SlotInventory",
+        "ScopedRecallInventory",
+        "ResidentRecallRead",
+        "MetadataDb",
+        "open_table",
+        "read_txn",
+    ] {
+        assert!(
+            !stats.contains(forbidden),
+            "planning statistics name {forbidden}"
+        );
+    }
+
+    let source = include_str!("resident_exact_recall.rs");
+    let (_, implementation) = source
+        .split_once("pub fn plan_and_execute_recall")
+        .expect("the resident recall entry point");
+    let (body, _) = implementation
+        .split_once("\n    }\n}")
+        .expect("the end of the resident recall implementation");
+    let snapshot = body
+        .find("with_snapshot(")
+        .expect("the recall opens a snapshot");
+    for planning in ["planning_stats(", "plan(stats"] {
+        assert!(
+            body.find(planning).expect("a recall planning step") < snapshot,
+            "{planning} must run before the snapshot opens"
+        );
+    }
+    for forbidden in ["recall_stats(", "cue_document_frequency("] {
+        assert!(
+            !body.contains(forbidden),
+            "recall planning calls {forbidden}"
+        );
+    }
 }
 
 #[test]
