@@ -16,6 +16,7 @@
 //!   retires one space generation; `0x6F` erases one subject from one space
 //!   generation; `0x70` commits one consolidation step of one space
 //!   generation.
+//! - **0x71** records one completed keyed operation's receipt.
 //! - Discriminants `0x02` and `0x64` are reserved. Unassigned discriminants are rejected.
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
@@ -115,6 +116,8 @@ pub enum WalRecordKind {
     /// One consolidation step of one physical generation: at most one consolidated memory derived
     /// from its sources, and the memories that leave the consolidation queue.
     SpaceConsolidation = 0x70,
+    /// One completed keyed operation's receipt (WAL format §21).
+    OperationReceipt = 0x71,
 }
 
 impl WalRecordKind {
@@ -163,6 +166,7 @@ impl WalRecordKind {
             0x6E => Self::SpaceRetire,
             0x6F => Self::SpaceSubjectErase,
             0x70 => Self::SpaceConsolidation,
+            0x71 => Self::OperationReceipt, // WAL format §21.
             _ => return None,
         })
     }
@@ -228,6 +232,7 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::SpaceRetire,
     WalRecordKind::SpaceSubjectErase,
     WalRecordKind::SpaceConsolidation,
+    WalRecordKind::OperationReceipt,
 ];
 
 #[cfg(test)]
@@ -281,6 +286,8 @@ mod tests {
         assert_eq!(WalRecordKind::SpaceRetire.as_u8(), 0x6E);
         assert_eq!(WalRecordKind::SpaceSubjectErase.as_u8(), 0x6F);
         assert_eq!(WalRecordKind::SpaceConsolidation.as_u8(), 0x70);
+        // The receipt kind is fixed by WAL format §21.
+        assert_eq!(WalRecordKind::OperationReceipt.as_u8(), 0x71);
     }
 
     #[test]
@@ -305,7 +312,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x62), None);
         assert_eq!(WalRecordKind::from_u8(0x63), None);
         assert_eq!(WalRecordKind::from_u8(0x51), None); // first past the audit kind
-        assert_eq!(WalRecordKind::from_u8(0x71), None); // first past the space kinds
+        assert_eq!(WalRecordKind::from_u8(0x72), None); // first past the receipt kind
         assert_eq!(WalRecordKind::from_u8(0x7F), None);
         assert_eq!(WalRecordKind::from_u8(128), None);
         assert_eq!(WalRecordKind::from_u8(255), None);
@@ -318,8 +325,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            40,
-            "9 substrate + 17 graph + 2 registry + 12 typed memory and space kinds"
+            41, // Discriminants in the WAL format.
+            "9 substrate + 17 graph + 2 registry + 12 typed memory and space + 1 receipt"
         );
         for v in [1, 3, 4, 6, 10, 11, 12, 13, 14] {
             assert!(
@@ -330,7 +337,7 @@ mod tests {
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
             0x32, 0x40, 0x50, 0x60, 0x61, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D,
-            0x6E, 0x6F, 0x70,
+            0x6E, 0x6F, 0x70, 0x71, // WAL format §21.
         ] {
             assert!(seen.contains(&v), "kind 0x{v:02X} missing from ALL_KINDS");
         }
@@ -343,6 +350,7 @@ mod tests {
             WalRecordKind::Encode,
             WalRecordKind::SpaceTransaction,
             WalRecordKind::SpaceDerivation,
+            WalRecordKind::OperationReceipt,
             WalRecordKind::SpaceLink,
             WalRecordKind::SpaceEntityVectors,
             WalRecordKind::SpaceEdit,
@@ -351,6 +359,7 @@ mod tests {
             WalRecordKind::SpaceRetire,
             WalRecordKind::SpaceSubjectErase,
             WalRecordKind::SpaceConsolidation,
+            WalRecordKind::OperationReceipt,
         ] {
             assert!(!k.has_opaque_body(), "{k:?} should not have opaque body");
         }

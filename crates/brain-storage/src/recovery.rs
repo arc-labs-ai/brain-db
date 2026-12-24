@@ -86,7 +86,8 @@ use crate::arena::file::{ArenaFile, ArenaGrowError};
 use crate::arena::slot::flags;
 use crate::wal::kinds::WalRecordKind;
 use crate::wal::payload::{
-    EncodePayload, PhaseBodyRecord, ReclaimPayload, WalPayload, WalPayloadError,
+    EncodePayload, OperationReceiptPayload, OperationReceiptPayloadError, PhaseBodyRecord,
+    ReclaimPayload, WalPayload, WalPayloadError,
 };
 use crate::wal::reader::{DecodeFailure, WalReadError, WalReader};
 use crate::wal::record::WalRecord;
@@ -171,6 +172,17 @@ pub trait RecoverySinks {
     /// its `durable_lsn` is the writer's redb-committed watermark across every
     /// store, so a record at or below it is committed wherever it belongs.
     fn durable_lsn(&self) -> u64;
+
+    /// Apply a completed keyed operation through the shard receipt store.
+    fn apply_operation_receipt(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &OperationReceiptPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "operation receipt recovery owner is unavailable".into(),
+        ))
+    }
 
     /// Commit a standalone space ENCODE through its exact generation owner.
     fn apply_space_encode(
@@ -681,6 +693,16 @@ pub enum RecoveryError {
         lsn: u64,
         #[source]
         source: crate::wal::payload::SpaceClaimPayloadError,
+    },
+
+    #[error("operation receipt at LSN {lsn} has an invalid WAL envelope")]
+    InvalidOperationReceiptEnvelope { lsn: u64 },
+
+    #[error("operation receipt decode error at LSN {lsn}: {source}")]
+    OperationReceiptDecode {
+        lsn: u64,
+        #[source]
+        source: OperationReceiptPayloadError,
     },
 
     #[error("space derivation at LSN {lsn} has an invalid WAL envelope")]
@@ -1278,6 +1300,14 @@ fn replay_exact_space(
 ) -> Result<Option<Settled>, RecoveryError> {
     let lsn = record.lsn.raw();
     let applied = match record.kind {
+        WalRecordKind::OperationReceipt => {
+            if in_txn || record.flags != 0 {
+                return Err(RecoveryError::InvalidOperationReceiptEnvelope { lsn });
+            }
+            let payload = OperationReceiptPayload::from_wal_record(record)
+                .map_err(|source| RecoveryError::OperationReceiptDecode { lsn, source })?;
+            sinks.apply_operation_receipt(record.lsn, &payload)
+        }
         WalRecordKind::SpaceEncode => {
             use crate::wal::payload::SpaceEncodePayload;
 
@@ -1814,6 +1844,7 @@ mod tests {
         tenant: Arc<InMemoryMetadataSink>,
         unavailable_tenant: bool,
         exact: std::cell::RefCell<Vec<u64>>,
+        receipts: std::cell::RefCell<Vec<(Lsn, Vec<u8>)>>,
         exact_transactions: std::cell::RefCell<Vec<ExactTransaction>>,
         exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
         exact_derivations:
@@ -1832,6 +1863,7 @@ mod tests {
                 tenant,
                 unavailable_tenant: false,
                 exact: std::cell::RefCell::new(Vec::new()),
+                receipts: std::cell::RefCell::new(Vec::new()),
                 exact_transactions: std::cell::RefCell::new(Vec::new()),
                 exact_claims: std::cell::RefCell::new(Vec::new()),
                 exact_derivations: std::cell::RefCell::new(Vec::new()),
@@ -1885,6 +1917,17 @@ mod tests {
     impl RecoverySinks for Sinks {
         fn durable_lsn(&self) -> u64 {
             self.inner.durable_lsn()
+        }
+
+        fn apply_operation_receipt(
+            &self,
+            lsn: Lsn,
+            record: &OperationReceiptPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.receipts
+                .borrow_mut()
+                .push((lsn, record.receipt().to_vec()));
+            Ok(())
         }
 
         fn apply_space_encode(
@@ -3264,6 +3307,62 @@ mod tests {
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(&vec![0; length]).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn operation_receipts_replay_once_only_above_the_durable_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        // The first append is checkpointed, and its successor must replay.
+        let durable = Lsn(1);
+        let tail = Lsn(durable.raw() + 1);
+        let receipt_record = |lsn: Lsn| {
+            let bytes = lsn.raw().to_le_bytes().to_vec();
+            OperationReceiptPayload::new(uuid(0), uuid(1), uuid(lsn.raw() as u8), 0, bytes)
+                .unwrap()
+                .wal_record(0)
+        };
+        write_via_wal(&wal, vec![receipt_record(durable), receipt_record(tail)]);
+        let sinks = Sinks::with_durable_lsn(durable.raw());
+        let mut arena = fresh_arena(&dir, 2);
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+        assert_eq!(report.records_skipped, durable.raw());
+        assert_eq!(report.records_replayed, tail.raw() - durable.raw());
+        assert_eq!(
+            *sinks.receipts.borrow(),
+            [(tail, tail.raw().to_le_bytes().to_vec())]
+        );
+    }
+
+    #[test]
+    fn operation_receipts_are_refused_inside_transaction_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let first = Lsn::ZERO.next();
+        let receipt_lsn = first.next();
+        // The generic transaction declares one member, but a receipt must stand alone.
+        let member_count = 1;
+        let mut receipt = OperationReceiptPayload::new(
+            uuid(0),
+            uuid(1),
+            uuid(2),
+            0,
+            receipt_lsn.raw().to_le_bytes().to_vec(),
+        )
+        .unwrap()
+        .wal_record(0);
+        receipt.lsn = receipt_lsn;
+        write_via_segment(
+            &wal,
+            &[begin_record(first.raw(), tid(0), member_count), receipt],
+        );
+        let sinks = Sinks::new();
+        let mut arena = fresh_arena(&dir, 2);
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidOperationReceiptEnvelope { lsn }) if lsn == receipt_lsn.raw()
+        ));
+        assert!(sinks.receipts.borrow().is_empty());
     }
 
     // ----- Empty cases --------------------------------------------------

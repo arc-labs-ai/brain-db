@@ -30,6 +30,7 @@ use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 use super::record::MAX_PAYLOAD;
 
 mod assertion_set;
+mod operation_receipt;
 mod schema_page;
 mod space_claim;
 mod space_derivation;
@@ -43,6 +44,7 @@ pub use assertion_set::{
     decode_assertion_set_rows, decode_failed_derivation_receipt, encode_assertion_set_rows,
     encode_failed_derivation_receipt, AssertionSetCodecError, AssertionSetCodecLimits,
 };
+pub use operation_receipt::{OperationReceiptPayload, OperationReceiptPayloadError};
 pub use schema_page::{
     decode_schema_page, encode_schema_page, SchemaPage, SchemaPageError, SchemaPageNext,
     SchemaPageSource, MAX_SCHEMA_PAGE_ROWS,
@@ -859,7 +861,9 @@ impl WalPayload {
             WalRecordKind::SpaceUsage => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceRetire => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceSubjectErase => return Err(WalPayloadError::ExactSpaceDispatch),
-            WalRecordKind::SpaceConsolidation => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceConsolidation | WalRecordKind::OperationReceipt => {
+                return Err(WalPayloadError::ExactSpaceDispatch);
+            }
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
             WalRecordKind::Reclaim => Self::Reclaim(decode_reclaim(&mut r)?),
@@ -914,7 +918,7 @@ pub enum WalPayloadError {
     #[error("WAL kind {0:#04x} has no standalone payload")]
     UnsupportedKind(u8),
 
-    #[error("space generation record requires exact-generation recovery")]
+    #[error("WAL record requires dedicated recovery dispatch")]
     ExactSpaceDispatch,
 
     #[error("payload underrun: needed {needed} more byte(s), had {had}")]
