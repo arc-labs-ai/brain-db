@@ -1944,6 +1944,50 @@ mod linux_main {
             assert!(recorded(dir.path()).is_some());
         }
 
+        /// An account out of quota leaves the space unverified with the quota
+        /// cause, is probed again, and verifies once billing lets the endpoint
+        /// answer, with no restart.
+        #[test]
+        fn a_quota_exhausted_endpoint_is_retried_until_it_answers() {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let cfg = hosted(BASE_URL, key_at(dir.path(), "sk-not-a-real-key"));
+            let rows = probe_rows(brain_embed::VECTOR_DIM, 0);
+            let width = usize::from(crate::config::StatementVectorsConfig::default().width);
+            let quota = || {
+                Ok(EmbedHttpResponse::new(
+                    429,
+                    0,
+                    br#"{"error":{"message":"m","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#
+                        .to_vec(),
+                ))
+            };
+            let transport = ScriptedTransport::new(vec![
+                quota(),
+                quota(),
+                ScriptedTransport::answer(&rows),
+                ScriptedTransport::answer(&rows),
+                ScriptedTransport::answer(&[rows[0][..width].to_vec()]),
+            ]);
+            let (_, mut probe) = build(&cfg, dir.path(), Arc::clone(&transport)).expect("boot");
+            let first = runtime().block_on(probe.settle_once());
+            assert_eq!(
+                first.cause(),
+                Some(crate::vector_space::UnavailableCause::QuotaExhausted)
+            );
+            assert!(
+                matches!(first.state(), brain_embed::GateState::Unavailable { cause } if cause.contains("429")),
+                "{first:?}"
+            );
+            assert_eq!(
+                settle(probe),
+                brain_embed::GateState::Verified {
+                    space: declared().to_string()
+                }
+            );
+            assert_eq!(*transport.calls.lock().expect("the call count"), 5);
+            assert!(recorded(dir.path()).is_some());
+        }
+
         #[test]
         fn statement_prefix_disagreement_leaves_the_space_unverified() {
             let dir = tempfile::tempdir().expect("a temp dir");

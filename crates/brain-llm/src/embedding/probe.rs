@@ -15,10 +15,13 @@
 //!
 //! ## The verdict
 //!
-//! Three outcomes, the same three the LLM credential plane's `VERIFY` draws:
-//! the call worked, the credential was refused, or nothing was learned. The
-//! A throttle or an upstream fault leaves the credential and endpoint
-//! capabilities unverified.
+//! Four outcomes: the call worked, the credential was refused, the account
+//! is refused service until its quota or billing changes, or nothing was
+//! learned. A throttle or an upstream fault leaves the credential and
+//! endpoint capabilities unverified. A quota refusal is read from the
+//! provider's structured error code (see
+//! [`crate::providers::limiter::Throttle::SpendCap`]), never from message
+//! text.
 //!
 //! A 200 that cannot be the response this declaration asked for — the wrong
 //! lane count, or a magnitude no embedding has — is a refusal rather than a
@@ -44,6 +47,7 @@ use crate::embedding::identity::{
 };
 use crate::embedding::openai::OpenAiEmbeddings;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
+use crate::providers::limiter::Throttle;
 
 /// Largest magnitude a correctly decoded row may have, and the reciprocal of
 /// the smallest.
@@ -85,6 +89,11 @@ pub enum KeyCheck {
     /// have served for this declaration. Either way a retry does not change
     /// it, and the deployment must not start.
     Rejected(String),
+    /// The provider refused to serve the credential's account until its
+    /// quota, credit or billing changes, as its structured error code states.
+    /// No retry succeeds before an operator acts or the billing period turns,
+    /// and the credential itself is neither confirmed nor condemned.
+    QuotaExhausted(String),
     /// Nothing was learned. The endpoint was unreachable, throttled, or
     /// faulted upstream, leaving the credential and capabilities unverified.
     Inconclusive(String),
@@ -98,6 +107,7 @@ struct Answer {
 
 enum AnswerFailure {
     Rejected(String),
+    QuotaExhausted(String),
     Inconclusive(String),
 }
 
@@ -105,13 +115,16 @@ impl AnswerFailure {
     fn into_verdict(self) -> KeyCheck {
         match self {
             Self::Rejected(detail) => KeyCheck::Rejected(detail),
+            Self::QuotaExhausted(detail) => KeyCheck::QuotaExhausted(detail),
             Self::Inconclusive(detail) => KeyCheck::Inconclusive(detail),
         }
     }
 
     fn into_detail(self) -> String {
         match self {
-            Self::Rejected(detail) | Self::Inconclusive(detail) => detail,
+            Self::Rejected(detail) | Self::QuotaExhausted(detail) | Self::Inconclusive(detail) => {
+                detail
+            }
         }
     }
 }
@@ -150,6 +163,16 @@ async fn one_answer<P: EmbeddingProvider>(
         }
     };
     let round_trip = started.elapsed();
+
+    if Throttle::classify(response.status, &response.signal(), &response.body)
+        == Some(Throttle::SpendCap)
+    {
+        return Err(AnswerFailure::QuotaExhausted(format!(
+            "`{name}` refused the probe with HTTP {} and a quota or spend-cap error code: the \
+             account is served again only once its quota, credit or billing changes",
+            response.status
+        )));
+    }
 
     match response.status {
         200..=299 => {}
@@ -681,6 +704,38 @@ mod tests {
         match verdict {
             KeyCheck::Inconclusive(detail) => assert!(detail.contains("429"), "{detail}"),
             other => panic!("got {other:?}"),
+        }
+    }
+
+    /// A 429 whose structured error code says the account's quota is spent
+    /// is a quota refusal, not a throttle; a 429 with a rate-limit code or no
+    /// structured body stays a throttle.
+    #[test]
+    fn a_quota_exhausted_429_is_told_apart_from_a_throttle() {
+        let openai_error = |field: &str, value: &str| {
+            format!(r#"{{"error":{{"message":"m","type":"t","param":null,"{field}":"{value}"}}}}"#)
+        };
+        for body in [
+            openai_error("code", "insufficient_quota"),
+            r#"{"error":{"message":"m","type":"insufficient_quota","code":null}}"#.to_owned(),
+        ] {
+            let (verdict, _t) = check(384, || ScriptedTransport::status(429, &body));
+            match verdict {
+                KeyCheck::QuotaExhausted(detail) => {
+                    assert!(detail.contains("429"), "{detail}");
+                }
+                other => panic!("{body} gave {other:?}"),
+            }
+        }
+        for body in [
+            openai_error("code", "rate_limit_exceeded"),
+            "not json".to_owned(),
+        ] {
+            let (verdict, _t) = check(384, || ScriptedTransport::status(429, &body));
+            assert!(
+                matches!(verdict, KeyCheck::Inconclusive(_)),
+                "{body} gave {verdict:?}"
+            );
         }
     }
 

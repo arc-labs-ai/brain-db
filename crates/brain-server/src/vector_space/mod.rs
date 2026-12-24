@@ -9,5 +9,5 @@
 mod probe;
 mod record;
 
-pub use probe::{ProbeBackoff, Settlement, VectorSpaceProbe};
+pub use probe::{ProbeBackoff, Settlement, UnavailableCause, VectorSpaceProbe};
 pub use record::{RecordError, VectorSpaceRecord, RECORD_FILE};
