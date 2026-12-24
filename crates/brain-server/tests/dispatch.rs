@@ -1209,3 +1209,145 @@ async fn audit_query_panic_returns_request_error_and_shard_serves_on() {
     .expect("audit query replies before deadline");
     server.stop().await;
 }
+
+/// A server with one resident named space: the caller the space's key
+/// authenticates, a connected client, the space's id and its shard's count of
+/// cold opens so far.
+#[cfg(feature = "deterministic-test-hooks")]
+async fn one_resident_space(space_name: &str) -> (Server, TcpStream, brain_core::SpaceId, u64) {
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_id = brain_core::SpaceId::derive_from_string("test", space_name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos() as u64;
+    let key = server
+        .auth_store
+        .mint_with_space_name(
+            [0; 16],
+            [0; 16],
+            "test".to_owned(),
+            space_id.into(),
+            Some(space_name.to_owned()),
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            now,
+        )
+        .expect("mint named space key");
+    complete_handshake(&mut client, key.secret_bytes.as_ref()).await;
+    let create = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
+    });
+    let (opcode, _) = native_call(&mut client, 1, Opcode::SpaceCreateReq, create).await;
+    assert_eq!(opcode, Opcode::SpaceCreateResp.as_u16());
+    let (opcode, _) = native_call(&mut client, 3, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16());
+    let opened = cold_opens(&server).await;
+    (server, client, space_id, opened)
+}
+
+#[cfg(feature = "deterministic-test-hooks")]
+async fn cold_opens(server: &Server) -> u64 {
+    server.handles[0]
+        .space_registry_sample()
+        .await
+        .expect("sample")
+        .cold_opens()
+}
+
+/// The space a contained panic interrupted serves its next request from a
+/// fresh open of its stores, and that open is trusted from then on.
+#[cfg(feature = "deterministic-test-hooks")]
+async fn assert_space_reopened_once(server: &Server, client: &mut TcpStream, opened: u64) {
+    let (opcode, body) = native_call(client, 101, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16(), "{body:?}");
+    assert_eq!(
+        cold_opens(server).await,
+        opened + 1,
+        "the space the panic interrupted is opened afresh from its stores"
+    );
+    let (opcode, _) = native_call(client, 103, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16());
+    assert_eq!(
+        cold_opens(server).await,
+        opened + 1,
+        "a reopened space is trusted again"
+    );
+}
+
+/// A subscription read that panics fails alone, and the space it read is
+/// reopened from its stores on its next request.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_subscription_read_panic_reopens_its_space_from_the_stores() {
+    let (server, mut client, space_id, opened) = one_resident_space("panic-subscribe").await;
+    let caller = brain_ops::RequestCaller::from_scope(
+        space_id,
+        [0; 16],
+        [0; 16],
+        "test".into(),
+        brain_metadata::api_keys::bits::RECALL,
+    );
+    let refused = server.handles[0]
+        .subscription_read(caller, |_| -> Result<(), brain_ops::OpError> {
+            panic!("injected subscription read panic")
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(brain_ops::OpError::Internal(_))),
+        "the panicking subscription read fails alone: {refused:?}"
+    );
+    assert_space_reopened_once(&server, &mut client, opened).await;
+    server.stop().await;
+}
+
+/// An admin restore that panics fails alone, and the space it addressed is
+/// reopened from its stores on its next request.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_admin_restore_panic_reopens_its_space_from_the_stores() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let (server, mut client, space_id, opened) = one_resident_space("panic-restore").await;
+    Request::RestoreMemory
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm restore panic");
+    let refused = server.handles[0]
+        .restore_memory("test".into(), space_id, brain_core::MemoryId::pack(1, 1, 1))
+        .await;
+    assert!(
+        refused.is_err(),
+        "the panicking restore fails alone: {refused:?}"
+    );
+    assert_space_reopened_once(&server, &mut client, opened).await;
+    server.stop().await;
+}
+
+/// An admin extraction backfill that panics fails alone, and the space it
+/// addressed is reopened from its stores on its next request.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_admin_backfill_panic_reopens_its_space_from_the_stores() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let (server, mut client, space_id, opened) = one_resident_space("panic-backfill").await;
+    Request::ExtractBackfill
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm backfill panic");
+    let refused = server.handles[0]
+        .extract_backfill(
+            "test".into(),
+            space_id,
+            brain_protocol::BackfillSelector::All,
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "the panicking backfill fails alone: {refused:?}"
+    );
+    assert_space_reopened_once(&server, &mut client, opened).await;
+    server.stop().await;
+}

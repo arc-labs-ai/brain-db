@@ -2253,6 +2253,8 @@ impl ShardHandle {
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         let job: SubscriptionReadJob = Box::new(move |spaces| {
+            let distrusting = Arc::clone(&spaces);
+            let space = caller.space_id;
             let work = async move {
                 let admitted = spaces.subscription_read(&caller).await?;
                 brain_ops::dispatch::blocking_storage(move || read(admitted)).await
@@ -2261,7 +2263,9 @@ impl ShardHandle {
                 reply_tx,
                 true,
                 "SUBSCRIBE",
-                contain_request("SUBSCRIBE", work),
+                contain_space_request("SUBSCRIBE", work, move || {
+                    distrusting.distrust_after_panic(space)
+                }),
             ))
         });
         self.tx
@@ -7496,6 +7500,19 @@ async fn contain_admin_request<T>(
         .map_err(|error| error.to_string())?
 }
 
+/// Contains a panic in an admin request on one space, as
+/// [`contain_space_request`] does, and preserves the admin operation’s String
+/// error reply.
+async fn contain_admin_space_request<T>(
+    op: &'static str,
+    work: impl Future<Output = Result<T, String>>,
+    distrust: impl FnOnce(),
+) -> Result<T, String> {
+    contain_space_request(op, async { Ok(work.await) }, distrust)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 /// Admit one request and detach it onto this shard's local executor. The
 /// request owns the permit until it completes, panics or is dropped.
 ///
@@ -7886,14 +7903,22 @@ async fn shard_main_loop(
                 selector,
                 reply_tx,
             } => {
-                let out = contain_admin_request("ExtractBackfill", async {
-                    shard
-                        .space_operations
-                        .clone()
-                        .requeue_derivations(namespace, space, requeue_selector(selector))
-                        .await
-                        .map_err(|error| format!("extract backfill: {error}"))
-                })
+                let distrusting = shard.space_operations.clone();
+                let out = contain_admin_space_request(
+                    "ExtractBackfill",
+                    async {
+                        #[cfg(feature = "deterministic-test-hooks")]
+                        deterministic_hooks::request_panic::Request::ExtractBackfill
+                            .panic_if_armed(&shard.shard_root);
+                        shard
+                            .space_operations
+                            .clone()
+                            .requeue_derivations(namespace, space, requeue_selector(selector))
+                            .await
+                            .map_err(|error| format!("extract backfill: {error}"))
+                    },
+                    move || distrusting.distrust_after_panic(space),
+                )
                 .await;
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("ExtractBackfill reply dropped (caller gone)");
@@ -7905,14 +7930,22 @@ async fn shard_main_loop(
                 memory_id,
                 reply_tx,
             } => {
-                let out = contain_admin_request("RestoreMemory", async {
-                    shard
-                        .space_operations
-                        .clone()
-                        .restore_memory(namespace, space, memory_id)
-                        .await
-                        .map_err(|error| format!("restore: {error}"))
-                })
+                let distrusting = shard.space_operations.clone();
+                let out = contain_admin_space_request(
+                    "RestoreMemory",
+                    async {
+                        #[cfg(feature = "deterministic-test-hooks")]
+                        deterministic_hooks::request_panic::Request::RestoreMemory
+                            .panic_if_armed(&shard.shard_root);
+                        shard
+                            .space_operations
+                            .clone()
+                            .restore_memory(namespace, space, memory_id)
+                            .await
+                            .map_err(|error| format!("restore: {error}"))
+                    },
+                    move || distrusting.distrust_after_panic(space),
+                )
                 .await;
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("RestoreMemory reply dropped (caller gone)");

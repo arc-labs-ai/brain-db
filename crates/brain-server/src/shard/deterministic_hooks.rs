@@ -116,6 +116,8 @@ pub mod request_panic {
         LiftQuarantine,
         PredicateReview,
         AuditQuery,
+        ExtractBackfill,
+        RestoreMemory,
     }
 
     impl Request {
@@ -126,6 +128,8 @@ pub mod request_panic {
                 Self::LiftQuarantine => "panic-lift-quarantine",
                 Self::PredicateReview => "panic-predicate-review",
                 Self::AuditQuery => "panic-audit-query",
+                Self::ExtractBackfill => "panic-extract-backfill",
+                Self::RestoreMemory => "panic-restore-memory",
             })
         }
 
