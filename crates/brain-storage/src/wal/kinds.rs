@@ -6,7 +6,7 @@
 //! ## Discriminant ranges
 //!
 //! - **1, 3..=4, 6 and 10..=14** — substrate kinds.
-//! - **0x10..=0x51** — typed-graph kinds ("WAL frame types") carried as
+//! - **0x10..=0x50** — typed-graph kinds ("WAL frame types") carried as
 //!   opaque bodies, with reserved gaps inside the block for grouping.
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
@@ -78,14 +78,6 @@ pub enum WalRecordKind {
     SchemaUpdate = 0x40,
     /// 0x50 — extractor / resolution audit entry.
     Audit = 0x50,
-    /// 0x51 — background-stage completion notification (auto_edge /
-    /// temporal_edge / extractor / hype). Opaque-body, always flagged
-    /// `FLAG_SUBSCRIBE_EVENT` — this is a subscribe-replay change-feed
-    /// record, not state to replay into the DB (there is no durable
-    /// counterpart record the way typed-graph writes have one).
-    /// Recovery skips it exactly like the flagged typed-graph event
-    /// records.
-    StageCompleted = 0x51,
 
     // ---- Space registry phases ----
     /// 0x60 — space registry row created / provisioned.
@@ -157,7 +149,6 @@ impl WalRecordKind {
             0x32 => Self::RelationTombstone,
             0x40 => Self::SchemaUpdate,
             0x50 => Self::Audit,
-            0x51 => Self::StageCompleted,
             0x60 => Self::SpaceCreate,
             0x61 => Self::SpaceDelete,
             0x65 => Self::SpaceEncode,
@@ -181,13 +172,13 @@ impl WalRecordKind {
     }
 
     /// `true` for opaque-body kinds: the typed-graph block
-    /// (`0x10..=0x51`) and the registry block (`0x60..=0x61`). The
+    /// (`0x10..=0x50`) and the registry block (`0x60..=0x61`). The
     /// substrate WAL apply-paths ignore opaque bodies; their hydration
     /// goes through the typed-graph sinks.
     #[must_use]
     pub const fn has_opaque_body(self) -> bool {
         let d = self as u8;
-        (d >= 0x10 && d <= 0x51) || (d >= 0x60 && d <= 0x61)
+        (d >= 0x10 && d <= 0x50) || (d >= 0x60 && d <= 0x61)
     }
 }
 
@@ -221,7 +212,6 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::RelationTombstone,
     WalRecordKind::SchemaUpdate,
     WalRecordKind::Audit,
-    WalRecordKind::StageCompleted,
     // Registry phases.
     WalRecordKind::SpaceCreate,
     WalRecordKind::SpaceDelete,
@@ -275,7 +265,6 @@ mod tests {
         assert_eq!(WalRecordKind::RelationTombstone.as_u8(), 0x32);
         assert_eq!(WalRecordKind::SchemaUpdate.as_u8(), 0x40);
         assert_eq!(WalRecordKind::Audit.as_u8(), 0x50);
-        assert_eq!(WalRecordKind::StageCompleted.as_u8(), 0x51);
 
         // Registry and memory-lifecycle kinds.
         assert_eq!(WalRecordKind::SpaceCreate.as_u8(), 0x60);
@@ -315,7 +304,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x62), None);
         assert_eq!(WalRecordKind::from_u8(0x63), None);
-        assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
+        assert_eq!(WalRecordKind::from_u8(0x51), None); // first past the audit kind
         assert_eq!(WalRecordKind::from_u8(0x71), None); // first past the space kinds
         assert_eq!(WalRecordKind::from_u8(0x7F), None);
         assert_eq!(WalRecordKind::from_u8(128), None);
@@ -329,8 +318,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            41,
-            "9 substrate + 18 graph + 2 registry + 12 typed memory and space kinds"
+            40,
+            "9 substrate + 17 graph + 2 registry + 12 typed memory and space kinds"
         );
         for v in [1, 3, 4, 6, 10, 11, 12, 13, 14] {
             assert!(
@@ -340,8 +329,8 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C,
-            0x6D, 0x6E, 0x6F, 0x70,
+            0x32, 0x40, 0x50, 0x60, 0x61, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D,
+            0x6E, 0x6F, 0x70,
         ] {
             assert!(seen.contains(&v), "kind 0x{v:02X} missing from ALL_KINDS");
         }
@@ -370,7 +359,6 @@ mod tests {
             WalRecordKind::EntityCreate,
             WalRecordKind::StatementSupersede,
             WalRecordKind::Audit,
-            WalRecordKind::StageCompleted,
         ] {
             assert!(k.has_opaque_body(), "{k:?} should have opaque body");
         }

@@ -7,8 +7,10 @@
 //! to propose their links, and commits the proposal as one record; it repeats
 //! until the queue is found empty, the pass budget or deadline is spent, or
 //! the owner refuses. Every settled memory gets exactly one
-//! `StageCompleted{AutoEdge}` and one `StageCompleted{TemporalEdge}`, carrying
-//! the space id.
+//! `StageCompleted{AutoEdge}` and one `StageCompleted{TemporalEdge}` on the
+//! shard's bus, carrying the space id. The link record the commit appended is
+//! the events' only log record: subscribe replay derives the same two events
+//! from it.
 //!
 //! The hint is cleared only when a load finds the queue empty and every
 //! commit before it succeeded. A failed commit leaves the queue rows and the
@@ -22,7 +24,8 @@ use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId};
-use brain_metadata::{LinkFailure, LinkStageOutcome, SourceSettlement, MAX_LINK_SOURCES};
+use brain_metadata::{LinkStageOutcome, SourceSettlement, MAX_LINK_SOURCES};
+use brain_ops::subscribe::link_stage_outcome;
 use brain_ops::EventEnvelope;
 use brain_planner::executor::PlannedSpaceLinks;
 use brain_protocol::shared::enums::{
@@ -100,7 +103,7 @@ impl LinkSettled {
     /// The wire outcome of the similarity stage: `Failed` only for a space
     /// too large to index, `Ok` when an edge was written, `Empty` otherwise.
     pub fn auto_outcome(&self) -> StageOutcome {
-        wire_outcome(self.auto, self.similar_written)
+        link_stage_outcome(self.auto, self.similar_written)
     }
 
     pub fn similar_written(&self) -> u32 {
@@ -109,7 +112,7 @@ impl LinkSettled {
 
     /// The wire outcome of the temporal stage, by the same rule.
     pub fn temporal_outcome(&self) -> StageOutcome {
-        wire_outcome(self.temporal, self.followed_written)
+        link_stage_outcome(self.temporal, self.followed_written)
     }
 
     pub fn followed_written(&self) -> u32 {
@@ -126,14 +129,6 @@ impl From<&SourceSettlement> for LinkSettled {
             settlement.temporal(),
             settlement.followed_written(),
         )
-    }
-}
-
-fn wire_outcome(outcome: LinkStageOutcome, written: u32) -> StageOutcome {
-    match outcome {
-        LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge) => StageOutcome::Failed,
-        _ if written > 0 => StageOutcome::Ok,
-        _ => StageOutcome::Empty,
     }
 }
 
@@ -172,14 +167,15 @@ pub trait SpaceLinkPort {
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
 }
 
-/// Where stage events go.
+/// Where stage events go. Publishing appends nothing to the log and does
+/// not wait.
 trait StageEvents {
-    fn publish(&self, envelope: EventEnvelope) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+    fn publish(&self, envelope: EventEnvelope);
 }
 
 impl StageEvents for WorkerContext {
-    fn publish(&self, envelope: EventEnvelope) -> Pin<Box<dyn Future<Output = ()> + '_>> {
-        Box::pin(self.ops.publish_stage_event(envelope))
+    fn publish(&self, envelope: EventEnvelope) {
+        self.ops.publish_stage_event(envelope);
     }
 }
 
@@ -443,7 +439,7 @@ async fn drain_space(
         let at = now_unix_nanos();
         for source in &settled {
             for envelope in stage_events(target, source, at) {
-                events.publish(envelope).await;
+                events.publish(envelope);
             }
         }
     }
@@ -572,10 +568,10 @@ impl Worker for SpaceLinkWorker {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet, VecDeque};
-    use std::future::Future;
     use std::num::NonZeroUsize;
-    use std::pin::Pin;
     use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use brain_core::{MemoryId, NamespaceId, SpaceId};
@@ -592,6 +588,7 @@ mod tests {
         run_link_pass, LinkCommit, LinkPassReport, LinkSettled, PlannedSpaceLinks, SpaceBackoff,
         SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, StageEvents,
     };
+    use crate::context::WorkerContext;
     use crate::worker::Worker;
     use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
     use crate::workers::space_derivation::{
@@ -824,9 +821,8 @@ mod tests {
     }
 
     impl StageEvents for Recorded {
-        fn publish(&self, envelope: EventEnvelope) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        fn publish(&self, envelope: EventEnvelope) {
             self.events.borrow_mut().push(envelope);
-            Box::pin(async {})
         }
     }
 
@@ -1177,6 +1173,72 @@ mod tests {
                 temporal.stage_payload,
                 Some(StagePayload::TemporalEdge(p)) if p.edges_written == written
             ));
+        }
+    }
+
+    struct ZeroDispatcher;
+    impl brain_embed::Dispatcher for ZeroDispatcher {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { Ok([0.0_f32; brain_embed::VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0_f32; brain_embed::VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0u8; 16]
+        }
+    }
+
+    /// Settling a batch appends one record, the link commit, whatever the
+    /// number of sources it settles. Each settled source's two stage events
+    /// reach the shard's bus as soon as the commit answers, with no further
+    /// log append or wait between them.
+    #[test]
+    fn settled_sources_publish_stage_events_without_wal_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = crate::test_support::shard_fixture_with_open_stores(
+            dir.path(),
+            Arc::new(ZeroDispatcher),
+            3,
+        );
+        let ctx = WorkerContext {
+            ops: Rc::new(
+                brain_ops::test_support::ops_context_for_tests_owning_tempdir(fixture.executor),
+            ),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        for queued in [1, 40] {
+            let mut bus = ctx.ops.events.receiver();
+            let port = FakePort::new(vec![(space_a(), mems(1, queued))]);
+            let backoff = RefCell::new(SpaceBackoff::default());
+
+            let report = block_on(run_link_pass(&port, &ctx, &backoff, 256, NOW, &|| false));
+
+            let commits = port
+                .take_calls()
+                .into_iter()
+                .filter(|call| matches!(call, Call::Commit(..)))
+                .count();
+            assert_eq!(commits, report.batches, "one record per committed batch");
+            assert_eq!(report.batches, (queued as usize).div_ceil(MAX_LINK_SOURCES));
+            assert_eq!(report.settled, queued as usize);
+
+            let mut per_source: HashMap<MemoryId, Vec<StageKind>> = HashMap::new();
+            while let Ok(event) = bus.try_recv() {
+                assert_eq!(event.event_type, EventType::StageCompleted);
+                assert_eq!(event.space_id, space_a().space());
+                per_source
+                    .entry(event.memory_id)
+                    .or_default()
+                    .push(event.stage_kind.unwrap());
+            }
+            assert_eq!(per_source.len(), queued as usize);
+            for kinds in per_source.values() {
+                assert_eq!(kinds, &vec![StageKind::AutoEdge, StageKind::TemporalEdge]);
+            }
         }
     }
 }

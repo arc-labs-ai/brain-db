@@ -89,7 +89,7 @@ use crate::wal::payload::{
     EncodePayload, PhaseBodyRecord, ReclaimPayload, WalPayload, WalPayloadError,
 };
 use crate::wal::reader::{DecodeFailure, WalReadError, WalReader};
-use crate::wal::record::{WalRecord, FLAG_SUBSCRIBE_EVENT};
+use crate::wal::record::WalRecord;
 use crate::wal::segment::WAL_SEGMENT_HEADER_LEN;
 
 // ---------------------------------------------------------------------------
@@ -1007,27 +1007,6 @@ pub fn recover(
             continue;
         }
 
-        // Subscribe-replay change-feed events ride the WAL under the same
-        // record kinds as the durable write records, distinguished only by
-        // this flag. They are not state mutations — the durable record
-        // carries the data recovery needs — so skip them here. (Decoding
-        // their CBOR body as a typed-graph row would fail outright.) A
-        // flagged event outside a transaction is a clean boundary; one
-        // buffered inside an open txn is not, so only advance when idle.
-        if record.flags & FLAG_SUBSCRIBE_EVENT != 0 {
-            records_skipped += 1;
-            if active_txn.is_none() {
-                advance_tail(
-                    &reader,
-                    lsn,
-                    &mut last_good_lsn,
-                    &mut good_tail_offset,
-                    &mut good_tail_segment_seq,
-                );
-            }
-            continue;
-        }
-
         let payload = record
             .typed_payload()
             .map_err(|source| RecoveryError::PayloadDecodeError { lsn, source })?;
@@ -1613,21 +1592,10 @@ fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryEr
         | WalPayload::TxnBegin(_)
         | WalPayload::TxnCommit(_)
         | WalPayload::TxnAbort(_) => Ok(Home::Shard),
-        // Two phase-body kinds carry no tenant row. An `Audit` entry and a
-        // `StageCompleted` change-feed notification both reach a sink only to
-        // keep the LSN watermark monotonic, and neither names a namespace to
-        // route on — so the shard store is where they belong by nature, not by
-        // default. (A `StageCompleted` record is normally dropped on its
-        // `FLAG_SUBSCRIBE_EVENT` before it ever reaches here; this arm is what
-        // makes an unflagged one routable rather than a refusal.)
-        WalPayload::PhaseBody(record)
-            if matches!(
-                record.kind,
-                WalRecordKind::Audit | WalRecordKind::StageCompleted
-            ) =>
-        {
-            Ok(Home::Shard)
-        }
+        // An `Audit` entry carries no tenant row: it reaches a sink only to
+        // keep the LSN watermark monotonic and names no namespace to route
+        // on, so the shard store is where it belongs.
+        WalPayload::PhaseBody(record) if record.kind == WalRecordKind::Audit => Ok(Home::Shard),
         // Every other body is a tenant row, and the namespace it was written
         // under is inside the body. This crate does not depend on the row types
         // the body encodes, so the caller reads it.
@@ -1776,6 +1744,10 @@ fn ensure_slot_capacity(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    /// A header flag bit. No record kind defines a flag, so a typed space
+    /// record carrying one is refused.
+    const UNDEFINED_FLAG: u8 = 0x01;
     use crate::arena::file::ArenaFile;
     use crate::arena::slot::VECTOR_DIM;
     use crate::wal::kinds::WalRecordKind;
@@ -2299,7 +2271,7 @@ mod tests {
         let wal = fresh_wal_dir(&dir);
         let mut arena = fresh_arena(&dir, 2);
         let mut record = exact_derivation_record();
-        record.flags = FLAG_SUBSCRIBE_EVENT;
+        record.flags = UNDEFINED_FLAG;
         write_via_wal(&wal, vec![record]);
         let sinks = Sinks::new();
         assert!(matches!(
@@ -2515,7 +2487,7 @@ mod tests {
             let wal = fresh_wal_dir(&dir);
             let mut arena = fresh_arena(&dir, 2);
             let mut record = space_request_record(kind, 21);
-            record.flags = FLAG_SUBSCRIBE_EVENT;
+            record.flags = UNDEFINED_FLAG;
             write_via_wal(&wal, vec![record]);
             let sinks = Sinks::new();
             let result = recover(&mut arena, &wal, uuid(1), &sinks);
@@ -2817,7 +2789,7 @@ mod tests {
     fn assert_space_index_flags_refused(kind: WalRecordKind) {
         let mut record = space_index_record(kind, 31);
         record.lsn = Lsn(1);
-        record.flags = FLAG_SUBSCRIBE_EVENT;
+        record.flags = UNDEFINED_FLAG;
         assert_space_index_envelope_refused(kind, 1, &[record]);
     }
 
@@ -2974,7 +2946,7 @@ mod tests {
         let wal = fresh_wal_dir(&dir);
         let mut arena = fresh_arena(&dir, 2);
         let mut record = exact_claim_record();
-        record.flags = FLAG_SUBSCRIBE_EVENT;
+        record.flags = UNDEFINED_FLAG;
         write_via_wal(&wal, vec![record]);
         let sinks = Sinks::new();
         assert!(matches!(
@@ -3053,7 +3025,7 @@ mod tests {
         for bad_record in [
             {
                 let mut record = exact_transaction_record();
-                record.flags = FLAG_SUBSCRIBE_EVENT;
+                record.flags = UNDEFINED_FLAG;
                 record
             },
             {
@@ -3116,7 +3088,7 @@ mod tests {
             let mut arena = fresh_arena(&dir, 2);
             let mut record = exact_encode_record();
             if flagged {
-                record.flags = FLAG_SUBSCRIBE_EVENT;
+                record.flags = UNDEFINED_FLAG;
             } else {
                 record.payload.clear();
             }
@@ -3825,78 +3797,6 @@ mod tests {
             .filter(|p| matches!(p, WalPayload::PhaseBody(_)))
             .count();
         assert_eq!(graph_count, 3);
-    }
-
-    /// Build a flagged `StageCompleted` notification record the way
-    /// `OpsContext::publish_notification` does: opaque-body kind,
-    /// `FLAG_SUBSCRIBE_EVENT` set, arbitrary CBOR-shaped body (recovery
-    /// never decodes it — the flag alone routes it to skip).
-    fn stage_completed_record(body: Vec<u8>) -> WalRecord {
-        use crate::wal::payload::PhaseBodyRecord;
-        let mut rec = WalRecord::from_typed(
-            Lsn(0),
-            0,
-            1_700_000_000_000_000_003,
-            0xF00D,
-            &WalPayload::PhaseBody(PhaseBodyRecord::new(
-                WalRecordKind::StageCompleted,
-                brain_core::SpaceId::default(),
-                body,
-            )),
-        );
-        rec.flags = FLAG_SUBSCRIBE_EVENT;
-        rec
-    }
-
-    #[test]
-    fn recovery_skips_flagged_stage_completed_records() {
-        // Unlike typed-graph kinds, `StageCompleted` has no separate
-        // durable write record at all — the flagged notification record
-        // IS the only WAL trace of the event. Recovery must still skip
-        // it (it's not state to hydrate into any table): this is the
-        // crash-recovery guard mirroring the typed-graph
-        // `FLAG_SUBSCRIBE_EVENT` skip precedent
-        // (`brain-metadata/tests/recovery_integration.rs`), scoped to
-        // this crate's own `InMemoryMetadataSink` harness.
-        let dir = tempfile::tempdir().unwrap();
-        let wal_dir = fresh_wal_dir(&dir);
-        // A body that would fail to rkyv-decode as any substrate row —
-        // proves recovery never attempts to interpret it, just skips on
-        // the flag.
-        let cbor_like_body = b"\xa1istage_kindA".to_vec();
-        let records = vec![
-            encode_record(0),
-            stage_completed_record(cbor_like_body),
-            encode_record(1),
-        ];
-        write_via_wal(&wal_dir, records);
-
-        let mut arena = fresh_arena(&dir, 16);
-        let sink = Sinks::new();
-        let (report, _alloc) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
-
-        assert_eq!(
-            report.records_replayed, 2,
-            "only the two substrate Encode records replay"
-        );
-        assert_eq!(
-            report.records_skipped, 1,
-            "the flagged StageCompleted notification record is skipped, not applied"
-        );
-        assert_eq!(report.records_discarded, 0);
-
-        // Substrate slots 0/1 populated normally; the flagged record
-        // never reached the sink.
-        for slot in 0..2u64 {
-            let s = arena.slot(slot);
-            assert!(s.is_occupied(), "slot {slot} should be occupied");
-        }
-        let applied = sink.applied();
-        assert_eq!(applied.len(), 2, "sink sees only the two Encode records");
-        assert!(
-            applied.values().all(|p| matches!(p, WalPayload::Encode(_))),
-            "no StageCompleted payload reached the sink"
-        );
     }
 
     // ----- Multi-cycle crash consistency (reopen truncates the tail) ----

@@ -18,9 +18,8 @@ After recovery, the shard's state satisfies:
 3. Open a WalReader over the whole wal/ directory; every segment's header is validated.
 4. Replay records in strict LSN order:
    a. Skip any record whose lsn <= durable_lsn.
-   b. Skip any record flagged FLAG_SUBSCRIBE_EVENT.
-   c. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
-   d. For each applied record, write the slot into the arena and call sink.apply.
+   b. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
+   c. For each applied record, write the slot into the arena and call sink.apply.
 5. Rebuild the SlotAllocator from the post-replay arena.
 6. Restore the shard-level HNSW corpora (§8). The five corpora do not recover alike. The memory HNSW tries the most-recent snapshot first, inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb. Exact-space vector indexes restore nothing at boot (§8).
 7. Open the WAL for new appends at next_lsn.
@@ -65,7 +64,7 @@ The iteration then yields records in strict LSN order. Per record:
 - Recompute CRC32C over the **header and payload as one contiguous run** and compare it to the footer's `payload_crc32c`. It is a single CRC over both, not a combination of two separate CRCs.
 - A mismatch on a fully-present record is **corruption**, which the reader reports separately from truncation so the driver can treat the two differently (§10.3).
 
-Recovery skips a record whose `lsn <= durable_lsn` and applies the rest. It also skips any record carrying `FLAG_SUBSCRIBE_EVENT` (§5).
+Recovery skips a record whose `lsn <= durable_lsn` and applies the rest.
 
 ## 5. Applying records
 

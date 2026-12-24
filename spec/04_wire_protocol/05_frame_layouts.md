@@ -2009,7 +2009,7 @@ Cognitive event types and typed-graph event types share one envelope on the wire
 
 #### 43.2 `StageCompleted` events (write-pipeline observability)
 
-For `EventType::StageCompleted`, `stage_kind`, `stage_outcome` and `stage_payload` are populated and the standard fields (`text`, `salience`, `kind`, ...) are zero-filled the same way typed-graph events zero-fill them; `memory_id` and `lsn` are always meaningful (they identify which write the stage belongs to and its WAL position).
+For `EventType::StageCompleted`, `stage_kind`, `stage_outcome` and `stage_payload` are populated and the standard fields (`text`, `salience`, `kind`, ...) are zero-filled the same way typed-graph events zero-fill them; `memory_id` identifies the write the stage belongs to. `lsn` is the position of the record that committed the stage (the `SPACE_LINK` or `SPACE_DERIVATION` record); a live event whose publisher does not know that position carries `0`.
 
 ```rust
 #[repr(u8)]

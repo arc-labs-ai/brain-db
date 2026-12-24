@@ -755,7 +755,7 @@ impl PhaseBodyRecord {
     pub fn new(kind: WalRecordKind, space_id: SpaceId, body: Vec<u8>) -> Self {
         debug_assert!(
             kind.has_opaque_body(),
-            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x51, 0x60..=0x61); got {kind:?}"
+            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x50, 0x60..=0x61); got {kind:?}"
         );
         Self {
             kind,
@@ -903,32 +903,6 @@ impl WalPayload {
         r.finish()?;
         Ok(payload)
     }
-
-    /// Decode a change-feed record of the given `kind` from `bytes`.
-    ///
-    /// A change-feed record carries the published subscribe event, not the
-    /// state the mutation wrote, and shares its kind byte with the durable
-    /// write record of the same mutation. Every change-feed record is framed
-    /// `space_id (16 B) || opaque body`, including the relation kinds whose
-    /// durable write records carry a first-class typed payload instead — so
-    /// a change-feed body is never decodable by [`Self::decode`], and the
-    /// record's `FLAG_SUBSCRIBE_EVENT` is what tells the two apart.
-    ///
-    /// The body stays opaque to the framing layer; subscribe-replay decodes
-    /// it into the event the live publish delivered.
-    pub fn decode_change_feed(kind: WalRecordKind, bytes: &[u8]) -> Result<Self, WalPayloadError> {
-        if !kind.has_opaque_body() {
-            return Err(WalPayloadError::NotChangeFeedKind(kind.as_u8()));
-        }
-        let mut r = Reader::new(bytes);
-        let space_id: SpaceId = r.array16()?.into();
-        let body = bytes[r.cursor..].to_vec();
-        Ok(Self::PhaseBody(PhaseBodyRecord {
-            kind,
-            space_id,
-            body,
-        }))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,9 +986,6 @@ pub enum WalPayloadError {
 
     #[error("blob_length {0} exceeds cap or remaining payload bytes")]
     BadBlobLength(u32),
-
-    #[error("record kind 0x{0:02X} carries no change-feed body")]
-    NotChangeFeedKind(u8),
 
     #[error("sealed_length {0} exceeds cap or remaining payload bytes")]
     BadSealedLength(u32),
@@ -2998,50 +2969,6 @@ mod tests {
             }
             other => panic!("expected Unlink, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn change_feed_frame_decodes_for_a_relation_kind() {
-        // A relation change-feed record shares kind 0x30 with the durable
-        // write record, so only the change-feed decoder can read it: the
-        // typed decoder reads the space prefix as a relation id and
-        // rejects the body.
-        let space = aid(0x91);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&<[u8; 16]>::from(space));
-        bytes.extend_from_slice(b"cbor-event-body");
-        match WalPayload::decode_change_feed(WalRecordKind::RelationCreate, &bytes).unwrap() {
-            WalPayload::PhaseBody(r) => {
-                assert_eq!(r.kind, WalRecordKind::RelationCreate);
-                assert_eq!(r.space_id, space);
-                assert_eq!(r.body, b"cbor-event-body".to_vec());
-            }
-            other => panic!("expected PhaseBody, got {other:?}"),
-        }
-        assert!(WalPayload::decode(WalRecordKind::RelationCreate, &bytes).is_err());
-    }
-
-    #[test]
-    fn change_feed_frame_rejects_a_substrate_kind() {
-        // Substrate records never carry a change-feed body — their durable
-        // record is the one subscribe-replay projects.
-        assert_eq!(
-            WalPayload::decode_change_feed(WalRecordKind::Link, &[0u8; 16]),
-            Err(WalPayloadError::NotChangeFeedKind(
-                WalRecordKind::Link.as_u8()
-            ))
-        );
-    }
-
-    #[test]
-    fn change_feed_frame_rejects_short_prefix() {
-        assert_eq!(
-            WalPayload::decode_change_feed(WalRecordKind::RelationSupersede, &[0u8; 15]),
-            Err(WalPayloadError::Underrun {
-                needed: 16,
-                had: 15
-            })
-        );
     }
 
     /// A minimal sealed ENCODE payload. The blobs are opaque to this layer, so

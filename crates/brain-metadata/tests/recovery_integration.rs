@@ -1694,35 +1694,15 @@ fn scenario_i_entity_create_phase_body_replays() {
         other => panic!("expected a decoded record, got {other:?}"),
     }
 
-    // Reproduce production exactly: each create_entity emits TWO WAL
-    // records under kind=EntityCreate — the durable rkyv row (above) and a
-    // CBOR-encoded subscribe-replay event. The event record carries the
-    // FLAG_SUBSCRIBE_EVENT bit; recovery must skip it (rkyv-decoding its
-    // CBOR body is exactly the crash this test guards against).
-    // Any non-rkyv body models the collision; recovery skips on the flag
-    // before it ever tries to decode, so the bytes only need to be
-    // something the rkyv codec would choke on (as the real CBOR body does).
-    let cbor_event_body = b"\xa1ientity_idkPriya Patel".to_vec();
-    let event_payload = WalPayload::PhaseBody(PhaseBodyRecord::new(
-        WalRecordKind::EntityCreate,
-        aid(1),
-        cbor_event_body,
-    ));
-    let mut event_record = WalRecord::from_typed(Lsn(0), 0, T0 + 1, 1, &event_payload);
-    event_record.flags = brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT;
-
-    // Full loop: append both via the real WAL, crash, recover.
-    env.write_wal_records(vec![record(payload, T0), event_record]);
+    // Full loop: append via the real WAL, crash, recover.
+    env.write_wal_records(vec![record(payload, T0)]);
 
     let mut arena = env.open_arena();
     let meta = env.open_meta();
     let (report, _alloc) =
         recover(&mut arena, &env.wal_dir, SHARD_UUID, &OneStore::of(&meta)).expect("recover");
-    assert_eq!(report.records_replayed, 1, "only the durable row replays");
-    assert_eq!(
-        report.records_skipped, 1,
-        "the flagged subscribe-event record is skipped, not applied"
-    );
+    assert_eq!(report.records_replayed, 1, "the durable row replays");
+    assert_eq!(report.records_skipped, 0);
     assert_eq!(report.records_discarded, 0);
 
     let rtxn = meta.read_txn().unwrap();

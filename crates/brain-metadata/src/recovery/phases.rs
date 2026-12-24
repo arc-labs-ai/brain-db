@@ -1341,13 +1341,10 @@ impl super::PhaseReplay for MetadataDb {
             }
             WalRecordKind::StatementVoid => self.apply_statement_void(lsn, &record.body),
             WalRecordKind::StatementRetier => self.apply_statement_retier(lsn, &record.body),
-            // Two kinds carry no durable state and are the only
-            // phase bodies this sink advances past. `Audit` is an
-            // extractor/resolution audit entry; `StageCompleted` is
-            // a subscribe-replay change-feed record, which the
-            // recovery driver already drops on its
-            // `FLAG_SUBSCRIBE_EVENT` before the sink sees it.
-            WalRecordKind::Audit | WalRecordKind::StageCompleted => self.bump_next_lsn(lsn),
+            // `Audit`, an extractor/resolution audit entry, carries no
+            // durable state and is the only phase body this sink
+            // advances past.
+            WalRecordKind::Audit => self.bump_next_lsn(lsn),
             // Every phase body must have an explicit replay policy.
             other => Err(MetadataSinkError::Corruption(format!(
                 "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \

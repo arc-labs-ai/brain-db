@@ -47,9 +47,8 @@
 //! Relations (`RelationCreate` / `RelationSupersede` /
 //! `RelationTombstone`, `0x30..=0x32`) are NOT defined here — they ride
 //! first-class typed `WalPayload` variants (`RelationLink` /
-//! `RelationSupersede` / `RelationTombstone`). `Audit` (`0x50`) and
-//! `StageCompleted` (`0x51`) have no body here; recovery only advances
-//! `next_lsn` past them.
+//! `RelationSupersede` / `RelationTombstone`). `Audit` (`0x50`) has no
+//! body here; recovery only advances `next_lsn` past it.
 
 use brain_core::{EvidenceEntry, EvidenceOverflowId};
 

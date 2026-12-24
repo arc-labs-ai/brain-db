@@ -3967,7 +3967,7 @@ async fn settle_committed(
         mention_edges: counts.mentions,
         ..ExtractorItemCounts::zero()
     };
-    publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason).await;
+    publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason);
 }
 
 /// Run one micro-batch end to end: resolve each queued id to its text, put the
@@ -4109,7 +4109,7 @@ async fn process_chunk(
         };
         let produced_statements = counts.statements > 0;
         let space_id = memory_scope_and_session(store, *memory_id).0.space();
-        publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason).await;
+        publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason);
         // Event-shaped statements make the memory Episodic. Timeless
         // facts and preferences make it Semantic.
         if !extraction_retry_pending && produced_statements {
@@ -8676,12 +8676,6 @@ fn audit_status_from_byte(byte: u8) -> StageAuditStatus {
     }
 }
 
-/// Publish a `StageCompleted{Extractor}` event so subscribers waiting
-/// via `--wait` can decrement their pending-stage checklist for this
-/// memory. Durable: WAL-appended (via
-/// [`brain_ops::OpsContext::publish_stage_event`]) as well as
-/// bus-published, so a subscriber that registers after this event
-/// fires can still recover it through WAL-tail replay.
 /// Whether `type_id` names an entity type some schema declares.
 ///
 /// `declared` holds the names the system schema and the writing namespace
@@ -8708,7 +8702,12 @@ fn entity_type_is_declared(
     }
 }
 
-async fn publish_extracted_graph(
+/// Publish a `StageCompleted{Extractor}` event on the shard's bus so
+/// subscribers waiting via `--wait` can decrement their pending-stage
+/// checklist for this memory. The event appends no log record: the
+/// derivation record that settled the extraction is its durable position,
+/// and subscribe replay derives the event from that record.
+fn publish_extracted_graph(
     ctx: &WorkerContext,
     memory_id: MemoryId,
     space_id: SpaceId,
@@ -8769,7 +8768,7 @@ async fn publish_extracted_graph(
         space_id,
         vector: None,
     };
-    ctx.ops.publish_stage_event(envelope).await;
+    ctx.ops.publish_stage_event(envelope);
 }
 
 fn decide_status(outcome: &PipelineOutcome, counts: ExtractorItemCounts) -> (u8, String) {

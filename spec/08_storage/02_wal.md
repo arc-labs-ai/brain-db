@@ -267,12 +267,7 @@ Each type's payload format is specified below.
 
 ### 4. Flags byte
 
-The `flags` byte carries **exactly one** defined bit:
-
-| Bit | Name | Meaning |
-|---|---|---|
-| 0 | `FLAG_SUBSCRIBE_EVENT` | This record is a subscribe-replay change-feed event, not a state mutation. Recovery skips it. |
-| 1-7 | — | Reserved; zero |
+The `flags` byte defines **no** bit: every bit is reserved and written zero. A typed space record (`0x65..=0x70`) carrying a non-zero flags byte is refused at recovery.
 
 That is the whole of the flags byte. There is no transaction-membership bit, no coalescing bit and no replayed bit:
 
@@ -280,7 +275,7 @@ That is the whole of the flags byte. There is no transaction-membership bit, no 
 - **Coalescing** needs no flag because `UPDATE_SALIENCE` is *always* encoded with a count prefix, even for one tuple (§9). One uniform encoder beats branching on a flag.
 - **A replayed marker** would have to be written back into an append-only log, which the format does not permit. Idempotency is achieved by checking current state instead (see [`04_recovery.md`](04_recovery.md) §5).
 
-`FLAG_SUBSCRIBE_EVENT` exists because a typed-graph mutation is WAL-logged **twice**: once as the durable write record that recovery replays, and once as a CBOR-encoded change-feed event so subscribe-replay can reconstruct the feed after a restart. Both carry the same `record_type`, so the kind byte alone cannot tell them apart. The event record sets the flag; recovery skips flagged records, and subscribe-replay does the inverse.
+A change-feed event owns no record. One record is one fact: subscribe replay derives each event from the record that committed the change it reports (for `StageCompleted`, the `SPACE_DERIVATION` or `SPACE_LINK` record that settled the stage).
 
 ### 5. Exact-space ENCODE payload
 
@@ -604,7 +599,6 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x32 | RELATION_TOMBSTONE | tombstone |
 | 0x40 | SCHEMA_UPDATE | schema document |
 | 0x50 | AUDIT | extractor / resolution audit entry |
-| 0x51 | STAGE_COMPLETED | background-stage completion — **change feed only**, see below |
 | 0x60 | SPACE_CREATE | space registry row provisioned |
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
 | 0x64 | Reserved | Retired standalone RESTORE_MEMORY |
@@ -731,7 +725,7 @@ kind to select entity or statement embeddings. Entity vector bodies use the
 
 Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Relation create, supersede and tombstone use typed payloads so recovery can rebuild the unified edge row and its sidecar atomically. `SPACE_TRANSACTION` uses the grouped member decoder for memory lifecycle mutations (§6).
 
-**`STAGE_COMPLETED` (0x51) is not state.** It is a subscribe-replay change-feed record — the durable backing for a `StageCompleted` event — and there is no table it hydrates, unlike every typed-graph write which has a durable counterpart. It is always flagged `FLAG_SUBSCRIBE_EVENT` and **recovery skips it**, exactly like the flagged typed-graph event records. A replay that applied it would be replaying a notification.
+**A stage completion owns no record.** A `StageCompleted` event is derived from the record that settles its stage: a `SPACE_LINK` record settles each source's `AutoEdge` and `TemporalEdge` stages, and a `SPACE_DERIVATION` extraction entry settles its memory's `Extractor` stage. The live publish appends nothing to the log.
 
 On startup, recovery replays standalone records by their supported kinds and
 dispatches `SPACE_TRANSACTION` records to the exact generation owner. Derived

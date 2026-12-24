@@ -361,31 +361,6 @@ pub enum GraphEventPayload {
     SchemaUpdated(SchemaUpdatedEvent),
 }
 
-/// Durable WAL-body counterpart to a `StageCompleted` subscribe event.
-///
-/// Typed-graph events (above) don't carry a real `memory_id` — they
-/// zero-fill it and rely on their own typed body for identity. Stage
-/// events are keyed on the real source memory, so unlike
-/// [`GraphEventPayload`] this body carries `memory_id` itself rather
-/// than depending on substrate fields the durable record framing
-/// otherwise supplies.
-///
-/// CBOR-encoded and appended as an opaque-body WAL record (kind
-/// `StageCompleted`, always flagged `FLAG_SUBSCRIBE_EVENT`) alongside
-/// the live bus publish, mirroring how typed-graph events get a
-/// durable, subscribe-replayable counterpart. There is no separate
-/// "durable write record" for a stage completion the way there is for
-/// typed-graph mutations — this WAL record *is* the sole durable
-/// trace of the event, so recovery must still skip it via the flag
-/// (it is not state to hydrate into any table).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct StageCompletedEventBody {
-    pub memory_id: WireMemoryId,
-    pub stage_kind: StageKind,
-    pub stage_outcome: StageOutcome,
-    pub stage_payload: StagePayload,
-}
-
 // ---------------------------------------------------------------------------
 // Entity events.
 // ---------------------------------------------------------------------------

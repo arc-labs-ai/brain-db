@@ -11,7 +11,6 @@
 //! `Arc`, so nothing in the type system stops a caller from moving one
 //! across threads.
 
-use crate::clock::now_unix_nanos;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +34,6 @@ use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
 use crate::subscribe::{EventBus, EventEnvelope, SubscriptionRegistry};
 use crate::txn::TxnStore;
-use crate::writer::WalSink;
 
 /// Default bounded poll window for the one-shot SUBSCRIBE dispatcher
 /// path. The long-lived stream bypasses this entirely.
@@ -293,23 +291,6 @@ pub struct OpsContext {
     /// time we get here `Enabled(encoder)` always means a working
     /// encoder.
     pub cross_encoder: CrossEncoderSlot,
-    /// WAL append sink for the opaque-body subscribe-replay
-    /// pipeline. typed-graph handlers (the `crate::handlers`
-    /// modules) call the typed-graph WAL-append helper after their successful
-    /// redb commit; that helper appends a `WalPayload::PhaseBody`
-    /// record carrying the CBOR-encoded
-    /// [`brain_protocol::GraphEventPayload`] body, then
-    /// publishes the matching [`EventEnvelope`] on the bus with the
-    /// WAL-assigned LSN. When `None`, the helper falls back to a
-    /// pure bus publish (test wiring / no-schema deployments).
-    ///
-    /// typed-graph ops are post-commit WAL'd (not pre-commit like
-    /// substrate ENCODE/FORGET): redb is the source of truth for
-    /// typed-graph state; the WAL record exists purely so subscribe-
-    /// replay can reconstruct the event stream. A crash between
-    /// commit and WAL append loses the matching subscribe event for
-    /// that op, not the underlying typed-graph data.
-    pub wal_sink: Option<Arc<dyn WalSink>>,
     /// Per-shard read-path retriever metric family. Shared by `Arc`
     /// with `brain-server`'s `/metrics` exposition. The RECALL handler
     /// records per-lane invocations / candidates / latency here after
@@ -535,7 +516,6 @@ impl OpsContext {
             graph_retriever,
             entity_vector_index: None,
             cross_encoder: CrossEncoderSlot::Disabled,
-            wal_sink: None,
             retriever_metrics: Arc::new(RetrieverMetrics::new()),
             query_metrics: Arc::new(QueryMetrics::new()),
         }
@@ -786,16 +766,6 @@ impl OpsContext {
         self
     }
 
-    /// Install (or clear) the WAL sink for opaque-body event
-    /// publishing. The shard's spawn path wires the same sink that
-    /// the writer uses, so substrate and typed-graph events share one
-    /// LSN domain.
-    #[must_use]
-    pub fn with_wal_sink(mut self, sink: Option<Arc<dyn WalSink>>) -> Self {
-        self.wal_sink = sink;
-        self
-    }
-
     /// Install the shared read-path metric families. The server calls
     /// this once at shard startup with the same `Arc`s it stashes on
     /// the `ShardHandle`, so the RECALL handler and `/metrics`
@@ -812,145 +782,19 @@ impl OpsContext {
         self
     }
 
-    /// Publish a opaque-body notification event: WAL-append the
-    /// CBOR-encoded payload (if a sink is wired), then publish to the
-    /// bus with the assigned LSN. The `kind` discriminates the WAL
-    /// record type so subscribe-replay can decode it back into the
-    /// matching payload variant.
+    /// Publish a `StageCompleted` event on the shard's bus.
     ///
-    /// Generic over the payload type so every category of durable,
-    /// subscribe-replayable notification (typed-graph events today,
-    /// `StageCompleted` events as of this method) shares one
-    /// append-then-publish path instead of each growing its own copy.
-    /// There's nothing graph-specific left in the body of this
-    /// function — `P` only needs to be CBOR-serialisable.
-    ///
-    /// `make_envelope` builds the bus envelope from the assigned LSN.
-    /// Most callers will just stamp `lsn` and clone their payload in.
-    pub async fn publish_notification<F, P>(
-        &self,
-        kind: brain_storage::wal::kinds::WalRecordKind,
-        payload: P,
-        space_id: brain_core::SpaceId,
-        make_envelope: F,
-    ) where
-        P: serde::Serialize,
-        F: FnOnce(u64, P) -> EventEnvelope,
-    {
+    /// The event owns no log record: the commit record that settled the
+    /// stage is its durable position, and subscribe replay derives the
+    /// same event from that record. `env.lsn` is that commit record's LSN
+    /// when the caller knows it, else 0 (no position). The envelope must
+    /// carry its stage kind, outcome and payload.
+    pub fn publish_stage_event(&self, env: EventEnvelope) {
         debug_assert!(
-            kind.has_opaque_body(),
-            "publish_notification expects a opaque-body WalRecordKind, got {kind:?}"
+            env.stage_kind.is_some() && env.stage_outcome.is_some(),
+            "a stage event names its stage and outcome"
         );
-        let lsn = if let Some(sink) = &self.wal_sink {
-            // CBOR-encode the notification event, then frame it in the same
-            // opaque-body envelope every other opaque-body record uses:
-            // `space_id (16 B) || body`. `WalPayload::decode` strips that
-            // 16-byte prefix before handing the body to subscribe-replay's
-            // `from_wal_record`, so the prefix is mandatory — without it the
-            // CBOR body would be decoded starting 16 bytes in and fail.
-            let body = {
-                let mut buf = Vec::with_capacity(16);
-                buf.extend_from_slice(&<[u8; 16]>::from(space_id));
-                match ciborium::into_writer(&payload, &mut buf) {
-                    Ok(()) => buf,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "CBOR encode of notification event failed; publishing without a durable position; event cannot be replayed"
-                        );
-                        self.events.publish_prestamped(make_envelope(0, payload));
-                        return;
-                    }
-                }
-            };
-            let body_len = body.len();
-            let record = brain_storage::wal::record::WalRecord {
-                lsn: brain_storage::wal::record::Lsn(0),
-                kind,
-                // Mark as a subscribe-replay change-feed event so recovery
-                // skips it — the durable write record (if this notification
-                // has one, as typed-graph events do) carries the state.
-                // Without this flag, recovery would try to rkyv-decode this
-                // CBOR body as a row and fail (kinds collide across the two
-                // record classes).
-                flags: brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT,
-                timestamp_ns: now_unix_nanos(),
-                space_id_lo64: 0,
-                payload: body,
-            };
-            match sink.append(record).await {
-                Ok(lsn) => {
-                    tracing::trace!(
-                        ?kind,
-                        body_len,
-                        lsn = lsn.raw(),
-                        "notification event WAL-recorded"
-                    );
-                    lsn.raw()
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "notification event WAL append failed; publishing without a durable position; event cannot be replayed"
-                    );
-                    0
-                }
-            }
-        } else {
-            // Without a WAL sink the event has no durable position and cannot
-            // be replayed, so publish it with LSN 0.
-            0
-        };
-        let env = make_envelope(lsn, payload);
         self.events.publish_prestamped(env);
-    }
-
-    /// Publish a `StageCompleted` event durably: WAL-append a
-    /// [`brain_protocol::StageCompletedEventBody`] notification record
-    /// (via [`Self::publish_notification`]) and publish to the bus, so
-    /// a subscriber that registers *after* the stage already finished
-    /// can still recover the event through WAL-tail replay — closing
-    /// the same ack-then-subscribe race that typed-graph events solved
-    /// via [`Self::publish_notification`] already.
-    ///
-    /// Callers (background workers) build the full [`EventEnvelope`]
-    /// themselves — same shape as their current bus-only
-    /// `ctx.ops.events.publish(envelope)` call — and hand it here
-    /// instead. `env.stage_kind` / `env.stage_outcome` /
-    /// `env.stage_payload` MUST all be `Some(_)`; every real stage
-    /// publisher populates all three together (see
-    /// [`EventEnvelope::stage_kind`]'s doc). The `lsn` field is
-    /// overwritten with the assigned LSN before publishing —
-    /// callers don't need to pre-stamp it.
-    pub async fn publish_stage_event(&self, mut env: EventEnvelope) {
-        let (Some(stage_kind), Some(stage_outcome), Some(stage_payload)) =
-            (env.stage_kind, env.stage_outcome, env.stage_payload.clone())
-        else {
-            tracing::warn!(
-                "publish_stage_event: envelope missing stage_kind/stage_outcome/stage_payload; \
-                 publishing without a durable position; event cannot be replayed"
-            );
-            env.lsn = 0;
-            self.events.publish_prestamped(env);
-            return;
-        };
-        let body = brain_protocol::StageCompletedEventBody {
-            memory_id: env.memory_id.into(),
-            stage_kind,
-            stage_outcome,
-            stage_payload,
-        };
-        let space_id = env.space_id;
-        self.publish_notification(
-            brain_storage::wal::kinds::WalRecordKind::StageCompleted,
-            body,
-            space_id,
-            move |lsn, _body| {
-                env.lsn = lsn;
-                env
-            },
-        )
-        .await;
     }
 }
 

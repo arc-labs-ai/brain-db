@@ -607,7 +607,6 @@ async fn wal_persists_across_restart() {
                 WalRecordKind::Encode
                     | WalRecordKind::CheckpointBegin
                     | WalRecordKind::CheckpointEnd
-                    | WalRecordKind::StageCompleted
             ),
             "unexpected WAL record kind {:?}",
             r.kind
