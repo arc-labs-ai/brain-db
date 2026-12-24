@@ -151,7 +151,6 @@ use brain_workers::{
 
 use self::adapters::{
     install_wal_checkpoint_barrier, ArenaSpaceVectorSource, RedbRebuildSource, ShardSnapshotSource,
-    WalDirRetentionSource,
 };
 use flume::{Receiver, Sender};
 use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement};
@@ -6713,12 +6712,6 @@ fn spawn_shard_with_bounds(
             );
             drop(tenant_stores);
 
-            let wal_retention_source: Arc<dyn WalRetentionSource> =
-                Arc::new(WalDirRetentionSource::new(
-                    wal_dir_for_executor.clone(),
-                    shard_uuid,
-                    metadata.clone(),
-                ));
             let source = ShardSnapshotSource::new(
                 shard_uuid,
                 snapshots_root_for_executor,
@@ -6741,6 +6734,8 @@ fn spawn_shard_with_bounds(
                     return;
                 }
             };
+            let wal_retention_source: Arc<dyn WalRetentionSource> =
+                Arc::new(source.wal_retention_source());
             let snapshot_source: Rc<dyn SnapshotSource> = source.clone();
             let checkpoint_source: Rc<dyn CheckpointSource> = source;
             // Force a durable replay point once the WAL outgrows its bound.
@@ -8791,27 +8786,36 @@ fn recover_memory_index(
 }
 
 fn read_or_generate_uuid(path: &Path) -> Result<[u8; 16], ShardError> {
+    use brain_storage::layout::SHARD_UUID_TEMP_FILE;
+
+    let file_error = |source| ShardError::uuid_file(path.to_owned(), source);
     match std::fs::read(path) {
-        Ok(bytes) if bytes.len() == 16 => {
-            let mut out = [0u8; 16];
-            out.copy_from_slice(&bytes);
-            Ok(out)
+        Ok(bytes) => {
+            let uuid = bytes.try_into().map_err(|other: Vec<u8>| {
+                file_error(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("shard.uuid expected 16 bytes, got {}", other.len()),
+                ))
+            })?;
+            let temporary = path.with_file_name(SHARD_UUID_TEMP_FILE);
+            match std::fs::remove_file(&temporary) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(file_error(error)),
+            }
+            // Complete publication even if the prior boot stopped after rename.
+            std::fs::File::open(temporary.parent().expect("shard root"))
+                .and_then(|root| root.sync_all())
+                .map_err(file_error)?;
+            Ok(uuid)
         }
-        Ok(other) => Err(ShardError::uuid_file(
-            path.to_owned(),
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("shard.uuid expected 16 bytes, got {}", other.len()),
-            ),
-        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let uuid = uuid::Uuid::now_v7();
-            let bytes = *uuid.as_bytes();
-            std::fs::write(path, bytes)
-                .map_err(|source| ShardError::uuid_file(path.to_owned(), source))?;
+            let bytes = *uuid::Uuid::now_v7().as_bytes();
+            brain_storage::write_atomic_file(path, SHARD_UUID_TEMP_FILE, &bytes)
+                .map_err(file_error)?;
             Ok(bytes)
         }
-        Err(source) => Err(ShardError::uuid_file(path.to_owned(), source)),
+        Err(source) => Err(file_error(source)),
     }
 }
 
@@ -11198,6 +11202,32 @@ mod tests {
         std::fs::write(&path, canonical).unwrap();
         let uuid = read_or_generate_uuid(&path).expect("read existing");
         assert_eq!(uuid, canonical);
+    }
+
+    #[test]
+    fn read_or_generate_uuid_replaces_an_unpublished_partial_identity() {
+        let dir = TempDir::new().unwrap();
+        let path = brain_storage::ShardPaths::at(dir.path()).shard_uuid();
+        let temporary = path.with_file_name(brain_storage::layout::SHARD_UUID_TEMP_FILE);
+        std::fs::write(&temporary, b"short").unwrap();
+
+        let identity = read_or_generate_uuid(&path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), identity);
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn read_or_generate_uuid_keeps_the_published_identity_and_removes_a_stale_temporary() {
+        let dir = TempDir::new().unwrap();
+        let path = brain_storage::ShardPaths::at(dir.path()).shard_uuid();
+        let temporary = path.with_file_name(brain_storage::layout::SHARD_UUID_TEMP_FILE);
+        let identity = *uuid::Uuid::now_v7().as_bytes();
+        std::fs::write(&path, identity).unwrap();
+        std::fs::write(&temporary, b"short").unwrap();
+
+        assert_eq!(read_or_generate_uuid(&path).unwrap(), identity);
+        assert_eq!(std::fs::read(path).unwrap(), identity);
+        assert!(!temporary.exists());
     }
 
     #[test]

@@ -49,6 +49,8 @@ compile_error!(
 );
 
 pub mod arena;
+mod atomic_file;
+pub mod block_image;
 pub mod frames;
 pub mod layout;
 pub mod namespace_catalog;
@@ -61,6 +63,7 @@ mod space_stage;
 pub mod vector_index;
 pub mod wal;
 
+pub use atomic_file::write_atomic_file;
 pub use layout::{
     ensure_dirs, ensure_namespace_dirs_at, wal_segment_stats, NamespacePaths, ShardPaths,
     SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError, NAMESPACE_CATALOG_FILE, NS_DIR,

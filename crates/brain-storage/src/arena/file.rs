@@ -25,6 +25,18 @@
 //! shard holds its `ArenaFile` in an `Rc<RefCell<…>>` on one Glommio
 //! executor, so there is no cross-thread access and the `RefCell` catches
 //! any overlapping borrow at runtime.
+//!
+//! ## Capture
+//!
+//! A capture borrows the arena at a mutation boundary and preserves a block
+//! before its first overwrite. File reads see the original mapped bytes
+//! through the unified page cache. The image retains the length and header
+//! at that boundary, while the live mapping can continue to grow and change.
+//! Flushing the mapping makes bytes durable while leaving them writable, so
+//! a flush alone cannot provide a point-in-time image. Copy-before-overwrite
+//! gives that image while the copier releases the writer lock between blocks.
+//! A reactor mutation preserves at most one st_blksize read and write per
+//! touched block per capture, bounded by the captured extent.
 
 use core::ptr::NonNull;
 use std::ffi::c_void;
@@ -35,6 +47,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_DIM};
+use crate::block_image::{CaptureCell, ImageCapture};
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -193,6 +206,7 @@ pub enum ArenaGrowError {
 /// Owns one shard's `arena.bin` and the mmap'd view of it.
 pub struct ArenaFile {
     file: Arc<File>,
+    capture: Arc<CaptureCell>,
     base: NonNull<u8>,
     file_size: usize,
     capacity_slots: u64,
@@ -304,6 +318,7 @@ impl ArenaFile {
 
         Ok(Self {
             file: Arc::new(file),
+            capture: Arc::default(),
             base,
             file_size,
             capacity_slots: initial_capacity_slots,
@@ -402,6 +417,7 @@ impl ArenaFile {
 
         Ok(Self {
             file: Arc::new(file),
+            capture: Arc::default(),
             base,
             file_size,
             capacity_slots,
@@ -464,6 +480,8 @@ impl ArenaFile {
             None => {}
         }
 
+        self.preserve_header();
+
         // SAFETY: header lives at offset 0..HEADER_LEN; we hold &mut self,
         // so no other reference into the mmap exists.
         unsafe {
@@ -479,6 +497,17 @@ impl ArenaFile {
             return Err(ArenaBindError::MsyncFailed(io::Error::last_os_error()));
         }
         Ok(Some(fp))
+    }
+
+    /// Open a capture boundary while the arena has no mutable borrow. The
+    /// caller can send the returned handle to a blocking pool to finish it.
+    pub fn begin_capture(&self, target: File) -> io::Result<ImageCapture> {
+        self.capture
+            .begin(self.file.try_clone()?, target, |_, _| false)
+    }
+
+    fn preserve_header(&self) {
+        self.capture.write(0..HEADER_LEN as u64, || {});
     }
 
     /// Prepare a blocking flush of the arena's current extent. A separate shared
@@ -538,6 +567,8 @@ impl ArenaFile {
             self.capacity_slots
         );
         let off = HEADER_LEN + (idx as usize) * SLOT_SIZE;
+        self.capture
+            .write(off as u64..(off + SLOT_SIZE) as u64, || {});
         // SAFETY: idx is bounds-checked, so off + SLOT_SIZE ≤ file_size.
         // We hold `&mut self`, so no other reference into the mmap exists.
         unsafe {
@@ -588,6 +619,10 @@ impl ArenaFile {
 
         let new_file_size = HEADER_LEN + (new_capacity_slots as usize) * SLOT_SIZE;
         let fd = self.file.as_raw_fd();
+
+        // Growth extends past the captured extent. Only the header changes
+        // within that extent.
+        self.preserve_header();
 
         // 1. Extend file via fallocate.
         // SAFETY: fd is valid; offset=0, len=new_file_size are non-negative.
@@ -745,6 +780,103 @@ mod tests {
 
     fn open_fresh(dir: &tempfile::TempDir, capacity: u64) -> ArenaFile {
         ArenaFile::open(dir.path().join("arena.bin"), uuid(1), capacity).expect("open fresh")
+    }
+
+    #[test]
+    fn capture_preserves_copied_and_uncopied_slots_and_the_header_before_growth() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, DEFAULT_INITIAL_CAPACITY_SLOTS);
+        let block = arena.file.metadata().unwrap().blksize() as usize;
+        let first_slot_end = HEADER_LEN + SLOT_SIZE;
+        let copied_chunks = first_slot_end.div_ceil(block);
+        let uncopied = (copied_chunks * block - HEADER_LEN).div_ceil(SLOT_SIZE) as u64;
+        if uncopied >= arena.capacity_slots() {
+            arena.grow_to(uncopied + 1).unwrap();
+        }
+        let capacity = arena.capacity_slots();
+        arena.slot_mut(0).metadata.slot_version = 1;
+        arena.slot_mut(uncopied).metadata.slot_version = 2;
+        let expected = std::fs::read(dir.path().join("arena.bin")).unwrap();
+        let image = dir.path().join("captured.bin");
+        let capture = arena.begin_capture(File::create(&image).unwrap()).unwrap();
+        let mut copied = 0;
+        capture
+            .finish_with(|| {
+                copied += 1;
+                if copied == copied_chunks {
+                    arena.slot_mut(0).metadata.slot_version += 1;
+                    arena.slot_mut(uncopied).metadata.slot_version += 1;
+                    arena.grow_to(capacity + 1).unwrap();
+                    arena.bind_embedding_model(uuid(2)).unwrap();
+                    arena.slot_mut(capacity).metadata.slot_version = 1;
+                }
+            })
+            .unwrap();
+
+        assert_eq!(std::fs::read(&image).unwrap(), expected);
+        let captured = ArenaFile::open(&image, uuid(1), capacity).unwrap();
+        assert_eq!(captured.capacity_slots(), capacity);
+        assert_eq!(captured.embedding_model_fp_active(), None);
+    }
+
+    #[test]
+    fn a_capture_image_is_the_arena_at_its_start_while_writers_continue() {
+        use std::sync::mpsc::sync_channel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, DEFAULT_INITIAL_CAPACITY_SLOTS);
+        let capacity = arena.capacity_slots();
+        for idx in 0..capacity {
+            let slot = arena.slot_mut(idx);
+            slot.metadata.slot_version = u32::try_from(idx + 1).unwrap();
+            slot.refresh_crc();
+        }
+        let image = dir.path().join("captured.bin");
+        let capture = arena.begin_capture(File::create(&image).unwrap()).unwrap();
+        let reference = dir.path().join("reference.bin");
+        // The writer has not resumed since begin_capture.
+        std::fs::copy(dir.path().join("arena.bin"), &reference).unwrap();
+        std::thread::scope(|scope| {
+            let (step_tx, step_rx) = sync_channel(0);
+            let (changed_tx, changed_rx) = sync_channel(0);
+            let copier = scope.spawn(move || {
+                changed_rx.recv().unwrap();
+                capture
+                    .finish_with(|| {
+                        step_tx.send(()).unwrap();
+                        changed_rx.recv().unwrap();
+                    })
+                    .unwrap();
+            });
+            let mut idx = capacity;
+            loop {
+                idx = idx.checked_sub(1).unwrap_or(capacity - 1);
+                let slot = arena.slot_mut(idx);
+                slot.metadata.slot_version += 1;
+                slot.refresh_crc();
+                arena.grow_to(arena.capacity_slots() + 1).unwrap();
+                changed_tx.send(()).unwrap();
+                if step_rx.recv().is_err() {
+                    break;
+                }
+            }
+            copier.join().unwrap();
+        });
+        let captured = ArenaFile::open(&image, uuid(1), capacity).unwrap();
+        let expected = ArenaFile::open(&reference, uuid(1), capacity).unwrap();
+        assert_eq!(captured.capacity_slots(), expected.capacity_slots());
+        for idx in 0..capacity {
+            assert_eq!(
+                bytemuck::bytes_of(captured.slot(idx)),
+                bytemuck::bytes_of(expected.slot(idx))
+            );
+        }
+        assert_eq!(
+            std::fs::read(image).unwrap(),
+            std::fs::read(reference).unwrap()
+        );
     }
 
     // ---- Open / create paths ---------------------------------------------

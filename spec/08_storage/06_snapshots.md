@@ -11,39 +11,40 @@ checkpoints run far more often and never produce a bundle.
 The admin and worker surfaces still call a bundle a "snapshot" (`POST /v1/snapshots`, `SnapshotWorker`,
 `snapshots/`); the words name the same thing.
 
-## 1. Copying files: reflinks
+## 1. Copying files
 
-Every file is cloned through `reflink_or_copy`: the `FICLONE` ioctl (`0x4004_9409`, stable in the kernel UAPI
-[`include/uapi/linux/fs.h`](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h)), falling back to a
-byte copy where the filesystem has no reflinks (ext4). btrfs and xfs with `reflink=1` share blocks copy-on-write and
-clone a file in near-constant time. The first fallback per `errno` logs one `WARN` (`EOPNOTSUPP`: the filesystem has
-no reflinks; `EXDEV`: source and destination on different mounts).
+An in-place redb store is imaged at one boundary in its file writes. A supported filesystem can
+clone it with `FICLONE`. Otherwise, the writer preserves the original bytes of a block before its
+first overwrite and the blocking copier fills in the untouched blocks, releasing the lock between
+blocks. The arena uses the same block image. Other files are cloned or copied through
+`reflink_or_copy`.
 
 ## 2. The procedure
 
 `SnapshotSource::take_snapshot` (`crates/brain-server/src/shard/adapters.rs`):
 
-1. **Replay checkpoint.** Run the procedure of [`05_checkpointing.md`](05_checkpointing.md) §3. Its `durable_lsn` is
-   the bundle's `snapshot_lsn`; its id is the bundle id.
-2. **Bundle exclusion.** Take the shard's bundle exclusion and hold it until step 6 ends. No replay checkpoint
-   completes meanwhile, so the durable point recorded in the shard metadata store and the set of WAL segments
-   retention may retire stay fixed for the whole capture.
-3. **Capture**, on the blocking pool, into `snapshots/<id>.tmp/`, every file at its path relative to the shard root.
-   Each artifact is captured after every artifact that refers to it (§4):
+1. **Replay checkpoint.** Run the procedure of [`05_checkpointing.md`](05_checkpointing.md) §3.
+   Its id is the bundle id.
+2. **Recovery point.** Acquire the shard's bundle exclusion, read the live durable point `P`,
+   and pin WAL retention at `P`. Stage the shard's `metadata.redb` on the blocking pool and begin
+   the arena image on the shard reactor. Release the exclusion so replay checkpoints can proceed.
+3. **Capture.** Use the blocking pool to stage the remaining durable files in
+   `snapshots/<id>.tmp/` at their shard-relative paths:
    1. every generation records store (`ns/<ns>/spaces/<space>/generations/<gen>/records.redb`);
-   2. every WAL segment present — the whole tail, not cut at the checkpoint;
-   3. every other file under the shard root, except the snapshots root, every `derived/` directory, every `.staging/`
-      directory and the layout's derived and cache files (`entity.hnsw`, `statement.hnsw`, `llm_cache.redb`,
-      `aids.cache`).
+   2. the WAL tail covering replay above `P`;
+   3. the remaining files allowed by the layout's capture policy, including namespace control
+      stores, the catalog, key custody, and vector tips and segments.
+   Complete the arena image before verifying the staging directory.
 4. **Completeness.** The staged bundle is checked by the same rule restore applies (§5): every catalog namespace's
    control store, and for every active placement in it the generation's `space.json` and `records.redb`, must be
-   present. A space created during the capture fails the check; the bundle fails, its staging directory is removed
-   and the next cycle retries. An incomplete bundle is never published.
+   present. Every catalog namespace must also be registered in the captured shard metadata.
+   A namespace or generation created during capture can fail these checks. A failed capture is discarded.
 5. **Derived snapshots.** The memory HNSW and the derived HNSW indexes are dumped into the same directory. They are
-   caches over the captured rows, outside the manifest; a restore rebuilds them when their currency proof fails.
+   caches over the captured rows, outside the manifest. They are labelled with `P`. Restore rebuilds
+   indexes whose currency proof fails.
 6. **Publish.** Hash every captured file with BLAKE3 into `manifest.json`; fsync every file and directory, write and
    fsync the manifest, rename `<id>.tmp` to `<id>` and fsync the snapshots root. A crash at any point leaves either no
-   bundle or a complete one; boot removes interrupted staging directories.
+   bundle or a complete one. Boot removes interrupted staging directories. The detached task owns the WAL pin through capture and publication, including if the caller cancels.
 
 ## 3. Layout
 
@@ -81,32 +82,26 @@ The manifest:
 }
 ```
 
-`snapshot_lsn` is the opening checkpoint's `durable_lsn`: recovery resumes replay above it. The bundled WAL may hold
-later records, captured after the stores, and recovery replays them too.
+`snapshot_lsn` is the durable point in the bundle's shard metadata image. Recovery resumes replay
+above it. The WAL captured after the generation stores can include later records, which recovery
+replays as well.
 
 ## 4. Consistency: one crash-consistent cut
 
 A restored bundle must be a state a crash of the shard could have left, so that recovery is exactly crash recovery.
 That holds when every file is a consistent image of itself and every reference between files is satisfied:
 
-- **Each file is a consistent image.** A store the shard writes in place — the shard metadata store, each namespace
-  control store, each generation records store — is copied while no commit can land in it: an open store is copied
-  under its write slot; a closed store is copied and then confirmed still closed (a store opened during the copy is
-  copied again under its write slot). The WAL is append-only, and a torn final record in the active segment is what a
-  crash leaves; recovery truncates it ([`04_recovery.md`](04_recovery.md) §10.3). Vector segments are append-only
-  and published through their tip.
-- **References point backwards in capture order.** A generation store holds effects of WAL records, so the WAL is
-  captured after the stores and holds every record they reflect; no store holds an LSN the bundled WAL lacks, which
-  matters because some rows carry the LSN that last applied them. WAL records name space placements, keys and vector
-  frames, so those are captured after the WAL. The shard's durable point cannot move during the capture (§2 step 2),
-  so the WAL captured covers everything above it.
-- **The one forward reference is checked.** A placement names its generation's files. A space created after its
-  namespace's generations were captured would be named by a placement the bundle holds while its records store is
-  absent; step 4 refuses such a bundle.
-
-The cost: a copy holds one store's write slot at a time, for that store's clone. On a reflink filesystem that is the
-ioctl; on a byte-copy filesystem it is proportional to the store's size, and that store's writes wait for it. Replay
-checkpoints wait for the whole capture.
+- The shard metadata image records `P`. The checkpoint that recorded `P` persisted every
+  generation store before advancing the durable point. Each generation image is captured after
+  the shard metadata image and includes at least that prefix.
+- The WAL is captured after the generation images. Retention preserves replay from `P` while
+  the live durable point can advance. Restore replays `(P, tail]` using the same idempotent
+  application as crash recovery. A torn final record in the active segment is handled by normal
+  WAL recovery ([`04_recovery.md`](04_recovery.md) §10.3).
+- The staged inventory must contain the control and generation files referenced by the catalog
+  and active placements. The staged catalog must agree with the captured shard registry.
+- The arena captures its header, slots and file extent at one reactor mutation boundary. Growth
+  and later slot writes leave that image intact.
 
 ## 5. Restore
 

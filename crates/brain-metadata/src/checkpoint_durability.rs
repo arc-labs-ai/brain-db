@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::ops::Bound;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use brain_storage::block_image::CaptureCell;
 use parking_lot::Mutex;
 use redb::backends::FileBackend;
 use redb::{
@@ -55,91 +56,6 @@ impl From<&Metadata> for FileIdentity {
     }
 }
 
-#[derive(Debug, Default)]
-struct CaptureCell {
-    active: Mutex<Option<ActiveCapture>>,
-}
-
-#[derive(Debug)]
-struct ActiveCapture {
-    source: File,
-    target: File,
-    len_at_start: u64,
-    scratch: Vec<u8>,
-    copied: Vec<usize>,
-    failure: Option<io::Error>,
-}
-
-impl ActiveCapture {
-    fn new(source: File, target: File, metadata: &Metadata) -> io::Result<Self> {
-        // st_blksize is the filesystem's reported optimal I/O size.
-        let chunk_size = usize::try_from(metadata.blksize())
-            .ok()
-            .filter(|size| *size != 0)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid I/O block size"))?;
-        let chunks = metadata.len().div_ceil(chunk_size as u64);
-        let words =
-            usize::try_from(chunks.div_ceil(usize::BITS.into())).map_err(io::Error::other)?;
-        let mut copied = Vec::new();
-        copied.try_reserve_exact(words).map_err(io::Error::other)?;
-        copied.resize(words, 0);
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(chunk_size)
-            .map_err(io::Error::other)?;
-        scratch.resize(chunk_size, 0);
-        Ok(Self {
-            source,
-            target,
-            len_at_start: metadata.len(),
-            scratch,
-            copied,
-            failure: None,
-        })
-    }
-
-    fn chunk_size(&self) -> u64 {
-        self.scratch.len() as u64
-    }
-
-    fn preserve(&mut self, start: u64, end: u64) {
-        let end = end.min(self.len_at_start);
-        if self.failure.is_some() || start >= end {
-            return;
-        }
-        let chunk_size = self.chunk_size();
-        for chunk in start / chunk_size..end.div_ceil(chunk_size) {
-            if let Err(error) = self.copy_chunk(chunk) {
-                self.failure = Some(error);
-                break;
-            }
-        }
-    }
-
-    fn copy_chunk(&mut self, chunk: u64) -> io::Result<()> {
-        let word = &mut self.copied[(chunk / u64::from(usize::BITS)) as usize];
-        let bit = 1 << (chunk % u64::from(usize::BITS));
-        if *word & bit == 0 {
-            let offset = chunk * self.scratch.len() as u64;
-            let len = (self.len_at_start - offset).min(self.scratch.len() as u64) as usize;
-            let bytes = &mut self.scratch[..len];
-            self.source.read_exact_at(bytes, offset)?;
-            self.target.write_all_at(bytes, offset)?;
-            *word |= bit;
-        }
-        Ok(())
-    }
-}
-
-struct CaptureLease<'a>(&'a CaptureCell);
-
-impl Drop for CaptureLease<'_> {
-    fn drop(&mut self) {
-        let image = self.0.active.lock().take();
-        drop(image);
-    }
-}
-
 #[derive(Debug)]
 struct CapturedBackend<B> {
     inner: B,
@@ -156,13 +72,8 @@ impl<B: StorageBackend> StorageBackend for CapturedBackend<B> {
     }
 
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
-        let mut active = self.capture.active.lock();
-        if let Some(image) = active.as_mut() {
-            if len < self.inner.len()? {
-                image.preserve(len, image.len_at_start);
-            }
-        }
-        self.inner.set_len(len)
+        self.capture
+            .write(len..u64::MAX, || self.inner.set_len(len))
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
@@ -170,11 +81,10 @@ impl<B: StorageBackend> StorageBackend for CapturedBackend<B> {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        let mut active = self.capture.active.lock();
-        if let Some(image) = active.as_mut() {
-            image.preserve(offset, offset.saturating_add(data.len() as u64));
-        }
-        self.inner.write(offset, data)
+        self.capture
+            .write(offset..offset.saturating_add(data.len() as u64), || {
+                self.inner.write(offset, data)
+            })
     }
 
     fn close(&self) -> Result<(), BackendError> {
@@ -331,7 +241,7 @@ impl CheckpointDurability {
         source: &Path,
         target: &Path,
         reflink: impl FnOnce(&File, &File) -> io::Result<()>,
-        mut between_chunks: impl FnMut(),
+        between_chunks: impl FnMut(),
     ) -> Result<(), StoreCaptureError> {
         let io_error = |source_error| StoreCaptureError::Io {
             path: source.to_path_buf(),
@@ -345,43 +255,9 @@ impl CheckpointDurability {
             .open(target)
             .map_err(io_error)?;
 
-        let result = (|| {
-            let mut active = cell.active.lock();
-            if active.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "store capture is active",
-                ));
-            }
-            if reflink(&source, &target_file).is_ok() {
-                drop(active);
-                return target_file.sync_all();
-            }
-            let metadata = source.metadata()?;
-            let image =
-                ActiveCapture::new(source.try_clone()?, target_file.try_clone()?, &metadata)?;
-            let chunks = image.len_at_start.div_ceil(image.chunk_size());
-            *active = Some(image);
-            drop(active);
-            let capture = CaptureLease(&cell);
-
-            for chunk in 0..chunks {
-                {
-                    let mut active = cell.active.lock();
-                    let image = active.as_mut().expect("capture lease owns the image");
-                    // A failed target discards the backup without failing store writes.
-                    if let Some(error) = image.failure.take() {
-                        return Err(error);
-                    }
-                    image.copy_chunk(chunk)?;
-                    parking_lot::MutexGuard::unlock_fair(active);
-                }
-                between_chunks();
-            }
-            drop(capture);
-            target_file.set_len(metadata.len())?;
-            target_file.sync_all()
-        })();
+        let result = cell
+            .begin(source, target_file, |src, dst| reflink(src, dst).is_ok())
+            .and_then(|image| image.finish_with(between_chunks));
         if result.is_err() {
             let _ = std::fs::remove_file(target);
         }

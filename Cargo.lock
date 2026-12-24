@@ -733,6 +733,7 @@ dependencies = [
  "futures-lite",
  "glommio",
  "libc",
+ "parking_lot",
  "proptest",
  "serde",
  "serde_json",

@@ -14,9 +14,8 @@
 //!   and `[workers] embedder_cache_eviction_interval_sec` only changes
 //!   how often that no-op ticks.
 //!
-//! The WAL retention and snapshot adapters hold `Rc<RefCell<…>>` references
-//! into per-shard state and are `!Send + !Sync`. `RedbRebuildSource` is
-//! `Send + Sync` as required by `RebuildSource` and runs on the blocking pool.
+//! The snapshot adapter holds reactor-local shard state. WAL retention's
+//! pin is shared with the blocking task that publishes the backup.
 
 #![cfg(target_os = "linux")]
 // `ShardSnapshotSource::run_checkpoint` holds immutable `borrow()` on
@@ -28,9 +27,12 @@
 #![allow(clippy::await_holding_refcell_ref)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, SlotIndex, SlotVersion};
 use brain_index::{SharedHnsw, SpaceVectorSource, VECTOR_DIM};
@@ -39,6 +41,8 @@ use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
 use brain_ops::RedbCommittedWatermark;
 use brain_planner::SharedMetadataDb;
 use brain_storage::arena::ArenaFile;
+use brain_storage::layout::{ARENA_FILE, METADATA_DB_FILE};
+use brain_storage::recovery::MetadataSink;
 use brain_storage::wal::payload::{CheckpointBeginPayload, CheckpointEndPayload, WalPayload};
 use brain_storage::wal::reader::WalReader;
 use brain_storage::wal::record::{Lsn, WalRecord};
@@ -302,11 +306,47 @@ impl SpaceVectorSource for ArenaSpaceVectorSource {
 // WalRetentionSource — list & delete on-disk segments past durable_lsn.
 // ---------------------------------------------------------------------------
 
+/// The oldest durable point still needed by an in-progress backup.
+#[derive(Clone, Default)]
+struct WalRetentionFloor(Arc<parking_lot::Mutex<BTreeMap<u64, usize>>>);
+
+impl WalRetentionFloor {
+    fn pin(&self, lsn: u64) -> WalRetentionPin {
+        *self.0.lock().entry(lsn).or_default() += 1;
+        WalRetentionPin {
+            floor: self.clone(),
+            lsn,
+        }
+    }
+
+    fn limit(&self, durable: u64) -> u64 {
+        self.0
+            .lock()
+            .first_key_value()
+            .map_or(durable, |(&lsn, _)| durable.min(lsn))
+    }
+}
+
+struct WalRetentionPin {
+    floor: WalRetentionFloor,
+    lsn: u64,
+}
+
+impl Drop for WalRetentionPin {
+    fn drop(&mut self) {
+        let mut pins = self.floor.0.lock();
+        let count = pins.get_mut(&self.lsn).expect("the held pin is registered");
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(&self.lsn);
+        }
+    }
+}
+
 /// Backs `WalRetentionWorker` against the shard's on-disk WAL
 /// directory.
 ///
-/// `current_checkpoint` reads `MetadataDb::durable_lsn` (cheap,
-/// in-memory after open). `list_segments` opens a fresh `WalReader`
+/// `current_checkpoint` caps the live durable point at the oldest backup pin. `list_segments` opens a fresh `WalReader`
 /// to enumerate headers (a directory walk + 4 KB header read per
 /// segment). `delete_segment` is `std::fs::remove_file` — the worker
 /// is expected to call it only with segment ids strictly below the
@@ -315,15 +355,26 @@ pub struct WalDirRetentionSource {
     wal_dir: PathBuf,
     shard_uuid: [u8; 16],
     metadata: SharedMetadataDb,
+    floor: WalRetentionFloor,
 }
 
 impl WalDirRetentionSource {
-    pub fn new(wal_dir: PathBuf, shard_uuid: [u8; 16], metadata: SharedMetadataDb) -> Self {
+    fn new(
+        wal_dir: PathBuf,
+        shard_uuid: [u8; 16],
+        metadata: SharedMetadataDb,
+        floor: WalRetentionFloor,
+    ) -> Self {
         Self {
             wal_dir,
             shard_uuid,
             metadata,
+            floor,
         }
+    }
+
+    fn retention_lsn(&self) -> u64 {
+        self.floor.limit(self.metadata.durable_lsn())
     }
 
     fn segment_path(&self, segment_seq: u64) -> PathBuf {
@@ -336,28 +387,18 @@ impl WalDirRetentionSource {
 
 impl WalRetentionSource for WalDirRetentionSource {
     fn current_checkpoint(&self) -> RetentionCheckpointFuture<'_> {
-        let metadata = self.metadata.clone();
         Box::pin(async move {
-            // brain_metadata::MetadataDb caches durable_lsn in memory;
-            // the lookup is a single u64 read.
-            let lsn = brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
-            Ok(CheckpointDesc { durable_lsn: lsn })
+            Ok(CheckpointDesc {
+                durable_lsn: self.retention_lsn(),
+            })
         })
     }
 
     fn list_segments(&self) -> SegmentListFuture<'_> {
         let dir = self.wal_dir.clone();
         let uuid = self.shard_uuid;
-        // The active segment's true highest LSN is only knowable from live
-        // WAL state, which this source doesn't hold. `durable_lsn` is a
-        // safe floor: it is at least as high as any completed segment's
-        // last record and lies within (or just before) the active segment.
-        // Under-reporting the active segment here is harmless — the worker
-        // never deletes it — but reporting the true last_lsn of every
-        // *completed* segment is essential.
-        let durable_lsn =
-            brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
         Box::pin(async move {
+            let durable_lsn = self.retention_lsn();
             let (tx, rx) = flume::bounded(1);
             glommio::spawn_local(async move {
                 let listed =
@@ -441,12 +482,13 @@ fn list_retention_segments(
 ///     manifest.json
 /// ```
 ///
-/// A backup checkpoints the shard, then holds the durable point fixed while it
-/// copies generation stores, the WAL tail and the remaining durable files in
-/// that order. Open stores are copied under their write slots. Completeness is
-/// checked on the staged image. The manifest hashes the durable files, and
-/// publication syncs the bundle before renaming it to its final directory.
-/// HNSW snapshots accompany the bundle for index recovery.
+/// A backup checkpoints the shard, pins WAL retention at the durable point
+/// in its shard metadata image, and begins a point-in-time arena image. Replay
+/// checkpoints can proceed once these capture boundaries are set. The later
+/// generation images include at least that durable point, and the WAL tail
+/// captured after them supplies replay above it. Publication verifies
+/// completeness, hashes the durable files and syncs the bundle before rename.
+/// HNSW snapshots carry the bundle's durable point for index recovery.
 ///
 ///
 /// The shard's `durable_lsn` covers redb commits through the sampled applied
@@ -455,8 +497,7 @@ fn list_retention_segments(
 /// sole home of anything recovery needs. A live memory's embedding is
 /// committed to sealed frames on the ENCODE ack path, arena slot
 /// contents are materialised only by WAL replay, and every HNSW rebuild — at
-/// boot and at runtime — enumerates redb. A torn or stale arena image therefore
-/// costs nothing a rebuild from redb does not restore. The msync guarantees
+/// boot and at runtime — enumerates redb. The checkpoint flush guarantees
 /// that every arena write made on the shard reactor before the checkpoint — the
 /// allocator's pending-write flags and the slot contents materialised by a
 /// previous replay — is on stable storage. Arena writes run only on the shard
@@ -485,6 +526,7 @@ pub struct ShardSnapshotSource {
     snapshot_id_persist: Rc<glommio::sync::Semaphore>,
     backup_runs: Rc<glommio::sync::Semaphore>,
     bundle_exclusion: Rc<glommio::sync::Semaphore>,
+    wal_retention_floor: WalRetentionFloor,
     /// The applied redb prefix. A checkpoint makes this sampled prefix
     /// durable, clamped to the WAL tail sampled at CHECKPOINT_BEGIN.
     redb_committed_watermark: RedbCommittedWatermark,
@@ -587,14 +629,23 @@ impl ShardSnapshotSource {
             derived,
             next_checkpoint_id: Cell::new(next_id),
             snapshot_id_persist: Rc::new(glommio::sync::Semaphore::new(1)),
-            // One permit per shard serializes backup runs and excludes replay checkpoints
-            // from the bundle capture.
+            // Serialize backups and protect their metadata and arena capture boundary.
             backup_runs: Rc::new(glommio::sync::Semaphore::new(1)),
             bundle_exclusion: Rc::new(glommio::sync::Semaphore::new(1)),
+            wal_retention_floor: WalRetentionFloor::default(),
             redb_committed_watermark,
             checkpoint_began_at_appended: Cell::new(0),
             checkpoint_carry_bytes: Cell::new(0),
         })
+    }
+
+    pub fn wal_retention_source(&self) -> WalDirRetentionSource {
+        WalDirRetentionSource::new(
+            self.wal_dir.clone(),
+            self.shard_uuid,
+            self.metadata.clone(),
+            self.wal_retention_floor.clone(),
+        )
     }
 
     /// Counts `bytes` of log that boot replayed toward the next restart's
@@ -813,6 +864,19 @@ impl ShardSnapshotSource {
         &self,
         mode: CheckpointMode,
     ) -> Result<CompletedCheckpoint, CheckpointSourceError> {
+        let acquire_exclusion = || async {
+            self.bundle_exclusion
+                .acquire_static_permit(1)
+                .await
+                .map_err(|error| {
+                    CheckpointSourceError::Failed(format!("acquire checkpoint permit: {error}"))
+                })
+        };
+        let exclusion = match mode {
+            CheckpointMode::Replay => Some(acquire_exclusion().await?),
+            // A backup marker can roll the WAL and enter the replay barrier.
+            CheckpointMode::Backup => None,
+        };
         let ckpt_id = self.next_ckpt_id()?;
         let started = now_unix_nanos();
 
@@ -902,15 +966,27 @@ impl ShardSnapshotSource {
         // durable in metadata before the durable point it promises is
         // reported, so WAL retention retires a segment only once every
         // record in it is recoverable without the log.
+        let exclusion = match exclusion {
+            Some(permit) => permit,
+            None => acquire_exclusion().await?,
+        };
         let metadata = self.metadata.clone();
-        brain_blocking::spawn(move || {
-            metadata.note_checkpoint_begin(ckpt_id, started);
-            metadata.record_checkpoint_end(end_lsn, completed_at, &end_payload)
+        let record_error =
+            |error| CheckpointSourceError::Failed(format!("record checkpoint end: {error}"));
+        glommio::spawn_local(async move {
+            let _exclusion = exclusion;
+            brain_blocking::spawn(move || {
+                metadata.note_checkpoint_begin(ckpt_id, started);
+                metadata.record_checkpoint_end(end_lsn, completed_at, &end_payload)
+            })
+            .await
+            .map_err(record_error)
         })
+        .detach()
         .await
-        .map_err(|error| {
-            CheckpointSourceError::Failed(format!("record checkpoint end: {error}"))
-        })?;
+        .ok_or_else(|| {
+            CheckpointSourceError::Failed("checkpoint recording ended without a result".into())
+        })??;
         // A later BEGIN may complete first. Keep the newest usable baseline.
         if let Some(bytes) = carry_bytes {
             if began_at_appended >= self.checkpoint_began_at_appended.get() {
@@ -929,13 +1005,6 @@ impl ShardSnapshotSource {
 impl CheckpointSource for ShardSnapshotSource {
     fn checkpoint(&self) -> CheckpointFuture<'_> {
         Box::pin(async move {
-            let _permit = self
-                .bundle_exclusion
-                .acquire_static_permit(1)
-                .await
-                .map_err(|e| {
-                    CheckpointSourceError::Failed(format!("acquire checkpoint permit: {e}"))
-                })?;
             self.run_checkpoint(CheckpointMode::Replay)
                 .await
                 .map(|_| ())
@@ -957,120 +1026,181 @@ impl CheckpointSource for ShardSnapshotSource {
     }
 }
 
+struct SnapshotCut {
+    durable_lsn: u64,
+    metadata_capture: Duration,
+    permit_held: Duration,
+}
+
+impl SnapshotCut {
+    fn log(&self, span: &tracing::Span) {
+        tracing::debug!(
+            parent: span,
+            durable_lsn = self.durable_lsn,
+            metadata_capture_us = self.metadata_capture.as_micros() as u64,
+            capture_permit_us = self.permit_held.as_micros() as u64,
+            "backup recovery point captured"
+        );
+    }
+}
+
+impl ShardSnapshotSource {
+    async fn take_snapshot_with<F: Future<Output = ()> + 'static>(
+        &self,
+        after_cut: impl FnOnce(SnapshotCut) -> F + 'static,
+    ) -> Result<SnapshotId, SnapshotSourceError> {
+        let backup = self
+            .backup_runs
+            .acquire_static_permit(1)
+            .await
+            .map_err(|e| SnapshotSourceError::Failed(format!("acquire backup permit: {e}")))?;
+        let CompletedCheckpoint {
+            id: ckpt_id,
+            started,
+        } = self
+            .run_checkpoint(CheckpointMode::Backup)
+            .await
+            .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
+        self.persist_bundle_id(ckpt_id).await?;
+        let snap_id = SnapshotId(ckpt_id);
+        let final_dir = self.snapshot_dir(snap_id);
+        let snapshots_root = self.snapshots_root.clone();
+        let metadata = self.metadata.clone();
+        let shard_uuid = self.shard_uuid;
+        let hnsw = self.hnsw.clone();
+        let tenant_stores = self.tenant_stores.clone();
+        let shard_root = self.shard_root.clone();
+        let derived = self.derived.clone();
+        let snapshot_span = tracing::Span::current();
+        let arena = self.arena.clone();
+        let bundle_exclusion = self.bundle_exclusion.clone();
+        let floor = self.wal_retention_floor.clone();
+        glommio::spawn_local(async move {
+            // The backup permit and WAL pin live until the detached task
+            // publishes or discards the staged image.
+            let _backup = backup;
+            let exclusion = bundle_exclusion
+                .acquire_static_permit(1)
+                .await
+                .map_err(|error| {
+                    SnapshotSourceError::Failed(format!("acquire capture permit: {error}"))
+                })?;
+            let held_since = Instant::now();
+            let durable_lsn = metadata.durable_lsn();
+            let retention = floor.pin(durable_lsn);
+            let (staging, arena_target, metadata_capture) = {
+                let final_dir = final_dir.clone();
+                let shard_root = shard_root.clone();
+                let checkpoint = metadata.checkpoint_durability().clone();
+                brain_blocking::spawn(move || {
+                    let staging = SnapshotStagingDir::create(staging_dir(&final_dir))?;
+                    let before = Instant::now();
+                    checkpoint
+                        .capture_store(
+                            &shard_root.join(METADATA_DB_FILE),
+                            &staging.path().join(METADATA_DB_FILE),
+                        )
+                        .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
+                    let elapsed = before.elapsed();
+                    let target = std::fs::File::create_new(staging.path().join(ARENA_FILE))
+                        .map_err(|error| {
+                            SnapshotSourceError::Failed(format!("stage arena: {error}"))
+                        })?;
+                    Ok::<_, SnapshotSourceError>((staging, target, elapsed))
+                })
+                .await?
+            };
+            let arena_image = arena
+                .borrow()
+                .begin_capture(arena_target)
+                .map_err(|error| {
+                    SnapshotSourceError::Failed(format!("begin arena capture: {error}"))
+                })?;
+            drop(exclusion);
+            let cut = SnapshotCut {
+                durable_lsn,
+                metadata_capture,
+                permit_held: held_since.elapsed(),
+            };
+            cut.log(&snapshot_span);
+            after_cut(cut).await;
+            brain_blocking::spawn(move || {
+                let _retention = retention;
+                let _entered = snapshot_span.enter();
+                let dir = staging.path();
+                let files = capture_tree(
+                    &shard_root,
+                    dir,
+                    metadata.checkpoint_durability(),
+                    shard_uuid,
+                    durable_lsn,
+                    arena_image,
+                )
+                .map_err(|error| {
+                    SnapshotSourceError::Failed(format!("capture durable tree: {error}"))
+                })?;
+
+                // 7. HNSW snapshot (graph + data + brain wrapper). Writes
+                //    three files under `dir` with basename "hnsw"; per
+                //    SD-4.5-1, `hnsw_rs::file_dump` is a 2-file format and
+                //    the wrapper carries shard_uuid + durable_lsn + the
+                //    BLAKE3 footer.
+                let memory_graph_present = hnsw
+                    .save_snapshot(dir, "hnsw", durable_lsn, shard_uuid)
+                    .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
+                // The derived snapshots are caches over rows this bundle already
+                // captured, so a sweep that cannot be completed costs the bundle
+                // nothing but the snapshots: the restore rebuilds them from rows.
+                // A quarantined namespace makes the currency proof ineligible,
+                // so the bundle never records its rows as absent.
+                match crate::shard::rebuild::NamespaceSweep::complete(&tenant_stores, &shard_root) {
+                    Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
+                        dir,
+                        shard_uuid,
+                        durable_lsn,
+                        &stores,
+                        &derived,
+                    ),
+                    Err(reason) => tracing::debug!(
+                        %reason,
+                        "derived HNSW snapshots skipped: the per-namespace stores could not be \
+                         swept completely",
+                    ),
+                }
+
+                let files = digest_tree(dir, files).map_err(|error| {
+                    SnapshotSourceError::Failed(format!("digest durable tree: {error}"))
+                })?;
+
+                let manifest = SnapshotManifest::new(
+                    durable_lsn,
+                    ckpt_id,
+                    hex_lower(&shard_uuid),
+                    started,
+                    files,
+                    memory_graph_present,
+                );
+                publish_snapshot_bundle(
+                    staging,
+                    &manifest,
+                    &final_dir,
+                    &snapshots_root,
+                    snap_id,
+                    sync_path,
+                )?;
+                Ok(snap_id)
+            })
+            .await
+        })
+        .detach()
+        .await
+        .ok_or_else(|| SnapshotSourceError::Failed("backup task ended without a result".into()))?
+    }
+}
+
 impl SnapshotSource for ShardSnapshotSource {
     fn take_snapshot(&self) -> TakeFuture<'_> {
-        Box::pin(async move {
-            let backup = self
-                .backup_runs
-                .acquire_static_permit(1)
-                .await
-                .map_err(|e| SnapshotSourceError::Failed(format!("acquire backup permit: {e}")))?;
-            let CompletedCheckpoint {
-                id: ckpt_id,
-                started,
-            } = self
-                .run_checkpoint(CheckpointMode::Backup)
-                .await
-                .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
-            let exclusion = self
-                .bundle_exclusion
-                .acquire_static_permit(1)
-                .await
-                .map_err(|e| SnapshotSourceError::Failed(format!("acquire capture permit: {e}")))?;
-            self.persist_bundle_id(ckpt_id).await?;
-            let snap_id = SnapshotId(ckpt_id);
-            let final_dir = self.snapshot_dir(snap_id);
-            let snapshots_root = self.snapshots_root.clone();
-            let metadata = self.metadata.clone();
-            let shard_uuid = self.shard_uuid;
-            let hnsw = self.hnsw.clone();
-            let tenant_stores = self.tenant_stores.clone();
-            let shard_root = self.shard_root.clone();
-            let derived = self.derived.clone();
-            let snapshot_span = tracing::Span::current();
-            glommio::spawn_local(async move {
-                // The permits outlive cancellation of a caller while the blocking
-                // task may still publish the bundle.
-                let (_backup, _exclusion) = (backup, exclusion);
-                brain_blocking::spawn(move || {
-                    let _entered = snapshot_span.enter();
-                    let staging = SnapshotStagingDir::create(staging_dir(&final_dir))?;
-                    let dir = staging.path();
-                    let files = capture_tree(
-                        &shard_root,
-                        dir,
-                        metadata.checkpoint_durability(),
-                        shard_uuid,
-                    )
-                    .map_err(|error| {
-                        SnapshotSourceError::Failed(format!("capture durable tree: {error}"))
-                    })?;
-
-                    // 7. HNSW snapshot (graph + data + brain wrapper). Writes
-                    //    three files under `dir` with basename "hnsw"; per
-                    //    SD-4.5-1, `hnsw_rs::file_dump` is a 2-file format and
-                    //    the wrapper carries shard_uuid + durable_lsn + the
-                    //    BLAKE3 footer.
-                    let durable_lsn_for_hnsw =
-                        brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
-                    let memory_graph_present = hnsw
-                        .save_snapshot(dir, "hnsw", durable_lsn_for_hnsw, shard_uuid)
-                        .map_err(|e| {
-                            SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}"))
-                        })?;
-                    // The derived snapshots are caches over rows this bundle already
-                    // captured, so a sweep that cannot be completed costs the bundle
-                    // nothing but the snapshots: the restore rebuilds them from rows.
-                    // A quarantined namespace makes the currency proof ineligible,
-                    // so the bundle never records its rows as absent.
-                    match crate::shard::rebuild::NamespaceSweep::complete(
-                        &tenant_stores,
-                        &shard_root,
-                    ) {
-                        Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
-                            dir,
-                            shard_uuid,
-                            durable_lsn_for_hnsw,
-                            &stores,
-                            &derived,
-                        ),
-                        Err(reason) => tracing::debug!(
-                            %reason,
-                            "derived HNSW snapshots skipped: the per-namespace stores could not be \
-                             swept completely",
-                        ),
-                    }
-
-                    let files = digest_tree(dir, files).map_err(|error| {
-                        SnapshotSourceError::Failed(format!("digest durable tree: {error}"))
-                    })?;
-
-                    let manifest = SnapshotManifest::new(
-                        durable_lsn_for_hnsw,
-                        ckpt_id,
-                        hex_lower(&shard_uuid),
-                        started,
-                        files,
-                        memory_graph_present,
-                    );
-                    publish_snapshot_bundle(
-                        staging,
-                        &manifest,
-                        &final_dir,
-                        &snapshots_root,
-                        snap_id,
-                        sync_path,
-                    )?;
-                    Ok(snap_id)
-                })
-                .await
-            })
-            .detach()
-            .await
-            .ok_or_else(|| {
-                SnapshotSourceError::Failed("backup task ended without a result".into())
-            })?
-        })
+        Box::pin(self.take_snapshot_with(|_| async {}))
     }
 
     fn list_snapshots(&self) -> SnapshotListFuture<'_> {
@@ -1221,11 +1351,7 @@ mod tests {
     use super::*;
     use brain_embed::VECTOR_DIM;
     use brain_metadata::MetadataDb;
-    use brain_storage::arena::ArenaFile;
-    use brain_storage::layout::{
-        ARENA_FILE, METADATA_DB_FILE, NAMESPACE_CATALOG_FILE, SHARD_UUID_FILE, SNAPSHOTS_DIR,
-        WAL_DIR,
-    };
+    use brain_storage::layout::{NAMESPACE_CATALOG_FILE, SHARD_UUID_FILE, SNAPSHOTS_DIR, WAL_DIR};
     use brain_storage::wal::{Wal, WalConfig};
     use brain_storage::ShardPaths;
     use glommio::LocalExecutorBuilder;
@@ -1614,7 +1740,8 @@ mod tests {
         // Send), so construct it inside the executor closure
         // rather than across the spawn boundary.
         let cp = glommio_run(move || async move {
-            let src = WalDirRetentionSource::new(wal_dir, uuid, metadata);
+            let src =
+                WalDirRetentionSource::new(wal_dir, uuid, metadata, WalRetentionFloor::default());
             src.current_checkpoint().await
         })
         .expect("current_checkpoint");
@@ -1636,7 +1763,8 @@ mod tests {
         let metadata: SharedMetadataDb = Arc::new(md);
 
         glommio_run(move || async move {
-            let src = WalDirRetentionSource::new(wal_dir, uuid, metadata);
+            let src =
+                WalDirRetentionSource::new(wal_dir, uuid, metadata, WalRetentionFloor::default());
             src.delete_segment(99)
                 .await
                 .expect("delete_segment idempotent on missing file");
@@ -1665,13 +1793,67 @@ mod tests {
                 .expect("Wal::create_with_config");
             wal.shutdown().await.expect("Wal::shutdown");
 
-            let src = WalDirRetentionSource::new(wal_dir, uuid, metadata);
+            let src =
+                WalDirRetentionSource::new(wal_dir, uuid, metadata, WalRetentionFloor::default());
             src.list_segments().await
         })
         .expect("list_segments");
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].segment_id, 0);
         assert_eq!(segs[0].first_lsn, 1);
+    }
+
+    #[test]
+    fn held_retention_pins_keep_segments_that_reach_the_oldest_bundle_point() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        glommio_run(move || async move {
+            let source = snapshot_id_test_source(&root, *uuid::Uuid::now_v7().as_bytes()).await;
+            let data = encode_record(0);
+            let segment_bytes = brain_storage::wal::WAL_SEGMENT_HEADER_LEN + data.encoded_len();
+            let wal = Wal::create_with_config(
+                &source.wal_dir,
+                source.shard_uuid,
+                WalConfig {
+                    max_segment_bytes: segment_bytes,
+                    max_total_bytes: usize::MAX,
+                },
+            )
+            .await
+            .unwrap();
+            let oldest = wal.append(data).await.unwrap().raw();
+            let second = wal.append(encode_record(1)).await.unwrap().raw();
+            let newest = wal.append(encode_record(2)).await.unwrap().raw();
+            source.redb_committed_watermark.reserve(oldest, newest);
+            source.redb_committed_watermark.commit(oldest, newest);
+            source.wal.replace(Some(wal));
+            source.checkpoint().await.unwrap();
+
+            let floor = &source.wal_retention_floor;
+            let first_pin = floor.pin(oldest);
+            let duplicate = floor.pin(oldest);
+            let later_pin = floor.pin(second);
+            let retention = source.wal_retention_source();
+
+            drop(first_pin);
+            let checkpoint = retention.current_checkpoint().await.unwrap();
+            assert_eq!(checkpoint.durable_lsn, oldest);
+            let segments = retention.list_segments().await.unwrap();
+            let doomed = brain_workers::decide_deletions(&segments, checkpoint, 0);
+            assert!(doomed.is_empty());
+            drop(duplicate);
+            assert_eq!(
+                retention.current_checkpoint().await.unwrap().durable_lsn,
+                second
+            );
+            drop(later_pin);
+            let checkpoint = retention.current_checkpoint().await.unwrap();
+            assert_eq!(checkpoint.durable_lsn, newest);
+            assert!(!brain_workers::decide_deletions(&segments, checkpoint, 0).is_empty());
+
+            let wal = source.wal.take().unwrap();
+            wal.shutdown().await.unwrap();
+        });
     }
 
     #[test]
@@ -1750,7 +1932,7 @@ mod tests {
                 let durable_lsn =
                     brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
                 assert!(durable_lsn > 0);
-                let ret = WalDirRetentionSource::new(wal_dir.clone(), uuid, metadata);
+                let ret = src.wal_retention_source();
                 let cp = ret.current_checkpoint().await.expect("checkpoint");
                 assert_eq!(cp.durable_lsn, durable_lsn);
                 let segs = ret.list_segments().await.expect("list segments");
@@ -2377,6 +2559,205 @@ mod tests {
             .expect("checkpoint completes");
             let wal = source.wal.borrow_mut().take().unwrap();
             assert!(wal.active_segment_seq() > initial_segment);
+            wal.shutdown().await.unwrap();
+        });
+    }
+
+    fn register_backup_namespace(
+        source: &ShardSnapshotSource,
+        name: &str,
+    ) -> brain_core::NamespaceId {
+        let write = source.metadata.write_txn().unwrap();
+        let id = brain_metadata::namespace::namespace_intern_or_get(&write, name, 1).unwrap();
+        write.commit().unwrap();
+        source.tenant_stores.get(id).unwrap();
+        id
+    }
+
+    fn backup_memory_payload(
+        namespace: brain_core::NamespaceId,
+        slot: u64,
+        vector: &[f32; VECTOR_DIM],
+    ) -> WalPayload {
+        let WalPayload::Encode(mut payload) = encode_record(slot).typed_payload().unwrap() else {
+            unreachable!("fixture is an ENCODE");
+        };
+        let id = MemoryId::pack(namespace.raw(), slot, 1);
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
+            Some(&keys),
+            brain_metadata::RowScope::new(namespace, payload.space_id),
+            id,
+            None,
+            "captured memory",
+            vector,
+        )
+        .unwrap();
+        payload.memory_id = id;
+        payload.request_id = id.to_be_bytes().into();
+        payload.namespace_id = namespace;
+        payload.sealed_text = sealed.sealed_text;
+        payload.text_len = sealed.text_len;
+        payload.sealed_vector = sealed.sealed_vector;
+        payload.vector_dims = sealed.vector_dims;
+        WalPayload::Encode(payload)
+    }
+
+    #[test]
+    fn a_replay_checkpoint_completes_during_a_capture_and_the_bundle_restores_from_its_own_durable_point(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let uuid = *uuid::Uuid::now_v7().as_bytes();
+        let query = std::array::from_fn(|dimension| if dimension == 0 { 1.0 } else { 0.0 });
+        let (bundle, namespace, point, replay_point) = glommio_run(move || async move {
+            let source = Rc::new(snapshot_id_test_source(&root, uuid).await);
+            let namespace = register_backup_namespace(&source, "backup");
+            let store = source.tenant_stores.get(namespace).unwrap();
+            let wal = Wal::create(&source.wal_dir, uuid).await.unwrap();
+            let mut acknowledged = Vec::new();
+            for slot in 0..2 {
+                let payload = backup_memory_payload(namespace, slot, &query);
+                let lsn = wal
+                    .append(WalRecord::from_typed(Lsn::ZERO, 0, 1, 0, &payload))
+                    .await
+                    .unwrap()
+                    .raw();
+                source.redb_committed_watermark.reserve(lsn, lsn);
+                let store = store.clone();
+                brain_blocking::spawn(move || store.apply(lsn, 1, &payload))
+                    .await
+                    .unwrap();
+                acknowledged.push(lsn);
+            }
+            let [point, replay_point]: [u64; 2] = acknowledged.try_into().unwrap();
+            source.redb_committed_watermark.commit(point, point);
+            source.wal.replace(Some(wal));
+
+            let paused_source = source.clone();
+            let id = source
+                .take_snapshot_with(move |captured| async move {
+                    eprintln!(
+                        "capture timing: metadata_capture_us={} capture_permit_us={}",
+                        captured.metadata_capture.as_micros(),
+                        captured.permit_held.as_micros(),
+                    );
+                    assert_eq!(captured.durable_lsn, point);
+                    assert_eq!(paused_source.metadata.durable_lsn(), point);
+                    paused_source
+                        .redb_committed_watermark
+                        .commit(replay_point, replay_point);
+                    let timeout = crate::config::Config::for_tests()
+                        .server
+                        .request_deadline_ms;
+                    glommio::timer::timeout(
+                        std::time::Duration::from_millis(u64::from(timeout.get())),
+                        async {
+                            Ok::<_, glommio::GlommioError<()>>(paused_source.checkpoint().await)
+                        },
+                    )
+                    .await
+                    .expect("replay checkpoint must finish while capture is paused")
+                    .unwrap();
+                    assert_eq!(paused_source.metadata.durable_lsn(), replay_point);
+                    assert_eq!(
+                        paused_source
+                            .wal_retention_source()
+                            .current_checkpoint()
+                            .await
+                            .unwrap()
+                            .durable_lsn,
+                        point,
+                    );
+
+                    // This durable WAL record has not reached the row store.
+                    // Restoring it requires replay from the bundle's WAL tail.
+                    let payload = backup_memory_payload(namespace, 2, &query);
+                    paused_source
+                        .wal
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .append(WalRecord::from_typed(Lsn::ZERO, 0, 1, 0, &payload))
+                        .await
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                source
+                    .wal_retention_source()
+                    .current_checkpoint()
+                    .await
+                    .unwrap()
+                    .durable_lsn,
+                replay_point,
+            );
+            let wal = source.wal.take().unwrap();
+            wal.shutdown().await.unwrap();
+            (source.snapshot_dir(id), namespace, point, replay_point)
+        });
+
+        let manifest = SnapshotManifest::read_from(&bundle.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(manifest.snapshot_lsn, point);
+        let wal = WalReader::open(bundle.join(WAL_DIR), uuid).unwrap();
+        assert!(wal.segments().first().unwrap().starting_lsn <= point);
+
+        let restored = TempDir::new().unwrap();
+        crate::shard::restore::restore_snapshot(&bundle, restored.path(), uuid).unwrap();
+        let paths = ShardPaths::at(restored.path());
+        let metadata = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+        assert_eq!(metadata.durable_lsn(), point);
+        let stores = test_resolver(&metadata);
+        let sinks = crate::shard::ShardRecoverySinks::new(stores.clone());
+        let mut arena = ArenaFile::open(paths.arena(), uuid, 1).unwrap();
+        brain_storage::recovery::recover(&mut arena, &paths.wal_dir(), uuid, &sinks).unwrap();
+        assert_eq!(metadata.durable_lsn(), replay_point);
+
+        let scan = RedbRebuildSource::<VECTOR_DIM>::new(stores, restored.path().to_owned())
+            .snapshot_vectors()
+            .unwrap();
+        let expected: Vec<_> = (0..3)
+            .map(|slot| MemoryId::pack(namespace.raw(), slot, 1))
+            .collect();
+        let (index, _) =
+            crate::shard::recover_memory_index(brain_index::IndexParams::default(), None, scan)
+                .unwrap();
+        let hits = index.search(&query, expected.len(), None, |_| true);
+        for id in expected {
+            assert!(
+                hits.iter().any(|(found, _)| *found == id),
+                "missing recalled memory {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bundle_refuses_a_namespace_registered_after_its_metadata_image() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        glommio_run(move || async move {
+            let uuid = *uuid::Uuid::now_v7().as_bytes();
+            let source = Rc::new(snapshot_id_test_source(&root, uuid).await);
+            source
+                .wal
+                .replace(Some(Wal::create(&source.wal_dir, uuid).await.unwrap()));
+            let paused_source = source.clone();
+            let error = source
+                .take_snapshot_with(move |_| async move {
+                    register_backup_namespace(&paused_source, "late-backup-namespace");
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("absent from the captured shard registry"),
+                "{error}"
+            );
+            assert!(source.list_snapshots().await.unwrap().is_empty());
+            assert!(source.wal_retention_floor.0.lock().is_empty());
+            let wal = source.wal.take().unwrap();
             wal.shutdown().await.unwrap();
         });
     }

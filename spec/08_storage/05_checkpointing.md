@@ -106,13 +106,11 @@ Three other paths run the same procedure:
 - **Graceful shutdown**, once, after the worker scheduler drains.
 - **A backup bundle**, which opens with one ([`06_snapshots.md`](06_snapshots.md) §2).
 
-While a bundle is being captured, replay checkpoints wait for it (§5).
-
 ## 5. Concurrency
 
-- Replay checkpoints on one shard run one at a time with respect to bundle capture: a bundle holds the shard's bundle
-  exclusion from just after its own checkpoint until it is published or failed, and every replay checkpoint takes it.
-  So the durable point a bundle captured, and the WAL segments retention may retire, cannot move under the capture.
+- Replay checkpoints on one shard serialize. A backup holds the same exclusion while it
+  samples the durable point, installs a WAL pin, stages shard metadata, and begins the arena
+  image. Replay checkpoints can proceed during the remaining capture and publication.
 - The checkpoint's own two WAL records are appended directly and never reserved against the watermark: they mutate no
   store, so a reservation nothing resolves would hold the frontier down.
 
@@ -120,7 +118,8 @@ While a bundle is being captured, replay checkpoints wait for it (§5).
 
 `WalRetentionWorker` deletes a segment when it is not the highest-sequence segment and its true last LSN (the next
 segment's `starting_lsn - 1`) is strictly below the durable point. A segment straddling the durable point holds records
-that live only in the WAL and is kept; the active segment is never deleted.
+that live only in the WAL and is kept. The active segment is never deleted.
+While a backup holds a WAL pin, retention limits its cutoff to the oldest pinned durable point.
 
 Retention takes no input from subscribers: a segment covered by the durable point is deleted whether or not a
 subscriber is reading it ([`02_wal.md`](02_wal.md)). A subscription asking for history below the oldest retained

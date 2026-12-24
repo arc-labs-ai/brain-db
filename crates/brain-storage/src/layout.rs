@@ -80,6 +80,9 @@ use crate::namespace_catalog::NamespaceUuid;
 /// (generated on first open).
 pub const SHARD_UUID_FILE: &str = "shard.uuid";
 
+/// Unpublished replacement of the shard identity.
+pub const SHARD_UUID_TEMP_FILE: &str = "shard.uuid.tmp";
+
 /// `arena.bin` — memory-mapped vector arena.
 pub const ARENA_FILE: &str = "arena.bin";
 
@@ -161,6 +164,7 @@ pub fn captured_as(relative: &Path) -> Option<CapturedAs> {
         ENTITY_HNSW_FILE | STATEMENT_HNSW_FILE => {
             Excluded("ANN indexes are rebuilt from durable vectors")
         }
+        SHARD_UUID_TEMP_FILE => Excluded("unpublished atomic replacement"),
         CUSTODY_HOLD_STAGING_FILE => Excluded("unpublished custody hold"),
         name if name.ends_with(".tmp")
             && (name.starts_with("tip.")
