@@ -869,6 +869,7 @@ pub fn cursor_of(event: &SubscriptionJournalEvent) -> SubscriptionCursor {
         SubscriptionJournalEvent::Forgotten(event) => event.cursor,
         SubscriptionJournalEvent::Restored(event) => event.cursor,
         SubscriptionJournalEvent::Lagged(event) => event.cursor,
+        SubscriptionJournalEvent::LiveLagged(event) => event.cursor,
     }
 }
 
@@ -880,6 +881,7 @@ pub fn memory_of(event: &SubscriptionJournalEvent) -> Option<u128> {
         SubscriptionJournalEvent::Forgotten(event) => Some(event.memory_id),
         SubscriptionJournalEvent::Restored(event) => Some(event.memory_id),
         SubscriptionJournalEvent::Lagged(_) => None,
+        SubscriptionJournalEvent::LiveLagged(_) => None,
     }
 }
 

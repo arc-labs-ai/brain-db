@@ -105,13 +105,14 @@ a `data` map.
 |---|---|---|
 | `Lifecycle` (34) | `lifecycle` | `cursor`, optional `memory_id`, `write_lsn`, `member`, `attempt`, and tagged `state` |
 | `Lagged` (35) | `lagged` | `cursor`, `first_missed`, `last_missed` |
+| `Lagged` (35) | `live_lagged` | `cursor`, `missed` |
 | `Superseded` (36) | `superseded` | `cursor`, predecessor `memory_id`, and replacement `superseded_by` |
 | `Forgotten` (1) | `forgotten` | `cursor`, forgotten `memory_id`, and `mode` (`0` soft, `1` hard) |
 | `Restored` (37) | `restored` | `cursor` and restored `memory_id` |
 
 The outer `SubscriptionEvent.memory_id` is optional, as is the inner
-`LifecycleEvent.memory_id`. CBOR omits each key when absent. A `lagged`
-notice has no `memory_id`. A `lifecycle` notice carries it in both maps when
+`LifecycleEvent.memory_id`. CBOR omits each key when absent. The
+`lagged` and `live_lagged` notices omit `memory_id`. A `lifecycle` notice carries it in both maps when
 the journal entry resolves to a memory. `superseded`, `forgotten` and
 `restored` always carry it in both maps. Each committed FORGET that changes a
 memory's state (active to soft or hard, soft to hard) appends one `forgotten`
@@ -132,7 +133,12 @@ notice; a repeated FORGET and WAL replay append none.
   entries.
 - Live business events, including `encoded` and `forgotten`, have their own
   feed and carry no journal resume cursor. The native `from_cursor` applies
-  to journal delivery.
+  to journal delivery. The live feed retains 1,024 events per shard for each
+  subscriber. A subscriber that falls further behind receives one
+  `live_lagged` notice whose `missed` field counts the lost live events. Its
+  `cursor` is the journal position already reached. Live delivery continues
+  with the oldest retained event. The live feed has no cursor replay. Refetch
+  the affected state after the notice.
 - Every ENCODE that inserts a memory publishes one `encoded` event at the
   LSN it committed at; a repeated ENCODE publishes none.
 - An applied derivation publishes one typed-graph event per object it

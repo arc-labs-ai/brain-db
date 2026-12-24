@@ -92,7 +92,9 @@ impl SubscriptionEvent {
     pub fn from_journal(journal: SubscriptionJournalEvent) -> Self {
         let (event_type, memory_id) = match &journal {
             SubscriptionJournalEvent::Lifecycle(event) => (EventType::Lifecycle, event.memory_id),
-            SubscriptionJournalEvent::Lagged(_) => (EventType::Lagged, None),
+            SubscriptionJournalEvent::Lagged(_) | SubscriptionJournalEvent::LiveLagged(_) => {
+                (EventType::Lagged, None)
+            }
             SubscriptionJournalEvent::Superseded(event) => {
                 (EventType::Superseded, Some(event.memory_id))
             }
@@ -133,6 +135,7 @@ pub struct SubscriptionCursor {
 pub enum SubscriptionJournalEvent {
     Lifecycle(LifecycleEvent),
     Lagged(LaggedEvent),
+    LiveLagged(LiveLaggedEvent),
     Superseded(SupersededEvent),
     Forgotten(ForgottenEvent),
     Restored(RestoredEvent),
@@ -264,6 +267,13 @@ pub struct LaggedEvent {
     pub cursor: SubscriptionCursor,
     pub first_missed: u64,
     pub last_missed: u64,
+}
+
+/// Reports live events lost at the stream's current journal position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiveLaggedEvent {
+    pub cursor: SubscriptionCursor,
+    pub missed: u64,
 }
 
 /// Side-channel payload carried on an `EdgeAdded` / `EdgeRemoved` /
@@ -504,6 +514,43 @@ mod tests {
     use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
     use crate::error::ProtocolError;
     use ciborium::value::Value;
+
+    #[test]
+    fn live_lagged_event_round_trip() {
+        use crate::{Opcode, ResponseBody};
+
+        let journal = SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent {
+            cursor: SubscriptionCursor {
+                generation: uuid(1),
+                position: 42,
+            },
+            missed: 7,
+        });
+        let event = SubscriptionEvent::from_journal(journal);
+        assert_eq!(event.event_type, EventType::Lagged);
+        assert_eq!(event.memory_id, None);
+        let body = ResponseBody::SubscribeEvent(event);
+        let bytes = body.encode();
+        assert_eq!(
+            ResponseBody::decode(Opcode::SubscribeEvent, &bytes).unwrap(),
+            body
+        );
+
+        let mut envelope: Value = from_cbor_bytes(&bytes).unwrap();
+        let fields = envelope.as_map().expect("subscription event map");
+        assert!(!fields
+            .iter()
+            .any(|(key, _)| key.as_text() == Some("memory_id")));
+
+        let journal = map_field(&mut envelope, "journal");
+        let tag = map_field(journal, "type");
+        assert_eq!(tag.as_text(), Some("live_lagged"));
+        *tag = Value::Text("lagged".into());
+        assert!(matches!(
+            ResponseBody::decode(Opcode::SubscribeEvent, &to_cbor_bytes(&envelope)),
+            Err(ProtocolError::MalformedPayload(_))
+        ));
+    }
 
     #[test]
     fn memories_lifecycle_event() {

@@ -47,8 +47,12 @@ with `max_inflight` a positive uint32. The space journal retains at most
 `last_missed`. Its cursor is at `last_missed` and delivery resumes at
 `last_missed + 1`. A slow reader holds at most one journal page while waiting
 for output. An independent reader advances with its own cursor. The lag range
-covers journal positions. The ordinary live feed has separate retention and
-does not support cursor replay.
+covers journal positions. The live feed retains 1,024 events per shard for each subscriber. A
+subscriber that falls further behind receives one `live_lagged` notice
+whose `missed` field counts the lost live events. Its `cursor` is the
+journal position already reached. Live delivery continues with the oldest
+retained event. The live feed has no cursor replay. Refetch the affected
+state after the notice.
 
 The successful opening on the request stream carries only a response envelope
 with its receipt. Subsequent `SUBSCRIBE_EVENT` frames carry bare CBOR event
@@ -70,6 +74,7 @@ The event map carries a `journal` sidecar with a text `type` tag and a
 |---|---|---|
 | 34 | `lifecycle` | `cursor`, optional `memory_id`, `write_lsn` (uint64), `member` (uint32), `attempt` (uint64), `state` |
 | 35 | `lagged` | `cursor`, `first_missed`, `last_missed` |
+| 35 | `live_lagged` | `cursor`, `missed` |
 | 36 | `superseded` | `cursor`, `memory_id`, `superseded_by` |
 | 37 | `restored` | `cursor`, `memory_id` |
 
@@ -188,3 +193,4 @@ recorded unresolved failure. Both are null when no failed write remains.
 | The API-key store is unavailable during a live authorization check | Terminal `ERROR` with `AuthBackendUnavailable` |
 | The connection has reached its stream limit | `StreamLimitExceeded` (0x0074) |
 | The cursor is valid and its next position is older than retained history | `lagged` with the missing inclusive range, followed by resumed delivery |
+| The subscriber falls more than 1,024 live events behind its shard's live feed | One `live_lagged` notice with `missed`, followed by resumed live delivery from the oldest retained event |

@@ -1838,7 +1838,7 @@ struct SubscriptionEvent {
     lsn: u64,                                // ordinary event WAL position
     graph_payload: Option<GraphEventPayload>, // typed-graph body; None for cognitive events
     edge_payload: Option<EdgeEventPayload>,   // edge-change body; set for EdgeAdded/Removed/Superseded
-    journal: Option<SubscriptionJournalEvent>, // present for Lifecycle, Lagged, Superseded and Restored
+    journal: Option<SubscriptionJournalEvent>, // present for Lifecycle, Lagged, LiveLagged, Superseded and Restored
 }
 
 #[repr(u8)]
@@ -1926,7 +1926,8 @@ the memory ID at the top level, and this `journal` value for the next retained r
 ```
 
 For a lifecycle entry with no known memory, omit `memory_id` from both the
-outer map and `journal.data`. A lagged event also omits `memory_id`.
+outer map and `journal.data`. Both `lagged` and `live_lagged` events omit
+`memory_id`.
 
 A superseded notice (`event_type: 36`) and a restored notice (`event_type: 37`)
 both repeat the affected memory ID at the top level. Their `journal` values
@@ -1952,6 +1953,7 @@ The `SubscriptionJournalEvent` map uses a snake_case `type` tag and a
 | --- | --- | --- |
 | `lifecycle` | `LifecycleEvent { cursor: SubscriptionCursor, memory_id: Option<MemoryId>, write_lsn: u64, member: u32, attempt: u64, state: LifecycleState }` | Records a write pipeline transition or a durable history change. |
 | `lagged` | `LaggedEvent { cursor: SubscriptionCursor, first_missed: u64, last_missed: u64 }` | Reports an inclusive range of missed journal positions. |
+| `live_lagged` | `LiveLaggedEvent { cursor: SubscriptionCursor, missed: u64 }` | Reports how many live events the subscriber lost. The cursor is the journal position already reached. |
 | `superseded` | `SupersededEvent { cursor: SubscriptionCursor, memory_id: MemoryId, superseded_by: MemoryId }` | Identifies the memory replaced and the memory that replaces it. |
 | `restored` | `RestoredEvent { cursor: SubscriptionCursor, memory_id: MemoryId }` | Identifies a forgotten memory that became active again. |
 

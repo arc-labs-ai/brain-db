@@ -716,6 +716,9 @@ impl Subscription {
                 Some(SubscriptionJournalEvent::Lagged(event)) => {
                     panic!("lifecycle subscription lagged: {event:?}");
                 }
+                Some(SubscriptionJournalEvent::LiveLagged(event)) => {
+                    panic!("lifecycle subscription live-lagged: {event:?}");
+                }
                 Some(SubscriptionJournalEvent::Superseded(_)) => {}
                 Some(SubscriptionJournalEvent::Forgotten(_)) => {}
                 Some(SubscriptionJournalEvent::Restored(_)) => {}

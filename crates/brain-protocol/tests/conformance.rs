@@ -1843,7 +1843,7 @@ const LIFECYCLE_MEMORY_ID: u128 = brain_core::MemoryId::pack(7, 42, 1).raw();
 fn memory_lifecycle_cases() -> Vec<Case> {
     use brain_protocol::{
         ForgetMode, ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleFailureCause,
-        LifecycleStage, LifecycleState, MemoryHistoryEntry, MemoryHistoryKind,
+        LifecycleStage, LifecycleState, LiveLaggedEvent, MemoryHistoryEntry, MemoryHistoryKind,
         MemoryHistoryRequest, MemoryHistoryResponse, MemoryRelatedGroup, MemoryRelatedGroupKind,
         MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse, MemorySupersedeRequest,
         MemorySupersedeResponse, ReextractOutcome, ReextractRequest, ReextractResponse,
@@ -1952,6 +1952,15 @@ fn memory_lifecycle_cases() -> Vec<Case> {
         last_missed: 42,
     }));
 
+    let live_lagged =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 42,
+            },
+            missed: 7,
+        }));
+
     let forgotten_event =
         SubscriptionEvent::from_journal(SubscriptionJournalEvent::Forgotten(ForgottenEvent {
             cursor: SubscriptionCursor {
@@ -2058,6 +2067,11 @@ fn memory_lifecycle_cases() -> Vec<Case> {
             "resp_memory_lagged_event",
             ResponseBody::SubscribeEvent(lagged.clone()),
             &lagged,
+        ),
+        resp_case(
+            "resp_memory_live_lagged_event",
+            ResponseBody::SubscribeEvent(live_lagged.clone()),
+            &live_lagged,
         ),
         resp_case(
             "resp_memory_forgotten_event",
@@ -6534,7 +6548,7 @@ fn inspect_continuations_round_trip_as_bytes_and_require_a_valid_token() {
 #[test]
 fn memories_lifecycle_wire() {
     use brain_protocol::{
-        ForgetMode, ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleState,
+        ForgetMode, ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleState, LiveLaggedEvent,
         MemoryHistoryResponse, MemoryRelatedRequest, ReextractOutcome, ReextractResponse,
         RestoreOutcome, RestoreResponse, RestoredEvent, SubscriptionCursor,
         SubscriptionJournalEvent, SupersededEvent,
@@ -6685,6 +6699,10 @@ fn memories_lifecycle_wire() {
                 first_missed: 44,
                 last_missed: 45,
             }),
+            None,
+        ),
+        (
+            SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent { cursor, missed: 7 }),
             None,
         ),
         (

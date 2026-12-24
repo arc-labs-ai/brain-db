@@ -151,6 +151,7 @@ impl Subscriber {
             SubscriptionJournalEvent::Forgotten(event) => Some(event.memory_id),
             SubscriptionJournalEvent::Restored(event) => Some(event.memory_id),
             SubscriptionJournalEvent::Lagged(_) => None,
+            SubscriptionJournalEvent::LiveLagged(_) => None,
         };
         assert_eq!(event.memory_id, memory_id);
         if let Some(memory) = self.memory {
