@@ -422,7 +422,11 @@ mod limits {
         let append = encode(&mut client, SPACE, 0, "A late ledger page.", Some(txn))
             .await
             .expect_err("the size refusal must close the transaction");
-        assert_eq!(append.code, ErrorCodeWire::TransactionTimeout);
+        assert_eq!(
+            append.code,
+            ErrorCodeWire::TransactionTooLarge,
+            "a write into a size-refused transaction names the refusal"
+        );
         for memory in buffered {
             assert_absent(&mut client, SPACE, memory).await;
         }

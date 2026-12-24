@@ -122,7 +122,10 @@ impl TxnEntry {
         if self.state == expected {
             Ok(())
         } else {
-            Err(OpError::TxnExpired)
+            Err(match self.final_response {
+                Some(TxnFinalResponse::Refused(final_refusal)) => final_refusal.refusal.error(),
+                _ => OpError::TxnExpired,
+            })
         }
     }
 
@@ -539,9 +542,22 @@ mod tests {
                 }
                 let mut entry = entry_in(state);
                 let before = EntrySnapshot::capture(&entry, name, state);
+                let error = transition(&mut entry).unwrap_err();
                 assert!(
-                    matches!(transition(&mut entry), Err(OpError::TxnExpired)),
-                    "{name} from {state:?}"
+                    matches!(
+                        (state, &error),
+                        (
+                            TxnState::Aborted,
+                            OpError::TransactionWalPayloadTooLarge { bytes: 2, limit: 1 }
+                        ) | (
+                            TxnState::Active
+                                | TxnState::Committing
+                                | TxnState::Committed
+                                | TxnState::Expired,
+                            OpError::TxnExpired
+                        )
+                    ),
+                    "{name} from {state:?}: {error:?}"
                 );
                 assert_eq!(
                     EntrySnapshot::capture(&entry, name, state),

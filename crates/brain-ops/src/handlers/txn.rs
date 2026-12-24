@@ -1991,18 +1991,84 @@ mod tests {
             assert_eq!(store.abort_scoped(txn_id, &authority).unwrap(), expected);
 
             let memory_id = MemoryId::pack(authority.namespace().raw(), 7, 2);
-            assert!(matches!(
-                store.admit_scoped_encode(
+            let encode_error = store
+                .admit_scoped_encode(
                     txn_id,
                     &authority,
                     scoped_buffered_encode(&authority, memory_id, [0xCB; 16], [0xCC; 32]),
-                ),
-                Err(OpError::TxnExpired)
+                )
+                .unwrap_err();
+            assert_eq!(TxnSizeRefusal::from_error(&encode_error), Some(refusal));
+            assert!(matches!(
+                store.begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone()),
+                Err(OpError::InvalidRequest(msg)) if msg == "transaction already finished"
             ));
-            assert!(store
-                .begin_scoped(txn_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
-                .is_err());
         }
+    }
+
+    #[test]
+    fn txn_scoped_encode_after_refusal_preserves_cause_and_discard_count() {
+        let clock = TestClock::new();
+        let store = TxnStore::with_clock(clock.clone());
+        let authority = scoped_authority(31, 32, [33; 16]);
+        let refused_id = [0xCA; 16];
+        let expired_id = [0xCB; 16];
+        store
+            .begin_scoped(refused_id, DEFAULT_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        store
+            .with_scoped_buffer(refused_id, &authority, |buffer| {
+                fill_buffer(buffer, 3);
+                Ok(())
+            })
+            .unwrap();
+        let ScopedCommitClaim::Claimed { buffer, .. } = store
+            .claim_scoped_for_commit(refused_id, &authority)
+            .unwrap()
+        else {
+            panic!("commit must claim the active buffer");
+        };
+        store
+            .refuse_scoped_commit(
+                refused_id,
+                &authority,
+                buffer.ops_count(),
+                TxnSizeRefusal::WalPayloadTooLarge { bytes: 2, limit: 1 },
+            )
+            .unwrap();
+        drop(buffer);
+
+        let memory_id = MemoryId::pack(authority.namespace().raw(), 7, 2);
+        let encode = |txn_id| {
+            store.admit_scoped_encode(
+                txn_id,
+                &authority,
+                scoped_buffered_encode(&authority, memory_id, [0xCC; 16], [0xCD; 32]),
+            )
+        };
+        assert!(matches!(
+            encode(refused_id),
+            Err(OpError::TransactionWalPayloadTooLarge { bytes: 2, limit: 1 })
+        ));
+        assert!(matches!(
+            store.with_scoped_buffer::<()>(refused_id, &authority, |_| panic!(
+                "refused buffer opened"
+            )),
+            Err(OpError::TransactionWalPayloadTooLarge { bytes: 2, limit: 1 })
+        ));
+        assert_eq!(
+            store.abort_scoped(refused_id, &authority).unwrap(),
+            TxnAbortResponse {
+                txn_id: refused_id,
+                operations_discarded: 3,
+            }
+        );
+
+        store
+            .begin_scoped(expired_id, MIN_TIMEOUT_SECONDS, authority.clone())
+            .unwrap();
+        clock.advance(Duration::from_secs(u64::from(MIN_TIMEOUT_SECONDS)));
+        assert!(matches!(encode(expired_id), Err(OpError::TxnExpired)));
     }
 
     #[test]
