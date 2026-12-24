@@ -706,3 +706,6 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod background_skip_tests;
