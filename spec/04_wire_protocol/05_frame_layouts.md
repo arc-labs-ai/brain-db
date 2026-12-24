@@ -1266,7 +1266,7 @@ struct ClaimView {
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
-| `degraded` | Omitted when the recall ran whole. SemanticUnavailable=0: the embedding endpoint has not verified the deployment's vector space, or is unreachable, so the cue was not embedded and the answer was read without the semantic lane (term, entity and structured matches only). A recall after the endpoint answers runs whole. An endpoint serving another vector space is not a degradation: RECALL is refused with `VectorSpaceMismatch` (0x00A2). |
+| `degraded` | Omitted when the recall ran whole. One value per frame; when several apply, the one that lost the most information is sent, in the order SemanticUnavailable > SemanticPartial > SemanticApproximate > GraphWalk. SemanticUnavailable=0: the embedding endpoint has not verified the deployment's vector space, or is unreachable, so the cue was not embedded and the answer was read without the semantic lane (term, entity and structured matches only). A recall after the endpoint answers runs whole. An endpoint serving another vector space is not a degradation: RECALL is refused with `VectorSpaceMismatch` (0x00A2). GraphWalk=1: the graph walk of a chain of relations stopped at the deadline before its last relation; the frame's paths include partial ones marked `deadline`. SemanticPartial=2: the semantic lane stopped at the end of its share of the deadline after scoring part of the space, so a memory it did not reach can be missing; every returned memory's rank and score are exact. An index probe that also stopped at its share reports SemanticPartial. SemanticApproximate=3: the semantic lane's candidates came from the space's approximate index, so a memory the index did not offer can be missing; every returned memory was re-read and re-scored exactly. RECALL never refuses a semantic read because the space is large; a large space is answered, possibly with SemanticPartial or SemanticApproximate. |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
@@ -1597,12 +1597,22 @@ struct RecallTraceSpaceRead {
     coverage: RecallTraceCoverage,
     strategy: RecallTraceReadStrategy,
     frames_opened: Option<u64>,
-    rows_scored: Option<u64>,
+    rows_visited: Option<u64>,               // rows an exact scan visited, or candidates an index probe re-read
+    rows_scored: Option<u64>,                // rows whose vector was scored
     rows_dropped_dead: Option<u64>,
     hits: u64,
     latency_micros: u64,
+    planned: Option<RecallTraceVectorPlan>,  // the access path planned before the read ran; null when not planned from the space's statistics
 }
 struct RecallTraceSpaceTip { frames: u64, rows: u64 }
+struct RecallTraceVectorPlan {
+    path: RecallTraceVectorPath,
+    ef: Option<u32>,                         // probe beam; Ann only
+    rows: Option<u64>,                       // committed rows the plan counted; a transaction's pending writes are scored beside them, not counted
+    estimate_micros: Option<u64>,            // whole exact scan (Exact, ExactBounded) or one probe with its re-scores (Ann); null while unmeasured
+    share_micros: Option<u64>,               // the part of the remaining time the read may spend; null when it runs to the request deadline
+    index_wanted: bool,                      // the plan asked for the space's approximate index to be built
+}
 
 struct RecallTraceAssembly {
     graph_only: Vec<MemoryId>,
@@ -1655,6 +1665,7 @@ enum is used in hit contributions and fusion lane scores. Graph appears only whe
 ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3. Candidate text is empty for non-memory kinds.
 
 `space_reads` is required and reports semantic read work in first-read order.
+On a resident exact-space read, `coverage` is Covered when the semantic lane read everything its path covers and Behind when it stopped at its share; `strategy` is ResidentHnsw for an index probe and Rescore for an exact or exact-bounded scan. A read whose plan came from no space statistics sends `rows_visited` and `planned` as null.
 `assembly.statement_sourced` records the statement hit whose fused position the projected memory inherited.
 `resolution.gaps` records evidence the caller did not receive. Each embed
 hedge flag is omitted when false and defaults to false on decode.
@@ -1667,6 +1678,7 @@ SemanticUnavailable.
 | Retriever status | Success=0, Skipped=1, Timeout=2, Failure=3. |
 | Space-read coverage | Empty=0, Covered=1, Behind=2, Diverged=3, Unavailable=255 (no resident coverage measurement). |
 | Space-read strategy | Rescore=0, CodesThenRescore=1, ResidentHnsw=2, SharedHnsw=3, Mixed=4. |
+| Planned vector path | Exact=0 (every row scored exactly), Ann=1 (the approximate index probed, every candidate re-scored exactly), ExactBounded=2 (rows scored exactly until the share ends; the estimate does not fit and no index is ready). |
 | Projector drop cause | NotMemoryBacked=0, StatementHasNoEvidenceMemory=1, DuplicateMemory=2, MemoryRowMissing=3, MemoryTombstoned=4, OutOfCallerScope=5. |
 | Resolution outcome | NotDeclared=0, Honoured=1, DisplacedContested=2, DisplacedEmptyNoCell=3, DisplacedEmptyNoCurrentClaim=4, DisplacedEmptyNotInForce=5, DisplacedOneCurrentClaim=6, DisplacedMultiValued=7. |
 | Evidence gap reason | Filter=0, Exclude=1, Budget=2, Diversity=3, LaneDeclined=4. |

@@ -2828,6 +2828,28 @@ define predicate calibrated {
         ResponseBody::Recall(recall_semantic_unavailable.clone()),
         &recall_semantic_unavailable,
     ));
+    // The same answer when the semantic lane stopped at the end of its share
+    // of the deadline after scoring part of the space.
+    let recall_semantic_partial = RecallResponseFrame {
+        degraded: Some(brain_protocol::ops::memory::RecallDegradedWire::SemanticPartial),
+        ..recall_resp.clone()
+    };
+    cases.push(resp_case(
+        "resp_recall_semantic_partial",
+        ResponseBody::Recall(recall_semantic_partial.clone()),
+        &recall_semantic_partial,
+    ));
+    // The same answer when the semantic lane's candidates came from the
+    // space's approximate index and were re-scored exactly.
+    let recall_semantic_approximate = RecallResponseFrame {
+        degraded: Some(brain_protocol::ops::memory::RecallDegradedWire::SemanticApproximate),
+        ..recall_resp.clone()
+    };
+    cases.push(resp_case(
+        "resp_recall_semantic_approximate",
+        ResponseBody::Recall(recall_semantic_approximate.clone()),
+        &recall_semantic_approximate,
+    ));
     // The explicit "nothing": a declared cell whose last current claim was
     // superseded. Read from the cell index, so it is never a retrieval
     // shortfall and is reported as an EMPTY response.
@@ -3106,6 +3128,74 @@ define predicate calibrated {
         "resp_recall_trace",
         ResponseBody::Recall(recall_trace_resp.clone()),
         &recall_trace_resp,
+    ));
+    // The traced answer over two spaces, each read beside the access path its
+    // plan chose: one probed the space's approximate index and read all it
+    // covers, the other scanned exactly until its deadline share ended. The
+    // frame reports the larger loss of the two.
+    let recall_trace_space_reads = {
+        use brain_protocol::ops::memory::{
+            RecallDegradedWire, RecallTraceCoverage, RecallTraceReadStrategy, RecallTraceSpaceRead,
+            RecallTraceSpaceTip, RecallTraceVectorPath, RecallTraceVectorPlan,
+        };
+        let mut frame = RecallResponseFrame {
+            degraded: Some(RecallDegradedWire::SemanticPartial),
+            ..recall_trace_resp.clone()
+        };
+        frame.trace.as_mut().expect("traced recall").space_reads = vec![
+            RecallTraceSpaceRead {
+                space: SPACE,
+                tip: Some(RecallTraceSpaceTip {
+                    frames: 3,
+                    rows: 9_000,
+                }),
+                coverage: RecallTraceCoverage::Covered,
+                strategy: RecallTraceReadStrategy::ResidentHnsw,
+                frames_opened: None,
+                rows_visited: Some(96),
+                rows_scored: Some(96),
+                rows_dropped_dead: Some(0),
+                hits: 12,
+                latency_micros: 850,
+                planned: Some(RecallTraceVectorPlan {
+                    path: RecallTraceVectorPath::Ann,
+                    ef: Some(64),
+                    rows: Some(9_000),
+                    estimate_micros: Some(700),
+                    share_micros: Some(2_000),
+                    index_wanted: false,
+                }),
+            },
+            RecallTraceSpaceRead {
+                space: FP,
+                tip: Some(RecallTraceSpaceTip {
+                    frames: 1,
+                    rows: 5_000,
+                }),
+                coverage: RecallTraceCoverage::Behind,
+                strategy: RecallTraceReadStrategy::Rescore,
+                frames_opened: Some(1),
+                rows_visited: Some(3_100),
+                rows_scored: Some(3_096),
+                rows_dropped_dead: Some(4),
+                hits: 7,
+                latency_micros: 2_000,
+                planned: Some(RecallTraceVectorPlan {
+                    path: RecallTraceVectorPath::ExactBounded,
+                    ef: None,
+                    rows: Some(5_000),
+                    estimate_micros: Some(3_300),
+                    share_micros: Some(2_000),
+                    index_wanted: true,
+                }),
+            },
+        ];
+        frame
+    };
+    cases.push(resp_case(
+        "resp_recall_trace_space_reads",
+        ResponseBody::Recall(recall_trace_space_reads.clone()),
+        &recall_trace_space_reads,
     ));
     let forget_resp = ForgetResponse {
         memory_id: mid(),
