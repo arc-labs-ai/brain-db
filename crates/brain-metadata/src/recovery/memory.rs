@@ -624,14 +624,45 @@ enum EncodeSourceReplay {
 }
 
 #[cfg(target_os = "linux")]
-impl EncodeSourceReplay {
-    fn of_existing(row: &MemoryMetadata) -> Self {
-        if row.is_hard_forgotten() {
-            Self::Erased
-        } else {
-            Self::Repeat
-        }
-    }
+fn classify_encode_source_replay(
+    txn: &redb::WriteTransaction,
+    memory_id: MemoryId,
+    validate: impl FnOnce(
+        &redb::Table<'_, [u8; 16], MemoryMetadata>,
+        &MemoryMetadata,
+    ) -> Result<(), MetadataSinkError>,
+) -> Result<Option<EncodeSourceReplay>, MetadataSinkError> {
+    let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
+    let Some(row) = rows.get(memory_id.to_be_bytes()).map_err(transient)? else {
+        return Ok(None);
+    };
+    let row = row.value();
+    validate(&rows, &row)?;
+    Ok(Some(if row.is_hard_forgotten() {
+        EncodeSourceReplay::Erased
+    } else {
+        EncodeSourceReplay::Repeat
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn check_encode_source_replay(
+    txn: &redb::WriteTransaction,
+    memory_id: MemoryId,
+    source: Option<MemoryPayload>,
+    replay: EncodeSourceReplay,
+) -> Result<(), MetadataSinkError> {
+    let stored = txn
+        .open_table(MEMORY_SOURCE_TABLE)
+        .map_err(transient)?
+        .get(memory_id.to_be_bytes())
+        .map_err(transient)?
+        .map(|row| row.value());
+    let expected = match replay {
+        EncodeSourceReplay::Repeat => source,
+        EncodeSourceReplay::New | EncodeSourceReplay::Erased => None,
+    };
+    require_encode_source_match(stored, expected)
 }
 
 #[cfg(target_os = "linux")]
@@ -640,22 +671,9 @@ fn write_encode_source(
     body: &EncodePayload,
     sealed_source: &[u8],
     keys: &dyn SubjectDataKeys,
-    replay: EncodeSourceReplay,
 ) -> Result<(), MetadataSinkError> {
     let source = decode_encode_source(body, sealed_source)?;
-    let id = body.memory_id.to_be_bytes();
-    let mut table = txn.open_table(MEMORY_SOURCE_TABLE).map_err(transient)?;
-    let stored = table.get(id).map_err(transient)?.map(|row| row.value());
-    match replay {
-        EncodeSourceReplay::Repeat => return require_encode_source_match(stored, source),
-        EncodeSourceReplay::Erased => return require_encode_source_match(stored, None),
-        EncodeSourceReplay::New => {}
-    }
-    if stored.is_some() {
-        return Err(MetadataSinkError::Corruption(
-            "scoped ENCODE found conflicting memory source attribution".into(),
-        ));
-    }
+    check_encode_source_replay(txn, body.memory_id, None, EncodeSourceReplay::New)?;
     if let Some(source) = source {
         let scope = RowScope::new(body.namespace_id, body.space_id);
         let subject = body
@@ -680,7 +698,10 @@ fn write_encode_source(
                 "trailing bytes in ENCODE source attribution".into(),
             ));
         }
-        table.insert(id, source).map_err(transient)?;
+        txn.open_table(MEMORY_SOURCE_TABLE)
+            .map_err(transient)?
+            .insert(body.memory_id.to_be_bytes(), source)
+            .map_err(transient)?;
     }
     Ok(())
 }
@@ -2008,29 +2029,23 @@ impl PublishedSpaceRecords {
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let status = insert_space_encode_receipt(txn, identity, namespace, &receipt)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        let existing = {
-            let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
-            let existing = rows.get(body.memory_id.to_be_bytes()).map_err(transient)?;
-            if let Some(row) = existing {
-                let row = row.value();
-                if row.memory_id_bytes != body.memory_id.to_be_bytes()
-                    || row.namespace_id != namespace.raw()
-                    || row.space_id_bytes != <[u8; 16]>::from(identity.space())
-                    || row.encoded_at_lsn != lsn.raw()
-                    || row.ingested_at != body.created_at_unix_nanos
-                {
-                    return Err(MetadataSinkError::Corruption(
-                        "scoped ENCODE found a conflicting memory row".into(),
-                    ));
-                }
-                Some(EncodeSourceReplay::of_existing(&row))
-            } else {
-                None
+        let existing = classify_encode_source_replay(txn, body.memory_id, |_, row| {
+            if row.memory_id_bytes != body.memory_id.to_be_bytes()
+                || row.namespace_id != namespace.raw()
+                || row.space_id_bytes != <[u8; 16]>::from(identity.space())
+                || row.encoded_at_lsn != lsn.raw()
+                || row.ingested_at != body.created_at_unix_nanos
+            {
+                return Err(MetadataSinkError::Corruption(
+                    "scoped ENCODE found a conflicting memory row".into(),
+                ));
             }
-        };
+            Ok(())
+        })?;
         match (status, existing) {
             (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
-                write_encode_source(txn, body, record.sealed_source(), keys, replay)?;
+                let source = decode_encode_source(body, record.sealed_source())?;
+                check_encode_source_replay(txn, body.memory_id, source, replay)?;
                 return Ok(receipt);
             }
             (SpaceEncodeReceiptInsert::Inserted, None) => {}
@@ -2040,13 +2055,7 @@ impl PublishedSpaceRecords {
                 ))
             }
         }
-        write_encode_source(
-            txn,
-            body,
-            record.sealed_source(),
-            keys,
-            EncodeSourceReplay::New,
-        )?;
+        write_encode_source(txn, body, record.sealed_source(), keys)?;
         admit_memory_write(
             txn,
             body.memory_id,
@@ -2170,12 +2179,8 @@ impl PublishedSpaceRecords {
                                 .map_err(|error| {
                                     MetadataSinkError::Corruption(error.to_string())
                                 })?;
-                        let existing = {
-                            let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                            let existing =
-                                rows.get(body.memory_id.to_be_bytes()).map_err(transient)?;
-                            if let Some(row) = existing {
-                                let row = row.value();
+                        let existing =
+                            classify_encode_source_replay(&txn, body.memory_id, |rows, row| {
                                 if row.memory_id_bytes != body.memory_id.to_be_bytes()
                                     || row.namespace_id != namespace.raw()
                                     || row.space_id_bytes != <[u8; 16]>::from(identity.space())
@@ -2189,36 +2194,22 @@ impl PublishedSpaceRecords {
                                 }
                                 if let Some(predecessor) = member.expected_predecessor() {
                                     require_successor(
-                                        &rows,
+                                        rows,
                                         RowScope::new(namespace, identity.space()),
                                         predecessor,
                                         body.memory_id,
                                     )?;
                                 }
-                                Some(EncodeSourceReplay::of_existing(&row))
-                            } else {
-                                None
-                            }
-                        };
+                                Ok(())
+                            })?;
                         match (status, existing) {
                             (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
-                                write_encode_source(
-                                    &txn,
-                                    body,
-                                    record.sealed_source(),
-                                    keys,
-                                    replay,
-                                )?;
+                                let source = decode_encode_source(body, record.sealed_source())?;
+                                check_encode_source_replay(&txn, body.memory_id, source, replay)?;
                                 receipts.push(receipt);
                             }
                             (SpaceEncodeReceiptInsert::Inserted, None) => {
-                                write_encode_source(
-                                    &txn,
-                                    body,
-                                    record.sealed_source(),
-                                    keys,
-                                    EncodeSourceReplay::New,
-                                )?;
+                                write_encode_source(&txn, body, record.sealed_source(), keys)?;
                                 admit_memory_write(
                                     &txn,
                                     body.memory_id,
@@ -2523,14 +2514,15 @@ impl PublishedSpaceRecords {
                     let body = record
                         .body_for(identity, namespace)
                         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
+                    let replay =
+                        classify_encode_source_replay(&txn, body.memory_id, |_, _| Ok(()))?
+                            .ok_or_else(|| {
+                                MetadataSinkError::Corruption(
+                                    "space transaction receipt and memory row disagree".into(),
+                                )
+                            })?;
                     let source = decode_encode_source(body, record.sealed_source())?;
-                    let stored = txn
-                        .open_table(MEMORY_SOURCE_TABLE)
-                        .map_err(transient)?
-                        .get(body.memory_id.to_be_bytes())
-                        .map_err(transient)?
-                        .map(|row| row.value());
-                    require_encode_source_match(stored, source)?;
+                    check_encode_source_replay(&txn, body.memory_id, source, replay)?;
                     let expected = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
                         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                     receipts.push(expected);
@@ -6155,6 +6147,123 @@ mod tests {
             pin.commit_space_transaction_with_keys(&db, NAMESPACE, active, Lsn(44), &forget, &keys)
                 .unwrap();
             assert_eq!(indexed(&db), (None, Vec::new()));
+        }
+
+        #[test]
+        fn a_replayed_transaction_whose_encode_was_hard_forgotten_since_commits() {
+            use crate::tables::memory_source::seal_encode_source;
+            use brain_protocol::ops::memory::MemorySourceWire;
+
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let ids = [memory(9), memory(10), memory(11)];
+            let mut members = Vec::new();
+            let mut expected_sources = Vec::new();
+            for (id, request) in ids.into_iter().zip(14..=16) {
+                let sealed =
+                    seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                let source = MemorySourceWire {
+                    client_request_id: None,
+                    key_id: Some([request; 16]),
+                };
+                let sealed_source =
+                    seal_encode_source(Some(&keys), scope, id, None, &source).unwrap();
+                expected_sources.push(decode_sealed_payload(&sealed_source).unwrap());
+                let record = SpaceEncodePayload::new(identity, body.request_id, body)
+                    .unwrap()
+                    .with_sealed_source(sealed_source)
+                    .unwrap();
+                members.push(record);
+            }
+            let lsn = Lsn(42);
+            let group = SpaceTransactionPayload::new(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([17; 16])),
+                members,
+            )
+            .unwrap();
+            let committed = pin
+                .commit_space_transaction_with_keys(&db, NAMESPACE, active, lsn, &group, &keys)
+                .unwrap();
+            assert_eq!(committed.len(), 3);
+
+            let forget = fingerprint_test_transaction(
+                identity,
+                vec![fingerprint_test_forget(
+                    ids[1],
+                    NAMESPACE,
+                    identity.space(),
+                    18,
+                    ForgetMode::Hard,
+                )],
+            );
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(43), &forget)
+                .unwrap();
+
+            let assert_replayed = |receipts| {
+                assert_eq!(committed, receipts);
+                let read = db.read_txn().unwrap();
+                let rows = read.open_table(MEMORIES_TABLE).unwrap();
+                let sources = read.open_table(MEMORY_SOURCE_TABLE).unwrap();
+                for (index, id) in ids.into_iter().enumerate() {
+                    let key = id.to_be_bytes();
+                    let row = rows.get(key).unwrap().unwrap().value();
+                    let source = sources.get(key).unwrap().map(|row| row.value());
+                    if index == 1 {
+                        assert!(row.is_hard_forgotten());
+                        assert!(source.is_none());
+                    } else {
+                        assert!(!row.is_hard_forgotten());
+                        assert_eq!(source.as_ref(), Some(&expected_sources[index]));
+                    }
+                }
+            };
+            assert_replayed(
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, &group)
+                    .unwrap(),
+            );
+            assert_replayed(
+                pin.commit_space_transaction_with_keys(&db, NAMESPACE, active, lsn, &group, &keys)
+                    .unwrap(),
+            );
+
+            let write = db.statement_write_txn().unwrap();
+            write
+                .open_table(MEMORY_SOURCE_TABLE)
+                .unwrap()
+                .insert(ids[0].to_be_bytes(), expected_sources[2].clone())
+                .unwrap();
+            write.commit().unwrap();
+            assert!(matches!(
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, &group),
+                Err(MetadataSinkError::Corruption(reason))
+                    if reason == "scoped ENCODE found conflicting memory source attribution"
+            ));
+
+            let write = db.statement_write_txn().unwrap();
+            {
+                let mut sources = write.open_table(MEMORY_SOURCE_TABLE).unwrap();
+                sources
+                    .insert(ids[0].to_be_bytes(), expected_sources[0].clone())
+                    .unwrap();
+                sources
+                    .insert(ids[1].to_be_bytes(), expected_sources[1].clone())
+                    .unwrap();
+            }
+            write.commit().unwrap();
+            assert!(matches!(
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, &group),
+                Err(MetadataSinkError::Corruption(reason))
+                    if reason == "scoped ENCODE found conflicting memory source attribution"
+            ));
         }
 
         #[test]
