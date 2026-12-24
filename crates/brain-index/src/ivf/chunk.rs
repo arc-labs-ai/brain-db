@@ -123,6 +123,48 @@ pub struct DecodedChunk {
     factors_start: usize,
 }
 
+/// The live factors of a block from an opened chunk, in code order.
+#[derive(Debug)]
+pub struct BlockFactors<'a> {
+    bits: CodeBits,
+    columns: [&'a [[u8; FACTOR_BYTES]]; REQUIRED_FACTOR_COLUMNS],
+    norm: NormColumn<'a>,
+}
+
+#[derive(Debug)]
+enum NormColumn<'a> {
+    Implicit(f32),
+    Stored(&'a [[u8; FACTOR_BYTES]]),
+}
+
+impl BlockFactors<'_> {
+    pub fn bits(&self) -> CodeBits {
+        self.bits
+    }
+
+    /// Each row yields residual length, alignment, centroid projection and grid norm.
+    pub fn values(&self) -> impl ExactSizeIterator<Item = [f32; 4]> + '_ {
+        let [residuals, alignments, projections] = self.columns;
+        residuals
+            .iter()
+            .zip(alignments)
+            .zip(projections)
+            .enumerate()
+            .map(move |(slot, ((&residual, &alignment), &projection))| {
+                let norm = match self.norm {
+                    NormColumn::Implicit(norm) => norm,
+                    NormColumn::Stored(norms) => f32::from_le_bytes(norms[slot]),
+                };
+                [
+                    f32::from_le_bytes(residual),
+                    f32::from_le_bytes(alignment),
+                    f32::from_le_bytes(projection),
+                    norm,
+                ]
+            })
+    }
+}
+
 impl DecodedChunk {
     pub fn from_plaintext(bytes: Vec<u8>) -> Result<Self, ChunkError> {
         let Some(header) = bytes.first_chunk::<CHUNK_HEADER_BYTES>() else {
@@ -192,6 +234,27 @@ impl DecodedChunk {
 
     pub fn blocks(&self) -> impl Iterator<Item = (CodeBlock<'_>, usize)> {
         (0..self.rows.div_ceil(BLOCK_CODES)).map(move |i| (self.block(i), i * BLOCK_CODES))
+    }
+
+    /// Borrow the factors for a block's first row, as returned by [`Self::blocks`].
+    pub fn block_factors(&self, first: usize) -> BlockFactors<'_> {
+        assert!(first < self.rows && first.is_multiple_of(BLOCK_CODES));
+        let live = (self.rows - first).min(BLOCK_CODES);
+        let column = |index| {
+            let start = self.factor_column_start(index) + first * FACTOR_BYTES;
+            self.bytes[start..start + live * FACTOR_BYTES]
+                .as_chunks::<FACTOR_BYTES>()
+                .0
+        };
+        let norm = match self.bits.implicit_code_norm() {
+            Some(norm) => NormColumn::Implicit(norm),
+            None => NormColumn::Stored(column(REQUIRED_FACTOR_COLUMNS)),
+        };
+        BlockFactors {
+            bits: self.bits,
+            columns: std::array::from_fn(column),
+            norm,
+        }
     }
 
     pub fn factors(&self, i: usize) -> CodeFactors {
@@ -332,6 +395,24 @@ mod tests {
         for width in [1, 3, CodeBits::MAX] {
             let (bits, rows) = rows(width, (BLOCK_CODES + 2) as u8);
             let chunk = DecodedChunk::from_plaintext(encode(bits, &rows).unwrap()).unwrap();
+            for (block, first) in chunk.blocks() {
+                let factors = chunk.block_factors(first);
+                assert_eq!(factors.bits(), bits);
+                assert_eq!(factors.values().len(), block.live());
+                for (slot, values) in factors.values().enumerate() {
+                    let code = &rows[first + slot].code;
+                    assert_eq!(
+                        values.map(f32::to_bits),
+                        [
+                            code.residual_length(),
+                            code.alignment(),
+                            code.xbar_rc(),
+                            code.code_norm()
+                        ]
+                        .map(f32::to_bits),
+                    );
+                }
+            }
             let mut single = Vec::with_capacity(bits.block_bytes());
             for (i, row) in rows.iter().enumerate() {
                 let code = &row.code;

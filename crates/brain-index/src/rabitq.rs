@@ -26,6 +26,8 @@ use std::num::NonZeroUsize;
 use crate::params::VECTOR_DIM;
 use crate::seeded::SeededStream;
 
+mod fastscan;
+
 const _: () = assert!(
     VECTOR_DIM.is_power_of_two() && VECTOR_DIM.is_multiple_of(8),
     "the Walsh-Hadamard rotation needs a power-of-two lane count, and codes pack whole bytes"
@@ -94,6 +96,8 @@ pub enum RabitqError {
     },
     #[error("a block holds 1 to {BLOCK_CODES} live codes, found {live}")]
     BlockCount { live: usize },
+    #[error("a block has {live} live codes but received {factors} code factors")]
+    BlockFactors { live: usize, factors: usize },
     #[error("code slot {slot} is outside the block's {live} live codes")]
     BlockSlot { slot: usize, live: usize },
 }
@@ -733,10 +737,53 @@ impl<'q> ListQuery<'q> {
     /// Dividing by ‖ȳ‖·r_q·alignment gives the inner-product half-width
     /// ε₀·delta/(√12·r_q·alignment), added to the code's half-width.
     pub fn score(&self, code: &CodeView<'_>) -> DistanceBounds {
-        let factors = code.factors;
-        let r_o = f64::from(factors.residual_length);
+        self.finisher(code.block.bits).score(
+            code.factors,
+            (0..code.block.bits.get()).map(|plane| {
+                let mut sum = 0_u32;
+                let mut popcount = 0_u32;
+                for (group, lut) in self.query.lut.iter().enumerate() {
+                    let nibble = code.block.nibble(code.slot, usize::from(plane), group);
+                    sum += u32::from(lut[usize::from(nibble)]);
+                    popcount += nibble.count_ones();
+                }
+                (sum, popcount)
+            }),
+        )
+    }
+
+    fn finisher(&self, bits: CodeBits) -> ScoreFinisher {
         let r_q = f64::from(self.residual_length);
-        let base = r_o * r_o + r_q * r_q;
+        ScoreFinisher {
+            r_q,
+            r_q_squared: r_q * r_q,
+            delta: self.query.delta,
+            low: self.query.low,
+            grid_offset: f64::from(bits.offset()) * self.query.sum_quantised,
+            quantisation_width: self.quantisation_width,
+        }
+    }
+}
+
+/// Query and list constants shared by the codes scored at one width.
+struct ScoreFinisher {
+    r_q: f64,
+    r_q_squared: f64,
+    delta: f64,
+    low: f64,
+    grid_offset: f64,
+    quantisation_width: f64,
+}
+
+impl ScoreFinisher {
+    fn score(
+        &self,
+        factors: CodeFactors,
+        plane_totals: impl Iterator<Item = (u32, u32)>,
+    ) -> DistanceBounds {
+        let r_o = f64::from(factors.residual_length);
+        let r_q = self.r_q;
+        let base = r_o * r_o + self.r_q_squared;
         if r_o == 0.0 || r_q == 0.0 {
             let exact = base as f32;
             return DistanceBounds {
@@ -746,21 +793,12 @@ impl<'q> ListQuery<'q> {
             };
         }
 
-        let query = self.query;
-        let bits = code.block.bits;
         let mut level_dot = 0.0;
-        for plane in 0..bits.get() {
-            let mut sum = 0_u32;
-            let mut popcount = 0_u32;
-            for (group, lut) in query.lut.iter().enumerate() {
-                let nibble = code.block.nibble(code.slot, usize::from(plane), group);
-                sum += u32::from(lut[usize::from(nibble)]);
-                popcount += nibble.count_ones();
-            }
+        for (plane, (sum, popcount)) in plane_totals.enumerate() {
             level_dot += f64::from(1_u16 << plane)
-                * (query.delta * f64::from(sum) + query.low * f64::from(popcount));
+                * (self.delta * f64::from(sum) + self.low * f64::from(popcount));
         }
-        let grid_dot = level_dot - f64::from(bits.offset()) * query.sum_quantised;
+        let grid_dot = level_dot - self.grid_offset;
         let alignment = f64::from(factors.alignment);
         let estimate_ip = ((grid_dot - f64::from(factors.xbar_rc))
             / (f64::from(factors.code_norm) * r_q * alignment))

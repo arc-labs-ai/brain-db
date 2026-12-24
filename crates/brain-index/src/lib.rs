@@ -24,7 +24,7 @@
     clippy::missing_errors_doc,
     clippy::missing_panics_doc
 )]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod adjacency;
 pub mod entity_hnsw;
