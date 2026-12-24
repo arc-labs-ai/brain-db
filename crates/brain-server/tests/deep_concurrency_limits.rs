@@ -1255,7 +1255,7 @@ mod frames {
                 expect_encode(client.call_admitted(encode_req(SPACE, &text)).await.1).memory_id,
             );
         }
-        assert!(MEMORIES * MAX_TEXT_BYTES > brain_protocol::MAX_PAYLOAD_BYTES);
+        const { assert!(MEMORIES * MAX_TEXT_BYTES > brain_protocol::MAX_PAYLOAD_BYTES) };
 
         // A page asked for every memory stops within the frame cap and hands
         // back a cursor; the same connection pages on from it.

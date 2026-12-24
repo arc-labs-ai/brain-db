@@ -205,7 +205,7 @@ mod incarnations {
             .collect();
         assert_eq!(
             listed,
-            [after.clone()],
+            std::slice::from_ref(&after),
             "listed once, as SESSION_GET reads it"
         );
         let rows = list(&mut client, MemoryListStateWire::Current, Some(SESSION)).await;

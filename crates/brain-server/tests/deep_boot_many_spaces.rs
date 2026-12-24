@@ -260,7 +260,7 @@ mod fixture {
         for &space in spaces {
             client.create_space(space, SUBJECT).await;
             let request = RequestBody::Encode(EncodeRequest {
-                text: text_of(space).into(),
+                text: text_of(space),
                 session_id: 0,
                 txn_id: None,
                 source_context: None,

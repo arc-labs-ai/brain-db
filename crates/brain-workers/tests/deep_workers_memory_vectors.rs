@@ -151,9 +151,15 @@ impl MemoryEmbedder for ByName {
 /// what it settled and records each stored vector under its target.
 #[derive(Default)]
 struct Owner {
-    queues: RefCell<BTreeMap<SpaceDerivationTarget, (&'static str, Vec<(MemoryId, String)>)>>,
-    stored: RefCell<BTreeMap<SpaceDerivationTarget, Vec<(MemoryId, [f32; 2])>>>,
+    queues: RefCell<BTreeMap<SpaceDerivationTarget, NamedQueue>>,
+    stored: RefCell<BTreeMap<SpaceDerivationTarget, StoredVectors>>,
 }
+
+/// The vectors a space stored, each under its memory.
+type StoredVectors = Vec<(MemoryId, [f32; 2])>;
+
+/// A space's namespace name and its pending memories with their text.
+type NamedQueue = (&'static str, Vec<(MemoryId, String)>);
 
 impl SpaceMemoryVectorPort for Owner {
     fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
