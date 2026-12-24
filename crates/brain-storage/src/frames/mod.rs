@@ -1,30 +1,21 @@
-//! Contiguous vector frames — the unit a space's vectors are stored and
-//! scored in.
+//! Contiguous vector frames are the units a space's vectors are stored in.
 //!
-//! A frame carries many rows' vectors in one run of bytes under one seal, so
-//! a scan of a space opens one frame per [`FRAME_MAX_ROWS`] rows rather than
-//! one seal per row, and scores out of a single buffer rather than out of one
-//! owned allocation per row.
+//! The on-disk frame is `[wrap nonce field][sealed length u32 LE][sealed bytes]`.
+//! The 24-byte nonce field carries a 12-byte wrap nonce followed by 12 zero
+//! bytes. The sealed bytes hold the frame key wrap (LE32 key selector, 32-byte
+//! key ciphertext, 16-byte Poly1305 tag), followed by fixed-width row records.
+//! Each record seals one LE128 id and one vector of LE f32 lanes with
+//! AES-256-GCM and carries its own 16-byte tag.
 //!
-//! ## What a frame guarantees
+//! A fresh frame key seals one frame. The subject data key or space payload
+//! key wraps it for that frame's destination. Destroying the subject key
+//! makes all its rows unreadable. [`pipeline::FrameAppender`] keeps these key
+//! domains apart. Each row's seal authenticates its position in the frame and
+//! the id the writer supplied.
 //!
-//! **Every row in one frame is under one key.** A frame is written for one
-//! space and either one subject or the space payload key. Destroying a subject's
-//! key makes every row in that subject's frames unreadable. Space-sealed rows
-//! have no subject. [`pipeline::FrameAppender`] keeps these key domains apart;
-//! [`encode_body`] cannot check ownership itself.
-//!
-//! **Row ids live inside the sealed body.** Reordering rows within a frame,
-//! or substituting one frame's body for another's, changes bytes the seal
-//! covers. The row id a scan reports is therefore the id the writer sealed.
-//! [`pipeline::FrameBinding`] authenticates segment, frame index, and payload
-//! class; [`pipeline::open_frame`] derives the position from the destination.
-//!
-//! ## What this module does not do
-//!
-//! It does not seal. [`encode_body`] returns the plaintext a caller seals and
-//! [`decode_body`] / [`score_body`] take the plaintext a caller opened, so the
-//! layout is decided here and the key schedule stays with the keystore.
+//! A scan decodes the opened body, with its count and run of ids preceding its
+//! run of vectors. A point read can open a single record using the frame key
+//! wrap and the validated destination.
 
 use brain_core::VECTOR_DIM;
 
@@ -55,19 +46,33 @@ pub const BODY_PREFIX_BYTES: usize = core::mem::size_of::<u16>();
 /// Rows one frame holds at most.
 ///
 /// At `VECTOR_DIM` of 1024 this is a body just over one mebibyte, which is
-/// one sequential read and one seal for 256 rows. A writer that fills a frame
-/// opens the next one; a writer with fewer rows than this seals a short frame
-/// rather than padding, so a space holding one row costs one row.
+/// one sequential read for 256 rows. A writer that fills a frame opens the
+/// next one. A short frame carries only the rows it holds.
 pub const FRAME_MAX_ROWS: usize = 256;
 
-/// Bytes the framing spends around one sealed body: the nonce, the sealed
-/// length, and the authentication tag the sealer appends.
+/// The 12-byte key wrap nonce and 12 zero padding bytes.
 pub const FRAME_NONCE_BYTES: usize = 24;
 /// Length prefix width for a sealed body.
 pub const FRAME_LEN_BYTES: usize = core::mem::size_of::<u32>();
 
-/// A frame body that did not parse, or a writer that asked for one that
-/// cannot be represented.
+/// A row's little-endian id and vector.
+pub const ROW_PLAINTEXT_BYTES: usize = ROW_ID_BYTES + VECTOR_BYTES;
+
+/// The row format uses the 128-bit GCM tag (NIST SP 800-38D §5.2.1.2).
+pub const ROW_TAG_BYTES: usize = 16;
+
+/// A sealed row contains the ciphertext and its authentication tag.
+pub const ROW_RECORD_BYTES: usize = ROW_PLAINTEXT_BYTES + ROW_TAG_BYTES;
+
+/// The ChaCha20-Poly1305 key wrap carries a 4-byte selector, 32-byte AES-256
+/// key ciphertext, and 16-byte Poly1305 tag.
+pub const SEALED_FRAME_KEY_BYTES: usize = 52;
+
+/// The frame nonce field, sealed length, and wrapped frame key precede the rows.
+pub const FRAME_HEAD_BYTES: usize = FRAME_NONCE_BYTES + FRAME_LEN_BYTES + SEALED_FRAME_KEY_BYTES;
+
+/// A frame that did not parse, or a writer that asked for one that cannot be
+/// represented.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
     /// The body is shorter than its own row count requires.
@@ -93,6 +98,18 @@ pub enum FrameError {
     #[error("sealed frame has {found} bytes; the length prefix holds at most {maximum}")]
     SealedTooLarge { found: usize, maximum: u32 },
 
+    /// The sealed bytes do not contain a wrap followed by a valid run of rows.
+    #[error("sealed frame length {found} does not fit the row layout")]
+    SealedLayout { found: usize },
+
+    /// A pointer names a row outside the frame's declared extent.
+    #[error("row index {row_index} is outside a frame of {rows} rows")]
+    RowOutOfBounds { row_index: u16, rows: usize },
+
+    /// A body to seal contains bytes after its last vector.
+    #[error("frame body is {found} bytes; its row count requires exactly {expected}")]
+    TrailingBodyBytes { found: usize, expected: usize },
+
     /// The framing around a sealed body does not parse.
     #[error("frame at offset {offset} claims {claimed} sealed bytes; {available} remain")]
     FramingTruncated {
@@ -103,6 +120,36 @@ pub enum FrameError {
         /// Bytes left in the segment after the framing.
         available: usize,
     },
+}
+
+/// Sealed length for `rows`, excluding the nonce and length prefix.
+/// Saturates at `usize::MAX` when the size cannot be represented.
+#[must_use]
+pub const fn sealed_frame_bytes(rows: usize) -> usize {
+    SEALED_FRAME_KEY_BYTES.saturating_add(rows.saturating_mul(ROW_RECORD_BYTES))
+}
+
+/// Number of complete rows in a sealed frame.
+///
+/// # Errors
+/// Refuses lengths that do not encode one through [`FRAME_MAX_ROWS`] records.
+pub fn sealed_rows(sealed_len: usize) -> Result<usize, FrameError> {
+    let records = sealed_len.saturating_sub(SEALED_FRAME_KEY_BYTES);
+    let rows = records / ROW_RECORD_BYTES;
+    if !(1..=FRAME_MAX_ROWS).contains(&rows) || !records.is_multiple_of(ROW_RECORD_BYTES) {
+        return Err(FrameError::SealedLayout { found: sealed_len });
+    }
+    Ok(rows)
+}
+
+/// Absolute byte offset of a row record, or `None` on offset overflow.
+/// Callers must check the row index against the frame's sealed length.
+#[must_use]
+pub fn row_record_offset(frame_offset: u64, row_index: u16) -> Option<u64> {
+    let record_offset = u64::from(row_index).checked_mul(ROW_RECORD_BYTES as u64)?;
+    frame_offset
+        .checked_add(FRAME_HEAD_BYTES as u64)?
+        .checked_add(record_offset)
 }
 
 /// Bytes a body of `rows` rows occupies, saturated at `usize::MAX`.
@@ -155,6 +202,53 @@ fn parse_header(body: &[u8]) -> Result<(usize, usize), FrameError> {
         rows,
         BODY_PREFIX_BYTES.saturating_add(rows.saturating_mul(ROW_ID_BYTES)),
     ))
+}
+
+/// Borrow the id and vector bytes of each row in a body ready for sealing.
+///
+/// # Errors
+/// Refuses malformed bodies and counts outside the sealed frame layout.
+pub fn body_rows(
+    body: &[u8],
+) -> Result<impl ExactSizeIterator<Item = (&[u8; ROW_ID_BYTES], &[u8; VECTOR_BYTES])>, FrameError> {
+    let (rows, vectors_at) = parse_header(body)?;
+    sealed_rows(sealed_frame_bytes(rows))?;
+    let expected = body_bytes(rows);
+    if body.len() != expected {
+        return Err(FrameError::TrailingBodyBytes {
+            found: body.len(),
+            expected,
+        });
+    }
+    let (ids, vectors) = body[BODY_PREFIX_BYTES..].split_at(vectors_at - BODY_PREFIX_BYTES);
+    Ok(ids.as_chunks().0.iter().zip(vectors.as_chunks().0))
+}
+
+/// Build the columnar body of a sealed frame in one allocation. `write_row`
+/// fills the id and vector slots for each row in order.
+///
+/// # Errors
+/// Refuses an invalid row count or any row refused by `write_row`.
+pub fn build_body<E: From<FrameError>>(
+    rows: usize,
+    mut write_row: impl FnMut(u16, &mut [u8; ROW_ID_BYTES], &mut [u8; VECTOR_BYTES]) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    sealed_rows(sealed_frame_bytes(rows))?;
+    let count = u16::try_from(rows).map_err(|_| FrameError::TooManyRows(rows))?;
+    let mut body = vec![0; body_bytes(rows)];
+    let (prefix, payload) = body.split_at_mut(BODY_PREFIX_BYTES);
+    prefix.copy_from_slice(&count.to_le_bytes());
+    let (ids, vectors) = payload.split_at_mut(rows * ROW_ID_BYTES);
+    for ((id, vector), index) in ids
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(vectors.as_chunks_mut().0)
+        .zip(0..count)
+    {
+        write_row(index, id, vector)?;
+    }
+    Ok(body)
 }
 
 /// The row ids a body carries, in stored order.
@@ -398,6 +492,29 @@ impl Tip {
 #[cfg(test)]
 mod tests {
     include!("tests.rs");
+
+    #[test]
+    fn a_row_extent_lies_inside_its_frame() {
+        let start = 64;
+        let sealed = sealed_frame_bytes(FRAME_MAX_ROWS);
+        let last = u16::try_from(FRAME_MAX_ROWS - 1).unwrap();
+        let frame_end = start + (FRAME_NONCE_BYTES + FRAME_LEN_BYTES + sealed) as u64;
+        assert_eq!(ROW_RECORD_BYTES, 4_128);
+        assert_eq!(FRAME_HEAD_BYTES, 80);
+        assert_eq!(sealed_rows(sealed), Ok(FRAME_MAX_ROWS));
+        assert_eq!(row_record_offset(start, 0), Some(start + 80));
+        assert_eq!(row_record_offset(start, last), Some(frame_end - 4_128));
+        assert_eq!(row_record_offset(u64::MAX, 0), None);
+        assert_eq!(row_record_offset(u64::MAX - 80, 1), None);
+        for found in [
+            0,
+            sealed_frame_bytes(0),
+            sealed - 1,
+            sealed_frame_bytes(FRAME_MAX_ROWS + 1),
+        ] {
+            assert_eq!(sealed_rows(found), Err(FrameError::SealedLayout { found }));
+        }
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]

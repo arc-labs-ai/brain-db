@@ -2,6 +2,7 @@
 //!
 //! A [`HeldSegment`] opens one segment once, validates its header and frame
 //! framing, and serves every later read by `pread` on that descriptor.
+//! A row read reads its frame's head and its one record.
 //! [`SegmentHandles`] holds a bounded set of them for one space and
 //! revalidates each against the file once per scan, so a scan that reads many
 //! frames costs one open and one `fstat`/`stat` pair per segment.
@@ -42,7 +43,10 @@ use super::format::{SegmentHeader, SEGMENT_HEADER_BYTES};
 use super::pipeline::{open_frame_held, FrameOpener, PipelineError};
 use super::segment::{SegmentError, SegmentFrame};
 use super::writer::FrameKey;
-use super::{FrameError, FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
+use super::{
+    row_record_offset, sealed_rows, FrameError, FRAME_HEAD_BYTES, FRAME_LEN_BYTES,
+    FRAME_NONCE_BYTES, ROW_RECORD_BYTES, SEALED_FRAME_KEY_BYTES,
+};
 use crate::layout::SpacePaths;
 
 const FRAME_HEADER_BYTES: usize = FRAME_NONCE_BYTES.saturating_add(FRAME_LEN_BYTES);
@@ -62,40 +66,48 @@ fn read_frame_header(
     offset: usize,
     length: usize,
 ) -> Result<FrameHeader, SegmentError> {
-    let truncated_header = || FrameError::FramingTruncated {
-        offset,
-        claimed: 0,
-        available: length.saturating_sub(offset),
-    };
-    let header_end = offset
-        .checked_add(FRAME_HEADER_BYTES)
-        .ok_or_else(truncated_header)?;
-    if header_end > length {
-        return Err(truncated_header().into());
-    }
+    let header_end = frame_header_end(offset, length)?;
     let mut raw = [0; FRAME_HEADER_BYTES];
     file.read_exact_at(&mut raw, offset as u64)?;
+    parse_frame_header(&raw, offset, header_end, length)
+}
+
+fn frame_header_end(offset: usize, length: usize) -> Result<usize, FrameError> {
+    offset
+        .checked_add(FRAME_HEADER_BYTES)
+        .filter(|end| *end <= length)
+        .ok_or(FrameError::FramingTruncated {
+            offset,
+            claimed: 0,
+            available: length.saturating_sub(offset),
+        })
+}
+
+/// Interpret a frame header already read from a validated start.
+fn parse_frame_header(
+    raw: &[u8; FRAME_HEADER_BYTES],
+    offset: usize,
+    header_end: usize,
+    length: usize,
+) -> Result<FrameHeader, SegmentError> {
     let mut nonce = [0; FRAME_NONCE_BYTES];
     nonce.copy_from_slice(&raw[..FRAME_NONCE_BYTES]);
     let mut prefix = [0; FRAME_LEN_BYTES];
     prefix.copy_from_slice(&raw[FRAME_NONCE_BYTES..]);
     let claimed = u32::from_le_bytes(prefix) as usize;
-    let available = length.saturating_sub(header_end);
-    let truncated_payload = || FrameError::FramingTruncated {
-        offset,
-        claimed,
-        available,
-    };
+    let available = length - header_end;
     if claimed > available {
-        return Err(truncated_payload().into());
+        return Err(FrameError::FramingTruncated {
+            offset,
+            claimed,
+            available,
+        }
+        .into());
     }
-    let next = header_end
-        .checked_add(claimed)
-        .ok_or_else(truncated_payload)?;
     Ok(FrameHeader {
         nonce,
         sealed_length: claimed,
-        next,
+        next: header_end + claimed,
     })
 }
 
@@ -125,6 +137,13 @@ struct Anchor {
     offset: usize,
     nonce: [u8; FRAME_NONCE_BYTES],
     sealed_length: usize,
+}
+
+/// The frame identity and key wrap returned alongside a row record.
+pub struct SegmentRowHead {
+    pub frame_index: u64,
+    pub nonce: [u8; FRAME_NONCE_BYTES],
+    pub wrapped_key: [u8; SEALED_FRAME_KEY_BYTES],
 }
 
 /// One vector segment, opened once and read by offset.
@@ -301,22 +320,7 @@ impl HeldSegment {
     /// Refuses offsets inside the header, interior offsets, and offsets at or
     /// past the indexed end.
     pub fn read_frame(&self, frame_offset: u64) -> Result<SegmentFrame, SegmentError> {
-        if frame_offset < SEGMENT_HEADER_BYTES as u64 {
-            return Err(SegmentError::OffsetBeforeFrames {
-                offset: frame_offset,
-                first_frame: SEGMENT_HEADER_BYTES,
-            });
-        }
-        let not_boundary = || SegmentError::NotFrameBoundary {
-            offset: frame_offset,
-        };
-        let frame_index = if let Some(offsets) = &self.offsets {
-            offsets
-                .binary_search(&frame_offset)
-                .map_err(|_| not_boundary())? as u64
-        } else {
-            self.walk_to(frame_offset)?
-        };
+        let frame_index = self.frame_index(frame_offset)?;
         let start = addressable(frame_offset)?;
         let header = read_frame_header(&self.file, start, self.indexed_end)?;
         let mut sealed = vec![0; header.sealed_length];
@@ -330,6 +334,74 @@ impl HeldSegment {
         })
     }
 
+    /// Read one row into the caller's buffer after validating the frame start
+    /// and row extent. An indexed segment needs two positioned reads: the
+    /// frame head and the row record. The unindexed walk reads framing before
+    /// the requested frame to resolve its index.
+    ///
+    /// # Errors
+    /// Refuses invalid frame boundaries, sealed lengths, and row indexes.
+    pub fn read_row_into(
+        &self,
+        frame_offset: u64,
+        row_index: u16,
+        record: &mut [u8; ROW_RECORD_BYTES],
+    ) -> Result<SegmentRowHead, SegmentError> {
+        self.read_row_with(frame_offset, row_index, record, |bytes, offset| {
+            self.file.read_exact_at(bytes, offset)
+        })
+    }
+
+    fn read_row_with(
+        &self,
+        frame_offset: u64,
+        row_index: u16,
+        record: &mut [u8; ROW_RECORD_BYTES],
+        mut read: impl FnMut(&mut [u8], u64) -> io::Result<()>,
+    ) -> Result<SegmentRowHead, SegmentError> {
+        let frame_index = self.frame_index(frame_offset)?;
+        let start = addressable(frame_offset)?;
+        let header_end = frame_header_end(start, self.indexed_end)?;
+        let mut raw = [0; FRAME_HEAD_BYTES];
+        let head_length = FRAME_HEAD_BYTES.min(self.indexed_end - start);
+        read(&mut raw[..head_length], frame_offset)?;
+        let (header, wrapped_key) = raw.split_first_chunk::<FRAME_HEADER_BYTES>().unwrap();
+        let header = parse_frame_header(header, start, header_end, self.indexed_end)?;
+        let rows = sealed_rows(header.sealed_length)?;
+        if usize::from(row_index) >= rows {
+            return Err(FrameError::RowOutOfBounds { row_index, rows }.into());
+        }
+        let offset =
+            row_record_offset(frame_offset, row_index).ok_or(SegmentError::ByteCountOverflow {
+                offset: frame_offset,
+                sealed: header.sealed_length,
+            })?;
+        read(record, offset)?;
+        Ok(SegmentRowHead {
+            frame_index,
+            nonce: header.nonce,
+            wrapped_key: wrapped_key.try_into().unwrap(),
+        })
+    }
+
+    fn frame_index(&self, frame_offset: u64) -> Result<u64, SegmentError> {
+        if frame_offset < SEGMENT_HEADER_BYTES as u64 {
+            return Err(SegmentError::OffsetBeforeFrames {
+                offset: frame_offset,
+                first_frame: SEGMENT_HEADER_BYTES,
+            });
+        }
+        match &self.offsets {
+            Some(offsets) => offsets
+                .binary_search(&frame_offset)
+                .map(|index| index as u64)
+                .map_err(|_| SegmentError::NotFrameBoundary {
+                    offset: frame_offset,
+                }),
+            None => self.walk_to(frame_offset),
+        }
+    }
+
     /// Exact frame index by walking headers from the first frame.
     fn walk_to(&self, frame_offset: u64) -> Result<u64, SegmentError> {
         let mut offset = SEGMENT_HEADER_BYTES;
@@ -340,11 +412,10 @@ impl HeldSegment {
                     offset: frame_offset,
                 });
             }
-            let frame = read_frame_header(&self.file, offset, self.indexed_end)?;
             if offset as u64 == frame_offset {
                 return Ok(index);
             }
-            offset = frame.next;
+            offset = read_frame_header(&self.file, offset, self.indexed_end)?.next;
             index = index
                 .checked_add(1)
                 .ok_or(SegmentError::FrameCountOverflow { frames: index })?;
@@ -549,8 +620,11 @@ mod tests {
 
     use std::fs::OpenOptions;
 
-    use super::super::pipeline::FrameBinding;
+    use brain_core::VECTOR_DIM;
+
+    use super::super::pipeline::{FrameBinding, FrameHead};
     use super::super::segment::VectorSegment;
+    use super::super::{sealed_frame_bytes, ROW_ID_BYTES, ROW_PLAINTEXT_BYTES};
 
     const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([0xA5; 16]));
     const BUDGET: usize = 1 << 12;
@@ -826,6 +900,67 @@ mod tests {
         assert_eq!(open_descriptors(&live), 0);
     }
 
+    #[test]
+    fn a_row_index_past_its_frame_is_refused() {
+        let body = vec![0; sealed_frame_bytes(2)];
+        let (_dir, paths, offsets) = fixture(&[&[], &body, &[]]);
+        let mut record = [0; ROW_RECORD_BYTES];
+        for budget in [0, BUDGET] {
+            let segment = HeldSegment::open(&paths, SPACE, 7, budget).unwrap();
+            assert!(matches!(
+                segment.read_row_into(offsets[1], 2, &mut record),
+                Err(SegmentError::Frame(FrameError::RowOutOfBounds {
+                    row_index: 2,
+                    rows: 2
+                })),
+            ));
+            assert!(matches!(
+                segment.read_row_into(offsets[1] + 1, 0, &mut record),
+                Err(SegmentError::NotFrameBoundary { .. }),
+            ));
+            assert!(matches!(
+                segment.read_row_into(offsets[2], 0, &mut record),
+                Err(SegmentError::Frame(FrameError::SealedLayout { found: 0 })),
+            ));
+            let head = segment.read_row_into(offsets[1], 1, &mut record).unwrap();
+            assert_eq!(head.frame_index, 1);
+        }
+    }
+
+    #[test]
+    fn an_indexed_row_read_fetches_only_its_head_and_record() {
+        let mut body = vec![0; sealed_frame_bytes(4)];
+        let row_index = 2;
+        let row_at = SEALED_FRAME_KEY_BYTES + usize::from(row_index) * ROW_RECORD_BYTES;
+        body[row_at..row_at + ROW_RECORD_BYTES].fill(3);
+        let (_dir, paths, offsets) = fixture(&[&[], &body]);
+        let segment = HeldSegment::open(&paths, SPACE, 7, BUDGET).unwrap();
+        assert!(segment.is_indexed());
+        let offset = offsets[1];
+        let mut reads = Vec::new();
+        let mut record = [0; ROW_RECORD_BYTES];
+        let head = segment
+            .read_row_with(offset, row_index, &mut record, |bytes, at| {
+                reads.push((at, bytes.len()));
+                segment.file.read_exact_at(bytes, at)
+            })
+            .unwrap();
+        assert_eq!(head.frame_index, 1);
+        assert_eq!(head.nonce, [1; FRAME_NONCE_BYTES]);
+        assert_eq!(head.wrapped_key, [0; SEALED_FRAME_KEY_BYTES]);
+        assert_eq!(record, [3; ROW_RECORD_BYTES]);
+        assert_eq!(
+            reads,
+            [
+                (offset, FRAME_HEAD_BYTES),
+                (
+                    offset + (FRAME_HEAD_BYTES + usize::from(row_index) * ROW_RECORD_BYTES) as u64,
+                    ROW_RECORD_BYTES
+                ),
+            ]
+        );
+    }
+
     struct EchoOpener;
 
     impl FrameOpener for EchoOpener {
@@ -840,6 +975,22 @@ mod tests {
             out.extend_from_slice(nonce);
             out.extend_from_slice(sealed);
             Ok(out)
+        }
+
+        fn open_row(
+            &self,
+            _key: FrameKey,
+            _binding: FrameBinding<'_>,
+            _head: FrameHead<'_>,
+            _row_index: u16,
+            record: &mut [u8; ROW_RECORD_BYTES],
+            out: &mut [f32; VECTOR_DIM],
+        ) -> Result<u128, PipelineError> {
+            let (id, vector) = record[..ROW_PLAINTEXT_BYTES].split_at(ROW_ID_BYTES);
+            for (lane, bytes) in out.iter_mut().zip(vector.as_chunks().0) {
+                *lane = f32::from_le_bytes(*bytes);
+            }
+            Ok(u128::from_le_bytes(id.try_into().unwrap()))
         }
     }
 

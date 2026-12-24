@@ -15,7 +15,10 @@ use super::format::SEGMENT_HEADER_BYTES;
 use super::segment::{read_tip, write_tip, SegmentError, SegmentReadContext, VectorSegment};
 use super::segment_reader::HeldSegment;
 use super::writer::{FrameKey, FrameWriter, WriterError};
-use super::{Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES};
+use super::{
+    Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES, ROW_RECORD_BYTES,
+    SEALED_FRAME_KEY_BYTES,
+};
 use crate::layout::SpacePaths;
 
 /// The destination authenticated with a sealed frame.
@@ -47,9 +50,12 @@ impl FrameBinding<'_> {
 /// Seals a frame under its key and authenticates its destination and class.
 ///
 /// Implementations must use [`FrameBinding::associated_data`] as AEAD
-/// associated data. The key selects the space payload key or subject data key.
+/// associated data. The key selects the space payload key or subject data key
+/// that wraps the frame key. The sealed bytes contain that wrap followed by
+/// independently sealed row records in the [frame layout](super).
+/// Frame-only test sealers may use opaque bytes.
 pub trait FrameSealer {
-    /// Returns the nonce used and the sealed bytes, including the tag.
+    /// Returns the wrap nonce field and the sealed bytes.
     fn seal(
         &self,
         key: FrameKey,
@@ -58,7 +64,15 @@ pub trait FrameSealer {
     ) -> Result<([u8; FRAME_NONCE_BYTES], Vec<u8>), PipelineError>;
 }
 
+/// The wrap nonce and wrapped frame key needed to open any one row.
+pub struct FrameHead<'a> {
+    pub nonce: &'a [u8; FRAME_NONCE_BYTES],
+    pub wrapped_key: &'a [u8; SEALED_FRAME_KEY_BYTES],
+}
+
 /// Opens a frame only under its sealing key, destination, and payload class.
+/// The row method requires the wrapped key and one record from the
+/// [frame layout](super).
 pub trait FrameOpener {
     /// Authenticate [`FrameBinding::associated_data`] before returning plaintext.
     ///
@@ -70,6 +84,18 @@ pub trait FrameOpener {
         nonce: &[u8; FRAME_NONCE_BYTES],
         sealed: &[u8],
     ) -> Result<Vec<u8>, PipelineError>;
+
+    /// Open one record at its sealed index, returning its id and filling
+    /// `out` with the vector on success.
+    fn open_row(
+        &self,
+        key: FrameKey,
+        binding: FrameBinding<'_>,
+        head: FrameHead<'_>,
+        row_index: u16,
+        record: &mut [u8; ROW_RECORD_BYTES],
+        out: &mut [f32; VECTOR_DIM],
+    ) -> Result<u128, PipelineError>;
 }
 
 /// Open a frame using its actual segment and zero-based index at `frame_offset`.
@@ -157,6 +183,53 @@ pub fn open_frame_held<O: FrameOpener>(
     )
 }
 
+/// Open a row through a held segment descriptor and verify its sealed id
+/// against the pointer. The frame index comes from validated framing.
+///
+/// # Errors
+/// Refuses invalid pointers, foreign spaces, unreadable seals, and stale ids.
+/// The vector is usable only after the function returns success.
+#[allow(clippy::too_many_arguments)]
+pub fn open_row_held<O: FrameOpener>(
+    segment: &HeldSegment,
+    opener: &O,
+    key: FrameKey,
+    frame_offset: u64,
+    row_index: u16,
+    class: &str,
+    expected_row_id: u128,
+    out: &mut [f32; VECTOR_DIM],
+) -> Result<(), PipelineError> {
+    let header = segment.header();
+    header
+        .accept(*key.space.0.as_bytes())
+        .map_err(SegmentError::from)?;
+    let mut record = [0; ROW_RECORD_BYTES];
+    let row = segment.read_row_into(frame_offset, row_index, &mut record)?;
+    let found = opener.open_row(
+        key,
+        FrameBinding {
+            segment: header.sequence,
+            frame_index: row.frame_index,
+            class,
+        },
+        FrameHead {
+            nonce: &row.nonce,
+            wrapped_key: &row.wrapped_key,
+        },
+        row_index,
+        &mut record,
+        out,
+    )?;
+    if found != expected_row_id {
+        return Err(PipelineError::RowIdMismatch {
+            expected: expected_row_id,
+            found,
+        });
+    }
+    Ok(())
+}
+
 fn authenticate_frame<O: FrameOpener>(
     opener: &O,
     key: FrameKey,
@@ -198,6 +271,8 @@ pub enum PipelineError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error("row pointer expects id {expected}; the sealed row has id {found}")]
+    RowIdMismatch { expected: u128, found: u128 },
     #[error("appender for space {expected:?} refuses frame key {found:?}")]
     ForeignSpace { expected: SpaceId, found: FrameKey },
     #[error("vector segment {} has no canonical sequence name", path.display())]
@@ -630,6 +705,24 @@ mod tests {
                 source: Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "frame authentication refused",
+                )),
+            })
+        }
+
+        fn open_row(
+            &self,
+            key: FrameKey,
+            _binding: FrameBinding<'_>,
+            _head: FrameHead<'_>,
+            _row_index: u16,
+            _record: &mut [u8; ROW_RECORD_BYTES],
+            _out: &mut [f32; VECTOR_DIM],
+        ) -> Result<u128, PipelineError> {
+            Err(PipelineError::Open {
+                key,
+                source: Box::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "frame oracle requires a whole frame token",
                 )),
             })
         }

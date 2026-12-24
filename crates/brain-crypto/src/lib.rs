@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub mod destruction_log;
+mod frame_rows;
 mod generation;
 pub mod kek_file;
 pub mod keystore;
@@ -43,6 +44,7 @@ pub use destruction_log::{
     verify_chain, ChainHash, DestructionRecord, LogError, LogSigner, LogVerifier, SignedRecord,
     GENESIS, RECORD_LEN, SIGNATURE_LEN, SIGNED_RECORD_LEN, SIGNING_SEED_LEN,
 };
+pub use frame_rows::{FrameRowKey, FRAME_ROW_KEY_LEN, FRAME_ROW_TAG_LEN};
 pub use generation::{
     GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeyReader,
     GenerationKeystore, GenerationProbe,
