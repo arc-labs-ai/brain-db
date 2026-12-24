@@ -301,14 +301,7 @@ impl WritePipeline {
                 stages.apply_finished();
             }
             self.operations
-                .publish_applied(
-                    key,
-                    &self.slot,
-                    Arc::clone(&published),
-                    applied,
-                    stages,
-                    self.held.as_ref(),
-                )
+                .publish_applied(key, &self.slot, Arc::clone(&published), applied, stages)
                 .await;
             if let Some(current) = self.slot.published() {
                 published = current;

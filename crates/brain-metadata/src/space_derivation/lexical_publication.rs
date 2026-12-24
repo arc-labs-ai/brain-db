@@ -31,7 +31,9 @@
 use brain_core::{EntityId, MemoryId, StatementId, StatementObject, SubjectRef};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+};
 
 use super::SpaceDerivationError;
 use crate::entity::ops::entity_identity_get;
@@ -384,6 +386,15 @@ pub fn fail_lexical_change(
     Ok(LexicalChangeFailure::Retrying { attempt })
 }
 
+/// Count the space's pending changes from table metadata without visiting rows.
+pub fn pending_lexical_change_count(txn: &ReadTransaction) -> Result<u64, SettlementError> {
+    match txn.open_table(PENDING_CHANGES) {
+        Ok(table) => Ok(table.len()?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Up to `limit` pending lexical changes committed before `before`, in commit
 /// order, starting after `after`.
 pub fn pending_lexical_changes(
@@ -729,6 +740,26 @@ mod tests {
         assert_eq!(failure.cause(), FailureCause::PublicationFailed);
         assert_eq!(failure.write(), root());
         assert!(ledger.pending(None, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn the_pending_count_tracks_unique_changes_until_they_complete() {
+        let ledger = Ledger::with_open_publications(&[]);
+        let count = || pending_lexical_change_count(&ledger.db.begin_read().unwrap()).unwrap();
+        assert_eq!(count(), 0);
+
+        let changes = [source(2, 1), fact(2, 3)];
+        ledger.write(|txn| {
+            for change in changes.into_iter().chain([changes[0]]) {
+                track_lexical_change(txn, change).unwrap();
+            }
+        });
+        assert_eq!(count(), 2);
+
+        ledger.write(|txn| {
+            complete_lexical_change(txn, changes[0], 1, 3).unwrap();
+        });
+        assert_eq!(count(), 1);
     }
 
     #[test]

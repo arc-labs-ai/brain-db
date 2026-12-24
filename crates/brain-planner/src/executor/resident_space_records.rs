@@ -1687,6 +1687,13 @@ impl ResidentSpaceUse {
         }
     }
 
+    /// The number of statement lexical changes awaiting publication.
+    pub fn pending_lexical_change_count(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        brain_metadata::pending_lexical_change_count(&txn)
+            .map_err(|error| SpaceDerivationError::Settlement(error).into())
+    }
+
     /// Memories of this generation waiting for their embedding.
     pub fn memory_embed_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
         let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;

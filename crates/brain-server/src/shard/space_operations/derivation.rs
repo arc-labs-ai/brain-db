@@ -1171,7 +1171,7 @@ impl DerivationBatch {
                     }
                     let mut prefix = refused_only(answers, Vec::new());
                     prefix.push(DerivationMemberOutcome::Committed(
-                        SpaceDerivationCommitted::new(prior.counts(), Vec::new()),
+                        SpaceDerivationCommitted::new(prior.counts(), Vec::new(), false),
                     ));
                     return Ok(Stage::Answer(Ok(Ok(prefix))));
                 }
@@ -1400,18 +1400,15 @@ impl PendingDerivations {
                             }
                         };
                         let counts = applied.outcome().receipt().counts();
-                        let source_revision = applied.outcome().receipt().extraction_revision();
-                        let search_documents: Vec<_> = applied
-                            .search_documents()
-                            .iter()
-                            .map(|document| (document.source(), document.id()))
-                            .collect();
+                        let has_derived_documents = !applied.search_documents().is_empty();
                         let objects = applied.take_committed();
                         Ok(DerivationMemberOutcome::Committed(
-                            SpaceDerivationCommitted::new(counts, applied.into_documents())
-                                .with_search_documents(search_documents)
-                                .with_source_revision(source_revision)
-                                .with_objects(objects),
+                            SpaceDerivationCommitted::new(
+                                counts,
+                                applied.into_documents(),
+                                has_derived_documents,
+                            )
+                            .with_objects(objects),
                         ))
                     }
                     MemberAnswer::Stale => Ok(DerivationMemberOutcome::Stale),

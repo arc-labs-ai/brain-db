@@ -1,7 +1,7 @@
 //! Write flow control by processing lag.
 //!
 //! A space's lag is the number of its acknowledged memories still queued for
-//! derived work: embedding plus extraction. The queues live on disk, so the
+//! derived work: embedding, extraction and statement publication. The queues live on disk, so the
 //! budget a space may lag by comes from the disk that holds them: the free
 //! bytes of the shard's data volume divided by [`BYTES_PER_QUEUED_WRITE`],
 //! held within [`MIN_LAG_BUDGET`]..=[`MAX_LAG_BUDGET`]. Memory is bounded
@@ -11,7 +11,8 @@
 //! extraction queue has been seen draining, it may hold no more than
 //! [`EXTRACTION_LAG_HORIZON`] of work at the measured rate, and never less
 //! than one resident window of the shard's extraction. A space never seen
-//! draining keeps the disk budget alone.
+//! draining has no extraction pace limit. Statement publication has its
+//! own budget of one page of pending lexical changes.
 //!
 //! An ENCODE whose space lags within budget is admitted at once. Above it,
 //! the writer waits — flow control, not an error — until the space's lag
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 use brain_ops::{BackpressureCause, OpError};
 use parking_lot::Mutex;
 
+use super::lexical_publisher;
 use super::registry::{ResidencySignal, SlotKey};
 use super::SpaceOperations;
 
@@ -58,6 +60,10 @@ const RATE_WEIGHT: f64 = 0.25;
 /// write admitted now starts its extraction within about ten minutes.
 pub const EXTRACTION_LAG_HORIZON: Duration = brain_llm::PROVIDER_READ_IDLE.saturating_mul(4);
 
+/// The changes one statement publication takes: past it the publisher is a
+/// whole publication behind the space's writes, and writes wait for it.
+const LEXICAL_BACKLOG_BUDGET: u64 = lexical_publisher::PUBLICATION_PAGE as u64;
+
 /// A space's derived work still queued after a commit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessingBacklog {
@@ -65,12 +71,16 @@ pub struct ProcessingBacklog {
     pub extraction: u64,
     /// Memories queued for their embedding.
     pub embedding: u64,
+    /// Statement changes awaiting publication.
+    pub lexical: u64,
 }
 
 impl ProcessingBacklog {
-    /// The space's processing lag: both queues' entries.
+    /// The space's processing lag: all queued work.
     pub fn lag(self) -> u64 {
-        self.extraction.saturating_add(self.embedding)
+        self.extraction
+            .saturating_add(self.embedding)
+            .saturating_add(self.lexical)
     }
 }
 
@@ -161,16 +171,19 @@ impl ProcessingFlow {
             .map_or(0, |space| space.backlog.lag())
     }
 
-    /// The lag at which `key`'s writes start waiting: the disk budget, or
-    /// less once the space's extraction pace holds it to
-    /// [`EXTRACTION_LAG_HORIZON`] of work.
+    /// The lag at which `key`'s writes start waiting, based on the disk
+    /// budget, the space's extraction pace and one page of lexical changes.
     pub fn budget_for(&self, key: SlotKey) -> u64 {
         let disk = self.budget();
         let Some(space) = self.spaces.lock().get(&key).copied() else {
             return disk;
         };
-        space
+        let extraction = space
             .extraction_budget(self.window)
+            .saturating_add(space.backlog.lexical);
+        let lexical = LEXICAL_BACKLOG_BUDGET.saturating_add(space.backlog.extraction);
+        extraction
+            .min(lexical)
             .saturating_add(space.backlog.embedding)
             .min(disk)
     }
@@ -211,6 +224,8 @@ impl ProcessingFlow {
             }
             space.backlog = backlog;
             backlog.lag() < previous.lag()
+                || backlog.extraction < previous.extraction
+                || backlog.lexical < previous.lexical
         };
         if drained {
             self.drained.notify();
@@ -240,7 +255,8 @@ impl ProcessingFlow {
             .backlog
             .extraction
             .saturating_sub(space.extraction_budget(self.window));
-        over_disk.max(over_pace)
+        let over_lexical = space.backlog.lexical.saturating_sub(LEXICAL_BACKLOG_BUDGET);
+        over_disk.max(over_pace).max(over_lexical)
     }
 
     /// Wait until `key` lags within budget, or refuse at `deadline`.
@@ -370,7 +386,7 @@ mod tests {
     fn extracting(extraction: u64) -> ProcessingBacklog {
         ProcessingBacklog {
             extraction,
-            embedding: 0,
+            ..ProcessingBacklog::default()
         }
     }
 
@@ -455,6 +471,49 @@ mod tests {
             (u64::from(retry_after_ms.get())) < RETRY_AFTER_CEILING_MS,
             "a draining space estimates from its drain rate"
         );
+    }
+
+    #[test]
+    fn a_space_whose_unpublished_lexical_changes_exceed_one_publication_waits_until_they_drain() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let flow = ProcessingFlow::fixed(MAX_LAG_BUDGET, 1, Duration::from_secs(5));
+                flow.record(
+                    key(),
+                    ProcessingBacklog {
+                        lexical: LEXICAL_BACKLOG_BUDGET + 1,
+                        ..ProcessingBacklog::default()
+                    },
+                );
+                assert_eq!(flow.lag(key()), LEXICAL_BACKLOG_BUDGET + 1);
+                assert_eq!(flow.budget_for(key()), LEXICAL_BACKLOG_BUDGET);
+                assert!(matches!(
+                    flow.admit(key(), Instant::now()).await,
+                    Err(OpError::SpaceWriteBackpressure {
+                        cause: BackpressureCause::ProcessingLag,
+                        ..
+                    })
+                ));
+
+                let mut waiting = std::pin::pin!(flow.admit(key(), flow.deadline()));
+                assert!(futures_lite::future::poll_once(&mut waiting)
+                    .await
+                    .is_none());
+                flow.record(
+                    key(),
+                    ProcessingBacklog {
+                        lexical: LEXICAL_BACKLOG_BUDGET,
+                        ..ProcessingBacklog::default()
+                    },
+                );
+                assert!(matches!(
+                    futures_lite::future::poll_once(&mut waiting).await,
+                    Some(Ok(()))
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

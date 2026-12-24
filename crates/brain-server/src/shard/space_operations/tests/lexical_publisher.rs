@@ -1,16 +1,12 @@
-//! A derivation commit publishes its statements lexically before it is
-//! answered, and the space's lane is free again as soon as the statement
-//! index commit is visible: the publication never waits for the statement
-//! indexer's periodic commit. A publication a crash or an indexer failure
-//! left open is published when the space is next admitted, or after the
-//! space's next publication succeeds, and halts its write once its attempts
-//! run out. A FORGET or a restore leaves its memory's statement documents
-//! pending until they match the records: a crash or an indexer failure that
-//! lost them is repaired the same way.
+//! Derivation commits answer after apply. The publisher makes statements
+//! searchable in pages, settles each change, and resumes pending changes
+//! on admission or when the indexer announces it is ready.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Mutex;
 use std::time::Instant;
+
+use proptest::prelude::*;
 
 use brain_index::{
     LexicalIndexes, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
@@ -31,7 +27,7 @@ use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_workers::workers::DerivationMemberOutcome;
 use tracing::Instrument;
 
-use super::derivation::{encode, issue_pipelined_encode, target};
+use super::derivation::{encode, target};
 use super::session_delete::{request, Seeder, DELETED};
 use super::*;
 
@@ -103,6 +99,17 @@ impl IndexerLink {
     /// Whether a publication is held now.
     fn holding(&self) -> bool {
         self.holding.load(Ordering::SeqCst)
+    }
+
+    async fn wait_until_holding(&self, page: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.holding() || self.publications() != page {
+            assert!(
+                Instant::now() < deadline,
+                "publication {page} never reached its hold"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// When each publication arrived.
@@ -215,16 +222,21 @@ impl LexicalOwner {
         }
     }
 
-    /// Commit the person assertion of `slot`'s memory at `lsn`; the outcome
-    /// and the time from the record's durability to the commit's answer.
-    async fn commit(
+    /// Commit the person assertion of `slot`'s memory at `lsn`.
+    async fn commit(&self, fixture: &Fixture, slot: u64, lsn: u64) -> DerivationMemberOutcome {
+        self.commit_assertion(fixture, slot, lsn, AssertionFixture::PERSON)
+            .await
+    }
+
+    async fn commit_assertion(
         &self,
         fixture: &Fixture,
         slot: u64,
         lsn: u64,
-    ) -> (DerivationMemberOutcome, Duration) {
+        assertion: AssertionFixture<'_>,
+    ) -> DerivationMemberOutcome {
         let first = target(fixture, fixture.first);
-        let member = AssertionFixture::PERSON
+        let member = assertion
             .load(&self.owner, first, fixture.memory(slot))
             .await;
         let commit = glommio::spawn_local(self.owner.clone().commit_derivations(
@@ -233,12 +245,46 @@ impl LexicalOwner {
             brain_workers::workers::CommitGate::default(),
         ));
         let message = self.drain.recv_async().await.unwrap();
-        let durable = Instant::now();
         deliver(message, &self.owner, Lsn(lsn));
         let mut outcomes = commit.await.unwrap();
-        let answered = durable.elapsed();
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-        (outcomes.remove(0), answered)
+        outcomes.remove(0)
+    }
+
+    /// Give each statement a distinct subject so the fact cell cannot fold
+    /// separate changes into evidence for one statement.
+    async fn commit_distinct_statement(&self, fixture: &Fixture, slot: u64) -> RankedItemId {
+        let index = u8::try_from(slot).unwrap();
+        let subject = format!(
+            "{}ara {}ell",
+            char::from(b'A' + index),
+            char::from(b'K' + index)
+        );
+        let text = format!("{subject} affect Google.");
+        let identity = fixture.first;
+        let caller = fixture.caller(identity, Some(SubjectId::from_bytes([9; 16])));
+        let phase = fixture.memory_phase(identity, &caller, slot, &text, false);
+        let intent = fixture.intent_for_phase(identity, RequestId::from([index; 16]), 11, phase);
+        let write = glommio::spawn_local(self.owner.clone().persist_encode(caller, intent));
+        deliver(
+            self.drain.recv_async().await.unwrap(),
+            &self.owner,
+            Lsn(slot * 2),
+        );
+        write.await.unwrap();
+
+        let outcome = self
+            .commit_assertion(
+                fixture,
+                slot,
+                slot * 2 + 1,
+                AssertionFixture {
+                    referent: &subject,
+                    ..AssertionFixture::PERSON
+                },
+            )
+            .await;
+        RankedItemId::Statement(committed_statement(outcome))
     }
 
     /// Statement postings matching the person assertion's object.
@@ -277,7 +323,7 @@ impl LexicalOwner {
     /// Hand the space's statement writer back to the indexer, and wait until
     /// the retry the indexer's announcement starts has run to its end.
     async fn resume(&self, fixture: &Fixture) {
-        let finished = self.owner.lexical_recovery.finished();
+        let finished = self.owner.lexical_publisher.finished();
         let (ack, acked) = flume::bounded(1);
         self.control
             .send_async(IndexerControl::Resume {
@@ -287,16 +333,16 @@ impl LexicalOwner {
             .await
             .unwrap();
         acked.recv_async().await.unwrap();
-        self.recovered_since(finished).await;
+        self.finished_since(finished).await;
     }
 
-    /// Wait until a recovery started after `finished` ran to its end.
-    async fn recovered_since(&self, finished: usize) {
+    /// Wait for the publisher to finish the run after `finished`.
+    async fn finished_since(&self, finished: usize) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.owner.lexical_recovery.finished() == finished {
+        while self.owner.lexical_publisher.finished() == finished {
             assert!(
                 Instant::now() < deadline,
-                "the indexer's announcement never retried the failed publication"
+                "the publisher did not finish its run"
             );
             glommio::timer::sleep(Duration::from_millis(5)).await;
         }
@@ -367,27 +413,19 @@ impl LexicalOwner {
 
     /// Run `write`, and wait until the recovery it started ran to its end.
     async fn settled_after<F: std::future::Future<Output = ()>>(&self, write: F) {
-        let finished = self.owner.lexical_recovery.finished();
+        let finished = self.owner.lexical_publisher.finished();
         write.await;
-        self.recovered_since(finished).await;
+        self.finished_since(finished).await;
     }
 
-    /// Open the space, as any request to it does, and wait until the
-    /// recovery its admission started has run to its end.
+    /// Open the space and wait for the admission's publication run to end.
     async fn reopen_space(&self, fixture: &Fixture) {
-        let finished = self.owner.lexical_recovery.finished();
+        let finished = self.owner.lexical_publisher.finished();
         self.owner
             .published(Self::key(fixture), JobClass::Foreground, None)
             .await
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.owner.lexical_recovery.finished() == finished {
-            assert!(
-                Instant::now() < deadline,
-                "the space's admission never finished its lexical recovery"
-            );
-            glommio::timer::sleep(Duration::from_millis(5)).await;
-        }
+        self.finished_since(finished).await;
     }
 
     /// The settlement journal of the space and the pipeline of the write
@@ -479,9 +517,9 @@ impl LexicalOwner {
     }
 
     async fn stop(self) {
+        self.owner.close().await;
         self.shutdown.send(()).unwrap();
         self.indexer.await;
-        self.owner.close().await;
     }
 }
 
@@ -536,128 +574,153 @@ fn committed_statement(outcome: DerivationMemberOutcome) -> brain_core::Statemen
     document.id
 }
 
-/// The statement indexer's periodic commit is far beyond the bound: a
-/// derivation commit is answered, with its statement already searchable, as
-/// soon as its own publication is committed and visible.
+/// The reply completes with the tracked publication still held at the indexer.
 #[test]
-fn derivation_commit_is_answered_once_its_statement_is_searchable() {
+fn a_derivation_commit_is_answered_while_the_statement_indexer_holds_its_publication() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
-        let lexical =
-            LexicalOwner::start(&fixture, CommitPolicy::new(256, Duration::from_secs(60)));
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
-        assert!(lexical.statement_hits(&fixture).is_empty());
-
-        let committed = glommio::timer::timeout(Duration::from_secs(3), async {
-            Ok(lexical.commit(&fixture, 1, 3).await)
+        let release = link.hold_next();
+        let statement = glommio::timer::timeout(Duration::from_secs(3), async {
+            Ok(committed_statement(lexical.commit(&fixture, 1, 3).await))
         })
         .await
-        .expect("a derivation commit waited for the statement indexer's periodic commit");
-        let statement = committed_statement(committed.0);
-        assert_eq!(
-            lexical.statement_hits(&fixture),
-            vec![RankedItemId::Statement(statement)],
-            "the answered statement is searchable"
-        );
-        lexical.stop().await;
-    });
-}
+        .expect("derivation waited for its held statement publication");
 
-/// Deployment batch size, with a periodic commit interval far longer than the
-/// whole test, so no periodic commit happens while it runs. Each derivation
-/// commit holds the space's lane from its record's durability to its answer;
-/// a hold that waited for the indexer's periodic commit would last at least
-/// the rest of that interval, and every hold stays under a quarter of it. The
-/// samples are printed for the measurement record.
-#[test]
-fn derivation_commit_holds_the_lane_only_for_its_own_publication() {
-    const COMMITS: u64 = 6;
-    let fixture = Fixture::with_assertion_schema();
-    run_on_shard(move || async move {
-        let policy = CommitPolicy {
-            interval: Duration::from_secs(20),
-            ..CommitPolicy::default()
+        link.wait_until_holding(1).await;
+        assert!(lexical.statement_hits(&fixture).is_empty());
+        assert_eq!(lexical.pending(&fixture).await, 1);
+        assert_eq!(
+            lexical
+                .owner
+                .processing_flow()
+                .lag(LexicalOwner::key(&fixture)),
+            1
+        );
+        assert_eq!(
+            lexical
+                .settlement(&fixture, fixture.memory(1))
+                .await
+                .lexical(),
+            PipelineStageState::Queued
+        );
+
+        let trace_key = (LexicalOwner::key(&fixture), fixture.memory(1), 2);
+        let timing = || {
+            lexical
+                .owner
+                .derivation_timing
+                .inspect(trace_key)
+                .and_then(|trace| {
+                    trace.stages.into_iter().find(|row| {
+                        row.stage == brain_core::derivation_timing::Stage::LexicalPublication
+                    })
+                })
         };
-        let interval = policy.interval;
-        let lexical = LexicalOwner::start(&fixture, policy);
-        let mut samples = Vec::new();
-        let mut statements = Vec::new();
-        for slot in 1..=COMMITS {
-            encode(&fixture, &lexical.owner, &lexical.drain, slot, slot * 2).await;
-            let (outcome, held) = lexical.commit(&fixture, slot, slot * 2 + 1).await;
-            statements.push(committed_statement(outcome));
-            samples.push(held);
-            let hits = lexical.statement_hits(&fixture);
-            assert!(
-                statements
-                    .iter()
-                    .all(|statement| hits.contains(&RankedItemId::Statement(*statement))),
-                "every answered statement is searchable"
-            );
-        }
-        let mut sorted = samples.clone();
-        sorted.sort();
-        println!(
-            "derivation commit lane hold ms: samples={:?} p50={} max={}",
-            samples.iter().map(Duration::as_millis).collect::<Vec<_>>(),
-            sorted[sorted.len() / 2].as_millis(),
-            sorted[sorted.len() - 1].as_millis(),
+        assert!(timing().is_none());
+
+        let finished = lexical.owner.lexical_publisher.finished();
+        drop(release);
+        lexical.finished_since(finished).await;
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)]
         );
-        assert!(
-            sorted[sorted.len() - 1] < interval / 4,
-            "a derivation commit held the lane for {:?}",
-            sorted[sorted.len() - 1]
+        assert_eq!(
+            lexical
+                .settlement(&fixture, fixture.memory(1))
+                .await
+                .lexical(),
+            PipelineStageState::Completed
         );
+        assert_eq!(
+            lexical
+                .owner
+                .processing_flow()
+                .lag(LexicalOwner::key(&fixture)),
+            0
+        );
+        assert_eq!(timing().unwrap().outcome, TimingOutcome::Success);
         lexical.stop().await;
     });
 }
 
-/// A derivation applied while a later ENCODE of its space is logged and not
-/// yet applied closes its lexical publication through the writer the lane
-/// holds for that ENCODE: its statement is searchable, the publication
-/// completes and nothing is left pending, and the ENCODE is applied behind it.
-#[test]
-fn derivation_applied_while_a_later_write_is_in_flight_completes_its_lexical_publication() {
-    let fixture = Fixture::with_assertion_schema();
-    run_on_shard(move || async move {
-        let lexical =
-            LexicalOwner::start(&fixture, CommitPolicy::new(256, Duration::from_secs(60)));
-        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
-        let first = target(&fixture, fixture.first);
-        let member = AssertionFixture::PERSON
-            .load(&lexical.owner, first, fixture.memory(1))
-            .await;
-        let commit = glommio::spawn_local(lexical.owner.clone().commit_derivations(
-            first,
-            vec![member],
-            brain_workers::workers::CommitGate::default(),
-        ));
-        let derivation = lexical.drain.recv_async().await.unwrap();
-        let later = issue_pipelined_encode(&fixture, &lexical.owner, 2);
-        let later_record = lexical.drain.recv_async().await.unwrap();
+proptest! {
+    // Each case opens a resident space and its statement writer.
+    #![proptest_config(ProptestConfig::with_cases(4))]
 
-        deliver(derivation, &lexical.owner, Lsn(3));
-        let mut outcomes = commit.await.unwrap();
-        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-        let statement = committed_statement(outcomes.remove(0));
-        assert_eq!(
-            lexical.statement_hits(&fixture),
-            vec![RankedItemId::Statement(statement)],
-            "the answered statement is searchable"
-        );
-        let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
-        assert_eq!(
-            settlement.lexical(),
-            PipelineStageState::Completed,
-            "{:?}",
-            settlement.lexical_events()
-        );
-        assert_eq!(lexical.pending(&fixture).await, 0);
+    #[test]
+    fn every_applied_change_is_published_once_within_its_window(
+        first_burst in 2_u64..=3,
+        later_bursts in proptest::collection::vec(1_u64..=3, 0..=1),
+    ) {
+        let fixture = Fixture::with_assertion_schema();
+        run_on_shard(move || async move {
+            let policy = CommitPolicy::new(256, Duration::from_secs(60));
+            let link = Arc::new(IndexerLink::default());
+            let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+            let mut release = link.hold_next();
+            let mut held = vec![lexical.commit_distinct_statement(&fixture, 1).await];
+            let mut commits = 1;
+            let mut pages = 1;
+            let mut visible = Vec::new();
+            link.wait_until_holding(pages).await;
+            assert!(lexical.statement_hits(&fixture).is_empty());
 
-        deliver(later_record, &lexical.owner, Lsn(4));
-        later.await;
-        lexical.stop().await;
-    });
+            for burst in std::iter::once(first_burst).chain(later_bursts) {
+                let mut next = Vec::new();
+                for _ in 0..burst {
+                    commits += 1;
+                    next.push(lexical.commit_distinct_statement(&fixture, commits).await);
+                }
+                assert_eq!(link.publications(), pages);
+                assert_eq!(lexical.pending(&fixture).await, held.len() + next.len());
+
+                let release_next = link.hold_next();
+                drop(release);
+                release = release_next;
+                pages += 1;
+                link.wait_until_holding(pages).await;
+                visible.append(&mut held);
+                assert_hits(&lexical, &fixture, &visible);
+                assert_eq!(lexical.pending(&fixture).await, next.len());
+                held = next;
+            }
+
+            drop(release);
+            lexical.published_everything(&fixture).await;
+            visible.extend(held);
+            assert_hits(&lexical, &fixture, &visible);
+            assert_eq!(link.publications(), pages);
+            assert!(pages < commits as usize);
+            for slot in 1..=commits {
+                let settled = lexical.settlement(&fixture, fixture.memory(slot)).await;
+                assert_eq!(settled.lexical(), PipelineStageState::Completed);
+                assert!(
+                    matches!(
+                        settled.lexical_events().as_slice(),
+                        [WriteEvent::Queued(_), WriteEvent::Started(_), WriteEvent::Completed { .. }]
+                    ),
+                    "{:?}", settled.lexical_events()
+                );
+            }
+            lexical.stop().await;
+            assert_eq!(link.publications(), pages, "all triggers were drained");
+        });
+    }
+}
+
+fn assert_hits(lexical: &LexicalOwner, fixture: &Fixture, expected: &[RankedItemId]) {
+    let hits = lexical.statement_hits(fixture);
+    assert_eq!(hits.len(), expected.len(), "{hits:?}");
+    assert!(hits.iter().all(|id| expected.contains(id)), "{hits:?}");
+    for id in expected {
+        assert_eq!(hits.iter().filter(|hit| *hit == id).count(), 1, "{id:?}");
+    }
 }
 
 /// A publication whose completion could not be recorded, another writer
@@ -678,25 +741,9 @@ fn publication_whose_completion_could_not_be_recorded_completes_on_the_indexers_
         );
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
         let release = link.hold_next();
-        let first = target(&fixture, fixture.first);
-        let member = AssertionFixture::PERSON
-            .load(&lexical.owner, first, fixture.memory(1))
-            .await;
-        let commit = glommio::spawn_local(lexical.owner.clone().commit_derivations(
-            first,
-            vec![member],
-            brain_workers::workers::CommitGate::default(),
-        ));
-        let derivation = lexical.drain.recv_async().await.unwrap();
-        deliver(derivation, &lexical.owner, Lsn(3));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !link.holding() {
-            assert!(
-                Instant::now() < deadline,
-                "the derivation's statements were never published"
-            );
-            glommio::timer::sleep(Duration::from_millis(1)).await;
-        }
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        link.wait_until_holding(1).await;
+        let finished = lexical.owner.lexical_publisher.finished();
         let published = lexical
             .owner
             .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
@@ -704,7 +751,8 @@ fn publication_whose_completion_could_not_be_recorded_completes_on_the_indexers_
             .unwrap();
         let other_writer = published.records().try_write(published.identity()).unwrap();
         drop(release);
-        commit.await.unwrap();
+        lexical.finished_since(finished).await;
+        assert_hits(&lexical, &fixture, &[RankedItemId::Statement(statement)]);
         let unrecorded = lexical.settlement(&fixture, fixture.memory(1)).await;
         assert_eq!(unrecorded.lexical(), PipelineStageState::Queued);
         assert_eq!(lexical.pending(&fixture).await, 1);
@@ -730,7 +778,7 @@ fn publication_left_open_by_a_crash_after_the_derivation_commit_completes_when_t
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let crashed = LexicalOwner::start_with(&fixture, policy, Arc::default(), true);
         encode(&fixture, &crashed.owner, &crashed.drain, 1, 2).await;
-        let statement = committed_statement(crashed.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(crashed.commit(&fixture, 1, 3).await);
         crashed.drain_link_stages(&fixture, fixture.memory(1)).await;
         let open = crashed.settlement(&fixture, fixture.memory(1)).await;
         assert_eq!(open.lexical(), PipelineStageState::Queued);
@@ -765,9 +813,8 @@ fn publication_left_open_by_a_crash_after_the_derivation_commit_completes_when_t
     });
 }
 
-/// A publication the indexer refuses is queued again, not left pending: the
-/// indexer's next commit, here of the space's next write, announces its
-/// recovery, and the failed publication is published again and completes.
+/// A refused publication stays queued for another attempt. The next write
+/// triggers a page that publishes both changes and settles the retried one.
 #[test]
 fn failed_publication_is_retried_and_completes_once_the_indexer_recovers() {
     let fixture = Fixture::with_assertion_schema();
@@ -775,18 +822,20 @@ fn failed_publication_is_retried_and_completes_once_the_indexer_recovers() {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let link = IndexerLink::refusing();
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
-        let failed = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        let finished = lexical.owner.lexical_publisher.finished();
+        let failed = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.finished_since(finished).await;
         lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
         let retrying = lexical.settlement(&fixture, fixture.memory(1)).await;
         assert_eq!(retrying.lexical(), PipelineStageState::Retrying);
         assert_eq!(retrying.pipeline.summary(), PipelineSummary::Processing);
 
         link.recover();
-        let finished = lexical.owner.lexical_recovery.finished();
         encode(&fixture, &lexical.owner, &lexical.drain, 2, 4).await;
-        let next = committed_statement(lexical.commit(&fixture, 2, 5).await.0);
-        lexical.recovered_since(finished).await;
+        let next = committed_statement(lexical.commit(&fixture, 2, 5).await);
+        lexical.published_everything(&fixture).await;
 
         let hits = lexical.statement_hits(&fixture);
         assert!(
@@ -863,7 +912,7 @@ fn publication_that_keeps_failing_halts_its_write_with_a_publication_failure() {
 
 /// Opening a space whose publications all completed publishes nothing.
 #[test]
-fn recovery_with_no_open_publications_publishes_nothing() {
+fn admission_with_no_open_publications_publishes_nothing() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
@@ -890,9 +939,12 @@ fn failed_publication_is_retried_when_the_indexer_resumes_without_another_write(
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let lexical = LexicalOwner::start(&fixture, policy);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let finished = lexical.owner.lexical_publisher.finished();
         lexical.quiesce(&fixture).await;
-        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.finished_since(finished).await;
         lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
         let deferred = lexical.settlement(&fixture, fixture.memory(1)).await;
         assert_eq!(deferred.lexical(), PipelineStageState::Queued);
@@ -931,8 +983,11 @@ fn publication_failing_every_announced_retry_halts_after_its_last_attempt() {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let link = IndexerLink::refusing();
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let finished = lexical.owner.lexical_publisher.finished();
         lexical.commit(&fixture, 1, 3).await;
+        lexical.finished_since(finished).await;
         lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
         for _ in 1..brain_metadata::MAX_LEXICAL_PUBLICATION_ATTEMPTS {
             lexical.resume(&fixture).await;
@@ -994,7 +1049,7 @@ fn forgotten_fact_whose_lexical_removal_was_lost_to_a_crash_leaves_search_when_t
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let live = LexicalOwner::start(&fixture, policy);
         encode(&fixture, &live.owner, &live.drain, 1, 2).await;
-        let statement = committed_statement(live.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(live.commit(&fixture, 1, 3).await);
         live.stop().await;
 
         let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
@@ -1025,8 +1080,10 @@ fn forgotten_fact_whose_lexical_removal_failed_leaves_search_when_the_indexer_re
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let lexical = LexicalOwner::start(&fixture, policy);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
-        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.published_everything(&fixture).await;
         lexical.quiesce(&fixture).await;
         lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
         assert_eq!(
@@ -1055,7 +1112,7 @@ fn forget_then_restore_lost_to_a_crash_ends_with_the_fact_searchable_when_the_sp
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let live = LexicalOwner::start(&fixture, policy);
         encode(&fixture, &live.owner, &live.drain, 1, 2).await;
-        let statement = committed_statement(live.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(live.commit(&fixture, 1, 3).await);
         live.stop().await;
 
         let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
@@ -1082,8 +1139,10 @@ fn forgotten_fact_leaves_search_and_returns_when_its_memory_is_restored() {
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let lexical = LexicalOwner::start(&fixture, policy);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
-        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
+        lexical.published_everything(&fixture).await;
 
         lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
         assert!(lexical.statement_hits(&fixture).is_empty());
@@ -1101,14 +1160,16 @@ fn forgotten_fact_leaves_search_and_returns_when_its_memory_is_restored() {
 /// range: it takes no lane job, publishes nothing and leaves the registry
 /// sample as it was.
 #[test]
-fn recovery_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
+fn publisher_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
         let link = Arc::new(IndexerLink::default());
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.reopen_space(&fixture).await;
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
         lexical.commit(&fixture, 1, 3).await;
+        lexical.published_everything(&fixture).await;
         lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
         let publications = link.publications();
         let before = format!("{:?}", lexical.owner.registry_sample());
@@ -1117,7 +1178,7 @@ fn recovery_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
         let slot = lexical.owner.registry.slot(key).unwrap();
         let resident = SpaceRegistry::resident_identity(&slot).unwrap();
         lexical
-            .settled_after(async { lexical.owner.lexical_recovery.changed(key, resident) })
+            .settled_after(async { lexical.owner.lexical_publisher.changed(key, resident) })
             .await;
 
         assert_eq!(link.publications(), publications);
@@ -1526,7 +1587,7 @@ fn fact_losing_one_of_two_evidences_to_a_forget_lost_to_a_crash_lists_only_the_r
 
 /// Memories a session holds for the page tests below: more than one page of
 /// pending changes reads.
-const SESSION_MEMORIES: u64 = super::lexical_recovery::RECOVERY_PAGE as u64 + 76;
+const SESSION_MEMORIES: u64 = super::super::lexical_publisher::PUBLICATION_PAGE as u64 + 76;
 
 fn run_long<F: std::future::Future<Output = ()> + 'static>(
     make: impl FnOnce() -> F + Send + 'static,
@@ -1659,7 +1720,7 @@ fn foreground_write_queued_during_a_page_is_served_before_the_next_page() {
         let link = Arc::new(IndexerLink::default());
         let release = link.hold_next();
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
-        let finished = lexical.owner.lexical_recovery.finished();
+        let finished = lexical.owner.lexical_publisher.finished();
         lexical
             .owner
             .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
@@ -1690,7 +1751,7 @@ fn foreground_write_queued_during_a_page_is_served_before_the_next_page() {
             "the foreground write was served after the second page"
         );
 
-        lexical.recovered_since(finished).await;
+        lexical.finished_since(finished).await;
         assert_eq!(link.publications(), 2, "two pages, one publication each");
         assert_eq!(lexical.pending(&fixture).await, 0);
         lexical.stop().await;
@@ -1710,7 +1771,7 @@ fn foreground_write_is_served_while_the_indexer_commits_a_recovered_page() {
         let link = Arc::new(IndexerLink::default());
         let release = link.hold_next();
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
-        let finished = lexical.owner.lexical_recovery.finished();
+        let finished = lexical.owner.lexical_publisher.finished();
         lexical
             .owner
             .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
@@ -1733,7 +1794,7 @@ fn foreground_write_is_served_while_the_indexer_commits_a_recovered_page() {
         assert_eq!(link.publications(), 1);
 
         drop(release);
-        lexical.recovered_since(finished).await;
+        lexical.finished_since(finished).await;
         assert_eq!(lexical.pending(&fixture).await, 0);
         lexical.stop().await;
     });
@@ -1773,13 +1834,13 @@ fn pages_left_pending_when_publication_stopped_midway_complete_when_the_space_re
 }
 
 impl LexicalOwner {
-    /// Start a recovery of the resident space, as a write that left lexical
+    /// Trigger publication for the resident space, as a write that left lexical
     /// changes does, and wait until it ran to its end.
-    async fn trigger_recovery(&self, fixture: &Fixture) {
+    async fn trigger_publication(&self, fixture: &Fixture) {
         let key = Self::key(fixture);
         let slot = self.owner.registry.slot(key).unwrap();
         let resident = SpaceRegistry::resident_identity(&slot).unwrap();
-        self.settled_after(async { self.owner.lexical_recovery.changed(key, resident) })
+        self.settled_after(async { self.owner.lexical_publisher.changed(key, resident) })
             .await;
     }
 }
@@ -1793,7 +1854,7 @@ async fn fact_whose_forget_was_lost_to_a_crash(
 ) -> (brain_core::StatementId, usize) {
     let live = LexicalOwner::start(fixture, policy);
     encode(fixture, &live.owner, &live.drain, 1, 2).await;
-    let statement = committed_statement(live.commit(fixture, 1, 3).await.0);
+    let statement = committed_statement(live.commit(fixture, 1, 3).await);
     live.stop().await;
     let crashed = LexicalOwner::start_with(fixture, policy, IndexerLink::severed(), true);
     crashed.forget(fixture, 1, 4).await;
@@ -1808,7 +1869,7 @@ async fn fact_whose_forget_was_lost_to_a_crash(
 /// consumes an attempt, so none abandons a change. Once the indexer resumes
 /// the space, the changes are published.
 #[test]
-fn recoveries_while_the_indexer_has_the_writer_away_consume_no_attempt_and_publish_on_resume() {
+fn publications_deferred_while_the_writer_is_away_consume_no_attempt_and_publish_on_resume() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
@@ -1818,7 +1879,7 @@ fn recoveries_while_the_indexer_has_the_writer_away_consume_no_attempt_and_publi
         lexical.quiesce(&fixture).await;
         lexical.reopen_space(&fixture).await;
         for _ in 0..brain_metadata::MAX_LEXICAL_PUBLICATION_ATTEMPTS + 2 {
-            lexical.trigger_recovery(&fixture).await;
+            lexical.trigger_publication(&fixture).await;
         }
         assert_eq!(
             lexical.statement_hits(&fixture),
@@ -1846,7 +1907,7 @@ fn recoveries_while_the_indexer_has_the_writer_away_consume_no_attempt_and_publi
 /// coalesced: one recovery runs, taking one lane job, and the triggers that
 /// arrived meanwhile find nothing left to publish.
 #[test]
-fn recovery_triggers_arriving_while_one_publishes_run_one_recovery() {
+fn triggers_arriving_during_publication_coalesce_into_one_run() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let policy = CommitPolicy::new(256, Duration::from_secs(60));
@@ -1855,7 +1916,7 @@ fn recovery_triggers_arriving_while_one_publishes_run_one_recovery() {
         let link = Arc::new(IndexerLink::default());
         let release = link.hold_next();
         let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
-        let finished = lexical.owner.lexical_recovery.finished();
+        let finished = lexical.owner.lexical_publisher.finished();
         lexical
             .owner
             .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
@@ -1872,15 +1933,15 @@ fn recovery_triggers_arriving_while_one_publishes_run_one_recovery() {
         for _ in 0..4 {
             let slot = lexical.owner.registry.slot(key).unwrap();
             let resident = SpaceRegistry::resident_identity(&slot).unwrap();
-            lexical.owner.lexical_recovery.changed(key, resident);
+            lexical.owner.lexical_publisher.changed(key, resident);
             glommio::timer::sleep(Duration::from_millis(5)).await;
         }
         drop(release);
-        lexical.recovered_since(finished).await;
+        lexical.finished_since(finished).await;
         glommio::timer::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(
-            lexical.owner.lexical_recovery.finished(),
+            lexical.owner.lexical_publisher.finished(),
             finished + 1,
             "the triggers ran as one recovery"
         );
@@ -1898,7 +1959,7 @@ fn recovery_triggers_arriving_while_one_publishes_run_one_recovery() {
 /// A change the indexer refuses at every attempt is abandoned after its last
 /// one: it leaves the pending set, the space's statement index lags its
 /// records for it, the abandonment is counted on the scrape, and later
-/// recoveries publish nothing more.
+/// publication runs send nothing more.
 #[test]
 fn change_refused_at_every_attempt_is_abandoned_after_its_last_and_counted() {
     let fixture = Fixture::with_assertion_schema();
@@ -1914,7 +1975,7 @@ fn change_refused_at_every_attempt_is_abandoned_after_its_last_and_counted() {
                 lexical.owner.registry_sample().lexical_changes_abandoned(),
                 0
             );
-            lexical.trigger_recovery(&fixture).await;
+            lexical.trigger_publication(&fixture).await;
         }
         let attempts = link.publications();
         assert_eq!(
@@ -1932,7 +1993,7 @@ fn change_refused_at_every_attempt_is_abandoned_after_its_last_and_counted() {
             "the abandoned removal leaves the index lagging its records"
         );
 
-        lexical.trigger_recovery(&fixture).await;
+        lexical.trigger_publication(&fixture).await;
         assert_eq!(
             link.publications(),
             attempts,
@@ -1970,7 +2031,7 @@ fn close_publishes_the_changes_a_write_triggered_before_the_lanes_close() {
         let slot = lexical.owner.registry.slot(key).unwrap();
         let resident = SpaceRegistry::resident_identity(&slot).unwrap();
         let publications = link.publications();
-        lexical.owner.lexical_recovery.changed(key, resident);
+        lexical.owner.lexical_publisher.changed(key, resident);
         lexical.owner.clone().close().await;
         assert_eq!(
             link.publications(),

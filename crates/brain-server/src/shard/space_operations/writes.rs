@@ -566,22 +566,10 @@ impl<'s> LaneCtx<'s> {
         })
     }
 
-    /// Re-measure this space's derivation queue and processing lag after a
-    /// write applied.
+    /// Re-measure this space's derivation queue and processing lag after apply.
     pub fn measure_backlog(&self) {
         self.env.backlog.measure(self.namespace(), self.records);
-        let backlog = self.records.derivation_queue_len().and_then(|extraction| {
-            Ok(ProcessingBacklog {
-                extraction,
-                embedding: self.records.memory_embed_queue_len()?,
-            })
-        });
-        match backlog {
-            Ok(backlog) => self.env.flow.record(self.key, backlog),
-            Err(error) => {
-                tracing::warn!(space = %self.key.space().0, %error, "space processing lag read failed")
-            }
-        }
+        measure_processing_backlog(self.env.flow, self.key, self.records);
     }
 
     /// The generation's warm memory and entity vector indexes.
@@ -756,6 +744,23 @@ impl<T, P> From<Result<Stage<T, P>, StageError>> for Stage<T, P> {
             Ok(stage) => stage,
             Err(StageError::Refused(refusal)) => Self::Answer(Err(refusal)),
             Err(StageError::Faulted(fault)) => Self::Fault(fault),
+        }
+    }
+}
+
+/// Measure committed work under the space's writer on the blocking pool.
+pub fn measure_processing_backlog(flow: &ProcessingFlow, key: SlotKey, records: &ResidentSpaceUse) {
+    let backlog = records.derivation_queue_len().and_then(|extraction| {
+        Ok(ProcessingBacklog {
+            extraction,
+            embedding: records.memory_embed_queue_len()?,
+            lexical: records.pending_lexical_change_count()?,
+        })
+    });
+    match backlog {
+        Ok(backlog) => flow.record(key, backlog),
+        Err(error) => {
+            tracing::warn!(space = %key.space().0, %error, "space processing lag read failed")
         }
     }
 }

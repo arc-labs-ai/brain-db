@@ -466,35 +466,60 @@ define predicate affect {{
         digest: u8,
         deduplicate: bool,
     ) -> SpaceEncodeIntent {
-        let memory_id = self.memory(slot);
+        self.intent_for_phase(
+            identity,
+            request,
+            digest,
+            self.memory_phase(identity, caller, slot, TEXT, deduplicate),
+        )
+    }
+
+    fn intent_for_phase(
+        &self,
+        identity: SpaceIdentity,
+        request: RequestId,
+        digest: u8,
+        phase: Phase,
+    ) -> SpaceEncodeIntent {
         let write = Write::single(
             WriteId::from_request(request, identity.space()),
             identity.space(),
-            Phase::UpsertMemory {
-                source_context: None,
-                id: memory_id,
-                text: TEXT.into(),
-                vector: Some(Box::new(VECTOR)),
-                kind: MemoryKind::Episodic,
-                salience: Salience::default(),
-                session_id: SessionId::NONE,
-                subject: MemorySubject::for_scope(
-                    self.namespace,
-                    identity.space(),
-                    caller.mention_subject(),
-                )
-                .unwrap(),
-                tier: caller.trust_tier(),
-                ingested_at: 100,
-                arena_slot: slot,
-                embedding_model_fp: [1; 16],
-                content_hash: deduplicate.then(|| *blake3::hash(TEXT.as_bytes()).as_bytes()),
-                deduplicate,
-            },
+            phase,
         )
         .with_namespace(self.namespace)
         .with_request_hash([digest; 32]);
         SpaceEncodeIntent::new(identity, self.stores.catalog(), request, write).unwrap()
+    }
+
+    fn memory_phase(
+        &self,
+        identity: SpaceIdentity,
+        caller: &RequestCaller,
+        slot: u64,
+        text: &str,
+        deduplicate: bool,
+    ) -> Phase {
+        Phase::UpsertMemory {
+            source_context: None,
+            id: self.memory(slot),
+            text: text.into(),
+            vector: Some(Box::new(VECTOR)),
+            kind: MemoryKind::Episodic,
+            salience: Salience::default(),
+            session_id: SessionId::NONE,
+            subject: MemorySubject::for_scope(
+                self.namespace,
+                identity.space(),
+                caller.mention_subject(),
+            )
+            .unwrap(),
+            tier: caller.trust_tier(),
+            ingested_at: 100,
+            arena_slot: slot,
+            embedding_model_fp: [1; 16],
+            content_hash: deduplicate.then(|| *blake3::hash(text.as_bytes()).as_bytes()),
+            deduplicate,
+        }
     }
 
     fn frame_paths(&self, identity: SpaceIdentity) -> SpaceGenerationPaths {
@@ -549,15 +574,15 @@ define predicate affect {{
 }
 
 #[derive(Clone, Copy)]
-struct AssertionFixture {
-    referent: &'static str,
+struct AssertionFixture<'a> {
+    referent: &'a str,
     label: &'static str,
     predicate: &'static str,
     object: &'static str,
     kind: brain_core::nodes::AssertionKind,
 }
 
-impl AssertionFixture {
+impl<'a> AssertionFixture<'a> {
     /// An organization fact over surfaces of the fixture text that share no
     /// word with the fact of any other slot, so the facts of different slots
     /// read and write no common entry.
@@ -4729,7 +4754,7 @@ mod derivation_events;
 mod derivation_member_refusals;
 mod derived_reads;
 mod isolation;
-mod lexical_publication;
+mod lexical_publisher;
 mod memory_ann_build;
 mod retire;
 mod session_delete;
@@ -4850,24 +4875,6 @@ mod derivation {
             matches!(outcomes.as_slice(), [DerivationMemberOutcome::Committed(_)]),
             "{outcomes:?}"
         );
-    }
-
-    /// Issue the ENCODE of `slot`'s memory as a native ENCODE that shares the
-    /// write pipeline with the writes in flight. Its record reaches the drain
-    /// and the write stays logged and unapplied until the caller delivers it;
-    /// the task ends once the write is answered.
-    pub fn issue_pipelined_encode(
-        fixture: &Fixture,
-        owner: &Arc<SpaceOperations>,
-        slot: u64,
-    ) -> glommio::Task<()> {
-        let caller = subject_caller(fixture, fixture.first);
-        let request = RequestId::from([slot as u8; 16]);
-        let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
-        let write = owner.clone().persist_pipelined_encode(caller, intent);
-        glommio::spawn_local(async move {
-            write.await.unwrap();
-        })
     }
 
     async fn read(

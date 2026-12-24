@@ -161,7 +161,7 @@ pub fn histogram(stage: Stage, outcome: Outcome) -> ([u64; BUCKETS], f64) {
 }
 
 /// One part of a derivation record's ordered commit, from the extractor's
-/// submit to the record's lexical publication. Each is timed once per
+/// submit through its metadata apply. Each is timed once per
 /// committed record, as wall time on the thread that did the work.
 ///
 /// Totals and the parts inside them: [`Self::Staging`] holds
@@ -170,8 +170,8 @@ pub fn histogram(stage: Stage, outcome: Outcome) -> ([u64; BUCKETS], f64) {
 /// [`Self::Apply`] holds [`Self::MemberApply`] (which
 /// holds [`Self::StatementIndexing`] and [`Self::MemoryLinks`]),
 /// [`Self::History`], [`Self::RedbCommit`], [`Self::Hype`] and
-/// [`Self::Backlog`]. [`Self::LaneWait`], [`Self::Wal`], [`Self::ApplyWait`]
-/// and [`Self::LexicalPublication`] lie between them.
+/// [`Self::Backlog`]. [`Self::LaneWait`], [`Self::Wal`] and [`Self::ApplyWait`]
+/// time the waits around them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitStage {
     /// From the extractor's submit until staging starts on a blocking
@@ -210,13 +210,10 @@ pub enum CommitStage {
     Hype,
     /// Re-measuring the space's derivation queue.
     Backlog,
-    /// Publishing the record's statements to the lexical index and settling
-    /// that publication.
-    LexicalPublication,
 }
 
 impl CommitStage {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::LaneWait,
         Self::Staging,
         Self::StageReads,
@@ -233,7 +230,6 @@ impl CommitStage {
         Self::RedbCommit,
         Self::Hype,
         Self::Backlog,
-        Self::LexicalPublication,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -254,7 +250,6 @@ impl CommitStage {
             Self::RedbCommit => "redb_commit",
             Self::Hype => "hype",
             Self::Backlog => "backlog",
-            Self::LexicalPublication => "lexical_publication",
         }
     }
 }

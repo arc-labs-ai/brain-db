@@ -134,8 +134,9 @@ pub use known_properties::{
 };
 pub use lexical_publication::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
-    pending_lexical_changes, source_derived_texts, track_lexical_change, LexicalChangeFailure,
-    LexicalSubject, PendingLexicalChange, SourceDerivedTexts, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    pending_lexical_change_count, pending_lexical_changes, source_derived_texts,
+    track_lexical_change, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
+    SourceDerivedTexts, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{

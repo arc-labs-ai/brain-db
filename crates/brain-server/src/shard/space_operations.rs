@@ -13,9 +13,7 @@ use std::time::Instant;
 
 use crate::machine::{SchemaResourceLimits, SchemaShardBudget, StatsScanExecutor};
 use crate::network::auth::AuthStore;
-use brain_core::derivation_timing::{
-    Outcome as TimingOutcome, Sample as StageSample, Stage as TimingStage,
-};
+use brain_core::derivation_timing::{Outcome as TimingOutcome, Sample as StageSample};
 use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::settlement_observations::capture;
@@ -34,8 +32,8 @@ use brain_ops::index::text_indexer::memory::{
     MemoryDocument, MemoryLexicalBatch, MemoryLexicalDelta,
 };
 use brain_ops::index::text_indexer::statement::{
-    canonical_fact_document, space_derived_document, visit_source_derived_documents,
-    StatementPublicationError, StatementTextBatch, TrackedPublication,
+    canonical_fact_document, visit_source_derived_documents, StatementPublicationError,
+    StatementTextBatch, TrackedPublication,
 };
 use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
@@ -44,7 +42,6 @@ use brain_planner::executor::context::NamespaceStores;
 #[cfg(test)]
 use brain_planner::executor::context::StoreGate;
 use brain_planner::executor::ResidentSpaceRead;
-use brain_planner::executor::ResidentSpaceUse;
 use brain_planner::executor::{AnnBudget, VectorAccessCosts};
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
@@ -91,7 +88,7 @@ mod errors;
 mod flow;
 mod history_expiry;
 mod hype_entities;
-mod lexical_recovery;
+mod lexical_publisher;
 mod memory_ann_build;
 mod memory_vectors;
 mod payload_keys;
@@ -185,7 +182,7 @@ pub struct SpaceOperations {
     stores: NamespaceStores,
     registry: Arc<SpaceRegistry<LaneJob>>,
     stats: Arc<stats_rebuild::StatsRebuildSlots>,
-    lexical_recovery: Arc<lexical_recovery::LexicalRecovery>,
+    lexical_publisher: Arc<lexical_publisher::LexicalPublisher>,
     wal: Arc<ChannelWalSink>,
     watermark: RedbCommittedWatermark,
     lexical: LexicalUpdates,
@@ -220,7 +217,7 @@ pub struct SpaceOperations {
 /// the recovery of its open lexical publications.
 struct GenerationObservers {
     stats: stats_rebuild::StatsGenerationHooks,
-    lexical: Arc<lexical_recovery::LexicalRecovery>,
+    lexical: Arc<lexical_publisher::LexicalPublisher>,
 }
 
 impl registry::GenerationHooks<LaneJob> for GenerationObservers {
@@ -488,7 +485,7 @@ impl SpaceOperations {
         ));
         let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
         hooks.set_executor(stats_scans.into());
-        let lexical_recovery = Arc::new(lexical_recovery::LexicalRecovery::new(
+        let lexical_publisher = Arc::new(lexical_publisher::LexicalPublisher::new(
             bounds.max_resident(),
         ));
         let registry = SpaceRegistry::new(
@@ -497,14 +494,14 @@ impl SpaceOperations {
             bounds,
             Arc::new(GenerationObservers {
                 stats: stats_rebuild::StatsGenerationHooks::new(hooks.clone()),
-                lexical: Arc::clone(&lexical_recovery),
+                lexical: Arc::clone(&lexical_publisher),
             }),
         )?;
         Ok(Self {
             stores,
             registry: Arc::new(registry),
             stats: hooks,
-            lexical_recovery,
+            lexical_publisher,
             wal,
             watermark,
             lexical: LexicalUpdates::default(),
@@ -845,7 +842,7 @@ impl SpaceOperations {
     /// admission already triggered, stop stats scans, finish admitted lane
     /// jobs and close each resident generation.
     pub async fn close(self: Arc<Self>) {
-        self.lexical_recovery.close(&self).await;
+        self.lexical_publisher.close(&self).await;
         self.stats.stop().await;
         self.registry.close().await;
     }
@@ -856,7 +853,7 @@ impl SpaceOperations {
     pub fn registry_sample(&self) -> RegistrySample {
         self.registry
             .sample()
-            .with_lexical_changes_abandoned(self.lexical_recovery.abandoned_total())
+            .with_lexical_changes_abandoned(self.lexical_publisher.abandoned_total())
     }
 
     fn namespace_name(&self, namespace: NamespaceId) -> Result<String, OpError> {
@@ -1235,7 +1232,7 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<Arc<PublishedRead>, OpError> {
         self.stats.bind(self);
-        self.lexical_recovery.bind(self);
+        self.lexical_publisher.bind(self);
         self.registry
             .published(key, class, self.wait_until(deadline))
             .await
@@ -1311,7 +1308,7 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<LaneWait<LaneJob>, OpError> {
         self.stats.bind(self);
-        self.lexical_recovery.bind(self);
+        self.lexical_publisher.bind(self);
         let until = match (class, deadline) {
             (JobClass::Foreground, Some(deadline)) => deadline,
             _ => self.wait_until(deadline),
@@ -1452,7 +1449,7 @@ impl SpaceOperations {
             if let Some(stages) = stages.as_mut() {
                 stages.apply_finished();
             }
-            self.publish_applied(key, slot, Arc::clone(&published), applied, stages, None)
+            self.publish_applied(key, slot, Arc::clone(&published), applied, stages)
                 .await;
             if let Some(current) = slot.published() {
                 published = current;
@@ -1585,9 +1582,7 @@ impl SpaceOperations {
     }
 
     /// Publish one applied write's effect against `published`, the space as
-    /// it stood before the write, then answer it. `in_flight` is what the lane
-    /// holds while later writes are logged and unapplied: the commits that
-    /// close the write's publications go through its writer.
+    /// it stood before the write, then answer it.
     async fn publish_applied(
         &self,
         key: SlotKey,
@@ -1595,11 +1590,10 @@ impl SpaceOperations {
         published: Arc<PublishedRead>,
         applied: AppliedWrite,
         mut stages: Option<encode::EncodeStages>,
-        in_flight: Option<&LaneHold>,
     ) {
         let AppliedWrite {
             effect,
-            mut answer,
+            answer,
             observations,
             committed_at,
             notifications,
@@ -1628,7 +1622,8 @@ impl SpaceOperations {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let leaves_lexical_changes = lexical.iter().any(LexicalChange::changes_statements);
+                let mut leaves_lexical_changes =
+                    lexical.iter().any(LexicalChange::changes_statements);
                 let lexically_filed = if can_project_memory && self.lexical.memory_enabled() {
                     self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
                         .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))
@@ -1662,14 +1657,10 @@ impl SpaceOperations {
                         )
                         .await;
                 }
-                if leaves_lexical_changes && !self.stops_before_lexical_publication() {
-                    if let Some(resident) = SpaceRegistry::resident_identity(slot) {
-                        self.lexical_recovery.changed(key, resident);
-                    }
-                }
-                if let AppliedReply::Derivations(_, Ok(Ok(outcomes)), clock) = &mut answer {
-                    for outcome in outcomes.iter() {
+                if let AppliedReply::Derivations(_, Ok(Ok(outcomes)), _) = &answer {
+                    for outcome in outcomes {
                         if let DerivationMemberOutcome::Committed(committed) = outcome {
+                            leaves_lexical_changes |= committed.leaves_lexical_change();
                             derivation_events::publish(
                                 &self.events,
                                 identity.space(),
@@ -1677,40 +1668,10 @@ impl SpaceOperations {
                             );
                         }
                     }
-                    let publication = derivation_record
-                        .ok_or_else(|| "applied derivation has no WAL payload".to_owned())
-                        .and_then(|record| record.map_err(|error| error.to_string()))
-                        .and_then(|record| {
-                            if record.identity() != identity
-                                || record.local_namespace() != published.namespace()
-                            {
-                                return Err("derivation publication has a different owner".into());
-                            }
-                            LexicalPublication::from_applied(&record, lsn, outcomes)
-                        });
-                    match publication {
-                        _ if self.stops_before_lexical_publication() => {}
-                        Ok(Some(publication)) => {
-                            let started = Instant::now();
-                            self.publish_derivation_lexical(
-                                key,
-                                published,
-                                lsn,
-                                publication,
-                                SettlementWriter::of(in_flight),
-                            )
-                            .await;
-                            clock.published(started.elapsed());
-                        }
-                        Ok(None) => {}
-                        Err(error) => tracing::warn!(
-                            namespace = key.namespace().raw(),
-                            space = %key.space().0,
-                            wal_lsn = lsn.raw(),
-                            %error,
-                            "statement lexical publication could not be formed; the space's \
-                             next admission publishes it",
-                        ),
+                }
+                if leaves_lexical_changes && !self.stops_before_lexical_publication() {
+                    if let Some(resident) = SpaceRegistry::resident_identity(slot) {
+                        self.lexical_publisher.changed(key, resident);
                     }
                 }
                 if let Some(stages) = &mut stages {
@@ -1841,38 +1802,6 @@ impl SpaceOperations {
         .await
     }
 
-    /// Publish one applied derivation's statements and close its lexical
-    /// publication through `writer`: completed once they are searchable,
-    /// else one failed attempt recorded. Lane only, in commit order.
-    async fn publish_derivation_lexical(
-        &self,
-        key: SlotKey,
-        published: Arc<PublishedRead>,
-        lsn: Lsn,
-        publication: LexicalPublication,
-        writer: SettlementWriter,
-    ) {
-        let started = Instant::now();
-        let LexicalPublication {
-            facts,
-            derived,
-            members,
-        } = publication;
-        let documents = self
-            .project_derivation_lexical(&published, facts, derived)
-            .await;
-        if self
-            .settle_derivation_lexical(key, published, members, documents, started, writer)
-            .await
-            .is_ok()
-        {
-            tracing::debug!(
-                wal_lsn = lsn.raw(),
-                "statement lexical publication completed"
-            );
-        }
-    }
-
     /// Up to `limit` pending lexical changes committed before `before`, in
     /// commit order from `after`, read on the blocking pool.
     async fn pending_lexical_changes(
@@ -1917,7 +1846,7 @@ impl SpaceOperations {
                 Arc::clone(&published),
                 after,
                 before,
-                lexical_recovery::RECOVERY_PAGE,
+                lexical_publisher::PUBLICATION_PAGE,
             )
             .await
             .map_err(PublicationFailure::Failed)?;
@@ -1938,20 +1867,13 @@ impl SpaceOperations {
                 LexicalPage {
                     members,
                     next: last
-                        .filter(|_| changes < read || read == lexical_recovery::RECOVERY_PAGE),
+                        .filter(|_| changes < read || read == lexical_publisher::PUBLICATION_PAGE),
                     started,
                 },
                 tracked,
             ))),
             Err(failure) => self
-                .settle_lexical(
-                    key,
-                    published,
-                    members,
-                    Err(failure),
-                    started,
-                    SettlementWriter::admitted(),
-                )
+                .settle_lexical(key, published, members, Err(failure), started)
                 .await
                 .map(|()| None),
         }
@@ -1971,15 +1893,8 @@ impl SpaceOperations {
             members, started, ..
         } = page;
         let changes = members.len();
-        self.settle_lexical(
-            key,
-            published,
-            members,
-            searchable,
-            started,
-            SettlementWriter::admitted(),
-        )
-        .await?;
+        self.settle_lexical(key, published, members, searchable, started)
+            .await?;
         tracing::debug!(
             changes,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1988,9 +1903,8 @@ impl SpaceOperations {
         Ok(())
     }
 
-    /// The members of one page of `pending` and the documents publishing them
-    /// writes, projected from one snapshot of the records: the changes in
-    /// commit order, as many as one publication holds. A change whose
+    /// Project the members of one pending page and their documents from one
+    /// records snapshot, in commit order up to the publication's bounds. A change whose
     /// subject cannot be projected ends the page before it; when it is the
     /// first, the page is that change alone, with its failure. `None` when
     /// nothing is pending.
@@ -2055,30 +1969,7 @@ impl SpaceOperations {
         Some(projected.unwrap_or_else(|error| (vec![LexicalMember::pending(first, 0)], Err(error))))
     }
 
-    /// Dispatch `documents` and wait until they are searchable, then settle
-    /// every member's change through `writer` as [`Self::settle_lexical`]
-    /// does.
-    async fn settle_derivation_lexical(
-        &self,
-        key: SlotKey,
-        published: Arc<PublishedRead>,
-        members: Vec<LexicalMember>,
-        documents: Result<StatementTextBatch, String>,
-        started: Instant,
-        writer: SettlementWriter,
-    ) -> Result<(), PublicationFailure> {
-        let searchable = match documents {
-            Ok(documents) => match self.dispatch_tracked(&published, documents).await {
-                Ok(tracked) => tracked.searchable().await,
-                Err(failure) => Err(failure),
-            },
-            Err(error) => Err(PublicationFailure::Failed(error)),
-        };
-        self.settle_lexical(key, published, members, searchable, started, writer)
-            .await
-    }
-
-    /// Complete every member's change in one transaction through `writer`
+    /// Complete every member's change in one transaction
     /// once its documents are `searchable`. A publication the indexer did not
     /// take leaves every change pending with its attempts unchanged, for the
     /// indexer's next announcement; any other failure records one failed
@@ -2090,39 +1981,32 @@ impl SpaceOperations {
         members: Vec<LexicalMember>,
         searchable: Result<(), PublicationFailure>,
         started: Instant,
-        writer: SettlementWriter,
     ) -> Result<(), PublicationFailure> {
         let (members, result) = match searchable {
             Ok(()) => {
-                let (members, completed) =
-                    Self::complete_derivation_lexical(published.clone(), members, writer.share())
-                        .await;
+                let (members, completed) = Self::complete_lexical_changes(
+                    Arc::clone(&published),
+                    members,
+                    key,
+                    Arc::clone(&self.flow),
+                )
+                .await;
                 (members, completed.map_err(PublicationFailure::Failed))
             }
             Err(failure) => (members, Err(failure)),
         };
-        let completed = Instant::now();
-        let sample = StageSample {
-            elapsed: completed.saturating_duration_since(started),
-            outcome: if result.is_ok() {
-                TimingOutcome::Success
-            } else {
-                TimingOutcome::Failed
-            },
-        };
-        for member in &members {
-            if let (Some(revision), LexicalSubject::Source(memory)) =
-                (member.source_revision, member.change.subject())
-            {
-                self.derivation_timing.record(
-                    (key, memory, revision),
-                    TimingStage::LexicalPublication,
-                    sample,
-                );
-            }
-        }
         match result {
             Ok((observations, committed_at)) => {
+                let sample = StageSample {
+                    elapsed: committed_at.saturating_duration_since(started),
+                    outcome: TimingOutcome::Success,
+                };
+                for member in &members {
+                    if let LexicalSubject::Source(memory) = member.change.subject() {
+                        self.derivation_timing
+                            .lexical_published(key, memory, sample);
+                    }
+                }
                 self.derivation_timing.settled(
                     key,
                     published.identity(),
@@ -2132,7 +2016,7 @@ impl SpaceOperations {
                 Ok(())
             }
             Err(PublicationFailure::Deferred(error)) => {
-                self.lexical_recovery
+                self.lexical_publisher
                     .awaits_indexer(published.identity(), key);
                 tracing::debug!(
                     namespace = key.namespace().raw(),
@@ -2146,7 +2030,7 @@ impl SpaceOperations {
                 Err(PublicationFailure::Deferred(error))
             }
             Err(PublicationFailure::Failed(error)) => {
-                self.fail_derivation_lexical(key, published, members, &error, writer)
+                self.fail_lexical_changes(key, published, members, &error)
                     .await;
                 Err(PublicationFailure::Failed(error))
             }
@@ -2155,21 +2039,21 @@ impl SpaceOperations {
 
     /// Record one failed publication attempt for each member, and log what it
     /// left: queued again, or failed for good.
-    async fn fail_derivation_lexical(
+    async fn fail_lexical_changes(
         &self,
         key: SlotKey,
         published: Arc<PublishedRead>,
         members: Vec<LexicalMember>,
         error: &str,
-        writer: SettlementWriter,
     ) {
         let changes = members.len();
         let span = tracing::Span::current();
         let identity = published.identity();
+        let flow = Arc::clone(&self.flow);
         let (recorded, observations) = brain_blocking::spawn(move || {
             capture(|| {
                 span.in_scope(|| {
-                    writer.commit(&published, |txn| {
+                    commit_lexical_changes(&published, &flow, key, |txn| {
                         let at = now_unix_nanos().map_err(|error| error.to_string())?;
                         let mut outcomes = Vec::with_capacity(members.len());
                         for member in &members {
@@ -2185,7 +2069,7 @@ impl SpaceOperations {
         let outcomes = match recorded {
             Ok(outcomes) => outcomes,
             Err(record_error) => {
-                self.lexical_recovery.awaits_indexer(identity, key);
+                self.lexical_publisher.awaits_indexer(identity, key);
                 tracing::warn!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
@@ -2218,11 +2102,11 @@ impl SpaceOperations {
             }
         }
         if summary.retrying > 0 {
-            self.lexical_recovery.awaits_indexer(identity, key);
+            self.lexical_publisher.awaits_indexer(identity, key);
         }
         summary.log(key, error);
         if abandoned.changes > 0 {
-            self.lexical_recovery.abandoned(abandoned.changes);
+            self.lexical_publisher.abandoned(abandoned.changes);
             abandoned.log(key, error);
         }
     }
@@ -2252,53 +2136,6 @@ impl SpaceOperations {
         false
     }
 
-    async fn project_derivation_lexical(
-        &self,
-        published: &PublishedRead,
-        facts: Vec<brain_core::StatementId>,
-        derived: Vec<(MemoryId, brain_core::StatementId)>,
-    ) -> Result<StatementTextBatch, String> {
-        let identity = published.identity();
-        let read = published.read().map_err(|error| error.to_string())?;
-        let span = tracing::Span::current();
-        brain_blocking::spawn(move || {
-            span.in_scope(|| {
-                read.records().with_scoped_snapshot(
-                    |error| error.to_string(),
-                    |txn, scope| {
-                        let mut fact_documents = Vec::with_capacity(facts.len());
-                        for id in facts {
-                            if let Some(document) =
-                                canonical_fact_document(txn, scope, read.keys(), id)
-                                    .map_err(|error| error.to_string())?
-                            {
-                                fact_documents.push(document);
-                            }
-                        }
-                        let mut search_documents = Vec::with_capacity(derived.len());
-                        for (source, id) in derived {
-                            let document = space_derived_document(
-                                txn,
-                                identity,
-                                scope,
-                                read.keys(),
-                                source,
-                                id,
-                            )
-                            .map_err(|error| error.to_string())?
-                            .ok_or_else(|| {
-                                "committed derived document could not be projected".to_owned()
-                            })?;
-                            search_documents.push(document);
-                        }
-                        Ok::<_, String>(StatementTextBatch::new(fact_documents, search_documents))
-                    },
-                )
-            })
-        })
-        .await
-    }
-
     /// Enqueue `documents` as one tracked publication of `published`'s
     /// generation.
     async fn dispatch_tracked(
@@ -2321,10 +2158,11 @@ impl SpaceOperations {
             .map_err(PublicationFailure::from_indexer)
     }
 
-    async fn complete_derivation_lexical(
+    async fn complete_lexical_changes(
         published: Arc<PublishedRead>,
         members: Vec<LexicalMember>,
-        writer: SettlementWriter,
+        key: SlotKey,
+        flow: Arc<flow::ProcessingFlow>,
     ) -> (
         Vec<LexicalMember>,
         Result<
@@ -2339,7 +2177,7 @@ impl SpaceOperations {
         brain_blocking::spawn(move || {
             let (result, observations) = capture(|| {
                 span.in_scope(|| {
-                    writer.commit(&published, |txn| {
+                    commit_lexical_changes(&published, &flow, key, |txn| {
                         let at = now_unix_nanos().map_err(|error| error.to_string())?;
                         for member in &members {
                             member.complete(&txn, at)?;
@@ -2429,7 +2267,13 @@ impl SpaceOperations {
         outcome: Result<Lsn, WalSinkError>,
     ) -> (Effect, writes::Answer) {
         let ctx = held.ctx(key, self.write_env());
-        writes::finish(&ctx, pending, outcome).into_parts()
+        let (effect, answer) = writes::finish(&ctx, pending, outcome).into_parts();
+        if let Effect::Applied { lexical, .. } = &effect {
+            if lexical.iter().any(LexicalChange::changes_statements) {
+                writes::measure_processing_backlog(&self.flow, key, ctx.records());
+            }
+        }
+        (effect, answer)
     }
 
     fn write_env(&self) -> WriteEnv<'_> {
@@ -2465,7 +2309,7 @@ pub enum LaneJob {
     Write(WriteGroup),
     Retire(RetireJob),
     Stats(stats_rebuild::StatsStep),
-    Lexical(lexical_recovery::LexicalStep),
+    Lexical(lexical_publisher::LexicalStep),
 }
 
 impl LaneWork for LaneJob {
@@ -2672,75 +2516,16 @@ enum AppliedReply {
     ),
 }
 
-struct LexicalPublication {
-    facts: Vec<brain_core::StatementId>,
-    derived: Vec<(MemoryId, brain_core::StatementId)>,
-    members: Vec<LexicalMember>,
-}
-
-impl LexicalPublication {
-    fn from_applied(
-        record: &SpaceDerivationPayload,
-        lsn: Lsn,
-        outcomes: &[DerivationMemberOutcome],
-    ) -> Result<Option<Self>, String> {
-        let committed = outcomes.iter().filter_map(|outcome| match outcome {
-            DerivationMemberOutcome::Committed(committed) => Some(committed),
-            DerivationMemberOutcome::Refused(_)
-            | DerivationMemberOutcome::Stale
-            | DerivationMemberOutcome::HeldBack { .. } => None,
-        });
-        let mut publication = Self {
-            facts: Vec::new(),
-            derived: Vec::new(),
-            members: Vec::new(),
-        };
-        let mut committed = committed;
-        for entry in record.entries() {
-            let outcome = committed
-                .next()
-                .ok_or("missing applied derivation member")?;
-            let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() else {
-                return Err("extraction batch has a request origin".into());
-            };
-            let fact_documents = outcome.fact_documents();
-            let derived_documents = outcome.search_documents();
-            let count = fact_documents.len() + derived_documents.len();
-            if count != 0 || outcome.counts().retracted > 0 {
-                publication.members.push(LexicalMember {
-                    change: PendingLexicalChange::new(lsn, LexicalSubject::Source(memory_id)),
-                    source_revision: outcome.source_revision(),
-                    count: count as u64,
-                });
-                publication
-                    .facts
-                    .extend(fact_documents.iter().map(|document| document.id));
-                publication.derived.extend_from_slice(derived_documents);
-            }
-        }
-        if committed.next().is_some() {
-            return Err("extra applied derivation member".into());
-        }
-        Ok((!publication.members.is_empty()).then_some(publication))
-    }
-}
-
-/// One change a lexical publication completes: a derivation's source, or a
-/// pending change, with the number of documents publishing it writes.
+/// A pending change and the number of documents publishing it writes.
 #[derive(Clone, Copy)]
 struct LexicalMember {
     change: PendingLexicalChange,
-    source_revision: Option<u64>,
     count: u64,
 }
 
 impl LexicalMember {
     fn pending(change: PendingLexicalChange, count: u64) -> Self {
-        Self {
-            change,
-            source_revision: None,
-            count,
-        }
+        Self { change, count }
     }
 
     fn complete(self, txn: &redb::WriteTransaction, at: u64) -> Result<(), String> {
@@ -3025,52 +2810,26 @@ impl LaneHold {
     }
 }
 
-/// The space's single writer a commit closing a publication goes through:
-/// the writer the lane holds while later writes are logged and unapplied,
-/// shared; with none held, the writer admitted for that commit alone.
-struct SettlementWriter(Option<ResidentSpaceUse>);
-
-impl SettlementWriter {
-    /// The writer `in_flight` holds, else one admitted per commit.
-    fn of(in_flight: Option<&LaneHold>) -> Self {
-        Self(in_flight.map(|held| held.write.resident().share_for_blocking()))
-    }
-
-    /// A writer admitted per commit: no write of the space is in flight.
-    fn admitted() -> Self {
-        Self(None)
-    }
-
-    /// The same writer, for a second commit.
-    fn share(&self) -> Self {
-        Self(self.0.as_ref().map(ResidentSpaceUse::share_for_blocking))
-    }
-
-    /// Run `commit` in one write transaction of `published`'s records. An
-    /// admitted writer is refused while another holds the space. Blocking
-    /// pool only.
-    fn commit<T>(
-        self,
-        published: &PublishedRead,
-        commit: impl FnOnce(brain_metadata::StatementWriteTransaction) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let admitted;
-        let resident = match &self.0 {
-            Some(held) => held,
-            None => {
-                admitted = published
-                    .records()
-                    .try_write(published.identity())
-                    .map_err(|error| error.to_string())?;
-                admitted.resident()
-            }
-        };
-        resident.commit_with_records(
-            published.placement(),
-            |error| error.to_string(),
-            |_, txn| commit(txn),
-        )
-    }
+/// Settle a statement publication with the lane's generation writer, then
+/// refresh the lag admission count before the lane takes its next job.
+fn commit_lexical_changes<T>(
+    published: &PublishedRead,
+    flow: &flow::ProcessingFlow,
+    key: SlotKey,
+    commit: impl FnOnce(brain_metadata::StatementWriteTransaction) -> Result<T, String>,
+) -> Result<T, String> {
+    let writer = published
+        .records()
+        .try_write(published.identity())
+        .map_err(|error| error.to_string())?;
+    let resident = writer.resident();
+    let outcome = resident.commit_with_records(
+        published.placement(),
+        |error| error.to_string(),
+        |_, txn| commit(txn),
+    )?;
+    writes::measure_processing_backlog(flow, key, resident);
+    Ok(outcome)
 }
 
 fn require_scope(caller: &RequestCaller) -> Result<(), OpError> {

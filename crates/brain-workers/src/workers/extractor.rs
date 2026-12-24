@@ -17133,6 +17133,7 @@ define kind audit_entry {
                                     ..DerivedCounts::default()
                                 },
                                 Vec::new(),
+                                false,
                             ),
                         ));
                     }

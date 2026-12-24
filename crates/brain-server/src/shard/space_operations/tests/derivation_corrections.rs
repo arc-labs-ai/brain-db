@@ -151,6 +151,25 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
             .expect("one statement document");
         let claim = document.id;
 
+        let key = SlotKey::new(fixture.namespace, space).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !owner
+            .pending_lexical_changes(Arc::clone(&published), None, Lsn(u64::MAX), 1)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the statement was never published"
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        }
+
         let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
         let mut editor = caller.clone().with_operation_key([0xA2; 16]);
         editor.permissions |= brain_metadata::api_keys::bits::RESOLVE;

@@ -234,6 +234,20 @@ impl DerivationTiming {
         self.save(key, stage, sample);
     }
 
+    /// Add a publication sample to the source revision held by the open trace.
+    pub fn lexical_published(&self, key: SlotKey, memory: MemoryId, sample: Sample) {
+        let stage = Stage::LexicalPublication;
+        {
+            let mut traces = self.traces.lock();
+            let Some(trace) = traces.get_mut((key, memory)) else {
+                return;
+            };
+            trace.stages[stage as usize] = Some(sample);
+        }
+        derivation_timing::record(stage, sample.outcome, sample.elapsed);
+        brain_workers::derivation_probe::trace_memory_stage(memory, stage, sample);
+    }
+
     pub fn measured(&self, key: SlotKey, observations: &Observations) {
         for &observation in observations {
             if let Observation::Measured {

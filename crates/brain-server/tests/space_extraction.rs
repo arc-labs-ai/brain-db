@@ -635,8 +635,8 @@ async fn extraction_fills_the_space_graph() {
 }
 
 /// A committed derivation record times every part of its ordered commit —
-/// the lane wait, each step of staging, the WAL, the apply and each step
-/// inside it, and the lexical publication — and counts its memories.
+/// the lane wait, each step of staging, the WAL and each step of applying
+/// the record — and counts its memories.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_committed_derivation_times_every_part_of_its_commit() {
     use brain_core::derivation_timing::{commit_histogram, commit_members, CommitStage};

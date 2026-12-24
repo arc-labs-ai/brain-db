@@ -15,9 +15,7 @@ use brain_core::nodes::assertion_derivation::{
     AnsweredQuestion, ComposedAssertions, DerivationAttemptContext, DerivationReceipt,
     DetectedSpans, StageState,
 };
-use brain_core::{
-    MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId, VECTOR_DIM,
-};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, SubjectId, VECTOR_DIM};
 use brain_extractors::framework::assertion_stages::StageOutput;
 use brain_metadata::{CommittedObjects, DerivationUsage, DerivedCounts, SpaceStatementDocument};
 
@@ -195,18 +193,20 @@ impl ActiveDerivationInput {
 pub struct SpaceDerivationCommitted {
     counts: DerivedCounts,
     documents: Vec<SpaceStatementDocument>,
-    search_documents: Vec<(MemoryId, StatementId)>,
-    source_revision: Option<u64>,
+    has_derived_documents: bool,
     objects: CommittedObjects,
 }
 
 impl SpaceDerivationCommitted {
-    pub fn new(counts: DerivedCounts, documents: Vec<SpaceStatementDocument>) -> Self {
+    pub fn new(
+        counts: DerivedCounts,
+        documents: Vec<SpaceStatementDocument>,
+        has_derived_documents: bool,
+    ) -> Self {
         Self {
             counts,
             documents,
-            search_documents: Vec::new(),
-            source_revision: None,
+            has_derived_documents,
             objects: CommittedObjects::default(),
         }
     }
@@ -221,22 +221,9 @@ impl SpaceDerivationCommitted {
         &self.objects
     }
 
-    pub fn with_search_documents(
-        mut self,
-        documents: impl IntoIterator<Item = (MemoryId, StatementId)>,
-    ) -> Self {
-        self.search_documents.extend(documents);
-        self
-    }
-
-    #[must_use]
-    pub fn with_source_revision(mut self, source_revision: Option<u64>) -> Self {
-        self.source_revision = source_revision;
-        self
-    }
-
-    pub fn source_revision(&self) -> Option<u64> {
-        self.source_revision
+    /// The committed member left its source pending for statement publication.
+    pub fn leaves_lexical_change(&self) -> bool {
+        !self.documents.is_empty() || self.has_derived_documents || self.counts.retracted > 0
     }
 
     pub fn counts(&self) -> DerivedCounts {
@@ -245,10 +232,6 @@ impl SpaceDerivationCommitted {
 
     pub fn fact_documents(&self) -> &[SpaceStatementDocument] {
         &self.documents
-    }
-
-    pub fn search_documents(&self) -> &[(MemoryId, StatementId)] {
-        &self.search_documents
     }
 
     pub fn into_documents(self) -> Vec<SpaceStatementDocument> {

@@ -1,7 +1,7 @@
 //! Where one derivation record's ordered commit spends its time.
 //!
-//! A record is timed from the extractor's submit through staging, the WAL,
-//! the metadata apply and the lexical publication. Each part is a
+//! A record is timed from the extractor's submit through staging, WAL sync
+//! and metadata apply. Each part is a
 //! [`CommitStage`]; a record that commits adds each part it reached once to
 //! the process's commit-stage histograms and emits one DEBUG summary. A
 //! record answered without a commit is not timed.
@@ -58,11 +58,6 @@ impl CommitClock {
         result
     }
 
-    /// The record's lexical publication took `elapsed`.
-    pub fn published(&mut self, elapsed: Duration) {
-        self.timings.add(CommitStage::LexicalPublication, elapsed);
-    }
-
     /// The record committed: record every timed part and emit its summary.
     pub fn settle(self) {
         self.timings.record(self.members);
@@ -93,7 +88,6 @@ impl CommitClock {
             redb_commit_us = us(CommitStage::RedbCommit),
             hype_us = us(CommitStage::Hype),
             backlog_us = us(CommitStage::Backlog),
-            lexical_publication_us = us(CommitStage::LexicalPublication),
             "derivation record committed",
         );
     }
