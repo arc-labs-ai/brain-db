@@ -1831,10 +1831,9 @@ pub struct EncodeResponse {
     /// existing memory, lists only that memory's stages not yet settled,
     /// and none once the memory has settled. A stage ended by a terminal
     /// failure is not listed: the failure is reported on the memory's
-    /// pipeline. Each entry will emit a `SubscriptionEvent` with
-    /// `event_type == StageCompleted` once the corresponding worker
-    /// commits its derived phases. Empty when the memory has no background
-    /// work outstanding.
+    /// pipeline. Each entry's progress reaches a subscriber as the write's
+    /// settlement lifecycle events, ending in `Settled` or `Halted`. Empty
+    /// when the memory has no background work outstanding.
     pub pending_stages: Vec<StageKind>,
     /// Whether a user schema is currently declared for the scope the write
     /// landed in — the caller's own space when that space declares a
@@ -1904,8 +1903,8 @@ pub struct EncodeTraceStage {
     /// Terminal status of the phase.
     pub status: EncodeTraceStageStatus,
     /// Phase wall-time in microseconds. For an async stage this is the
-    /// time from write-durable to the stage's `StageCompleted` event; `0`
-    /// for a stage that timed out.
+    /// time from write-durable to the stage's completion; `0` for a stage
+    /// that timed out.
     pub latency_us: u64,
     /// Human-readable detail: for the sync phases a short summary (e.g.
     /// the embedding dimension), for an async stage the produced counts /
@@ -2070,8 +2069,8 @@ pub enum EncodeTraceStageStatus {
     /// The phase errored. `detail` carries the reason.
     Failed = 2,
     /// An async stage that was queued but did not complete within the
-    /// handler's bounded wait window. Its `StageCompleted` event will
-    /// still arrive on SUBSCRIBE later.
+    /// handler's bounded wait window. Its lifecycle events still arrive on
+    /// SUBSCRIBE later.
     Timeout = 3,
 }
 

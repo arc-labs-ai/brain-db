@@ -9,9 +9,6 @@
   "lsn": 0,
   "graph_payload": null,
   "edge_payload": null,
-  "stage_kind": null,
-  "stage_outcome": null,
-  "stage_payload": null,
   "journal": {
     "type": "forgotten",
     "data": {

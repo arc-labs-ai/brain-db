@@ -135,7 +135,11 @@ Because the store is local, a definitive answer costs one point read and needs n
 
 A namespace with no registered key is not a boot-time concern. It is a **refused write**: the gate reads the local store before any derivation runs, gets a definitive answer, and returns `LlmCredentialMissing` with a reason the tenant can act on. HyPE and extraction both need the key, so admitting the write would store text with no questions, entities or statements — stored-looking, and quietly degrading recall.
 
-The per-stage report — `StageOutcome::Failed` with a reason on the `StageCompleted` event — carries the *other* case: a write that was admitted and then degraded, which is an unresolvable credential or a deployment with no credential store at all.
+When an admitted write degrades because its credential is unresolved or the
+deployment has no credential store, the encode trace reports
+`EncodeTraceStageStatus::Failed` with the stage's reason. The lifecycle
+journal reports `Failed{stage, cause}` and then `Halted` after outstanding
+work drains.
 
 ### Cache isolation
 

@@ -275,7 +275,8 @@ That is the whole of the flags byte. There is no transaction-membership bit, no 
 - **Coalescing** needs no flag because `UPDATE_SALIENCE` is *always* encoded with a count prefix, even for one tuple (§9). One uniform encoder beats branching on a flag.
 - **A replayed marker** would have to be written back into an append-only log, which the format does not permit. Idempotency is achieved by checking current state instead (see [`04_recovery.md`](04_recovery.md) §5).
 
-A change-feed event owns no record. One record is one fact: subscribe replay derives each event from the record that committed the change it reports (for `StageCompleted`, the `SPACE_DERIVATION` or `SPACE_LINK` record that settled the stage).
+A change-feed event owns no WAL record. Write progress is recorded in the
+durable settlement journal as lifecycle events and delivered by journal cursor.
 
 ### 5. Exact-space ENCODE payload
 
@@ -725,7 +726,12 @@ kind to select entity or statement embeddings. Entity vector bodies use the
 
 Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Relation create, supersede and tombstone use typed payloads so recovery can rebuild the unified edge row and its sidecar atomically. `SPACE_TRANSACTION` uses the grouped member decoder for memory lifecycle mutations (§6).
 
-**A stage completion owns no record.** A `StageCompleted` event is derived from the record that settles its stage: a `SPACE_LINK` record settles each source's `AutoEdge` and `TemporalEdge` stages, and a `SPACE_DERIVATION` extraction entry settles its memory's `Extractor` stage. The live publish appends nothing to the log.
+Applying a `SPACE_LINK` record settles the source's edge obligations.
+Applying an extraction entry in `SPACE_DERIVATION` settles the
+`Extraction` obligation with its verdict. These transitions are part of
+the settlement journal. For an edge obligation, lifecycle `Completed.count`
+is the number of edges the link commit record settles for that source.
+Apply may write fewer if an endpoint went stale or a degree cap applies.
 
 On startup, recovery replays standalone records by their supported kinds and
 dispatches `SPACE_TRANSACTION` records to the exact generation owner. Derived

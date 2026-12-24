@@ -41,7 +41,6 @@
 //! drain produces zero edges instead of pointing into a tombstoned
 //! source.
 
-use redb::ReadableTable;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -49,20 +48,11 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::edges::edge::EdgeWeight;
-use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, RequestId, SessionId,
-    SpaceId,
-};
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SpaceId};
 use brain_metadata::tables::edge::{
     derived_by, list_memory_edges_from, origin, zero_disambiguator,
 };
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_ops::{
-    AutoEdgeEnqueue, AutoEdgeMetrics, EventEnvelope, Phase, RealWriterHandle, Write, WriteId,
-};
-use brain_protocol::shared::enums::{
-    EventType, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
-};
+use brain_ops::{AutoEdgeEnqueue, AutoEdgeMetrics, Phase, RealWriterHandle, Write, WriteId};
 use tracing::{trace, warn};
 use uuid::Uuid;
 
@@ -242,11 +232,6 @@ async fn do_auto_edge_cycle(
     // Read phase: drain up to `batch_size` (or the per-cycle wall-clock
     // budget) from the channel, run knn for each, collect link tuples.
     //
-    // `drained_sources` tracks every memory we pulled from the queue —
-    // including ones whose stage produced no edges — so we can publish
-    // a `StageCompleted{AutoEdge}` event for each. Wait helpers depend
-    // on per-source completion signals; skipping the "no edges" case
-    // would hang the client.
     // Each derived link carries the `(namespace_id, space_id_bytes)` scope
     // both endpoints share — the writer's Link-apply tenant wall requires the
     // submitted `Write` to run as the memories' real space, and cross-scope
@@ -254,8 +239,6 @@ async fn do_auto_edge_cycle(
     // be a tenancy violation). The HNSW neighbour search is shard-wide and
     // scope-blind, so we resolve + compare each endpoint's owning scope here.
     let mut to_link: Vec<(Scope, MemoryId, MemoryId, f32)> = Vec::new();
-    let mut drained_sources: Vec<MemoryId> = Vec::new();
-    let mut per_source_edges: HashMap<MemoryId, u32> = HashMap::new();
     // Per-cycle memcache of each memory's owning scope, keyed by id. `None`
     // means the MEMORIES row was absent (forgotten / never committed) — those
     // ids can't be tenant-placed, so they never receive an edge.
@@ -274,7 +257,6 @@ async fn do_auto_edge_cycle(
         };
         let (source_id, vector) = item;
         processed += 1;
-        drained_sources.push(source_id);
 
         // Source was FORGOTTEN between enqueue and now — skip it
         // entirely. We treat the source's tombstone state as
@@ -384,7 +366,6 @@ async fn do_auto_edge_cycle(
                 continue;
             };
             to_link.push((source_scope, source_id, neighbour, weight.get()));
-            *per_source_edges.entry(source_id).or_insert(0) += 1;
             *budget -= 1;
             neighbours_found += 1;
         }
@@ -506,40 +487,6 @@ async fn do_auto_edge_cycle(
     worker.metrics.observe_neighbours_found(neighbours_found);
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
 
-    // Publish one `StageCompleted{AutoEdge}` per drained source — even
-    // for sources that produced zero edges. Wait helpers tick the
-    // pending-stage checklist off as these arrive; missing the
-    // zero-edges case would leave the client blocked forever.
-    let ts = now_unix_nanos();
-    for source_id in drained_sources {
-        let edges_written = per_source_edges.get(&source_id).copied().unwrap_or(0);
-        let outcome = if edges_written > 0 {
-            StageOutcome::Ok
-        } else {
-            StageOutcome::Empty
-        };
-        let envelope = EventEnvelope {
-            lsn: 0,
-            event_type: EventType::StageCompleted,
-            memory_id: source_id,
-            session_id: SessionId::default(),
-            kind: MemoryKind::Episodic,
-            salience: 0.0,
-            timestamp_unix_nanos: ts,
-            text: None,
-            graph_payload: None,
-            edge_payload: None,
-            stage_kind: Some(StageKind::AutoEdge),
-            stage_outcome: Some(outcome),
-            stage_payload: Some(StagePayload::AutoEdge(StageAutoEdgePayload {
-                edges_written,
-            })),
-            space_id: memory_space_id(ctx, source_id),
-            vector: None,
-        };
-        ctx.ops.publish_stage_event(envelope);
-    }
-
     trace!(
         drained = processed,
         edges_logical = written,
@@ -554,26 +501,6 @@ fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
-}
-
-/// Read a memory's real owning space from `MEMORIES_TABLE`, for stamping
-/// onto the `StageCompleted{AutoEdge}` publish — `AutoEdgeEnqueue` carries
-/// only `(memory_id, vector)`, so unlike the temporal-edge worker (whose
-/// enqueue payload already threads `space_id` through) this needs its own
-/// lookup. Falls back to [`SpaceId::default`] (the nil space) when the row
-/// is absent — shouldn't happen for a memory the writer just committed,
-/// but a missing row here isn't reason to fail the whole publish loop.
-fn memory_space_id(ctx: &WorkerContext, memory_id: MemoryId) -> SpaceId {
-    for store in ctx.ops.executor.stores.sweep_targets() {
-        if let Ok(rtxn) = store.read_txn() {
-            if let Ok(table) = rtxn.open_table(MEMORIES_TABLE) {
-                if let Ok(Some(row)) = table.get(&memory_id.to_be_bytes()) {
-                    return row.value().space_id();
-                }
-            }
-        }
-    }
-    SpaceId::default()
 }
 
 /// Fold a 32-byte batch hash into a 16-byte [`RequestId`]. Feeds

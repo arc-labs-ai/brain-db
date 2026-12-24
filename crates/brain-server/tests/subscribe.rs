@@ -983,10 +983,9 @@ async fn subscribe_spaces_filter_isolates_per_space() {
     };
 
     // Collect events on sub_a for up to ~1s and inspect each one. A
-    // single ENCODE now emits several live-progress events (the
-    // `Encoded` event plus one `StageCompleted` per async derivation
-    // stage), so the count is deliberately NOT asserted — that would be
-    // fragile against the write pipeline's stage set. What the space
+    // single ENCODE emits several events, so the count is deliberately
+    // NOT asserted — that would be fragile against the write pipeline's
+    // event set. What the space
     // wall guarantees is *provenance*: every event sub_a sees must
     // belong to A's write, and B's write must be invisible. The wire
     // event carries no space_id, but A's and B's memories have distinct

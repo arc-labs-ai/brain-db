@@ -90,10 +90,9 @@ pub fn decode_write_ack(buf: &[u8]) -> Result<WriteAck, CodecError> {
         lsn_first,
         lsn_last,
         phase_acks,
-        // Background stages are not part of the durable ack — they're
-        // best-effort enqueues whose `StageCompleted` events fire only
-        // once. On replay we don't re-enqueue, so an empty list is the
-        // correct surface.
+        // Background stages are not part of the durable ack: they are
+        // post-commit enqueues, and a replay re-enqueues none, so an empty
+        // list is the correct surface.
         pending_stages: Vec::new(),
     })
 }
@@ -840,8 +839,7 @@ mod tests {
     #[test]
     fn pending_stages_drops_on_decode() {
         // pending_stages is post-commit fan-out; the cache hit must
-        // surface an empty list so subscribers don't expect duplicate
-        // StageCompleted events for an already-completed write.
+        // surface an empty list for an already-completed write.
         let mut ack = ack_with(vec![PhaseAck::Linked]);
         ack.pending_stages.push(crate::write::PendingStage {
             memory_id: MemoryId::pack(0, 1, 0),

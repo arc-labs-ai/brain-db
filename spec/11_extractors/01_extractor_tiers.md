@@ -439,7 +439,11 @@ This is the only path. A deployment holds no provider credential of its own and 
 Two consequences for this tier specifically:
 
 - **The client is built from the namespace's own key**, opened from the credential store for the call and dropped after it. The two client implementations are reused verbatim.
-- **A namespace with no key never reaches this tier.** ENCODE is refused at admission with `LlmCredentialMissing`, because HyPE needs the same key. When a credential merely could not be *resolved*, the write lands and the tier reports `StageOutcome::Failed` with a reason on the `StageCompleted` event and in the encode trace, while the pattern and classifier tiers still contribute — the caller gets entities without statements, and is told why.
+- **A namespace with no key never reaches this tier.** ENCODE is refused at admission with `LlmCredentialMissing`, because HyPE needs the same key. When a credential cannot be
+  resolved, the write is admitted and the pattern and classifier tiers can
+  still contribute. The encode trace reports `EncodeTraceStageStatus::Failed`
+  with the reason. The lifecycle journal reports `Failed{stage, cause}` and
+  ends the failed attempt with `Halted`.
 
 #### 19.2 Reasoning models need a budget that covers reasoning
 

@@ -111,8 +111,7 @@ async fn seed_memory_with_vec(fixture: &Fixture, slot: u64, vector: [f32; VECTOR
 
 /// Same as [`seed_memory_with_vec`], but stamps the memory's owning space
 /// explicitly. `apply_upsert_memory` derives `MEMORIES_TABLE.space_id_bytes`
-/// from the enclosing `Write`'s `space_id` — this is what lets the
-/// `StageCompleted{AutoEdge}` space-id tests seed a real, non-default owner.
+/// from the enclosing `Write`'s `space_id`.
 async fn seed_memory_with_vec_space(
     fixture: &Fixture,
     slot: u64,
@@ -300,53 +299,6 @@ fn cycle_clamps_similarity_above_one_before_writing_link() {
         let edge = table.get(key.as_slice()).unwrap().unwrap().value();
         assert_eq!(edge.origin, edge_origin::AUTO_DERIVED);
         assert_eq!(edge.weight, 1.0);
-    });
-}
-
-/// The `StageCompleted{AutoEdge}` envelope carries the source memory's
-/// REAL owning `space_id` — not `SpaceId::default()` — so an space-scoped
-/// SUBSCRIBE filter (`filter.spaces: [space]`) actually matches the
-/// event. Regression coverage for the bug where the publish site stamped
-/// the nil space unconditionally.
-#[test]
-fn cycle_publishes_stage_completed_with_real_owning_space_id() {
-    glommio_run(|| async {
-        let fix = build_fixture();
-        let v = unit_vec(0);
-        let owner = SpaceId::new();
-
-        let m1 = seed_memory_with_vec_space(&fix, 1, v, owner).await;
-        let _m2 = seed_memory_with_vec_space(&fix, 2, v, owner).await;
-
-        let mut rx = fix.bus.receiver();
-        fix.sender.try_send((m1, v)).expect("enqueue");
-
-        let worker = AutoEdgeWorker::new(fix.receiver.clone()).with_knobs(AutoEdgeKnobs {
-            top_k: 5,
-            similarity_threshold: 0.5,
-            ef_search: Some(64),
-        });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0);
-
-        let mut found = false;
-        while let Ok(env) = rx.try_recv() {
-            if env.event_type == brain_protocol::EventType::StageCompleted && env.memory_id == m1 {
-                assert_eq!(
-                    env.space_id, owner,
-                    "StageCompleted{{AutoEdge}} must carry the memory's real \
-                     owning space_id, not SpaceId::default()",
-                );
-                assert_ne!(env.space_id, SpaceId::default());
-                found = true;
-            }
-        }
-        assert!(found, "expected a StageCompleted{{AutoEdge}} for m1");
     });
 }
 

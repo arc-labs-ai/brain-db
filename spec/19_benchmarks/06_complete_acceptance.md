@@ -68,7 +68,7 @@ What "the typed graph is done" means, as concrete checks.
 - [ ] `LLM_CREDENTIAL` is not delegable: a delegated caller never holds it.
 - [ ] A plaintext key is refused over a transport that does not protect it.
 - [ ] ENCODE into a namespace with no registered credential is refused with `LlmCredentialMissing` (0x0066), terminal, before the write lands.
-- [ ] ENCODE into a namespace whose credential cannot be *resolved* is admitted, and the HyPE stage reports `StageOutcome::Failed`.
+- [ ] ENCODE into a namespace whose credential cannot be resolved is admitted. The encode trace reports `EncodeTraceStageStatus::Failed` with the reason. The lifecycle journal reports `Failed{stage, cause}` and ends the attempt with `Halted`.
 - [ ] A credential store whose rows none of the loaded sealing keys can open fails the boot audit rather than serving.
 
 > Every extraction item below presumes the namespace has a registered provider credential. Without one the write never reaches extraction — ENCODE is refused at admission.

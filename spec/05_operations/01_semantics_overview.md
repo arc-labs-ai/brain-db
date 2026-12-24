@@ -117,8 +117,8 @@ Edges enable graph queries. PLAN and REASON traverse them.
 
 Some edges are derived by the write path rather than requested. Both of these
 run on **every** write, as post-ack stages that announce their own completion:
-- `SimilarTo`: from a k-NN probe of the new vector (`StageCompleted(AutoEdge)`).
-- `FollowedBy`: from session adjacency (`StageCompleted(TemporalEdge)`).
+- `SimilarTo`: from a k-NN probe of the new vector (`AutoEdges` lifecycle obligation).
+- `FollowedBy`: from session adjacency (`TemporalEdges` lifecycle obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
 worker is its only producer, and the shipped image configures
@@ -144,17 +144,17 @@ Transactions are single-shard. Cross-shard atomicity isn't supported.
 
 ## 10. The consistency model
 
-A write's own memory is in the semantic index before its ack returns, so there is
-no publication interval and no read-after-write flag. There is no `consistency`
-argument on any read.
+A write's own memory is searchable by text at acknowledgement. Meaning
+reads can find it after its embedding lands. Reads have no `consistency`
+argument.
 
 What lags is what the write **derives**. The lexical index entry rides a group
 commit — whichever of `[index] tantivy_commit_n` (256 writes) or
 `tantivy_commit_ms` (1 s) trips first — and because its arrival changes how RRF
 fuses the lanes, a fresh memory is returned by the very next RECALL **47 times
-out of 57**, not always. A caller that must not miss its own write follows the
-write's `StageCompleted` events rather than retrying blind. The four derivation
-stages are specified in [`07_consistency.md`](07_consistency.md) §3.
+out of 57**, not always. A caller that needs the derived state follows the
+write's lifecycle events through `Settled` or `Halted`. See
+[the consistency model](07_consistency.md#3-what-remains-eventual-and-for-how-long).
 
 ## 11. The "best-effort" caveat
 

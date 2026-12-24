@@ -169,6 +169,9 @@ The fingerprint prevents queries from mixing incomparable vector spaces. Pin the
 
 **Why refuse rather than degrade.** HyPE and the extraction tier both need a provider key. A write admitted without one lands as text with no questions, no entities and no statements — it looks stored, and recall quietly gets worse.
 
-**The distinct non-refusal case.** A credential that merely cannot be *resolved* right now — a storage fault, or a sealing key that is no longer loaded — **admits** the write, because neither is evidence that the tenant has no key. The derivation stages re-resolve and retry when they run; if they still cannot, the encode trace reports `StageOutcome::Failed` for that stage. A caller diagnosing an empty graph reads the stage statuses to tell "could not run" from "this text warranted no questions".
+**The distinct non-refusal case.** A credential that merely cannot be *resolved* right now — a storage fault, or a sealing key that is no longer loaded — **admits** the write, because neither is evidence that the tenant has no key. The derivation stages re-resolve and retry when they run. If the stage
+fails, the encode trace reports `EncodeTraceStageStatus::Failed` with its
+reason. The lifecycle journal reports `Failed{stage, cause}` and the failed
+attempt ends at `Halted`. A completed obligation can report zero results.
 
 **Implication.** Register a credential per namespace before the first write.

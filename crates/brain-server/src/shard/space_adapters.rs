@@ -26,7 +26,7 @@ use brain_workers::workers::space_statement_vectors::{
     EmbeddedStatement, SpaceStatementVectorPort, StatementEmbedLoad,
 };
 use brain_workers::workers::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
-use brain_workers::{LinkSettled, SpaceLinkPort, SpaceLinkProposal};
+use brain_workers::{SpaceLinkPort, SpaceLinkProposal};
 
 use super::space_operations::SpaceOperations;
 
@@ -69,13 +69,13 @@ impl SpaceLinkPort for SpaceLinkAdapter {
         Box::pin(Arc::clone(&self.owner).propose_links(target, sources.to_vec(), self.policy))
     }
 
-    /// Commits a current proposal and answers one settlement per source in record order.
+    /// Commits a current proposal and answers the settled sources in record order.
     /// A stale proposal receives a retry.
     fn commit(
         &self,
         target: SpaceDerivationTarget,
         planned: PlannedSpaceLinks,
-    ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>> {
+    ) -> PortFuture<'_, LinkCommit<Vec<MemoryId>>> {
         Box::pin(async move {
             let sources: Vec<MemoryId> = planned
                 .batch()
@@ -101,13 +101,13 @@ impl SpaceLinkPort for SpaceLinkAdapter {
     }
 }
 
-/// The settlements of a committed batch, one per source in record order. An
-/// answer of other sources, or in another order, settled memories the worker
-/// did not commit; it is refused so that no stage event is published for it.
+/// The settled sources of a committed batch, in record order. An answer of
+/// other sources, or in another order, settled memories the worker did not
+/// commit; it is refused.
 fn settled_in_record_order(
     sources: &[MemoryId],
     applied: &SpaceLinkApplied,
-) -> Result<Vec<LinkSettled>, SpaceDerivationPortError> {
+) -> Result<Vec<MemoryId>, SpaceDerivationPortError> {
     let settlements = applied.settlements();
     let in_order = settlements.len() == sources.len()
         && settlements
@@ -121,7 +121,10 @@ fn settled_in_record_order(
             settlements.len()
         )));
     }
-    Ok(settlements.iter().map(LinkSettled::from).collect())
+    Ok(settlements
+        .iter()
+        .map(|settlement| settlement.source())
+        .collect())
 }
 
 /// The entity-vector phase's port onto this shard's spaces.
@@ -362,8 +365,7 @@ mod tests {
     fn link_commit_settles_each_source_in_record_order() {
         let sources = [memory(1), memory(2), memory(3)];
         let settled = settled_in_record_order(&sources, &applied(&sources)).unwrap();
-        let answered: Vec<MemoryId> = settled.iter().map(LinkSettled::source).collect();
-        assert_eq!(answered, sources);
+        assert_eq!(settled, sources);
     }
 
     #[test]

@@ -10,8 +10,7 @@
 //! never reached while an embed is pending.
 //!
 //! A failed embed commits nothing: the entities stay queued and the space
-//! backs off. Entity vectors are not a write-derive stage, so the phase
-//! publishes no stage event.
+//! backs off. Entity vectors are not a write-derive stage.
 
 use std::cell::RefCell;
 use std::future::Future;

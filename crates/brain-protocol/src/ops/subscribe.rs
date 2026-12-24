@@ -54,9 +54,7 @@ pub struct UnsubscribeRequest {
 // Response payloads
 // ============================================================
 
-use crate::shared::enums::{
-    EventType, LifecycleFailureCause, LifecycleStage, StageKind, StageOutcome, StagePayload,
-};
+use crate::shared::enums::{EventType, LifecycleFailureCause, LifecycleStage};
 
 /// Push event for a subscription.
 ///
@@ -83,14 +81,6 @@ pub struct SubscriptionEvent {
     /// UNLINK, typed-relation create / supersede / tombstone all
     /// surface here. `None` for every other event.
     pub edge_payload: Option<EdgeEventPayload>,
-    /// `Some(_)` when `event_type == StageCompleted` — one background
-    /// stage of a write's pipeline finished. The triple
-    /// `(memory_id, stage_kind, outcome)` is the wait-helper's
-    /// match-key; `payload` carries the per-stage detail. `None` for
-    /// every other event.
-    pub stage_kind: Option<StageKind>,
-    pub stage_outcome: Option<StageOutcome>,
-    pub stage_payload: Option<StagePayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<Box<SubscriptionJournalEvent>>,
 }
@@ -121,9 +111,6 @@ impl SubscriptionEvent {
             lsn: 0,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             journal: Some(Box::new(journal)),
         }
     }

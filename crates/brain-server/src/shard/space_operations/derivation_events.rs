@@ -41,9 +41,6 @@ pub fn publish(bus: &EventBus, space: SpaceId, committed: &CommittedObjects) {
             text: None,
             graph_payload: Some(payload),
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: space,
             vector: None,
         });

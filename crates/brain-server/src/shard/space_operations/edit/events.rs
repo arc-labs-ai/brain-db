@@ -113,9 +113,6 @@ impl EditEvents {
             text: None,
             graph_payload: Some(payload),
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: self.space,
             vector: None,
         });

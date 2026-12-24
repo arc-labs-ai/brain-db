@@ -109,11 +109,14 @@ when no model call was made, when the provider reported none, and when the
 derivation was applied from the WAL rather than by the attempt that ran it.
 `relations` counts distinct stored relations: two edges of one memory that
 fold into one stored relation count once. Every other completion omits
-`extracted`; its `count` is the obligation's own result count.
+`extracted`; its `count` is the obligation's own result count. For an edge
+obligation, `count` is the number of edges the link commit record settles
+for the source. Apply can write fewer edges if an endpoint went stale or a
+degree cap applies.
 
 Stage codes are 0 extraction, 1 entity resolution, 2 statement indexing,
 3 lexical publication, 4 statement vectors, 5 auto edges and 6 temporal
-edges. Failure cause codes are 0 permanent provider failure, 1 retry
+edges and 7 embedding. Failure cause codes are 0 permanent provider failure, 1 retry
 exhausted, 2 publication failed and 3 invalid data.
 
 Events are emitted in committed journal order. Independent stages can
@@ -152,9 +155,13 @@ never holds the watermark below later processed writes, it stays reported in
 again unless an operator repairs it. A transient failure returns its work to
 the queue and holds the watermark until a retry succeeds or the failure turns
 terminal. Whole-space `settled` is true when no work is outstanding,
-whatever `failed_writes` reports. To wait for a particular accepted write,
-compare its accepted LSN to `settled_through_lsn`, then read its own outcome
-(MEMORY_GET pipeline or the lifecycle journal) to tell success from failure.
+whatever `failed_writes` reports.
+
+To wait for a particular write on SUBSCRIBE, scope the stream to its memory
+ID and match `write_lsn` to the write's LSN. Stop on `settled` or `halted`.
+When polling SPACE_STATUS, compare the write's LSN to
+`settled_through_lsn`, then read its outcome in MEMORY_GET or the lifecycle
+journal to tell success from failure.
 A later write can keep whole-space `settled` false after the earlier
 watermark has settled.
 

@@ -1686,46 +1686,6 @@ fn sample_graph_fetch_response() -> GraphFetchResponseFrame {
     }
 }
 
-/// A `StageCompleted` event carrying the extractor's full detail.
-///
-/// The all-`None` event above covers a cognitive event, where the three stage
-/// fields are absent. This covers the populated form, so the extractor
-/// payload's own key order and value encoding are pinned across languages —
-/// otherwise each SDK's copy of `StageExtractorPayload` is checked only
-/// against itself.
-fn sample_subscribe_event_stage() -> SubscriptionEvent {
-    SubscriptionEvent {
-        event_type: EventType::StageCompleted,
-        memory_id: Some(mid()),
-        session_id: 1,
-        text: String::new(),
-        kind: MemoryKindWire::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: 1_700_000_000_000_000_000,
-        lsn: 43,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: Some(brain_protocol::shared::enums::StageKind::Extractor),
-        stage_outcome: Some(brain_protocol::shared::enums::StageOutcome::Ok),
-        stage_payload: Some(brain_protocol::shared::enums::StagePayload::Extractor(
-            brain_protocol::shared::enums::StageExtractorPayload {
-                entity_count: 2,
-                statement_count: 3,
-                relation_count: 1,
-                // Non-zero so every count is pinned to a distinct value; a
-                // field pair swapped on the way out cannot look right.
-                dropped_count: 4,
-                contradiction_count: 1,
-                undeclared_entity_count: 2,
-                has_active_schema: true,
-                audit_status: brain_protocol::shared::enums::StageAuditStatus::Succeeded,
-                error_message: String::new(),
-            },
-        )),
-        journal: None,
-    }
-}
-
 fn sample_subscribe_event() -> SubscriptionEvent {
     SubscriptionEvent {
         event_type: EventType::Encoded,
@@ -1738,9 +1698,6 @@ fn sample_subscribe_event() -> SubscriptionEvent {
         lsn: 42,
         graph_payload: None,
         edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
         journal: None,
     }
 }
@@ -4200,11 +4157,6 @@ define predicate calibrated {
         "resp_subscribe_event",
         ResponseBody::SubscribeEvent(sample_subscribe_event()),
         &sample_subscribe_event(),
-    ));
-    cases.push(resp_case(
-        "resp_subscribe_event_stage",
-        ResponseBody::SubscribeEvent(sample_subscribe_event_stage()),
-        &sample_subscribe_event_stage(),
     ));
 
     // ---- Keepalive responses ----

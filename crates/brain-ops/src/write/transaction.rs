@@ -17,9 +17,8 @@ use super::phase::{Phase, PhaseAck};
 
 /// Per-memory background stage triggered by this write. The writer's
 /// post-commit fan-out builds one of these for every successful
-/// enqueue onto a worker channel. Clients use the list as the
-/// checklist for `--wait`: they expect one `StageCompleted` event
-/// per entry.
+/// enqueue onto a worker channel. The list names the stages whose
+/// progress the write's settlement lifecycle events report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingStage {
     pub memory_id: MemoryId,
@@ -157,9 +156,7 @@ pub struct WriteAck {
     pub lsn_last: Lsn,
     pub phase_acks: Vec<PhaseAck>,
     /// Background stages this write triggered. One entry per
-    /// successful enqueue onto a worker channel — clients waiting
-    /// on the write's full completion count these down as
-    /// `StageCompleted` events arrive. Empty when no background
+    /// successful enqueue onto a worker channel. Empty when no background
     /// work was queued (no UpsertMemory phases, or workers not
     /// wired in this build).
     pub pending_stages: Vec<PendingStage>,

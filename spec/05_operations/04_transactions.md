@@ -322,7 +322,7 @@ After TXN_COMMIT succeeds:
 - Whether the next RECALL *returns* one is still a ranking question: each committed memory's lexical entry rides the group commit, so the first recall after a commit carries the same 47-of-57 caveat an unbracketed write does ([`02_write_pipeline.md`](02_write_pipeline.md) §6).
 - Cross-shard RECALL is unaffected (the transaction was single-shard).
 - SUBSCRIBE clients receive the commit's events, keyed by its write's LSN.
-- The derived state is as asynchronous as any write's: a committed memory's entities, auto-edges and HyPE questions settle after the commit, announced by `StageCompleted`.
+- The derived state is as asynchronous as any write's: a committed memory's entities, auto-edges and HyPE questions settle after the commit, with progress reported by the settlement journal's lifecycle events.
 
 RECALL carrying the `txn_id` scores the transaction's pending buffer directly
 against the cue, so pending writes are visible to that RECALL before commit.

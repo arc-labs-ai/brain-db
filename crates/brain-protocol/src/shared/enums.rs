@@ -119,15 +119,6 @@ pub enum EventType {
     StatementTombstoned = 24,
     RelationCreated = 25,
     RelationSuperseded = 26,
-    /// One *stage* of a write's pipeline completed. The same envelope
-    /// is published by every background worker (auto-edge, temporal-
-    /// edge, extractor) once it has committed its derived phases
-    /// for a memory. Subscribers waiting on a write's completion count
-    /// down their `pending_stages` checklist as `StageCompleted`
-    /// events arrive. `stage_payload` carries the per-stage detail
-    /// (extractor counts + audit status, edge stages: the count of
-    /// edges written, etc.).
-    StageCompleted = 27,
     SchemaUpdated = 29,
     /// Appended after `SchemaUpdated` to preserve the stable
     /// discriminants of prior variants.
@@ -173,12 +164,11 @@ pub enum LifecycleFailureCause {
     InvalidData = 3,
 }
 
-/// Background stage a write triggers. A write submission runs N
-/// foreground phases inside `submit()`'s wtxn (caller blocks) plus M
-/// background stages that workers drain (caller doesn't block, but
-/// may opt in via `--wait`). The ack lists the stages this write
-/// queued so a client knows which `StageCompleted` events to wait
-/// for.
+/// Background stage a write triggers. A write submission runs its
+/// foreground phases inside `submit()`'s wtxn (caller blocks) plus the
+/// background stages that workers drain (caller doesn't block). The ack
+/// lists the stages this write queued; their progress reaches a
+/// subscriber as the write's settlement lifecycle events.
 #[derive(
     Clone,
     Copy,
@@ -201,187 +191,6 @@ pub enum StageKind {
     /// The memory's embedding, written after its acknowledgement; meaning
     /// reads and similarity edges see the memory once it completes.
     Embedding = 3,
-}
-
-/// Verdict of a completed stage. Carried on every `StageCompleted`
-/// event so a client can distinguish "ran and produced output" from
-/// "ran but had nothing to produce" from "failed."
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StageOutcome {
-    /// Stage produced at least one derived item.
-    Ok = 0,
-    /// Stage ran cleanly but produced nothing (e.g. zero-vector input
-    /// for auto-edge, no extractable content for extractor). Distinct
-    /// from `Ok` so wait helpers can show "completed, nothing to add."
-    Empty = 1,
-    /// Stage errored. The wait helper still unblocks; the failure
-    /// reason lives on the per-stage payload (`StagePayload::*`).
-    Failed = 2,
-}
-
-/// Per-stage detail sidecar on `StageCompleted` events. Discriminated
-/// by [`StageKind`] but kept as a flat enum so subscribers can
-/// destructure without first reading the parent stage_kind byte.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum StagePayload {
-    AutoEdge(StageAutoEdgePayload),
-    TemporalEdge(StageTemporalEdgePayload),
-    Extractor(StageExtractorPayload),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageAutoEdgePayload {
-    /// How many `SimilarTo` rows the worker wrote.
-    pub edges_written: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageTemporalEdgePayload {
-    /// How many `FollowedBy` rows the worker wrote.
-    pub edges_written: u32,
-}
-
-#[cfg(test)]
-mod stage_extractor_payload_wire_keys {
-    use super::{StageAuditStatus, StageExtractorPayload};
-
-    /// The keys this struct emits are a cross-repo contract: `brain-db-sdk`
-    /// carries its own copy, nothing compiles both, and each derives its
-    /// serde keys from its field names. A spelling that drifts in either
-    /// copy compiles and passes clippy.
-    ///
-    /// This asserts the spellings the engine emits; the SDK decodes the same
-    /// keys written longhand in `brain-sdk/rust/tests/stage_payload/main.rs`.
-    /// Both ends are needed to pin the name.
-    #[test]
-    fn the_yield_counts_are_emitted_under_their_documented_keys() {
-        let p = StageExtractorPayload {
-            entity_count: 11,
-            statement_count: 22,
-            relation_count: 33,
-            dropped_count: 44,
-            contradiction_count: 55,
-            undeclared_entity_count: 66,
-            has_active_schema: true,
-            audit_status: StageAuditStatus::Succeeded,
-            error_message: String::new(),
-        };
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&p, &mut bytes).expect("encode");
-        let decoded: ciborium::value::Value =
-            ciborium::de::from_reader(bytes.as_slice()).expect("decode");
-        let ciborium::value::Value::Map(entries) = decoded else {
-            panic!("the payload must encode as a CBOR map, not {decoded:?}");
-        };
-        let keys: Vec<String> = entries
-            .iter()
-            .filter_map(|(k, _)| match k {
-                ciborium::value::Value::Text(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-
-        for want in [
-            "entity_count",
-            "statement_count",
-            "relation_count",
-            "dropped_count",
-            "contradiction_count",
-            "undeclared_entity_count",
-            "has_active_schema",
-            "audit_status",
-            "error_message",
-        ] {
-            assert!(
-                keys.iter().any(|k| k == want),
-                "`{want}` is not on the wire; keys were {keys:?}"
-            );
-        }
-        assert_eq!(keys.len(), 9, "an unlisted key appeared: {keys:?}");
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageExtractorPayload {
-    pub entity_count: u32,
-    pub statement_count: u32,
-    pub relation_count: u32,
-    /// Candidates the apply pass discarded before commit.
-    ///
-    /// The three counts above are survivors, so this is the denominator a
-    /// yield rate needs: two statements out of two candidates and two out of
-    /// nine are different outcomes. A total rather than a per-reason
-    /// breakdown — the worker's fourteen discard reasons stay in the
-    /// shard-level metrics, which is where an operator debugging one shard
-    /// wants them.
-    pub dropped_count: u32,
-    /// Committed statements that landed in a Fact-vs-Fact contradiction.
-    ///
-    /// Read from the durable `statement_contradiction_audit` row rather than
-    /// inferred from the write: a contradicting insert proceeds, because
-    /// coexisting Facts are legal and the conflict is filed for
-    /// reconciliation, so a committed statement is no evidence either way.
-    ///
-    /// `0` means "no contradiction", not "not measured" — the audit lookup
-    /// runs for every entity-subject Fact the apply commits.
-    pub contradiction_count: u32,
-    /// Entities whose type no schema declares — neither the system's nor the
-    /// writing namespace's.
-    ///
-    /// Not a discard: the resolver interns an undeclared type into the
-    /// tenant's namespace, so the entity commits and `dropped_count` never
-    /// sees it. This is the entity half of a junk rate, where
-    /// `dropped_count` is the triple half.
-    ///
-    /// Only meaningful alongside `has_active_schema`. A schema is an optional
-    /// add-on: with none declared there is no vocabulary to be outside of,
-    /// every coined type is ordinary discovery, and a rate built from this
-    /// would report a schemaless tenant as entirely junk.
-    pub undeclared_entity_count: u32,
-    /// Whether the writing namespace had an active schema when the apply ran.
-    ///
-    /// The denominator for `undeclared_entity_count`. Without it the two
-    /// states that produce a high undeclared count are indistinguishable:
-    /// a tenant whose schema the extractor went outside of, which is worth
-    /// acting on, and a tenant who declared no schema at all, which is the
-    /// product working as intended.
-    pub has_active_schema: bool,
-    pub audit_status: StageAuditStatus,
-    /// Why extraction failed, or partly failed. Populated whenever
-    /// `audit_status` is `Failed` or `PartiallyApplied`, empty on
-    /// `Succeeded` and `Skipped`.
-    ///
-    /// `PartiallyApplied` is included deliberately. It is the common
-    /// failure — one tier of three fell over and the rest still wrote a
-    /// graph — and it reaches a caller as `StageOutcome::Ok`, so the
-    /// counts alone look like an ordinary small extraction. `audit_status`
-    /// distinguishes the two cases; this says which tier and why.
-    pub error_message: String,
-}
-
-/// Audit verdict for an extractor stage. Mirrors the worker's
-/// internal `pipeline_status` byte. Distinct from [`StageOutcome`]
-/// because the extractor pipeline has more granularity than the
-/// generic three-state outcome — `PartiallyApplied` is a per-tier
-/// concern that doesn't make sense for the edge stages.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StageAuditStatus {
-    /// Every enabled tier ran cleanly and writes committed.
-    Succeeded = 0,
-    /// One or more tiers failed; surviving tiers still committed
-    /// their items. Counts reflect what landed.
-    PartiallyApplied = 1,
-    /// All tiers failed or the apply path errored; nothing landed.
-    Failed = 2,
-    /// Worker ran but had nothing to commit (no extractors
-    /// registered, or every tier returned zero items).
-    Skipped = 3,
 }
 
 /// Wire classifications for errors.
@@ -969,7 +778,6 @@ mod tests {
         assert!(from_cbor_bytes::<PlanStatus>(&bytes).is_err());
         assert!(from_cbor_bytes::<ReasonStatus>(&bytes).is_err());
         assert!(from_cbor_bytes::<EventType>(&bytes).is_err());
-        assert!(from_cbor_bytes::<StageOutcome>(&bytes).is_err());
         assert!(from_cbor_bytes::<ClaimStateWire>(&bytes).is_err());
         assert!(from_cbor_bytes::<EdgeDirectionWire>(&bytes).is_err());
         assert!(from_cbor_bytes::<EncodeTraceStageStatus>(&bytes).is_err());

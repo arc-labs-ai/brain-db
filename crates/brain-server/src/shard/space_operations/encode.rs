@@ -1365,9 +1365,6 @@ fn encoded_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpError
         text: Some(text.clone()),
         graph_payload: None,
         edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
         space_id: write.space_id,
         vector: vector.as_ref().map(|vector| Arc::from(vector.clone())),
     }))

@@ -176,10 +176,10 @@ struct EncodeResponse {
 
 The MemoryId is the agent's primary handle. Stable. Use it to refer to this memory in all future operations.
 
-`lsn` plus `pending_stages` is the pair a client follows the write's derivation
-with: the LSN says where to resume a subscription, the stage list says how many
-`StageCompleted` events to expect. `has_active_schema` separates the two reasons
-an extractor stage can report zero statements — no schema declares a matching
+`pending_stages` lists the background stages the write queued. Match the
+response's `lsn` to lifecycle `write_lsn` to follow the write's progress.
+`has_active_schema` separates the two reasons an extractor stage can report
+zero statements — no schema declares a matching
 predicate (a deployment story) versus a schema is declared and this text had
 nothing matching (a per-memory story).
 
@@ -201,9 +201,7 @@ rule, so a record applied twice changes nothing the second time.
 
 Until its embedding lands a memory is found by text but not by meaning, and
 has no similarity or temporal edges. Extraction does not wait for it. The
-embedding reports its progress through the lifecycle journal (stage
-`embedding`), not through a `StageCompleted` event: a client counting
-`StageCompleted` events against `pending_stages` leaves `embedding` out.
+embedding's progress is reported in the lifecycle journal (`Embedding`).
 
 ### 3b. Flow control by processing lag
 
@@ -501,13 +499,10 @@ values:
   worker can't hang the call (stragglers → `Timeout`, still land in
   `MEMORY_INSPECT`).
 
-**API convention — `wait` for writes, `trace` for reads.** A write's completion
-timing and its observability payload are one decision: the only reason to wait
-for async derivation is to observe it, and the only way to observe it is to
-wait — so writes carry a single `wait` enum (its payload follows its timing). A
-read (RECALL / PLAN / REASON) is fully synchronous with nothing to wait for, so
-it carries `trace: bool`, a pure observability toggle with no timing effect. No
-op carries both.
+**API convention — `wait` for writes, `trace` for reads.** On ENCODE,
+`wait: ack` returns the durable acknowledgement and `wait: derived` also
+returns a bounded encode trace. A read (RECALL / PLAN / REASON) has a
+`trace: bool` observability toggle with no timing effect.
 
 #### 17a. The pipeline the trace describes — synchronous then asynchronous
 
@@ -525,9 +520,8 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | `reserve` | Allocates the arena slot + mints the version-stamped `MemoryId`. | (id in `detail`) |
 | `persist` | Syncs the source WAL and commits the sealed source record, its lexical posting and its queued work in redb. | the redb `record` (id, kind, salience, recorded-at, optional said-at, vector dim 0, text length, lsn) |
 
-**Asynchronous stages** (post-ack): the embedding (§3a, reported through the
-lifecycle journal), then the three `StageKind`s that emit `StageCompleted`
-events:
+**Asynchronous stages** (post-ack) include embedding (§3a) and the stages
+below. SUBSCRIBE reports their progress through the lifecycle journal.
 
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
 |---|---|---|---|
@@ -558,24 +552,16 @@ Multiple cited propositions may fill content alongside a literal content
 filler. A required reference, such as an assertion time anchor, still has to
 resolve for its fact to be admitted.
 
-One derivation runs asynchronously but is **not** a `StageKind` (it does not
-emit `StageCompleted`): the `memory_text` tantivy index upsert. Its output
-isn't captured as a stage artifact.
+The asynchronous `memory_text` Tantivy index upsert has no `StageKind` or
+trace stage artifact.
 
-See [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §43.2 for
-the `StageCompleted` payload shapes and §17e below for the live-progress
-pattern built on top of them.
+See [write progress](../04_wire_protocol/05_frame_layouts.md#432-write-progress)
+for the journal frame and §17e for the subscription pattern.
 
-**Every stage reports an outcome, and `Empty` is not `Failed`.** A stage that
-ran and found nothing to write, and a stage that could not run at all, both
-produce zero counts; the counts alone cannot tell them apart, and the
-difference is the whole story — the first is a property of this memory's
-content, the second is a broken or unconfigured deployment. Each
-`StageCompleted` therefore carries a `StageOutcome` (`Ok` / `Empty` /
-`Failed`) alongside its payload, and a failed stage carries the reason in
-`error_message`. This is how a client learns that extraction was skipped
-because the namespace's LLM credential could not be resolved rather than
-because the text yielded nothing.
+Completed work can report zero results. The encode trace reports an errored
+stage as `EncodeTraceStageStatus::Failed` with the reason in `detail`. The
+lifecycle journal records `Failed{stage, cause}` and ends the failed attempt
+with `Halted` once the remaining work drains.
 
 #### 17b. The per-stage artifact contract
 
@@ -608,14 +594,12 @@ statements, relations, indexes and deduplication result.
 
 #### 17c. The synchronous drain window
 
-With `wait: derived` the handler, after the durable ack, waits up to the shard's
-`encode_trace_drain_window` (an `OpsContext` field, 35 s by default — not a TOML
-key) for this write's async stages to publish their `StageCompleted` events,
-then resolves the artifacts they produced and returns the whole timeline in one
-response. A stage that does not finish inside the window is recorded with status
-`Timeout` (its `StageCompleted` still arrives on SUBSCRIBE later). The wait is
-additive convenience for the opted-in caller; the async stages run identically
-whether or not anyone asked for the timeline.
+With `wait: derived` the handler waits after the durable ack, up to the
+shard's `encode_trace_drain_window` (an `OpsContext` field, 35 s by default),
+for this write's async stages. It resolves their artifacts and returns the
+timeline in one response. A stage that exceeds the window is recorded as
+`Timeout`. Its progress remains available on SUBSCRIBE through the
+lifecycle journal.
 
 #### 17d. Durable per-memory inspection (`MEMORY_INSPECT`)
 
@@ -646,32 +630,21 @@ concurrently.
 
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
-A client wanting genuine per-stage progress on a write — not the batched,
-post-hoc view `wait: derived` gives, and without paying its blocking cost —
-combines two calls instead of leaning on `wait` alone:
+Follow a write's progress from its durable acknowledgement.
 
 1. `ENCODE` with `wait: ack` (the default). After durable owner apply the
    handler returns `memory_id`, `lsn` and `pending_stages`.
-2. Immediately `SUBSCRIBE` with `filter.memory_ids: [that memory_id]` (no
-   other filter dimension is needed — the stream only ever concerns this one
-   write). Each of the three async stages (`auto_edge`, `temporal_edge`,
-   `extractor`) publishes its own `StageCompleted` event (§43.2 of
-   [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md)) onto the
-   same event bus the instant it commits; the client renders each as it
-   arrives instead of waiting for all of them. Because the three stages are
-   independent background workers, they do **not** complete in a fixed
-   order — a client MUST NOT assume `auto_edge` → `temporal_edge` →
-   `extractor` sequencing.
-3. The client considers the write's derivation complete once it has received
-   a `StageCompleted` for every `StageKind` in `pending_stages`, or applies its own bounded
-   timeout as a safety cap. A stage that doesn't report within the timeout
-   should be surfaced honestly as "unknown" / "timed out" — never silently
-   marked complete.
+2. `SUBSCRIBE` with the effective space and `filter.memory_ids: [that memory_id]`.
+   Use `from_cursor` to resume after a saved position, or `include_history: true`
+   to read retained progress that may have committed before the stream opened.
+3. Match lifecycle `write_lsn` to the response's `lsn` and stop on `Settled`
+   or `Halted`. Stages can interleave, and one stage can have several
+   obligations. A client timeout leaves the result unknown.
 
 If the connection is a shared service-principal pool (one credential, many
 tenants), scope the SUBSCRIBE the same way any other op does: pass `act_as`
 (see [04. Wire Protocol](../04_wire_protocol/04_handshake.md) §10a and
-[05_subscribe.md](05_subscribe.md) §22) naming the effective
+[SUBSCRIBE authorization](05_subscribe.md#1-authorization-and-filters)) naming the effective
 `(namespace, space_id)` the subscription should observe.
 
 This is a general-purpose pattern, not tied to any particular client — any
@@ -1260,8 +1233,8 @@ The counts may temporarily drift due to crash-recovery edge cases. Periodic main
 Some edges are created by Brain, not the agent. Both of the post-ack edge stages
 run on **every** write — there is no flag to disable either:
 
-- `SimilarTo`, from a k-NN probe of the new memory's vector (`StageCompleted(AutoEdge)`).
-- `FollowedBy`, from session adjacency (`StageCompleted(TemporalEdge)`).
+- `SimilarTo`, from a k-NN probe of the new memory's vector (`AutoEdges` obligation).
+- `FollowedBy`, from session adjacency (`TemporalEdges` obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
 worker is its only producer, and the shipped image disables the summarizer

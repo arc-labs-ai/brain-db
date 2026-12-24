@@ -43,9 +43,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, SessionId, SpaceId,
-};
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, SessionId, SpaceId};
 use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator, EdgeKey};
 use brain_metadata::tables::memory::{
     space_timeline_created_at, space_timeline_memory_id, space_timeline_prefix_space,
@@ -53,11 +51,8 @@ use brain_metadata::tables::memory::{
     MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use brain_ops::{
-    EventEnvelope, Phase, RealWriterHandle, TemporalEdgeEnqueue, TemporalEdgeMetrics,
-    TemporalSkipReason, Write, WriteId,
-};
-use brain_protocol::shared::enums::{
-    EventType, StageKind, StageOutcome, StagePayload, StageTemporalEdgePayload,
+    Phase, RealWriterHandle, TemporalEdgeEnqueue, TemporalEdgeMetrics, TemporalSkipReason, Write,
+    WriteId,
 };
 use tracing::{trace, warn};
 
@@ -235,18 +230,6 @@ async fn do_temporal_edge_cycle(
 
     let mut to_link: Vec<(MemoryId, MemoryId, f32)> = Vec::new();
     let mut processed = 0usize;
-    // Every drained memory needs a `StageCompleted{TemporalEdge}`
-    // event so wait helpers can tick the pending-stage checklist —
-    // even when the predecessor lookup fails or the gap exceeds the
-    // window. `per_source_edges` counts the rows the cycle will
-    // commit for each source.
-    let mut drained_sources: Vec<MemoryId> = Vec::new();
-    let mut per_source_edges: HashMap<MemoryId, u32> = HashMap::new();
-    // Real owning space for each drained source, carried through from the
-    // writer's enqueue payload — the `StageCompleted{TemporalEdge}`
-    // publish below stamps this instead of `SpaceId::default()` so an
-    // space-scoped SUBSCRIBE filter actually matches the event.
-    let mut source_spaces: HashMap<MemoryId, SpaceId> = HashMap::new();
 
     while processed < cfg.batch_size {
         if started.elapsed() >= cfg.max_runtime {
@@ -260,8 +243,6 @@ async fn do_temporal_edge_cycle(
         };
         let (new_memory_id, space_id, session_id, new_ts, new_vector) = item;
         processed += 1;
-        drained_sources.push(new_memory_id);
-        source_spaces.insert(new_memory_id, space_id);
 
         // Look up the predecessor via the space-timeline index in
         // its own read txn. One tiny rtxn per enqueue keeps the
@@ -369,7 +350,6 @@ async fn do_temporal_edge_cycle(
         }
 
         to_link.push((prev_id, new_memory_id, weight));
-        *per_source_edges.entry(new_memory_id).or_insert(0) += 1;
 
         if processed.is_multiple_of(16) {
             glommio::executor().yield_if_needed().await;
@@ -447,8 +427,7 @@ async fn do_temporal_edge_cycle(
     // weight, not just the count) into the successor's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
     // mirroring `extractor`'s `merge_graph_from_committed`. Keyed by successor (`new_memory_id`, the
-    // second tuple element) to match `per_source_edges`'s / the
-    // `StageCompleted` publish's grouping below. Best-effort: a merge
+    // second tuple element). Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
@@ -489,38 +468,6 @@ async fn do_temporal_edge_cycle(
     let elapsed = started.elapsed();
     worker.metrics.add_edges_written(written as u64);
     worker.metrics.observe_cycle_duration(elapsed.as_secs_f64());
-
-    // Publish per-source `StageCompleted{TemporalEdge}` events so wait
-    // helpers can tick the checklist.
-    let ts = now_unix_nanos();
-    for memory_id in drained_sources {
-        let edges_written = per_source_edges.get(&memory_id).copied().unwrap_or(0);
-        let outcome = if edges_written > 0 {
-            StageOutcome::Ok
-        } else {
-            StageOutcome::Empty
-        };
-        let envelope = EventEnvelope {
-            lsn: 0,
-            event_type: EventType::StageCompleted,
-            memory_id,
-            session_id: SessionId::default(),
-            kind: MemoryKind::Episodic,
-            salience: 0.0,
-            timestamp_unix_nanos: ts,
-            text: None,
-            graph_payload: None,
-            edge_payload: None,
-            stage_kind: Some(StageKind::TemporalEdge),
-            stage_outcome: Some(outcome),
-            stage_payload: Some(StagePayload::TemporalEdge(StageTemporalEdgePayload {
-                edges_written,
-            })),
-            space_id: source_spaces.get(&memory_id).copied().unwrap_or_default(),
-            vector: None,
-        };
-        ctx.ops.publish_stage_event(envelope);
-    }
 
     trace!(
         drained = processed,
@@ -727,7 +674,7 @@ mod tests {
                     1,
                     None,
                     brain_core::TrustTier::Observed,
-                    MemoryKind::Episodic,
+                    brain_core::MemoryKind::Episodic,
                     [0; 16],
                     1.0,
                     16,

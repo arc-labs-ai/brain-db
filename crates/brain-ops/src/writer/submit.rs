@@ -965,9 +965,7 @@ impl RealWriterHandle {
         // entities/statements in the background. The channels are
         // best-effort (drop on full); workers are eventually-consistent
         // with the metadata they read back. Each successful enqueue
-        // adds a `PendingStage` to the ack — clients waiting on the
-        // write's full completion count these down as `StageCompleted`
-        // events arrive on the subscribe stream.
+        // adds a `PendingStage` to the ack.
         let mut pending_stages: Vec<crate::write::PendingStage> = Vec::new();
         for phase in write.phases.iter() {
             if let Phase::UpsertMemory {
@@ -1358,9 +1356,6 @@ fn phase_to_envelope(
             text: Some(text.clone()),
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: write.space_id,
             // Carry the freshly-embedded vector so a `similar_to`
             // subscription can be evaluated network-side without a
@@ -1402,9 +1397,6 @@ fn phase_to_envelope(
                 None,
                 *edge_origin,
             )),
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: write.space_id,
             vector: None,
         }),
@@ -1428,9 +1420,6 @@ fn phase_to_envelope(
                 None,
                 origin::EXPLICIT,
             )),
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: write.space_id,
             vector: None,
         }),

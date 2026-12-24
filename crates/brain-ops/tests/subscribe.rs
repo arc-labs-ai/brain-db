@@ -195,9 +195,6 @@ fn subscription_event(
         text: None,
         graph_payload: None,
         edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
         space_id,
         vector: None,
     }
@@ -338,9 +335,6 @@ fn lagged_subscriber_freezes_final_lsn_and_reports_overloaded() {
                 text: None,
                 graph_payload: None,
                 edge_payload: None,
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
                 space_id: brain_core::SpaceId::default(),
                 vector: None,
             });

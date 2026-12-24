@@ -1457,7 +1457,8 @@ A memory is addressable as soon as its encode acks. An edge takes longer than
 its own commit to become traversable: `LINK` is durable on return and the row is
 committed, but the graph retriever's view of it lags — see
 [`07_consistency.md`](07_consistency.md) §8. An edge a background stage derived
-appears once that stage commits, which its `StageCompleted` event announces.
+is applied at the link commit. The lifecycle journal's `Completed` reports
+when the edge obligation settles.
 
 ### 16. The "self-loop" guard
 

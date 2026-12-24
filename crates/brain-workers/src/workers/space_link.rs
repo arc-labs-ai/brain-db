@@ -6,11 +6,9 @@
 //! worker loads at most [`MAX_LINK_SOURCES`] queued memories, asks the owner
 //! to propose their links, and commits the proposal as one record; it repeats
 //! until the queue is found empty, the pass budget or deadline is spent, or
-//! the owner refuses. Every settled memory gets exactly one
-//! `StageCompleted{AutoEdge}` and one `StageCompleted{TemporalEdge}` on the
-//! shard's bus, carrying the space id. The link record the commit appended is
-//! the events' only log record: subscribe replay derives the same two events
-//! from it.
+//! the owner refuses. The link record the commit appends settles both stages
+//! of every source it names; their progress reaches subscribers as the
+//! write's settlement lifecycle events.
 //!
 //! The hint is cleared only when a load finds the queue empty and every
 //! commit before it succeeded. A failed commit leaves the queue rows and the
@@ -23,15 +21,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{MemoryId, MemoryKind, SessionId};
-use brain_metadata::{LinkStageOutcome, SourceSettlement, MAX_LINK_SOURCES};
-use brain_ops::subscribe::link_stage_outcome;
-use brain_ops::EventEnvelope;
+use brain_core::MemoryId;
+use brain_metadata::MAX_LINK_SOURCES;
 use brain_planner::executor::PlannedSpaceLinks;
-use brain_protocol::shared::enums::{
-    EventType, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
-    StageTemporalEdgePayload,
-};
 use tracing::{debug, warn};
 
 use super::cycle_deadline::CycleDeadline;
@@ -68,70 +60,6 @@ pub enum LinkCommit<T> {
     Retry,
 }
 
-/// What one commit settled for one source: each stage's outcome and the
-/// edges written for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinkSettled {
-    source: MemoryId,
-    auto: LinkStageOutcome,
-    similar_written: u32,
-    temporal: LinkStageOutcome,
-    followed_written: u32,
-}
-
-impl LinkSettled {
-    pub fn new(
-        source: MemoryId,
-        auto: LinkStageOutcome,
-        similar_written: u32,
-        temporal: LinkStageOutcome,
-        followed_written: u32,
-    ) -> Self {
-        Self {
-            source,
-            auto,
-            similar_written,
-            temporal,
-            followed_written,
-        }
-    }
-
-    pub fn source(&self) -> MemoryId {
-        self.source
-    }
-
-    /// The wire outcome of the similarity stage: `Failed` only for a space
-    /// too large to index, `Ok` when an edge was written, `Empty` otherwise.
-    pub fn auto_outcome(&self) -> StageOutcome {
-        link_stage_outcome(self.auto, self.similar_written)
-    }
-
-    pub fn similar_written(&self) -> u32 {
-        self.similar_written
-    }
-
-    /// The wire outcome of the temporal stage, by the same rule.
-    pub fn temporal_outcome(&self) -> StageOutcome {
-        link_stage_outcome(self.temporal, self.followed_written)
-    }
-
-    pub fn followed_written(&self) -> u32 {
-        self.followed_written
-    }
-}
-
-impl From<&SourceSettlement> for LinkSettled {
-    fn from(settlement: &SourceSettlement) -> Self {
-        Self::new(
-            settlement.source(),
-            settlement.auto(),
-            settlement.similar_written(),
-            settlement.temporal(),
-            settlement.followed_written(),
-        )
-    }
-}
-
 /// The exact-space owner as the link worker sees it.
 ///
 /// - `pending_spaces` lists spaces whose `SpaceWork::Links` hint is set.
@@ -139,8 +67,8 @@ impl From<&SourceSettlement> for LinkSettled {
 ///   first; an empty answer means the queue was empty at the read.
 /// - `propose` plans the links of `sources` against the space's published
 ///   state without holding its write lane.
-/// - `commit` appends and applies the batch as one record and answers one
-///   settlement per source, in record order. A retry stages nothing and
+/// - `commit` appends and applies the batch as one record and answers the
+///   settled sources, in record order. A retry stages nothing and
 ///   requires a fresh proposal. An error commits nothing.
 /// - `clear_pending` clears the space's `Links` hint only when its link
 ///   queue is still empty at the clear, and answers whether it cleared.
@@ -163,61 +91,8 @@ pub trait SpaceLinkPort {
         &self,
         target: SpaceDerivationTarget,
         planned: PlannedSpaceLinks,
-    ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>>;
+    ) -> PortFuture<'_, LinkCommit<Vec<MemoryId>>>;
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
-}
-
-/// Where stage events go. Publishing appends nothing to the log and does
-/// not wait.
-trait StageEvents {
-    fn publish(&self, envelope: EventEnvelope);
-}
-
-impl StageEvents for WorkerContext {
-    fn publish(&self, envelope: EventEnvelope) {
-        self.ops.publish_stage_event(envelope);
-    }
-}
-
-/// The two `StageCompleted` events of one settled source.
-fn stage_events(
-    target: SpaceDerivationTarget,
-    settled: &LinkSettled,
-    at_unix_nanos: u64,
-) -> [EventEnvelope; 2] {
-    let envelope = |kind: StageKind, outcome: StageOutcome, payload: StagePayload| EventEnvelope {
-        lsn: 0,
-        event_type: EventType::StageCompleted,
-        memory_id: settled.source(),
-        session_id: SessionId::default(),
-        kind: MemoryKind::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: at_unix_nanos,
-        text: None,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: Some(kind),
-        stage_outcome: Some(outcome),
-        stage_payload: Some(payload),
-        space_id: target.space(),
-        vector: None,
-    };
-    [
-        envelope(
-            StageKind::AutoEdge,
-            settled.auto_outcome(),
-            StagePayload::AutoEdge(StageAutoEdgePayload {
-                edges_written: settled.similar_written(),
-            }),
-        ),
-        envelope(
-            StageKind::TemporalEdge,
-            settled.temporal_outcome(),
-            StagePayload::TemporalEdge(StageTemporalEdgePayload {
-                edges_written: settled.followed_written(),
-            }),
-        ),
-    ]
 }
 
 /// What one pass did.
@@ -225,7 +100,7 @@ fn stage_events(
 struct LinkPassReport {
     /// Spaces the pass reached.
     spaces: usize,
-    /// Sources committed, each with its two stage events published.
+    /// Sources committed.
     settled: usize,
     more_work: bool,
     /// Commit attempts that succeeded or returned an error.
@@ -293,7 +168,6 @@ struct PassBudget<'s> {
 /// back the whole pass until its retry hint.
 async fn run_link_pass(
     port: &dyn SpaceLinkPort,
-    events: &dyn StageEvents,
     backoff: &RefCell<SpaceBackoff>,
     budget: usize,
     now: u64,
@@ -340,7 +214,7 @@ async fn run_link_pass(
             continue;
         }
         report.spaces += 1;
-        match drain_space(port, events, target, &mut pass, &mut report).await {
+        match drain_space(port, target, &mut pass, &mut report).await {
             SpaceEnd::Drained => backoff.borrow_mut().forget(target),
             SpaceEnd::Paused => {
                 backoff.borrow_mut().forget(target);
@@ -375,7 +249,6 @@ async fn run_link_pass(
 /// found empty or the pass bounds end the turn.
 async fn drain_space(
     port: &dyn SpaceLinkPort,
-    events: &dyn StageEvents,
     target: SpaceDerivationTarget,
     pass: &mut PassBudget<'_>,
     report: &mut LinkPassReport,
@@ -436,12 +309,6 @@ async fn drain_space(
         };
         pass.sources = pass.sources.saturating_sub(sources.len());
         report.settled += settled.len();
-        let at = now_unix_nanos();
-        for source in &settled {
-            for envelope in stage_events(target, source, at) {
-                events.publish(envelope);
-            }
-        }
     }
 }
 
@@ -544,7 +411,6 @@ impl Worker for SpaceLinkWorker {
             let stop = || ctx.is_shutdown() || deadline.expired();
             let report = run_link_pass(
                 self.port.as_ref(),
-                ctx,
                 &self.backoff,
                 self.config.batch_size,
                 now_unix_nanos(),
@@ -570,25 +436,18 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::num::NonZeroUsize;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use brain_core::{MemoryId, NamespaceId, SpaceId};
-    use brain_metadata::{
-        LinkFailure, LinkStageOutcome, SourceLinks, SpaceLinkBatch, MAX_LINK_SOURCES,
-    };
-    use brain_ops::EventEnvelope;
+    use brain_metadata::{SourceLinks, SpaceLinkBatch, MAX_LINK_SOURCES};
     use brain_planner::executor::ResidentSpaceVectors;
-    use brain_protocol::shared::enums::{EventType, StageKind, StageOutcome, StagePayload};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
     use futures_lite::future::block_on;
 
     use super::{
-        run_link_pass, LinkCommit, LinkPassReport, LinkSettled, PlannedSpaceLinks, SpaceBackoff,
-        SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, StageEvents,
+        run_link_pass, LinkCommit, LinkPassReport, PlannedSpaceLinks, SpaceBackoff, SpaceLinkPort,
+        SpaceLinkProposal, SpaceLinkWorker,
     };
-    use crate::context::WorkerContext;
     use crate::worker::Worker;
     use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
     use crate::workers::space_derivation::{
@@ -755,7 +614,7 @@ mod tests {
             &self,
             target: SpaceDerivationTarget,
             planned: PlannedSpaceLinks,
-        ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>> {
+        ) -> PortFuture<'_, LinkCommit<Vec<MemoryId>>> {
             Box::pin(async move {
                 let batch = planned.batch();
                 self.calls
@@ -778,25 +637,7 @@ mod tests {
                     queue.retain(|m| !committed.contains(m));
                 }
                 Ok(LinkCommit::Committed(
-                    batch
-                        .sources()
-                        .iter()
-                        .enumerate()
-                        .map(|(at, source)| {
-                            let similar = u32::from(at % 2 == 0);
-                            LinkSettled::new(
-                                source.source(),
-                                if similar > 0 {
-                                    LinkStageOutcome::Linked
-                                } else {
-                                    LinkStageOutcome::Empty
-                                },
-                                similar,
-                                LinkStageOutcome::Empty,
-                                0,
-                            )
-                        })
-                        .collect(),
+                    batch.sources().iter().map(SourceLinks::source).collect(),
                 ))
             })
         }
@@ -815,46 +656,21 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Recorded {
-        events: RefCell<Vec<EventEnvelope>>,
-    }
-
-    impl StageEvents for Recorded {
-        fn publish(&self, envelope: EventEnvelope) {
-            self.events.borrow_mut().push(envelope);
-        }
-    }
-
-    impl Recorded {
-        fn per_source(&self) -> HashMap<MemoryId, Vec<StageKind>> {
-            let mut out: HashMap<MemoryId, Vec<StageKind>> = HashMap::new();
-            for event in self.events.borrow().iter() {
-                out.entry(event.memory_id)
-                    .or_default()
-                    .push(event.stage_kind.unwrap());
-            }
-            out
-        }
-    }
-
     fn pass(
         port: &FakePort,
-        events: &Recorded,
         backoff: &RefCell<SpaceBackoff>,
         budget: usize,
         now: u64,
     ) -> LinkPassReport {
-        block_on(run_link_pass(port, events, backoff, budget, now, &|| false))
+        block_on(run_link_pass(port, backoff, budget, now, &|| false))
     }
 
     #[test]
     fn drains_a_hinted_space_and_clears_its_hint_after_the_last_commit() {
         let port = FakePort::new(vec![(space_a(), mems(1, 40))]);
-        let events = Recorded::default();
         let backoff = RefCell::new(SpaceBackoff::default());
 
-        let report = pass(&port, &events, &backoff, 256, NOW);
+        let report = pass(&port, &backoff, 256, NOW);
 
         assert_eq!(
             port.take_calls(),
@@ -873,23 +689,6 @@ mod tests {
         assert_eq!(port.queued(space_a()), 0);
         assert!(!port.is_hinted(space_a()));
         assert_eq!((report.settled, report.batches, report.cleared), (40, 2, 1));
-
-        let per_source = events.per_source();
-        assert_eq!(per_source.len(), 40);
-        for kinds in per_source.values() {
-            assert_eq!(kinds, &vec![StageKind::AutoEdge, StageKind::TemporalEdge]);
-        }
-        for event in events.events.borrow().iter() {
-            assert_eq!(event.event_type, EventType::StageCompleted);
-            assert_eq!(event.space_id, space_a().space());
-        }
-        let recorded = events.events.borrow();
-        let first = &recorded[0];
-        assert_eq!(first.stage_outcome, Some(StageOutcome::Ok));
-        assert!(matches!(
-            first.stage_payload,
-            Some(StagePayload::AutoEdge(p)) if p.edges_written == 1
-        ));
     }
 
     /// The calls one pass makes depend on its budget, never on how much is
@@ -902,10 +701,9 @@ mod tests {
                 (space_a(), mems(1, queued)),
                 (space_b(), mems(10_000, 5)),
             ]);
-            let events = Recorded::default();
             let backoff = RefCell::new(SpaceBackoff::default());
 
-            let report = pass(&port, &events, &backoff, 40, NOW);
+            let report = pass(&port, &backoff, 40, NOW);
 
             assert_eq!(report.settled, 40);
             assert_eq!(port.queued(space_a()), (queued - 40) as usize);
@@ -915,7 +713,6 @@ mod tests {
                 "the budget was spent on the first space"
             );
             assert!(port.is_hinted(space_a()));
-            assert_eq!(events.events.borrow().len(), 80);
             seen.push(port.take_calls());
         }
         assert_eq!(seen[0], seen[1]);
@@ -937,15 +734,13 @@ mod tests {
     fn warming_answers_are_bounded_per_pass() {
         let port = FakePort::new(vec![(space_a(), mems(1, 3))]);
         port.warming.set(100);
-        let events = Recorded::default();
         let backoff = RefCell::new(SpaceBackoff::default());
 
-        let report = pass(&port, &events, &backoff, 256, NOW);
+        let report = pass(&port, &backoff, 256, NOW);
 
         assert_eq!(report.warm_steps, super::SPACE_LINK_WARM_STEPS_PER_CYCLE);
         assert_eq!(report.settled, 0);
         assert!(port.is_hinted(space_a()));
-        assert!(events.events.borrow().is_empty());
     }
 
     #[test]
@@ -955,10 +750,9 @@ mod tests {
             let port = FakePort::new(vec![(space_a(), mems(1, size)), (space_b(), mems(101, 1))]);
             port.warming.set(1);
             port.retry_commits.set(true);
-            let events = Recorded::default();
             let backoff = RefCell::new(SpaceBackoff::default());
 
-            let report = pass(&port, &events, &backoff, 256, NOW);
+            let report = pass(&port, &backoff, 256, NOW);
             let calls = port.take_calls();
 
             assert_eq!(report.warm_steps, budget);
@@ -969,7 +763,6 @@ mod tests {
             assert_eq!(port.queued(space_b()), 1);
             assert!(port.is_hinted(space_b()));
             assert!(port.is_hinted(space_a()));
-            assert!(events.events.borrow().is_empty());
             assert_eq!(
                 calls
                     .iter()
@@ -1004,10 +797,9 @@ mod tests {
                 retry_after_ms: 500,
             },
         );
-        let events = Recorded::default();
         let backoff = RefCell::new(SpaceBackoff::default());
 
-        let report = pass(&port, &events, &backoff, 256, NOW);
+        let report = pass(&port, &backoff, 256, NOW);
         assert_eq!((report.queue_full, report.max_retry_after_ms), (1, 500));
         assert_eq!(port.queued(space_a()), 3);
         assert!(port.is_hinted(space_a()));
@@ -1017,16 +809,15 @@ mod tests {
             "the other space drains in the same pass"
         );
         assert!(!port.is_hinted(space_b()));
-        assert!(events.per_source().keys().all(|m| mems(100, 2).contains(m)));
         port.take_calls();
 
         // Before the retry hint has passed the space is not reached at all.
-        let report = pass(&port, &events, &backoff, 256, NOW + 499 * MS);
+        let report = pass(&port, &backoff, 256, NOW + 499 * MS);
         assert_eq!(report.backing_off, 1);
         assert_eq!(port.take_calls(), vec![Call::Pending]);
 
         // Once it has, the space drains.
-        let report = pass(&port, &events, &backoff, 256, NOW + 500 * MS);
+        let report = pass(&port, &backoff, 256, NOW + 500 * MS);
         assert_eq!((report.settled, report.cleared), (3, 1));
         assert!(!port.is_hinted(space_a()));
     }
@@ -1038,10 +829,9 @@ mod tests {
             space_a(),
             SpaceDerivationPortError::Unavailable("lane faulted".into()),
         );
-        let events = Recorded::default();
         let backoff = RefCell::new(SpaceBackoff::default());
 
-        let report = pass(&port, &events, &backoff, 256, NOW);
+        let report = pass(&port, &backoff, 256, NOW);
         assert_eq!((report.faults, report.settled, report.cleared), (1, 0, 0));
         assert_eq!(
             port.take_calls(),
@@ -1055,16 +845,14 @@ mod tests {
         );
         assert!(port.is_hinted(space_a()));
         assert_eq!(port.queued(space_a()), 3);
-        assert!(events.events.borrow().is_empty());
 
         let base = u64::from(FAULT_BACKOFF_BASE_MS) * MS;
-        pass(&port, &events, &backoff, 256, NOW + base - 1);
+        pass(&port, &backoff, 256, NOW + base - 1);
         assert_eq!(port.take_calls(), vec![Call::Pending]);
 
-        let report = pass(&port, &events, &backoff, 256, NOW + base);
+        let report = pass(&port, &backoff, 256, NOW + base);
         assert_eq!((report.settled, report.cleared), (3, 1));
         assert!(!port.is_hinted(space_a()));
-        assert_eq!(events.events.borrow().len(), 6);
     }
 
     #[test]
@@ -1118,127 +906,21 @@ mod tests {
     #[test]
     fn no_pending_work_makes_no_owner_calls() {
         let port = FakePort::new(Vec::new());
-        let events = Recorded::default();
         let backoff = RefCell::new(SpaceBackoff::default());
 
-        let report = pass(&port, &events, &backoff, 256, NOW);
+        let report = pass(&port, &backoff, 256, NOW);
         assert_eq!(report, LinkPassReport::default());
         assert_eq!(port.take_calls(), vec![Call::Pending]);
 
         // A zero budget, a stop request or a held-back pass reach nothing.
-        pass(&port, &events, &backoff, 0, NOW);
-        block_on(run_link_pass(&port, &events, &backoff, 256, NOW, &|| true));
+        pass(&port, &backoff, 0, NOW);
+        block_on(run_link_pass(&port, &backoff, 256, NOW, &|| true));
         port.pending_errors
             .borrow_mut()
             .push_back(SpaceDerivationPortError::QueueFull { retry_after_ms: 50 });
-        pass(&port, &events, &backoff, 256, NOW);
+        pass(&port, &backoff, 256, NOW);
         assert_eq!(port.take_calls(), vec![Call::Pending]);
-        pass(&port, &events, &backoff, 256, NOW + 49 * MS);
+        pass(&port, &backoff, 256, NOW + 49 * MS);
         assert!(port.take_calls().is_empty());
-        assert!(events.events.borrow().is_empty());
-    }
-
-    #[test]
-    fn stage_outcomes_follow_edges_written_and_only_an_oversized_space_fails() {
-        let target = space_a();
-        let cases = [
-            (LinkStageOutcome::Linked, 2, StageOutcome::Ok),
-            (LinkStageOutcome::Linked, 0, StageOutcome::Empty),
-            (LinkStageOutcome::Empty, 0, StageOutcome::Empty),
-            (
-                LinkStageOutcome::Failed(LinkFailure::NoVector),
-                0,
-                StageOutcome::Empty,
-            ),
-            (
-                LinkStageOutcome::Failed(LinkFailure::Disabled),
-                0,
-                StageOutcome::Empty,
-            ),
-            (
-                LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
-                0,
-                StageOutcome::Failed,
-            ),
-        ];
-        for (outcome, written, wire) in cases {
-            let settled = LinkSettled::new(mem(1), outcome, written, outcome, written);
-            let [auto, temporal] = super::stage_events(target, &settled, NOW);
-            assert_eq!(auto.stage_outcome, Some(wire));
-            assert_eq!(temporal.stage_outcome, Some(wire));
-            assert_eq!(auto.stage_kind, Some(StageKind::AutoEdge));
-            assert_eq!(temporal.stage_kind, Some(StageKind::TemporalEdge));
-            assert_eq!(auto.space_id, target.space());
-            assert!(matches!(
-                temporal.stage_payload,
-                Some(StagePayload::TemporalEdge(p)) if p.edges_written == written
-            ));
-        }
-    }
-
-    struct ZeroDispatcher;
-    impl brain_embed::Dispatcher for ZeroDispatcher {
-        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
-            Box::pin(async move { Ok([0.0_f32; brain_embed::VECTOR_DIM]) })
-        }
-        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-            Box::pin(async move { Ok(vec![[0.0_f32; brain_embed::VECTOR_DIM]; texts.len()]) })
-        }
-        fn query_prefix(&self) -> &str {
-            ""
-        }
-        fn fingerprint(&self) -> [u8; 16] {
-            [0u8; 16]
-        }
-    }
-
-    /// Settling a batch appends one record, the link commit, whatever the
-    /// number of sources it settles. Each settled source's two stage events
-    /// reach the shard's bus as soon as the commit answers, with no further
-    /// log append or wait between them.
-    #[test]
-    fn settled_sources_publish_stage_events_without_wal_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let fixture = crate::test_support::shard_fixture_with_open_stores(
-            dir.path(),
-            Arc::new(ZeroDispatcher),
-            3,
-        );
-        let ctx = WorkerContext {
-            ops: Rc::new(
-                brain_ops::test_support::ops_context_for_tests_owning_tempdir(fixture.executor),
-            ),
-            shutdown: Arc::new(AtomicBool::new(false)),
-        };
-        for queued in [1, 40] {
-            let mut bus = ctx.ops.events.receiver();
-            let port = FakePort::new(vec![(space_a(), mems(1, queued))]);
-            let backoff = RefCell::new(SpaceBackoff::default());
-
-            let report = block_on(run_link_pass(&port, &ctx, &backoff, 256, NOW, &|| false));
-
-            let commits = port
-                .take_calls()
-                .into_iter()
-                .filter(|call| matches!(call, Call::Commit(..)))
-                .count();
-            assert_eq!(commits, report.batches, "one record per committed batch");
-            assert_eq!(report.batches, (queued as usize).div_ceil(MAX_LINK_SOURCES));
-            assert_eq!(report.settled, queued as usize);
-
-            let mut per_source: HashMap<MemoryId, Vec<StageKind>> = HashMap::new();
-            while let Ok(event) = bus.try_recv() {
-                assert_eq!(event.event_type, EventType::StageCompleted);
-                assert_eq!(event.space_id, space_a().space());
-                per_source
-                    .entry(event.memory_id)
-                    .or_default()
-                    .push(event.stage_kind.unwrap());
-            }
-            assert_eq!(per_source.len(), queued as usize);
-            for kinds in per_source.values() {
-                assert_eq!(kinds, &vec![StageKind::AutoEdge, StageKind::TemporalEdge]);
-            }
-        }
     }
 }

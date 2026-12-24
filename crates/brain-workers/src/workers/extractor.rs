@@ -137,11 +137,8 @@ use brain_ops::writer::extractor_writes::{
     StatementCreatePayload,
 };
 use brain_ops::{
-    CausalEdgeEnqueue, CausalEdgeMetrics, EventEnvelope, ExtractorEnqueue, ExtractorItemKind,
-    ExtractorMetrics, ResolverOutcome, TierKind as MetricTierKind, TierStatus as MetricTierStatus,
-};
-use brain_protocol::shared::enums::{
-    EventType, StageAuditStatus, StageExtractorPayload, StageKind, StageOutcome, StagePayload,
+    CausalEdgeEnqueue, CausalEdgeMetrics, ExtractorEnqueue, ExtractorItemKind, ExtractorMetrics,
+    ResolverOutcome, TierKind as MetricTierKind, TierStatus as MetricTierStatus,
 };
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
@@ -2707,7 +2704,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             if self.ctx.is_shutdown() {
                 return Ok(SpaceProgress::Blocked);
             }
-            commit_stale_batch(self.worker, self.ctx, self.port, lane.target, ids, report).await?;
+            commit_stale_batch(self.worker, self.port, lane.target, ids, report).await?;
         }
         let mut scheduler = CommitScheduler::new(None);
         let mut running: FuturesUnordered<
@@ -3369,7 +3366,6 @@ impl Drop for OrderedTiming<'_> {
 
 async fn commit_stale_batch(
     worker: &ExtractorWorker,
-    ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
     ids: &[MemoryId],
@@ -3381,7 +3377,7 @@ async fn commit_stale_batch(
     for (&id, outcome) in ids.iter().zip(outcomes) {
         match outcome {
             DerivationMemberOutcome::Committed(committed) => {
-                settle_committed(worker, ctx, target, id, None, &committed, report).await;
+                settle_committed(worker, target, id, None, &committed, report).await;
             }
             DerivationMemberOutcome::Stale => {
                 worker.space_retries.lock().remove(target, id);
@@ -3857,7 +3853,6 @@ async fn commit_space_round<'a>(
                 DerivationMemberOutcome::Committed(committed) => {
                     settle_committed(
                         worker,
-                        ctx,
                         target,
                         id,
                         receipt.failed_reason(),
@@ -3941,7 +3936,6 @@ fn failed_attempt_reason(receipt: &DerivationReceipt) -> &'static str {
 
 async fn settle_committed(
     worker: &ExtractorWorker,
-    ctx: &WorkerContext,
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
     abandoning: Option<&str>,
@@ -3953,21 +3947,19 @@ async fn settle_committed(
     worker.space_retries.lock().remove(target, memory_id);
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
-    let (status, reason) = match abandoning {
-        Some(reason) => {
-            report.abandoned += 1;
-            (StageAuditStatus::Failed, reason.to_owned())
-        }
-        None => (StageAuditStatus::Succeeded, String::new()),
-    };
-    let counts = ExtractorItemCounts {
-        entities: counts.entities,
-        statements: counts.statements,
-        relations: counts.relations,
-        mention_edges: counts.mentions,
-        ..ExtractorItemCounts::zero()
-    };
-    publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason);
+    if abandoning.is_some() {
+        report.abandoned += 1;
+    }
+    debug!(
+        target: "brain_workers::extractor",
+        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+        space = %target.space().0,
+        entities = counts.entities,
+        statements = counts.statements,
+        relations = counts.relations,
+        abandoned = abandoning.unwrap_or_default(),
+        "exact-space extraction settled",
+    );
 }
 
 /// Run one micro-batch end to end: resolve each queued id to its text, put the
@@ -4084,7 +4076,7 @@ async fn process_chunk(
                     ..
                 }
         );
-        let (counts, audit_status, reason) = match decision {
+        let (counts, status_byte, reason) = match decision {
             StageDecision::Deferred | StageDecision::ClassifierDeferred => {
                 unreachable!("deferred work is left queued")
             }
@@ -4093,23 +4085,32 @@ async fn process_chunk(
                 status_byte,
                 reason,
                 ..
-            } => (counts, audit_status_from_byte(status_byte), reason),
+            } => (counts, status_byte, reason),
             StageDecision::AppliedFailed { reason, .. }
             | StageDecision::GateFailed { reason }
             | StageDecision::Abandoned { reason } => (
                 ExtractorItemCounts::zero(),
-                StageAuditStatus::Failed,
+                pipeline_status::FAILURE,
                 reason,
             ),
             StageDecision::AlreadyExtracted => (
                 ExtractorItemCounts::zero(),
-                StageAuditStatus::Skipped,
+                pipeline_status::SKIPPED,
                 String::new(),
             ),
         };
         let produced_statements = counts.statements > 0;
-        let space_id = memory_scope_and_session(store, *memory_id).0.space();
-        publish_extracted_graph(ctx, *memory_id, space_id, counts, audit_status, reason);
+        debug!(
+            target: "brain_workers::extractor",
+            memory_id = %format_args!("{:032x}", u128::from(*memory_id)),
+            status = status_byte,
+            entities = counts.entities,
+            statements = counts.statements,
+            relations = counts.relations,
+            dropped = counts.dropped,
+            reason = %reason,
+            "extraction settled",
+        );
         // Event-shaped statements make the memory Episodic. Timeless
         // facts and preferences make it Semantic.
         if !extraction_retry_pending && produced_statements {
@@ -4479,16 +4480,15 @@ fn remove_queue_row(store: &MetadataStore, memory_id: MemoryId) -> Result<(), St
     Ok(())
 }
 
-/// Per-memory drain outcome. Settled work publishes a stage event, and
-/// deferred work remains queued for a later cycle.
+/// Per-memory drain outcome. Settled work leaves the queue, and deferred
+/// work remains queued for a later cycle.
 enum StageDecision {
     /// The durable queue row remains eligible for a later cycle.
     Deferred,
     /// Classification exhausted its budget before completing this memory.
     ClassifierDeferred,
     /// Pipeline ran and `apply_outcome` committed. `counts` and
-    /// `status_byte` come from the apply commit; the publish maps
-    /// `status_byte` through `audit_status_from_byte`.
+    /// `status_byte` come from the apply commit.
     Applied {
         counts: ExtractorItemCounts,
         status_byte: u8,
@@ -4497,27 +4497,25 @@ enum StageDecision {
         /// queue row is KEPT so the next cycle re-extracts.
         retry_pending: bool,
         /// `decide_status`'s verdict in words — empty on a clean success
-        /// or a skip, the failing tier's reason otherwise. Carried so the
-        /// published stage event can say what the audit row already knows.
+        /// or a skip, the failing tier's reason otherwise.
         reason: String,
     },
     /// `apply_outcome` returned an infra error and rolled back without
     /// persisting anything. The durable queue row remains until the bounded
-    /// retry is due; the publish records `Failed` with zero counts.
+    /// retry is due.
     ///
     /// The terminal record for an abandoned memory is written by the drain
     /// sweep, after the bounded retry budget or deterministic classification.
     AppliedFailed { reason: String, deterministic: bool },
     /// A pre-pipeline gate (read_txn open, audit probe) errored
-    /// before any work was attempted. The publish still records
-    /// `Failed` with zero counts so subscribers unblock.
+    /// before any work was attempted.
     GateFailed { reason: String },
     /// The apply or gate path failed and the memory exhausted its infra-failure
     /// attempt budget or failed deterministically. Its durable failure audit
     /// row records that the typed graph has no grounding for this memory.
     Abandoned { reason: String },
     /// `skip_already_extracted` saw an existing audit row for this
-    /// memory. No work attempted; publish records `Skipped`.
+    /// memory. No work attempted.
     AlreadyExtracted,
 }
 
@@ -4915,8 +4913,8 @@ fn clear_apply_failure(state: &mut HashMap<MemoryId, ApplyFailureState>, memory_
 /// Drain a micro-batch of `(memory_id, text)` pairs through the
 /// idempotency gate, pipeline (batched at the classifier tier),
 /// apply, and failure-audit paths. Returns one `StageDecision` per
-/// input in input order; the caller publishes one `StageCompleted`
-/// per memory regardless of outcome.
+/// input in input order; the caller settles every memory regardless of
+/// outcome.
 ///
 /// The classifier tier sees ALL non-skipped memories in one
 /// `run_batch` call (amortising the model forward pass). Pattern +
@@ -6847,9 +6845,8 @@ fn combine_tier_status(current: u8, incoming: u8) -> u8 {
     }
 }
 
-/// Summary of a successful `apply_outcome` commit. The cycle uses it
-/// to populate the `StageCompleted` SUBSCRIBE event so clients
-/// know exactly how many entities / statements / relations landed.
+/// Summary of a successful `apply_outcome` commit: how many entities,
+/// statements and relations landed.
 struct ApplyOutcome {
     counts: ExtractorItemCounts,
     status_byte: u8,
@@ -6870,9 +6867,7 @@ struct ApplyBody {
     counts: ExtractorItemCounts,
     status_byte: u8,
     retry_pending: bool,
-    /// The failure text written onto this pass's audit row, kept so the
-    /// published stage event can carry it too. The audit row is durable
-    /// but private to the server; the stage event is what a caller sees.
+    /// The failure text written onto this pass's audit row.
     reason: String,
     causal_enqueues: Vec<brain_core::StatementId>,
     created_statement_ids: Vec<brain_core::StatementId>,
@@ -8662,20 +8657,6 @@ fn run_apply_body(
     ))
 }
 
-/// Translate the worker's `pipeline_status` byte into the wire
-/// [`StageAuditStatus`] carried on the `StageCompleted` event.
-/// Unknown bytes round to `Failed`; the worker's `decide_status`
-/// only ever emits one of the four documented constants, so the
-/// fallback is strictly defensive.
-fn audit_status_from_byte(byte: u8) -> StageAuditStatus {
-    match byte {
-        pipeline_status::SUCCESS => StageAuditStatus::Succeeded,
-        pipeline_status::PARTIAL_FAILURE => StageAuditStatus::PartiallyApplied,
-        pipeline_status::SKIPPED => StageAuditStatus::Skipped,
-        _ => StageAuditStatus::Failed,
-    }
-}
-
 /// Whether `type_id` names an entity type some schema declares.
 ///
 /// `declared` holds the names the system schema and the writing namespace
@@ -8700,75 +8681,6 @@ fn entity_type_is_declared(
         Ok(Some(name)) => declared.contains(&name),
         Ok(None) | Err(_) => true,
     }
-}
-
-/// Publish a `StageCompleted{Extractor}` event on the shard's bus so
-/// subscribers waiting via `--wait` can decrement their pending-stage
-/// checklist for this memory. The event appends no log record: the
-/// derivation record that settled the extraction is its durable position,
-/// and subscribe replay derives the event from that record.
-fn publish_extracted_graph(
-    ctx: &WorkerContext,
-    memory_id: MemoryId,
-    space_id: SpaceId,
-    counts: ExtractorItemCounts,
-    audit_status: StageAuditStatus,
-    error_message: String,
-) {
-    let outcome = match audit_status {
-        StageAuditStatus::Succeeded | StageAuditStatus::PartiallyApplied => StageOutcome::Ok,
-        StageAuditStatus::Skipped => StageOutcome::Empty,
-        StageAuditStatus::Failed => StageOutcome::Failed,
-    };
-    tracing::debug!(
-        target: "brain_debug::extractor",
-        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-        audit_status = audit_status as u8,
-        outcome = outcome as u8,
-        entities = counts.entities,
-        statements = counts.statements,
-        relations = counts.relations,
-        dropped = counts.dropped,
-        contradictions = counts.contradictions,
-        entities_undeclared = counts.entities_undeclared,
-        had_active_schema = counts.had_active_schema,
-        bus_subscriber_count = ctx.ops.events.subscriber_count(),
-        "publish_extracted_graph: emitting StageCompleted",
-    );
-    let payload = StagePayload::Extractor(StageExtractorPayload {
-        entity_count: counts.entities,
-        statement_count: counts.statements,
-        relation_count: counts.relations,
-        dropped_count: counts.dropped,
-        contradiction_count: counts.contradictions,
-        undeclared_entity_count: counts.entities_undeclared,
-        has_active_schema: counts.had_active_schema,
-        audit_status,
-        // Non-empty exactly when a tier failed, which `decide_status`
-        // already guarantees: it returns a reason for FAILURE and
-        // PARTIAL_FAILURE and an empty string for SUCCESS and SKIPPED.
-        // The two failure paths that never reach `decide_status` — a gate
-        // probe error and a rolled-back apply — supply their own.
-        error_message,
-    });
-    let envelope = EventEnvelope {
-        lsn: 0,
-        event_type: EventType::StageCompleted,
-        memory_id,
-        session_id: SessionId::default(),
-        kind: MemoryKind::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: now_unix_nanos(),
-        text: None,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: Some(StageKind::Extractor),
-        stage_outcome: Some(outcome),
-        stage_payload: Some(payload),
-        space_id,
-        vector: None,
-    };
-    ctx.ops.publish_stage_event(envelope);
 }
 
 fn decide_status(outcome: &PipelineOutcome, counts: ExtractorItemCounts) -> (u8, String) {

@@ -284,14 +284,17 @@ flowchart TB
     BG --> B3["lexical index commit"]
     S4 -.-> P["background HNSW publication"]
     P --> G["published HNSW graph"]
-    B1 & B2 & B3 -.->|StageCompleted events| C
+    BG -.-> J["settlement journal"]
+    J -.->|lifecycle events| C
 ```
 
-After the durable commit, the vector becomes searchable through the pending
-overlay before the acknowledgement. Background publication folds pending
-vectors into the HNSW graph. Edges, extraction, HyPE questions, and the lexical
-commit can lag an acknowledged write. Callers can wait for the
-`StageCompleted` event for the derived stage they depend on.
+The write is searchable by text at acknowledgement. Embedding runs in the
+background, and publication folds pending vectors into the HNSW graph.
+Edges, extraction, HyPE questions, and the lexical commit can lag an
+acknowledged write. SUBSCRIBE streams background progress
+from the durable settlement journal. Scope it to the memory ID in the
+effective space, match lifecycle `write_lsn` to the write response's `lsn`,
+and wait for `Settled` or `Halted`. Resume with `from_cursor`.
 
 Every mutation in Brain — encode, forget, link, entity create, statement
 supersede, extractor outcome, slot reclaim — is one `Write` composed of phases,

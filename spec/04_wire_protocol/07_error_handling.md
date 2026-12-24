@@ -184,7 +184,11 @@ Brain resolves the serving LLM credential **per namespace**, from its own creden
 - `LlmCredentialMissing` (`0x0066`, **Conflict**, terminal) — the store answered definitively that this namespace has **no** registered key. The tenant fixes this by registering one; retrying changes nothing. On the write path a definitive miss **rejects the write** rather than acking it: extraction needs the key, so an admitted write would land as text with no entities or statements, and recall would quietly degrade with nothing telling the caller why.
 - `LlmCredentialUnavailable` (`0x0095`, **Unavailable**, retryable) — the credential could not be resolved *right now*. A storage fault, or a sealing key that is no longer loaded, is not evidence of a missing key, so an unresolved credential **admits** the write and lets the derivation stages resolve and retry.
 
-The write-path gate that returns `LlmCredentialMissing` reads the credential store directly. The store is local, so a definitive answer costs one point read and the synchronous write path never blocks on a network round trip — which is what lets the gate refuse a keyless namespace at the door with a reason, instead of admitting the write and degrading several stages later. A degraded write is additionally reported per stage on the write trace and the `StageCompleted` event, where an extractor stage that could not run reports `StageOutcome::Failed` with the reason (see [`05_frame_layouts.md`](05_frame_layouts.md) §43.2).
+The write-path gate that returns `LlmCredentialMissing` reads the credential store directly. The store is local, so a definitive answer costs one point read and the synchronous write path never blocks on a network round trip — which is what lets the gate refuse a keyless namespace at the door with a reason, instead of admitting the write and degrading several stages later. For a stage that cannot run, the encode trace reports
+`EncodeTraceStageStatus::Failed` with its reason in `detail`. The lifecycle
+journal records `Failed{stage, cause}` and ends the failed attempt with
+`Halted` after outstanding work drains. See
+[write progress](05_frame_layouts.md#432-write-progress).
 
 #### 3.10 Typed-graph errors
 
@@ -530,8 +534,10 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 #### 16.6 SUBSCRIBE
 
 - `filter` parameters validated per their types.
-- `from_lsn`, if present, MUST be ≤ the server's current LSN. Future LSNs return `InvalidArgument`.
-- `from_lsn` older than the WAL retention horizon returns `SubscriptionLsnTooOld`.
+- A `from_cursor` with another generation or a position ahead of the journal
+  tail returns `InvalidArgument`.
+- If the cursor's next position is older than retained history, the stream
+  reports the missed positions with a `lagged` event and resumes delivery.
 
 #### 16.7 TXN_*
 

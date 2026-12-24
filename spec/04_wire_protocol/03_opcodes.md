@@ -404,12 +404,13 @@ The SUBSCRIBE primitive (§1.3) carries event types for the typed graph:
 - `STATEMENT_CREATED` (22), `STATEMENT_SUPERSEDED` (23), `STATEMENT_TOMBSTONED` (24)
 - `RELATION_CREATED` (25), `RELATION_SUPERSEDED` (26), `RELATION_TOMBSTONED` (30)
 - `SCHEMA_UPDATED` (29, with from_version / to_version)
-- `STAGE_COMPLETED` (27) — one async write-derivation stage finished; see [`05_frame_layouts.md`](05_frame_layouts.md) §43.2
 - `EDGE_ADDED` (31), `EDGE_REMOVED` (32), `EDGE_SUPERSEDED` (33) — the unified edge change feed; see §43.3 there
 
-There is no `EXTRACTION_COMPLETED` / `EXTRACTION_FAILED` pair. Extraction reports through `STAGE_COMPLETED` with `stage_kind = Extractor`, whose `stage_outcome` separates *ran and produced nothing* (`Empty`) from *could not run* (`Failed`) — a distinction two boolean event types could not carry.
+Extraction progress is reported by the settlement journal's lifecycle events.
+See [write progress](05_frame_layouts.md#432-write-progress).
 
-Discriminants are explicit and stable; `28` is unassigned and `RELATION_TOMBSTONED` sits at `30` because both were appended after the earlier variants shipped. Subscribers filter by event type, entity_id, predicate, etc. Event-payload schemas and emission semantics are part of the streaming surface defined in [`06_streaming.md`](06_streaming.md).
+Discriminants are explicit and stable. Discriminant `27` is retired and
+`28` is unassigned. Subscribers filter by event type, entity_id, predicate, etc. Event-payload schemas and emission semantics are part of the streaming surface defined in [`06_streaming.md`](06_streaming.md).
 
 ### 2.8 Schema as a per-type gate
 

@@ -102,7 +102,7 @@ pub use workers::snapshot::{
     SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker, WalProgress,
 };
 pub use workers::space_link::{
-    LinkSettled, SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
+    SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
     SPACE_LINK_WARM_STEPS_PER_CYCLE,
 };
 pub use workers::temporal_edge::{

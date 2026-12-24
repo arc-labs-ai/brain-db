@@ -299,59 +299,6 @@ fn cycle_persists_followed_by_edge_for_a_real_tenant_space() {
     });
 }
 
-/// The `StageCompleted{TemporalEdge}` envelope carries the enqueue's real
-/// owning `space_id` — not `SpaceId::default()` — so an space-scoped
-/// SUBSCRIBE filter (`filter.spaces: [space]`) actually matches the
-/// event. Regression coverage for the bug where the publish site stamped
-/// the nil space unconditionally, even when the enqueue payload already
-/// carried the real space through `TemporalEdgeEnqueue`.
-#[test]
-fn cycle_publishes_stage_completed_with_real_owning_space_id() {
-    glommio_run(|| async {
-        let fix = build_fixture();
-        let space = SpaceId::new();
-        let session_id = SessionId(1);
-
-        let t0 = now_unix_nanos();
-        let t1 = t0 + 1_000_000_000;
-        let _m0 = seed_memory(&fix, 1, space, session_id, t0).await;
-        let m1 = seed_memory(&fix, 2, space, session_id, t1).await;
-
-        let mut rx = fix.bus.receiver();
-        fix.sender
-            .try_send((m1, space, session_id, t1, [0.0_f32; VECTOR_DIM]))
-            .expect("enqueue");
-
-        let worker = TemporalEdgeWorker::new(fix.receiver.clone()).with_knobs(TemporalEdgeKnobs {
-            window_seconds: 300,
-            weight_min: 0.1,
-            cross_session: false,
-            topical_threshold: 0.4,
-        });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0);
-
-        let mut found = false;
-        while let Ok(env) = rx.try_recv() {
-            if env.event_type == brain_protocol::EventType::StageCompleted && env.memory_id == m1 {
-                assert_eq!(
-                    env.space_id, space,
-                    "StageCompleted{{TemporalEdge}} must carry the enqueue's real \
-                     owning space_id, not SpaceId::default()",
-                );
-                assert_ne!(env.space_id, SpaceId::default());
-                found = true;
-            }
-        }
-        assert!(found, "expected a StageCompleted{{TemporalEdge}} for m1");
-    });
-}
-
 /// Two memories whose embeddings sit at cosine ≈ 0 (orthogonal). The
 /// topical gate must refuse the `FollowedBy` derivation: same space +
 /// same context + in-window, but the content has no overlap.

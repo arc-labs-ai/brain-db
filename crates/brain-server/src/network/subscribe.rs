@@ -1207,9 +1207,6 @@ mod slot_reclaim_tests {
             text: None,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: SpaceId::default(),
             vector: None,
         }

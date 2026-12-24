@@ -1834,9 +1834,6 @@ struct SubscriptionEvent {
     lsn: u64,                                // ordinary event WAL position
     graph_payload: Option<GraphEventPayload>, // typed-graph body; None for cognitive events
     edge_payload: Option<EdgeEventPayload>,   // edge-change body; set for EdgeAdded/Removed/Superseded
-    stage_kind: Option<StageKind>,            // populated only for StageCompleted
-    stage_outcome: Option<StageOutcome>,      // populated only for StageCompleted
-    stage_payload: Option<StagePayload>,      // populated only for StageCompleted
     journal: Option<SubscriptionJournalEvent>, // present for Lifecycle, Lagged, Superseded and Restored
 }
 
@@ -1861,9 +1858,6 @@ enum EventType {
     RelationCreated = 25,
     RelationSuperseded = 26,
 
-    // Write-pipeline observability; see §43.2.
-    StageCompleted = 27,
-
     SchemaUpdated = 29,
     RelationTombstoned = 30,                 // appended here to keep prior discriminants stable
 
@@ -1878,7 +1872,8 @@ enum EventType {
 }
 ```
 
-Discriminants are explicit and stable: `28` is unassigned, and `RelationTombstoned` sits at `30` rather than beside the other relation events, because both were appended after the earlier variants shipped. Clients MUST treat an unknown discriminant as "ignore this event", not as an error.
+Discriminants are explicit and stable. Discriminant `27` is retired and
+`28` is unassigned. Clients MUST ignore events with unknown discriminants.
 
 A version-1 subscription starts with a metadata-only `0x00B0` frame with
 EOS clear. Each push has EOS clear and carries a bare CBOR event map on
@@ -1907,8 +1902,7 @@ S → C  0x00B0  stream=7  EOS clear
        {
          "event_type": 35, "session_id": 0, "text": "",
          "kind": 0, "salience": 0.0, "timestamp_unix_nanos": 0, "lsn": 0,
-         "graph_payload": null, "edge_payload": null, "stage_kind": null,
-         "stage_outcome": null, "stage_payload": null,
+         "graph_payload": null, "edge_payload": null,
          "journal": {"type": "lagged", "data": {
            "cursor": {"generation": h'11111111111111111111111111111111', "position": 18},
            "first_missed": 11, "last_missed": 18
@@ -2007,9 +2001,18 @@ enum GraphEventPayload {
 
 Cognitive event types and typed-graph event types share one envelope on the wire; the optional payload field carries the graph body inline.
 
-#### 43.2 `StageCompleted` events (write-pipeline observability)
+#### 43.2 Write progress
 
-For `EventType::StageCompleted`, `stage_kind`, `stage_outcome` and `stage_payload` are populated and the standard fields (`text`, `salience`, `kind`, ...) are zero-filled the same way typed-graph events zero-fill them; `memory_id` identifies the write the stage belongs to. `lsn` is the position of the record that committed the stage (the `SPACE_LINK` or `SPACE_DERIVATION` record); a live event whose publisher does not know that position carries `0`.
+SUBSCRIBE reports background write progress only through
+`SubscriptionEvent.journal = Lifecycle(LifecycleEvent { cursor, memory_id,
+write_lsn, member, attempt, state })`. Scope the subscription to the effective
+space and set `filter.memory_ids` to the write's memory ID. Match the lifecycle `write_lsn` to the
+write response's `lsn` and stop waiting on `Settled` or `Halted`. Resume the
+durable settlement journal with `from_cursor`.
+See [lifecycle states and payloads](../05_operations/05_subscribe.md#3-lifecycle-events).
+
+The ENCODE and SUPERSEDE responses list the background stages queued by
+the write in `pending_stages: Vec<StageKind>`:
 
 ```rust
 #[repr(u8)]
@@ -2019,39 +2022,7 @@ enum StageKind {
     Extractor = 2,     // detect, compose and admit assertions and publish their projections
     Embedding = 3,     // the memory's vector, written after the ack
 }
-
-#[repr(u8)]
-enum StageOutcome {
-    Ok = 0,            // the stage ran and produced output
-    Empty = 1,         // the stage ran to completion and found nothing
-    Failed = 2,        // the stage could not run, or ran and errored
-}
-
-enum StagePayload {
-    AutoEdge(StageAutoEdgePayload),
-    TemporalEdge(StageTemporalEdgePayload),
-    Extractor(StageExtractorPayload),
-}
-
-struct StageAutoEdgePayload { edges_written: u32 }
-struct StageTemporalEdgePayload { edges_written: u32 }
-
-struct StageExtractorPayload {
-    entity_count: u32,
-    statement_count: u32,
-    relation_count: u32,
-    audit_status: StageAuditStatus,          // Succeeded = 0 | PartiallyApplied = 1 | Failed = 2 | Skipped = 3
-    error_message: String,                   // why the stage failed; empty unless it failed
-}
 ```
-
-**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that extraction was skipped because the namespace's LLM credential could not be resolved (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded nothing.
-
-The event discriminant and payload definitions remain in the codec.
-Native SUBSCRIBE reports current write progress through the lifecycle journal
-described in §43. SUBSCRIBE requires `RECALL` for the effective space.
-The extraction event summarizes the work. The traced inspect receipt carries
-bounded outcomes for individual stages and candidates.
 
 #### 43.3 Edge-change events
 

@@ -7,8 +7,8 @@ The consistency guarantees Brain provides for its operations.
 - **Writes within a shard** are linearizable. Requests overlap on a shard, but their commits do not: the order is the order in which their redb write transactions commit, and a write issued after another's ack sees it.
 - **A write's own memory is readable by text the moment its ack returns.** The ack follows the WAL sync and the owner commit of the memory row and its lexical posting; no embedder or model call precedes it.
 - **Meaning follows the embedding stage.** The memory's vector is written after the ack ([02_write_pipeline.md §3a](02_write_pipeline.md#3a-embedding-after-the-acknowledgement)); until it lands the memory has no similarity hits and no similarity or temporal edges.
-- **What is eventual is everything derived from the write**: the embedding, the link stages (auto-edge, temporal-edge) and extraction — the four `StageKind`s. `CausalEdge` is a worker, not a stage kind, and emits no `StageCompleted`.
-- **Every RECALL reports the watermark it read at.** `settled_through_lsn` is the space's settled watermark when the read started: every write at or below it is fully visible, meaning and facts included. A client that needs a write's meaning or facts waits until `settled_through_lsn ≥` the write's `lsn` (SPACE_STATUS, SUBSCRIBE or `wait: derived`).
+- **What is eventual is everything derived from the write**: the embedding, the link stages (auto-edge, temporal-edge) and extraction. The lifecycle journal records the progress of the write's obligations.
+- **Every RECALL reports the watermark it read at.** `settled_through_lsn` is the space's settled watermark when the read started. Use the write's lifecycle outcome to distinguish a successful settlement from a terminal failure.
 
 There is **no `consistency` parameter and no `ReadAfterWrite` mode.** It would have nothing to wait for on the path it was designed for, and it could not deliver what it promised on the paths that really are asynchronous — a flag that blocked until extraction finished would turn every read into a write-latency read.
 
@@ -23,17 +23,15 @@ A tombstone is visible on the same terms: `FORGET` marks the id in the pending t
 | Derived state | Visible after | Observable via |
 |---|---|---|
 | Lexical (tantivy) index entry | the group commit — whichever of `tantivy_commit_n` (256 writes) or `tantivy_commit_ms` (1 s) trips first | the lexical lane of a later RECALL |
-| `SimilarTo` auto-edges | the auto-edge worker's next cycle (~100 ms) | `StageCompleted(AutoEdge)` |
-| `FollowedBy` temporal edges | the temporal-edge worker's next cycle (~100 ms) | `StageCompleted(TemporalEdge)` |
-| Entities / statements / relations | the extractor worker's next cycle (~1 s) plus LLM latency | `StageCompleted(Extractor)` |
+| `SimilarTo` auto-edges | the auto-edge worker's next cycle (~100 ms) | Lifecycle `Completed` for `AutoEdges` |
+| `FollowedBy` temporal edges | the temporal-edge worker's next cycle (~100 ms) | Lifecycle `Completed` for `TemporalEdges` |
+| Entities / statements / relations | the extractor worker's next cycle (~1 s) plus LLM latency | Lifecycle `Completed` for `Extraction` |
 
-Each of these announces itself. A client that needs to act when a derivation lands subscribes to that write's `StageCompleted` events — `ENCODE` with `wait: ack`, then `SUBSCRIBE` scoped to `memory_ids: [the id]` — or sets `wait: derived` on the encode and takes the whole timeline in the response. Both are explicit, bounded, and tell the caller *which* stage it is waiting for; a generic consistency flag could do none of those things.
-
-The three stages do **not** complete in a fixed order — they are independent
-background workers — so a client counts down its `pending_stages` checklist
-rather than assuming a sequence. The whole write is seven stations split by the
-WAL-fsync barrier: the three synchronous phases before the ack
-(`validate`, `reserve`, `persist`) and the embedding plus these three after it.
+A client that needs a write's derived state can use `ENCODE(wait: derived)`
+for a bounded execution trace, or subscribe to the durable lifecycle journal
+with the effective space and `memory_ids: [the id]`. Independent obligations
+can interleave. Match the event's `write_lsn` to the write response's `lsn`
+and wait for `Settled` or `Halted`.
 
 ## 4. The "per-shard" qualifier
 
@@ -67,23 +65,11 @@ Brain does not provide stronger isolation (snapshot isolation, serializable). On
 
 ## 7. The SUBSCRIBE consistency
 
-A subscription has two phases, and they carry different ordering guarantees.
-
-**Replay** — everything from the requested `from_lsn` up to the WAL tail — is strictly ordered. The segment is walked record by record, so the client sees those events in the order the WAL holds them.
-
-**The live tail** is ordered with detection. The shard WAL assigns an LSN to every record, including row writes that never publish an event, so the LSNs a subscriber sees are sparse: on receiving LSN 11, a client cannot tell whether 10 is a notification still in flight or a row write that will never arrive. Nothing on the source side can decide when such a gap closes, so the stream neither buffers nor reorders. An event arriving below the highest LSN already delivered terminates the subscription with `ERROR(Overloaded)` and the client resubscribes from a known LSN — the same contract a subscriber gets when it lags past the broadcast buffer.
-
-Events carrying `lsn == 0` are bus-only. They have no WAL record, cannot be replayed, are exempt from the ordering check, and never move the subscription's resume point.
-
-So the client sees:
-
-- All events from the requested `from_lsn` onward.
-- In WAL order (per shard) — through replay always, on the live tail or else an `ERROR(Overloaded)` that ends the stream rather than a silent reordering.
-- At-least-once.
-
-For a client that wants exactly-once: dedupe by LSN.
-
-For cross-shard SUBSCRIBE: events from each shard arrive under that shard's own guarantee; cross-shard order isn't strict.
+The settlement journal delivers retained events in cursor order within the
+effective space generation. Resume strictly after a saved position using
+`from_cursor`. If retention has evicted positions, the stream reports the
+missed interval with a lag notice. Ordinary change events are live only.
+See [starting and resuming a subscription](05_subscribe.md#2-starting-resuming-and-closing).
 
 ## 8. What a client actually observes
 
@@ -94,8 +80,8 @@ r = brain.encode("hello world")   # returns on the durable ack
 brain.recall("hello world")       # usually includes the memory
 ```
 
-The memory's vector is in the index before `encode` returns. No wait, no flag,
-nothing lost.
+The memory's text is searchable when `encode` returns. Its vector becomes
+searchable after the embedding obligation completes.
 
 Whether that first recall *returns* it is a ranking outcome, and the measured
 answer is **47 of 57**: the memory's lexical entry may not have group-committed
@@ -106,7 +92,7 @@ write's stages.
 What the second call also does *not* yet see is the memory's **derived** state:
 the entities extracted from it, or the `SimilarTo` and `FollowedBy` edges to
 its neighbours. A recall that depends on those follows the
-write's `StageCompleted` events rather than retrying blindly.
+write's lifecycle events through `Settled` or `Halted`.
 
 ### link then plan — may not see it yet
 
@@ -128,7 +114,7 @@ brain.recall("...")               # excludes the forgotten memory
 
 ## 9. The "wait for my write" pattern
 
-There is no consistency flag to add, because the thing worth waiting for is a named stage, not a generic watermark. Two supported shapes:
+Clients can wait for a write in the encode response or its lifecycle stream.
 
 ```
 # Take the whole derivation timeline in the response.
@@ -137,8 +123,9 @@ r.trace.stages   # per-stage status, latency and artifacts
 
 # Or stay non-blocking and watch it land.
 r = brain.encode(text)                      # wait: ack, the default
-brain.subscribe(filter={"memory_ids": [r.memory_id]})
-#   → StageCompleted(AutoEdge) / (TemporalEdge) / (Extractor)
+brain.subscribe(filter={"spaces": [space_id], "memory_ids": [r.memory_id]},
+                include_history=True)
+# Stop on Settled or Halted with journal.data.write_lsn == r.lsn.
 ```
 
 `wait: derived` is bounded by the shard's trace drain window, so a stalled worker cannot hang the call; a straggler is reported as `Timeout` and still lands in `MEMORY_INSPECT` later.
@@ -229,7 +216,7 @@ For workloads where the client immediately checks its own write:
 
 - Prefer not to check at all: `ENCODE` is idempotent on `request_id` and its response already carries `memory_id`, `lsn` and `kind` (§10).
 - If you do read, treat a first-call miss as a ranking outcome, not a lost write (§8), and either retry or wait for the stages.
-- If the check depends on extraction or edges, subscribe to that write's `StageCompleted` events instead of re-reading.
+- If the check depends on extraction or edges, wait for that write's `Settled` or `Halted` lifecycle event.
 
 For workloads that are mostly reads with rare writes:
 

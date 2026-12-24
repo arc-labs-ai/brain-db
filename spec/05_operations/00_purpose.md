@@ -109,7 +109,7 @@ For each operation, Brain promises:
 - **Durability** — after acknowledgment, the operation survives crashes.
 - **Idempotency** — for state-mutating ops, the same RequestId returns the same result.
 - **The written memory is in the index on ack** — the HNSW insert happens inside the write submission, before the ack. There is no publication lag to wait out and no read flag to set.
-- **What a write derives is eventual, and says so** — the lexical index entry rides a group commit, and the four post-ack derivation stages each publish a `StageCompleted` event. A caller waits for a named stage, never for a generic watermark.
+- **What a write derives is eventual, and says so** — the durable settlement journal reports background progress. A client follows its write by memory ID and write LSN through `Settled` or `Halted`.
 
 ## 6. The semantic boundaries
 

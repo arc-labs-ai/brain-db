@@ -38,13 +38,18 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 
 **Consolidation never fires in a default deployment.** The worker reaches its model through a `Summarizer` seam whose substrate default reports `enabled() == false`; `config/docker.toml` sets `[summarizer] backend = "disabled"`, and a backend at all requires a build with `--features summarizer-llm` or `summarizer-ollama`. A default deployment therefore never produces a `Consolidated` memory. The worker checks the seam once per cycle and returns before clustering.
 
-**Write derivation** — these run after each `ENCODE` and are what `pending_stages` on the encode response refers to. Four of the rows below are `StageKind`s and emit `StageCompleted`: auto-edge (0), temporal-edge (1), extractor (2) and HyPE (3). **Causal-edge is a worker but not a `StageKind`** — it runs downstream of the extractor's commit rather than off the encode directly, and emits no stage event. The post-ack pipeline has eight stations, split by the WAL-fsync barrier.
+**Write derivation.** ENCODE and SUPERSEDE list the background stages they
+queued in `pending_stages`: auto-edge (0), temporal-edge (1), extractor (2)
+and embedding (3). Causal-edge runs downstream of the extractor's commit.
+SUBSCRIBE reports the write's background progress through the settlement
+journal's lifecycle events.
 
 | Worker | Role |
 |---|---|
 | Auto-edge | HNSW k-NN of the new vector → `SimilarTo` edges |
 | Temporal-edge | per-space timeline walk → `FollowedBy` edges, weighted by the gap, within a session |
 | Extractor | the three-tier pipeline (pattern → classifier → LLM) → entities / statements / relations / mention edges |
+| Embedding | batches pending memories and commits their vectors after acknowledgement |
 | HyPE | hypothetical questions generated, embedded locally, inserted into the HyPE HNSW |
 | Causal-edge | extractor-produced causal statements → memory→memory `Caused` edges; no-ops where the predicate whitelist resolves empty |
 

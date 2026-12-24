@@ -1,18 +1,13 @@
-//! Extractor worker — `StageCompleted` publish guarantees.
+//! Extractor worker — settlement guarantees.
 //!
-//! Pins the wait-for-extraction contract: for every memory that
-//! the writer enqueues onto the extractor channel, the worker
-//! publishes exactly one `StageCompleted{Extractor}` envelope on
-//! the per-shard event bus before the cycle ends. The earlier
-//! cycle structure could drop the publish on the
-//! skip-already-extracted branch and on the audit-failure-during-
-//! apply-failure branch; this test file freezes the corrected
-//! behavior.
+//! Every memory the writer enqueues onto the extractor channel is settled
+//! by one worker cycle: its durable pipeline audit row records the outcome
+//! (status, the failing tier's reason, the item counts admitted) and its
+//! queue row leaves the queue.
 
 use redb::ReadableTable;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use brain_core::ExtractorKind;
 use brain_core::{ExtractorId, Memory as CoreMemory, MemoryId, SpaceId};
@@ -22,18 +17,13 @@ use brain_extractors::{
     ExtractorRegistry,
 };
 use brain_metadata::tables::extractor_audit::{
-    pipeline_status, record_extracted, tier_status, ExtractorItemCounts,
+    pipeline_audit_entry, pipeline_status, record_extracted, tier_status, ExtractorItemCounts,
     ExtractorPipelineAuditEntry,
 };
-use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
-use brain_protocol::shared::enums::{
-    EventType, StageAuditStatus, StageKind, StageOutcome, StagePayload,
-};
 use brain_workers::{ExtractorWorker, Worker, WorkerContext};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Fixture.
@@ -56,7 +46,6 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ops: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
@@ -121,12 +110,11 @@ fn build_fixture_with_registry(registry: ExtractorRegistry) -> Fixture {
     let worker = ExtractorWorker::new(rx);
 
     let ctx = WorkerContext {
-        ops: ops.clone(),
+        ops,
         shutdown: Arc::new(AtomicBool::new(false)),
     };
 
     Fixture {
-        ops,
         metadata,
         extractor_tx: tx,
         worker,
@@ -255,49 +243,27 @@ async fn run_cycle(fixture: &Fixture) -> usize {
         .unwrap()
 }
 
-/// Collect every event currently sitting on the bus receiver. Returns
-/// after the first `Empty` to keep the tests bounded.
-fn drain_bus(
-    rx: &mut tokio::sync::broadcast::Receiver<brain_ops::EventEnvelope>,
-) -> Vec<brain_ops::EventEnvelope> {
-    let mut out = Vec::new();
-    loop {
-        match rx.try_recv() {
-            Ok(env) => out.push(env),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-        }
-    }
-    out
-}
-
-fn stage_completed_for(
-    events: &[brain_ops::EventEnvelope],
-    memory_id: MemoryId,
-) -> Vec<&brain_ops::EventEnvelope> {
-    events
-        .iter()
-        .filter(|e| e.event_type == EventType::StageCompleted && e.memory_id == memory_id)
-        .collect()
+/// The durable pipeline audit row the cycle recorded for `memory_id`.
+fn audit_row(metadata: &SharedMetadataDb, memory_id: MemoryId) -> ExtractorPipelineAuditEntry {
+    let rtxn = metadata.read_txn().unwrap();
+    pipeline_audit_entry(&rtxn, memory_id)
+        .unwrap()
+        .expect("a settled memory has a pipeline audit row")
 }
 
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 
-/// A single successful drain publishes exactly one
-/// `StageCompleted{Extractor, Ok}` event with zero counts and
-/// `audit_status = Succeeded`. Regression coverage: the happy path
-/// must always publish.
+/// A clean pipeline run records a `SUCCESS` audit row with zero counts and
+/// no reason: a reason on a succeeded row would be a false alarm.
 #[tokio::test(flavor = "current_thread")]
-async fn drain_success_publishes_one_ok_event() {
+async fn a_clean_run_records_a_succeeded_audit_row_without_a_reason() {
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(EmptySuccessStub {
         id: ExtractorId::from(1),
     }));
     let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(42);
     fixture.enqueue(memory_id, "hello world");
@@ -305,100 +271,53 @@ async fn drain_success_publishes_one_ok_event() {
     let drained = run_cycle(&fixture).await;
     assert_eq!(drained, 1);
 
-    // Yield once so the broadcast receiver sees the publish. The
-    // broadcast channel delivers synchronously but a `tokio::yield_now`
-    // is cheap insurance.
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(
-        stage.len(),
-        1,
-        "expected exactly one StageCompleted for memory; got {}",
-        stage.len(),
+    let row = audit_row(&fixture.metadata, memory_id);
+    assert_eq!(row.status, pipeline_status::SUCCESS);
+    assert_eq!(row.item_counts.entities, 0);
+    assert_eq!(row.item_counts.statements, 0);
+    assert_eq!(row.item_counts.relations, 0);
+    assert!(
+        row.status_reason.is_empty(),
+        "a succeeded extraction must carry no failure reason; got {:?}",
+        row.status_reason,
     );
-    let env = stage[0];
-    assert_eq!(env.stage_kind, Some(StageKind::Extractor));
-    assert_eq!(env.stage_outcome, Some(StageOutcome::Ok));
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Extractor(p) => {
-            assert_eq!(p.entity_count, 0);
-            assert_eq!(p.statement_count, 0);
-            assert_eq!(p.relation_count, 0);
-            assert_eq!(p.audit_status, StageAuditStatus::Succeeded);
-            // The other half of the contract: a clean pass says nothing.
-            // A reason on a `Succeeded` row would be a false alarm an
-            // operator has to chase, so the field's emptiness here is as
-            // load-bearing as its content on a failure.
-            assert!(
-                p.error_message.is_empty(),
-                "a succeeded extraction must carry no failure reason; got {:?}",
-                p.error_message,
-            );
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
+    assert!(!queue_contains(&fixture.metadata, memory_id));
 }
 
-/// A drain whose pipeline run reports `Failure` from every tier
-/// publishes exactly one `StageCompleted{Extractor, Failed}` event
-/// with `audit_status = Failed`. The apply path itself succeeds
-/// (writes a FAILURE audit row); the publish reflects the audit
-/// byte. Regression coverage: failure outcomes still publish once.
+/// A run whose every tier fails records a `FAILURE` audit row that carries
+/// the failing tier's own reason: zero counts and a failed byte describe
+/// every way extraction can break, and only the reason says which one did.
 #[tokio::test(flavor = "current_thread")]
-async fn drain_pipeline_failure_publishes_one_failed_event() {
+async fn failing_tiers_record_a_failed_audit_row_with_the_tier_reason() {
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(PipelineFailureStub {
         id: ExtractorId::from(2),
     }));
     let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(43);
     fixture.enqueue(memory_id, "broken pipeline");
 
     let drained = run_cycle(&fixture).await;
     assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
 
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(
-        stage.len(),
-        1,
-        "expected exactly one StageCompleted for memory; got {}",
-        stage.len(),
+    let row = audit_row(&fixture.metadata, memory_id);
+    assert_eq!(row.status, pipeline_status::FAILURE);
+    assert_eq!(row.item_counts.entities, 0);
+    assert_eq!(row.item_counts.statements, 0);
+    assert_eq!(row.item_counts.relations, 0);
+    assert!(
+        row.status_reason.contains("forced failure"),
+        "the failing tier's reason must reach the audit row; got {:?}",
+        row.status_reason,
     );
-    let env = stage[0];
-    assert_eq!(env.stage_outcome, Some(StageOutcome::Failed));
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Extractor(p) => {
-            assert_eq!(p.audit_status, StageAuditStatus::Failed);
-            assert_eq!(p.entity_count, 0);
-            assert_eq!(p.statement_count, 0);
-            assert_eq!(p.relation_count, 0);
-            // The tier's own words, carried the whole way out: the stub
-            // fails with "forced failure", `decide_status` folds that into
-            // the audit reason, and the published payload must repeat it.
-            // Three zero counts and a `Failed` byte describe every way
-            // extraction can break; this is the only field that says which
-            // one happened.
-            assert!(
-                p.error_message.contains("forced failure"),
-                "the failing tier's reason must reach the published payload; got {:?}",
-                p.error_message,
-            );
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
 }
 
 /// End-to-end: admission takes entities only from cited classifier
 /// detections of declared types. A pattern extractor declared in the schema
 /// language, persisted as an extractor definition, materialised from that
 /// row and driven through a full worker cycle, matches spans but mints no
-/// entity, and its stage still completes successfully exactly once.
+/// entity, and the memory still settles successfully.
 #[tokio::test(flavor = "current_thread")]
 async fn pattern_extractor_mentions_mint_no_entities() {
     let schema = brain_protocol::schema::parse_schema(
@@ -435,7 +354,6 @@ async fn pattern_extractor_mentions_mint_no_entities() {
     registry.register(Arc::new(pattern));
 
     let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(99);
     fixture.enqueue(
@@ -445,22 +363,14 @@ async fn pattern_extractor_mentions_mint_no_entities() {
 
     let drained = run_cycle(&fixture).await;
     assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
 
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(stage.len(), 1, "expected one StageCompleted");
-    match stage[0].stage_payload.as_ref().expect("payload") {
-        StagePayload::Extractor(p) => {
-            assert_eq!(
-                p.entity_count, 0,
-                "a pattern extractor is not a classifier source; audit_status={:?}",
-                p.audit_status,
-            );
-            assert_eq!(p.audit_status, StageAuditStatus::Succeeded);
-        }
-        other => panic!("unexpected payload: {other:?}"),
-    }
+    let row = audit_row(&fixture.metadata, memory_id);
+    assert_eq!(
+        row.item_counts.entities, 0,
+        "a pattern extractor is not a classifier source; status={}",
+        row.status,
+    );
+    assert_eq!(row.status, pipeline_status::SUCCESS);
 }
 
 /// Gated shard-faithful reproduction: build the registry with ALL
@@ -525,7 +435,6 @@ async fn shard_registry_with_real_classifier_persists_entities() {
 
     // Rebuild the fixture with this registry (fresh seeded DB).
     let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
     let memory_id = make_memory_id(123);
     fixture.enqueue(
         memory_id,
@@ -534,115 +443,13 @@ async fn shard_registry_with_real_classifier_persists_entities() {
 
     let drained = run_cycle(&fixture).await;
     assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
 
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(stage.len(), 1);
-    match stage[0].stage_payload.as_ref().expect("payload") {
-        StagePayload::Extractor(p) => {
-            assert!(
-                p.entity_count > 0,
-                "shard-faithful registry yielded entity_count=0 (audit_status={:?})",
-                p.audit_status,
-            );
-        }
-        other => panic!("unexpected payload: {other:?}"),
-    }
-}
-
-/// A drain whose memory already has an audit row publishes exactly
-/// one `StageCompleted{Extractor, Empty}` event with
-/// `audit_status = Skipped`. **This is the behavior change** — the
-/// pre-fix cycle silently `continue`d on this branch and dropped
-/// the publish, stranding wait-for-extraction subscribers.
-#[tokio::test(flavor = "current_thread")]
-async fn drain_already_extracted_publishes_one_empty_event() {
-    let registry = ExtractorRegistry::new();
-    let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
-
-    let memory_id = make_memory_id(44);
-
-    // Pre-seed the audit table so the gate probe finds the row and
-    // the cycle takes the AlreadyExtracted branch.
-    {
-        let wtxn = fixture.metadata.write_txn().unwrap();
-        let entry = ExtractorPipelineAuditEntry::new(
-            memory_id,
-            now_unix_nanos(),
-            pipeline_status::SUCCESS,
-            String::new(),
-            tier_status::ABSENT,
-            tier_status::ABSENT,
-            tier_status::ABSENT,
-            ExtractorItemCounts::zero(),
-            0,
-        );
-        record_extracted(&wtxn, &entry).unwrap();
-        wtxn.commit().unwrap();
-    }
-
-    fixture.enqueue(memory_id, "already extracted memory");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(
-        stage.len(),
-        1,
-        "expected exactly one StageCompleted for already-extracted memory; got {} (pre-fix behavior was zero — wait-for-extraction would hang)",
-        stage.len(),
+    let row = audit_row(&fixture.metadata, memory_id);
+    assert!(
+        row.item_counts.entities > 0,
+        "shard-faithful registry yielded zero entities (status={})",
+        row.status,
     );
-    let env = stage[0];
-    assert_eq!(env.stage_outcome, Some(StageOutcome::Empty));
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Extractor(p) => {
-            assert_eq!(p.audit_status, StageAuditStatus::Skipped);
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
-    // The `_uuid` is unused but suppresses dead-code warnings if the
-    // test helper above ever stops needing it.
-    let _ = Uuid::nil();
-}
-
-/// The `StageCompleted{Extractor}` envelope carries the memory's REAL
-/// owning `space_id` — not `SpaceId::default()` — so an space-scoped
-/// SUBSCRIBE filter (`filter.spaces: [space]`) actually matches the
-/// event. Regression coverage for the bug where every publish site
-/// stamped the nil space, silently dropping the event for every
-/// real (non-default-space) subscriber.
-#[tokio::test(flavor = "current_thread")]
-async fn drain_success_publishes_real_owning_space_id() {
-    let mut registry = ExtractorRegistry::new();
-    registry.register(Arc::new(EmptySuccessStub {
-        id: ExtractorId::from(1),
-    }));
-    let fixture = build_fixture_with_registry(registry);
-    let mut rx = fixture.ops.events.receiver();
-
-    let owner = SpaceId::new();
-    let memory_id = make_memory_id(300);
-    seed_memory_row(&fixture.metadata, memory_id, owner);
-    fixture.enqueue(memory_id, "hello world, owned memory");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let stage = stage_completed_for(&events, memory_id);
-    assert_eq!(stage.len(), 1);
-    assert_eq!(
-        stage[0].space_id, owner,
-        "StageCompleted{{Extractor}} must carry the memory's real owning \
-         space_id, not SpaceId::default()",
-    );
-    assert_ne!(stage[0].space_id, SpaceId::default());
 }
 
 /// Read the durable extraction-queue depth.

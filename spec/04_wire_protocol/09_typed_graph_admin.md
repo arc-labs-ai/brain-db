@@ -262,7 +262,8 @@ pub struct ExtractorListItem {
 }
 ```
 
-The listing is registry metadata, not run statistics: there are no lifetime counters or last-run timestamps on it. Per-run outcomes are reported where they happen — on the `StageCompleted` event and in the extraction audit rows — rather than accumulated into a row that a listing would have to keep hot.
+The listing carries registry metadata. Per-run outcomes are available in the
+settlement journal's lifecycle events and in extraction audit rows.
 
 Cross-ref: [`../11_extractors/00_purpose.md`](../11_extractors/00_purpose.md) defines the tier model.
 
@@ -322,10 +323,12 @@ Cross-references:
 | `RELATION_SUPERSEDED` | `RELATION_SUPERSEDE` (0x0152) | Relation |
 | `RELATION_TOMBSTONED` | `RELATION_TOMBSTONE` (0x0153) | Relation |
 | `SCHEMA_UPDATED` | `SCHEMA_UPLOAD` (0x0120) / `SCHEMA_REPLACE` (0x0127) / `SCHEMA_DROP` (0x0125) | Schema |
-| `STAGE_COMPLETED` | each async write-derivation worker | Write pipeline |
 | `EDGE_ADDED` / `EDGE_REMOVED` / `EDGE_SUPERSEDED` | `LINK` / `UNLINK` and the relation ops | Edges |
 
-Extraction does **not** emit its own event pair. It reports through `STAGE_COMPLETED` with `stage_kind = Extractor`, carrying entity/statement/relation counts, a `StageAuditStatus`, and a `StageOutcome` that separates *ran and found nothing* (`Empty`) from *could not run* (`Failed`) — a distinction a completed/failed event pair could not express, since both of those cases produce zero counts.
+Extraction reports its verdict in the `extracted` field of lifecycle `Completed` for the
+`Extraction` obligation. A zero yield is a completed verdict. Extraction
+failures carry a cause in lifecycle `Failed{stage, cause}` and in `Halted`
+when it names that failure. Extraction audit rows also record per-run outcomes.
 
 Substrate event types (`ENCODED`, `FORGOTTEN`, `LINKED`, etc.) remain as defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) and are not duplicated here.
 
@@ -336,22 +339,22 @@ Every event rides as a `SUBSCRIBE_EVENT` frame (opcode `0x00B0`) with body shape
 ```rust
 pub struct SubscriptionEvent {
     pub event_type: EventType,
-    pub memory_id: WireMemoryId,        // 0 when not memory-scoped
+    pub memory_id: Option<WireMemoryId>, // omitted when no memory is known
     pub session_id: u64,                // 0 = the default session
     pub text: String,                   // human-readable summary; may be empty
     pub kind: MemoryKindWire,           // for cognitive events; ignored for typed-graph
     pub salience: f32,                  // for cognitive events; 0.0 for typed-graph
     pub timestamp_unix_nanos: u64,      // server clock at emission
-    pub lsn: u64,                       // monotonic per-shard LSN; subscriber resumes by LSN
+    pub lsn: u64,                       // ordinary event WAL position
     pub graph_payload: Option<GraphEventPayload>,  // see below
     pub edge_payload: Option<EdgeEventPayload>,    // EdgeAdded / EdgeRemoved / EdgeSuperseded
-    pub stage_kind: Option<StageKind>,             // StageCompleted only
-    pub stage_outcome: Option<StageOutcome>,       // StageCompleted only
-    pub stage_payload: Option<StagePayload>,       // StageCompleted only
+    pub journal: Option<SubscriptionJournalEvent>, // lifecycle and other journal events
 }
 ```
 
-One envelope carries every event family through **five** optional sidecar fields — `graph_payload`, `edge_payload`, and the three `stage_*` fields — each populated per family and omitted otherwise. For cognitive events all five are `None` and the standard fields carry the data. The envelope and the full `EventType` discriminant table are defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §43.
+The `graph_payload`, `edge_payload` and `journal` fields carry family-specific
+data. Ordinary cognitive events carry their data in the standard fields.
+See the [event envelope and discriminants](./05_frame_layouts.md#43-subscribe_event-0xb0).
 
 ### `GraphEventPayload` union
 
@@ -373,7 +376,8 @@ pub enum GraphEventPayload {
 }
 ```
 
-Each variant is a CBOR map. The union is named for the layer it describes — the typed graph — and carries no extraction variants; extraction reports through `StageCompleted` (see the event type table above).
+Each variant is a CBOR map. Extraction progress is carried in the
+[`journal` field](./05_frame_layouts.md#432-write-progress).
 
 #### Entity events
 
@@ -479,23 +483,12 @@ Events are emitted **after** the originating opcode's redb commit has succeeded.
 3. Event broadcast to the per-shard subscription registry.
 4. ACK to the originating opcode's response stream.
 
-If a subscriber is slow or backpressured, the event is buffered up to `max_inflight` (per the subscriber's `SUBSCRIBE_REQ.max_inflight`). Exceeding the buffer triggers per-subscriber back-pressure handling — not a substrate-wide stall.
+#### Delivery and resume
 
-#### Ordering within a shard
-
-Subscribers see one LSN stream per shard, substrate and typed-graph events interleaved. The stream has two phases and they carry different guarantees.
-
-**Replay** — everything from the requested `from_lsn` up to the WAL tail — is strictly ordered. The segment is walked record by record, so the client sees those events in the order the WAL holds them.
-
-**The live tail is ordered with detection.** The shard WAL stamps an LSN on every record, including row writes that publish no event, so the LSNs a subscriber sees are sparse: on receiving LSN 11, a client cannot tell whether 10 is a notification still in flight or a row write that will never arrive. Nothing on the source side can decide when such a gap closes, so the stream neither buffers nor reorders. An event arriving below the highest LSN already delivered terminates the subscription with `ERROR(Overloaded)` and the client resubscribes from a known LSN — the same contract a subscriber gets when it lags past the broadcast buffer. The client is told, never silently reordered.
-
-**Events carrying `lsn == 0` are bus-only.** They have no WAL record, cannot be replayed, are exempt from the ordering check, and never move the subscription's resume point.
-
-Cross-shard ordering is **not** guaranteed. Subscribers that need a cross-shard total order use the connection layer's fan-in semantics; the per-shard LSN is the local order signal.
-
-#### Idempotency on resume
-
-Subscribers resume by replaying from `from_lsn` (carried in `SUBSCRIBE_REQ`). Brain's LSN allocator (per shard, monotonic) guarantees that re-delivery matches the original byte stream — same `SubscriptionEvent` body, same `lsn`. Clients should dedupe locally if they reprocess on resume.
+Typed-graph change events are live only. The settlement journal delivers
+lifecycle events in cursor order within a space generation. Resume retained
+journal entries with `from_cursor`. See
+[SUBSCRIBE delivery and retention](../05_operations/05_subscribe.md#2-starting-resuming-and-closing).
 
 #### No "intermediate state" events
 
@@ -529,9 +522,11 @@ Events are forward-only from their introduction; there is **no retroactive emiss
 
 ### Memory layer ↔ typed graph event correlation
 
-When an extractor processes a freshly encoded memory it emits `STAGE_COMPLETED` with `stage_kind = Extractor`, whose `memory_id` correlates back to the `ENCODED` event for the same memory. Subscribers that want the chain "memory encoded → extractor ran → entities created" subscribe to both event families and join on `memory_id`. A subscription scoped with `filter.memory_ids = [that id]` narrows the stream to exactly one write's derivation.
-
-Brain's `lsn` is shared across substrate and typed-graph events on the same shard, so the chain is replayable in causal order.
+Scope SUBSCRIBE to the effective space and `filter.memory_ids = [that id]`.
+To follow a specific write, match the lifecycle `write_lsn` to the write
+response's `lsn`. Read the extraction verdict from the `extracted` field of
+`Completed` for the `Extraction` obligation. Resume retained progress with
+`from_cursor`, and stop waiting for the write at `Settled` or `Halted`.
 
 ### Event envelope shape
 

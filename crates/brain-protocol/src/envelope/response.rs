@@ -1228,9 +1228,6 @@ mod tests {
             lsn: 1234,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             journal: None,
         }));
     }
@@ -1519,9 +1516,6 @@ mod tests {
                 lsn: 0,
                 graph_payload: None,
                 edge_payload: None,
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
                 journal: None,
             })
             .is_final(),

@@ -156,7 +156,11 @@ struct PendingView {
 
 A **fused** RECALL is a weaker guarantee: the lexical entry waits on tantivy's group commit, and its arrival shifts RRF fusion. See [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §3.
 
-The encode response carries an `lsn` for **chaining a subscription** (`encode → subscribe --from-lsn lsn+1`), not for gating a read. What a client may need to wait for is the write's *derived* state, observed through `StageCompleted` events or `ENCODE(wait: derived)`. See [`../05_operations/07_consistency.md`](../05_operations/07_consistency.md) §3.
+To wait for a write's derived state, use `ENCODE(wait: derived)` or match
+the encode response's `lsn` to lifecycle `write_lsn` on a subscription
+scoped to the memory ID and space. The lifecycle wait ends at `Settled`
+or `Halted`. Resume with the journal's `from_cursor`. See
+[the consistency model](../05_operations/07_consistency.md#3-what-remains-eventual-and-for-how-long).
 
 ## 12. The single-shard execution model
 

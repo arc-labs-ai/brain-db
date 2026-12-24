@@ -32,7 +32,7 @@ use crate::handlers::HypeCleanup;
 use crate::index::text_indexer::LexicalUpdates;
 use crate::metrics::{QueryMetrics, RetrieverMetrics};
 use crate::state::access_buffer::AccessBuffer;
-use crate::subscribe::{EventBus, EventEnvelope, SubscriptionRegistry};
+use crate::subscribe::{EventBus, SubscriptionRegistry};
 use crate::txn::TxnStore;
 
 /// Default bounded poll window for the one-shot SUBSCRIBE dispatcher
@@ -780,21 +780,6 @@ impl OpsContext {
         self.retriever_metrics = retriever_metrics;
         self.query_metrics = query_metrics;
         self
-    }
-
-    /// Publish a `StageCompleted` event on the shard's bus.
-    ///
-    /// The event owns no log record: the commit record that settled the
-    /// stage is its durable position, and subscribe replay derives the
-    /// same event from that record. `env.lsn` is that commit record's LSN
-    /// when the caller knows it, else 0 (no position). The envelope must
-    /// carry its stage kind, outcome and payload.
-    pub fn publish_stage_event(&self, env: EventEnvelope) {
-        debug_assert!(
-            env.stage_kind.is_some() && env.stage_outcome.is_some(),
-            "a stage event names its stage and outcome"
-        );
-        self.events.publish_prestamped(env);
     }
 }
 

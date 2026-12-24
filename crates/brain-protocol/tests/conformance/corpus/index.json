@@ -777,13 +777,7 @@
     "name": "resp_subscribe_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 193
-  },
-  {
-    "name": "resp_subscribe_event_stage",
-    "opcode": "0x00B0",
-    "kind": "response",
-    "payload_len": 346
+    "payload_len": 151
   },
   {
     "name": "resp_pong",
@@ -1503,37 +1497,37 @@
     "name": "resp_memory_lifecycle_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 305
+    "payload_len": 263
   },
   {
     "name": "resp_memory_lagged_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 251
+    "payload_len": 209
   },
   {
     "name": "resp_memory_forgotten_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 280
+    "payload_len": 238
   },
   {
     "name": "resp_memory_superseded_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 305
+    "payload_len": 263
   },
   {
     "name": "resp_memory_restored_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 274
+    "payload_len": 232
   },
   {
     "name": "resp_memory_halted_event",
     "opcode": "0x00B0",
     "kind": "response",
-    "payload_len": 338
+    "payload_len": 296
   },
   {
     "name": "resp_error_lifecycle_already_superseded",
