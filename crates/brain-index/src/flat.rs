@@ -217,16 +217,16 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
 pub struct UnitDirection([f32; VECTOR_DIM]);
 
 impl UnitDirection {
+    /// The direction of `vector`, or `None` when it has none: a zero vector
+    /// or one with a non-finite lane. The squared norm is summed in f64,
+    /// where every finite f32 lane squares without overflowing or
+    /// underflowing to zero, so any finite non-zero vector has a direction.
     pub fn new(vector: &[f32; VECTOR_DIM]) -> Option<Self> {
-        let squared_norm: f32 = vector.iter().map(|lane| lane * lane).sum();
-        if !usable_norm(squared_norm) {
+        let squared_norm: f64 = vector.iter().map(|&lane| f64::from(lane).powi(2)).sum();
+        if !(squared_norm.is_finite() && squared_norm > 0.0) {
             return None;
         }
-        let magnitude = vector
-            .iter()
-            .map(|&lane| f64::from(lane).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        let magnitude = squared_norm.sqrt();
         Some(Self(
             vector.map(|lane| (f64::from(lane) / magnitude) as f32),
         ))
