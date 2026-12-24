@@ -56,9 +56,7 @@ use super::flow::{ProcessingBacklog, ProcessingFlow};
 use super::history_expiry::HistoryExpiry;
 use super::memory_vectors::{MemoryVectorsWrite, PendingMemoryVectors};
 use super::now_unix_nanos;
-use super::registry::{
-    HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
-};
+use super::registry::{HintObservation, PublishedRead, SlotKey, SlotRead, SpaceWorkHints};
 use super::schema::{PendingSchema, SchemaWrite};
 use super::session::{
     PendingSessionCreate, PendingSessionForget, SessionCreateWrite, SessionForgetBatch,
@@ -360,14 +358,13 @@ impl SlotJob for StatementVisibilityAck {
     }
 }
 
-impl LaneWork for SlotWrite {
-    /// The write never stages; a transaction stays open and retryable.
-    fn refuse(self, refusal: OpError) {
+impl SlotWrite {
+    /// Answer the caller with `refusal`. The write never stages; a
+    /// transaction stays open and retryable.
+    pub fn refuse(self, refusal: OpError) {
         self.refused(refusal).send();
     }
-}
 
-impl SlotWrite {
     /// What decides whether this write may share a lane turn; `None` for a
     /// write that runs alone.
     pub fn turn_facts(&self) -> Option<TurnFacts> {

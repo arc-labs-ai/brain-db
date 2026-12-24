@@ -12,13 +12,14 @@
 //! the line full. Every refusal a caller receives is counted under the
 //! refused job's class. Jobs start in admission order within each class on
 //! the lane's driver. A background job the driver reaches yields to the
-//! foreground jobs admitted behind it that [may
-//! precede](LaneWork::precedes_waiting_background) it, for a share of the
+//! foreground jobs admitted behind it whose [order](LaneWork::foreground_order)
+//! is [`ForegroundOrder::AheadOfWaitingBackground`], for a share of the
 //! lane derived from both classes' measured service times (see
 //! `SeatCounts::background_turns`); it then starts before any later job,
 //! so background work always progresses and a client write waits behind at
-//! most one background job. A foreground job that may not precede it runs
-//! behind it, as do jobs admitted before it. Consecutive jobs
+//! most one background job. A foreground job in
+//! [`ForegroundOrder::AdmissionOrder`] runs behind it, as do jobs admitted
+//! before it. Consecutive jobs
 //! that [join](LaneWork::joins) run as one group: the driver hands the
 //! group's head every job that joins it, in admission order, so the group
 //! shares one WAL append and one sync. A job whose deadline
@@ -75,6 +76,40 @@ impl JobClass {
     }
 }
 
+/// Where a foreground job starts relative to a background job admitted
+/// before it that the driver holds aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundOrder {
+    /// Starts ahead of the waiting background job while that job has turns
+    /// left, so the job waits behind at most one background job.
+    AheadOfWaitingBackground,
+    /// Starts behind every job admitted before it.
+    AdmissionOrder,
+}
+
+/// How the driver orders an admitted job: its seat's class and, for a
+/// foreground job, its [`ForegroundOrder`]. Fixed at admission, so a
+/// background job never carries a foreground order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Priority {
+    Foreground(ForegroundOrder),
+    Background,
+}
+
+impl Priority {
+    fn class(self) -> JobClass {
+        match self {
+            Self::Foreground(_) => JobClass::Foreground,
+            Self::Background => JobClass::Background,
+        }
+    }
+
+    /// Whether the job may start while a background job waits aside.
+    fn passes_waiting_background(self) -> bool {
+        self == Self::Foreground(ForegroundOrder::AheadOfWaitingBackground)
+    }
+}
+
 /// A refused admission: why, and how long the caller should wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backpressure {
@@ -128,12 +163,10 @@ pub trait LaneWork: Send + 'static {
         let _ = next;
     }
 
-    /// Whether this foreground job may start ahead of a background job
-    /// admitted before it. A job that must run behind every job the lane
-    /// already holds keeps the default, which keeps its admission place.
-    fn precedes_waiting_background(&self) -> bool {
-        false
-    }
+    /// Where this job starts, when admitted on a foreground seat, relative
+    /// to a background job admitted before it. A job admitted on the
+    /// background seat is not asked.
+    fn foreground_order(&self) -> ForegroundOrder;
 }
 
 /// Whether the submitter must start the lane's driver.
@@ -206,7 +239,7 @@ impl JobTurn {
 
 struct LaneJob<J> {
     work: J,
-    class: JobClass,
+    priority: Priority,
     admitted_at: Instant,
     deadline: Instant,
     turn: Arc<JobTurn>,
@@ -214,6 +247,10 @@ struct LaneJob<J> {
 }
 
 impl<J> LaneJob<J> {
+    fn class(&self) -> JobClass {
+        self.priority.class()
+    }
+
     /// Whether the job may still start: neither started nor answered.
     fn turn_open(&self) -> bool {
         self.turn.0.load(Ordering::Acquire) == JobTurn::WAITING
@@ -376,15 +413,6 @@ impl SeatCounts {
 pub enum JobSeat {
     Foreground(Option<WriteReservation>),
     Background(BackgroundSeat),
-}
-
-impl JobSeat {
-    fn class(&self) -> JobClass {
-        match self {
-            Self::Foreground(_) => JobClass::Foreground,
-            Self::Background(_) => JobClass::Background,
-        }
-    }
 }
 
 /// A lane's background seat, held by one caller until its job is admitted.
@@ -668,7 +696,11 @@ impl<J: LaneWork> WriteLane<J> {
         seat: JobSeat,
         deadline: Instant,
     ) -> Result<(LaneAdmission, QueuedJob), Backpressure> {
-        let class = seat.class();
+        let priority = match &seat {
+            JobSeat::Foreground(_) => Priority::Foreground(work.foreground_order()),
+            JobSeat::Background(_) => Priority::Background,
+        };
+        let class = priority.class();
         let reservation = match seat {
             JobSeat::Foreground(reservation) => {
                 self.counts.foreground.fetch_add(1, Ordering::AcqRel);
@@ -690,7 +722,7 @@ impl<J: LaneWork> WriteLane<J> {
         let turn = Arc::new(JobTurn::waiting());
         let job = LaneJob {
             work,
-            class,
+            priority,
             admitted_at: Instant::now(),
             deadline,
             turn: Arc::clone(&turn),
@@ -751,14 +783,15 @@ impl<J: LaneWork> WriteLane<J> {
     /// Start admitted jobs through `runner` until the lane is empty and the
     /// runner has settled every group. Jobs start in admission order, except
     /// that a background job the driver reaches waits aside while up to
-    /// `SeatCounts::background_turns` groups of later foreground jobs that
-    /// [may precede it](LaneWork::precedes_waiting_background) start; it
-    /// starts as soon as its turns are spent, the lane holds no other job,
-    /// or a later job may not precede it. Each started job takes into its
-    /// group every job queued right behind it that [joins](LaneWork::joins)
-    /// it; the group's seats and reservations are freed once the runner has
-    /// answered every job in it. Before it starts a group, and whenever the
-    /// lane is empty, the driver settles whatever the runner can settle.
+    /// `SeatCounts::background_turns` groups of later foreground jobs in
+    /// [`ForegroundOrder::AheadOfWaitingBackground`] start; it starts as
+    /// soon as its turns are spent, the lane holds no other job, or the next
+    /// job is in [`ForegroundOrder::AdmissionOrder`]. Each started job
+    /// takes into its group every job queued right behind it that
+    /// [joins](LaneWork::joins) it; the group's seats and reservations are
+    /// freed once the runner has answered every job in it. Before it starts
+    /// a group, and whenever the lane is empty, the driver settles whatever
+    /// the runner can settle.
     /// Exactly one driver runs per lane: start it only on
     /// [`LaneAdmission::StartDriver`].
     pub async fn drive_with<R: LaneRunner<J>>(&self, mut runner: R) {
@@ -813,12 +846,12 @@ impl<J: LaneWork> WriteLane<J> {
                     },
                 },
             };
-            let job = match (reached, job.class, waiting.take()) {
+            let job = match (reached, job.priority, waiting.take()) {
                 (true, _, aside) => {
                     waiting = aside;
                     job
                 }
-                (false, JobClass::Background, None) => {
+                (false, Priority::Background, None) => {
                     let turns = self.counts.background_turns();
                     if turns > 0 {
                         waiting = Some(WaitingBackground { job, turns });
@@ -826,24 +859,25 @@ impl<J: LaneWork> WriteLane<J> {
                     }
                     job
                 }
-                (false, JobClass::Foreground, Some(aside))
-                    if aside.job.turn_open() && job.work.precedes_waiting_background() =>
+                (false, priority, Some(aside))
+                    if aside.job.turn_open() && priority.passes_waiting_background() =>
                 {
                     waiting = Some(aside);
                     job
                 }
                 (false, _, Some(aside)) => {
-                    // The job behind may not precede the waiting background
-                    // job, or that job was already answered: it starts first.
+                    // The job behind keeps its admission place, or the
+                    // waiting background job was already answered: that job
+                    // starts first.
                     next = Some(job);
                     aside.into_job()
                 }
                 (false, _, None) => job,
             };
             let started = Instant::now();
+            let class = job.class();
             let Some(LaneJob {
                 mut work,
-                class,
                 admitted_at,
                 reservation,
                 ..
@@ -862,15 +896,16 @@ impl<J: LaneWork> WriteLane<J> {
                 let Ok(queued) = self.rx.try_recv() else {
                     break;
                 };
-                let passes = waiting.is_none() || queued.work.precedes_waiting_background();
+                let passes = waiting.is_none() || queued.priority.passes_waiting_background();
                 if !passes || !work.joins(&queued.work) {
                     next = Some(queued);
                     break;
                 }
                 if let Some(joined) = self.start(queued, started) {
+                    let class = joined.class();
                     work.join(joined.work);
                     seats.push(Seat {
-                        class: joined.class,
+                        class,
                         admitted_at: joined.admitted_at,
                         _reservation: joined.reservation,
                     });
@@ -893,18 +928,18 @@ impl<J: LaneWork> WriteLane<J> {
     /// [`BackpressureCause::QueueDeadline`] instead, and one its caller
     /// already expired is dropped; either frees its seat and `None` returns.
     fn start(&self, job: LaneJob<J>, now: Instant) -> Option<LaneJob<J>> {
+        let class = job.class();
         if now > job.deadline {
             if job.turn.expire() {
-                let refusal =
-                    self.refusal(job.class, BackpressureCause::QueueDeadline, self.queued());
+                let refusal = self.refusal(class, BackpressureCause::QueueDeadline, self.queued());
                 job.work.refuse(refusal.into());
             }
-            self.release(job.class);
+            self.release(class);
             return None;
         }
         if !job.turn.start() {
             // Its caller was already answered QueueDeadline.
-            self.release(job.class);
+            self.release(class);
             return None;
         }
         Some(job)
@@ -978,14 +1013,14 @@ mod tests {
     use super::*;
 
     /// A job that joins the group ahead of it when both are `groupable`; a
-    /// group runs as its head, carrying every joined job behind it. A
-    /// foreground job `precedes` a waiting background job when it may start
-    /// ahead of it.
+    /// group runs as its head, carrying every joined job behind it. `order`
+    /// places it, admitted on a foreground seat, against a waiting
+    /// background job.
     struct FakeJob {
         id: u32,
         reply: flume::Sender<Result<u32, OpError>>,
         groupable: bool,
-        precedes: bool,
+        order: ForegroundOrder,
         joined: Vec<FakeJob>,
     }
 
@@ -1002,8 +1037,8 @@ mod tests {
             self.joined.push(next);
         }
 
-        fn precedes_waiting_background(&self) -> bool {
-            self.precedes
+        fn foreground_order(&self) -> ForegroundOrder {
+            self.order
         }
     }
 
@@ -1048,7 +1083,7 @@ mod tests {
                 id,
                 reply,
                 groupable: false,
-                precedes: true,
+                order: ForegroundOrder::AheadOfWaitingBackground,
                 joined: Vec::new(),
             },
             observer,
@@ -1803,7 +1838,7 @@ mod tests {
         let _background = submit(&lane, 5, JobClass::Background);
         let (barrier, _barrier_observer) = job(6);
         let barrier = FakeJob {
-            precedes: false,
+            order: ForegroundOrder::AdmissionOrder,
             ..barrier
         };
         let _admission = lane
@@ -1813,13 +1848,13 @@ mod tests {
         assert_eq!(
             drain(&lane),
             vec![5, 6, 7],
-            "a write that may not precede the background job runs behind it"
+            "a write in admission order runs behind the background job"
         );
         assert!(lane.is_idle());
     }
 
-    /// One arrival step: foreground jobs as (may precede, groupable), and
-    /// whether a background job arrives.
+    /// One arrival step: foreground jobs as (starts ahead of a waiting
+    /// background job, groupable), and whether a background job arrives.
     type Arrivals = (Vec<(bool, bool)>, bool);
 
     /// A group as the driver started it, with the turns a background job
@@ -1829,12 +1864,17 @@ mod tests {
         turns: usize,
     }
 
-    /// A job as admitted: its class, whether it may precede a waiting
-    /// background job, and how many groups had started before it.
+    /// A job as admitted: its priority and how many groups had started
+    /// before it.
     struct Admitted {
-        class: JobClass,
-        precedes: bool,
+        priority: Priority,
         after_groups: usize,
+    }
+
+    impl Admitted {
+        fn class(&self) -> JobClass {
+            self.priority.class()
+        }
     }
 
     /// Drives a lane through scripted arrivals: each started group is
@@ -1849,18 +1889,25 @@ mod tests {
     }
 
     impl Script<'_> {
-        fn admit(&mut self, seat: JobSeat, precedes: bool, groupable: bool) {
-            let class = seat.class();
+        fn admit(&mut self, seat: JobSeat, ahead: bool, groupable: bool) {
             let id = u32::try_from(self.admitted.len()).unwrap();
             let (work, _observer) = job(id);
+            let order = if ahead {
+                ForegroundOrder::AheadOfWaitingBackground
+            } else {
+                ForegroundOrder::AdmissionOrder
+            };
+            let priority = match seat {
+                JobSeat::Foreground(_) => Priority::Foreground(order),
+                JobSeat::Background(_) => Priority::Background,
+            };
             let work = FakeJob {
-                precedes,
+                order,
                 groupable,
                 ..work
             };
             self.admitted.push(Admitted {
-                class,
-                precedes,
+                priority,
                 after_groups: self.started.len(),
             });
             let _admission = self.lane.try_submit(work, seat, later()).unwrap();
@@ -1868,8 +1915,8 @@ mod tests {
 
         fn arrive(&mut self) {
             if let Some((foreground, background)) = self.steps.next() {
-                for (precedes, groupable) in foreground {
-                    self.admit(JobSeat::Foreground(None), precedes, groupable);
+                for (ahead, groupable) in foreground {
+                    self.admit(JobSeat::Foreground(None), ahead, groupable);
                 }
                 self.pending_background += usize::from(background);
             }
@@ -1877,7 +1924,7 @@ mod tests {
                 match self.lane.request_background_seat() {
                     Ok(SeatRequest::Seated(seat)) => {
                         self.pending_background -= 1;
-                        self.admit(JobSeat::Background(seat), false, false);
+                        self.admit(JobSeat::Background(seat), true, false);
                     }
                     Ok(SeatRequest::Queued(_)) => {}
                     Err(refusal) => panic!("an empty seat line refused: {refusal:?}"),
@@ -1974,13 +2021,13 @@ mod tests {
                 group_of.iter().all(|&group| group != usize::MAX),
                 "every admitted job runs"
             );
-            let head_class = |group: usize| admitted[started[group].ids[0] as usize].class;
+            let head_class = |group: usize| admitted[started[group].ids[0] as usize].class();
 
             for class in JobClass::ALL {
                 let order: Vec<u32> = started
                     .iter()
                     .flat_map(|start| start.ids.iter().copied())
-                    .filter(|&id| admitted[id as usize].class == class)
+                    .filter(|&id| admitted[id as usize].class() == class)
                     .collect();
                 proptest::prop_assert!(
                     order.windows(2).all(|pair| pair[0] < pair[1]),
@@ -1990,7 +2037,7 @@ mod tests {
 
             for (id, job) in admitted.iter().enumerate() {
                 let ran = group_of[id];
-                match job.class {
+                match job.class() {
                     JobClass::Foreground => {
                         let ahead = (job.after_groups..ran)
                             .filter(|&group| head_class(group) == JobClass::Background)
@@ -2009,10 +2056,9 @@ mod tests {
                         for &group in &passers {
                             proptest::prop_assert!(
                                 started[group].ids.iter().all(|&later| {
-                                    let later = &admitted[later as usize];
-                                    later.class == JobClass::Foreground && later.precedes
+                                    admitted[later as usize].priority.passes_waiting_background()
                                 }),
-                                "only foreground jobs that may precede it start ahead"
+                                "only foreground jobs ordered ahead of a waiting background job start ahead"
                             );
                         }
                         if let Some(&first) = passers.first() {

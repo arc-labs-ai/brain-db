@@ -509,7 +509,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::super::metrics::RegistryMetrics;
-    use super::super::write_lane::{JobSeat, LaneAdmission, LaneWork, WriteLane};
+    use super::super::write_lane::{ForegroundOrder, JobSeat, LaneAdmission, LaneWork, WriteLane};
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
@@ -981,6 +981,10 @@ mod tests {
 
     impl LaneWork for TestJob {
         fn refuse(self, _refusal: OpError) {}
+
+        fn foreground_order(&self) -> ForegroundOrder {
+            ForegroundOrder::AdmissionOrder
+        }
     }
 
     impl SlotKind for TestKind {

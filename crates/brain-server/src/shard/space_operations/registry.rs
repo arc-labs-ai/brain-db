@@ -78,8 +78,8 @@ pub use slot::{
 use summary::ClosingSummary;
 pub use write_budget::WriteBudget;
 pub use write_lane::{
-    BackgroundSeat, Backpressure, JobClass, JobSeat, LaneAdmission, LaneRunner, LaneSeats,
-    LaneWork, QueuedJob, SeatRequest, SeatTicket, WriteLane,
+    BackgroundSeat, Backpressure, ForegroundOrder, JobClass, JobSeat, LaneAdmission, LaneRunner,
+    LaneSeats, LaneWork, QueuedJob, SeatRequest, SeatTicket, WriteLane,
 };
 
 /// How long closing waits for the writes still running on lanes.

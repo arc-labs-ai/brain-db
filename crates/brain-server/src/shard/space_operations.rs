@@ -133,8 +133,8 @@ pub use registry::RegistrySample;
 pub use registry::SlotKey;
 pub use registry::SyncedFault;
 use registry::{
-    EventCursorBinding, JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault,
-    SlotReadError, SlotSource, SpaceRegistry, SpaceWorkHints,
+    EventCursorBinding, ForegroundOrder, JobClass, LaneWait, LaneWork, PublishedRead, Slot,
+    SlotFault, SlotReadError, SlotSource, SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use statement_vectors::{
@@ -2351,10 +2351,17 @@ impl LaneWork for LaneJob {
         }
     }
 
-    /// A client write may start ahead of a waiting background job. A space
-    /// delete and the rebuild steps keep their admission place behind it.
-    fn precedes_waiting_background(&self) -> bool {
-        matches!(self, Self::Write(_))
+    /// A write group on a foreground seat is a caller's write, so it starts
+    /// ahead of a waiting background job. A space delete runs behind every
+    /// job the lane already holds, and the rebuild steps take the background
+    /// seat, so they keep their admission place.
+    fn foreground_order(&self) -> ForegroundOrder {
+        match self {
+            Self::Write(_) => ForegroundOrder::AheadOfWaitingBackground,
+            Self::Retire(_) | Self::Stats(_) | Self::Lexical(_) | Self::TermSummary(_) => {
+                ForegroundOrder::AdmissionOrder
+            }
+        }
     }
 }
 

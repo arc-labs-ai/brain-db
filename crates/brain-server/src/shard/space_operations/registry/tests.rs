@@ -187,6 +187,10 @@ struct HeldWrite;
 
 impl LaneWork for HeldWrite {
     fn refuse(self, _refusal: OpError) {}
+
+    fn foreground_order(&self) -> ForegroundOrder {
+        ForegroundOrder::AdmissionOrder
+    }
 }
 
 fn bounds(share_bytes: u64, requests_in_flight: usize) -> RegistryBounds {

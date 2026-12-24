@@ -24,7 +24,6 @@
 use brain_core::RequestId;
 use brain_ops::OpError;
 
-use super::registry::LaneWork;
 use super::writes::SlotWrite;
 
 /// What decides whether a write may share a lane turn or the pipeline with

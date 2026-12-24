@@ -747,12 +747,17 @@ mod tests {
 
     use futures_lite::future::block_on;
 
+    use super::super::write_lane::ForegroundOrder;
     use super::*;
 
     struct NoWork;
 
     impl LaneWork for NoWork {
         fn refuse(self, _refusal: OpError) {}
+
+        fn foreground_order(&self) -> ForegroundOrder {
+            ForegroundOrder::AdmissionOrder
+        }
     }
 
     /// A slot whose contents are plain numbers: no generation is opened.

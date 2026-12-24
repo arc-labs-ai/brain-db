@@ -1,7 +1,7 @@
-//! Which of a space's lane jobs may start ahead of a background job waiting
-//! on the lane: a client write may, so it waits behind at most one
-//! background job; a space delete never does, so it runs behind every job
-//! admitted before it.
+//! Which of a space's lane jobs start ahead of a background job waiting on
+//! the lane: a client write does, so it waits behind at most one background
+//! job however many queue; a space delete never does, so it runs behind
+//! every job admitted before it.
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -10,7 +10,9 @@ use futures_lite::future::block_on;
 
 use super::super::derivation::HintClear;
 use super::super::encode::ContentHitWrite;
-use super::super::registry::{JobSeat, RegistryMetrics, ResidencySignal, SeatRequest, WriteLane};
+use super::super::registry::{
+    JobSeat, RegistryMetrics, ResidencySignal, SeatRequest, SeatTicket, WriteLane,
+};
 use super::super::retire::RetireJob;
 use super::*;
 
@@ -78,29 +80,37 @@ fn admit_background(lane: &WriteLane<LaneJob>, job: LaneJob) {
         .unwrap();
 }
 
+/// Answer every job in a started group unrun and name each, in group order.
+fn answer_unrun(job: LaneJob) -> Vec<&'static str> {
+    match job {
+        LaneJob::Write(group) => group
+            .into_writes()
+            .into_iter()
+            .map(|write| {
+                let kind = match &write {
+                    SlotWrite::ClearHint(..) => "derivation",
+                    _ => "client write",
+                };
+                write.refuse(OpError::Internal("not run".into()));
+                kind
+            })
+            .collect(),
+        other => {
+            let kind = match &other {
+                LaneJob::Retire(_) => "space delete",
+                _ => "rebuild",
+            };
+            other.refuse(OpError::Internal("not run".into()));
+            vec![kind]
+        }
+    }
+}
+
 /// The kind of each job the lane started, in start order.
 fn drain(lane: &WriteLane<LaneJob>, hold: Duration) -> Vec<&'static str> {
     let started = RefCell::new(Vec::new());
     block_on(lane.drive(|job: LaneJob| {
-        let mut kinds = started.borrow_mut();
-        match job {
-            LaneJob::Write(group) => {
-                for write in group.into_writes() {
-                    kinds.push(match &write {
-                        SlotWrite::ClearHint(..) => "derivation",
-                        _ => "client write",
-                    });
-                    write.refuse(OpError::Internal("not run".into()));
-                }
-            }
-            other => {
-                kinds.push(match &other {
-                    LaneJob::Retire(_) => "space delete",
-                    _ => "rebuild",
-                });
-                other.refuse(OpError::Internal("not run".into()));
-            }
-        }
+        started.borrow_mut().extend(answer_unrun(job));
         std::thread::sleep(hold);
         async {}
     }));
@@ -144,4 +154,106 @@ fn a_space_delete_never_overtakes_a_waiting_background_job() {
          and the write behind the delete keeps its place"
     );
     assert!(lane.is_idle());
+}
+
+/// What a lane did with a job, in the order it happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaneEvent {
+    AdmittedClient,
+    AdmittedBackground,
+    StartedClient,
+    StartedBackground,
+}
+
+#[test]
+fn a_client_write_waits_behind_at_most_one_background_job_while_background_jobs_queue() {
+    let lane = measured_lane();
+    let events = RefCell::new(Vec::new());
+    let admit_client = |request: u8| {
+        admit_foreground(&lane, client_write(request));
+        events.borrow_mut().push(LaneEvent::AdmittedClient);
+    };
+    admit_background(&lane, derivation_job());
+    events.borrow_mut().push(LaneEvent::AdmittedBackground);
+    // A second derivation job queues for the background seat the first holds.
+    let mut queued = match lane.request_background_seat() {
+        Ok(SeatRequest::Queued(ticket)) => Some(ticket),
+        Ok(SeatRequest::Seated(_)) => panic!("the first derivation job holds the seat"),
+        Err(refusal) => panic!("the seat line refused a waiter: {refusal:?}"),
+    };
+    for request in 20..23 {
+        admit_client(request);
+    }
+    let mut follow_up = Some(25);
+    block_on(lane.drive(|job: LaneJob| {
+        for kind in answer_unrun(job) {
+            if kind == "derivation" {
+                events.borrow_mut().push(LaneEvent::StartedBackground);
+                // A client write arrives while the first derivation runs, so
+                // a job follows it on the lane.
+                if let Some(request) = follow_up.take() {
+                    admit_client(request);
+                }
+            } else {
+                events.borrow_mut().push(LaneEvent::StartedClient);
+            }
+        }
+        // Once the first derivation is answered its seat passes to the
+        // queued one, which is admitted with a client write behind it.
+        if let Some(seat) = queued.as_mut().and_then(SeatTicket::try_take) {
+            queued = None;
+            let _admitted = lane
+                .try_submit(derivation_job(), JobSeat::Background(seat), later())
+                .unwrap();
+            events.borrow_mut().push(LaneEvent::AdmittedBackground);
+            admit_client(30);
+        }
+        async {}
+    }));
+    assert!(queued.is_none(), "the queued derivation job was admitted");
+    assert!(lane.is_idle());
+
+    let events = events.into_inner();
+    let count = |wanted: LaneEvent| events.iter().filter(|&&event| event == wanted).count();
+    assert_eq!(count(LaneEvent::StartedBackground), 2, "{events:?}");
+    assert_eq!(
+        count(LaneEvent::StartedClient),
+        count(LaneEvent::AdmittedClient),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.iter().find(|event| matches!(
+            event,
+            LaneEvent::StartedClient | LaneEvent::StartedBackground
+        )),
+        Some(&LaneEvent::StartedClient),
+        "a client write starts before the derivation job admitted ahead of it: {events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&LaneEvent::StartedBackground),
+        "the client write admitted behind the second derivation job starts before it: {events:?}"
+    );
+    // Client writes start in admission order, so the k-th admission is the
+    // k-th start.
+    let admitted = events
+        .iter()
+        .enumerate()
+        .filter(|(_, &event)| event == LaneEvent::AdmittedClient)
+        .map(|(at, _)| at);
+    let started = events
+        .iter()
+        .enumerate()
+        .filter(|(_, &event)| event == LaneEvent::StartedClient)
+        .map(|(at, _)| at);
+    for (write, (admitted_at, started_at)) in admitted.zip(started).enumerate() {
+        let ahead = events[admitted_at..started_at]
+            .iter()
+            .filter(|&&event| event == LaneEvent::StartedBackground)
+            .count();
+        assert!(
+            ahead <= 1,
+            "client write {write} waited behind {ahead} background jobs: {events:?}"
+        );
+    }
 }
