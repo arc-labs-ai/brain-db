@@ -112,6 +112,7 @@ pub mod request_panic {
     #[derive(Clone, Copy)]
     pub enum Request {
         DispatchOp,
+        RebuildHnsw,
         RebuildIndex,
         LiftQuarantine,
         PredicateReview,
@@ -124,6 +125,7 @@ pub mod request_panic {
         fn marker(self, shard_root: &Path) -> PathBuf {
             shard_root.join(match self {
                 Self::DispatchOp => "panic-dispatch-op",
+                Self::RebuildHnsw => "panic-rebuild-hnsw",
                 Self::RebuildIndex => "panic-rebuild-index",
                 Self::LiftQuarantine => "panic-lift-quarantine",
                 Self::PredicateReview => "panic-predicate-review",

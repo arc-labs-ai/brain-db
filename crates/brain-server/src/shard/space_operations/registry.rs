@@ -1388,11 +1388,22 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// from its stores now when its lane is idle, otherwise on the first use
     /// after the lane answers what it holds. Other spaces are untouched.
     pub fn distrust(&self, space: SpaceId) {
+        self.distrust_where(|key| key.space() == space);
+    }
+
+    /// Distrust every resident slot: a shard-wide request panicked while it
+    /// ran over every space's derived state. Each space reopens from its
+    /// stores as [`Self::distrust`] describes.
+    pub fn distrust_every_resident(&self) {
+        self.distrust_where(|_| true);
+    }
+
+    fn distrust_where(&self, addressed: impl Fn(&SlotKey) -> bool) {
         let resident: Vec<(SlotKey, Arc<Slot<J>>)> = self
             .slots
             .lock()
             .iter()
-            .filter(|(key, slot)| key.space() == space && slot.phase() == SlotPhase::Ready)
+            .filter(|(key, slot)| addressed(key) && slot.phase() == SlotPhase::Ready)
             .map(|(key, slot)| (*key, Arc::clone(slot)))
             .collect();
         for (key, slot) in resident {

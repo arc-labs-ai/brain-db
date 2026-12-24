@@ -1389,6 +1389,12 @@ impl SpaceOperations {
         self.registry.distrust(space);
     }
 
+    /// Distrust every resident space after a shard-wide request panicked and
+    /// was contained: each one's next use reopens it from its stores.
+    pub fn distrust_every_resident_after_panic(&self) {
+        self.registry.distrust_every_resident();
+    }
+
     /// The space an authenticated caller addresses: its namespace by name and
     /// its space.
     async fn slot_key(self: &Arc<Self>, caller: &RequestCaller) -> Result<SlotKey, OpError> {

@@ -1279,6 +1279,48 @@ async fn assert_space_reopened_once(server: &Server, client: &mut TcpStream, ope
     );
 }
 
+/// A shard-wide index rebuild that panics fails alone, and every space
+/// resident on the shard is reopened from its stores on its next request.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_index_rebuild_panic_reopens_every_resident_space_from_the_stores() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let (server, mut client, _, opened) = one_resident_space("panic-rebuild-index").await;
+    Request::RebuildIndex
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm rebuild panic");
+    let refused = server.handles[0]
+        .rebuild_index(shard::RebuildTarget::All)
+        .await;
+    assert!(
+        refused.is_err(),
+        "the panicking rebuild fails alone: {refused:?}"
+    );
+    assert_space_reopened_once(&server, &mut client, opened).await;
+    server.stop().await;
+}
+
+/// A memory-graph rebuild that panics fails alone, and every space resident
+/// on the shard is reopened from its stores on its next request.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_memory_graph_rebuild_panic_reopens_every_resident_space_from_the_stores() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let (server, mut client, _, opened) = one_resident_space("panic-rebuild-hnsw").await;
+    Request::RebuildHnsw
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm rebuild panic");
+    let refused = server.handles[0].rebuild_hnsw().await;
+    assert!(
+        refused.is_err(),
+        "the panicking rebuild fails alone: {refused:?}"
+    );
+    assert_space_reopened_once(&server, &mut client, opened).await;
+    server.stop().await;
+}
+
 /// A subscription read that panics fails alone, and the space it read is
 /// reopened from its stores on its next request.
 #[cfg(feature = "deterministic-test-hooks")]

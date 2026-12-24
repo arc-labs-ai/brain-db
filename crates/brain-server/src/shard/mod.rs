@@ -7500,9 +7500,9 @@ async fn contain_admin_request<T>(
         .map_err(|error| error.to_string())?
 }
 
-/// Contains a panic in an admin request on one space, as
-/// [`contain_space_request`] does, and preserves the admin operation’s String
-/// error reply.
+/// Contains a panic in an admin request, distrusting the spaces it addressed
+/// through `distrust` as [`contain_space_request`] does, and preserves the
+/// admin operation’s String error reply.
 async fn contain_admin_space_request<T>(
     op: &'static str,
     work: impl Future<Output = Result<T, String>>,
@@ -8013,18 +8013,36 @@ async fn shard_main_loop(
                 }
             }
             ShardRequest::RebuildHnsw { reply_tx } => {
-                let result = contain_admin_request("RebuildHnsw", shard.do_rebuild_memory()).await;
+                // A rebuild reads every space's rows on the shard, so a
+                // panic in it distrusts every resident space.
+                let distrusting = shard.space_operations.clone();
+                let result = contain_admin_space_request(
+                    "RebuildHnsw",
+                    async {
+                        #[cfg(feature = "deterministic-test-hooks")]
+                        deterministic_hooks::request_panic::Request::RebuildHnsw
+                            .panic_if_armed(&shard.shard_root);
+                        shard.do_rebuild_memory().await
+                    },
+                    move || distrusting.distrust_every_resident_after_panic(),
+                )
+                .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("RebuildHnsw reply dropped (caller gone)");
                 }
             }
             ShardRequest::RebuildIndex { target, reply_tx } => {
-                let result = contain_admin_request("RebuildIndex", async {
-                    #[cfg(feature = "deterministic-test-hooks")]
-                    deterministic_hooks::request_panic::Request::RebuildIndex
-                        .panic_if_armed(&shard.shard_root);
-                    shard.do_rebuild_index(target).await
-                })
+                let distrusting = shard.space_operations.clone();
+                let result = contain_admin_space_request(
+                    "RebuildIndex",
+                    async {
+                        #[cfg(feature = "deterministic-test-hooks")]
+                        deterministic_hooks::request_panic::Request::RebuildIndex
+                            .panic_if_armed(&shard.shard_root);
+                        shard.do_rebuild_index(target).await
+                    },
+                    move || distrusting.distrust_every_resident_after_panic(),
+                )
                 .await;
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("RebuildIndex reply dropped (caller gone)");
