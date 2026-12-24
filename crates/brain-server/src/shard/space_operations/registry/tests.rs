@@ -28,6 +28,8 @@ use super::slot::{SlotPhase, SlotReadError};
 use super::*;
 use crate::shard::keys::KeystoreKeySources;
 
+mod distrust;
+
 const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
 const PENDING_LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
 const NAMESPACE: &str = "registry_fixture";

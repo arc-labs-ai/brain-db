@@ -7459,6 +7459,25 @@ async fn contain_request<T>(
     }
 }
 
+/// A panicking request on one space fails that request with InternalError
+/// and distrusts the space through `distrust`, so its next use reopens it
+/// from its stores instead of serving state the panic may have left
+/// mid-update. The shard and every other space keep serving.
+async fn contain_space_request<T>(
+    op: &'static str,
+    work: impl Future<Output = Result<T, OpError>>,
+    distrust: impl FnOnce(),
+) -> Result<T, OpError> {
+    match RequestBoundary::run(work).await {
+        Ok(result) => result,
+        Err(panic) => {
+            RequestBoundary::report(op, &panic);
+            distrust();
+            Err(OpError::Internal("shard request panicked".into()))
+        }
+    }
+}
+
 /// Contains a request panic and preserves the admin operation’s String error reply.
 async fn contain_admin_request<T>(
     op: &'static str,
@@ -7900,6 +7919,7 @@ async fn shard_main_loop(
             } => {
                 let space_operations = shard.space_operations.clone();
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    let distrusting = space_operations.clone();
                     let work = async move {
                         space_operations
                             .erase_space_subject(namespace, space, subject, request_id)
@@ -7909,7 +7929,9 @@ async fn shard_main_loop(
                         reply_tx,
                         false,
                         "EraseSpaceSubject",
-                        contain_request("EraseSpaceSubject", work),
+                        contain_space_request("EraseSpaceSubject", work, move || {
+                            distrusting.distrust_after_panic(space)
+                        }),
                     )
                 })
                 .await;
@@ -8120,7 +8142,8 @@ async fn shard_main_loop(
                         let mut original = None;
                         let mut admin_replay = None;
                         let embed_usage = brain_embed::usage::EmbedUsageMeter::new();
-                        let result = contain_request("DispatchOp", std::pin::pin!(brain_embed::usage::UsageScope::new(Arc::clone(&embed_usage), async {
+                        let distrusting = space_operations.clone();
+                        let result = contain_space_request("DispatchOp", std::pin::pin!(brain_embed::usage::UsageScope::new(Arc::clone(&embed_usage), async {
                         #[cfg(feature = "deterministic-test-hooks")]
                         deterministic_hooks::request_panic::Request::DispatchOp
                             .panic_if_armed(&shard_root);
@@ -8482,7 +8505,7 @@ async fn shard_main_loop(
                                     )),
                             },
                         }
-                        }))).await;
+                        })), || distrusting.distrust_after_panic(space)).await;
                         if result.is_ok() && !matches!(opcode, brain_protocol::Opcode::EncodeReq | brain_protocol::Opcode::RecallReq) {
                             clock.mark(Stage::Execute);
                         }

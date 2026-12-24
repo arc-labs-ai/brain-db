@@ -1365,7 +1365,45 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     );
                     return Err(space_retiring());
                 }
+                OpenTurn::Reopen => {
+                    let seen = self.signal.epoch();
+                    acquisition = ReadAcquisition::Reopened;
+                    if self.withdraw_for_reopen(key, &slot) {
+                        continue;
+                    }
+                    drop(slot);
+                    if !self.wait_for_room(seen, deadline).await {
+                        return Err(unavailable(
+                            "a distrusted space waited past its deadline for its lane to idle",
+                        ));
+                    }
+                }
             }
+        }
+    }
+
+    /// Distrust the resident slot of `space`: a request on it panicked
+    /// while it ran and may have left the space's in-memory state
+    /// mid-update. No caller is handed that state again; the space reopens
+    /// from its stores now when its lane is idle, otherwise on the first use
+    /// after the lane answers what it holds. Other spaces are untouched.
+    pub fn distrust(&self, space: SpaceId) {
+        let resident: Vec<(SlotKey, Arc<Slot<J>>)> = self
+            .slots
+            .lock()
+            .iter()
+            .filter(|(key, slot)| key.space() == space && slot.phase() == SlotPhase::Ready)
+            .map(|(key, slot)| (*key, Arc::clone(slot)))
+            .collect();
+        for (key, slot) in resident {
+            slot.distrust();
+            let withdrawn = self.withdraw_for_reopen(key, &slot);
+            tracing::warn!(
+                namespace_id = key.namespace().raw(),
+                space_id = %key.space().0,
+                withdrawn,
+                "space distrusted after a contained request panic; it reopens from its stores"
+            );
         }
     }
 
@@ -1508,9 +1546,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Withdraw the ready slot of `key` so its next request reopens it, when
-    /// its lane is idle. Returns whether it was
-    /// withdrawn.
-    #[cfg(any(test, feature = "wal-crash-test-hooks"))]
+    /// its lane is idle. Returns whether it was withdrawn.
     fn withdraw_for_reopen(&self, key: SlotKey, slot: &Arc<Slot<J>>) -> bool {
         let (ready, published) = {
             let mut slots = self.slots.lock();

@@ -1378,6 +1378,13 @@ impl SpaceOperations {
         Ok(read)
     }
 
+    /// Distrust the resident space `space` after a request on it panicked
+    /// and was contained: its next use reopens it from its stores, and every
+    /// other space keeps serving.
+    pub fn distrust_after_panic(&self, space: SpaceId) {
+        self.registry.distrust(space);
+    }
+
     /// The space an authenticated caller addresses: its namespace by name and
     /// its space.
     async fn slot_key(self: &Arc<Self>, caller: &RequestCaller) -> Result<SlotKey, OpError> {
@@ -2527,10 +2534,13 @@ fn member_outcomes(
 }
 
 /// How a lane answers a job its slot can no longer serve: a space being
-/// deleted is absent, and any other slot waits for replay at restart.
+/// deleted is absent, a distrusted space is retried once it has reopened,
+/// and any other slot waits for replay at restart.
 fn lane_refusal(slot: &Slot<LaneJob>) -> OpError {
     if slot.retirement().is_some() {
         space_retiring()
+    } else if slot.distrusted() && slot.current_fault().is_none() {
+        unavailable("the space is reopening from its stores after a contained request panic")
     } else {
         owner_faulted()
     }

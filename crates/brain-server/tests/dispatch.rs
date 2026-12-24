@@ -966,6 +966,134 @@ async fn native_request_panic_returns_internal_and_shard_serves_on() {
     server.stop().await;
 }
 
+/// One native request on `client`, answered within ten seconds: the reply's
+/// opcode and decoded body.
+async fn native_call(
+    client: &mut TcpStream,
+    stream_id: u32,
+    opcode: Opcode,
+    body: RequestBody,
+) -> (u16, ResponseBody) {
+    send_frame(
+        client,
+        Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, body.encode()),
+    )
+    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), read_one_frame(client))
+        .await
+        .expect("native reply deadline")
+        .expect("read native reply");
+    assert_eq!(reply.header.stream_id_u32(), stream_id);
+    let answered = reply.header.opcode_u16();
+    let decoded = Opcode::from_u16(answered).expect("known reply opcode");
+    let body = ResponseBody::decode(decoded, support_harness::operation_frame_body(&reply))
+        .expect("decode native reply");
+    (answered, body)
+}
+
+fn first_memory_page() -> RequestBody {
+    use brain_protocol::{MemoryListDirWire, MemoryListRequest, MemoryListSortWire};
+    RequestBody::MemoryList(MemoryListRequest {
+        sort: MemoryListSortWire::Created,
+        dir: MemoryListDirWire::Desc,
+        limit: 1,
+        cursor: Vec::new(),
+        kinds: Vec::new(),
+        q: None,
+        state: Default::default(),
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
+        act_as: None,
+    })
+}
+
+/// A request that panics inside a resident space fails alone, and the space
+/// it addressed is not served from the in-memory state the panic may have
+/// left mid-update: its next request reopens it from its stores.
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contained_request_panic_reopens_its_space_from_the_stores() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let mut client = TcpStream::connect(server.addr).await.expect("connect");
+    let space_name = "panic-reopen";
+    let space_id = brain_core::SpaceId::derive_from_string("test", space_name).into();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos() as u64;
+    let key = server
+        .auth_store
+        .mint_with_space_name(
+            [0; 16],
+            [0; 16],
+            "test".to_owned(),
+            space_id,
+            Some(space_name.to_owned()),
+            brain_metadata::api_keys::bits::FULL,
+            Vec::new(),
+            now,
+        )
+        .expect("mint named space key");
+    complete_handshake(&mut client, key.secret_bytes.as_ref()).await;
+    let create = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: None,
+        extraction: brain_protocol::ExtractionMode::Enabled,
+    });
+    let (opcode, _) = native_call(&mut client, 1, Opcode::SpaceCreateReq, create).await;
+    assert_eq!(opcode, Opcode::SpaceCreateResp.as_u16());
+    let (opcode, _) = native_call(&mut client, 3, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16());
+    let shard = &server.handles[0];
+    let opened = shard
+        .space_registry_sample()
+        .await
+        .expect("sample")
+        .cold_opens();
+
+    Request::DispatchOp
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm native request panic");
+    let (opcode, body) =
+        native_call(&mut client, 5, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(
+        matches!(&body, ResponseBody::Error(error) if error.code == ErrorCodeWire::Internal),
+        "the panicking request fails alone: {body:?}"
+    );
+    let (opcode, body) =
+        native_call(&mut client, 7, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16(), "{body:?}");
+    assert_eq!(
+        shard
+            .space_registry_sample()
+            .await
+            .expect("sample")
+            .cold_opens(),
+        opened + 1,
+        "the space the panic interrupted is opened afresh from its stores"
+    );
+    let (opcode, _) = native_call(&mut client, 9, Opcode::MemoryListReq, first_memory_page()).await;
+    assert_eq!(opcode, Opcode::MemoryListResp.as_u16());
+    assert_eq!(
+        shard
+            .space_registry_sample()
+            .await
+            .expect("sample")
+            .cold_opens(),
+        opened + 1,
+        "a reopened space is trusted again"
+    );
+    server.stop().await;
+}
+
 #[cfg(feature = "deterministic-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_panic_returns_request_error_and_shard_serves_on() {

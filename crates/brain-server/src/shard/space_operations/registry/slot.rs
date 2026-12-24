@@ -13,6 +13,11 @@
 //! it is never evicted. Until the delete is durable, aborting it republishes
 //! the same read; once durable, its generation is handed out to drain and be
 //! erased, and the slot never serves again.
+//!
+//! A slot whose in-memory state a contained request panic may have left
+//! mid-update is distrusted: no caller is handed its published read again,
+//! the jobs its lane has not started are refused as retryable, and the next
+//! caller reopens the space from its stores once the lane is idle.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -178,6 +183,7 @@ pub struct SpaceSlot<K: SlotKind> {
     published: ArcSwapOption<K::Published>,
     lane: WriteLane<K::Job>,
     referenced: AtomicBool,
+    distrusted: AtomicBool,
 }
 
 /// What a caller does next with a slot it wants to read or write.
@@ -193,6 +199,9 @@ pub enum OpenTurn<K: SlotKind> {
     Closing,
     /// The space is being deleted.
     Retiring(SlotRetirement),
+    /// The ready slot is distrusted; the caller withdraws it once its lane
+    /// is idle and opens the space afresh.
+    Reopen,
 }
 
 impl<K: SlotKind> SpaceSlot<K> {
@@ -203,6 +212,7 @@ impl<K: SlotKind> SpaceSlot<K> {
             published: ArcSwapOption::empty(),
             lane,
             referenced: AtomicBool::new(false),
+            distrusted: AtomicBool::new(false),
         }
     }
 
@@ -238,6 +248,21 @@ impl<K: SlotKind> SpaceSlot<K> {
         }
     }
 
+    /// Stop trusting the slot's in-memory state: its published read is
+    /// withdrawn from every new caller now and never published again, and
+    /// the next caller reopens the space from its stores. Readers that
+    /// already loaded the read keep it until they finish.
+    pub fn distrust(&self) {
+        let _state = self.state.lock();
+        self.distrusted.store(true, Ordering::Release);
+        self.published.store(None);
+    }
+
+    /// Whether [`Self::distrust`] was called on this slot.
+    pub fn distrusted(&self) -> bool {
+        self.distrusted.load(Ordering::Acquire)
+    }
+
     /// Whether the slot was used since the last call, clearing the mark.
     pub fn take_referenced(&self) -> bool {
         self.referenced.swap(false, Ordering::Relaxed)
@@ -247,6 +272,7 @@ impl<K: SlotKind> SpaceSlot<K> {
     pub fn begin_open(self: &Arc<Self>) -> OpenTurn<K> {
         let mut state = self.state.lock();
         match &*state {
+            SlotState::Ready { .. } if self.distrusted() => OpenTurn::Reopen,
             SlotState::Ready { published, .. } => {
                 self.referenced.store(true, Ordering::Relaxed);
                 OpenTurn::Published(Arc::clone(published))
@@ -277,7 +303,9 @@ impl<K: SlotKind> SpaceSlot<K> {
         };
         let advanced = Arc::new(next(published));
         *published = Arc::clone(&advanced);
-        self.published.store(Some(advanced));
+        if !self.distrusted() {
+            self.published.store(Some(advanced));
+        }
         true
     }
 
@@ -404,7 +432,9 @@ impl<K: SlotKind> SpaceSlot<K> {
                 hold: RetiringHold::Staged { ready, published },
                 ..
             } => {
-                self.published.store(Some(Arc::clone(&published)));
+                if !self.distrusted() {
+                    self.published.store(Some(Arc::clone(&published)));
+                }
                 *state = SlotState::Ready {
                     ready,
                     published: Arc::clone(&published),
