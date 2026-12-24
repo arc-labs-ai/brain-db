@@ -319,7 +319,7 @@ fn a_small_space_recall_completes_its_semantic_lane_after_large_recalls_on_the_s
             |_| Ok(keys()),
             false,
             (
-                |stats, _| {
+                |stats| {
                     let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
                     Ok(
                         PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context)

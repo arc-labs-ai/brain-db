@@ -5,10 +5,8 @@
 //! re-spelling the plan.
 
 use brain_core::MemoryId;
-use brain_metadata::tables::entity_mention::InventoryLookupError;
 
 use super::common::{FilterRule, FilterStage, ShardId, SortKey};
-use crate::query::ExactRecallLoweringError;
 
 mod aggregate;
 mod chain;
@@ -28,14 +26,6 @@ pub use slots::{
 pub use crate::recall_limits::{
     ReverseWorkBudget, StatementBucket, StatementKindBudgets, StatementWork,
 };
-
-#[derive(Debug, thiserror::Error)]
-pub enum ScopedRecallLoweringError {
-    #[error(transparent)]
-    Plan(#[from] ExactRecallLoweringError),
-    #[error(transparent)]
-    Inventory(#[from] InventoryLookupError),
-}
 
 /// The reverse lane reserves capacity for a cue when the space holds claims or its claim count
 /// is unknown. The lexical lane leaves that capacity reserved even when binding finds no match.
@@ -126,22 +116,6 @@ pub struct RankedRecallWork {
 }
 
 impl RankedRecallWork {
-    #[must_use]
-    pub fn new(slots: RecallSlots, statements: StatementKindBudgets) -> Self {
-        let reverse = if slots.has_structured_match() {
-            ReverseWorkBudget::reserve()
-        } else {
-            ReverseWorkBudget::default()
-        };
-        let aggregate = AggregateOperator::plan(&slots);
-        Self {
-            slots,
-            statements,
-            reverse,
-            aggregate,
-        }
-    }
-
     #[must_use]
     pub fn slots(&self) -> &RecallSlots {
         &self.slots

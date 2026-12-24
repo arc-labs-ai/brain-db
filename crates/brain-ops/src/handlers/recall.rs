@@ -31,7 +31,7 @@ use brain_planner::executor::{
     StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome,
     WeighingAccount,
 };
-use brain_planner::plan::recall::{SaidAtWindow, ScopedRecallLoweringError};
+use brain_planner::plan::recall::SaidAtWindow;
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
     GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
@@ -1119,15 +1119,12 @@ impl ResidentRecall {
         self
     }
 
-    /// Plans the recall; `binding` receives the time spent binding the cue's subject slots
-    /// against the space's inventory.
+    /// Plans the recall from the space's statistics; reads no inventory.
     fn plan(
         &self,
         identity: brain_storage::SpaceIdentity,
         deadline: &QueryDeadline,
         stats: SpaceStats,
-        admitted: Option<&ResidentRecallRead<'_>>,
-        binding: &std::cell::Cell<Option<Duration>>,
     ) -> Result<PlannedRecall, OpError> {
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
@@ -1142,29 +1139,19 @@ impl ResidentRecall {
             deadline.expires_at(),
         )?;
         let context = recall_plan_context(&self.planner_config, stats);
-        let planned = match admitted {
-            Some(read) => read
-                .with_inventory(|inventory| {
-                    let started = Instant::now();
-                    let slots = self.subject_slot_input(bound.scope(), inventory);
-                    let planned = PhysicalPlan::lower_exact_recall_planned_with_inventory(
-                        &bound,
-                        &logical,
-                        lookup.as_ref(),
-                        &context,
-                        &slots,
-                    );
-                    binding.set(Some(started.elapsed()));
-                    planned
-                })
-                .map_err(|error| match error {
-                    ScopedRecallLoweringError::Plan(error) => OpError::from(error),
-                    ScopedRecallLoweringError::Inventory(error) => OpError::space_records(
-                        ResidentSpaceRecordsError::SearchIndex(error.to_string()),
-                        OpError::RecallRecords,
-                    ),
-                })?,
-            None => lower_resident_recall(&bound, &logical, lookup.as_ref(), &context)?,
+        let planned = if self.occurrence_names.is_some() {
+            PhysicalPlan::lower_exact_recall_planned_with_slots(
+                &bound,
+                &logical,
+                lookup.as_ref(),
+                &context,
+                self.slot_request(bound.scope()),
+                self.memory_access
+                    .as_ref()
+                    .and_then(|(_, costs)| costs.bind_estimate()),
+            )?
+        } else {
+            lower_resident_recall(&bound, &logical, lookup.as_ref(), &context)?
         };
         let estimates = RecallEstimates::read(&ResidentRecallStats(&stats));
         tracing::debug!(
@@ -1403,7 +1390,6 @@ impl ResidentRecall {
         }
         let fusion_k = std::cell::Cell::new(None);
         let planned_vector = std::cell::Cell::new(None);
-        let binding = std::cell::Cell::new(None);
         let mut output = resident.plan_and_execute_recall(
             deadline.clone(),
             inputs,
@@ -1419,8 +1405,8 @@ impl ResidentRecall {
             keys,
             req.trace,
             (
-                |stats, admitted| {
-                    let planned = self.plan(identity, &deadline, stats, admitted, &binding);
+                |stats| {
+                    let planned = self.plan(identity, &deadline, stats);
                     if let Ok(planned) = &planned {
                         let pipeline = planned.plan().pipeline();
                         fusion_k.set(pipeline.and_then(PhysicalPlan::fusion_k));
@@ -1448,7 +1434,7 @@ impl ResidentRecall {
             planned: planned_vector.get(),
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
             planning: output.planning(),
-            binding: binding.get(),
+            binding: output.binding(),
         };
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
@@ -1687,7 +1673,7 @@ struct VectorRead {
     planned: Option<VectorAccess>,
     outcome: Option<VectorReadOutcome>,
     planning: Option<RecallPlanning>,
-    /// The part of planning spent binding the cue's subject slots.
+    /// How long the bind stage took; binding is the recall's first execution stage.
     binding: Option<Duration>,
 }
 
@@ -4631,13 +4617,7 @@ pub mod tests {
 
         let stats = resident_recall_stats(&permit, "needle", recall_test_space_key).unwrap();
         let needle = passage_recall("needle")
-            .plan(
-                permit.identity(),
-                &deadline,
-                stats,
-                None,
-                &std::cell::Cell::new(None),
-            )
+            .plan(permit.identity(), &deadline, stats)
             .unwrap();
         let (_, unfiltered) = exact_resident_recall_plan(
             &passage_recall("needle").request,

@@ -9,6 +9,9 @@ use uuid::Uuid;
 use super::*;
 use crate::config::PlannerConfig;
 use crate::error::PlanError;
+use crate::plan::recall::{
+    ReadInstant, ReverseReserve, ReverseWorkBudget, SlotBindingPlan, SlotRequest,
+};
 use crate::recall_limits::{
     CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, TXN_OVERLAY_ENTRIES,
 };
@@ -109,6 +112,121 @@ fn visit(plan: &PhysicalPlan, check: &mut impl FnMut(&PhysicalPlan)) {
             }
         }
     }
+}
+
+#[test]
+fn lowering_reads_no_inventory() {
+    let source = include_str!("lower.rs");
+    for inventory_api in [
+        "RecallSlotInput",
+        "SlotInventory",
+        "ScopedRecallInventory",
+        "ResidentRecallRead",
+        "with_inventory",
+        "RecallSlots",
+    ] {
+        assert!(!source.contains(inventory_api), "{inventory_api}");
+    }
+}
+
+#[test]
+fn a_ranked_recall_plans_its_binding_and_reverse_reserve_without_binding() {
+    let query = bound(3, None);
+    let logical = recall(&query, false);
+    let request = SlotRequest::new(query.scope(), "cue", ReadInstant::at_unix_nanos(1));
+    let estimate = Some(Duration::from_micros(5));
+    let config = PlannerConfig::default();
+    let reserve = ReverseWorkBudget::reserve();
+
+    for (claims, reverse) in [
+        (5, ReverseReserve::Reserved(reserve)),
+        (0, ReverseReserve::None),
+    ] {
+        let stats = SpaceStats::observed(
+            SpaceCounts::new(10, 0, 0, claims).unwrap(),
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            1,
+        )
+        .unwrap();
+        let context = SpacePlanContext::new(&config, stats, recall_envelope());
+        let planned = PhysicalPlan::lower_exact_recall_planned_with_slots(
+            &query,
+            &logical,
+            None,
+            &context,
+            request.clone(),
+            estimate,
+        )
+        .unwrap();
+        let ranked = planned.ranked_plan().unwrap();
+        assert_eq!(
+            ranked.binding(),
+            &SlotBindingPlan::unbound(request.clone(), estimate)
+        );
+        assert_eq!(ranked.reverse(), reverse);
+        let mut lexical_candidates = None;
+        visit(planned.plan().pipeline().unwrap(), &mut |node| {
+            if let PhysicalPlan::Access(leaf) = node {
+                if leaf.strategy() == AccessStrategy::GenerationPostings {
+                    lexical_candidates = Some(node.budget().candidates());
+                }
+            }
+        });
+        assert_eq!(
+            lexical_candidates,
+            Some(LEXICAL_CANDIDATES - reverse.budget().candidates())
+        );
+
+        let without_request =
+            PhysicalPlan::lower_exact_recall_planned(&query, &logical, None, &context).unwrap();
+        let ranked = without_request.ranked_plan().unwrap();
+        assert_eq!(ranked.binding(), &SlotBindingPlan::NoCue);
+        assert_eq!(ranked.reverse(), ReverseReserve::None);
+
+        let other_scope = bound(4, None).scope();
+        let other_request = SlotRequest::new(other_scope, "cue", ReadInstant::at_unix_nanos(1));
+        assert_eq!(
+            PhysicalPlan::lower_exact_recall_planned_with_slots(
+                &query,
+                &logical,
+                None,
+                &context,
+                other_request,
+                estimate,
+            ),
+            Err(ExactRecallLoweringError::Physical(
+                PhysicalPlanError::ScopeMismatch
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_recall_without_a_cue_plans_no_binding() {
+    let query = BoundQuery::new(
+        bound(3, None).scope(),
+        None,
+        Some(384),
+        RowPredicateSummary::Filtered,
+        3,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    let lane = LogicalPlan::AnnTopK(AnnTopK::new(&query, 384, 12).unwrap());
+    let logical = hydrate_ranked(&query, lane);
+    let request = SlotRequest::new(query.scope(), "", ReadInstant::at_unix_nanos(1));
+    let config = PlannerConfig::default();
+    let context = SpacePlanContext::new(&config, SpaceStats::unknown(), recall_envelope());
+    let planned = PhysicalPlan::lower_exact_recall_planned_with_slots(
+        &query, &logical, None, &context, request, None,
+    )
+    .unwrap();
+
+    let binding = planned.ranked_plan().unwrap().binding();
+    assert_eq!(binding, &SlotBindingPlan::NoCue);
+    assert_eq!(binding.probes(), 0);
 }
 
 #[test]

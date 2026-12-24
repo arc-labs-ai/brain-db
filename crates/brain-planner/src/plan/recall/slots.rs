@@ -858,6 +858,16 @@ impl<'a> RecallSlotInput<'a> {
     }
 
     pub fn resolve(&self, bound: &BoundQuery) -> Result<RecallSlots, InventoryLookupError> {
+        self.resolve_until(bound, bound.deadline())
+    }
+
+    /// [`Self::resolve`] that stops binding at `until` or the query deadline, whichever is first.
+    /// A stop leaves the stage it reached partial, with the spans bound before it.
+    pub fn resolve_until(
+        &self,
+        bound: &BoundQuery,
+        until: Instant,
+    ) -> Result<RecallSlots, InventoryLookupError> {
         let mut slots = RecallSlots::unbound(bound.row_predicate());
         if self.scope != bound.scope() || !bound.has_cue() {
             return Ok(slots);
@@ -884,7 +894,7 @@ impl<'a> RecallSlotInput<'a> {
         let bound_spans = Binding {
             input: self,
             cue: &cue,
-            deadline: bound.deadline(),
+            deadline: until.min(bound.deadline()),
         }
         .resolve(hint, &mut budget);
         slots.probes = INVENTORY_PROBES - budget.probes_left();
@@ -1823,8 +1833,8 @@ mod tests {
         )
     }
 
-    fn bind(inventory: &dyn SlotInventory, cue: &str) -> super::RecallSlots {
-        let bound = BoundQuery::new(
+    fn bound_cue(cue: &str) -> BoundQuery {
+        BoundQuery::new(
             scope(),
             Some(cue),
             None,
@@ -1832,7 +1842,11 @@ mod tests {
             10,
             Instant::now() + Duration::from_secs(60),
         )
-        .expect("valid bound query");
+        .expect("valid bound query")
+    }
+
+    fn bind(inventory: &dyn SlotInventory, cue: &str) -> super::RecallSlots {
+        let bound = bound_cue(cue);
         RecallSlotInput::new(
             scope(),
             inventory,
@@ -1849,6 +1863,36 @@ mod tests {
             .iter()
             .map(|operand| operand.entity().resolved().copied())
             .collect()
+    }
+
+    #[test]
+    fn binding_until_a_passed_instant_stops_before_any_probe() {
+        let inventory = Inventory {
+            probes_per_relation_span: 1,
+        };
+        let cue = "Nate";
+        let bound = bound_cue(cue);
+        let input = RecallSlotInput::new(
+            bound.scope(),
+            &inventory,
+            cue,
+            ReadInstant::at_unix_nanos(1),
+        );
+
+        let complete = input.resolve(&bound).unwrap();
+        assert_eq!(complete.status(), RecallSlotStatus::Complete);
+        assert_eq!(subjects(&complete), vec![Some(NATE)]);
+
+        let partial = input.resolve_until(&bound, Instant::now()).unwrap();
+        assert_eq!(
+            partial.status(),
+            RecallSlotStatus::Partial {
+                stage: SlotStage::Subjects,
+                stop: SlotStop::Deadline,
+            }
+        );
+        assert_eq!(partial.probes_used(), 0);
+        assert!(partial.subjects().is_empty());
     }
 
     #[test]

@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use brain_planner::executor::statement_lanes::StatementLane;
 use brain_planner::executor::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};
-use brain_planner::plan::recall::{
-    ReadInstant, RecallSlotInput, RecallTimeConstraint, ScopedRecallInventory,
-};
+use brain_planner::plan::recall::{ReadInstant, RecallTimeConstraint, SlotRequest};
 use brain_planner::query::QueryScope;
 
 use crate::error::OpError;
@@ -12,20 +10,14 @@ use crate::error::OpError;
 use super::ResidentRecall;
 
 impl ResidentRecall {
-    /// The cue's slot input, read at the current instant: a relation binds
-    /// only through claims live now.
-    pub fn subject_slot_input<'a>(
-        &'a self,
-        scope: QueryScope,
-        inventory: &'a ScopedRecallInventory<'a>,
-    ) -> RecallSlotInput<'a> {
-        RecallSlotInput::new(
+    /// The cue's slot request, read at the current instant: a relation binds only through claims live now.
+    pub fn slot_request(&self, scope: QueryScope) -> SlotRequest {
+        SlotRequest::new(
             scope,
-            inventory,
-            &self.request.cue_text,
+            self.request.cue_text.clone(),
             ReadInstant::at_unix_nanos(crate::clock::now_unix_nanos()),
         )
-        .with_subject_hint(&self.request.subject_name)
+        .with_subject_hint(self.request.subject_name.clone())
         .with_time(RecallTimeConstraint {
             event_from_unix_nanos: self.request.age_bound_unix_nanos,
             record_as_of_unix_nanos: self.request.as_of_record_time_unix_nanos,

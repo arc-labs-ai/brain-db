@@ -1,11 +1,12 @@
 use std::mem::discriminant;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
 
 use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
 use crate::error::PlanError;
 use crate::plan::recall::{
-    RankedRecallWork, RecallSlotInput, RecallSlots, ScopedRecallLoweringError, StatementKindBudgets,
+    RankedRecallPlan, ReverseReserve, SlotBindingPlan, SlotRequest, StatementKindBudgets,
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, TEXT_BYTES,
@@ -119,7 +120,8 @@ impl ExactRecallPlan {
 #[derive(Debug, PartialEq)]
 pub struct PlannedRecall {
     plan: ExactRecallPlan,
-    ranked_work: Option<RankedRecallWork>,
+    bound: BoundQuery,
+    ranked_plan: Option<RankedRecallPlan>,
     estimated_cost_ms: f32,
 }
 
@@ -129,10 +131,16 @@ impl PlannedRecall {
         &self.plan
     }
 
-    /// The frozen slots and budgets that accompany the ranked pipeline.
+    /// The ranked pipeline's budgets, reverse reserve and slot binding, bound by the executor.
     #[must_use]
-    pub fn ranked_work(&self) -> Option<&RankedRecallWork> {
-        self.ranked_work.as_ref()
+    pub fn ranked_plan(&self) -> Option<&RankedRecallPlan> {
+        self.ranked_plan.as_ref()
+    }
+
+    /// The bound query the plan was lowered from: its scope, cue presence, row predicate and deadline.
+    #[must_use]
+    pub fn bound(&self) -> &BoundQuery {
+        &self.bound
     }
 
     /// Cost in milliseconds, charging the cue embedding as a cache miss.
@@ -223,23 +231,20 @@ impl PhysicalPlan {
         lower_planned(bound, logical, claim, context, None)
     }
 
-    /// Lowers a ranked query with the inventory of its admitted generation.
-    pub fn lower_exact_recall_planned_with_inventory(
+    /// Lowers a ranked recall whose slots bind from `request` as the first execution stage;
+    /// `estimate` is the shard's measured binding time. Reads no inventory.
+    pub fn lower_exact_recall_planned_with_slots(
         bound: &BoundQuery,
         logical: &LogicalPlan,
         claim: Option<&ClaimLookup>,
         context: &SpacePlanContext<'_>,
-        input: &RecallSlotInput<'_>,
-    ) -> Result<PlannedRecall, ScopedRecallLoweringError> {
-        if input.scope() != bound.scope() || logical.scope() != bound.scope() {
-            return Err(ExactRecallLoweringError::from(PhysicalPlanError::ScopeMismatch).into());
+        request: SlotRequest,
+        estimate: Option<Duration>,
+    ) -> Result<PlannedRecall, ExactRecallLoweringError> {
+        if request.scope() != bound.scope() || logical.scope() != bound.scope() {
+            return Err(PhysicalPlanError::ScopeMismatch.into());
         }
-        let slots = if is_empty(logical) {
-            RecallSlots::unbound(bound.row_predicate())
-        } else {
-            input.resolve(bound)?
-        };
-        Ok(lower_planned(bound, logical, claim, context, Some(slots))?)
+        lower_planned(bound, logical, claim, context, Some((request, estimate)))
     }
 }
 
@@ -248,7 +253,7 @@ fn lower_planned(
     logical: &LogicalPlan,
     claim: Option<&ClaimLookup>,
     context: &SpacePlanContext<'_>,
-    slots: Option<RecallSlots>,
+    slots: Option<(SlotRequest, Option<Duration>)>,
 ) -> Result<PlannedRecall, ExactRecallLoweringError> {
     let configured = context.config().statement_candidates.get();
     let stats = context.stats();
@@ -261,15 +266,29 @@ fn lower_planned(
         (true, Some(_)) => configured,
         (true, None) => configured.min(stats.claims().unwrap_or_default()),
     };
-    let slots = slots.unwrap_or_else(|| RecallSlots::unbound(bound.row_predicate()));
-    let work = RankedRecallWork::new(slots, StatementKindBudgets::new(statement_candidates));
-    let plan = lower_shape(bound, logical, claim, context, &work)?;
-    let ranked_work = plan.pipeline().is_some().then_some(work);
+    let reverse = match &slots {
+        Some(_) => ReverseReserve::plan(bound.has_cue(), stats.claims()),
+        None => ReverseReserve::None,
+    };
+    let binding = match slots {
+        Some((request, estimate)) if bound.has_cue() && !is_empty(logical) => {
+            SlotBindingPlan::unbound(request, estimate)
+        }
+        _ => SlotBindingPlan::NoCue,
+    };
+    let ranked = RankedRecallPlan::new(
+        StatementKindBudgets::new(statement_candidates),
+        reverse,
+        binding,
+    );
+    let plan = lower_shape(bound, logical, claim, context, &ranked)?;
+    let ranked_plan = plan.pipeline().is_some().then_some(ranked);
     let estimated_cost_ms =
         check_space_recall_budget(&plan, context, false).map_err(ExactRecallLoweringError::Cost)?;
     Ok(PlannedRecall {
         plan,
-        ranked_work,
+        bound: *bound,
+        ranked_plan,
         estimated_cost_ms,
     })
 }
@@ -279,9 +298,9 @@ fn lower_shape(
     logical: &LogicalPlan,
     claim: Option<&ClaimLookup>,
     context: &SpacePlanContext<'_>,
-    work: &RankedRecallWork,
+    ranked: &RankedRecallPlan,
 ) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
-    let ranked = lower_ranked(bound, logical, context, work)?;
+    let ranked = lower_ranked(bound, logical, context, ranked)?;
     let Some(claim) = claim else {
         return Ok(match ranked {
             Some(plan) => ExactRecallPlan::Pipeline(plan),
@@ -311,7 +330,7 @@ fn lower_ranked(
     bound: &BoundQuery,
     logical: &LogicalPlan,
     context: &SpacePlanContext<'_>,
-    work: &RankedRecallWork,
+    ranked: &RankedRecallPlan,
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
     if logical.scope() != bound.scope() {
         return Err(PhysicalPlanError::ScopeMismatch.into());
@@ -336,7 +355,7 @@ fn lower_ranked(
         LogicalPlan::Fuse(fuse) => fuse.inputs(),
         lane => std::slice::from_ref(lane),
     };
-    let Some(ranked) = lower_fusion(bound, lanes, context, work, limit.limit())? else {
+    let Some(ranked) = lower_fusion(bound, lanes, context, ranked, limit.limit())? else {
         return Ok(None);
     };
     let candidates = limit.limit().get() as u64;
@@ -373,7 +392,7 @@ fn lower_fusion(
     bound: &BoundQuery,
     inputs: &[LogicalPlan],
     context: &SpacePlanContext<'_>,
-    work: &RankedRecallWork,
+    ranked: &RankedRecallPlan,
     limit: NonZeroUsize,
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
     let lanes = inputs
@@ -382,7 +401,7 @@ fn lower_fusion(
     let mut lowered = Vec::with_capacity(inputs.len());
     let mut strategies = Vec::with_capacity(inputs.len());
     let mut retrieval = Vec::with_capacity(inputs.len() + 2);
-    let reverse = work.reverse();
+    let reverse = ranked.reverse().budget();
     // Passage lexical and reverse candidates share capacity in the fusion pool.
     let lexical_candidates = LEXICAL_CANDIDATES - reverse.candidates();
     retrieval.push(OperatorBudget::new(
@@ -425,7 +444,7 @@ fn lower_fusion(
     if lowered.is_empty() {
         return Ok(None);
     }
-    let statement_candidates = work.statements().total().candidates();
+    let statement_candidates = ranked.statements().total().candidates();
     if statement_candidates > 0 {
         let budget = OperatorBudget::new(statement_candidates, statement_candidates, 0, 0);
         retrieval.push(budget);

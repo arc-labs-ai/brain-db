@@ -145,8 +145,8 @@ mod tests {
 
     use super::AggregateOperator;
     use crate::plan::recall::{
-        AnswerTypeCandidate, RankedRecallWork, RecallSlotInput, RecallSlots, SlotInventory,
-        StatementKindBudgets,
+        AnswerTypeCandidate, RankedRecallPlan, RecallSlotInput, RecallSlots, ReverseReserve,
+        SlotBindingPlan, SlotInventory, StatementKindBudgets,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_metadata::tables::entity_mention::{
@@ -374,10 +374,12 @@ mod tests {
             AggregateOperator::plan(&RecallSlots::unbound(RowPredicateSummary::Unfiltered)),
             None
         );
-        let work = RankedRecallWork::new(
-            RecallSlots::unbound(RowPredicateSummary::Unfiltered),
+        let work = RankedRecallPlan::new(
             StatementKindBudgets::new(0),
-        );
+            ReverseReserve::None,
+            SlotBindingPlan::NoCue,
+        )
+        .bind(RecallSlots::unbound(RowPredicateSummary::Unfiltered));
         assert_eq!(work.aggregate(), None);
     }
 
@@ -385,7 +387,12 @@ mod tests {
     fn ranked_work_carries_the_aggregate_its_slots_plan() {
         let slots = bind("Which drugs has Maria prescribed?");
         let expected = AggregateOperator::plan(&slots);
-        let work = RankedRecallWork::new(slots, StatementKindBudgets::new(0));
+        let work = RankedRecallPlan::new(
+            StatementKindBudgets::new(0),
+            ReverseReserve::None,
+            SlotBindingPlan::NoCue,
+        )
+        .bind(slots);
         assert!(expected.is_some());
         assert_eq!(work.aggregate(), expected.as_ref());
     }

@@ -51,14 +51,15 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, RankedRecallWork, RecallSlotStatus, RecallSlots,
-    RelationSlot, SaidAtWindow, SlotResolution, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, RankedRecallPlan, RankedRecallWork, RecallSlotInput,
+    RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution, SlotStop,
+    StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
-    AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
-    PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope, RowPredicateSummary,
-    UnaryOperator, VectorAccess, VectorAccessStats, VectorPath, EXACT_RECALL_BUDGET,
-    VECTOR_CANDIDATES,
+    AccessStrategy, BoundQuery, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget,
+    OperatorMetrics, PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope,
+    RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorPath,
+    EXACT_RECALL_BUDGET, VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
     CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
@@ -1700,11 +1701,17 @@ pub struct ExactRecallOutput {
     walk: Option<RecalledWalk>,
     vector: Option<VectorLaneOutcome>,
     planning: Option<RecallPlanning>,
+    binding: Option<SlotBinding>,
 }
 
-/// How long a planned recall took to plan, read from the clock around planning only: the
-/// space statistics read from the snapshot, and the whole plan (statistics, the recall
-/// read's admission and lowering) up to the first executed operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SlotBinding {
+    elapsed: Duration,
+    stop: Option<SlotStop>,
+}
+
+/// How long a planned recall took to plan: the space statistics read from the snapshot
+/// and the total time through lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecallPlanning {
     statistics: Duration,
@@ -1779,6 +1786,17 @@ impl ExactRecallOutput {
     /// elsewhere.
     pub fn planning(&self) -> Option<RecallPlanning> {
         self.planning
+    }
+
+    /// How long the bind stage took; `None` when the plan bound no slots.
+    pub fn binding(&self) -> Option<Duration> {
+        self.binding.map(|binding| binding.elapsed)
+    }
+
+    /// Why the bind stage stopped before binding every stage: its share or the deadline ended
+    /// (`SlotStop::Deadline`) or the inventory allowance ran out; `None` when it completed or did not run.
+    pub fn binding_stop(&self) -> Option<SlotStop> {
+        self.binding.and_then(|binding| binding.stop)
     }
 
     /// What the hits' matched statements and the planned sets state; empty
@@ -2729,6 +2747,63 @@ fn exact_recall_budget() -> QueryBudget {
     EXACT_RECALL_BUDGET
 }
 
+/// Binds the plan's slots as the recall's first execution stage. A plan that binds nothing
+/// gets unbound slots and charges no binding. Otherwise binding runs against the admitted
+/// read's inventory until the end of its share of the time left, measured from the shard's
+/// binding, the planned memory-vector lane and the space's rest costs, or until the request
+/// deadline when binding is unmeasured; its time is recorded into the shard's binding cost.
+fn bind_slots(
+    ranked: &RankedRecallPlan,
+    bound: &BoundQuery,
+    admitted: Option<&ResidentRecallRead<'_>>,
+    access: Option<&MemoryAccess<'_>>,
+    lane: Option<Duration>,
+    deadline: &QueryDeadline,
+) -> RecallResult<(RankedRecallWork, Option<SlotBinding>)> {
+    let Some(request) = ranked.binding().request() else {
+        return Ok((
+            ranked.bind(RecallSlots::unbound(bound.row_predicate())),
+            None,
+        ));
+    };
+    let read = admitted.ok_or(QueryExecutionError::InvalidRecallPlan)?;
+    let started = Instant::now();
+    let expires = deadline.expires_at();
+    let share = access.and_then(|access| access.costs.bind_share(access.vectors, lane));
+    let until = share.map_or(expires, |share| {
+        started
+            .checked_add(share.of(expires.saturating_duration_since(started)))
+            .map_or(expires, |until| until.min(expires))
+    });
+    let slots = read
+        .with_inventory(|inventory| {
+            RecallSlotInput::from_request(request, inventory).resolve_until(bound, until)
+        })
+        .map_err(|error| {
+            QueryExecutionError::from(ResidentSpaceRecordsError::SearchIndex(error.to_string()))
+        })?;
+    let elapsed = started.elapsed();
+    if let Some(access) = access {
+        access.costs.record_bind(elapsed);
+    }
+    let stop = match slots.status() {
+        RecallSlotStatus::Partial { stop, .. } => Some(stop),
+        _ => None,
+    };
+    Ok((ranked.bind(slots), Some(SlotBinding { elapsed, stop })))
+}
+
+fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
+    match plan {
+        PhysicalPlan::Access(node) => match node.strategy() {
+            AccessStrategy::Vector(access) => Some(access),
+            _ => None,
+        },
+        PhysicalPlan::Unary(node) => planned_vector_access(node.input()),
+        PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(planned_vector_access),
+    }
+}
+
 impl ResidentSpaceRead {
     /// Lower and execute on the same records snapshot and authorized overlay.
     pub fn plan_and_execute_recall<K, E>(
@@ -2739,7 +2814,7 @@ impl ResidentSpaceRead {
         mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         capture_trace: bool,
         (plan, map_error): (
-            impl FnOnce(SpaceStats, Option<&ResidentRecallRead<'_>>) -> Result<PlannedRecall, E>,
+            impl FnOnce(SpaceStats) -> Result<PlannedRecall, E>,
             impl Fn(QueryExecutionError) -> E,
         ),
     ) -> Result<ExactRecallOutput, E>
@@ -2779,9 +2854,7 @@ impl ResidentSpaceRead {
                     vector_access,
                 )?;
                 let statistics = planning_started.elapsed();
-                let admitted =
-                    resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
-                let planned = match plan(stats, admitted.as_ref()) {
+                let planned = match plan(stats) {
                     Ok(planned) => planned,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -2789,10 +2862,31 @@ impl ResidentSpaceRead {
                     statistics,
                     total: planning_started.elapsed(),
                 };
+                let admitted =
+                    resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
+                let (work, binding) = match planned.ranked_plan() {
+                    Some(ranked) => {
+                        let lane = planned
+                            .plan()
+                            .pipeline()
+                            .and_then(planned_vector_access)
+                            .map_or(Some(Duration::ZERO), |access| access.estimate());
+                        let (work, binding) = bind_slots(
+                            ranked,
+                            planned.bound(),
+                            admitted.as_ref(),
+                            inputs.memory_access.as_ref(),
+                            lane,
+                            &deadline,
+                        )?;
+                        (Some(work), binding)
+                    }
+                    None => (None, None),
+                };
                 let execute = Instant::now();
                 let mut output = resident.execute_recall(
                     (&context, &deadline),
-                    (planned.plan(), planned.ranked_work()),
+                    (planned.plan(), work.as_ref()),
                     (&inputs, admitted.as_ref(), retrieval_end),
                     &accepts,
                     keys,
@@ -2802,11 +2896,12 @@ impl ResidentSpaceRead {
                     access.record(output.vector, execute.elapsed());
                 }
                 output.planning = Some(planning);
+                output.binding = binding;
                 if let Some(read) = admitted.as_ref() {
                     let walk = output.walk.take();
                     output.evidence = RecallEvidence::read(
                         read,
-                        planned.ranked_work(),
+                        work.as_ref(),
                         output
                             .hits
                             .iter()
@@ -3963,6 +4058,7 @@ impl ResidentSpaceUse {
             walk: walk_outcome,
             vector: vector_outcome,
             planning: None,
+            binding: None,
         })
     }
 

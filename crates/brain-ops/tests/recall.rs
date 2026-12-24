@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brain_core::bounds::SlotStoreBounds;
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, SourceIdentity};
 use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{
@@ -72,7 +73,9 @@ use brain_ops::{OpError, TxnStore};
 use brain_planner::executor::statement_lanes::{
     StatementLane, StatementScoreQuery, StatementScorer,
 };
-use brain_planner::executor::{QueryDeadline, QueryExecutionError};
+use brain_planner::executor::{
+    QueryDeadline, QueryExecutionError, ResidentSpaceVectors, VectorAccessCosts,
+};
 use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
 use brain_protocol::envelope::response::RecallResponseFrame;
 use brain_protocol::ops::memory::{
@@ -1779,6 +1782,96 @@ fn binds_subject(trace: &MultihopRecallTrace, entity: EntityId) -> bool {
             ..
         } if value.0 == entity.to_bytes())
         })
+}
+
+fn seeded_binding_corpus() -> (Corpus, EntityId) {
+    let corpus = Corpus::new();
+    let space = corpus.0.space;
+    let source = corpus.seed(PASSAGE, 42);
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let subject = corpus.entity(&txn, space, NAME, source);
+    let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+    corpus.fact(&txn, subject, predicate, source, "pottery");
+    txn.commit().unwrap();
+    (corpus, subject)
+}
+
+fn binding_access(corpus: &Corpus) -> (Arc<ResidentSpaceVectors>, Arc<VectorAccessCosts>) {
+    let identity = corpus.0.published.read(corpus.0.space).identity();
+    (
+        ResidentSpaceVectors::new(identity, SlotStoreBounds::default()),
+        Arc::new(VectorAccessCosts::default()),
+    )
+}
+
+async fn recall_with_binding_costs(
+    corpus: &Corpus,
+    request: RecallRequest,
+    vectors: &Arc<ResidentSpaceVectors>,
+    costs: &Arc<VectorAccessCosts>,
+) -> Result<RecallResponseFrame, OpError> {
+    let space = corpus.0.space;
+    let prepared = corpus.prepare(space, request).await?;
+    corpus.execute(space, prepared.with_memory_access(vectors, costs), None)
+}
+
+#[test]
+fn the_bind_stage_records_its_time_outside_planning() {
+    run_in_glommio(|| async {
+        let (corpus, subject) = seeded_binding_corpus();
+        let (vectors, costs) = binding_access(&corpus);
+        let frame = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert!(costs.bind_estimate().is_some());
+        assert!(binds_subject(multihop(&frame), subject));
+        assert!(frame.trace.as_ref().unwrap().plan_bind_micros.is_some());
+    });
+}
+
+#[test]
+fn slot_binding_past_its_share_answers_with_partial_slots() {
+    run_in_glommio(|| async {
+        let (corpus, subject) = seeded_binding_corpus();
+        let (vectors, costs) = binding_access(&corpus);
+        let control = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+        assert!(binds_subject(multihop(&control), subject));
+
+        let (vectors, costs) = binding_access(&corpus);
+        costs.record_bind(Duration::from_nanos(1));
+        for _ in 0..2 {
+            vectors
+                .recall_costs()
+                .record_rest(Duration::from_secs(3600));
+        }
+        let before = costs.bind_estimate();
+        let frame = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert!(!binds_subject(multihop(&frame), subject));
+        assert_ne!(costs.bind_estimate(), before);
+    });
+}
+
+#[test]
+fn a_recall_without_a_cue_charges_no_binding() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let (vectors, costs) = binding_access(&corpus);
+        let mut req = request("", "");
+        req.session_filter = Some(vec![42]);
+        let frame = recall_with_binding_costs(&corpus, req, &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert_eq!(costs.bind_estimate(), None);
+        assert_eq!(frame.trace.as_ref().unwrap().plan_bind_micros, None);
+    });
 }
 
 #[test]
