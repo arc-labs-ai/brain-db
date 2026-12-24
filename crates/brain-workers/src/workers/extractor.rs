@@ -6519,7 +6519,7 @@ async fn run_pipeline_batch(
 
 /// Convert a `StatementKind` into the wire byte the pattern uses for
 /// `StatementMention.kind`. The wire convention is `1/2/3` (matches
-/// `statement_kind_from_byte` and the LLM's `kind_to_byte`). Test-only:
+/// `statement_kind_from_byte` and `StatementMention::kind_byte`). Test-only:
 /// the production write path decodes the wire byte (`statement_kind_from_byte`)
 /// but never re-encodes one — kind is carried as `StatementKind` end-to-end.
 #[cfg(test)]
@@ -17883,6 +17883,56 @@ define kind audit_entry {
             });
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
             assert_eq!(env.detector.runs.get(), 3);
+        }
+
+        #[test]
+        fn space_drain_initial_attempt_commits_saved_abandonment() {
+            use brain_metadata::tables::extractor_audit::{
+                record_apply_failure, ApplyAttemptScope,
+            };
+
+            let mut env = setup(None);
+            env.worker.retry_policy.max_apply_attempts_per_memory = 1;
+            let target = target();
+            let memory = input(1);
+            let id = memory.memory_id();
+            let scope = ApplyAttemptScope::new(
+                target.namespace(),
+                target.space(),
+                memory.attempt().unwrap(),
+            );
+            let receipt =
+                failed_attempt(SpaceStageFailure::Detect(DetectFailure::Provider)).unwrap();
+            {
+                let store = env.ctx.ops.executor.stores.shared();
+                let txn = store.write_txn().unwrap();
+                assert_eq!(
+                    record_apply_failure(
+                        &txn,
+                        scope,
+                        &receipt,
+                        0,
+                        env.worker.retry_policy.max_apply_attempts_per_memory,
+                        false,
+                    )
+                    .unwrap(),
+                    (1, true)
+                );
+                txn.commit().unwrap();
+            }
+            let port = FakePort::new(env.running.clone(), vec![(target, vec![memory])]);
+
+            let report = phase(&env, &port);
+
+            assert_eq!(
+                env.detector.runs.get(),
+                0,
+                "saved abandonment skips detection"
+            );
+            assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+            assert_eq!((report.settled, report.abandoned), (1, 1));
+            assert_eq!(*port.failure_receipts.borrow(), vec![(id, receipt)]);
+            assert!(port.queued(target).is_empty());
         }
 
         #[test]
