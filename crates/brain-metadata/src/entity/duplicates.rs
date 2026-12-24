@@ -37,7 +37,7 @@ use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::ops::{
-    entity_get_inside_wtxn, entity_identity_get, entity_identity_get_inside_wtxn,
+    entity_canonical_name_inside_wtxn, entity_identity_get, entity_identity_get_inside_wtxn,
     entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_views, normalize_name,
     rendered_name_from, resolve_survivor, EntityOpError, MentionResidency, MERGE_REDIRECT_MAX_HOPS,
 };
@@ -734,9 +734,7 @@ pub fn propose_reference_merges(
         return Ok(0);
     }
     let scope = row.scope();
-    let name_of = |id: EntityId| -> Result<Option<String>, EntityOpError> {
-        Ok(entity_get_inside_wtxn(wtxn, keys, id)?.and_then(|rendered| rendered.canonical_name))
-    };
+    let name_of = |id| entity_canonical_name_inside_wtxn(wtxn, keys, id);
     let Some(name) = name_of(entity)? else {
         return Ok(0);
     };

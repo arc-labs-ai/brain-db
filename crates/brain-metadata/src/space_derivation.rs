@@ -35,7 +35,7 @@ use crate::assertion_ports::AdmissionInput;
 use crate::assertion_ports::{OwnerRefusal, PreparedAssertionSet};
 use crate::entity::duplicates::{FuzzyVerdict, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE};
 use crate::entity::ops::{
-    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
+    entity_canonical_name_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
 };
 use crate::entity::types::declared_entity_type_lookup;
@@ -3782,7 +3782,7 @@ fn entity_name(
     keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<Option<String>, SpaceDerivationError> {
-    Ok(entity_get_inside_wtxn(txn, keys, id)?.and_then(|e| e.canonical_name))
+    Ok(entity_canonical_name_inside_wtxn(txn, keys, id)?)
 }
 
 // ---------------------------------------------------------------------------
