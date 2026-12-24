@@ -1703,6 +1703,22 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self.evict_one()
     }
 
+    /// Evict one slot as [`Self::evict_idle`] does, waiting on residency
+    /// notifications until a slot is idle: a lane that goes idle, a release
+    /// or a drain each notify, so no wait outlives the state it waits for.
+    #[cfg(test)]
+    pub async fn evict_once_idle(&self) {
+        loop {
+            let seen = self.signal.epoch();
+            if self.evict_one() {
+                return;
+            }
+            if let Some(notified) = self.signal.listen(seen) {
+                let _ = notified.recv_async().await;
+            }
+        }
+    }
+
     /// Evict one idle, unreferenced slot chosen by CLOCK: withdraw its read
     /// and start draining its records. Returns whether a slot was evicted.
     fn evict_one(&self) -> bool {

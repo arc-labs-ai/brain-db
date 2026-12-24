@@ -258,9 +258,7 @@ mod tests {
 
                     let read = published.records().try_read(published.identity()).unwrap();
                     drop(published);
-                    while !owner.registry.evict_idle() {
-                        glommio::timer::sleep(Duration::from_millis(1)).await;
-                    }
+                    owner.registry.evict_once_idle().await;
                     assert!(owner.registry.resident(key).is_none());
 
                     let budget = NonZeroUsize::MIN;
