@@ -208,8 +208,8 @@ pub enum MergeBound {
     Statements { statements: usize },
 }
 
-/// Most statements one merge reroutes; a merge whose merged entity is the
-/// subject or object of more is refused.
+/// Maximum statement reroute records per merge, including retained history
+/// entries whose statement rows have been reclaimed.
 pub const MERGE_REROUTE_MAX_STATEMENTS: usize = 4096;
 
 /// Minimum confidence for a wire-initiated merge to apply.
@@ -377,7 +377,10 @@ pub fn merge_entity(
         .collect();
     let settled_relations =
         relation_settle_merged_slots(wtxn, scope, &rerouted_ids, now_unix_nanos)?;
-    let statements_rerouted = u32::try_from(rerouted_statements.len()).unwrap_or(u32::MAX);
+    let statements_rerouted = rerouted_statements
+        .iter()
+        .filter(|record| record.subject_changed != 0 || record.object_changed != 0)
+        .count() as u32;
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
     adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, -1)?;
@@ -521,17 +524,26 @@ pub fn unmerge_entity(
 
     // 5b. Re-point every re-routed statement / relation back to the merged
     //     entity (exact reversal driven by the audit's recorded diff).
-    let moved_predicates = reverse_statement_reroutes(
+    let (moved_predicates, restored_chain_keys) = reverse_statement_reroutes(
         wtxn,
         scope,
         &audit.rerouted_statements,
         merged,
         current_survivor,
+        survivor != current_survivor,
     )?;
-    let chain_roots =
+    let mut chain_roots =
         unmerged_cell_chains(wtxn, scope, merged, current_survivor, &moved_predicates)?;
+    chain_roots.extend(restored_chain_keys.keys().copied());
     for root in chain_roots {
-        split_unmerged_statement_chain(wtxn, scope, root, merged, now_unix_nanos)?;
+        split_unmerged_statement_chain(
+            wtxn,
+            scope,
+            root,
+            (merged, current_survivor),
+            restored_chain_keys.get(&root),
+            now_unix_nanos,
+        )?;
     }
     let released =
         reverse_relation_reroutes(wtxn, &audit.rerouted_relations, merged, current_survivor)?;
@@ -652,7 +664,7 @@ fn return_classes(
 /// tier only two claims naming one object.
 ///
 /// Refuses with [`MergeBound::Statements`], before writing anything, when
-/// more than [`MERGE_REROUTE_MAX_STATEMENTS`] statements reference `merged`.
+/// the reverse record needs more than [`MERGE_REROUTE_MAX_STATEMENTS`] entries.
 fn reroute_statements(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -712,42 +724,68 @@ fn reroute_statements(
         }
     }
 
-    // Phase C — shift every entry in each affected subject chain.
-    let mut chain_delta: BTreeMap<[u8; 16], u32> = BTreeMap::new();
+    // Phase C — plan and bound the reverse record before changing any keys.
+    let mut planned_roots = BTreeSet::new();
+    // A retained entry uses the same audit record, with both row-change flags clear.
+    let mut chain_moves = BTreeMap::new();
     {
         let mut chain = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+        let mut record_count = sides.len();
         for (subj, _obj, m) in &rows {
             if !*subj {
                 continue;
             }
             let root = m.chain_root_bytes;
-            let std::collections::btree_map::Entry::Vacant(delta) = chain_delta.entry(root) else {
+            if !planned_roots.insert(root) {
                 continue;
-            };
+            }
             let lo = (ns, ag, root, 0);
+            let hi = (ns, ag, root, u32::MAX);
             let Some(max_version) = chain
-                .range(lo..=(ns, ag, root, u32::MAX))?
+                .range(lo..=hi)?
                 .next_back()
                 .transpose()?
                 .map(|(key, _)| key.value().3)
             else {
                 continue;
             };
-            let mut upper = std::ops::Bound::Included((ns, ag, root, max_version));
-            loop {
-                let entry = chain
-                    .range((std::ops::Bound::Included(lo), upper))?
-                    .next_back()
-                    .transpose()?
-                    .map(|(key, id)| (key.value(), id.value()));
-                let Some((key, id)) = entry else {
-                    break;
-                };
-                chain.remove(&key)?;
-                chain.insert(&(ns, ag, root, key.3.saturating_add(max_version)), &id)?;
-                upper = std::ops::Bound::Excluded(key);
+            for entry in chain.range(lo..=hi)? {
+                let (key, id) = entry?;
+                let id = id.value();
+                if !sides.contains_key(&id) {
+                    record_count += 1;
+                    if record_count > MERGE_REROUTE_MAX_STATEMENTS {
+                        return Err(EntityMergeOpError::BoundExceeded(MergeBound::Statements {
+                            statements: record_count,
+                        }));
+                    }
+                }
+                let old_version = key.value().3;
+                let new_version = old_version.checked_add(max_version).ok_or(
+                    crate::statement::StatementOpError::InvalidArgument(
+                        "statement chain version exceeds u32",
+                    ),
+                )?;
+                chain_moves.insert(
+                    id,
+                    StatementReroute {
+                        statement_id_bytes: id,
+                        subject_changed: 0,
+                        object_changed: 0,
+                        old_version,
+                        new_version,
+                        chain_root_bytes: root,
+                    },
+                );
             }
-            delta.insert(max_version);
+        }
+        for record in chain_moves.values() {
+            let root = record.chain_root_bytes;
+            chain.remove(&(ns, ag, root, record.old_version))?;
+            chain.insert(
+                &(ns, ag, root, record.new_version),
+                &record.statement_id_bytes,
+            )?;
         }
     }
 
@@ -763,7 +801,18 @@ fn reroute_statements(
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
     for (subj, obj, mut m) in rows {
         let old_version = m.version;
-        let mut new_version = old_version;
+        let mut record = chain_moves
+            .remove(&m.statement_id_bytes)
+            .unwrap_or(StatementReroute {
+                statement_id_bytes: m.statement_id_bytes,
+                subject_changed: 0,
+                object_changed: 0,
+                old_version,
+                new_version: old_version,
+                chain_root_bytes: m.chain_root_bytes,
+            });
+        record.subject_changed = u8::from(subj);
+        record.object_changed = u8::from(obj);
 
         if obj {
             byo.remove(&object_index_key_of(&m, merged_b))?;
@@ -776,9 +825,6 @@ fn reroute_statements(
         }
 
         if subj {
-            let delta = chain_delta.get(&m.chain_root_bytes).copied().unwrap_or(0);
-            new_version = old_version.saturating_add(delta);
-
             bys.remove(&(
                 ns,
                 ag,
@@ -822,19 +868,12 @@ fn reroute_statements(
             recelled.insert(m.predicate_id);
 
             m.subject_entity_bytes = survivor_bytes;
-            m.version = new_version;
         }
-
+        m.version = record.new_version;
         st.put_graph_row(&m.statement_id_bytes, &m)?;
-        records.push(StatementReroute {
-            statement_id_bytes: m.statement_id_bytes,
-            subject_changed: u8::from(subj),
-            object_changed: u8::from(obj),
-            old_version,
-            new_version,
-            chain_root_bytes: m.chain_root_bytes,
-        });
+        records.push(record);
     }
+    records.extend(chain_moves.into_values());
 
     // The contest over a cell moves with the cell. §6c keeps a durable row
     // naming the contesting claims and §5b reads it to tell a contested cell
@@ -1022,6 +1061,8 @@ fn merged_from_key(
     )
 }
 
+type RestoredChainKeys = BTreeMap<[u8; 16], BTreeSet<u32>>;
+
 /// Reverse [`reroute_statements`] using the recorded diff: re-point each
 /// statement's subject / object back to `merged` and restore the version
 /// + chain-table key.
@@ -1031,10 +1072,12 @@ fn reverse_statement_reroutes(
     records: &[StatementReroute],
     merged: EntityId,
     survivor: EntityId,
-) -> Result<BTreeSet<u32>, EntityMergeOpError> {
+    nested: bool,
+) -> Result<(BTreeSet<u32>, RestoredChainKeys), EntityMergeOpError> {
     let mut moved_predicates = BTreeSet::new();
+    let mut restored_keys = RestoredChainKeys::new();
     if records.is_empty() {
-        return Ok(moved_predicates);
+        return Ok((moved_predicates, restored_keys));
     }
     let ns = scope.namespace_id;
     let ag = scope.space_id_bytes;
@@ -1046,15 +1089,64 @@ fn reverse_statement_reroutes(
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
     let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
+    let mut nested_keys = BTreeMap::new();
+    let recorded_ids: BTreeSet<_> = records
+        .iter()
+        .filter(|record| nested && record.new_version != record.old_version)
+        .map(|record| record.statement_id_bytes)
+        .collect();
     for r in records {
-        let Some(mut m) = st.get(r.statement_id_bytes)?.map(|g| g.value()) else {
+        let row = st.get(r.statement_id_bytes)?.map(|g| g.value());
+        let mut restored_version = None;
+        if r.new_version != r.old_version {
+            let root = r.chain_root_bytes;
+            let current_version = match &row {
+                Some(row) if row.subject_entity_bytes == survivor_b => Some(row.version),
+                Some(_) => None,
+                None if nested => {
+                    // An ancestor merge may have shifted the retained key again.
+                    if let std::collections::btree_map::Entry::Vacant(keys) =
+                        nested_keys.entry(root)
+                    {
+                        let mut versions = BTreeMap::new();
+                        for entry in cht.range((ns, ag, root, 0)..=(ns, ag, root, u32::MAX))? {
+                            let (key, id) = entry?;
+                            if recorded_ids.contains(&id.value()) {
+                                versions.insert(id.value(), key.value().3);
+                            }
+                        }
+                        keys.insert(versions);
+                    }
+                    nested_keys[&root]
+                        .get(&r.statement_id_bytes)
+                        .copied()
+                        .filter(|version| *version >= r.new_version)
+                }
+                None => Some(r.new_version),
+            };
+            if let Some(version) = current_version {
+                // A reclaimed tail has no key, and a later statement may
+                // have reused its version.
+                let key = (ns, ag, root, version);
+                if cht
+                    .get(&key)?
+                    .is_some_and(|id| id.value() == r.statement_id_bytes)
+                {
+                    cht.remove(&key)?;
+                    cht.insert(&(ns, ag, root, r.old_version), &r.statement_id_bytes)?;
+                    restored_keys.entry(root).or_default().insert(r.old_version);
+                    restored_version = Some(r.old_version);
+                }
+            }
+        }
+        let Some(mut m) = row else {
             continue;
         };
 
         let current_object_key = object_index_key_of(&m, survivor_b);
         let move_object = r.object_changed != 0 && byo.get(&current_object_key)?.is_some();
         let move_subject = r.subject_changed != 0 && m.subject_entity_bytes == survivor_b;
-        if !move_object && !move_subject {
+        if !move_object && !move_subject && restored_version.is_none() {
             continue;
         }
 
@@ -1103,22 +1195,16 @@ fn reverse_statement_reroutes(
                 &m.statement_id_bytes,
             )?;
 
-            if m.version != r.old_version {
-                cht.remove(&(ns, ag, m.chain_root_bytes, m.version))?;
-                cht.insert(
-                    &(ns, ag, m.chain_root_bytes, r.old_version),
-                    &m.statement_id_bytes,
-                )?;
-            }
-
             moved_predicates.insert(m.predicate_id);
             m.subject_entity_bytes = merged_b;
-            m.version = r.old_version;
+        }
+        if let Some(version) = restored_version {
+            m.version = version;
         }
 
         st.put_graph_row(&m.statement_id_bytes, &m)?;
     }
-    Ok(moved_predicates)
+    Ok((moved_predicates, restored_keys))
 }
 
 /// Include both cells' histories so a supersession link between separate
@@ -1159,37 +1245,58 @@ fn split_unmerged_statement_chain(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
     root: [u8; 16],
-    restored: EntityId,
+    subjects: (EntityId, EntityId),
+    restored_versions: Option<&BTreeSet<u32>>,
     now_unix_nanos: u64,
 ) -> Result<(), EntityMergeOpError> {
-    use crate::statement::{resolve::currency_byte, StatementOpError};
+    use crate::statement::resolve::currency_byte;
+    use crate::tables::statement::subject_kind_byte;
 
+    let (restored, survivor) = subjects;
     let ns = scope.namespace_id;
     let space = scope.space_id_bytes;
     let mut chain = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     let mut statements = wtxn.open_statement_rows_mut()?;
-    let mut rows = Vec::new();
+    let mut entries = Vec::new();
     for entry in chain.range((ns, space, root, 0)..=(ns, space, root, u32::MAX))? {
-        let (_, id) = entry?;
-        let id = id.value();
-        let row = statements
-            .get(id)?
-            .map(|guard| guard.value())
-            .ok_or(StatementOpError::NotFound(id.into()))?;
-        rows.push(row);
+        let (key, id) = entry?;
+        entries.push((key.value().3, id.value()));
     }
 
     let mut segment_root = root;
     let mut first_version = None;
     let mut prior_subject = None;
-    for mut row in rows {
+    for (version, id) in entries {
+        let row = statements.get(id)?.map(|guard| guard.value());
+        let subject = row
+            .as_ref()
+            .map(|row| (row.subject_kind, row.subject_entity_bytes))
+            .or_else(|| {
+                restored_versions.map(|versions| {
+                    let entity = if versions.contains(&version) {
+                        restored
+                    } else {
+                        survivor
+                    };
+                    (subject_kind_byte::ENTITY, entity.to_bytes())
+                })
+            })
+            .or(prior_subject);
+        if prior_subject.is_some() && prior_subject != subject {
+            segment_root = id;
+            first_version = Some(version);
+        }
+        prior_subject = subject;
+
+        if let Some(first_version) = first_version {
+            chain.remove(&(ns, space, root, version))?;
+            chain.insert(&(ns, space, segment_root, version - first_version + 1), &id)?;
+        }
+        let Some(mut row) = row else {
+            continue;
+        };
         let subject = (row.subject_kind, row.subject_entity_bytes);
         let prior_links = (row.supersedes_bytes, row.superseded_by_bytes);
-        if prior_subject.is_some_and(|prior| prior != subject) {
-            segment_root = row.statement_id_bytes;
-            first_version = Some(row.version);
-        }
-        prior_subject = Some(subject);
 
         if let Some(id) = row.supersedes_bytes {
             if let Some(prior) = statements.get(id)?.map(|guard| guard.value()) {
@@ -1240,13 +1347,8 @@ fn split_unmerged_statement_chain(
         }
 
         if let Some(first_version) = first_version {
-            chain.remove(&(ns, space, root, row.version))?;
             row.chain_root_bytes = segment_root;
-            row.version = row.version - first_version + 1;
-            chain.insert(
-                &(ns, space, segment_root, row.version),
-                &row.statement_id_bytes,
-            )?;
+            row.version = version - first_version + 1;
         }
         if first_version.is_some() || prior_links != (row.supersedes_bytes, row.superseded_by_bytes)
         {

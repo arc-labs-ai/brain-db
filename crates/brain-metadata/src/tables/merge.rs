@@ -50,16 +50,12 @@ pub mod actor_kind {
 }
 
 // ---------------------------------------------------------------------------
-// Re-route records — the exact per-row diff unmerge replays in reverse.
+// Re-route records — the exact changes unmerge replays in reverse.
 // ---------------------------------------------------------------------------
 
-/// One statement re-routed off the merged entity during a merge.
-///
-/// A statement is re-routed on its subject side (subject was the merged
-/// entity), its object side (object was `Entity(merged)`), or both
-/// (a self-referential statement). The subject-side reroute bumps the
-/// row `version`; `old_version` / `new_version` capture that so unmerge
-/// restores the exact prior value and rewrites the chain-table key back.
+/// One statement row reroute or statement chain key moved during a merge.
+/// Both change flags are clear for a chain-only entry. Its versions differ,
+/// and its statement row may be absent.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementReroute {
     pub statement_id_bytes: [u8; 16],
@@ -67,13 +63,11 @@ pub struct StatementReroute {
     pub subject_changed: u8,
     /// `1` iff the object `Entity(merged)` was re-pointed to survivor.
     pub object_changed: u8,
-    /// Version before the subject-side bump. Equals `new_version` when
-    /// only the object changed (no bump).
+    /// Pre-merge version. Equals `new_version` when the chain key stays in place.
     pub old_version: u32,
-    /// Version after the subject-side bump.
+    /// Post-merge version.
     pub new_version: u32,
-    /// Chain root (unchanged by reroute) — needed to rewrite the
-    /// version-keyed chain-table row on unmerge.
+    /// Stable chain root used with the recorded versions to restore a moved key.
     pub chain_root_bytes: [u8; 16],
 }
 
@@ -301,10 +295,7 @@ pub struct MergeRecord {
     pub statements_rerouted: u32,
     pub relations_rerouted: u32,
 
-    /// Per-row statement re-route diff. Inlined (typical mention_count is
-    /// well under 1000, so the row stays far below redb's per-value cap);
-    /// the `entity_merge_audit_overflow` table stays reserved for the
-    /// very-high-degree case.
+    /// Statement row reroutes and moved chain keys, including keys kept after reclamation.
     pub rerouted_statements: Vec<StatementReroute>,
     /// Per-row relation re-route diff.
     pub rerouted_relations: Vec<RelationReroute>,

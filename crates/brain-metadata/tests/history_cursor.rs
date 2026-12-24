@@ -3,7 +3,7 @@ use brain_core::{
     PredicateId, SessionId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
     SubjectRef, TombstoneReason, TrustTier, WriterChannel,
 };
-use brain_metadata::entity::merge::{merge_entity, MergeActor};
+use brain_metadata::entity::merge::{merge_entity, unmerge_entity, MergeActor};
 use brain_metadata::extractor::sweep::{reclaim_retracted_statements, sweep_superseded_statements};
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::{
@@ -276,4 +276,151 @@ fn history_anchored_on_a_reclaimed_root_survives_a_merge() {
     assert_history();
     merge(&db, survivor, source, T0 + 11 * SECOND);
     assert_history();
+}
+
+#[test]
+fn unmerge_restores_the_reclaimed_cursor_to_its_original_chain_position() {
+    for reclaim_before_merge in [false, true] {
+        let (_dir, db) = open_db();
+        let survivor = put_entity(&db, "Survivor");
+        let source = put_entity(&db, "Source");
+        let [first, second, third] = create_chain(&db, source);
+        let survivor_chain = create_chain(&db, survivor);
+        let original_root = page(&db, first, None).chain_root;
+        let survivor_before = {
+            let rtxn = db.read_txn().unwrap();
+            statement_history(&rtxn, scope(), survivor_chain[0]).unwrap()
+        };
+        let original_third = page(&db, first, Some(second)).rows[0].version;
+        let original_first = page(&db, first, None).rows[0].version;
+        let original_second = page(&db, first, Some(first)).rows[0].version;
+
+        if reclaim_before_merge {
+            reclaim(&db, second);
+            merge(&db, survivor, source, T0 + 11 * SECOND);
+        } else {
+            merge(&db, survivor, source, T0 + 3 * SECOND);
+            reclaim(&db, second);
+        }
+
+        assert_eq!(unmerge(&db, source, T0 + 12 * SECOND), survivor);
+
+        let one = page(&db, first, None);
+        assert_page(&one, first, true, 2);
+        assert_eq!(one.chain_root, original_root);
+        assert_eq!(one.rows[0].subject, SubjectRef::Entity(source));
+        assert_eq!(one.rows[0].version, original_first);
+        for cursor in [first, second] {
+            let two = page(&db, first, Some(cursor));
+            assert_page(&two, third, false, 2);
+            assert_eq!(two.rows[0].subject, SubjectRef::Entity(source));
+            assert_eq!(two.rows[0].version, original_third);
+        }
+
+        assert_eq!(
+            chain_keys(&db, original_root),
+            [
+                (original_first, first),
+                (original_second, second),
+                (original_third, third),
+            ]
+        );
+
+        let mut cursor = None;
+        for (i, id) in survivor_chain.into_iter().enumerate() {
+            let page = page(&db, survivor_chain[0], cursor);
+            assert_page(&page, id, i < 2, 3);
+            assert_eq!(page.rows[0], survivor_before[i]);
+            cursor = page.last_statement_id;
+        }
+    }
+}
+
+fn chain_keys(db: &MetadataDb, root: [u8; 16]) -> Vec<(u32, StatementId)> {
+    use brain_metadata::tables::statement::STATEMENT_CHAIN_TABLE;
+    use redb::ReadableTable;
+
+    let rtxn = db.read_txn().unwrap();
+    let chain = rtxn.open_table(STATEMENT_CHAIN_TABLE).unwrap();
+    let ns = scope().namespace_id;
+    let space = scope().space_id_bytes;
+    ReadableTable::range(&chain, (ns, space, root, 0)..=(ns, space, root, u32::MAX))
+        .unwrap()
+        .map(|entry| {
+            let (key, id) = entry.unwrap();
+            (key.value().3, StatementId::from_bytes(id.value()))
+        })
+        .collect()
+}
+
+fn unmerge(db: &MetadataDb, merged: EntityId, at: u64) -> EntityId {
+    let wtxn = db.statement_write_txn().unwrap();
+    let survivor = unmerge_entity(&wtxn, merged, MergeActor::Space([1; 16]), at).unwrap();
+    wtxn.commit().unwrap();
+    survivor
+}
+
+fn assert_restored_chain(
+    db: &MetadataDb,
+    first: StatementId,
+    root: [u8; 16],
+    original_keys: &[(u32, StatementId)],
+    reclaimed: Option<StatementId>,
+    owner: EntityId,
+) {
+    assert_eq!(chain_keys(db, root), original_keys);
+    let rtxn = db.read_txn().unwrap();
+    let history = statement_history(&rtxn, scope(), first).unwrap();
+    let expected: Vec<_> = original_keys
+        .iter()
+        .copied()
+        .filter(|&(_, id)| Some(id) != reclaimed)
+        .collect();
+    let actual: Vec<_> = history
+        .iter()
+        .map(|row| {
+            assert_eq!(row.subject, SubjectRef::Entity(owner));
+            (row.version, row.id)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn out_of_order_unmerge_restores_a_reclaimed_key_after_nested_merges() {
+    for reclaim_before_outer_merge in [false, true] {
+        let (_dir, db) = open_db();
+        let top = put_entity(&db, "Top");
+        let mid = put_entity(&db, "Mid");
+        let source = put_entity(&db, "Source");
+        let [first, second, _third] = create_chain(&db, source);
+        let [mid_first, ..] = create_chain(&db, mid);
+        let [top_first, ..] = create_chain(&db, top);
+        let source_root = page(&db, first, None).chain_root;
+        let mid_root = page(&db, mid_first, None).chain_root;
+        let top_root = page(&db, top_first, None).chain_root;
+        let source_keys = chain_keys(&db, source_root);
+        let mid_keys = chain_keys(&db, mid_root);
+        let top_keys = chain_keys(&db, top_root);
+
+        merge(&db, mid, source, T0 + 3 * SECOND);
+        if reclaim_before_outer_merge {
+            reclaim(&db, second);
+        }
+        merge(&db, top, mid, T0 + 11 * SECOND);
+        if !reclaim_before_outer_merge {
+            reclaim(&db, second);
+        }
+
+        let assert_source = || {
+            assert_restored_chain(&db, first, source_root, &source_keys, Some(second), source);
+        };
+        unmerge(&db, source, T0 + 12 * SECOND);
+        assert_source();
+
+        assert_eq!(unmerge(&db, mid, T0 + 13 * SECOND), top);
+        assert_source();
+        assert_restored_chain(&db, mid_first, mid_root, &mid_keys, None, mid);
+        assert_restored_chain(&db, top_first, top_root, &top_keys, None, top);
+    }
 }
