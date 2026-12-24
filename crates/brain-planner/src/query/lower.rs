@@ -525,12 +525,12 @@ fn lower_lane(
             let rows = stats.vector_rows();
             let access = match (rows, stats.vector_access()) {
                 (Some(rows), Some(vector_stats)) => {
-                    // The index holds the space's current rows only: a read that filters
-                    // rows or asks for another memory state reads them exactly.
+                    // Current reads plan over the index's rows. Filtered and non-Current
+                    // reads plan by the caller's counted matches and scan without a count.
                     let vector_stats = if bound.row_predicate() == RowPredicateSummary::Unfiltered {
                         vector_stats
                     } else {
-                        vector_stats.with_filtered_rows()
+                        vector_stats.for_filtered_read()
                     };
                     VectorAccess::plan(rows, &vector_stats, limit)
                 }

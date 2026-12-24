@@ -1,12 +1,12 @@
 //! The access path of a recall's memory-vector lane, chosen at plan time from the space's
 //! statistics, measured costs and the time the request has left.
 //!
-//! A space is never refused because it grew. The plan takes the cheaper path by estimate: the
-//! exact scan, an eligible in-memory ANN probe, or an unfiltered disk IVF probe at the
-//! depth calibrated for the recall target. Equal estimates favor exact, then ANN, then IVF.
-//! The lane's share caps an IVF probe below its target depth when needed. If no list fits,
-//! the lane runs a bounded exact scan. A depth cap or a scan stopped by the share is partial.
-//! A scan estimated dearer than an ANN probe can ask for that index when the saving is material.
+//! A space is never refused because it grew. Current reads cost a scan and the eligible
+//! index probes. Filtered reads without counts scan. With counts, they also cost exact
+//! scoring over matches, a deepened ANN probe of current rows, and match-aware or
+//! deepened disk IVF. Equal estimates favor those paths in that order, starting with the
+//! scan. The share caps IVF depth and bounds exact work. Only current reads can request
+//! an in-memory index, when the estimated saving is material.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
@@ -121,6 +121,7 @@ pub struct IvfReady {
     backlog_rows: u64,
     rerank_expected: Option<u64>,
     cache: Option<CacheTemperature>,
+    list_map_current: bool,
 }
 
 impl IvfReady {
@@ -152,7 +153,36 @@ impl IvfReady {
             backlog_rows,
             rerank_expected,
             cache,
+            list_map_current: false,
         })
+    }
+
+    /// The memory-to-list map has applied through this view's sequence.
+    #[must_use]
+    pub const fn with_current_list_map(self) -> Self {
+        Self {
+            list_map_current: true,
+            ..self
+        }
+    }
+
+    fn over_matches(self, rows: u64, matches: NonZeroU64) -> Self {
+        let rows = NonZeroU64::new(rows).expect("positive matches require positive rows");
+        // Each list still reads and opens whole chunks, then scores its admitted codes.
+        Self {
+            codes: scale_ceil(self.codes, matches.get(), rows),
+            l0_codes: scale_ceil(self.l0_codes, matches.get(), rows),
+            ..self
+        }
+    }
+
+    fn deepened(self, inverse: u64, limit: NonZeroUsize) -> Self {
+        // Post-filtering re-reads the widened candidate set before dropping excluded rows.
+        let rerank = self.rerank_expected.unwrap_or(limit.get() as u64);
+        Self {
+            rerank_expected: Some(scale_ceil(rerank, inverse, NonZeroU64::MIN)),
+            ..self
+        }
     }
 }
 
@@ -188,6 +218,7 @@ pub struct IvfCosts {
     code_score: Option<Duration>,
     row_random: Option<Duration>,
     record_row: Option<Duration>,
+    map_lookup: Option<Duration>,
 }
 
 impl IvfCosts {
@@ -209,6 +240,16 @@ impl IvfCosts {
             code_score,
             row_random,
             record_row,
+            map_lookup: None,
+        }
+    }
+
+    /// The measured cost to look up one admitted key's list.
+    #[must_use]
+    pub const fn with_map_lookup(self, duration: Duration) -> Self {
+        Self {
+            map_lookup: Some(duration),
+            ..self
         }
     }
 }
@@ -283,6 +324,73 @@ impl VectorCosts {
     }
 }
 
+/// The upper bound from counted conjuncts and whether it is the exact match count.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PredicateMatches {
+    upper: Option<u64>,
+    exact: bool,
+}
+
+impl PredicateMatches {
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self {
+            upper: None,
+            exact: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn exactly(count: u64) -> Self {
+        Self {
+            upper: Some(count),
+            exact: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn at_most(count: u64) -> Self {
+        Self {
+            upper: Some(count),
+            exact: false,
+        }
+    }
+
+    /// The smallest counted conjunct bounds the intersection. Uncounted conjuncts
+    /// cannot tighten the bound, and a conjunct's exact count cannot prove intersection size.
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        match (self.upper, other.upper) {
+            (Some(left), Some(right)) => Self::at_most(if left <= right { left } else { right }),
+            (Some(count), None) | (None, Some(count)) => Self::at_most(count),
+            (None, None) => Self::unknown(),
+        }
+    }
+
+    #[must_use]
+    pub const fn upper(self) -> Option<u64> {
+        self.upper
+    }
+
+    #[must_use]
+    pub const fn is_exact(self) -> bool {
+        self.exact
+    }
+}
+
+/// The rows a read admits, compared with the rows the in-memory index holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmittedRows {
+    /// Every current row and nothing else.
+    Current,
+    /// A row filter or a state outside the current rows. Tombstone reads may use disk
+    /// IVF because soft-forgotten rows retain their codes.
+    Filtered {
+        matches: PredicateMatches,
+        tombstones: bool,
+    },
+}
+
 /// The statistics supplied by the caller to choose the memory-vector lane's access path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VectorAccessStats {
@@ -294,9 +402,7 @@ pub struct VectorAccessStats {
     ef_search: NonZeroUsize,
     /// The widest beam the index runs; `None` when it runs any beam.
     max_beam: Option<NonZeroUsize>,
-    /// The read admits rows other than the index's (a row filter, or a memory state the index
-    /// does not hold), so a probe's beam cannot stand for the rows the read admits.
-    filtered: bool,
+    admitted: AdmittedRows,
 }
 
 impl VectorAccessStats {
@@ -314,7 +420,7 @@ impl VectorAccessStats {
             time_left,
             ef_search,
             max_beam: None,
-            filtered: false,
+            admitted: AdmittedRows::Current,
         }
     }
 
@@ -327,13 +433,21 @@ impl VectorAccessStats {
         }
     }
 
-    /// The same statistics for a read whose admitted rows are not the index's rows: a row
-    /// filter, or a memory state the index does not hold. Such a read never probes the index.
     #[must_use]
-    pub const fn with_filtered_rows(self) -> Self {
-        Self {
-            filtered: true,
-            ..self
+    pub const fn with_admitted(self, admitted: AdmittedRows) -> Self {
+        Self { admitted, ..self }
+    }
+
+    /// Keep caller-supplied filter statistics. Without them, nothing is counted and the
+    /// read may admit tombstones.
+    #[must_use]
+    pub const fn for_filtered_read(self) -> Self {
+        match self.admitted {
+            AdmittedRows::Current => self.with_admitted(AdmittedRows::Filtered {
+                matches: PredicateMatches::unknown(),
+                tombstones: true,
+            }),
+            AdmittedRows::Filtered { .. } => self,
         }
     }
 
@@ -343,8 +457,8 @@ impl VectorAccessStats {
     }
 
     #[must_use]
-    pub const fn filtered(&self) -> bool {
-        self.filtered
+    pub const fn admitted(&self) -> AdmittedRows {
+        self.admitted
     }
 
     #[must_use]
@@ -381,15 +495,15 @@ impl VectorAccessStats {
 /// How the lane reads the space's vectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorPath {
-    /// Every row scored exactly: no ready index is estimated cheaper, and the scan's estimate
-    /// fits the lane's share or no cost is known yet.
+    /// Score the rows supplied by the regime exactly, within the estimated share or while
+    /// the cost is still unmeasured.
     Exact,
     /// The approximate index probed with a beam of `ef`, every candidate re-scored exactly;
     /// chosen when the probe is estimated cheaper than the exact scan.
     Ann { ef: NonZeroUsize },
-    /// The nearest disk IVF lists, with every candidate re-read and re-scored exactly.
+    /// Probe the nearest eligible disk IVF lists and re-read candidates for exact scoring.
     Ivf { lists: NonZeroUsize },
-    /// An exact scan until the share ends. Used when exact wins above its share or a winning
+    /// Score rows exactly until the share ends. Used when exact wins above its share or a winning
     /// IVF probe cannot afford its first list.
     ExactBounded,
 }
@@ -406,12 +520,43 @@ impl VectorPath {
     }
 }
 
+/// Which rows feed the lane's path and how the read's filter is applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorRegime {
+    /// The read admits the index's rows.
+    Unfiltered,
+    /// An exact scan whose filter drops excluded rows.
+    ScanFiltered,
+    /// Enumerate the counted matches, read them in a batch and score them exactly,
+    /// bounded by the lane's share.
+    OverMatches { matches: u64 },
+    /// Probe only lists holding admitted rows, nearest first, and score admitted keys.
+    MatchAware { matches: u64 },
+    /// Deepen the unfiltered probe by inverse selectivity and post-filter the re-read.
+    /// An IVF probe costed with an upper bound may take one extra round.
+    Deepened { extra_round: bool },
+}
+
+impl VectorRegime {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unfiltered => "unfiltered",
+            Self::ScanFiltered => "scan-filtered",
+            Self::OverMatches { .. } => "over-matches",
+            Self::MatchAware { .. } => "match-aware",
+            Self::Deepened { .. } => "deepened",
+        }
+    }
+}
+
 /// The memory-vector lane's planned access: its path, the rows it plans over, its estimated
-/// cost and deadline share, whether the share cut the IVF depth, and whether the space should
-/// build an in-memory index.
+/// cost and deadline share, filter regime, whether the share cut the IVF depth, and whether
+/// the space should build an in-memory index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VectorAccess {
     path: VectorPath,
+    regime: VectorRegime,
     rows: Option<u64>,
     estimate: Option<Duration>,
     share: Option<Duration>,
@@ -425,6 +570,7 @@ impl VectorAccess {
     pub const fn unplanned() -> Self {
         Self {
             path: VectorPath::Exact,
+            regime: VectorRegime::Unfiltered,
             rows: None,
             estimate: None,
             share: None,
@@ -433,112 +579,236 @@ impl VectorAccess {
         }
     }
 
-    /// Chooses the path for a lane over `rows` memory rows returning a page of `limit`.
+    /// Plan a vector lane over the space's rows for a page of `limit`.
     ///
-    /// The exact estimate is `rows` × the measured per-row cost; a cost not yet measured is
-    /// learned by scanning, so the first plan on a shard is exact. A probe's estimate is the
-    /// shard's measured probe cost, or before any probe ran, `ef` × the per-row cost: a probe
-    /// re-reads and re-scores each of its `ef` candidates through the scan's row routine. A
-    /// ready index whose probe is estimated cheaper is probed with a beam widened by the
-    /// inverse of its live ratio, so the tombstoned nodes it skips still leave the beam it
-    /// asked for; a read whose admitted rows are not the index's rows, or a beam wider than the
-    /// index runs, is never probed. Otherwise the scan runs, within its share of the time left:
-    /// subtract the space generation's measured rest, or divide the remaining time between
-    /// the lane and the rest while the rest is unmeasured.
+    /// A current read costs the scan and probes of ready indexes. The scan may request an
+    /// ANN index if the probe would save more than the space's measured rest spread or the
+    /// scan exceeds its share. Until the spread is measured only the latter qualifies.
     ///
-    /// A calibrated disk IVF probe competes at the target depth for an unfiltered read. If
-    /// it wins and the target depth exceeds its share, probe as many lists as fit, or scan
-    /// within the exact share when even one list cannot fit.
+    /// A filtered or non-Current read scans when no conjunct is counted. Counted reads
+    /// choose the cheapest of a scan, exact scoring over matches, a deepened ANN probe
+    /// (exact counts of current rows only), match-aware IVF (with a current list map), and
+    /// deepened IVF. Equal costs favor the first eligible path in that order.
+    /// A scan supplies the exact-row baseline until it is measured. A zero match bound
+    /// requires no reads.
     ///
-    /// A scan asks for the index (when the space has none, or one refused for budget) only
-    /// when a probe is estimated cheaper and the saving is material: the scan does not fit
-    /// its share, or the probe saves more than the space generation's measured rest spread.
-    /// Until two rest samples are measured, only a scan exceeding its share qualifies.
+    /// The share reserves the space's measured rest, or splits the remaining time with
+    /// the rest when unmeasured. It bounds exact work and caps IVF at the last affordable
+    /// list. If even the first list exceeds the share, the lane does bounded exact work.
     #[must_use]
     pub fn plan(rows: u64, stats: &VectorAccessStats, limit: NonZeroUsize) -> Self {
+        let exact_row = stats.costs.exact_row;
+        match stats.admitted {
+            AdmittedRows::Current => match exact_row {
+                Some(unit) => Self::plan_current(rows, stats, limit, unit),
+                None => Self::exact_plan(rows, stats, None, VectorRegime::Unfiltered),
+            },
+            AdmittedRows::Filtered {
+                matches,
+                tombstones,
+            } => {
+                let Some(count) = matches.upper().map(|upper| upper.min(rows)) else {
+                    return Self::exact_plan(
+                        rows,
+                        stats,
+                        exact_row.map(|unit| scaled(unit, rows)),
+                        VectorRegime::ScanFiltered,
+                    );
+                };
+                Self::plan_filtered(
+                    rows,
+                    stats,
+                    limit,
+                    count,
+                    matches.is_exact(),
+                    tombstones,
+                    exact_row,
+                )
+            }
+        }
+    }
+
+    fn exact_plan(
+        rows: u64,
+        stats: &VectorAccessStats,
+        estimate: Option<Duration>,
+        regime: VectorRegime,
+    ) -> Self {
+        let share = share_of(estimate, stats.costs.rest, stats.time_left);
+        Self {
+            path: if estimate.is_some_and(|time| time > share) {
+                VectorPath::ExactBounded
+            } else {
+                VectorPath::Exact
+            },
+            regime,
+            rows: Some(rows),
+            estimate,
+            share: Some(share),
+            ann_wanted: false,
+            capped_by_share: false,
+        }
+    }
+
+    fn plan_current(
+        rows: u64,
+        stats: &VectorAccessStats,
+        limit: NonZeroUsize,
+        exact_row: Duration,
+    ) -> Self {
         let costs = stats.costs;
-        let Some(exact_row) = costs.exact_row else {
-            return Self {
-                path: VectorPath::Exact,
-                rows: Some(rows),
-                estimate: None,
-                share: Some(share_of(None, costs.rest, stats.time_left)),
-                ann_wanted: false,
-                capped_by_share: false,
-            };
-        };
         let exact = scaled(exact_row, rows);
-        let exact_share = share_of(Some(exact), costs.rest, stats.time_left);
+        let scan = || Self::exact_plan(rows, stats, Some(exact), VectorRegime::Unfiltered);
         let ann = probe_beam(stats, limit)
             .map(|ef| (ef, probe_estimate(costs, ef)))
             .filter(|&(_, probe)| probe < exact);
-        if let (IvfAccess::Ready(ready), false) = (stats.ivf, stats.filtered) {
-            let ivf = IvfEstimate::new(ready, costs.ivf, exact_row, limit);
-            let depth = ready.depth.get();
-            if ivf.cheaper_at(depth, ann.map_or(exact, |(_, probe)| probe)) {
-                let target_estimate = ivf.duration_at(depth);
-                let share = share_of(Some(target_estimate), costs.rest, stats.time_left);
-                let planned_depth = if target_estimate <= share {
-                    depth
-                } else {
-                    ivf.depth_within(share).min(depth)
-                };
-                let capped_by_share = planned_depth < depth;
-                return match NonZeroUsize::new(planned_depth as usize) {
-                    Some(lists) => Self {
-                        path: VectorPath::Ivf { lists },
-                        rows: Some(rows),
-                        estimate: Some(if capped_by_share {
-                            ivf.duration_at(planned_depth)
-                        } else {
-                            target_estimate
-                        }),
-                        share: Some(share),
-                        ann_wanted: false,
-                        capped_by_share,
-                    },
-                    None => Self {
-                        path: VectorPath::ExactBounded,
-                        rows: Some(rows),
-                        estimate: Some(exact),
-                        share: Some(exact_share),
-                        ann_wanted: false,
-                        capped_by_share: false,
-                    },
-                };
+        if let IvfAccess::Ready(ready) = stats.ivf {
+            let ivf = IvfProbe {
+                estimate: IvfEstimate::new(ready, costs.ivf, exact_row, limit),
+                depth: ready.depth.get(),
+                regime: VectorRegime::Unfiltered,
+            };
+            if ivf.cheaper_than(ann.map_or(exact, |(_, probe)| probe)) {
+                return ivf.plan(rows, stats, scan);
             }
         }
         if let Some((ef, probe)) = ann {
-            return Self {
-                path: VectorPath::Ann { ef },
-                rows: Some(rows),
-                estimate: Some(probe),
-                share: Some(share_of(Some(probe), costs.rest, stats.time_left)),
-                ann_wanted: false,
-                capped_by_share: false,
-            };
+            return Self::ann_plan(rows, stats, ef, probe, VectorRegime::Unfiltered);
         }
+        let scan = scan();
         let probe = probe_estimate(costs, unwidened_beam(stats, limit));
-        let material = exact > exact_share
+        let material = scan.path == VectorPath::ExactBounded
             || costs
                 .rest_spread
                 .is_some_and(|spread| exact.saturating_sub(probe) > spread);
-        let wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
-            && !stats.filtered
+        let ann_wanted = matches!(stats.ann, AnnState::Absent | AnnState::OverBudget)
             && material
             && probe < exact;
-        Self {
-            path: if exact <= exact_share {
-                VectorPath::Exact
+        Self { ann_wanted, ..scan }
+    }
+
+    fn plan_filtered(
+        rows: u64,
+        stats: &VectorAccessStats,
+        limit: NonZeroUsize,
+        count: u64,
+        count_is_exact: bool,
+        tombstones: bool,
+        exact_row: Option<Duration>,
+    ) -> Self {
+        let over_matches = VectorRegime::OverMatches { matches: count };
+        let Some(count) = NonZeroU64::new(count) else {
+            // A zero bound requires no row reads. An already-free scan wins the tie.
+            let regime = if rows == 0 || exact_row == Some(Duration::ZERO) {
+                VectorRegime::ScanFiltered
             } else {
-                VectorPath::ExactBounded
-            },
+                over_matches
+            };
+            return Self::exact_plan(rows, stats, Some(Duration::ZERO), regime);
+        };
+        let Some(exact_row) = exact_row else {
+            // Until the row cost is measured, the scan supplies the baseline for comparisons.
+            return Self::exact_plan(rows, stats, None, VectorRegime::ScanFiltered);
+        };
+
+        let costs = stats.costs;
+        let scan_estimate = scaled_duration(exact_row, rows);
+        // Exact enumeration budgets both the random row read and its record work (§6.2).
+        let row_random = costs.ivf.row_random.unwrap_or(exact_row);
+        let record_row = costs.ivf.record_row.unwrap_or_default();
+        let match_estimate = scaled_duration(row_random.saturating_add(record_row), count.get());
+        let (exact_estimate, regime) = if match_estimate < scan_estimate {
+            (match_estimate, over_matches)
+        } else {
+            (scan_estimate, VectorRegime::ScanFiltered)
+        };
+
+        // Inverse selectivity widens the number of candidates read before post-filtering.
+        let inverse = scale_ceil(1, rows, count);
+        let ann = if !tombstones && count_is_exact {
+            deepened_ann(stats, limit, inverse).filter(|&(_, estimate)| estimate < exact_estimate)
+        } else {
+            None
+        };
+
+        if let IvfAccess::Ready(ready) = stats.ivf {
+            // Inverse selectivity restores the calibrated code count, up to all live lists
+            // and the largest depth the path can represent.
+            let depth = scale_ceil(ready.depth.get(), rows, count)
+                .min(ready.lists.get())
+                .min(usize::MAX as u64);
+            let mut ivf = IvfProbe {
+                estimate: IvfEstimate::new(
+                    ready.deepened(inverse, limit),
+                    costs.ivf,
+                    exact_row,
+                    limit,
+                ),
+                depth,
+                regime: VectorRegime::Deepened {
+                    extra_round: !count_is_exact,
+                },
+            };
+            if ready.list_map_current {
+                // Every list probed by the map holds at least one admitted row.
+                let match_depth = depth.min(count.get());
+                let aware = IvfProbe {
+                    estimate: IvfEstimate::new(
+                        ready.over_matches(rows, count),
+                        costs.ivf,
+                        exact_row,
+                        limit,
+                    )
+                    .with_match_lookups(costs.ivf, count),
+                    depth: match_depth,
+                    regime: VectorRegime::MatchAware {
+                        matches: count.get(),
+                    },
+                };
+                // IVF candidates share the same list and cache denominators.
+                if aware.work() <= ivf.work() {
+                    ivf = aware;
+                }
+            }
+            if ivf.cheaper_than(ann.map_or(exact_estimate, |(_, estimate)| estimate)) {
+                return ivf.plan(rows, stats, || {
+                    Self::exact_plan(rows, stats, Some(exact_estimate), regime)
+                });
+            }
+        }
+        match ann {
+            Some((ef, estimate)) => Self::ann_plan(
+                rows,
+                stats,
+                ef,
+                estimate,
+                VectorRegime::Deepened { extra_round: false },
+            ),
+            None => Self::exact_plan(rows, stats, Some(exact_estimate), regime),
+        }
+    }
+
+    fn ann_plan(
+        rows: u64,
+        stats: &VectorAccessStats,
+        ef: NonZeroUsize,
+        estimate: Duration,
+        regime: VectorRegime,
+    ) -> Self {
+        Self {
+            path: VectorPath::Ann { ef },
+            regime,
             rows: Some(rows),
-            estimate: Some(exact),
-            share: Some(exact_share),
-            ann_wanted: wanted,
+            estimate: Some(estimate),
+            share: Some(share_of(Some(estimate), stats.costs.rest, stats.time_left)),
+            ann_wanted: false,
             capped_by_share: false,
         }
+    }
+
+    #[must_use]
+    pub const fn regime(&self) -> VectorRegime {
+        self.regime
     }
 
     #[must_use]
@@ -568,10 +838,63 @@ impl VectorAccess {
         self.ann_wanted
     }
 
-    /// Whether the share cut the planned IVF probe below its calibrated depth.
+    /// Whether the share cut the IVF probe below its target depth for this read.
     #[must_use]
     pub const fn capped_by_share(&self) -> bool {
         self.capped_by_share
+    }
+}
+
+/// An IVF offer at the depth its regime needs before applying the deadline share.
+struct IvfProbe {
+    estimate: IvfEstimate,
+    depth: u64,
+    regime: VectorRegime,
+}
+
+impl IvfProbe {
+    fn work(&self) -> PicoCost {
+        self.estimate.at(self.depth)
+    }
+
+    fn cheaper_than(&self, other: Duration) -> bool {
+        // Whole nanoseconds compare strictly even when the probe costs a fraction of one.
+        self.work().whole / PICOS_PER_NANO < other.as_nanos()
+    }
+
+    fn plan(
+        self,
+        rows: u64,
+        stats: &VectorAccessStats,
+        fallback: impl FnOnce() -> VectorAccess,
+    ) -> VectorAccess {
+        let target = self.estimate.duration_at(self.depth);
+        let share = share_of(Some(target), stats.costs.rest, stats.time_left);
+        let depth = if target <= share {
+            self.depth
+        } else {
+            self.estimate.depth_within(share).min(self.depth)
+        };
+        let Some(lists) = NonZeroUsize::new(depth as usize) else {
+            return VectorAccess {
+                path: VectorPath::ExactBounded,
+                ..fallback()
+            };
+        };
+        let capped_by_share = depth < self.depth;
+        VectorAccess {
+            path: VectorPath::Ivf { lists },
+            regime: self.regime,
+            rows: Some(rows),
+            estimate: Some(if capped_by_share {
+                self.estimate.duration_at(depth)
+            } else {
+                target
+            }),
+            share: Some(share),
+            capped_by_share,
+            ann_wanted: false,
+        }
     }
 }
 
@@ -654,19 +977,14 @@ impl IvfEstimate {
             ),
             None => (cold, 1),
         };
-        let time = |unit: Duration, count: u64| {
-            unit.as_nanos()
-                .saturating_mul(u128::from(count))
-                .saturating_mul(PICOS_PER_NANO)
-        };
         let chunks = |bytes: u64, seals, codes| {
             let bytes = u128::from(bytes);
             let remainder = (byte % weight) * bytes;
             let whole = (byte / weight) * bytes + remainder / weight;
             PicoCost {
                 whole: whole
-                    .saturating_add(time(costs.seal_open.unwrap_or_default(), seals))
-                    .saturating_add(time(costs.code_score.unwrap_or_default(), codes)),
+                    .saturating_add(time_picos(costs.seal_open.unwrap_or_default(), seals))
+                    .saturating_add(time_picos(costs.code_score.unwrap_or_default(), codes)),
                 residue: remainder % weight,
             }
         };
@@ -679,9 +997,9 @@ impl IvfEstimate {
         let mut fixed = chunks(ready.l0_bytes, ready.l0_seals, ready.l0_codes);
         fixed.whole = fixed
             .whole
-            .saturating_add(time(costs.io_round.unwrap_or_default(), 2))
-            .saturating_add(time(exact_row, ready.backlog_rows))
-            .saturating_add(time(row_round, rerank));
+            .saturating_add(time_picos(costs.io_round.unwrap_or_default(), 2))
+            .saturating_add(time_picos(exact_row, ready.backlog_rows))
+            .saturating_add(time_picos(row_round, rerank));
         Self {
             fixed,
             all_lists: chunks(ready.l1_bytes, ready.l1_seals, ready.codes),
@@ -690,7 +1008,16 @@ impl IvfEstimate {
         }
     }
 
-    fn at(&self, depth: u64) -> (u128, bool) {
+    fn with_match_lookups(mut self, costs: IvfCosts, matches: NonZeroU64) -> Self {
+        // Locating the admitted keys' lists is fixed work, one lookup per match.
+        self.fixed.whole = self.fixed.whole.saturating_add(time_picos(
+            costs.map_lookup.unwrap_or_default(),
+            matches.get(),
+        ));
+        self
+    }
+
+    fn at(&self, depth: u64) -> PicoCost {
         let lists = u128::from(self.lists);
         let depth = u128::from(depth);
         // Apply the depth fraction to the total; the remainder product fits two list counts.
@@ -708,19 +1035,15 @@ impl IvfEstimate {
             .whole
             .saturating_add(work)
             .saturating_add(u128::from(carry) + u128::from(more));
-        (whole, residue != 0)
-    }
-
-    fn cheaper_at(&self, depth: u64, other: Duration) -> bool {
-        // Strict comparison to a whole nanosecond is exact even below Duration's resolution.
-        self.at(depth).0 / PICOS_PER_NANO < other.as_nanos()
+        PicoCost { whole, residue }
     }
 
     fn duration_at(&self, depth: u64) -> Duration {
-        let (picos, fractional) = self.at(depth);
+        let work = self.at(depth);
         // A share in whole nanoseconds must cover any fractional part of the work.
-        let nanos = picos
-            .saturating_add(u128::from(fractional))
+        let nanos = work
+            .whole
+            .saturating_add(u128::from(work.residue != 0))
             .div_ceil(PICOS_PER_NANO);
         duration_from_nanos(nanos)
     }
@@ -742,6 +1065,12 @@ impl IvfEstimate {
         // p × all_lists / lists <= share − fixed.
         fraction_of_list_count(room, self.all_lists, self.weight, self.lists)
     }
+}
+
+fn time_picos(unit: Duration, count: u64) -> u128 {
+    unit.as_nanos()
+        .saturating_mul(u128::from(count))
+        .saturating_mul(PICOS_PER_NANO)
 }
 
 /// floor(numerator × lists / denominator) for a proper fraction.
@@ -793,16 +1122,12 @@ fn unwidened_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> NonZeroUsiz
 }
 
 /// The beam a probe of the ready index reads: the unwidened beam × nodes ÷ live nodes, at
-/// most every node. `None` when no index is ready, it holds no live node, the read admits
-/// rows other than the index's, or the beam is wider than the index runs (a probe would
-/// return fewer live candidates than planned).
+/// most every node. `None` when no index is ready, it holds no live node, or the beam is
+/// wider than the index runs (a probe would return fewer live candidates than planned).
 fn probe_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> Option<NonZeroUsize> {
     let AnnState::Ready { nodes, .. } = stats.ann else {
         return None;
     };
-    if stats.filtered {
-        return None;
-    }
     let live = stats.ann.live_nodes();
     if live == 0 {
         return None;
@@ -815,6 +1140,37 @@ fn probe_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> Option<NonZeroU
         return None;
     }
     Some(ef)
+}
+
+fn deepened_ann(
+    stats: &VectorAccessStats,
+    limit: NonZeroUsize,
+    inverse: u64,
+) -> Option<(NonZeroUsize, Duration)> {
+    let AnnState::Ready { nodes, .. } = stats.ann else {
+        return None;
+    };
+    let live = NonZeroU64::new(stats.ann.live_nodes())?;
+    let base = unwidened_beam(stats, limit).get() as u64;
+    // The filtered beam must cover the live beam after both tombstone loss and filtering.
+    if base > live.get() {
+        return None;
+    }
+    let widened = scale_ceil(base, nodes, live);
+    let deepened = u128::from(widened) * u128::from(inverse);
+    if deepened > u128::from(nodes) {
+        return None;
+    }
+    let ef = NonZeroUsize::new(usize::try_from(deepened).ok()?)?;
+    if stats.max_beam.is_some_and(|max| ef > max) {
+        return None;
+    }
+    // Each additional beam candidate incurs the same probe and re-score cost.
+    let widened = NonZeroUsize::new(usize::try_from(widened).ok()?)?;
+    Some((
+        ef,
+        scaled_duration(probe_estimate(stats.costs, widened), inverse),
+    ))
 }
 
 /// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, `ef`
@@ -830,6 +1186,18 @@ fn probe_estimate(costs: VectorCosts, ef: NonZeroUsize) -> Duration {
 fn scaled(per_row: Duration, rows: u64) -> Duration {
     let nanos = per_row.as_nanos().saturating_mul(u128::from(rows));
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+/// Scale an estimate to the representable duration without truncating the row count.
+fn scaled_duration(unit: Duration, count: u64) -> Duration {
+    duration_from_nanos(unit.as_nanos().saturating_mul(u128::from(count)))
+}
+
+/// Round scaled row, code and list counts up to cover the fractional final unit.
+fn scale_ceil(value: u64, numerator: u64, denominator: NonZeroU64) -> u64 {
+    let scaled =
+        (u128::from(value) * u128::from(numerator)).div_ceil(u128::from(denominator.get()));
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 /// The time left at plan time after reserving the space generation's measured rest.
@@ -890,6 +1258,271 @@ mod tests {
         IvfAccess::Ready(
             IvfReady::new(lists, codes, 0, 0, 0, 0, 0, depth, 0, Some(0), None).unwrap(),
         )
+    }
+
+    fn ivf_state() -> impl Strategy<Value = IvfAccess> {
+        prop_oneof![
+            Just(IvfAccess::Unavailable),
+            Just(IvfAccess::OverBudget),
+            // Small view fixtures vary code density, target depth, L0, rerank measurement
+            // and whether the map has reached the view's sequence.
+            (
+                1u64..100,
+                1u64..100,
+                0u64..200,
+                0u64..20,
+                proptest::option::of(0u64..10),
+                any::<bool>()
+            )
+                .prop_map(|(lists, depth, codes, l0, rerank, current)| {
+                    let ready = IvfReady::new(
+                        NonZeroU64::new(lists).unwrap(),
+                        codes,
+                        0,
+                        0,
+                        0,
+                        0,
+                        l0,
+                        NonZeroU64::new(depth.min(lists)).unwrap(),
+                        0,
+                        rerank,
+                        None,
+                    )
+                    .unwrap();
+                    IvfAccess::Ready(if current {
+                        ready.with_current_list_map()
+                    } else {
+                        ready
+                    })
+                }),
+        ]
+    }
+
+    fn predicate_matches() -> impl Strategy<Value = PredicateMatches> {
+        prop_oneof![
+            Just(PredicateMatches::unknown()),
+            any::<u64>().prop_map(PredicateMatches::exactly),
+            any::<u64>().prop_map(PredicateMatches::at_most),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn a_selective_filter_recalls_as_well_as_the_exact_scan_over_its_matches(
+            // Overlapping small row, list and cost ranges allow every regime to compete.
+            (rows, upper, beam, budget) in (0u64..100, 0u64..120, 1usize..10, 0u64..900),
+            (exact_count, tombstones) in (any::<bool>(), any::<bool>()),
+            (row, random, record, code, lookup, probe) in (1u64..10, 0u64..20, 0u64..10, 0u64..10, 0u64..10, 0u64..30),
+            ann in prop_oneof![
+                Just(AnnState::Absent), Just(AnnState::Building), Just(AnnState::OverBudget),
+                (0u64..120, 0u64..30).prop_map(|(nodes, tombstoned)| AnnState::Ready { nodes, tombstoned }),
+            ],
+            max_beam in proptest::option::of(1usize..120),
+            ivf in ivf_state(),
+        ) {
+            let m = upper.min(rows);
+            let matches = if exact_count { PredicateMatches::exactly(upper) } else { PredicateMatches::at_most(upper) };
+            let nanos = Duration::from_nanos;
+            let costs = VectorCosts::new(Some(nanos(row)), Some(nanos(probe)), Some(Duration::ZERO))
+                .with_ivf(IvfCosts::new(None, None, None, None, Some(nanos(code)), Some(nanos(random)), Some(nanos(record)))
+                    .with_map_lookup(nanos(lookup)));
+            let limit = NonZeroUsize::new(beam).unwrap();
+            let mut stats = VectorAccessStats::new(ann, costs, nanos(budget), limit)
+                .with_ivf(ivf)
+                .with_admitted(AdmittedRows::Filtered { matches, tombstones });
+            if let Some(max_beam) = max_beam {
+                stats = stats.with_max_beam(NonZeroUsize::new(max_beam).unwrap());
+            }
+            let plan = VectorAccess::plan(rows, &stats, limit);
+            let (scan, over_matches) = (VectorRegime::ScanFiltered, VectorRegime::OverMatches { matches: m });
+            prop_assert!(!plan.ann_wanted());
+
+            // Compare independent rational costs over a common list denominator.
+            let denominator = match ivf {
+                IvfAccess::Ready(ready) => ready.lists.get(),
+                _ => 1,
+            };
+            let mut offers = vec![(rows * row * denominator, scan), (m * (random + record) * denominator, over_matches)];
+            if m > 0 {
+                let widening = rows.div_ceil(m);
+                match (tombstones, exact_count, ann) {
+                    (false, true, AnnState::Ready { nodes, .. }) if ann.live_nodes() >= beam as u64 => {
+                        let ef = (beam as u64 * nodes).div_ceil(ann.live_nodes()) * widening;
+                        if ef <= nodes && max_beam.is_none_or(|max| ef <= max as u64) {
+                            offers.push((probe * widening * denominator, VectorRegime::Deepened { extra_round: false }));
+                        }
+                    }
+                    _ => {}
+                }
+                if let IvfAccess::Ready(ready) = ivf {
+                    let p = ready.depth.get();
+                    let depth = (p * rows).div_ceil(m).min(denominator);
+                    let rerank = ready.rerank_expected.unwrap_or(beam as u64) * random.max(record);
+                    if ready.list_map_current {
+                        let fixed = m * lookup + (ready.l0_codes * m).div_ceil(rows) * code + rerank;
+                        let work = (ready.codes * m).div_ceil(rows) * code * depth.min(m);
+                        offers.push((fixed * denominator + work, VectorRegime::MatchAware { matches: m }));
+                    }
+                    let fixed = ready.l0_codes * code + rerank * widening;
+                    offers.push((fixed * denominator + ready.codes * code * depth, VectorRegime::Deepened { extra_round: !exact_count }));
+                }
+            }
+            let (cost, winner) = offers.iter().min_by_key(|(cost, _)| *cost).copied().unwrap();
+            if offers[1].0 < offers[0].0 && offers[2..].iter().all(|(cost, _)| offers[1].0 < *cost) {
+                prop_assert_eq!(plan.regime(), over_matches);
+            }
+            if plan.regime() != winner {
+                // If the winning probe cannot afford even a list, the cheaper exact regime
+                // runs within the share.
+                let exact_regime = if offers[1].0 < offers[0].0 { over_matches } else { scan };
+                prop_assert_eq!(plan.path(), VectorPath::ExactBounded);
+                prop_assert_eq!(plan.regime(), exact_regime);
+                prop_assert!(cost > budget * denominator);
+            }
+            match plan.path() {
+                VectorPath::Exact | VectorPath::ExactBounded => {
+                    prop_assert!(plan.regime() == scan || plan.regime() == over_matches);
+                    if plan.regime() == winner {
+                        prop_assert_eq!(plan.path() == VectorPath::Exact, cost <= budget * denominator);
+                    }
+                }
+                VectorPath::Ann { ef } => {
+                    prop_assert!(!tombstones && exact_count && m > 0);
+                    prop_assert_eq!(plan.regime(), VectorRegime::Deepened { extra_round: false });
+                    prop_assert!(ef.get() as u64 * m >= beam as u64 * rows);
+                }
+                VectorPath::Ivf { lists } => {
+                    let IvfAccess::Ready(ready) = ivf else {
+                        return Err(TestCaseError::fail("a probe needs a ready view"));
+                    };
+                    let p = ready.depth.get();
+                    let requested = (p * rows).div_ceil(m).min(denominator);
+                    let target = match plan.regime() {
+                        VectorRegime::MatchAware { matches } => {
+                            prop_assert!(ready.list_map_current);
+                            prop_assert_eq!(matches, m);
+                            if !plan.capped_by_share() {
+                                let codes = (ready.codes * m).div_ceil(rows);
+                                // The target applies up to all available lists or one per match.
+                                let attainable = codes * denominator.min(m);
+                                prop_assert!(codes * lists.get() as u64 >= (ready.codes * p).min(attainable));
+                            }
+                            requested.min(m)
+                        }
+                        VectorRegime::Deepened { extra_round } => {
+                            prop_assert_eq!(extra_round, !exact_count);
+                            requested
+                        }
+                        _ => return Err(TestCaseError::fail("a filtered IVF probe needs a filter regime")),
+                    };
+                    prop_assert_eq!(plan.capped_by_share(), cost > budget * denominator);
+                    prop_assert_eq!(plan.capped_by_share(), (lists.get() as u64) < target);
+                    if !plan.capped_by_share() {
+                        prop_assert_eq!(lists.get() as u64, target);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn lists_without_an_admitted_row_are_never_read(
+            // More live lists than matches, with one code per list in the fixture.
+            (m, extra) in (1u64..1000, 1u64..1000),
+        ) {
+            let rows = m + extra;
+            let lists = NonZeroU64::new(rows).unwrap();
+            let IvfAccess::Ready(ready) = code_only_ivf(lists, rows, lists) else { unreachable!() };
+            // Scoring a code costs less than an exact row, and every other work unit is free.
+            let code = Duration::from_nanos(1);
+            let costs = VectorCosts::new(Some(code * 2), None, Some(Duration::ZERO))
+                .with_ivf(IvfCosts::new(None, None, None, None, Some(code), None, None));
+            let limit = NonZeroUsize::MIN;
+            let stats = VectorAccessStats::new(AnnState::Absent, costs, Duration::MAX, limit)
+                .with_ivf(IvfAccess::Ready(ready.with_current_list_map()))
+                .with_admitted(AdmittedRows::Filtered { matches: PredicateMatches::exactly(m), tombstones: false });
+            let plan = VectorAccess::plan(rows, &stats, limit);
+            prop_assert_eq!(plan.regime(), VectorRegime::MatchAware { matches: m });
+            let VectorPath::Ivf { lists } = plan.path() else {
+                return Err(TestCaseError::fail("the current map makes probing cheapest"));
+            };
+            prop_assert!(lists.get() as u64 <= m.min(rows));
+        }
+
+        #[test]
+        fn a_tombstone_read_never_probes_the_memory_index(
+            rows in any::<u64>(),
+            matches in predicate_matches(),
+            stats in stats(),
+            ivf in ivf_state(),
+        ) {
+            let stats = stats.with_ivf(ivf)
+                .with_admitted(AdmittedRows::Filtered { matches, tombstones: true });
+            let plan = VectorAccess::plan(rows, &stats, NonZeroUsize::MIN);
+            let probes_memory = matches!(plan.path(), VectorPath::Ann { .. });
+            prop_assert!(!probes_memory);
+            prop_assert!(!plan.ann_wanted());
+        }
+
+        #[test]
+        fn a_filtered_read_without_a_count_scans_as_before(
+            rows in any::<u64>(),
+            stats in stats(),
+            ivf in ivf_state(),
+        ) {
+            let limit = NonZeroUsize::MIN;
+            let filtered = stats.with_ivf(ivf).for_filtered_read();
+            let scan = VectorAccessStats::new(AnnState::Absent, stats.costs(), stats.time_left(), stats.ef_search());
+            let original = VectorAccess::plan(rows, &scan, limit);
+            let plan = VectorAccess::plan(rows, &filtered, limit);
+            prop_assert_eq!(plan.path(), original.path());
+            prop_assert_eq!(plan.estimate(), original.estimate());
+            prop_assert_eq!(plan.share(), original.share());
+            prop_assert_eq!(plan.regime(), VectorRegime::ScanFiltered);
+            prop_assert!(matches!(plan.path(), VectorPath::Exact | VectorPath::ExactBounded));
+            prop_assert!(!plan.ann_wanted());
+        }
+
+        #[test]
+        fn a_conjunction_admits_at_most_its_smallest_counted_conjunct(
+            left in predicate_matches(),
+            right in predicate_matches(),
+        ) {
+            let together = left.and(right);
+            let smallest = left.upper().into_iter().chain(right.upper()).min();
+            prop_assert_eq!(together.upper(), smallest);
+            prop_assert!(!together.is_exact());
+        }
+    }
+
+    #[test]
+    fn an_upper_bound_count_deepens_with_one_extra_round_at_most() {
+        // Four codes on four lists, with two matches. Calibrated depth is one list, so
+        // filtering doubles depth. Scoring two codes costs less than two row reads.
+        let lists = NonZeroU64::new(4).unwrap();
+        let code = Duration::from_nanos(1);
+        let costs = VectorCosts::new(Some(code * 2), None, Some(Duration::ZERO)).with_ivf(
+            IvfCosts::new(None, None, None, None, Some(code), None, None),
+        );
+        let limit = NonZeroUsize::MIN;
+        let stats = VectorAccessStats::new(AnnState::Absent, costs, Duration::MAX, limit)
+            .with_ivf(code_only_ivf(lists, lists.get(), NonZeroU64::MIN));
+        for (matches, extra_round) in [
+            (PredicateMatches::at_most(2), true),
+            (PredicateMatches::exactly(2), false),
+        ] {
+            let stats = stats.with_admitted(AdmittedRows::Filtered {
+                matches,
+                tombstones: true,
+            });
+            let plan = VectorAccess::plan(lists.get(), &stats, limit);
+            assert_eq!(
+                plan.path(),
+                VectorPath::Ivf {
+                    lists: NonZeroUsize::new(2).unwrap()
+                }
+            );
+            assert_eq!(plan.regime(), VectorRegime::Deepened { extra_round });
+        }
     }
 
     #[test]
@@ -1148,7 +1781,7 @@ mod tests {
             }
             if access.ann_wanted() {
                 prop_assert!(matches!(stats.ann(), AnnState::Absent | AnnState::OverBudget));
-                prop_assert!(!stats.filtered());
+                prop_assert_eq!(stats.admitted(), AdmittedRows::Current);
                 let probe = probe_estimate(stats.costs(), unwidened_beam(&stats, limit));
                 let exact = exact.unwrap();
                 prop_assert!(probe < exact);
@@ -1162,8 +1795,7 @@ mod tests {
             }
         }
 
-        /// A read whose admitted rows are not the index's rows (a row filter, or a memory
-        /// state the index does not hold) never probes the index and never asks for one.
+        /// A filtered or non-Current read without a count never probes or requests an index.
         #[test]
         fn a_read_beyond_the_index_rows_never_probes_it(
             rows in 0u64..100_000_000,
@@ -1172,11 +1804,10 @@ mod tests {
         ) {
             let access = VectorAccess::plan(
                 rows,
-                &stats.with_filtered_rows(),
+                &stats.for_filtered_read(),
                 NonZeroUsize::new(limit).unwrap(),
             );
-            let probed = matches!(access.path(), VectorPath::Ann { .. });
-            prop_assert!(!probed);
+            prop_assert!(matches!(access.path(), VectorPath::Exact | VectorPath::ExactBounded));
             prop_assert!(!access.ann_wanted());
         }
 

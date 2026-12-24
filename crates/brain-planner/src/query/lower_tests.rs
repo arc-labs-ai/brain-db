@@ -12,6 +12,7 @@ use crate::error::PlanError;
 use crate::plan::recall::{
     ReadInstant, ReverseReserve, ReverseWorkBudget, SlotBindingPlan, SlotRequest,
 };
+use crate::query::{AdmittedRows, PredicateMatches, VectorRegime};
 use crate::recall_limits::{
     CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, TXN_OVERLAY_ENTRIES,
 };
@@ -879,7 +880,7 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
                 assert_eq!(
                     vector_leaf(chosen.pipeline().unwrap()),
                     (
-                        VectorAccess::plan(rows, &stats.with_filtered_rows(), limit),
+                        VectorAccess::plan(rows, &stats.for_filtered_read(), limit),
                         Estimate::Exact(rows)
                     )
                 );
@@ -889,9 +890,8 @@ fn a_space_past_any_row_count_lowers_a_vector_lane() {
 }
 
 proptest::proptest! {
-    /// The index holds the space's current rows only: an unfiltered recall probes a ready
-    /// index cheaper than the scan, and a recall that filters rows or reads another memory
-    /// state scans every row instead, so it returns the same members as an exact read.
+    /// Unfiltered reads can probe a ready index. A filtered recall without counted matches
+    /// scans every row and applies the predicate to the results.
     #[test]
     fn only_an_unfiltered_recall_probes_the_index(
         rows in 1_000u64..100_000_000,
@@ -921,6 +921,8 @@ proptest::proptest! {
             )
             .unwrap();
             let (access, _) = vector_leaf(plan.pipeline().unwrap());
+            let regime = if probes { VectorRegime::Unfiltered } else { VectorRegime::ScanFiltered };
+            proptest::prop_assert_eq!(access.regime(), regime);
             proptest::prop_assert_eq!(
                 matches!(access.path(), VectorPath::Ann { .. }),
                 probes,
@@ -929,6 +931,47 @@ proptest::proptest! {
             );
         }
     }
+}
+
+#[test]
+fn a_filtered_recall_with_counted_matches_plans_by_selectivity() {
+    let bound = bound(3, Some(384));
+    let lane = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
+    let logical = hydrate_ranked(&bound, lane);
+    let row = Duration::from_micros(1);
+    let beam = bound.limit();
+    // A probe costs one row read per beam candidate. With twice as many rows as beam
+    // candidates, a single match is cheapest to enumerate; admitting all rows favors ANN.
+    let rows = 2 * beam.get() as u64;
+    let stats = VectorAccessStats::new(
+        AnnState::Ready {
+            nodes: rows,
+            tombstoned: 0,
+        },
+        VectorCosts::new(Some(row), None, None),
+        Duration::from_secs(1),
+        beam,
+    );
+    let access = |count| {
+        let counted = stats.with_admitted(AdmittedRows::Filtered {
+            matches: PredicateMatches::exactly(count),
+            tombstones: false,
+        });
+        let plan = planned(
+            &bound,
+            &logical,
+            None,
+            observed(rows, rows, LexicalState::Ready).with_vector_access(counted),
+        )
+        .unwrap();
+        vector_leaf(plan.pipeline().unwrap()).0
+    };
+    assert_eq!(access(1).regime(), VectorRegime::OverMatches { matches: 1 });
+    assert_eq!(access(rows).path(), VectorPath::Ann { ef: beam });
+    assert_eq!(
+        access(rows).regime(),
+        VectorRegime::Deepened { extra_round: false }
+    );
 }
 
 #[test]
