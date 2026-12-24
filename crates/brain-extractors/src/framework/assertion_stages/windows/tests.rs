@@ -20,12 +20,29 @@ fn sentence_offsets_cover_multiple_scripts_in_code_points() {
     }
 }
 
+/// ASCII text costs one token per declared bytes-per-token unit, rounded up,
+/// and every non-ASCII code point one token whatever its script.
+#[test]
+fn ascii_bytes_share_a_token_and_each_non_ascii_code_point_costs_one() {
+    for len in [0, 1, ASCII_BYTES_PER_TOKEN, ASCII_BYTES_PER_TOKEN + 1, 1000] {
+        assert_eq!(
+            estimate_tokens(&"a".repeat(len)),
+            len.div_ceil(ASCII_BYTES_PER_TOKEN)
+        );
+    }
+    let ascii = "a".repeat(ASCII_BYTES_PER_TOKEN * 3);
+    for non_ascii in ["你好", "é", "дом", "\u{301}"] {
+        let text = format!("{ascii}{non_ascii}");
+        assert_eq!(estimate_tokens(&text), 3 + non_ascii.chars().count());
+    }
+}
+
 #[test]
 fn whole_memory_stays_one_unit_until_token_budget_is_exceeded() {
     let text = "One. Two.";
     assert!(plan(
         text,
-        ComposeWindowLimits::for_prompt(text.len().div_ceil(4), 1)
+        ComposeWindowLimits::for_prompt(text.len().div_ceil(ASCII_BYTES_PER_TOKEN), 1)
     )
     .unwrap()
     .is_empty());

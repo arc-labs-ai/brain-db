@@ -29,7 +29,18 @@ impl ComposeWindowLimits {
     }
 }
 
-/// Counts one token per four ASCII bytes (rounded up) and one per non-ASCII code point.
+/// ASCII bytes counted as one token: the provider-documented rule of thumb
+/// that "1 token is approximately 4 characters" for English text (OpenAI,
+/// <https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them>).
+/// It is an average stated by the provider, not a bound: no tokenizer-free
+/// rule bounds tokens per byte, so a prompt planned with it can still be
+/// refused by the provider as too long.
+pub const ASCII_BYTES_PER_TOKEN: usize = 4;
+
+/// Counts one token per [`ASCII_BYTES_PER_TOKEN`] ASCII bytes (rounded up)
+/// and one per non-ASCII code point. A non-ASCII code point costs a whole
+/// token whatever its script, which over-counts most alphabetic scripts: the
+/// estimate errs toward dropping optional context early.
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
     TokenEstimate::default().including(text).tokens()
@@ -69,8 +80,8 @@ pub fn contains(scope: Span, span: Span) -> bool {
     span.start() >= scope.start() && span.end() <= scope.end()
 }
 
-/// Estimates `ceil(ascii_bytes / 4)` over the whole window plus one token per
-/// non-ASCII code point.
+/// Estimates `ceil(ascii_bytes / ASCII_BYTES_PER_TOKEN)` over the whole window
+/// plus one token per non-ASCII code point.
 #[derive(Clone, Copy, Default)]
 struct TokenEstimate {
     ascii_bytes: usize,
@@ -94,7 +105,7 @@ impl TokenEstimate {
     }
 
     fn tokens(self) -> usize {
-        self.ascii_bytes.div_ceil(4) + self.non_ascii_chars
+        self.ascii_bytes.div_ceil(ASCII_BYTES_PER_TOKEN) + self.non_ascii_chars
     }
 }
 
