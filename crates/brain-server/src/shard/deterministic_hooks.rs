@@ -114,6 +114,8 @@ pub mod request_panic {
         DispatchOp,
         RebuildIndex,
         LiftQuarantine,
+        PredicateReview,
+        AuditQuery,
     }
 
     impl Request {
@@ -122,13 +124,17 @@ pub mod request_panic {
                 Self::DispatchOp => "panic-dispatch-op",
                 Self::RebuildIndex => "panic-rebuild-index",
                 Self::LiftQuarantine => "panic-lift-quarantine",
+                Self::PredicateReview => "panic-predicate-review",
+                Self::AuditQuery => "panic-audit-query",
             })
         }
 
+        /// Arms a one-shot panic for this request kind in the given shard.
         pub fn arm(self, shard_root: &Path) -> std::io::Result<()> {
             std::fs::write(self.marker(shard_root), b"")
         }
 
+        /// Consumes the shard marker and panics when this request kind is armed.
         pub fn panic_if_armed(self, shard_root: &Path) {
             match std::fs::remove_file(self.marker(shard_root)) {
                 Ok(()) => panic!("injected shard request panic"),

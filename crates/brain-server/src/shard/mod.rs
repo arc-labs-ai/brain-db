@@ -272,7 +272,7 @@ enum ShardRequest {
     /// corpus coined that no schema declared, with sighting counts.
     /// Read-only operator diagnostic; not on any hot path.
     PredicateReview {
-        reply_tx: Sender<Vec<(String, u64)>>,
+        reply_tx: Sender<Result<Vec<(String, u64)>, ShardError>>,
     },
     /// Pause / resume / run-now a single background worker.
     /// Replies with `true` iff the named worker exists.
@@ -351,7 +351,7 @@ enum ShardRequest {
         selector: AuditSelector,
         limit: usize,
         cursor: Option<AuditCursor>,
-        reply_tx: Sender<Result<AuditPage, String>>,
+        reply_tx: Sender<Result<AuditPage, ShardError>>,
     },
 }
 
@@ -2509,7 +2509,7 @@ impl ShardHandle {
         reply_rx
             .recv_async()
             .await
-            .map_err(|_| ShardError::ShardDisconnected)
+            .map_err(|_| ShardError::ShardDisconnected)?
     }
 
     /// Pause / resume / run-now a named background worker on
@@ -2822,7 +2822,6 @@ impl ShardHandle {
             .recv_async()
             .await
             .map_err(|_| ShardError::ShardDisconnected)?
-            .map_err(ShardError::AuditQuery)
     }
 }
 
@@ -7464,6 +7463,7 @@ async fn contain_request<T>(
     }
 }
 
+/// Contains a request panic and preserves the admin operation’s String error reply.
 async fn contain_admin_request<T>(
     op: &'static str,
     work: impl Future<Output = Result<T, String>>,
@@ -7793,6 +7793,7 @@ async fn shard_main_loop(
                     .await)
                 })
                 .await
+                // The request boundary already logged the panic.
                 .map_err(|_| ShardError::RequestPanicked);
                 if reply_tx.send_async(backlog).await.is_err() {
                     debug!("ExtractionBacklog reply dropped (caller gone)");
@@ -7802,31 +7803,40 @@ async fn shard_main_loop(
                 if reply_tx.is_disconnected() {
                     continue;
                 }
-                // A predicate is interned in the declaring namespace's own
-                // store, so the review queue is one queue per namespace and
-                // this operator surface is their concatenation. The shard
-                // store holds no predicate. A namespace whose queue cannot be
-                // read is reported and the rest are still returned: an
-                // operator reviewing a shorter list is better served than one
-                // handed nothing.
-                let mut queue = Vec::new();
-                for store in shard.ops.executor.stores.sweep_targets() {
-                    let read = store
-                        .read_txn()
-                        .map_err(|e| e.to_string())
-                        .and_then(|rtxn| {
-                            brain_metadata::predicate_review_list(&rtxn).map_err(|e| e.to_string())
-                        });
-                    match read {
-                        Ok(rows) => queue.extend(rows),
-                        Err(e) => warn!(
-                            store = %store.path().display(),
-                            error = %e,
-                            "predicate review queue read failed"
-                        ),
+                let result = contain_request("PredicateReview", async {
+                    #[cfg(feature = "deterministic-test-hooks")]
+                    deterministic_hooks::request_panic::Request::PredicateReview
+                        .panic_if_armed(&shard.shard_root);
+                    // A predicate is interned in the declaring namespace's own
+                    // store, so the review queue is one queue per namespace and
+                    // this operator surface is their concatenation. The shard
+                    // store holds no predicate. A namespace whose queue cannot be
+                    // read is reported and the rest are still returned: an
+                    // operator reviewing a shorter list is better served than one
+                    // handed nothing.
+                    let mut queue = Vec::new();
+                    for store in shard.ops.executor.stores.sweep_targets() {
+                        let read = store
+                            .read_txn()
+                            .map_err(|e| e.to_string())
+                            .and_then(|rtxn| {
+                                brain_metadata::predicate_review_list(&rtxn).map_err(|e| e.to_string())
+                            });
+                        match read {
+                            Ok(rows) => queue.extend(rows),
+                            Err(e) => warn!(
+                                store = %store.path().display(),
+                                error = %e,
+                                "predicate review queue read failed"
+                            ),
+                        }
                     }
-                }
-                if reply_tx.send_async(queue).await.is_err() {
+                    Ok(queue)
+                })
+                .await
+                // The request boundary already logged the panic.
+                .map_err(|_| ShardError::RequestPanicked);
+                if reply_tx.send_async(result).await.is_err() {
                     debug!("PredicateReview reply dropped (caller gone)");
                 }
             }
@@ -7975,6 +7985,7 @@ async fn shard_main_loop(
                             Ok(job.run(namespace).await.map_err(ShardError::QuarantineLift))
                         })
                         .await
+                        // The request boundary already logged the panic.
                         .map_err(|_| ShardError::RequestPanicked)
                         .and_then(|result| result);
                         if reply_tx.send_async(result).await.is_err() {
@@ -8013,7 +8024,18 @@ async fn shard_main_loop(
                 if reply_tx.is_disconnected() {
                     continue;
                 }
-                let out = shard.run_audit_query(selector, limit, cursor);
+                let out = contain_request("AuditQuery", async {
+                    #[cfg(feature = "deterministic-test-hooks")]
+                    deterministic_hooks::request_panic::Request::AuditQuery
+                        .panic_if_armed(&shard.shard_root);
+                    Ok(shard
+                        .run_audit_query(selector, limit, cursor)
+                        .map_err(ShardError::AuditQuery))
+                })
+                .await
+                // The request boundary already logged the panic.
+                .map_err(|_| ShardError::RequestPanicked)
+                .and_then(|result| result);
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("AuditQuery reply dropped (caller gone)");
                 }

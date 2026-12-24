@@ -1023,3 +1023,59 @@ async fn lift_quarantine_panic_returns_request_error_and_shard_serves_on() {
         .expect("shard still serves");
     server.stop().await;
 }
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn predicate_review_panic_returns_request_error_and_shard_serves_on() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let shard = &server.handles[0];
+    Request::PredicateReview
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm predicate review panic");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let result = shard.predicate_review().await;
+        assert!(
+            matches!(&result, Err(shard::ShardError::RequestPanicked)),
+            "expected a contained panic, got {:?}",
+            result.err()
+        );
+        shard
+            .predicate_review()
+            .await
+            .expect("next predicate review succeeds");
+    })
+    .await
+    .expect("predicate review replies before deadline");
+    server.stop().await;
+}
+
+#[cfg(feature = "deterministic-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_query_panic_returns_request_error_and_shard_serves_on() {
+    use shard::deterministic_hooks::request_panic::Request;
+
+    let server = start_with_shards(1, ConnectionLimits::default()).await;
+    let shard = &server.handles[0];
+    Request::AuditQuery
+        .arm(&server._data_dir.path().join("0"))
+        .expect("arm audit query panic");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let result = shard
+            .audit_query(shard::AuditSelector::Memory([0; 16]), 1, None)
+            .await;
+        assert!(
+            matches!(&result, Err(shard::ShardError::RequestPanicked)),
+            "expected a contained panic, got {:?}",
+            result.err()
+        );
+        shard
+            .audit_query(shard::AuditSelector::Memory([0; 16]), 1, None)
+            .await
+            .expect("next audit query succeeds");
+    })
+    .await
+    .expect("audit query replies before deadline");
+    server.stop().await;
+}
