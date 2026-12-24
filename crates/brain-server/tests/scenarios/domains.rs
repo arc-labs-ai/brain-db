@@ -19,12 +19,15 @@
 //!   one entity whatever kinds it is given.
 //! - Japanese, with no analyzer, is decided as English is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use brain_core::nodes::SourceKind;
+use brain_metadata::schema::predicate::OpenPredicateName;
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseUnknownWire};
-use brain_protocol::{StatementObjectWire, StatementView};
+use brain_protocol::{
+    EvidenceRefWire, StatementKindWire, StatementObjectWire, StatementValueWire, StatementView,
+};
 use serde_json::{json, Value};
 
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup, Written, OTHER, SPACE};
@@ -284,9 +287,8 @@ fn basis(filler: &Value) -> Option<&str> {
     filler["reference"]["resolution"]["basis"].as_str()
 }
 
-/// Each stored assertion of `memory` in `space` with the ids Brain mints
-/// left out, so two spaces' decisions compare.
-async fn decisions(lab: &mut Lab, space: Space, memory: u128) -> Vec<Value> {
+/// Stored assertions with minted ids left out, so two spaces' decisions compare.
+fn decisions(mut stored: Vec<Value>) -> Vec<Value> {
     fn strip(value: &mut Value) {
         match value {
             Value::Object(fields) => {
@@ -299,7 +301,6 @@ async fn decisions(lab: &mut Lab, space: Space, memory: u128) -> Vec<Value> {
             _ => {}
         }
     }
-    let mut stored = lab.assertions_in(space, memory).await;
     stored.iter_mut().for_each(strip);
     stored
 }
@@ -329,7 +330,24 @@ async fn identities(
 
 /// The space's claims as (subject, predicate, object, polarity, state),
 /// entities by name and every word passed through `spell`.
-async fn claims(lab: &mut Lab, space: Space, spell: impl Fn(&str) -> String) -> Vec<String> {
+/// An open predicate's digest depends on its base form and definition words,
+/// so render those words from the stored assertion sense.
+async fn claims(
+    lab: &mut Lab,
+    space: Space,
+    assertions: &[Value],
+    spell: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let open_senses: BTreeMap<_, _> = assertions
+        .iter()
+        .filter_map(|assertion| {
+            let predicate = &assertion["predicate"];
+            let base_form = predicate["base_form"].as_str()?;
+            let definition = predicate["definition"].as_str()?;
+            let name = OpenPredicateName::new(base_form, definition);
+            Some((format!("brain:{}", name.as_str()), (base_form, definition)))
+        })
+        .collect();
     let names: Vec<_> = lab
         .entities_in(space)
         .await
@@ -347,6 +365,10 @@ async fn claims(lab: &mut Lab, space: Space, spell: impl Fn(&str) -> String) -> 
         .await
         .iter()
         .map(|statement: &StatementView| {
+            let predicate = open_senses.get(&statement.predicate).map_or_else(
+                || statement.predicate.clone(),
+                |(base_form, definition)| format!("brain:{base_form} ({definition})"),
+            );
             let object = match &statement.object {
                 StatementObjectWire::EntityRef(entity) => name(entity),
                 StatementObjectWire::Value(value) => format!("{value:?}"),
@@ -356,7 +378,7 @@ async fn claims(lab: &mut Lab, space: Space, spell: impl Fn(&str) -> String) -> 
             spell(&format!(
                 "{} {} {} {:?} {:?}",
                 name(&statement.subject),
-                statement.predicate,
+                predicate,
                 object,
                 statement.polarity,
                 statement.state
@@ -408,14 +430,16 @@ async fn respelling_a_domains_concept_and_pronoun_words_changes_no_stored_decisi
         lab.create_other_space().await;
         let original = corpus.write(&mut lab, SPACE, str::to_owned).await;
         let respelled = corpus.write(&mut lab, OTHER, spell).await;
+        let mut original_assertions = Vec::new();
+        let mut respelled_assertions = Vec::new();
         for (index, (original, respelled)) in original.iter().zip(&respelled).enumerate() {
-            let expected = spell(
-                &serde_json::to_string(&decisions(&mut lab, SPACE, original.memory).await)
-                    .expect("decisions serialize"),
-            );
-            let got = serde_json::to_string(&decisions(&mut lab, OTHER, respelled.memory).await)
-                .expect("decisions serialize");
+            let original = decisions(lab.assertions_in(SPACE, original.memory).await);
+            let respelled = decisions(lab.assertions_in(OTHER, respelled.memory).await);
+            let expected = spell(&serde_json::to_string(&original).expect("decisions serialize"));
+            let got = serde_json::to_string(&respelled).expect("decisions serialize");
             assert_eq!(expected, got, "{name} memory {index}");
+            original_assertions.extend(original);
+            respelled_assertions.extend(respelled);
         }
         assert_eq!(
             identities(&mut lab, SPACE, spell).await,
@@ -423,8 +447,8 @@ async fn respelling_a_domains_concept_and_pronoun_words_changes_no_stored_decisi
             "{name}: entities"
         );
         assert_eq!(
-            claims(&mut lab, SPACE, spell).await,
-            claims(&mut lab, OTHER, str::to_owned).await,
+            claims(&mut lab, SPACE, &original_assertions, spell).await,
+            claims(&mut lab, OTHER, &respelled_assertions, str::to_owned).await,
             "{name}: claims"
         );
         lab.stop().await;
@@ -586,7 +610,29 @@ async fn second_person_words_with_no_declared_audience_stay_unresolved_and_name_
         assert_eq!(basis(filler), Some("unresolved"), "{filler}");
     }
     assert!(lab.entities_named("You").await.is_empty());
-    assert!(lab.statements().await.is_empty(), "no one is on record");
+    let listed = lab.statements().await;
+    let [statement] = listed.as_slice() else {
+        panic!("one statement about the words \"You\": {listed:?}");
+    };
+    assert_eq!(statement.flags & 4, 4, "the subject is literal");
+    assert!(
+        lab.entities()
+            .await
+            .iter()
+            .all(|entity| entity.entity_id != statement.subject),
+        "no one is on record"
+    );
+    let predicate = OpenPredicateName::new("confirm", "make certain");
+    assert_eq!(statement.predicate, format!("brain:{}", predicate.as_str()));
+    assert_eq!(statement.kind, StatementKindWire::Event);
+    assert_eq!(
+        statement.object,
+        StatementObjectWire::Value(StatementValueWire::Text("the dose".into()))
+    );
+    assert_eq!(
+        statement.evidence,
+        EvidenceRefWire::Inline(vec![written.memory.to_be_bytes()])
+    );
     lab.stop().await;
 }
 

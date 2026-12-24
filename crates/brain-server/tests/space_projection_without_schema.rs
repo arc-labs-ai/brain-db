@@ -41,10 +41,11 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::SpaceWork;
 use brain_metadata::{OccurrenceProjection, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::{
-    EncodeRequest, RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest,
-    RelationView, RequestBody, ResponseBody, RetrieverNameWire, StatementKindWire,
-    StatementListRequest, StatementObjectWire, StatementRetractRequest, StatementTombstoneRequest,
-    StatementValueWire, StatementView, WaitMode,
+    EncodeRequest, EntityGetRequest, ErrorCodeWire, RecallRequest, RecallResponseFrame,
+    RecallScopeWire, RelationListFromRequest, RelationView, RequestBody, ResponseBody,
+    RetrieverNameWire, StatementKindWire, StatementListRequest, StatementObjectWire,
+    StatementRetractRequest, StatementTombstoneRequest, StatementValueWire, StatementView,
+    WaitMode,
 };
 use redb::ReadableTable;
 use serde_json::{json, Value};
@@ -705,27 +706,28 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
     // The win and taking part are statements about Nate with their resolved
     // objects: the win is stated by Nate even though the excitement gives it
     // as its reason. The greeting states its recipient, Joanna, as its value.
-    // The unresolved evaluation is not a statement, and neither is the
-    // excitement: its object is a value the memory never spells, so it is
-    // left out as ungrounded and the fact cites no time to state instead.
-    let mut listed: Vec<_> = statements(&mut client, PEOPLE)
+    // The unresolved evaluation is listed as a statement about its subject's
+    // words. The excitement's object is a value the memory never spells, so it
+    // is left out as ungrounded and the fact cites no time to state instead.
+    let (literal, entity_subjects): (Vec<_>, Vec<_>) = statements(&mut client, PEOPLE)
         .await
         .into_iter()
-        .map(|statement| {
-            let base_form = statement
-                .predicate
-                .strip_prefix("brain:")
-                .and_then(|name| name.split_once("--"))
-                .map(|(base_form, _)| base_form.to_owned())
-                .unwrap_or_else(|| panic!("an open predicate: {}", statement.predicate));
-            (
-                base_form,
-                statement.subject,
-                statement.object,
-                statement.kind,
-            )
-        })
-        .collect();
+        .partition(|statement| statement.flags & 4 != 0);
+    let claim = |statement: StatementView| {
+        let base_form = statement
+            .predicate
+            .strip_prefix("brain:")
+            .and_then(|name| name.split_once("--"))
+            .map(|(base_form, _)| base_form.to_owned())
+            .unwrap_or_else(|| panic!("an open predicate: {}", statement.predicate));
+        (
+            base_form,
+            statement.subject,
+            statement.object,
+            statement.kind,
+        )
+    };
+    let mut listed: Vec<_> = entity_subjects.into_iter().map(claim).collect();
     listed.sort_by(|left, right| left.0.cmp(&right.0));
     let text = |value: &str| StatementObjectWire::Value(StatementValueWire::Text(value.into()));
     assert_eq!(
@@ -750,6 +752,24 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
                 StatementKindWire::Event
             ),
         ]
+    );
+    let [statement]: [StatementView; 1] = literal
+        .try_into()
+        .unwrap_or_else(|literal| panic!("one statement about literal words: {literal:?}"));
+    let (base_form, subject, object, kind) = claim(statement);
+    assert_eq!(
+        (base_form.as_str(), object, kind),
+        ("be", text("cool"), StatementKindWire::Fact)
+    );
+    let (_, reply) = client
+        .call(RequestBody::EntityGet(EntityGetRequest {
+            entity_id: subject,
+            act_as: PEOPLE.act_as(SUBJECT),
+        }))
+        .await;
+    assert!(
+        matches!(&reply, ResponseBody::Error(error) if error.code == ErrorCodeWire::EntityNotFound),
+        "the evaluation's subject names no entity: {reply:?}"
     );
 
     // The greeting links Nate to Joanna through its recipient role, as one

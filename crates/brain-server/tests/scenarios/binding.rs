@@ -1,15 +1,17 @@
 //! Who a stored claim binds is decided by Brain at write, from the source's
 //! declared roles and the holding's kinds:
 //!
-//! - "I" with no declared speaker binds no one: the fact files no claim and
-//!   no entity, and its statement is about the words "I", so it is not
-//!   refused as unbound.
+//! - "I" with no declared speaker names no entity. The fact is listed as a
+//!   statement about the words "I" while its source is live.
 //! - A holding that violates the range the schema declares for
 //!   `brain:holds` ("Writing holds Joanna": a thing holding a person) files no
 //!   holding, while its assertion stays stored and a thing still holds its
 //!   parts ("the tart holds raspberries").
 //! - A fact the composer labels asked asserts nothing about the one it asks:
 //!   it files no claim, while the same exchange's statements still do.
+
+use brain_metadata::schema::predicate::OpenPredicateName;
+use brain_protocol::{EvidenceRefWire, StatementKindWire, StatementObjectWire, StatementValueWire};
 
 use crate::harness::{object_entity, Composition, Fact, Kind, Lab, Memory, Role, Setup};
 
@@ -110,8 +112,23 @@ async fn first_person_words_with_no_declared_speaker_bind_no_one_and_file_a_stat
         )
         .await
         .settled();
-    assert!(lab.statements().await.is_empty(), "no one paid on record");
+    let listed = lab.statements().await;
+    let [statement] = listed.as_slice() else {
+        panic!("one statement about the words \"I\": {listed:?}");
+    };
+    assert_eq!(statement.flags & 4, 4, "the subject is literal");
     assert!(lab.entities().await.is_empty(), "the words name no entity");
+    let predicate = OpenPredicateName::new("pay", "give money owed");
+    assert_eq!(statement.predicate, format!("brain:{}", predicate.as_str()));
+    assert_eq!(statement.kind, StatementKindWire::Event);
+    assert_eq!(
+        statement.object,
+        StatementObjectWire::Value(StatementValueWire::Text("the rent".into()))
+    );
+    assert_eq!(
+        statement.evidence,
+        EvidenceRefWire::Inline(vec![written.memory.to_be_bytes()])
+    );
     assert_eq!(
         written.extracted(),
         Some((0, 1)),
