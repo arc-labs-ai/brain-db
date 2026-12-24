@@ -428,6 +428,9 @@ impl<'db> SpacePlacements<'db> {
         self.page(after, limit, PageKind::Pending)
     }
 
+    /// Maximum number of placements returned in a page.
+    pub const MAX_PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(MAX_PAGE_ROWS).unwrap();
+
     /// Read a bounded placement batch. Callers decide which states to expose.
     pub fn placement_page(
         &self,

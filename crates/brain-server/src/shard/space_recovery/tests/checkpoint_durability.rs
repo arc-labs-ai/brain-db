@@ -1,5 +1,6 @@
 use super::*;
 use brain_metadata::read_space_encode_receipt;
+use brain_storage::layout::SNAPSHOTS_DIR;
 
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::writer::channel_wal_sink;
@@ -127,8 +128,7 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
             let snapshots = ShardSnapshotSource::new(
                 SHARD,
-                fixture.layout.root().join("snapshots"),
-                arena_path,
+                fixture.layout.root().join(SNAPSHOTS_DIR),
                 fixture.layout.metadata_db(),
                 arena.clone(),
                 wal.clone(),
@@ -462,7 +462,7 @@ fn a_crash_after_a_replay_checkpoint_recovers_from_it_not_from_the_last_backup()
     );
     assert_eq!(state(&image).len(), image.writes.len());
 
-    let root = image.fixture.layout.root().join("snapshots");
+    let root = image.fixture.layout.root().join(SNAPSHOTS_DIR);
     let bundles: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .map(Result::unwrap)
@@ -487,7 +487,7 @@ fn a_crash_after_a_replay_checkpoint_recovers_from_it_not_from_the_last_backup()
 fn a_replay_checkpoint_makes_generations_durable_without_writing_a_bundle() {
     // Seed zero uses the shortest write sequence provided by the fixture.
     let image = image(0, CrashAt::ReplayCheckpointOnly);
-    assert!(!image.fixture.layout.root().join("snapshots").exists());
+    assert!(!image.fixture.layout.root().join(SNAPSHOTS_DIR).exists());
     let last_write = image.writes.last().unwrap().lsn.raw();
     assert_eq!(image.durable_lsn, last_write);
 

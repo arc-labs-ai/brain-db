@@ -1,7 +1,7 @@
 //! The `manifest.json` written into every snapshot bundle.
 //!
-//! The manifest is the snapshot's index of record: it names every
-//! bundle file, carries a BLAKE3 digest of each so restore can verify
+//! The manifest names every durable file in the bundle and carries
+//! a BLAKE3 digest of each so restore can verify
 //! integrity before swapping files in, and records the `snapshot_lsn`
 //! (the durable LSN the bundle is consistent with) plus the
 //! `shard_uuid` so restore can refuse a cross-shard mismatch.
@@ -36,8 +36,8 @@ pub struct FileDigest {
 /// mismatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
-    /// The durable LSN this snapshot is consistent with. Recovery
-    /// replays the bundled WAL up to (and including) this LSN.
+    /// The durable replay point at capture. Recovery resumes above it and
+    /// replays later records present in the bundled WAL.
     pub snapshot_lsn: u64,
     /// The checkpoint id that produced this snapshot. Doubles as the
     /// snapshot's directory-name id.

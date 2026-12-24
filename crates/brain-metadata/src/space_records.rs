@@ -519,18 +519,18 @@ impl PublishedSpaceRecords {
         self
     }
 
-    fn configure_store(&self, db: MetadataDb) -> MetadataDb {
+    fn configure_store(&self, db: MetadataDb) -> Result<MetadataDb, SpaceRecordsError> {
         let db = db
             .with_forget_grace(self.forget_grace)
             .with_history_retention(self.history_retention);
         let db = match &self.checkpoint_durability {
-            Some(checkpoint) => db.with_checkpoint_durability(checkpoint, &self.diagnostic_path),
+            Some(checkpoint) => db.with_checkpoint_durability(checkpoint, &self.diagnostic_path)?,
             None => db,
         };
-        match &self.statement_maintainers {
+        Ok(match &self.statement_maintainers {
             Some(maintainers) => db.with_statement_maintainers(maintainers.clone()),
             None => db,
-        }
+        })
     }
 
     /// Caller retains the matching resident lifecycle and counted use. The
@@ -695,7 +695,7 @@ impl PublishedSpaceRecords {
             .map_err(engine_error)?;
         validate_space_owner(&db, &self.owner)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.configure_store(db), self))
+        Ok((self.configure_store(db)?, self))
     }
 
     /// Check the attested records without opening a writable engine.
@@ -735,7 +735,7 @@ impl PublishedSpaceRecords {
         validate_space_owner(&db, &self.owner)?;
         let durable_lsn = load_durable_lsn(&db)?;
         let db = MetadataDb::from_opened(db, descriptor_path, durable_lsn);
-        Ok((self.configure_store(db), self, repaired.get()))
+        Ok((self.configure_store(db)?, self, repaired.get()))
     }
 }
 

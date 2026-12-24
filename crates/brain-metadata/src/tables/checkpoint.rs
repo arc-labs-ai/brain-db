@@ -7,25 +7,18 @@
 //! LSN below which records are reflected in arena and metadata, so
 //! recovery can skip everything before it.
 //!
-//! Multiple checkpoint rows can exist; the substrate keeps the most
-//! recent one as the recovery target. [`latest`] returns the
-//! highest-id row in O(log N).
+//! Checkpoint completion retains the highest ID for ID allocation and the
+//! highest durable LSN for recovery, breaking LSN ties by highest ID.
+//! When both identify the same checkpoint, the table retains a single row.
 //!
 //! ## What lives here
 //!
 //! - [`CHECKPOINTS_TABLE`] — `checkpoint_id: u64` → [`CheckpointMeta`].
 //! - [`CheckpointMeta`] — rkyv-derived row with the five u64 fields.
-//! - [`latest`] — read-only "most recent checkpoint" query; the
-//!   recovery target.
+//! - [`latest`] — checkpoint with the highest ID.
+//! - [`max_durable_lsn`] — the WAL replay point.
 //!
-//! ## What does NOT live here
-//!
-//! - **Composition with `brain_storage::wal::checkpoint::write_checkpoint`**
-//!   — `MetadataSink` owns the conversion from `CheckpointReport` to
-//!   [`CheckpointMeta`].
-//! - **Retention sweep**; maintenance worker.
-//! - **Recovery handshake** (read [`latest`], replay WAL after its
-//!   `durable_lsn`).
+//! The writer prunes superseded rows in the checkpoint completion transaction.
 
 use redb::{ReadOnlyTable, ReadableTable, TableDefinition};
 

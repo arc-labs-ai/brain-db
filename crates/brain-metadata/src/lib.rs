@@ -127,7 +127,9 @@ pub use audit::ops::{
 };
 /// The most derivations one WAL record carries.
 pub use brain_storage::wal::payload::MAX_DERIVATIONS_PER_RECORD;
-pub use checkpoint_durability::{CheckpointDurability, CheckpointDurabilityError};
+pub use checkpoint_durability::{
+    CheckpointDurability, CheckpointDurabilityError, StoreCaptureError,
+};
 #[cfg(target_os = "linux")]
 pub use db::{
     verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,

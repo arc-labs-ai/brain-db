@@ -119,7 +119,7 @@ The next restart finds it: the reader reports a durability hole, and §10.3 of [
 - **Segment pre-allocation** is best-effort and logs a warn on failure, so it is not an early warning for this: a deployment whose `pre_allocate` silently no-ops meets ENOSPC mid-record instead.
 - Reads continue throughout.
 
-**Operator action.** Free disk space — delete old snapshots, which accumulate with no retention policy ([`06_snapshots.md`](06_snapshots.md) §6), or expand storage. Then **restart the shard.** Freeing space alone does not bring writes back.
+**Operator action.** Free disk space — delete old backup bundles beyond what retention keeps ([`06_snapshots.md`](06_snapshots.md) §6), or expand storage. Then **restart the shard.** Freeing space alone does not bring writes back.
 
 ## 11. Filesystem corruption
 
@@ -177,7 +177,7 @@ A SIGBUS would require a read inside `capacity_slots` but outside the file, whic
 
 **Failure mode.** Snapshot files become corrupted — a bit flip on archival storage, a bad copy to another host.
 
-**Detection.** At **restore** time, and only then: every file listed in `manifest.json` is re-hashed with BLAKE3 and checked against its recorded size and digest. Taking a snapshot records digests without re-reading to verify them, and there is no periodic verification sweep ([`06_snapshots.md`](06_snapshots.md) §11).
+**Detection.** At **restore** time, and only then: every file listed in `manifest.json` is re-hashed with BLAKE3 and checked against its recorded size and digest. Taking a snapshot records digests without re-reading to verify them, and there is no periodic verification sweep ([`06_snapshots.md`](06_snapshots.md) §8).
 
 **Response.** Restore refuses, naming the file and the mismatch, and **the data directory is not touched.** Verification is deliberately the first step, before any placement. The operator uses a different bundle.
 

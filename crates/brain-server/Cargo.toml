@@ -82,6 +82,7 @@ brain-workers = { path = "../brain-workers" }
 # inside the shard executor (avoiding the cost of a full dispatch
 # round-trip for what is a maintenance op).
 redb = { workspace = true }
+tempfile.workspace = true
 # The admin server is built on brain-http (hyper-based).
 brain-http = { path = "../brain-http", features = ["server"] }
 # Hyper types referenced directly from admin handlers + the metrics

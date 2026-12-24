@@ -1,5 +1,7 @@
-//! Promotes deferred generation-store commits before a shard checkpoint.
+//! Persists deferred commits and captures consistent shard store images.
 
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -16,11 +18,48 @@ pub struct CheckpointDurabilityError {
     cause: Arc<redb::Error>,
 }
 
-/// The generation stores whose applied WAL records a shard can checkpoint.
+/// A store image could not be captured.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreCaptureError {
+    #[error("capture store {}: {source}", path.display())]
+    Io { path: PathBuf, source: io::Error },
+    #[error("acquire write slot for {}: {source}", path.display())]
+    Transaction {
+        path: PathBuf,
+        source: TransactionError,
+    },
+}
+
+/// The stores a shard checkpoint or backup covers.
 #[derive(Debug, Default)]
 pub struct CheckpointDurability {
     stores: Mutex<Vec<Arc<RegisteredStore>>>,
     close_fault: OnceLock<CheckpointDurabilityError>,
+    capture_targets: Mutex<Vec<CaptureTarget>>,
+    opened: AtomicU64,
+}
+
+#[derive(Debug)]
+struct CaptureTarget {
+    db: Weak<Database>,
+    file: FileIdentity,
+    deferred: Option<Weak<RegisteredStore>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn at(path: &Path) -> io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +112,76 @@ impl CheckpointDurability {
         self.check_close_fault()
     }
 
+    /// Register the database opened at this path before admitting any writers.
+    pub fn track_capture(&self, db: &Arc<Database>, path: &Path) -> io::Result<()> {
+        self.register_capture(db, FileIdentity::at(path)?, None);
+        Ok(())
+    }
+
+    fn register_capture(
+        &self,
+        db: &Arc<Database>,
+        file: FileIdentity,
+        deferred: Option<Weak<RegisteredStore>>,
+    ) {
+        let mut targets = self.capture_targets.lock();
+        targets.retain(|target| target.db.strong_count() != 0);
+        targets.push(CaptureTarget {
+            db: Arc::downgrade(db),
+            file,
+            deferred,
+        });
+        self.opened.fetch_add(1, Ordering::Release);
+    }
+
+    /// Copy a tracked store under its write slot. Retry an unlocked copy if
+    /// any store was registered during that copy.
+    pub fn capture(
+        &self,
+        path: &Path,
+        mut copy: impl FnMut() -> io::Result<()>,
+    ) -> Result<(), StoreCaptureError> {
+        let io_error = |source| StoreCaptureError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        loop {
+            let opened = self.opened.load(Ordering::Acquire);
+            let file = FileIdentity::at(path).map_err(io_error)?;
+            let db = {
+                let mut targets = self.capture_targets.lock();
+                targets.retain(|target| target.db.strong_count() != 0);
+                targets.iter().find_map(|target| {
+                    if target.file != file {
+                        return None;
+                    }
+                    target
+                        .db
+                        .upgrade()
+                        .map(|db| (db, target.deferred.as_ref().and_then(Weak::upgrade)))
+                })
+            };
+            if let Some((db, deferred)) = db {
+                // The deferred owner can close and flush after the copy releases
+                // the write slot.
+                let _lifecycle = deferred.as_ref().map(|store| store.lifecycle.lock());
+                let txn = db
+                    .begin_write()
+                    .map_err(|source| StoreCaptureError::Transaction {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                let result = copy().map_err(io_error);
+                drop(txn);
+                return result;
+            }
+            copy().map_err(io_error)?;
+            if self.opened.load(Ordering::Acquire) == opened {
+                return Ok(());
+            }
+        }
+    }
+
     fn check_close_fault(&self) -> Result<(), CheckpointDurabilityError> {
         self.close_fault.get().cloned().map_or(Ok(()), Err)
     }
@@ -123,7 +232,9 @@ impl DeferredStore {
         checkpoint: &Arc<CheckpointDurability>,
         db: &Arc<Database>,
         path: &Path,
-    ) -> Arc<Self> {
+        opened_path: &Path,
+    ) -> io::Result<Arc<Self>> {
+        let file = FileIdentity::at(opened_path)?;
         let registered = Arc::new(RegisteredStore {
             db: Arc::downgrade(db),
             path: path.to_path_buf(),
@@ -133,14 +244,15 @@ impl DeferredStore {
             #[cfg(test)]
             checkpoint_commits: AtomicU64::new(0),
         });
+        checkpoint.register_capture(db, file, Some(Arc::downgrade(&registered)));
         let mut stores = checkpoint.stores.lock();
         stores.retain(|store| store.db.strong_count() != 0);
         stores.push(registered.clone());
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             db: db.clone(),
             registered,
             checkpoint: checkpoint.clone(),
-        })
+        }))
     }
 
     #[cfg(test)]
@@ -199,5 +311,58 @@ impl CommitMode {
             Self::Immediate => commit_immediate(txn),
             Self::Deferred(store) => store.registered.commit_durable(txn),
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use brain_storage::layout::METADATA_DB_FILE;
+
+    #[test]
+    fn a_capture_of_an_open_store_holds_its_write_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(METADATA_DB_FILE);
+        let db = Arc::new(Database::create(&path).unwrap());
+        let checkpoint = CheckpointDurability::default();
+        checkpoint.track_capture(&db, &path).unwrap();
+        checkpoint
+            .capture(&path, || {
+                assert!(matches!(
+                    db.try_begin_write(),
+                    Err(TransactionError::WouldBlock)
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert!(db.try_begin_write().is_ok());
+    }
+
+    #[test]
+    fn a_store_opened_during_a_capture_is_copied_again_under_its_write_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(METADATA_DB_FILE);
+        drop(Database::create(&path).unwrap());
+        let checkpoint = CheckpointDurability::default();
+        let mut live: Option<Arc<Database>> = None;
+        let mut copies = 0;
+        checkpoint
+            .capture(&path, || {
+                copies += 1;
+                if let Some(db) = &live {
+                    assert!(matches!(
+                        db.try_begin_write(),
+                        Err(TransactionError::WouldBlock)
+                    ));
+                } else {
+                    let db = Arc::new(Database::open(&path).unwrap());
+                    checkpoint.track_capture(&db, &path)?;
+                    live = Some(db);
+                }
+                Ok(())
+            })
+            .unwrap();
+        // The first copy observes registration and the second holds its write slot.
+        assert_eq!(copies, 2);
     }
 }

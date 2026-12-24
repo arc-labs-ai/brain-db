@@ -74,6 +74,16 @@ impl MetadataDb {
             {
                 let mut t = wtxn.open_table(CHECKPOINTS_TABLE).map_err(transient)?;
                 t.insert(&p.checkpoint_id, &meta).map_err(transient)?;
+                let mut highest_id = p.checkpoint_id;
+                let mut durable = (p.durable_lsn, p.checkpoint_id);
+                for row in t.iter().map_err(transient)? {
+                    let (key, value) = row.map_err(transient)?;
+                    let id = key.value();
+                    highest_id = highest_id.max(id);
+                    durable = durable.max((value.value().durable_lsn, id));
+                }
+                t.retain(|id, _| id == highest_id || id == durable.1)
+                    .map_err(transient)?;
             }
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
@@ -90,6 +100,7 @@ impl MetadataDb {
 mod tests {
     use super::*;
     use brain_storage::recovery::MetadataSink;
+    use redb::ReadableTableMetadata;
 
     const TS: u64 = 1_700_000_000_000_000_000;
 
@@ -114,6 +125,41 @@ mod tests {
         }
         let db = MetadataDb::open(&path).unwrap();
         assert_eq!(db.last_checkpoint_id().unwrap(), Some(8));
+    }
+
+    #[test]
+    fn the_checkpoint_table_keeps_only_the_rows_recovery_and_id_allocation_read() {
+        use brain_storage::layout::METADATA_DB_FILE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(METADATA_DB_FILE);
+        let db = MetadataDb::open(&path).unwrap();
+        // Every pair interleaves the high and low ends of the ID range.
+        // Use a full u8 range of pairs to exercise repeated pruning.
+        let pairs = u64::from(u8::MAX) + 1;
+        let highest_id = pairs * 2;
+        for offset in 0..pairs {
+            // The lower ID advances durability. The next high ID ties its LSN.
+            let lsn = offset * 2 + 1;
+            for (lsn, id, durable) in [
+                (lsn, highest_id - offset, offset),
+                (lsn + 1, offset + 1, offset + 1),
+            ] {
+                db.record_checkpoint_end(lsn, TS, &end(id, durable))
+                    .unwrap();
+                let read = db.read_txn().unwrap();
+                let table = read.open_table(CHECKPOINTS_TABLE).unwrap();
+                // One row for each of the two independent readers.
+                assert!(table.len().unwrap() <= 2);
+            }
+        }
+        assert_eq!(db.last_checkpoint_id().unwrap(), Some(highest_id));
+        assert_eq!(db.durable_lsn(), pairs);
+        drop(db);
+
+        let db = MetadataDb::open(&path).unwrap();
+        assert_eq!(db.last_checkpoint_id().unwrap(), Some(highest_id));
+        assert_eq!(db.durable_lsn(), pairs);
     }
 
     #[test]

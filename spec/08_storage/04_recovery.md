@@ -14,14 +14,14 @@ After recovery, the shard's state satisfies:
 
 ```
 1. Open the arena (header validated) and the metadata store (redb).
-2. Read the sink's durable_lsn — the most recent checkpoint's watermark.
+2. Read the sink's durable_lsn — the highest durable point a replay checkpoint recorded.
 3. Open a WalReader over the whole wal/ directory; every segment's header is validated.
 4. Replay records in strict LSN order:
    a. Skip any record whose lsn <= durable_lsn.
    b. Buffer records between TXN_BEGIN and its matching TXN_COMMIT.
    c. For each applied record, write the slot into the arena and call sink.apply.
 5. Rebuild the SlotAllocator from the post-replay arena.
-6. Restore the shard-level HNSW corpora (§8). The five corpora do not recover alike. The memory HNSW tries the most-recent snapshot first, inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb. Exact-space vector indexes restore nothing at boot (§8).
+6. Restore the shard-level HNSW corpora (§8). The five corpora do not recover alike. The memory HNSW tries the graph snapshot in the newest backup bundle first, inserts active redb entries past `taken_at_lsn` and reconciles snapshot membership; on any snapshot failure it falls through to a full rebuild from sealed vectors in redb. Exact-space vector indexes restore nothing at boot (§8).
 7. Open the WAL for new appends at next_lsn.
 8. Mark the shard ready.
 ```
@@ -34,9 +34,9 @@ Duration scales with the volume of un-checkpointed WAL plus the index restore, a
 
 ## 3. Identifying the start point
 
-Brain starts replay from the `durable_lsn` of the most recent valid checkpoint. The checkpoint is in the metadata store ([`05_checkpointing.md`](05_checkpointing.md)) and includes:
+Brain starts replay above the highest `durable_lsn` any recorded replay checkpoint promises. The checkpoints table is in the shard metadata store and holds at most two rows ([`05_checkpointing.md`](05_checkpointing.md) §2.1); each includes:
 
-- `durable_lsn` — the highest **contiguous** prefix of WAL records accounted for in metadata.
+- `durable_lsn` — the highest **contiguous** prefix of WAL records every store holds durably.
 - `arena_capacity_at_checkpoint` — for cross-validation.
 
 Recovery skips every record whose `lsn <= durable_lsn` and replays everything above it. That skip is unconditional, which is the whole reason `durable_lsn` must be a contiguous prefix and not merely the highest LSN seen to commit.
@@ -51,7 +51,7 @@ from losing an irreversible grace-expiry deletion.
 
 The complement holds too. A record that is WAL-durable but whose redb commit has not run sits strictly *above* `durable_lsn`, so it is replayed rather than skipped.
 
-If no checkpoint exists (a fresh shard or one whose checkpoint is corrupted), recovery starts from LSN 1 (the very beginning of the WAL).
+If no checkpoint row exists (a fresh shard), recovery starts from LSN 1 (the very beginning of the WAL). A checkpoint row that fails to decode refuses the boot.
 
 ## 4. Reading WAL segments
 
@@ -222,7 +222,7 @@ The four rebuildable corpora are also the four HNSW variants of `RebuildTarget`,
 
 Memory and entity restores complete before the shard is marked ready (step 8). The statement index fills asynchronously after ready, and nothing blocks on it.
 
-No restore time has been measured. A snapshot-load is dominated by the on-disk graph read and the WAL-tail replay is bounded by the checkpoint cadence — hourly ([`05_checkpointing.md`](05_checkpointing.md) §4). Each shard's indexes are owned by that shard's executor, so shards restore concurrently.
+No restore time has been measured. A snapshot-load is dominated by the on-disk graph read; the WAL-tail replay is bounded by the replay checkpoint's boot replay budget ([`05_checkpointing.md`](05_checkpointing.md) §4). Each shard's indexes are owned by that shard's executor, so shards restore concurrently.
 
 **No silent corruption.** A snapshot whose header CRC, footer hash, file-level BLAKE3, or shard_uuid fails verification is refused with a warn-level log; the shard then runs the full-rebuild fallback rather than loading a possibly-wrong graph.
 
@@ -230,7 +230,7 @@ No restore time has been measured. A snapshot-load is dominated by the on-disk g
 
 **No recovery time has been measured.** The design targets are 100K WAL records/second and a shard-level memory HNSW rebuild in the tens of seconds for a million memories ([`00_purpose.md`](00_purpose.md) §5); treat both as what the design aims at. Exact-space vector indexes add nothing to boot (§8.1).
 
-Recovery time scales with the volume of **un-checkpointed** WAL, so the checkpoint cadence is the lever. A checkpoint happens only as the opening of a snapshot, on `[workers] snapshot_interval_sec` — which the shipped configurations set to 3600 s, the same as the built-in default ([`05_checkpointing.md`](05_checkpointing.md) §4). So an hour of accumulated writes is the replay tail a crash exposes on a shipped deployment. Shortening it means lowering that key and restarting (the scheduler reads an interval once, when the worker's loop starts), or driving `POST /v1/snapshots` on a schedule of your own — and either way it means snapshotting more often, since the two are the same event.
+Recovery time scales with the volume of **un-checkpointed** WAL. Replay checkpoints are driven by WAL growth against `[server] boot_replay_budget_ms` (default 5 s): the `CheckpointWorker` checkpoints once the log since the last checkpoint would take the rest of that budget to replay at the throughput earlier boots measured or this process observed ([`05_checkpointing.md`](05_checkpointing.md) §4). The tail a crash exposes is therefore bounded by the budget, not by the backup cadence; backup bundles run on their own interval and do not affect replay.
 
 ## 10. Recovery failures
 
@@ -275,17 +275,17 @@ as reconstructing all slots when older records are skipped or pruned.
 
 A file with a slot stride other than 64 bytes fails the geometry check.
 
-## 11. Recovery and snapshot restore
+## 11. Recovery and backup restore
 
-Restoring from a snapshot is a separate path from crash recovery, and it works by *placing files and then letting recovery run* — it never hot-swaps a live shard's mapping or open redb file:
+Restoring a backup bundle is a separate path from crash recovery, and it works by *placing files and then letting recovery run* — it never hot-swaps a live shard's mapping or open store:
 
-1. The bundle is verified: `shard_uuid` must match the target shard, and every file's BLAKE3 must match the manifest. Verification touches nothing in the data directory, so a corrupt bundle is rejected before anything is overwritten.
-2. `arena.bin`, `metadata.redb` and the bundled WAL segments are placed into the shard's data directory.
-3. The shard spawns, and normal recovery replays the bundled WAL up to the snapshot's LSN.
+1. The bundle is verified: `shard_uuid` must match the target shard, every manifest path must stay inside the bundle, every file's BLAKE3 must match the manifest, and the bundle must be complete — every catalog namespace's control store and, for every active placement, its generation's records store. Verification touches nothing in the data directory.
+2. The shard root's durable tree, everything but `snapshots/`, is replaced by the bundle's files: the shard metadata store, arena, catalog, namespace control stores, key custody, generation stores, vector segments and the bundled WAL. Derived indexes are not in a bundle and are rebuilt.
+3. The shard spawns, and normal recovery replays the bundled WAL above the bundle's `snapshot_lsn`.
 
-The shard must be **offline** for step 2. `POST /v1/snapshots/{id}/restore` always performs step 1 and performs step 2 only when the shard is confirmed not serving; while it is live the route answers `409 Conflict` with the offline-restore instruction, so a bundle is never swapped out from under a running mapping. See [`06_snapshots.md`](06_snapshots.md) §5.
+The bundle is a crash-consistent cut ([`06_snapshots.md`](06_snapshots.md) §4), so once the files are in place recovery is exactly a crash recovery. The target may be an empty directory: a bundle alone restores the shard on any deployment holding the same key material.
 
-Once the files are in place, recovery is exactly a normal crash recovery.
+The shard must be **offline** for step 2. `POST /v1/snapshots/{id}/restore` always performs step 1 and performs step 2 only when the shard is confirmed not serving; while it is live the route answers `409 Conflict`. See [`06_snapshots.md`](06_snapshots.md) §5.
 
 ## 12. Recovery progress reporting
 
@@ -309,4 +309,4 @@ The replay tail has been applied to metadata and arena slot metadata, and the de
 
 ---
 
-*Continue to [`05_checkpointing.md`](05_checkpointing.md) for checkpoints.*
+*Continue to [`05_checkpointing.md`](05_checkpointing.md) for replay checkpoints.*

@@ -491,6 +491,9 @@ pub enum StoreAdmission {
 /// site.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
+    #[error("register metadata store for backup: {0}")]
+    TrackCapture(#[source] std::io::Error),
+
     #[error(transparent)]
     StoredRow(#[from] crate::tables::StoredRowDecodeError),
 
@@ -817,15 +820,21 @@ impl MetadataDb {
             .get_or_init(|| Arc::new(CheckpointDurability::default()))
     }
 
+    /// Include this immediate-durability store in the shard's backup capture.
+    pub fn track_capture(&self, checkpoint: &Arc<CheckpointDurability>) -> std::io::Result<()> {
+        checkpoint.track_capture(&self.db, &self.path)
+    }
+
     #[cfg(any(target_os = "linux", test))]
     fn with_checkpoint_durability(
         mut self,
         checkpoint: &Arc<CheckpointDurability>,
         path: &Path,
-    ) -> Self {
-        self.commit_mode =
-            CommitMode::Deferred(DeferredStore::register(checkpoint, &self.db, path));
-        self
+    ) -> Result<Self, std::io::Error> {
+        self.commit_mode = CommitMode::Deferred(DeferredStore::register(
+            checkpoint, &self.db, path, &self.path,
+        )?);
+        Ok(self)
     }
 
     pub fn with_statement_maintainers(
@@ -978,7 +987,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let store = initialized_store(&path)
+            .with_checkpoint_durability(&checkpoint, &path)
+            .unwrap();
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1011,7 +1022,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let store = initialized_store(&path)
+            .with_checkpoint_durability(&checkpoint, &path)
+            .unwrap();
         let CommitMode::Deferred(registered) = &store.commit_mode else {
             unreachable!();
         };
@@ -1046,7 +1059,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let checkpoint = Arc::new(CheckpointDurability::default());
-        let store = initialized_store(&path).with_checkpoint_durability(&checkpoint, &path);
+        let store = initialized_store(&path)
+            .with_checkpoint_durability(&checkpoint, &path)
+            .unwrap();
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1076,7 +1091,8 @@ mod tests {
         let checkpoint = Arc::new(CheckpointDurability::default());
         let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
             .unwrap()
-            .with_checkpoint_durability(&checkpoint, &path);
+            .with_checkpoint_durability(&checkpoint, &path)
+            .unwrap();
         let write = store.write_txn().unwrap();
         write_deferred_row(&write, 1);
         write.commit().unwrap();
@@ -1086,8 +1102,9 @@ mod tests {
         lifecycle.0.fail_sync.store(false, Ordering::Release);
 
         let other_path = dir.path().join("other.redb");
-        let _other =
-            initialized_store(&other_path).with_checkpoint_durability(&checkpoint, &other_path);
+        let _other = initialized_store(&other_path)
+            .with_checkpoint_durability(&checkpoint, &other_path)
+            .unwrap();
         for _ in 0..2 {
             let close_error = checkpoint.persist().unwrap_err();
             assert!(close_error.to_string().contains(path.to_str().unwrap()));

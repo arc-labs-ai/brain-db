@@ -34,6 +34,7 @@ use std::rc::Rc;
 
 use crate::recovery::WalTail;
 use crate::wal::group_commit::{AppendHandle, CommitError, GroupCommitter, WalFault};
+use crate::wal::kinds::WalRecordKind;
 use crate::wal::reader::{WalReadError, WalReader};
 use crate::wal::record::{Lsn, WalRecord};
 #[cfg(feature = "telemetry")]
@@ -491,12 +492,38 @@ impl Enqueued {
 // Wal::append.
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum RetentionOnRollover {
+    ForceCheckpoint,
+    CheckpointInProgress,
+}
+
 impl Wal {
     /// Append `record` to the WAL. The caller's `record.lsn` is overwritten
     /// with the next monotonic LSN. Triggers segment rollover if appending
     /// would exceed `max_segment_bytes`. Refuses writes after the WAL fault
     /// latch is set. Awaits until the record is durable.
-    pub async fn append(&self, mut record: WalRecord) -> Result<Lsn, WalError> {
+    pub async fn append(&self, record: WalRecord) -> Result<Lsn, WalError> {
+        self.append_record(record, RetentionOnRollover::ForceCheckpoint)
+            .await
+    }
+
+    /// Append a marker for a checkpoint already servicing the retention demand.
+    /// Rollover remains durable and cannot recursively enter the barrier.
+    pub async fn append_checkpoint_marker(&self, record: WalRecord) -> Result<Lsn, WalError> {
+        assert!(matches!(
+            record.kind,
+            WalRecordKind::CheckpointBegin | WalRecordKind::CheckpointEnd
+        ));
+        self.append_record(record, RetentionOnRollover::CheckpointInProgress)
+            .await
+    }
+
+    async fn append_record(
+        &self,
+        mut record: WalRecord,
+        retention: RetentionOnRollover,
+    ) -> Result<Lsn, WalError> {
         let record_bytes = record.encoded_len();
 
         // LSN assignment + committer enqueue + counter bump happen in ONE
@@ -574,7 +601,14 @@ impl Wal {
 
             match action {
                 Action::Rollover { observed_seq } => {
-                    self.rollover_and_bound_retention(observed_seq).await?;
+                    match retention {
+                        RetentionOnRollover::ForceCheckpoint => {
+                            self.rollover_and_bound_retention(observed_seq).await?;
+                        }
+                        RetentionOnRollover::CheckpointInProgress => {
+                            self.rollover(observed_seq).await?;
+                        }
+                    }
                     continue;
                 }
                 Action::Enqueued { lsn, handle } => {

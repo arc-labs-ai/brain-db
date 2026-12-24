@@ -94,7 +94,7 @@ Taking a snapshot brackets a checkpoint and then lays out a bundle. The graph du
 1. Write the published graph as three files under the bundle directory, at the basename `hnsw`.
 2. Stamp the checkpoint's durable LSN into the wrapper as `taken_at_lsn`.
 
-Writes are never paused — not for the checkpoint and not for the dump. There is no drain anywhere in the path, and no stall to budget for. The shard runs blocking persistence and bundle I/O on the blocking pool. Recovery replays writes above the durable checkpoint. See [08.05 Checkpointing](../08_storage/05_checkpointing.md) §3a for why the durable watermark makes a drain unnecessary.
+Writes are never paused — not for the checkpoint and not for the dump. There is no drain anywhere in the path, and no stall to budget for. The shard runs blocking persistence and bundle I/O on the blocking pool. Recovery replays writes above the durable checkpoint. See [08.05 Replay Checkpoints](../08_storage/05_checkpointing.md) §3.1 for why the durable watermark makes a drain unnecessary.
 
 A snapshot is a **triple**, because hnsw_rs's own dump is two files and Brain's wrapper is the third:
 

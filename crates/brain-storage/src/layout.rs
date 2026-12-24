@@ -88,6 +88,12 @@ pub const METADATA_DB_FILE: &str = "metadata.redb";
 /// number, zero-padded to ten digits: `0000000001.wal`.
 pub const WAL_DIR: &str = "wal";
 
+/// File extension of a WAL segment.
+pub const WAL_SEGMENT_EXTENSION: &str = "wal";
+
+/// Published shard backup bundles and their staging directories.
+pub const SNAPSHOTS_DIR: &str = "snapshots";
+
 /// `ns/` — the parent of every namespace's store directory.
 pub const NS_DIR: &str = "ns";
 
@@ -1202,8 +1208,17 @@ impl SpacePaths {
     }
 }
 
-const SPACE_PUBLICATION_FILE: &str = "space.json";
-const SPACE_RECORDS_FILE: &str = "records.redb";
+/// Published incarnations of a space.
+pub const SPACE_GENERATIONS_DIR: &str = "generations";
+
+/// Parent of unpublished generations.
+pub const SPACE_STAGING_DIR: &str = ".staging";
+
+/// A generation's publication record.
+pub const SPACE_PUBLICATION_FILE: &str = "space.json";
+
+/// A generation's authoritative records database.
+pub const SPACE_RECORDS_FILE: &str = "records.redb";
 
 /// Exact physical owner of one space incarnation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1313,8 +1328,8 @@ impl SpaceGenerationPaths {
         Ok(Self {
             namespace_root: expected.root().to_path_buf(),
             identity,
-            root: space_root.join("generations").join(&generation),
-            staged_root: space_root.join(".staging").join(generation),
+            root: space_root.join(SPACE_GENERATIONS_DIR).join(&generation),
+            staged_root: space_root.join(SPACE_STAGING_DIR).join(generation),
         })
     }
 

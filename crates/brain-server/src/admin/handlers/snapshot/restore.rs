@@ -1,9 +1,9 @@
 //! `POST /v1/snapshots/{id}/restore?shard=N` — restore a shard from a
 //! snapshot bundle.
 //!
-//! Restore is **destructive**: it overwrites the shard's `arena.bin`,
-//! `metadata.redb`, and `wal/` with the bundle's, then recovery (on the
-//! next spawn) replays the bundled WAL to the snapshot LSN. The request
+//! Restore is **destructive**: it replaces the shard's durable tree with the
+//! complete bundle. On the next spawn, recovery replays the bundled WAL
+//! above the checkpoint's durable LSN. The request
 //! body must carry `{"confirm": true}`; anything else is a `400`.
 //!
 //! Brain restores by *placing files, then running normal recovery* — it
@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
+use brain_storage::layout::SNAPSHOTS_DIR;
 use bytes::Bytes;
 use http::{Response, StatusCode};
 use serde::Deserialize;
@@ -86,7 +87,7 @@ pub async fn handle(
         );
     };
     let snapshot_dir = shard_root
-        .join("snapshots")
+        .join(SNAPSHOTS_DIR)
         .join(format!("{snapshot_id:020}"));
     if !snapshot_dir.is_dir() {
         return error_response(
@@ -130,7 +131,7 @@ pub async fn handle(
     }
 
     // Shard is not serving — safe to place files. Recovery on the next
-    // spawn replays the bundled WAL to snapshot_lsn and rebuilds HNSW.
+    // spawn replays the bundled WAL above snapshot_lsn and rebuilds HNSW.
     let res = tokio::task::spawn_blocking(move || {
         restore_snapshot(&snapshot_dir, &shard_root, target_uuid)
     })
@@ -176,7 +177,7 @@ fn restore_error_response(e: RestoreError) -> Response<ResponseBody> {
             StatusCode::UNPROCESSABLE_ENTITY,
             "snapshot does not belong to the target shard",
         ),
-        RestoreError::Integrity { .. } => (
+        RestoreError::Integrity { .. } | RestoreError::Incomplete { .. } => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "snapshot failed integrity verification",
         ),

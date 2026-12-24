@@ -77,6 +77,7 @@ mod rebuild;
 mod replay_rate;
 pub mod restore;
 mod snapshot_bundle;
+mod snapshot_capture;
 pub mod snapshot_manifest;
 mod space_adapters;
 mod space_consolidation_adapter;
@@ -5943,9 +5944,8 @@ fn spawn_shard_with_bounds(
     let index_params_for_closure = cfg.index_params;
     let pending_capacity_for_closure = cfg.pending_capacity;
     let wal_dir_for_executor = wal_dir.clone();
-    let arena_path_for_executor = arena_path.clone();
     let metadata_path_for_executor = metadata_path.clone();
-    let snapshots_root_for_executor = dir.join("snapshots");
+    let snapshots_root_for_executor = dir.join(brain_storage::layout::SNAPSHOTS_DIR);
     // The shard dir is also home to the per-shard LLM
     // extractor response cache (`<shard_dir>/llm_cache.redb`).
     let shard_dir_for_executor = dir.clone();
@@ -6711,7 +6711,6 @@ fn spawn_shard_with_bounds(
             let source = ShardSnapshotSource::new(
                 shard_uuid,
                 snapshots_root_for_executor,
-                arena_path_for_executor,
                 metadata_path_for_executor,
                 arena_cell.clone(),
                 wal_cell.clone(),
