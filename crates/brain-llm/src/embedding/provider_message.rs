@@ -7,8 +7,11 @@ const MESSAGE_CAP: usize = brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES
 
 const REDACTED: &str = "[redacted]";
 
-/// Preserve a bounded provider diagnostic while removing echoed credentials and
-/// embedding inputs, including a trailing fragment cut off by the message limit.
+/// Extract the message from the complete JSON envelope. For plain text, cap
+/// the raw bytes at a UTF-8 boundary before lossy decoding and treat an
+/// exact-cap body as potentially incomplete. Cap the decoded message at a
+/// character boundary, then redact full matches and any cut-off suffix on
+/// that final text. Only redaction expansion is capped afterward.
 pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
     if body.is_empty() {
         return "provider refused the embedding request".into();
@@ -19,21 +22,23 @@ pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
         Err(_) => serde_json::Value::Null,
     };
     let fallback;
-    let (message, source_was_cut) = match json["error"]["message"]
+    let (message, raw_was_cut) = match json["error"]["message"]
         .as_str()
         .or_else(|| json["message"].as_str())
     {
-        Some(message) => (message, message.len() > MESSAGE_CAP),
+        Some(message) => (message, false),
         None => {
             let mut end = body.len().min(MESSAGE_CAP);
-            while body.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) && end > 0 {
+            while end > 0 && body.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) {
                 end -= 1;
             }
             fallback = String::from_utf8_lossy(&body[..end]);
-            (fallback.as_ref(), end < body.len())
+            (fallback.as_ref(), body.len() >= MESSAGE_CAP)
         }
     };
-    let message = &message[..message.floor_char_boundary(MESSAGE_CAP)];
+    let bound = message.floor_char_boundary(MESSAGE_CAP);
+    let was_cut = raw_was_cut || bound < message.len();
+    let message = &message[..bound];
 
     // Mark the ends of all matches in the original text, including overlaps.
     let mut redactions = vec![0; message.len()];
@@ -48,7 +53,7 @@ pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
             redactions[start] = redactions[start].max(start + sensitive.len());
             search_start = message.ceil_char_boundary(start + 1);
         }
-        if source_was_cut {
+        if was_cut {
             let first_suffix =
                 message.ceil_char_boundary(message.len().saturating_sub(sensitive.len() - 1));
             for (offset, _) in message[first_suffix..end.max(first_suffix)].char_indices() {
@@ -95,6 +100,26 @@ mod tests {
                 "model not found"
             );
         }
+    }
+
+    #[test]
+    fn a_large_json_envelope_keeps_its_short_message() {
+        let pad = "a".repeat(MESSAGE_CAP * 2);
+        let body = format!(r#"{{"error":{{"message":"model not found","param":"{pad}"}}}}"#);
+        assert_eq!(
+            provider_message(body.as_bytes(), "", &[]),
+            "model not found"
+        );
+    }
+
+    #[test]
+    fn a_large_json_envelope_never_leaks_an_escaped_input() {
+        let pad = "a".repeat(MESSAGE_CAP * 2);
+        let body = format!(
+            r#"{{"error":{{"message":"bad input","input":"tenant\ntext","param":"{pad}"}}}}"#
+        );
+        let out = provider_message(body.as_bytes(), "", &["tenant\ntext"]);
+        assert!(!out.contains("tenant"));
     }
 
     #[test]
@@ -164,6 +189,21 @@ mod tests {
         );
         let fits = "w".repeat(SPEC_FREE_FORM_TEXT_BYTES);
         assert_eq!(provider_message(fits.as_bytes(), "", &[]), fits);
+    }
+
+    #[test]
+    fn drops_key_fragments_at_the_raw_cap_after_lossy_decoding() {
+        let key = "sample-provider-key";
+        let fragment = "sample-";
+        let padding = ".".repeat(MESSAGE_CAP - fragment.len() - 1);
+        let mut body = vec![0xff];
+        body.extend_from_slice(padding.as_bytes());
+        body.extend_from_slice(key.as_bytes());
+
+        let expected = format!("�{padding}");
+        for length in [MESSAGE_CAP, body.len()] {
+            assert_eq!(provider_message(&body[..length], key, &[]), expected);
+        }
     }
 
     #[test]

@@ -70,7 +70,6 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// extractor calls. OpenAI requires a non-empty name when
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
-const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
 
@@ -348,7 +347,7 @@ impl OpenAIClient {
                             .as_ref()
                             .is_some_and(ProviderCallDiagnostics::is_detailed)
                     {
-                        negotiation::error_body(resp, MAX_ERROR_BODY_BYTES, |bytes| {
+                        negotiation::error_body(resp, negotiation::MAX_ERROR_BODY_BYTES, |bytes| {
                             call.observe_error_chunk(bytes);
                         })
                         .await
@@ -639,10 +638,6 @@ impl Negotiator for ChatCall {
 
     fn refusals(&self, body: &str) -> Features {
         refused_features(body)
-    }
-
-    fn bad_request_body_limit(&self) -> Option<usize> {
-        Some(MAX_ERROR_BODY_BYTES)
     }
 
     fn observe_error_chunk(&self, bytes: usize) {

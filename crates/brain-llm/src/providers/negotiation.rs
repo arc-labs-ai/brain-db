@@ -30,6 +30,9 @@ use parking_lot::RwLock;
 
 use crate::error::LlmError;
 
+/// Maximum bytes read from a provider error envelope by default.
+pub const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
 /// A request feature a model may refuse.
 ///
 /// Each is something the request asks the provider to do that a model can
@@ -282,8 +285,10 @@ pub trait Negotiator: Sync {
     /// request an error rather than silently losing part of the call.
     fn refusals(&self, body: &str) -> Features;
 
-    fn bad_request_body_limit(&self) -> Option<usize> {
-        None
+    /// Every HTTP 400 body is read through [`error_body`] under this limit.
+    /// Adapters may lower or raise the shared default.
+    fn bad_request_body_limit(&self) -> usize {
+        MAX_ERROR_BODY_BYTES
     }
 
     fn observe_error_chunk(&self, _bytes: usize) {}
@@ -358,15 +363,11 @@ pub async fn negotiate<N: Negotiator>(
         if response.status() != 400 {
             return Ok(Outcome { response, relaxed });
         }
-        let detail = match negotiator.bad_request_body_limit() {
-            Some(limit) => {
-                error_body(response, limit, |bytes| {
-                    negotiator.observe_error_chunk(bytes);
-                })
-                .await
-            }
-            None => response.text().await.unwrap_or_default(),
-        };
+        let limit = negotiator.bad_request_body_limit();
+        let detail = error_body(response, limit, |bytes| {
+            negotiator.observe_error_chunk(bytes);
+        })
+        .await;
         let refused = if learned < Feature::ALL.len() {
             negotiator.refusals(&detail).intersection(body.requested())
         } else {
@@ -636,6 +637,26 @@ mod tests {
             }
             features
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_body_past_the_default_cap_is_not_read() {
+        let memo = RefusalMemo::new();
+        let refusal = format!(
+            "tool_choice is not supported{}",
+            ".".repeat(MAX_ERROR_BODY_BYTES)
+        );
+        let scripted = Scripted::new(vec![(400, &refusal), (200, "ok")]);
+        let mut body = Body::asking_for_everything("m");
+
+        let error = negotiate(&memo, &scripted, &mut body)
+            .await
+            .expect_err("the oversized refusal must not trigger a retry");
+        assert!(matches!(
+            error,
+            LlmError::ProviderError { status: 400, message } if !message.contains("tool_choice")
+        ));
+        assert_eq!(scripted.attempts().len(), 1);
     }
 
     /// The whole point: a model that refuses a feature is asked again without
