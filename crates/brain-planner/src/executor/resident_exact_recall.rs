@@ -58,7 +58,7 @@ use crate::plan::recall::{
 use crate::query::{
     AccessStrategy, BoundQuery, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget,
     OperatorMetrics, PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope,
-    RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorPath,
+    RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorPath, VectorRegime,
     EXACT_RECALL_BUDGET, VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
@@ -316,6 +316,7 @@ pub struct ExactRecallInputs<'a> {
     statements: StatementLanes<'a>,
     statement_candidates: StatementCandidateLimit,
     vector: Option<QueryVector<'a>>,
+    vector_matches: Option<&'a [MemoryId]>,
     statement_vectors: Option<(&'a ResidentStatementVectors, StatementVectorWidth)>,
     answered_questions: Option<(&'a ResidentHypeVectors, StatementVectorWidth)>,
     threshold: f32,
@@ -363,18 +364,20 @@ impl MemoryAccess<'_> {
         )
     }
 
-    /// Records what the lane cost: per visited row for an exact path, per probe for an
-    /// index path, and the rest of the recall's `execute` time apart from the lane.
+    /// Records ordinary scan and probe costs, and the recall's execution time outside the lane.
     fn record(&self, outcome: Option<VectorLaneOutcome>, execute: Duration) {
         let Some(outcome) = outcome else {
             return;
         };
-        match outcome.path {
-            VectorPath::Exact | VectorPath::ExactBounded => self
-                .costs
-                .record_exact(outcome.elapsed, outcome.rows_visited),
-            VectorPath::Ann { .. } => self.costs.record_ann(outcome.elapsed),
-            VectorPath::Ivf { .. } => return,
+        // The scan and base probe estimates use sequential reads and ordinary beams.
+        match (outcome.regime, outcome.path) {
+            (VectorRegime::OverMatches { .. } | VectorRegime::Deepened { .. }, _) => {}
+            (_, VectorPath::Exact | VectorPath::ExactBounded) => {
+                self.costs
+                    .record_exact(outcome.elapsed, outcome.rows_visited);
+            }
+            (_, VectorPath::Ann { .. }) => self.costs.record_ann(outcome.elapsed),
+            (_, VectorPath::Ivf { .. }) => return,
         }
         self.vectors
             .recall_costs()
@@ -438,6 +441,7 @@ impl<'a> ExactRecallInputs<'a> {
             statements: StatementLanes::default(),
             statement_candidates: StatementCandidateLimit::default(),
             vector,
+            vector_matches: None,
             statement_vectors: None,
             answered_questions: None,
             threshold,
@@ -460,6 +464,14 @@ impl<'a> ExactRecallInputs<'a> {
             said_at_window: None,
             memory_access: None,
         }
+    }
+
+    /// Supplies the distinct candidate ids for exact reads over matches, in ascending
+    /// key order. A counted upper bound may include ids the full predicate rejects.
+    #[must_use]
+    pub fn with_vector_matches(mut self, matches: &'a [MemoryId]) -> Self {
+        self.vector_matches = Some(matches);
+        self
     }
 
     /// Plans and reads the memory-vector lane against `vectors`: the planner chooses the
@@ -1736,6 +1748,7 @@ impl RecallPlanning {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VectorLaneOutcome {
     path: VectorPath,
+    regime: VectorRegime,
     rows_visited: u64,
     rows_scored: u64,
     elapsed: Duration,
@@ -1749,8 +1762,8 @@ impl VectorLaneOutcome {
         self.path
     }
 
-    /// Rows read from the snapshot: every row an exact path visited, or every index
-    /// candidate a probe re-read.
+    /// Snapshot visits: scanned rows, match-id lookups including misses, or rows
+    /// found when re-reading index candidates.
     #[must_use]
     pub const fn rows_visited(&self) -> u64 {
         self.rows_visited
@@ -2263,8 +2276,7 @@ impl LaneWork {
         self.rows_visited.saturating_add(self.posting_entries)
     }
 
-    fn visit_vector_row(&mut self, active: bool) {
-        self.rows_visited = self.rows_visited.saturating_add(1);
+    fn observe_vector_row_state(&mut self, active: bool) {
         self.dead_rows = self.dead_rows.saturating_add(u64::from(!active));
     }
 
@@ -2276,7 +2288,8 @@ impl LaneWork {
             .saturating_add(u64::from(!retained));
     }
 
-    fn record_frame_reads(&mut self, reads: FrameReadWork) {
+    fn record_vector_reads(&mut self, rows_visited: u64, reads: FrameReadWork) {
+        self.rows_visited = rows_visited;
         self.segment_opens = self.segment_opens.saturating_add(reads.segment_opens());
         self.frame_decodes = self.frame_decodes.saturating_add(reads.frame_decodes());
         self.cache_hits = self.cache_hits.saturating_add(reads.cache_hits());
@@ -2301,8 +2314,7 @@ impl LaneWork {
 struct SemanticLane<'a> {
     /// The access path the plan chose for the lane.
     access: VectorAccess,
-    /// The pinned index an `Ann` path probes; present exactly when the plan probes one.
-    graph: Option<Arc<AnnGraph>>,
+    rows: VectorRows<'a>,
     /// When the plan's share starts; the lane's own start when the plan was made elsewhere.
     share_from: Option<Instant>,
     budget: OperatorBudget,
@@ -2315,7 +2327,7 @@ struct RecallPipeline<'a, 'inputs> {
     statements: Vec<AdmittedStatementLane<'a, 'inputs>>,
     work: Option<&'a RankedRecallWork>,
     lexical: Option<OperatorBudget>,
-    semantic: Option<SemanticLane<'inputs>>,
+    semantic: Option<SemanticLane<'a>>,
     fusion: OperatorBudget,
     rrf_k: u32,
     limit: NonZeroUsize,
@@ -2487,7 +2499,7 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
         let fusion = ranked.budget();
 
         let mut lexical = None;
-        let mut statements = None;
+        let mut statement_budget = None;
         let mut semantic = None;
         let mut graph_budget = None;
         for lane in lanes {
@@ -2520,25 +2532,12 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                     lexical = Some(budget);
                 }
                 AccessStrategy::Vector(access) if semantic.is_none() => {
+                    let rows = VectorRows::validate(access, inputs)?;
                     envelope.admit(&[budget])?;
                     enforce_ceiling(budget.candidates(), VECTOR_CANDIDATES)?;
-                    // An index path is executable only over the index pinned when it was
-                    // planned.
-                    let graph = match access.path() {
-                        VectorPath::Ann { .. } => Some(
-                            inputs
-                                .memory_access
-                                .as_ref()
-                                .and_then(|access| access.pin.graph())
-                                .cloned()
-                                .ok_or(QueryExecutionError::InvalidRecallPlan)?,
-                        ),
-                        VectorPath::Exact | VectorPath::ExactBounded => None,
-                        VectorPath::Ivf { .. } => return Err(invalid),
-                    };
                     semantic = Some(SemanticLane {
                         access,
-                        graph,
+                        rows,
                         share_from: inputs
                             .memory_access
                             .as_ref()
@@ -2550,22 +2549,11 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                         threshold: inputs.threshold,
                     });
                 }
-                AccessStrategy::StatementPostings if statements.is_none() => {
+                AccessStrategy::StatementPostings if statement_budget.is_none() => {
                     envelope.admit(&[budget])?;
                     enforce_ceiling(budget.candidates(), STATEMENT_CANDIDATES)?;
                     enforce_ceiling(budget.candidates(), budget.rows())?;
-                    let candidates = budget.candidates().min(inputs.statement_candidates.get());
-                    let kinds = work.map_or_else(
-                        || StatementKindBudgets::new(candidates),
-                        RankedRecallWork::statements,
-                    );
-                    enforce_ceiling(kinds.total().candidates(), candidates)?;
-                    let unbound = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
-                    let probe = StatementLaneProbe::new(
-                        work.map_or(&unbound, RankedRecallWork::slots),
-                        admitted.map(|read| (read.transaction(), read.scope())),
-                    );
-                    statements = Some(inputs.statements.admit(kinds, &probe)?);
+                    statement_budget = Some(budget);
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
                     envelope.admit(&[budget])?;
@@ -2580,7 +2568,22 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                 _ => return Err(invalid),
             }
         }
-        let statements = statements.unwrap_or_default();
+        let statements = if let Some(budget) = statement_budget {
+            let candidates = budget.candidates().min(inputs.statement_candidates.get());
+            let kinds = work.map_or_else(
+                || StatementKindBudgets::new(candidates),
+                RankedRecallWork::statements,
+            );
+            enforce_ceiling(kinds.total().candidates(), candidates)?;
+            let unbound = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
+            let probe = StatementLaneProbe::new(
+                work.map_or(&unbound, RankedRecallWork::slots),
+                admitted.map(|read| (read.transaction(), read.scope())),
+            );
+            inputs.statements.admit(kinds, &probe)?
+        } else {
+            Vec::new()
+        };
         if lexical.is_some() && inputs.cue.is_empty() {
             return Err(invalid);
         }
@@ -2854,6 +2857,10 @@ impl ResidentSpaceRead {
             statistics,
             total: planning_started.elapsed(),
         };
+        let vector_access = planned.plan().pipeline().and_then(planned_vector_access);
+        if let Some(access) = vector_access {
+            VectorRows::validate(access, &inputs).map_err(&map_error)?;
+        }
         context
             .with_snapshot(|snapshot| {
                 let check = inputs.candidate_check(snapshot.txn);
@@ -2862,11 +2869,8 @@ impl ResidentSpaceRead {
                     resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
                 let (work, binding) = match planned.ranked_plan() {
                     Some(ranked) => {
-                        let lane = planned
-                            .plan()
-                            .pipeline()
-                            .and_then(planned_vector_access)
-                            .map_or(Some(Duration::ZERO), |access| access.estimate());
+                        let lane =
+                            vector_access.map_or(Some(Duration::ZERO), |access| access.estimate());
                         let (work, binding) = bind_slots(
                             ranked,
                             planned.bound(),
@@ -3270,13 +3274,7 @@ impl ResidentSpaceUse {
                         }
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
-                        let visits = match lane.access.path() {
-                            VectorPath::Exact | VectorPath::ExactBounded => {
-                                table.len().map_err(ResidentSpaceRecordsError::from)?
-                            }
-                            VectorPath::Ann { ef } => ef.get() as u64,
-                            VectorPath::Ivf { lists } => lists.get() as u64,
-                        };
+                        let visits = lane.rows.estimated_visits(&table)?;
                         let mut relevance_scan =
                             inputs.answered_questions.and_then(|(questions, width)| {
                                 let (model, vector) = lane.vector;
@@ -4127,8 +4125,7 @@ impl ResidentSpaceUse {
         Ok(outcome)
     }
 
-    /// Carries out the lane's planned path over the read's snapshot: every row of an exact
-    /// path, or the candidates of an index probe, each scored through the same row routine.
+    /// Scores the planned scan, match set, or index candidates through the same row routine.
     /// Only rows the read admits, embedded by the cue's model and accepted by the caller are
     /// scored, from their sealed vector opened with the subject's key.
     fn read_recall_vectors<K, F>(
@@ -4161,7 +4158,7 @@ impl ResidentSpaceUse {
                     VectorPathPlan {
                         access: lane.access,
                         share_from: lane.share_from,
-                        graph: lane.graph.as_deref(),
+                        rows: lane.rows,
                         query: vector,
                         keep,
                     },
@@ -4170,7 +4167,7 @@ impl ResidentSpaceUse {
                     |id, row| {
                         self.check_search_row(id, row)?;
                         if let Some(work) = work.as_deref_mut() {
-                            work.visit_vector_row(row.is_active());
+                            work.observe_vector_row_state(row.is_active());
                         }
                         if !admits_vector_row(row, restorable_tombstones, model) {
                             return Ok(None);
@@ -4202,13 +4199,13 @@ impl ResidentSpaceUse {
                 )
             },
         );
-        if let Some(work) = work {
-            work.record_frame_reads(reads);
-        }
         let VectorPathRun {
             candidates,
             outcome,
         } = lane_read?;
+        if let Some(work) = work {
+            work.record_vector_reads(outcome.rows_visited(), reads);
+        }
         Ok((candidates, outcome))
     }
 
@@ -5025,14 +5022,74 @@ fn admits_vector_row(row: &MemoryMetadata, restorable_tombstones: bool, model: [
     admits_ranked_row(row, restorable_tombstones) && row.embedding_model_fp == model
 }
 
+/// The snapshot rows covered by a validated vector path.
+#[derive(Clone, Copy)]
+enum VectorRows<'a> {
+    Scan,
+    Matches {
+        ids: &'a [MemoryId],
+        count: u64,
+    },
+    Ann {
+        graph: &'a AnnGraph,
+        ef: NonZeroUsize,
+    },
+}
+
+impl<'a> VectorRows<'a> {
+    fn validate(access: VectorAccess, inputs: &'a ExactRecallInputs<'_>) -> RecallResult<Self> {
+        let invalid = QueryExecutionError::InvalidRecallPlan;
+        match (access.regime(), access.path()) {
+            (
+                VectorRegime::OverMatches { matches },
+                VectorPath::Exact | VectorPath::ExactBounded,
+            ) => {
+                let ids = inputs.vector_matches.ok_or(invalid)?;
+                Ok(Self::Matches {
+                    ids,
+                    count: matches,
+                })
+            }
+            (
+                VectorRegime::Unfiltered | VectorRegime::ScanFiltered,
+                VectorPath::Exact | VectorPath::ExactBounded,
+            ) => Ok(Self::Scan),
+            (
+                VectorRegime::Unfiltered
+                | VectorRegime::ScanFiltered
+                | VectorRegime::Deepened { extra_round: false },
+                VectorPath::Ann { ef },
+            ) => {
+                let graph = inputs
+                    .memory_access
+                    .as_ref()
+                    .and_then(|access| access.pin.graph())
+                    .ok_or(invalid)?;
+                Ok(Self::Ann { graph, ef })
+            }
+            (_, VectorPath::Ivf { .. })
+            | (VectorRegime::MatchAware { .. }, _)
+            | (VectorRegime::OverMatches { .. }, VectorPath::Ann { .. })
+            | (VectorRegime::Deepened { .. }, _) => Err(invalid),
+        }
+    }
+
+    fn estimated_visits(self, table: &MemoryTable) -> RecallResult<u64> {
+        Ok(match self {
+            Self::Scan => table.len().map_err(ResidentSpaceRecordsError::from)?,
+            Self::Matches { count, .. } => count,
+            Self::Ann { ef, .. } => ef.get() as u64,
+        })
+    }
+}
+
 /// The vector lane's planned path with what carrying it out needs.
 #[derive(Clone, Copy)]
 struct VectorPathPlan<'a> {
     access: VectorAccess,
     /// When the share starts; `None` starts it with the path.
     share_from: Option<Instant>,
-    /// The pinned index an `Ann` path probes.
-    graph: Option<&'a AnnGraph>,
+    rows: VectorRows<'a>,
     query: &'a [f32; VECTOR_DIM],
     /// Candidates the lane keeps, best first by score.
     keep: usize,
@@ -5044,9 +5101,8 @@ struct VectorPathRun {
     outcome: VectorLaneOutcome,
 }
 
-/// Carries out `plan`'s path over a snapshot's memory `table`, and nothing else: an exact
-/// path visits the table in key order, an index path re-reads each probed id from the table,
-/// so a memory the snapshot does not hold or no longer admits never surfaces from the index.
+/// Scans the snapshot's table or looks up the ids selected by the match set or pinned probe.
+/// Scans and match sets visit rows in key order. Only rows in the snapshot can be scored.
 /// `score` scores one row, `None` when the row is not scored and `Some(None)` when its score
 /// is not retained. Every path stops at the end of its planned share (measured from plan time
 /// when `share_from` is set), read before every row and so before the deadline `checkpoint`
@@ -5068,7 +5124,9 @@ fn run_vector_path(
     let mut rows_visited = 0_u64;
     let mut rows_scored = 0_u64;
     let mut complete = true;
-    let mut visit = |id: MemoryId, row: &MemoryMetadata| -> RecallResult<bool> {
+    let mut visit = |id: MemoryId,
+                     scanned: Option<redb::AccessGuard<'_, MemoryMetadata>>|
+     -> RecallResult<bool> {
         // The share ends before the request deadline, so a lane past its share stops and
         // answers partially rather than letting the deadline interrupt the recall. It is
         // read before every row, so the lane overruns its share by at most one row.
@@ -5079,8 +5137,19 @@ fn run_vector_path(
         if rows_visited.is_multiple_of(CHECKPOINT_INTERVAL as u64) {
             checkpoint()?;
         }
-        rows_visited += 1;
-        if let Some(retained) = score(id, row)? {
+        let row = match scanned {
+            Some(row) => Some(row),
+            None => table
+                .get(id.to_be_bytes())
+                .map_err(ResidentSpaceRecordsError::from)?,
+        };
+        if row.is_some() || matches!(plan.rows, VectorRows::Matches { .. }) {
+            rows_visited += 1;
+        }
+        let Some(row) = row else {
+            return Ok(true);
+        };
+        if let Some(retained) = score(id, &row.value())? {
             rows_scored += 1;
             if let Some(score) = retained {
                 candidates.push(ranked(id, score));
@@ -5091,36 +5160,36 @@ fn run_vector_path(
         }
         Ok(true)
     };
-    match plan.access.path() {
-        VectorPath::Exact | VectorPath::ExactBounded => {
+    match plan.rows {
+        VectorRows::Scan => {
             for entry in table.iter().map_err(ResidentSpaceRecordsError::from)? {
                 let (key, value) = entry.map_err(ResidentSpaceRecordsError::from)?;
-                if !visit(MemoryId::from_be_bytes(key.value()), &value.value())? {
+                if !visit(MemoryId::from_be_bytes(key.value()), Some(value))? {
                     break;
                 }
             }
         }
-        VectorPath::Ann { ef } => {
-            let graph = plan.graph.ok_or(QueryExecutionError::InvalidRecallPlan)?;
+        VectorRows::Matches { ids, .. } => {
+            for &id in ids {
+                if !visit(id, None)? {
+                    break;
+                }
+            }
+        }
+        VectorRows::Ann { graph, ef } => {
             for id in graph.probe(plan.query, ef) {
-                let Some(row) = table
-                    .get(id.to_be_bytes())
-                    .map_err(ResidentSpaceRecordsError::from)?
-                else {
-                    continue;
-                };
-                if !visit(id, &row.value())? {
+                if !visit(id, None)? {
                     break;
                 }
             }
         }
-        VectorPath::Ivf { .. } => return Err(QueryExecutionError::InvalidRecallPlan),
     }
     keep_best(&mut candidates, plan.keep);
     Ok(VectorPathRun {
         candidates,
         outcome: VectorLaneOutcome {
             path: plan.access.path(),
+            regime: plan.access.regime(),
             rows_visited,
             rows_scored,
             elapsed: started.elapsed(),
@@ -5888,7 +5957,7 @@ mod observation_tests {
     #[test]
     fn exact_recall_observation_counters_saturate() {
         let mut work = LaneWork {
-            rows_visited: u64::MAX - 1,
+            rows_visited: u64::MAX,
             dead_rows: u64::MAX - 1,
             posting_entries: 2,
             frame_opens: u64::MAX - 1,
@@ -5897,7 +5966,7 @@ mod observation_tests {
             ..LaneWork::default()
         };
         for _ in 0..2 {
-            work.visit_vector_row(false);
+            work.observe_vector_row_state(false);
             work.score_vector_row(false);
         }
         let lane = work.finish(OperatorBudget::default(), &[], Duration::ZERO);

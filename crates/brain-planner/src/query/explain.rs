@@ -6,7 +6,7 @@ use super::logical::LogicalPlan;
 use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
-use super::vector_access::{VectorAccess, VectorPath};
+use super::vector_access::{VectorAccess, VectorPath, VectorRegime};
 
 impl LogicalPlan {
     /// Render the scoped operator tree using only plan metadata.
@@ -252,6 +252,17 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
     match access.share() {
         Some(share) => write!(output, " share_us={}", share.as_micros()),
         None => write!(output, " share_us=deadline"),
+    }?;
+    let regime = access.regime();
+    write!(output, " regime={}", regime.name())?;
+    match regime {
+        VectorRegime::OverMatches { matches } | VectorRegime::MatchAware { matches } => {
+            write!(output, " matches={matches}")
+        }
+        VectorRegime::Deepened { extra_round: true } => write!(output, " extra_round=true"),
+        VectorRegime::Unfiltered
+        | VectorRegime::ScanFiltered
+        | VectorRegime::Deepened { extra_round: false } => Ok(()),
     }
 }
 

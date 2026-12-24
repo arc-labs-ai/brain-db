@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId, TrustTier, VECTOR_DIM};
 use brain_index::IndexParams;
+use brain_index::RankedItemId;
 use brain_metadata::memory_frames::GenerationFrameReader;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{MetadataDb, RowScope, SpacePlacements};
@@ -19,20 +20,22 @@ use proptest::test_runner::{Config, TestRunner};
 
 use super::{
     admits_vector_row, exact_vector_score, run_vector_path, ExactRecallInputs, RecallPipeline,
-    VectorPathPlan, VectorPathRun, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
+    VectorPathPlan, VectorPathRun, VectorRows, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
 };
 use crate::config::PlannerConfig;
 use crate::executor::resident_space_vectors::fixture::{
     axis, id, keys, random, space, toward, Generation, Memory, MODEL, NAMESPACE,
 };
 use crate::executor::{
-    AnnBuildStep, AnnGraph, MemoryAnn, QueryDeadline, QueryExecutionError, ResidentSpaceVectors,
-    VectorAccessCosts, VectorBudget,
+    with_vector_snapshot, AnnBuildStep, AnnGraph, ExactRecallOutput, MemoryAnn, QueryDeadline,
+    QueryExecutionError, ResidentSpaceRead, ResidentSpaceVectors, VectorAccessCosts, VectorBudget,
 };
 use crate::query::{
-    AccessStrategy, AnnState, AnnTopK, BoundQuery, Estimate, Hydrate, Limit, LogicalPlan,
-    OperatorBudget, PhysicalPlan, QueryBudget, QueryScope, RowPredicateSummary, SpacePlanContext,
-    UnaryOperator, VectorAccess, VectorAccessStats, VectorCosts, VectorPath, EXACT_RECALL_BUDGET,
+    AccessStrategy, AdmittedRows, AnnState, AnnTopK, BoundQuery, Estimate, ExactRecallPlan,
+    Hydrate, IvfAccess, IvfCosts, IvfReady, Limit, LogicalPlan, OperatorBudget, PhysicalPlan,
+    PredicateMatches, QueryBudget, QueryScope, RowPredicateSummary, SpacePlanContext,
+    UnaryOperator, VectorAccess, VectorAccessStats, VectorCosts, VectorPath, VectorRegime,
+    EXACT_RECALL_BUDGET,
 };
 
 /// The narrowest accepted graph, so debug builds insert quickly.
@@ -126,11 +129,19 @@ fn carry_out(
     );
     let keys = keys();
     let mut slowest = Duration::ZERO;
+    let rows = match access.path() {
+        VectorPath::Exact | VectorPath::ExactBounded => VectorRows::Scan,
+        VectorPath::Ann { ef } => VectorRows::Ann {
+            graph: graph.unwrap(),
+            ef,
+        },
+        VectorPath::Ivf { .. } => panic!("the resident path cannot probe IVF"),
+    };
     let run = run_vector_path(
         VectorPathPlan {
             access,
             share_from: None,
-            graph,
+            rows,
             query,
             keep: usize::MAX / 2,
         },
@@ -244,7 +255,7 @@ fn an_index_path_executes_only_over_the_index_it_was_planned_on() {
         .semantic
         .expect("the plan reads vectors");
     assert_eq!(lane.access.path(), access.path());
-    assert!(lane.graph.is_some());
+    assert!(matches!(lane.rows, VectorRows::Ann { .. }));
 
     // The index dropped after the pin: the recall still probes the graph it pinned.
     vectors.memory_ann().invalidate();
@@ -252,14 +263,286 @@ fn an_index_path_executes_only_over_the_index_it_was_planned_on() {
         .unwrap()
         .semantic
         .unwrap();
-    let (run, _) = carry_out(
-        &g,
-        lane.access,
-        lane.graph.as_deref(),
-        &vector,
-        Duration::ZERO,
-    );
+    let VectorRows::Ann { graph, .. } = lane.rows else {
+        panic!("the lane must keep its pinned graph");
+    };
+    let (run, _) = carry_out(&g, lane.access, Some(graph), &vector, Duration::ZERO);
     assert_eq!(ids(&run).first().copied(), Some(id(1)));
+}
+
+fn counted_matches(stats: VectorAccessStats, matches: PredicateMatches) -> VectorAccessStats {
+    stats.with_admitted(AdmittedRows::Filtered {
+        matches,
+        tombstones: false,
+    })
+}
+
+fn execute_vector_recall(
+    read: &ResidentSpaceRead,
+    access: VectorAccess,
+    inputs: ExactRecallInputs<'_>,
+    accepts: impl Fn(&MemoryMetadata) -> bool,
+) -> ExactRecallOutput {
+    let scope = QueryScope::from_authorized(read.identity());
+    let bound = bound_in(scope);
+    let plan = ExactRecallPlan::Pipeline(recall_plan(&bound, scope, access));
+    read.execute_exact_recall(
+        &plan,
+        QueryDeadline::new(bound.deadline(), Arc::default()),
+        inputs,
+        accepts,
+        |_| Ok(keys()),
+        true,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_exact_read_over_counted_matches_visits_only_the_admitted_rows() {
+    // Two admitted rows in a larger space, with distinct scores to check their ranking.
+    let admitted = [id(1), id(12)];
+    let rows = 32;
+    let query = axis(1);
+    let memories: Vec<_> = (1..=rows)
+        .map(|slot| {
+            let vector = match slot {
+                1 => toward(1, 2, 0.7),
+                12 => toward(1, 2, 0.9),
+                _ => query,
+            };
+            Memory::new(slot, vector)
+        })
+        .collect();
+    let (records, _dir) = Generation::resident(&memories, "fixture");
+    let read = records.try_read(records.identity()).unwrap();
+    let inputs =
+        |ids| ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0).with_vector_matches(ids);
+    let plan = |time_left, matches| {
+        VectorAccess::plan(
+            rows,
+            &counted_matches(
+                stats(AnnState::Absent, Some(Duration::from_micros(1)), time_left),
+                matches,
+            ),
+            NonZeroUsize::MIN,
+        )
+    };
+    // The upper bound also includes a row rejected by the predicate and an absent id.
+    let upper_bound = [admitted[0], id(4), admitted[1], id(rows + 1)];
+    let exact = PredicateMatches::exactly(admitted.len() as u64);
+    let accepts = |row: &MemoryMetadata| admitted.contains(&row.memory_id());
+    for (ids, count) in [
+        (admitted.as_slice(), exact),
+        (
+            upper_bound.as_slice(),
+            PredicateMatches::at_most(upper_bound.len() as u64),
+        ),
+    ] {
+        let access = plan(Duration::from_secs(30), count);
+        let matches = ids.len() as u64;
+        assert_eq!(access.path(), VectorPath::Exact);
+        assert_eq!(access.regime(), VectorRegime::OverMatches { matches });
+
+        let output = execute_vector_recall(&read, access, inputs(ids), accepts);
+        let outcome = output.vector_outcome().unwrap();
+        assert_eq!(outcome.rows_visited(), matches);
+        assert_eq!(outcome.rows_scored(), admitted.len() as u64);
+        assert!(outcome.complete());
+        let (_, metrics) = output.into_parts();
+        let metrics = metrics.unwrap();
+        let lane = metrics.semantic().unwrap();
+        assert_eq!(lane.rows_visited(), matches);
+        let candidates = lane.candidates();
+        assert_eq!(
+            candidates.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [
+                RankedItemId::Memory(admitted[1]),
+                RankedItemId::Memory(admitted[0])
+            ]
+        );
+    }
+
+    let bounded = plan(Duration::ZERO, exact);
+    assert_eq!(bounded.path(), VectorPath::ExactBounded);
+    assert_eq!(
+        bounded.regime(),
+        VectorRegime::OverMatches {
+            matches: admitted.len() as u64
+        }
+    );
+    let output = execute_vector_recall(&read, bounded, inputs(&admitted), accepts);
+    let outcome = output.vector_outcome().unwrap();
+    assert_eq!(outcome.rows_visited(), 0);
+    assert!(!outcome.complete());
+}
+
+#[test]
+fn an_over_matches_plan_without_its_match_set_is_refused() {
+    let access = VectorAccess::plan(
+        2,
+        &counted_matches(
+            stats(
+                AnnState::Absent,
+                Some(Duration::from_micros(1)),
+                Duration::from_secs(30),
+            ),
+            PredicateMatches::exactly(1),
+        ),
+        NonZeroUsize::MIN,
+    );
+    assert_eq!(access.regime(), VectorRegime::OverMatches { matches: 1 });
+    let (bound, scope) = bound_query();
+    let plan = recall_plan(&bound, scope, access);
+    let query = axis(1);
+    let inputs = ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let budget = QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+    assert!(matches!(
+        RecallPipeline::validate(&plan, &inputs, budget, (None, None)),
+        Err(QueryExecutionError::InvalidRecallPlan)
+    ));
+}
+
+#[test]
+fn a_deepened_beam_probes_with_the_widened_ef() {
+    // A half-selective predicate doubles the beam, with enough nodes to run it in full.
+    let beam = NonZeroUsize::new(8).unwrap();
+    let rows = 4 * beam.get() as u64;
+    let query = axis(1);
+    let memories: Vec<_> = (1..=rows)
+        .map(|slot| Memory::new(slot, toward(1, 2, slot as f32 / (rows + 1) as f32)))
+        .collect();
+    let (records, _dir) = Generation::resident(&memories, "fixture");
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let ann = vectors.memory_ann();
+    ann.want();
+    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
+    loop {
+        match with_vector_snapshot(&read, &keys(), |snapshot| ann.build_step(snapshot)).unwrap() {
+            AnnBuildStep::Building { .. } => {}
+            AnnBuildStep::Ready => break,
+            step => panic!("the build ended {step:?}"),
+        }
+    }
+    let stats = VectorAccessStats::new(
+        ann.pin().state(),
+        VectorCosts::new(
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_micros(1)),
+            None,
+        ),
+        Duration::from_secs(30),
+        beam,
+    );
+    let unfiltered = VectorAccess::plan(rows, &stats, beam);
+    assert_eq!(unfiltered.path(), VectorPath::Ann { ef: beam });
+    let filtered = VectorAccess::plan(
+        rows,
+        &counted_matches(stats, PredicateMatches::exactly(rows / 2)),
+        beam,
+    );
+    let VectorPath::Ann { ef } = filtered.path() else {
+        panic!("the counted plan must probe");
+    };
+    assert_eq!(
+        filtered.regime(),
+        VectorRegime::Deepened { extra_round: false }
+    );
+    assert_eq!(ef.get(), 2 * beam.get());
+
+    let costs = VectorAccessCosts::default();
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_memory_access(&vectors, &costs)
+    };
+    let base = execute_vector_recall(&read, unfiltered, inputs(), |_| true);
+    let admitted: Vec<_> = (2..=rows).step_by(2).map(id).collect();
+    let output = execute_vector_recall(&read, filtered, inputs(), |row| {
+        admitted.binary_search(&row.memory_id()).is_ok()
+    });
+    let outcome = output.vector_outcome().unwrap();
+    assert!(outcome.complete());
+    assert_eq!(outcome.rows_visited(), ef.get() as u64);
+    assert!(outcome.rows_visited() > base.vector_outcome().unwrap().rows_visited());
+    let pin = ann.pin();
+    let expected: Vec<_> = pin
+        .graph()
+        .unwrap()
+        .probe(&query, ef)
+        .into_iter()
+        .filter(|id| admitted.binary_search(id).is_ok())
+        .map(RankedItemId::Memory)
+        .collect();
+    assert!(!expected.is_empty());
+    assert!(expected.len() < ef.get());
+    assert_eq!(outcome.rows_scored(), expected.len() as u64);
+    let (_, metrics) = output.into_parts();
+    let metrics = metrics.unwrap();
+    let candidates = metrics.semantic().unwrap().candidates();
+    assert_eq!(candidates.len(), expected.len());
+    assert!(candidates.iter().all(|item| expected.contains(&item.id)));
+}
+
+#[test]
+fn an_ivf_regime_is_refused_typed() {
+    // One code per list, cheaper to scan than an exact row, with half the rows admitted.
+    let lists = NonZeroU64::new(4).unwrap();
+    let matches = PredicateMatches::exactly(lists.get() / 2);
+    let ready = IvfReady::new(
+        lists,
+        lists.get(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        NonZeroU64::MIN,
+        0,
+        Some(0),
+        None,
+    )
+    .unwrap();
+    let code = Duration::from_nanos(1);
+    let costs = VectorCosts::new(Some(code * 2), None, Some(Duration::ZERO)).with_ivf(
+        IvfCosts::new(None, None, None, None, Some(code), None, None),
+    );
+    let stats = VectorAccessStats::new(
+        AnnState::Absent,
+        costs,
+        Duration::from_secs(30),
+        NonZeroUsize::MIN,
+    );
+    let (bound, scope) = bound_query();
+    let query = axis(1);
+    let inputs = ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let budget = QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+    for (stats, regime) in [
+        (
+            stats.with_ivf(IvfAccess::Ready(ready)),
+            VectorRegime::Unfiltered,
+        ),
+        (
+            counted_matches(stats, matches).with_ivf(IvfAccess::Ready(ready)),
+            VectorRegime::Deepened { extra_round: false },
+        ),
+        (
+            counted_matches(stats, matches)
+                .with_ivf(IvfAccess::Ready(ready.with_current_list_map())),
+            VectorRegime::MatchAware {
+                matches: lists.get() / 2,
+            },
+        ),
+    ] {
+        let access = VectorAccess::plan(lists.get(), &stats, NonZeroUsize::MIN);
+        assert_eq!(access.regime(), regime);
+        assert!(matches!(access.path(), VectorPath::Ivf { .. }));
+        let plan = recall_plan(&bound, scope, access);
+        assert!(matches!(
+            RecallPipeline::validate(&plan, &inputs, budget, (None, None)),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+    }
 }
 
 #[test]
@@ -664,7 +947,11 @@ fn bound_query() -> (BoundQuery, QueryScope) {
     let scope = QueryScope::from_authorized(
         crate::executor::resident_space_vectors::fixture::identity(1),
     );
-    let bound = BoundQuery::new(
+    (bound_in(scope), scope)
+}
+
+fn bound_in(scope: QueryScope) -> BoundQuery {
+    BoundQuery::new(
         scope,
         Some("cue"),
         Some(VECTOR_DIM),
@@ -672,34 +959,30 @@ fn bound_query() -> (BoundQuery, QueryScope) {
         8,
         Instant::now() + Duration::from_secs(60),
     )
-    .unwrap();
-    (bound, scope)
+    .unwrap()
 }
 
-/// A hydrated two-lane recall whose vector lane carries `access`.
+/// A hydrated semantic recall whose vector lane carries `access`.
 fn recall_plan(bound: &BoundQuery, scope: QueryScope, access: VectorAccess) -> PhysicalPlan {
-    let leaf = |strategy, budget| {
-        PhysicalPlan::leaf(bound, scope, strategy, budget, Estimate::Unknown).unwrap()
-    };
-    let fused = PhysicalPlan::fuse(
-        vec![
-            leaf(
-                AccessStrategy::GenerationPostings,
-                OperatorBudget::new(u64::MAX, 100, 100, 100),
-            ),
-            leaf(
-                AccessStrategy::Vector(access),
-                OperatorBudget::new(100, 100, 100, 100),
-            ),
-        ],
-        NonZeroU32::MIN,
-        OperatorBudget::new(200, 200, 200, 200),
+    let budget = OperatorBudget::new(100, 100, 100, 100);
+    let leaf = PhysicalPlan::leaf(
+        bound,
+        scope,
+        AccessStrategy::Vector(access),
+        budget,
         Estimate::Unknown,
     )
     .unwrap();
-    let budget = OperatorBudget::new(500, 500, 500, 500);
+    let ranked = PhysicalPlan::unary(
+        leaf,
+        UnaryOperator::SingleLaneRrf {
+            rrf_k: NonZeroU32::MIN,
+        },
+        budget,
+        Estimate::Unknown,
+    );
     let limited = PhysicalPlan::unary(
-        fused,
+        ranked,
         UnaryOperator::Limit(NonZeroUsize::new(8).unwrap()),
         budget,
         Estimate::Unknown,

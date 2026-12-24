@@ -37,7 +37,7 @@ use brain_planner::query::{
     GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
     OperatorMetrics, PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan,
     SpaceCounts, SpacePlanContext, SpaceStats, VectorAccess, VectorAccessStats, VectorPath,
-    EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    VectorRegime, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -1171,6 +1171,11 @@ impl ResidentRecall {
             lexical_postings = estimates.lexical_postings().value(),
             lexical_postings_precision = estimates.lexical_postings().label(),
             lexical_estimate_source,
+            vector_regime = planned
+                .plan()
+                .pipeline()
+                .and_then(planned_vector_access)
+                .map(|access| access.regime().name()),
             "recall planned"
         );
         Ok(planned)
@@ -1754,7 +1759,12 @@ fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
     RecallTraceVectorPlan {
         path,
         ef,
-        rows: access.rows(),
+        rows: match access.regime() {
+            VectorRegime::OverMatches { matches } | VectorRegime::MatchAware { matches } => {
+                Some(matches)
+            }
+            _ => access.rows(),
+        },
         estimate_micros: access.estimate().map(micros),
         share_micros: access.share().map(micros),
         index_wanted: access.ann_wanted(),
@@ -3990,7 +4000,7 @@ pub mod tests {
         assert!(!known.contains("strategy=Vector"));
         assert!(conditional.contains("Fuse rrf_k="));
         assert!(conditional.contains(
-            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline"
+            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered"
         ));
         assert_eq!(conditional.matches("choice=estimated/deferred").count(), 2);
         let conditional = conditional
@@ -4040,7 +4050,7 @@ pub mod tests {
             assert!(plan.contains("Access strategy=GenerationPostings"));
         }
         assert!(conditional.contains(
-            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline"
+            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered"
         ));
 
         req.subject_name = "subject".into();
@@ -4159,7 +4169,7 @@ pub mod tests {
                 line.push_str(&format!(" ef={ef}"));
             }
             line.push_str(&format!(
-                " rows={rows} estimate_us={} share_us={}",
+                " rows={rows} estimate_us={} share_us={} regime=unfiltered",
                 planned.estimate().unwrap().as_micros(),
                 planned.share().unwrap().as_micros(),
             ));

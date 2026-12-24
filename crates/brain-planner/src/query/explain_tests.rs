@@ -1,4 +1,4 @@
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use brain_core::SpaceId;
@@ -6,8 +6,9 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::super::{
-    AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK,
-    Limit, OperatorBudget, TxnOverlay, VectorAccessStats, VectorCosts,
+    AdmittedRows, AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand,
+    Hydrate, IvfAccess, IvfCosts, IvfReady, LexicalTopK, Limit, OperatorBudget, PredicateMatches,
+    TxnOverlay, VectorAccessStats, VectorCosts,
 };
 use super::*;
 
@@ -68,10 +69,82 @@ fn physical_explain_is_deterministic() {
         [
             "  Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "    Fuse rrf_k=60 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
-            "      Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "      Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
             "      Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
         ],
     );
+}
+
+#[test]
+fn explain_prints_the_vector_regime_and_its_parameters() {
+    // One code per list, with half the rows admitted. A code costs half an exact read.
+    let lists = NonZeroU64::new(4).unwrap();
+    let matches = lists.get() / 2;
+    let code = Duration::from_micros(1);
+    let costs = VectorCosts::new(Some(code * 2), None, Some(Duration::ZERO)).with_ivf(
+        IvfCosts::new(None, None, None, None, Some(code), None, None),
+    );
+    let stats = VectorAccessStats::new(
+        AnnState::Absent,
+        costs,
+        Duration::from_secs(1),
+        NonZeroUsize::MIN,
+    );
+    let ready = IvfReady::new(
+        lists,
+        lists.get(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        NonZeroU64::MIN,
+        0,
+        Some(0),
+        None,
+    )
+    .unwrap();
+    let exact = stats.with_admitted(AdmittedRows::Filtered {
+        matches: PredicateMatches::exactly(matches),
+        tombstones: false,
+    });
+    let upper_bound = stats.with_admitted(AdmittedRows::Filtered {
+        matches: PredicateMatches::at_most(matches),
+        tombstones: false,
+    });
+    let bound = bound("cue", &[1.0]);
+    for (stats, expected) in [
+        (exact, format!("regime=over-matches matches={matches}")),
+        (
+            exact.with_ivf(IvfAccess::Ready(ready.with_current_list_map())),
+            format!("regime=match-aware matches={matches}"),
+        ),
+        (
+            upper_bound.with_ivf(IvfAccess::Ready(ready)),
+            "regime=deepened extra_round=true".into(),
+        ),
+        (
+            exact.with_ivf(IvfAccess::Ready(ready)),
+            "regime=deepened".into(),
+        ),
+        (stats.for_filtered_read(), "regime=scan-filtered".into()),
+    ] {
+        let access = VectorAccess::plan(lists.get(), &stats, bound.limit());
+        let leaf = PhysicalPlan::leaf(
+            &bound,
+            bound.scope(),
+            AccessStrategy::Vector(access),
+            OperatorBudget::default(),
+            Estimate::Unknown,
+        )
+        .unwrap();
+        let rendered =
+            ExactRecallPlan::Pipeline(leaf).explain(bound.limit(), None, &SpaceStats::unknown());
+        assert!(
+            rendered.contains(&format!(" {expected} budget(")),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]
@@ -108,7 +181,7 @@ fn exact_recall_explain_marks_conditional_access_and_rank() {
             conditional_cost.as_str(),
             "    Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "      Fuse rrf_k=60 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
-            "        Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "        Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
             "        Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
         ],
     );
@@ -146,7 +219,7 @@ fn explain_renders_four_lane_fuse() {
     for (line, prefix) in lines.iter().skip(2).zip([
         "  Fuse rrf_k=60 ",
         "    Access strategy=GenerationPostings ",
-        "    Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline ",
+        "    Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered ",
         "    Access strategy=Graph ",
         "    Access strategy=Claim ",
     ]) {
@@ -208,7 +281,7 @@ fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
             "    Limit limit=1",
             "      TxnOverlay",
             "        Fuse rrf_k=30",
-            "          Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline",
+            "          Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered",
             "          Access strategy=GenerationPostings",
             "          Access strategy=Graph",
             "  ClaimLookup beside=ranked",
@@ -366,7 +439,7 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_and_share() {
         (
             ann,
             format!(
-                "Access strategy=Vector path=ann ef={ef_search} rows={rows} estimate_us={} share_us={}",
+                "Access strategy=Vector path=ann ef={ef_search} rows={rows} estimate_us={} share_us={} regime=unfiltered",
                 micros(ann.estimate()),
                 micros(ann.share()),
             ),
@@ -374,7 +447,7 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_and_share() {
         (
             bounded,
             format!(
-                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={}",
+                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={} regime=unfiltered",
                 micros(bounded.estimate()),
                 micros(bounded.share()),
             ),
