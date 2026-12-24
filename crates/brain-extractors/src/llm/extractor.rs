@@ -2265,3 +2265,6 @@ fn extraction_failure_class(e: &LlmError) -> ExtractionFailureClass {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod token_estimate_tests;
