@@ -12,12 +12,15 @@ use crate::StatementWriteTransaction;
 use std::future::Future;
 use std::pin::Pin;
 
+use brain_core::{EntityId, PredicateId, StatementId, StatementKind};
 use brain_core::{Statement, SubjectRef};
-use brain_core::{StatementId, StatementKind};
 use redb::{ReadTransaction, ReadableTable};
 
+use crate::tables::contradiction::{
+    contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
+};
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{OpenStatementRows, StatementMetadata};
+use crate::tables::statement::{subject_kind_byte, OpenStatementRows, StatementMetadata};
 
 use super::resolve::currency_byte;
 use super::row_write::{
@@ -69,9 +72,23 @@ pub fn statement_supersede(
 
     // Pre-conditions.
     if old.currency == currency_byte::CONTESTED {
-        return Err(StatementOpError::InvalidArgument(
-            "a contested statement requires conflict resolution",
-        ));
+        let contest = if old.subject_kind == subject_kind_byte::ENTITY {
+            let key = contest_index_key(
+                scope,
+                EntityId::from_bytes(old.subject_entity_bytes),
+                PredicateId::from(old.predicate_id),
+            );
+            let audit = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+            let row = audit.get(&key)?.map(|guard| guard.value());
+            row.filter(|row| row.outcome == contradiction_outcome::PENDING)
+                .map(|row| row.audit_id())
+        } else {
+            None
+        };
+        return Err(StatementOpError::Contested {
+            statement: old_id,
+            contest,
+        });
     }
     if old.is_tombstoned() {
         return Err(StatementOpError::AlreadyTombstoned(old_id));
@@ -370,6 +387,10 @@ mod question_vector_tests {
     }
 
     fn intern_fact(db: &mut crate::MetadataDb, name: &str) -> PredicateId {
+        intern_predicate(db, name, false)
+    }
+
+    fn intern_predicate(db: &mut crate::MetadataDb, name: &str, stateful: bool) -> PredicateId {
         let wtxn = db.write_txn().unwrap();
         let id = predicate_intern(
             &wtxn,
@@ -379,7 +400,7 @@ mod question_vector_tests {
             2,
             1,
             "",
-            false,
+            stateful,
             1_700_000_000_000_000_000,
         )
         .unwrap();
@@ -426,6 +447,94 @@ mod question_vector_tests {
         let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), SessionId::NONE, statement, 1).unwrap();
         wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn superseding_contested_claim_reports_open_contest_without_changing_cell() {
+        assert_contested_supersede_refusal(false);
+    }
+
+    #[test]
+    fn superseding_contested_claim_with_resolved_contest_leaves_cell_unchanged() {
+        assert_contested_supersede_refusal(true);
+    }
+
+    fn assert_contested_supersede_refusal(resolve_contest: bool) {
+        use super::{
+            contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
+        };
+        use crate::statement::{contest_list_open, statement_tombstone, StatementOpError};
+        use crate::tables::statement::OpenStatementRows;
+
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let subject = make_entity(&mut db, "contested-subject");
+        let predicate = intern_predicate(&mut db, "contested-predicate", true);
+        let old = fresh_fact(subject, predicate, "first claim");
+        let peer = fresh_fact(subject, predicate, "second claim");
+        create(&mut db, &old);
+        create(&mut db, &peer);
+
+        let wtxn = db.statement_write_txn().unwrap();
+        if resolve_contest {
+            statement_tombstone(
+                &wtxn,
+                peer.id,
+                brain_core::TombstoneReason::SourceMemoryForgotten,
+                2,
+            )
+            .unwrap();
+            assert!(contest_list_open(&wtxn, scope, 10, 2).unwrap().is_empty());
+        }
+        let contest = {
+            let key = contest_index_key(scope, subject, predicate);
+            let audit = wtxn
+                .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                .unwrap();
+            let row = audit.get(&key).unwrap().unwrap().value();
+            if resolve_contest {
+                assert_eq!(row.outcome, contradiction_outcome::RESOLVED);
+                None
+            } else {
+                assert_eq!(row.outcome, contradiction_outcome::PENDING);
+                Some(row.audit_id())
+            }
+        };
+        wtxn.commit().unwrap();
+
+        let cell_rows = || {
+            let read = db.read_txn().unwrap();
+            let rows = read.open_statement_rows().unwrap();
+            rows.iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().1.value())
+                .filter(|row| {
+                    row.scope() == scope
+                        && row.subject_entity_bytes == subject.to_bytes()
+                        && row.predicate_id == predicate.raw()
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = cell_rows();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().any(|row| {
+            row.statement_id_bytes == old.id.to_bytes()
+                && row.currency == super::currency_byte::CONTESTED
+        }));
+
+        let replacement = fresh_fact(subject, predicate, "replacement");
+        let wtxn = db.statement_write_txn().unwrap();
+        let result = statement_supersede(&wtxn, scope, SessionId::NONE, old.id, &replacement, 3);
+        assert!(
+            matches!(
+                result,
+                Err(StatementOpError::Contested { statement, contest: open })
+                    if statement == old.id && open == contest
+            ),
+            "{result:?}"
+        );
+        wtxn.commit().unwrap();
+        assert_eq!(cell_rows(), before);
     }
 
     /// Supersession does NOT remove the retired row's question vectors, and

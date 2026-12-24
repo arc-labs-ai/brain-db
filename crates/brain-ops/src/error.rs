@@ -26,6 +26,8 @@ use brain_storage::SpaceIdentity;
 
 use crate::native_route::ExactSpaceRefusal;
 
+pub const CONTESTED_STATEMENT_DETAIL: &str = "a contested statement requires conflict resolution";
+
 /// Why a space refused a write as backpressure. Every cause answers
 /// [`ErrorCode::Overloaded`] with a retry hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,6 +760,20 @@ mod tests {
     use brain_planner::ExecError;
 
     #[test]
+    fn contested_statement_keeps_invalid_request_wire_code() {
+        let invalid = OpError::from(StatementOpError::InvalidArgument(
+            CONTESTED_STATEMENT_DETAIL,
+        ));
+        for contest in [Some(brain_core::AuditId::from_bytes([7; 16])), None] {
+            let contested = OpError::from(StatementOpError::Contested {
+                statement: brain_core::StatementId::new(),
+                contest,
+            });
+            assert_eq!(contested.error_code(), invalid.error_code());
+        }
+    }
+
+    #[test]
     fn transaction_too_large_error_contract() {
         let error = OpError::TransactionWalPayloadTooLarge {
             bytes: 16_777_300,
@@ -1399,6 +1415,7 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             // rather than a server fault.
             e @ E::SubjectEntityTypeMismatch { .. } => OpError::InvalidRequest(e.to_string()),
             E::InvalidArgument(s) => OpError::InvalidRequest(s.to_string()),
+            E::Contested { .. } => OpError::InvalidRequest(CONTESTED_STATEMENT_DETAIL.into()),
             E::AlreadySuperseded(id, by) => {
                 OpError::Conflict(format!("statement {id:?} already superseded by {by:?}"))
             }

@@ -1174,6 +1174,7 @@ fn statement_rejection_is_replayable(e: &StatementOpError) -> bool {
         | StatementOpError::KindMismatch { .. }
         | StatementOpError::SubjectMismatch
         | StatementOpError::PredicateMismatch
+        | StatementOpError::Contested { .. }
         | StatementOpError::InvalidArgument(_) => true,
         StatementOpError::Storage(_)
         | StatementOpError::Table(_)

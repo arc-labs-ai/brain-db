@@ -661,6 +661,8 @@ pub fn insert_current(
 
 /// Move a claim already on record into a state no read reports from.
 ///
+/// A retracted claim keeps its state and this operation is a no-op for it.
+///
 /// `superseded_by` is set only when another claim displaced it; a contesting
 /// claim was displaced by nobody. `valid_to` is written only when the state
 /// change also ended the claim's world-time interval, and never over a
@@ -1046,6 +1048,45 @@ mod tests {
     fn load(db: &crate::MetadataDb, id: StatementId) -> Statement {
         let rtxn = db.read_txn().unwrap();
         statement_get(&rtxn, id).unwrap().expect("row on record")
+    }
+
+    #[test]
+    fn retiring_a_retracted_claim_is_a_no_op() {
+        let (_dir, db) = open_db();
+        let subject = make_entity(&db, "retracted-subject");
+        let predicate = intern_single(&db, "retracted-predicate");
+        let claim = claim(
+            subject,
+            predicate,
+            "withdrawn",
+            TrustTier::Observed,
+            backend(),
+        );
+        let id = write(&db, &claim, T0);
+        let wtxn = db.statement_write_txn().unwrap();
+        super::super::statement_retract(&wtxn, id, brain_core::TombstoneReason::Retract, T0 + 2)
+            .unwrap();
+        wtxn.commit().unwrap();
+        let before = load(&db, id);
+        assert_eq!(before.currency, Currency::Retracted);
+
+        let wtxn = db.statement_write_txn().unwrap();
+        retire(
+            &wtxn,
+            test_scope(),
+            id,
+            Currency::Superseded,
+            Some(StatementId::new()),
+            Some(T0 + 1),
+            T0 + 3,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let after = load(&db, id);
+        assert_eq!(after.currency, Currency::Retracted);
+        assert_eq!(after.superseded_by, before.superseded_by);
+        assert_eq!(after.valid_to_unix_nanos, before.valid_to_unix_nanos);
     }
 
     fn facts(single: bool, volatile: bool) -> PredicateFacts {

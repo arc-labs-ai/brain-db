@@ -277,7 +277,10 @@ fn predicate_op_err(ctx: &'static str, e: PredicateOpError) -> ApplyError {
 /// redb faults retain their retry classification as `Storage`.
 fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
     use StatementOpError as E;
-    let detail = format!("{ctx}: {e}");
+    let detail = match &e {
+        E::Contested { .. } => format!("{ctx}: {}", crate::error::CONTESTED_STATEMENT_DETAIL),
+        _ => format!("{ctx}: {e}"),
+    };
     match e {
         E::NotFound(_) => ApplyError::NotFound {
             what: "statement",
@@ -336,6 +339,7 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
             ApplyError::Refused(WriteRefusal::StatementObjectTypeMismatch(detail))
         }
         E::SubjectEntityTypeMismatch { .. }
+        | E::Contested { .. }
         | E::InvalidArgument(_)
         | E::KindMismatch { .. }
         | E::SubjectMismatch

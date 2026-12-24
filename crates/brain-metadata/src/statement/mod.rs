@@ -74,7 +74,7 @@ pub use supersede::{
 };
 pub use tombstone::{statement_retract, statement_tombstone, tombstone_currency};
 
-use brain_core::{EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
+use brain_core::{AuditId, EntityId, EntityTypeId, MemoryId, StatementId, StatementKind};
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -132,6 +132,15 @@ pub enum StatementOpError {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(&'static str),
+
+    #[error("statement {statement:?} is contested{}", match .contest {
+        Some(id) => format!(" in open contest {id:?}"),
+        None => " with no open contest".into(),
+    })]
+    Contested {
+        statement: StatementId,
+        contest: Option<AuditId>,
+    },
 
     #[error("statement {0:?} already superseded by {1:?}")]
     AlreadySuperseded(StatementId, StatementId),
