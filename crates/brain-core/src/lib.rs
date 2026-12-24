@@ -49,6 +49,7 @@ mod leading_zero_lanes;
 mod memory_budget;
 mod namespace_name;
 pub mod nodes;
+pub mod provider_status;
 pub mod resolution;
 pub mod retrieval_config;
 pub mod similarity_calibration;

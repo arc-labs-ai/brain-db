@@ -661,4 +661,22 @@ mod tests {
             assert_eq!(retry_after_ms(value, now), 0, "{value:?}");
         }
     }
+
+    /// An Anthropic attempt is never resent for 501 or 505, which describe the
+    /// request rather than the server; 500, 502, 503 and 504 are resent.
+    #[test]
+    fn an_anthropic_attempt_is_not_resent_for_a_status_that_describes_the_request() {
+        use brain_core::provider_status::ProviderRefusal;
+
+        for status in [500, 502, 503, 504] {
+            assert!(transient_http_status(status), "{status}");
+        }
+        for status in [501, 505] {
+            assert_eq!(
+                ProviderRefusal::of(status),
+                Some(ProviderRefusal::Permanent)
+            );
+            assert!(!transient_http_status(status), "{status}");
+        }
+    }
 }

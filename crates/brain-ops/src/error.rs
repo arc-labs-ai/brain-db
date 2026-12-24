@@ -15,6 +15,7 @@ use std::num::NonZeroU32;
 
 use thiserror::Error;
 
+use brain_core::provider_status::ProviderRefusal;
 use brain_core::{MemoryId, NamespaceId};
 use brain_embed::{BatchFailure, EmbedError};
 use brain_planner::executor::writer::WriteRefusal;
@@ -727,7 +728,9 @@ fn writer_server_detail(error: &WriterError) -> Option<String> {
     }
 }
 
-/// Shared passes answer as their cause does: capacity failures yield Overloaded with a retry hint, and other causes keep their code.
+/// Shared passes answer as their cause does: capacity failures and provider
+/// statuses a resend can change yield Overloaded with a retry hint, and other
+/// causes keep their code.
 fn embed_wire_error(mut error: &EmbedError) -> (ErrorCode, Option<u32>) {
     while let EmbedError::BatchFailed(BatchFailure::Pass(cause)) = error {
         error = cause;
@@ -738,11 +741,12 @@ fn embed_wire_error(mut error: &EmbedError) -> (ErrorCode, Option<u32>) {
             let wait_ms = NonZeroU32::new(wait_ms).map_or(DEFAULT_RETRY_AFTER_MS, NonZeroU32::get);
             (ErrorCode::Overloaded, Some(wait_ms))
         }
-        EmbedError::ProviderError {
-            status: 408 | 429 | 500..=599,
-            ..
+        EmbedError::ProviderError { status, .. }
+            if ProviderRefusal::of(*status) == Some(ProviderRefusal::Transient) =>
+        {
+            (ErrorCode::Overloaded, Some(DEFAULT_RETRY_AFTER_MS))
         }
-        | EmbedError::ProviderTimeout { .. }
+        EmbedError::ProviderTimeout { .. }
         | EmbedError::ProviderTransport { .. }
         | EmbedError::EmbedderUnavailable { .. } => {
             (ErrorCode::Overloaded, Some(DEFAULT_RETRY_AFTER_MS))
@@ -829,9 +833,13 @@ mod tests {
             (408, retryable),
             (429, retryable),
             (500, retryable),
+            (502, retryable),
             (503, retryable),
+            (504, retryable),
             (400, internal),
             (402, internal),
+            (501, internal),
+            (505, internal),
         ] {
             check_cause(
                 EmbedError::ProviderError {

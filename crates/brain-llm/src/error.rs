@@ -1,10 +1,12 @@
 //! LLM transport errors.
 
+use brain_core::provider_status::ProviderRefusal;
+
 /// Whether a failed LLM call is worth retrying.
 ///
 /// The extractor pipeline uses this to decide a failed extraction's fate:
 /// a **transient** failure (the provider blipped — timeout, rate-limit,
-/// network, 5xx) keeps the memory queued and is retried with backoff until
+/// network, a 5xx other than 501 and 505) keeps the memory queued and is retried with backoff until
 /// it succeeds, so a passing outage never permanently strips a memory of its
 /// typed-graph grounding. A **permanent** failure (the request can't ever
 /// succeed as-is — bad/absent key, no balance, malformed request) is
@@ -192,10 +194,9 @@ impl LlmError {
             // may already have billed a round trip.
             | Self::ProviderRuntimeUnavailable
             | Self::RequestTaskFailed { .. } => FailureClass::Permanent,
-            Self::ProviderError { status, .. } => match status {
-                408 | 425 | 429 | 500 | 502 | 503 | 504 => FailureClass::Transient,
-                400..=499 => FailureClass::Permanent,
-                _ => FailureClass::Transient,
+            Self::ProviderError { status, .. } => match ProviderRefusal::of(*status) {
+                Some(ProviderRefusal::Permanent) => FailureClass::Permanent,
+                Some(ProviderRefusal::Transient) | None => FailureClass::Transient,
             },
         }
     }
@@ -282,8 +283,9 @@ mod tests {
             .failure_class(),
             FailureClass::Permanent
         );
-        // 401 unauthorized, 402 payment-required, 400 bad-request → permanent.
-        for status in [400u16, 401, 402, 403, 404, 422] {
+        // 401 unauthorized, 402 payment-required, 400 bad-request → permanent,
+        // and so are 501 and 505, which describe the request, not the server.
+        for status in [400u16, 401, 402, 403, 404, 422, 501, 505] {
             assert_eq!(
                 LlmError::ProviderError {
                     status,

@@ -24,6 +24,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_core::provider_status::ProviderRefusal;
 use brain_core::{MemoryId, RequestId};
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmError, LlmRequest};
@@ -122,7 +123,9 @@ fn summary_failure(error: &LlmError) -> ConsolidationFailure {
             ConsolidationFailure::ProviderThrottled
         }
         LlmError::Auth { .. } => ConsolidationFailure::CredentialRejected,
-        LlmError::ProviderError { status, .. } if *status >= 500 => {
+        LlmError::ProviderError { status, .. }
+            if ProviderRefusal::of(*status) == Some(ProviderRefusal::Transient) =>
+        {
             ConsolidationFailure::ProviderUnavailable
         }
         LlmError::ProviderError { .. }
@@ -521,7 +524,7 @@ mod tests {
     /// no provider text rides on the error.
     #[test]
     fn each_failed_summary_answers_its_typed_reason() {
-        let cases: [(Reply, ConsolidationFailure); 10] = [
+        let cases: [(Reply, ConsolidationFailure); 11] = [
             (text("  \n"), ConsolidationFailure::EmptyReply),
             (
                 Reply::Text {
@@ -558,6 +561,13 @@ mod tests {
                     message: "bad gateway".into(),
                 }),
                 ConsolidationFailure::ProviderUnavailable,
+            ),
+            (
+                Reply::Fails(|| LlmError::ProviderError {
+                    status: 501,
+                    message: "not implemented".into(),
+                }),
+                ConsolidationFailure::ProviderRejected,
             ),
             (
                 Reply::Fails(|| LlmError::OutputDecodeFailed {

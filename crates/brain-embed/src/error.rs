@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use brain_core::provider_status::ProviderRefusal;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -153,7 +155,7 @@ impl EmbedError {
     pub fn is_permanent(&self) -> bool {
         match self {
             Self::ProviderError { status, .. } => {
-                (400..500).contains(status) && !matches!(status, 408 | 429)
+                ProviderRefusal::of(*status) == Some(ProviderRefusal::Permanent)
             }
             Self::NumericFailure(_)
             | Self::OutputDimMismatch { .. }
@@ -200,8 +202,14 @@ mod tests {
             (400, true),
             (413, true),
             (408, false),
+            (501, true),
+            (505, true),
             (429, false),
             (500, false),
+            (502, false),
+            (503, false),
+            (504, false),
+            (425, false),
         ] {
             let error = EmbedError::ProviderError {
                 provider,
