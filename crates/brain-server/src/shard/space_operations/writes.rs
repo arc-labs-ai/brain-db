@@ -102,6 +102,9 @@ pub enum SlotWrite {
     /// An ENCODE probe: a prior receipt or a content hit, never a WAL record.
     #[cfg(test)]
     ContentHit(ContentHitWrite, LaneReply<Option<SpaceEncodeReceipt>>),
+    /// A test's records-only edit under the lane's writer.
+    #[cfg(test)]
+    RecordsEdit(RecordsEdit, LaneReply<()>),
     /// TXN_COMMIT of a scoped transaction.
     Transaction(TransactionWrite, LaneReply<TxnCommitResponse>),
     /// FORGET, LINK or UNLINK outside a transaction.
@@ -171,6 +174,31 @@ impl SlotJob for ContentHitWrite {
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::ContentHit(self, reply)
+    }
+}
+
+/// A test's direct edit of a space's records, run in its turn on the space's
+/// lane under the lane's writer, so no lane job or background step holds the
+/// writer while it runs. Records only: it logs no WAL record.
+#[cfg(test)]
+pub struct RecordsEdit(Box<EditFn>);
+
+#[cfg(test)]
+type EditFn = dyn FnOnce(&LaneCtx<'_>) -> Result<(), OpError> + Send;
+
+#[cfg(test)]
+impl RecordsEdit {
+    pub fn new(edit: impl FnOnce(&LaneCtx<'_>) -> Result<(), OpError> + Send + 'static) -> Self {
+        Self(Box::new(edit))
+    }
+}
+
+#[cfg(test)]
+impl SlotJob for RecordsEdit {
+    type Output = ();
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::RecordsEdit(self, reply)
     }
 }
 
@@ -390,6 +418,8 @@ impl SlotWrite {
             Self::Encode(_, reply) => Reply::Encode(reply, Err(refusal)),
             #[cfg(test)]
             Self::ContentHit(_, reply) => Reply::ContentHit(reply, Err(refusal)),
+            #[cfg(test)]
+            Self::RecordsEdit(_, reply) => Reply::RecordsEdit(reply, Err(refusal)),
             Self::Transaction(_, reply) => Reply::Transaction(reply, Err(refusal)),
             Self::Single(_, reply) => Reply::Single(reply, Err(refusal)),
             Self::Claim(_, reply) => Reply::Claim(reply, Err(refusal)),
@@ -788,6 +818,8 @@ enum Reply {
         LaneReply<Option<SpaceEncodeReceipt>>,
         Result<Option<SpaceEncodeReceipt>, OpError>,
     ),
+    #[cfg(test)]
+    RecordsEdit(LaneReply<()>, Result<(), OpError>),
     Transaction(
         LaneReply<TxnCommitResponse>,
         Result<TxnCommitResponse, OpError>,
@@ -882,6 +914,8 @@ impl Answer {
             Reply::Encode(reply, result) => reply.send(result),
             #[cfg(test)]
             Reply::ContentHit(reply, result) => reply.send(result),
+            #[cfg(test)]
+            Reply::RecordsEdit(reply, result) => reply.send(result),
             Reply::Transaction(reply, result) => reply.send(result),
             Reply::Single(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Claim(reply, result) => reply.send(result),
@@ -1030,7 +1064,7 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::StatementVisibility(..)
         | SlotWrite::MemoryVectors(..) => false,
         #[cfg(test)]
-        SlotWrite::ContentHit(..) => false,
+        SlotWrite::ContentHit(..) | SlotWrite::RecordsEdit(..) => false,
     }
 }
 
@@ -1161,6 +1195,10 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
         ),
         SlotWrite::HistoryExpiry(job, reply) => {
             Staged::Answered(Answer(Reply::HistoryExpiry(reply, job.commit(ctx))))
+        }
+        #[cfg(test)]
+        SlotWrite::RecordsEdit(RecordsEdit(edit), reply) => {
+            Staged::Answered(Answer(Reply::RecordsEdit(reply, edit(ctx))))
         }
         SlotWrite::Links(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Links, |pending, reply| {

@@ -156,11 +156,25 @@ mod tests {
     use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 
     use super::*;
+    use crate::shard::space_operations::writes::RecordsEdit;
     use crate::shard::space_operations::{published_encode_fixture, RedbCommittedWatermark};
 
     const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("__memory_history");
     type AgeKey = ((u64, u64, u16, u16), u128);
     const AGE: TableDefinition<AgeKey, ()> = TableDefinition::new("__memory_history_by_age");
+
+    /// Run `edit` on `key`'s records in its turn on the space's lane, so no
+    /// lane job or background build of the space holds its writer meanwhile.
+    async fn edit_records(
+        owner: &Arc<SpaceOperations>,
+        key: SlotKey,
+        edit: impl FnOnce(&LaneCtx<'_>) -> Result<(), OpError> + Send + 'static,
+    ) {
+        owner
+            .submit(key, RecordsEdit::new(edit), JobClass::Foreground, None)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn memories_history_expiry_owner_job() {
@@ -193,57 +207,62 @@ mod tests {
                     let seed_owner = make_owner();
                     let key = seed_owner.slot_key(&caller).await.unwrap();
                     let namespace = key.namespace();
-                    let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
+                    let memory = move |slot| MemoryId::pack(namespace.raw(), slot, 1);
                     let seed = seed_owner
                         .published(key, JobClass::Foreground, None)
                         .await
                         .unwrap();
                     let identity = seed.identity();
-                    let (missing_key, missing_value) = seed
-                        .records()
-                        .try_write(identity)
-                        .unwrap()
-                        .resident()
-                        .commit_with_records(seed.placement(), unavailable, |_, txn| {
-                            for slot in 1..=12 {
-                                append_history(
-                                    &txn,
-                                    memory(slot),
-                                    if slot == 12 { 20 } else { slot },
-                                    slot,
-                                    &[HistoryEvent {
-                                        change: HistoryChange::Stored,
-                                        by_memory: None,
-                                        actor: None,
-                                    }],
-                                    retention,
-                                )
-                                .unwrap();
-                            }
-                            // Leave the second expired age posting without its entry.
-                            let (key, value) = {
-                                let mut entries = txn.open_table(ENTRIES).unwrap();
-                                let key = entries
-                                    .iter()
-                                    .unwrap()
-                                    .nth(1)
-                                    .unwrap()
-                                    .unwrap()
-                                    .0
-                                    .value()
-                                    .to_vec();
-                                let value = entries
-                                    .remove(key.as_slice())
-                                    .unwrap()
-                                    .unwrap()
-                                    .value()
-                                    .to_vec();
-                                (key, value)
-                            };
-                            txn.commit().unwrap();
-                            Ok((key, value))
-                        })
-                        .unwrap();
+                    let (seeded, seeded_entry) = flume::bounded(1);
+                    edit_records(&seed_owner, key, move |ctx| {
+                        let entry = ctx.records().commit_with_records(
+                            ctx.placement(),
+                            unavailable,
+                            |_, txn| {
+                                for slot in 1..=12 {
+                                    append_history(
+                                        &txn,
+                                        memory(slot),
+                                        if slot == 12 { 20 } else { slot },
+                                        slot,
+                                        &[HistoryEvent {
+                                            change: HistoryChange::Stored,
+                                            by_memory: None,
+                                            actor: None,
+                                        }],
+                                        retention,
+                                    )
+                                    .unwrap();
+                                }
+                                // Leave the second expired age posting without its entry.
+                                let (key, value) = {
+                                    let mut entries = txn.open_table(ENTRIES).unwrap();
+                                    let key = entries
+                                        .iter()
+                                        .unwrap()
+                                        .nth(1)
+                                        .unwrap()
+                                        .unwrap()
+                                        .0
+                                        .value()
+                                        .to_vec();
+                                    let value = entries
+                                        .remove(key.as_slice())
+                                        .unwrap()
+                                        .unwrap()
+                                        .value()
+                                        .to_vec();
+                                    (key, value)
+                                };
+                                txn.commit().unwrap();
+                                Ok((key, value))
+                            },
+                        )?;
+                        seeded.send(entry).unwrap();
+                        Ok(())
+                    })
+                    .await;
+                    let (missing_key, missing_value) = seeded_entry.recv().unwrap();
                     drop(seed);
                     seed_owner.close().await;
 
@@ -254,51 +273,33 @@ mod tests {
                     let error = expire().await.unwrap_err();
                     assert!(matches!(error, OpError::NamespaceStorageUnavailable { .. }));
                     let published = owner.registry.resident(key).unwrap();
-                    // Inspect the records under the generation's single write
-                    // permit; a lane job still finishing holds it briefly.
-                    let with_records = |inspect: &mut dyn FnMut(&MetadataDb)| {
-                        let write = match published.records().try_write(identity) {
-                            Ok(write) => write,
-                            Err(brain_planner::executor::ResidentSpaceRecordsError::Access(
-                                brain_planner::executor::SpaceAccessError::WriterHeld,
-                            )) => return false,
-                            Err(error) => panic!("write permit: {error:?}"),
-                        };
-                        write
-                            .resident()
-                            .commit_with_records(published.placement(), unavailable, |db, _| {
-                                inspect(db);
-                                Ok(())
-                            })
-                            .unwrap();
-                        true
-                    };
 
                     // Verify and repair the fixture under the same generation permit.
-                    published
-                        .records()
-                        .try_write(identity)
-                        .unwrap()
-                        .resident()
-                        .commit_with_records(published.placement(), unavailable, |db, txn| {
-                            let read = db.read_txn().unwrap();
-                            assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 11);
-                            assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 12);
-                            let snapshot = HistorySnapshot::open(&read, retention, 0).unwrap();
-                            let first = snapshot.page(memory(1), None, budget).unwrap();
-                            assert_eq!(first.items.len(), 1);
-                            assert!(first.truncated_before.is_none());
-                            txn.open_table(ENTRIES)
-                                .unwrap()
-                                .insert(missing_key.as_slice(), missing_value.as_slice())
-                                .unwrap();
-                            txn.commit().unwrap();
-                            Ok(())
-                        })
-                        .unwrap();
+                    edit_records(&owner, key, move |ctx| {
+                        ctx.records().commit_with_records(
+                            ctx.placement(),
+                            unavailable,
+                            |db, txn| {
+                                let read = db.read_txn().unwrap();
+                                assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 11);
+                                assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 12);
+                                let snapshot = HistorySnapshot::open(&read, retention, 0).unwrap();
+                                let first = snapshot.page(memory(1), None, budget).unwrap();
+                                assert_eq!(first.items.len(), 1);
+                                assert!(first.truncated_before.is_none());
+                                txn.open_table(ENTRIES)
+                                    .unwrap()
+                                    .insert(missing_key.as_slice(), missing_value.as_slice())
+                                    .unwrap();
+                                txn.commit().unwrap();
+                                Ok(())
+                            },
+                        )
+                    })
+                    .await;
 
                     assert_eq!(expire().await.unwrap(), 2);
-                    let mut expired = |db: &MetadataDb| {
+                    let expired = move |db: &MetadataDb| {
                         let read = db.read_txn().unwrap();
                         assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 10);
                         assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 10);
@@ -310,15 +311,14 @@ mod tests {
                         assert_eq!(recent.items.len(), 1);
                         assert_eq!(recent.items[0].position, HistoryPosition::new(20, 12, 0));
                     };
-                    let mut admitted = false;
-                    for _ in 0..2_000 {
-                        if with_records(&mut expired) {
-                            admitted = true;
-                            break;
-                        }
-                        glommio::timer::sleep(Duration::from_millis(1)).await;
-                    }
-                    assert!(admitted, "the expiry job released its write permit");
+                    edit_records(&owner, key, move |ctx| {
+                        ctx.records()
+                            .commit_with_records(ctx.placement(), unavailable, |db, _| {
+                                expired(db);
+                                Ok(())
+                            })
+                    })
+                    .await;
                     assert_eq!(
                         owner
                             .expire_history(namespace, SpaceId::from([99; 16]), 20, budget)
@@ -370,29 +370,16 @@ mod tests {
                         0
                     );
                     assert!(owner.registry.abort_retire(&slot));
-                    let mut write = None;
-                    for _ in 0..2_000 {
-                        match published.records().try_write(identity) {
-                            Ok(permit) => {
-                                write = Some(permit);
-                                break;
-                            }
-                            Err(brain_planner::executor::ResidentSpaceRecordsError::Access(
-                                brain_planner::executor::SpaceAccessError::WriterHeld,
-                            )) => glommio::timer::sleep(Duration::from_millis(1)).await,
-                            Err(error) => panic!("write permit: {error:?}"),
-                        }
-                    }
-                    write
-                        .expect("the expiry job released its write permit")
-                        .resident()
-                        .commit_with_records(published.placement(), unavailable, |db, _| {
-                            let read = db.read_txn().unwrap();
-                            assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 8);
-                            assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 8);
-                            Ok(())
-                        })
-                        .unwrap();
+                    edit_records(&owner, key, |ctx| {
+                        ctx.records()
+                            .commit_with_records(ctx.placement(), unavailable, |db, _| {
+                                let read = db.read_txn().unwrap();
+                                assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 8);
+                                assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 8);
+                                Ok(())
+                            })
+                    })
+                    .await;
                     drop((slot, published));
                     owner.close().await;
                     assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
@@ -442,30 +429,29 @@ mod tests {
                         .await
                         .unwrap();
                     // History stamped 5 and 10: due once `now` passes 15, then 20.
-                    seed.records()
-                        .try_write(seed.identity())
-                        .unwrap()
-                        .resident()
-                        .commit_with_records(seed.placement(), unavailable, |_, txn| {
-                            for slot in 1..=2 {
-                                append_history(
-                                    &txn,
-                                    MemoryId::pack(namespace.raw(), slot, 1),
-                                    5 * slot,
-                                    slot,
-                                    &[HistoryEvent {
-                                        change: HistoryChange::Stored,
-                                        by_memory: None,
-                                        actor: None,
-                                    }],
-                                    retention,
-                                )
-                                .unwrap();
-                            }
-                            txn.commit().unwrap();
-                            Ok(())
-                        })
-                        .unwrap();
+                    edit_records(&seed_owner, key, move |ctx| {
+                        ctx.records()
+                            .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+                                for slot in 1..=2 {
+                                    append_history(
+                                        &txn,
+                                        MemoryId::pack(namespace.raw(), slot, 1),
+                                        5 * slot,
+                                        slot,
+                                        &[HistoryEvent {
+                                            change: HistoryChange::Stored,
+                                            by_memory: None,
+                                            actor: None,
+                                        }],
+                                        retention,
+                                    )
+                                    .unwrap();
+                                }
+                                txn.commit().unwrap();
+                                Ok(())
+                            })
+                    })
+                    .await;
                     drop(seed);
                     seed_owner.close().await;
 
