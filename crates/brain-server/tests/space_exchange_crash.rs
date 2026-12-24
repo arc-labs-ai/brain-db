@@ -3,7 +3,9 @@
 use std::process::Command;
 use std::time::Duration;
 
+use brain_metadata::SpaceWork;
 use brain_server::config;
+use brain_storage::wal::{WalReader, WalRecordKind};
 
 mod support_derived;
 mod support_exchange;
@@ -48,6 +50,20 @@ async fn interrupted_exchange_publication_replays_deterministically() {
         ),
         &[anchor],
     );
+    // The anchor's post-ack work that logs space records (its embedding and
+    // its links; derivation is disabled here) lands before the crash child
+    // boots, so the child's first synced space record is its reply.
+    let scratch = tempfile::tempdir().expect("hint scratch");
+    for kind in [SpaceWork::MemoryVectors, SpaceWork::Links] {
+        support_derived::wait_hint_cleared(
+            data.path(),
+            SPACE.namespace,
+            SPACE.id(),
+            kind,
+            scratch.path(),
+        )
+        .await;
+    }
     drop(client);
     server.stop().await;
 
@@ -73,7 +89,11 @@ async fn interrupted_exchange_publication_replays_deterministically() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(status.success(), "crash child exited with {status}");
-    assert!(data.path().join(MARKER).is_file());
+    assert_eq!(
+        held_record(data.path()),
+        WalRecordKind::SpaceEncode,
+        "the record synced and never applied is the reply's ENCODE"
+    );
 
     let mut replayed = None;
     for _ in 0..2 {
@@ -94,4 +114,25 @@ async fn interrupted_exchange_publication_replays_deterministically() {
         drop(client);
         server.stop().await;
     }
+}
+
+/// The kind of the WAL record the crash child synced and never applied: the
+/// record at the LSN its marker names, which is the last record of the log.
+fn held_record(data: &std::path::Path) -> WalRecordKind {
+    let held: u64 = std::fs::read_to_string(data.join(MARKER))
+        .expect("read post-sync marker")
+        .parse()
+        .expect("synced WAL position");
+    let shard = data.join("0");
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    let last = WalReader::open(shard.join("wal"), shard_uuid)
+        .expect("open WAL")
+        .map(|record| record.expect("decode WAL record"))
+        .last()
+        .expect("the crash child synced a record");
+    assert_eq!(last.lsn.raw(), held, "no record follows the held one");
+    last.kind
 }
