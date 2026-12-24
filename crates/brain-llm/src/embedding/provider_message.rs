@@ -1,4 +1,4 @@
-//! Redacts echoed credentials and embedding inputs from provider diagnostics.
+//! Redacts echoed credentials and request inputs from provider diagnostics.
 //! The resulting message is bounded by `MESSAGE_CAP`.
 
 /// A provider diagnostic is relayed to the caller in an error message, so it
@@ -17,7 +17,7 @@ const REDACTED: &str = "[redacted]";
 /// that final text. Only redaction expansion is capped afterward.
 pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
     if body.is_empty() {
-        return "provider refused the embedding request".into();
+        return "provider returned an empty error body".into();
     }
     let json = serde_json::from_slice::<serde_json::Value>(body);
     let fallback;
@@ -26,6 +26,7 @@ pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
             let message = value["error"]["message"]
                 .as_str()
                 .or_else(|| value["message"].as_str())
+                .or_else(|| value["error"].as_str())
                 .unwrap_or("provider returned a JSON error without a message");
             (message, false)
         }
@@ -93,6 +94,23 @@ pub fn provider_message(body: &[u8], api_key: &str, inputs: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relays_and_redacts_a_string_error_field() {
+        let body = br#"{"error":"bad input: tenant\ntext"}"#;
+        assert_eq!(
+            provider_message(body, "", &["tenant\ntext"]),
+            "bad input: [redacted]"
+        );
+    }
+
+    #[test]
+    fn an_empty_body_gets_a_provider_neutral_diagnostic() {
+        assert_eq!(
+            provider_message(b"", "", &[]),
+            "provider returned an empty error body"
+        );
+    }
 
     #[test]
     fn keeps_the_providers_diagnostic() {

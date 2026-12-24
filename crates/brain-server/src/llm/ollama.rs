@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use brain_llm::embedding::provider_message;
 use brain_llm::providers::negotiation::{
     error_body, JSON_STRING_ESCAPE_MAX_EXPANSION, MAX_ERROR_BODY_BYTES,
 };
@@ -97,24 +98,31 @@ impl Summarizer for OllamaSummarizer {
                 // same rationale.
                 return Ok(String::new());
             }
-            let prompt = combined_prompt(memories);
-            let req = OllamaRequest {
-                url,
-                body: OllamaBody {
-                    model,
-                    prompt,
-                    stream: false,
-                    options: OllamaOptions { temperature },
-                },
-            };
+            let req = OllamaRequest::new(url, model, temperature, memories);
             bridge.request(BridgePayload::Ollama(req)).await
         })
     }
 }
 
 pub struct OllamaRequest {
-    pub url: String,
-    pub body: OllamaBody,
+    url: String,
+    body: OllamaBody,
+    memories: Vec<String>,
+}
+
+impl OllamaRequest {
+    fn new(url: String, model: String, temperature: f32, memories: &[&str]) -> Self {
+        Self {
+            url,
+            body: OllamaBody {
+                model,
+                prompt: combined_prompt(memories),
+                stream: false,
+                options: OllamaOptions { temperature },
+            },
+            memories: memories.iter().map(|text| text.trim().to_owned()).collect(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -137,7 +145,11 @@ pub async fn execute(
     req: OllamaRequest,
     timeout: std::time::Duration,
 ) -> Result<String, SummarizerError> {
-    let OllamaRequest { url, body } = req;
+    let OllamaRequest {
+        url,
+        body,
+        memories,
+    } = req;
     let cap = response_body_cap(&body);
     let endpoint = brain_llm::egress::global()
         .parse_url(&url)
@@ -161,11 +173,14 @@ pub async fn execute(
     };
     let status = resp.status();
     if !status.is_success() {
-        let body = error_body(resp, MAX_ERROR_BODY_BYTES, |_| {}).await;
-        let truncated: String = body.chars().take(256).collect();
+        let error = error_body(resp, MAX_ERROR_BODY_BYTES, |_| {}).await;
+        let mut inputs = Vec::with_capacity(memories.len() + 1);
+        inputs.push(body.prompt.as_str());
+        inputs.extend(memories.iter().map(String::as_str));
+        let message = provider_message(error.as_bytes(), "", &inputs);
         warn!(url, status = status.as_u16(), "ollama non-success response",);
         return Err(SummarizerError::Failed(format!(
-            "ollama {status}: {truncated}"
+            "ollama {status}: {message}"
         )));
     }
     success_body(resp, cap)
@@ -209,27 +224,26 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    /// The body `execute_against` sends when it is given no memories.
     fn test_body() -> OllamaBody {
-        OllamaBody {
-            model: "test".into(),
-            prompt: "summarize".into(),
-            stream: false,
-            options: OllamaOptions { temperature: 0.0 },
-        }
+        OllamaRequest::new(String::new(), "test".into(), 0.0, &[]).body
     }
 
     async fn execute_against(
         status: &str,
         total: usize,
         prefix: &[u8],
+        memories: &[&str],
     ) -> Result<String, SummarizerError> {
         brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let request = OllamaRequest {
-            url: format!("http://{}/api/generate", listener.local_addr().unwrap()),
-            body: test_body(),
-        };
+        let request = OllamaRequest::new(
+            format!("http://{}/api/generate", listener.local_addr().unwrap()),
+            "test".into(),
+            0.0,
+            memories,
+        );
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -301,7 +315,7 @@ mod tests {
         let cap = response_body_cap(&test_body());
         let prefix = vec![b' '; cap + 1];
         for total in [prefix.len() + 1, prefix.len() * 2] {
-            let result = execute_against("200 OK", total, &prefix).await;
+            let result = execute_against("200 OK", total, &prefix, &[]).await;
             assert!(matches!(
                 result,
                 Err(SummarizerError::Failed(message))
@@ -322,7 +336,7 @@ mod tests {
             r#"{{"model":"test","created_at":"2023-08-04T19:22:45.499127Z","response":"{summary}","done":true,"context":[{context}],"total_duration":1,"eval_count":1}}"#
         );
         assert!(body.len() <= response_body_cap(&test_body()));
-        let result = execute_against("200 OK", body.len(), body.as_bytes()).await;
+        let result = execute_against("200 OK", body.len(), body.as_bytes(), &[]).await;
         assert_eq!(result.unwrap(), "\u{1}".repeat(MAX_TEXT_BYTES));
     }
 
@@ -330,19 +344,76 @@ mod tests {
     async fn an_oversized_ollama_error_body_is_refused_unread() {
         let prefix = vec![b'x'; MAX_ERROR_BODY_BYTES + 1];
         for total in [prefix.len() + 1, prefix.len() * 2] {
-            let result = execute_against("500 Internal Server Error", total, &prefix).await;
+            let result = execute_against("500 Internal Server Error", total, &prefix, &[]).await;
             assert!(matches!(
                 result,
                 Err(SummarizerError::Failed(message))
-                    if message == "ollama 500 Internal Server Error: "
+                    if message == "ollama 500 Internal Server Error: provider returned an empty error body"
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ollama_error_never_relays_the_prompt() {
+        let third_memory = "tenant third secret";
+        let padded_memory = format!("  {third_memory}\n");
+        let memories = [
+            "tenant first\nsecret",
+            "tenant second secret",
+            padded_memory.as_str(),
+        ];
+        let prompt = combined_prompt(&memories);
+        for (body, expected) in [
+            (
+                format!("bad input: {}", memories[0]),
+                "bad input: [redacted]",
+            ),
+            (
+                serde_json::json!({"error": format!("bad input: {}", memories[0])}).to_string(),
+                "bad input: [redacted]",
+            ),
+            (
+                format!("bad input: {}", memories[1]),
+                "bad input: [redacted]",
+            ),
+            (
+                format!("bad input: {third_memory}"),
+                "bad input: [redacted]",
+            ),
+            (
+                serde_json::json!({"error": format!("bad input: {third_memory}")}).to_string(),
+                "bad input: [redacted]",
+            ),
+            (
+                serde_json::json!({"error": format!("bad input: {prompt}")}).to_string(),
+                "bad input: [redacted]",
+            ),
+            (
+                r#"{"error":"model not found"}"#.to_owned(),
+                "model not found",
+            ),
+        ] {
+            let result = execute_against(
+                "500 Internal Server Error",
+                body.len(),
+                body.as_bytes(),
+                &memories,
+            )
+            .await;
+            let Err(SummarizerError::Failed(message)) = result else {
+                panic!("expected an Ollama provider failure, got {result:?}");
+            };
+            assert_eq!(
+                message,
+                format!("ollama 500 Internal Server Error: {expected}")
+            );
         }
     }
 
     #[tokio::test]
     async fn an_ollama_answer_within_the_cap_returns_its_response() {
         let body = br#"{"response":"summary"}"#;
-        let result = execute_against("200 OK", body.len(), body).await;
+        let result = execute_against("200 OK", body.len(), body, &[]).await;
         assert_eq!(result.unwrap(), "summary");
     }
 }

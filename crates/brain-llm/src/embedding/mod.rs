@@ -61,6 +61,7 @@ pub use probe::{
     probe_endpoint, probe_statement_prefix, KeyCheck, ProbedCapabilities, StatementPrefixAgreement,
     StatementPrefixProbeError,
 };
+pub use provider_message::provider_message;
 pub use request_limits::{EmbedRequestLimits, RequestLimitOverride};
 pub use tenant::TenantEmbedders;
 pub use transport::{EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, ReqwestTransport};
