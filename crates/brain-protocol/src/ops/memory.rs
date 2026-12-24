@@ -939,7 +939,11 @@ pub struct MemoryListRequest {
     pub pipeline: Option<MemoryListPipelineWire>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub speaker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        with = "crate::cbor::opt_byte_array16",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub entity: Option<WireUuid>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<WireSessionId>,
@@ -2891,10 +2895,13 @@ pub struct RecallTraceHop {
 pub struct RecallTraceHopPath {
     pub seed: WireMemoryId,
     /// The seed's statement binding the entity; absent when the seed binds it by mention only.
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub r1: Option<WireUuid>,
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity: WireUuid,
     /// The target's statement binding the entity; absent when the target is
     /// reached through a mention or a witnessed spelling.
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub r2: Option<WireUuid>,
     pub target: WireMemoryId,
     /// The seed's fused score times the cue's similarity to the target's evidence.
@@ -3050,6 +3057,7 @@ fn recall_graph_default() -> bool {
 /// What one space's semantic read did during RECALL.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceSpaceRead {
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space: [u8; 16],
     /// Published frame counts when the space read began; absent if unavailable.
     pub tip: Option<RecallTraceSpaceTip>,

@@ -243,7 +243,7 @@
     "name": "resp_recall_trace_space_reads",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 4424
+    "payload_len": 4392
   },
   {
     "name": "resp_forget",

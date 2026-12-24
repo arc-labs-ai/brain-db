@@ -336,12 +336,14 @@ pub struct EntityGetResponse {
     ///
     /// For `A → B → C`, `ENTITY_GET(A)` returns `entity = C` and
     /// `resolved_from = [A, B]` — the two merges that were followed.
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub resolved_from: Vec<WireUuid>,
     /// Live entities of the caller's `(namespace, space)` that a merge
     /// proposal pairs with `entity`, on either side: at most
     /// `MAX_DUPLICATE_CANDIDATES`, distinct, never `entity` itself. A
     /// non-empty list invites `ENTITY_MERGE`; a merge or tombstone of either
     /// side removes the pair. Empty when no proposal names the entity.
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub duplicate_candidates: Vec<WireUuid>,
 }
 

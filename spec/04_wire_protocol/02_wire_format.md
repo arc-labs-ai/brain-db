@@ -452,7 +452,9 @@ string, when another page exists.
 
 **Identifiers.** UUID fields in these layouts (`space_id`,
 `source_request_id`, `txn_id`, entity IDs and canonical event IDs) and
-model fingerprints use 16-byte CBOR byte strings. `schema_generation_id`
+model fingerprints use 16-byte CBOR byte strings. Every 16-byte id in a
+request or response, trace sections included, is a byte string of exactly
+16 bytes; a reader refuses an array of integers. `schema_generation_id`
 is a 32-byte CBOR byte string. Array length and text representations are
 distinct from CBOR byte-string width. The scoped assertion ID is
 `{memory_id, generation, ordinal}`. Here `memory_id` is a packed `u128`,
