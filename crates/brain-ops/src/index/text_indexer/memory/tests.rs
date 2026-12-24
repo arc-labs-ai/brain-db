@@ -501,6 +501,144 @@ fn commit_by_count_flushes_at_n() {
     })
 }
 
+fn stamped_batch(
+    identity: brain_index::LexicalGenerationIdentity,
+    previous: u64,
+    through: u64,
+    deltas: Vec<super::MemoryLexicalDelta>,
+) -> MemoryTextOp {
+    MemoryTextOp::ApplyBatch(
+        super::MemoryLexicalBatch::new(home(), identity, previous, through, deltas)
+            .expect("valid coverage interval"),
+    )
+}
+
+fn first_document_batch(handle: &brain_index::IndexHandle) -> MemoryTextOp {
+    let document = super::MemoryDocument {
+        id: MemoryId::pack(NS.raw(), 1, 0),
+        text: "coverage proof".into(),
+        speaker: None,
+        described: Vec::new(),
+        derived: Vec::new(),
+        space: home_space(),
+        kind: MemoryKind::Episodic,
+        ingested_at: 0,
+        session: brain_core::SessionId(0),
+        record_time_ns: None,
+        entities: Vec::new(),
+    };
+    stamped_batch(
+        handle.identity(),
+        0,
+        1,
+        vec![super::MemoryLexicalDelta::upsert(1, document)],
+    )
+}
+
+fn committed_coverage(handle: &brain_index::IndexHandle) -> super::LexicalCoverage {
+    super::LexicalCoverage::load(&handle.index, handle.identity(), handle.scope)
+        .expect("load memory-text coverage")
+}
+
+async fn wait_for_coverage(handle: &brain_index::IndexHandle, through: u64) {
+    let expected = super::LexicalCoverage::Complete(through);
+    let reached = wait_for_count(
+        || usize::from(committed_coverage(handle) == expected),
+        1,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        reached,
+        1,
+        "expected {expected:?}, got {:?}",
+        committed_coverage(handle)
+    );
+}
+
+#[test]
+fn empty_batch_flush_commits_the_advanced_coverage() {
+    run_in_glommio(|| async {
+        let (_dir, indexes, handle) = fresh_shard();
+        let (dispatcher, task) =
+            spawn_drain(indexes, CommitPolicy::new(1, Duration::from_secs(60)));
+        dispatcher
+            .dispatch(first_document_batch(&handle))
+            .await
+            .expect("dispatch document");
+        wait_for_coverage(&handle, 1).await;
+        dispatcher
+            .dispatch(stamped_batch(handle.identity(), 1, 3, Vec::new()))
+            .await
+            .expect("dispatch empty proof");
+        wait_for_coverage(&handle, 3).await;
+
+        drop(dispatcher);
+        task.await;
+    });
+}
+
+#[test]
+fn empty_batch_trailing_at_the_final_flush_is_committed() {
+    run_in_glommio(|| async {
+        let (_dir, indexes, handle) = fresh_shard();
+        let (dispatcher, task) =
+            spawn_drain(indexes, CommitPolicy::new(2, Duration::from_secs(60)));
+        for _ in 0..2 {
+            dispatcher
+                .dispatch(first_document_batch(&handle))
+                .await
+                .expect("dispatch document");
+        }
+        wait_for_coverage(&handle, 1).await;
+
+        dispatcher
+            .dispatch(stamped_batch(handle.identity(), 1, 2, Vec::new()))
+            .await
+            .expect("dispatch trailing proof");
+        drop(dispatcher);
+        task.await;
+        assert_eq!(
+            committed_coverage(&handle),
+            super::LexicalCoverage::Complete(2)
+        );
+    });
+}
+
+#[test]
+fn empty_batch_for_a_space_without_an_index_creates_no_index() {
+    use brain_index::{LexicalDirs, LexicalScope};
+
+    run_in_glommio(|| async {
+        let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
+        let identity = dirs
+            .generation(home())
+            .expect("read generation")
+            .expect("active generation");
+        let path = dirs
+            .dir(home(), LexicalScope::MemoryText)
+            .expect("memory-text path");
+        let indexes = lexical_indexes(dirs);
+        let (dispatcher, task) = spawn_drain(
+            indexes.clone(),
+            CommitPolicy::new(2, Duration::from_secs(60)),
+        );
+
+        dispatcher
+            .dispatch(stamped_batch(identity, 0, 2, Vec::new()))
+            .await
+            .expect("dispatch empty proof");
+        drop(dispatcher);
+        task.await;
+
+        assert!(!path.try_exists().expect("check memory-text path"));
+        assert!(indexes
+            .get_existing(home())
+            .expect("read existing index")
+            .is_none());
+    });
+}
+
 #[test]
 fn commit_payload_survives_reopen() {
     run_in_glommio(|| async {
