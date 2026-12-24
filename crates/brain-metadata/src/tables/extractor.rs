@@ -29,10 +29,10 @@ pub const EXTRACTORS_TABLE: TableDefinition<'static, u32, ExtractorDefinition> =
 /// The mark is a singleton because [`EXTRACTORS_TABLE`] is keyed on the bare
 /// id: one id space is shared by every namespace and space in the store.
 ///
-/// If the store has no mark, the allocator seeds it from the higher of
-/// the highest live extractor id and the highest id still credited by
-/// [`EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE`](crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE). Numbering continues above every
-/// id to which an extraction is attributed.
+/// The row is written with the store's first extractor id. A store with no
+/// row has issued none; one with no row but extractor rows, or audit rows in
+/// [`EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE`](crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE),
+/// lost it, and the allocator refuses it.
 pub const EXTRACTOR_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
     TableDefinition::new("extractor_id_high_water");
 

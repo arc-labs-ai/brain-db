@@ -54,6 +54,13 @@ pub enum NamespaceOpError {
     /// largest namespace id, so no id is ever reissued or wrapped.
     #[error("namespace id space exhausted")]
     IdSpaceExhausted,
+
+    /// Refuses allocating or recording a namespace id in a store that binds
+    /// a user namespace but holds no id mark: the mark is written with the
+    /// first binding, so its absence there means it was lost, and allocating
+    /// could reissue a bound id.
+    #[error("the namespace id mark is missing from a store that binds namespaces")]
+    IdMarkLost,
 }
 
 /// Reads the complete persisted namespace definition for `id`.
@@ -208,7 +215,7 @@ pub fn namespace_record(
     let stored = cursor.get(&())?.map(|value| value.value());
     let mark = match stored {
         Some(mark) => mark,
-        None => namespace_registry_max(wtxn)?,
+        None => unmarked_namespace_floor(wtxn, Some(id))?,
     };
     let high_water = mark.max(id.raw());
     if stored != Some(high_water) {
@@ -218,15 +225,28 @@ pub fn namespace_record(
 }
 
 fn namespace_next_id(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
-    next_u32(wtxn, NAMESPACE_ID_CURSOR_TABLE, namespace_registry_max)?
-        .ok_or(NamespaceOpError::IdSpaceExhausted)
+    next_u32(wtxn, NAMESPACE_ID_CURSOR_TABLE, |wtxn| {
+        unmarked_namespace_floor(wtxn, None)
+    })?
+    .ok_or(NamespaceOpError::IdSpaceExhausted)
 }
 
-fn namespace_registry_max(wtxn: &WriteTransaction) -> Result<u32, NamespaceOpError> {
-    Ok(wtxn
-        .open_table(NAMESPACES_TABLE)?
-        .last()?
-        .map_or(0, |(key, _)| key.value()))
+/// The mark of a store with no namespace id mark: such a store binds no user
+/// namespace, so numbering starts at the bottom. `recording` is a binding
+/// this transaction just wrote, which is the store's first. Any other user
+/// binding means the mark was lost, which is refused.
+fn unmarked_namespace_floor(
+    wtxn: &WriteTransaction,
+    recording: Option<NamespaceId>,
+) -> Result<u32, NamespaceOpError> {
+    let bindings = wtxn.open_table(NAMESPACES_TABLE)?;
+    for entry in bindings.iter()? {
+        let id = NamespaceId::from(entry?.0.value());
+        if !id.is_system() && Some(id) != recording {
+            return Err(NamespaceOpError::IdMarkLost);
+        }
+    }
+    Ok(0)
 }
 
 fn write_namespace_row(

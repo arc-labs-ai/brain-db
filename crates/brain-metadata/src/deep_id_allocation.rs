@@ -46,7 +46,7 @@ use brain_storage::wal::payload::ReclaimPayload;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::entity::types::entity_type_intern;
-use crate::extractor::ops::{extractor_drop_declared, extractor_intern};
+use crate::extractor::ops::{extractor_drop_declared, extractor_intern, ExtractorOpError};
 use crate::namespace::{
     namespace_intern_or_get, namespace_lookup_by_name, namespace_name, namespace_record,
     NamespaceOpError,
@@ -771,7 +771,7 @@ mod extractor {
     }
 
     #[test]
-    fn a_store_without_a_mark_skips_a_dropped_id_that_audit_rows_still_credit() {
+    fn a_store_that_lost_its_extractor_mark_refuses_to_allocate_rather_than_reissue() {
         let mut store = Store::new();
         let c = write(store.db(), |w| {
             declare(w, DeclScope::base("acme"), "alpha", b"a");
@@ -789,12 +789,20 @@ mod extractor {
 
         store.reopen();
 
-        let d = write(store.db(), |w| {
-            declare(w, DeclScope::base("acme"), "delta", b"d")
+        let refused = write(store.db(), |w| {
+            extractor_intern(
+                w,
+                DeclScope::base("acme"),
+                "delta",
+                ExtractorKind::Pattern,
+                1,
+                b"d".to_vec(),
+                T0,
+            )
         });
         assert!(
-            d > c,
-            "audit rows still credit extractor {c}; handing {d} to a new extractor recredits them"
+            matches!(refused, Err(ExtractorOpError::IdMarkLost)),
+            "audit rows still credit extractor {c}; with no mark no id is safe to issue: {refused:?}"
         );
     }
 }

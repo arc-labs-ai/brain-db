@@ -397,7 +397,7 @@ fn extractor_replay_disposition(
         InvalidIdentifier { .. } => Refusal("invalid_identifier"),
         AlreadyExists { .. } => Refusal("already_exists"),
         Storage(_) | Table(_) => Transient,
-        NotFound { .. } | NotSystemNamespace(_) => Corruption,
+        NotFound { .. } | NotSystemNamespace(_) | IdMarkLost => Corruption,
     }
 }
 

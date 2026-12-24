@@ -279,7 +279,8 @@ fn extractor_err(ctx: &str, error: ExtractorOpError) -> ApplyError {
         }
         ExtractorOpError::Storage(_)
         | ExtractorOpError::Table(_)
-        | ExtractorOpError::NotFound { .. } => ApplyError::Metadata(format!("{ctx}: {error}")),
+        | ExtractorOpError::NotFound { .. }
+        | ExtractorOpError::IdMarkLost => ApplyError::Metadata(format!("{ctx}: {error}")),
     }
 }
 
