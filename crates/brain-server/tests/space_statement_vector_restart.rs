@@ -98,11 +98,13 @@ async fn create_claim(client: &mut Client, claim: &Claim, memory: u128) -> State
     StatementId::from_bytes(created.statement_id)
 }
 
-fn pointers(
+async fn pointers(
+    server: &support_harness::Server,
     records: &Path,
     scratch: &Path,
     statements: &[StatementId],
 ) -> Vec<StatementVectorPointer> {
+    server.checkpoint().await;
     let db = open_copy(records, scratch).expect("open a copy of the generation records");
     let txn = db.read_txn().expect("read the generation records");
     assert_eq!(
@@ -233,7 +235,7 @@ async fn statement_vectors_survive_real_keystore_restart() {
     .await;
     let (memories, statements) = store_claims(&server, data.path(), scratch.path()).await;
     let (identity, records) = active_records(data.path(), SPACE, Some(scratch.path()));
-    let before = pointers(&records, scratch.path(), &statements);
+    let before = pointers(&server, &records, scratch.path(), &statements).await;
     assert!(
         writer.calls_matching(is_statement_input) > 0,
         "fixture must detect statement embed calls"
@@ -254,7 +256,7 @@ async fn statement_vectors_survive_real_keystore_restart() {
         active_records(data.path(), SPACE, Some(scratch.path()));
     assert_eq!(reopened_identity, identity);
     assert_eq!(
-        pointers(&reopened_records, scratch.path(), &statements),
+        pointers(&server, &reopened_records, scratch.path(), &statements).await,
         before,
         "replay preserves every statement vector pointer and token"
     );

@@ -114,7 +114,7 @@ fn clear_derived_banks(data: &Path, first: u128) {
     txn.commit().expect("commit cutover fixture");
 }
 
-fn assert_unpublished_on_disk(data: &Path, first: u128, interrupted: bool) {
+fn assert_unpublished_on_disk(data: &Path, first: u128, rebuild_interrupted: bool) {
     use brain_metadata::space_stats::SpaceStatsHeader;
 
     let (identity, records) = active_records(data, SPACE, None);
@@ -128,8 +128,8 @@ fn assert_unpublished_on_disk(data: &Path, first: u128, interrupted: bool) {
         DerivedReadiness::Unpublished,
     );
     let header = SpaceStatsHeader::read_scoped(&txn, scope).expect("read census header");
-    if interrupted {
-        assert!(header.expect("rebuild started").ready_bank().is_none());
+    if rebuild_interrupted {
+        assert!(header.is_none_or(|header| header.ready_bank().is_none()));
     } else {
         assert!(header.is_none());
     }

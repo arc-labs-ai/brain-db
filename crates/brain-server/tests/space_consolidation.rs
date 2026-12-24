@@ -42,7 +42,7 @@ use support_derived::{
 };
 use support_harness::{
     start_with_configured_provider, start_with_real_keystore_and_provider, KeywordDispatcher,
-    NamedDetections, ProviderKey,
+    NamedDetections, ProviderKey, Server,
 };
 
 const NAMESPACE: &str = "tenant_space_consolidation";
@@ -346,12 +346,17 @@ fn assert_summary_placement(
 
 /// Whether `space`'s consolidation hint is set and how many memories its
 /// queue holds, read from copies of the running server's files.
-fn consolidation_backlog(data_dir: &std::path::Path, scratch: &std::path::Path) -> (bool, usize) {
+async fn consolidation_backlog(
+    server: &Server,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> (bool, usize) {
     let control = control_store(data_dir, NAMESPACE, Some(scratch));
     let hinted = open_copy(&control, scratch).is_some_and(|control| {
         hint_pending(&control, TARGET, brain_metadata::SpaceWork::Consolidation)
     });
     let (_, records) = active_records(data_dir, TARGET, Some(scratch));
+    server.checkpoint().await;
     let queued = open_copy(&records, scratch).map_or(usize::MAX, |records| {
         let txn = records.read_txn().expect("read generation records");
         brain_metadata::consolidation_queue(&txn, 64)
@@ -486,6 +491,7 @@ async fn near_duplicates_consolidate_into_a_summary_said_at_its_latest_source_an
     // The summary inherits the latest said-at of its sources.
     assert_eq!(summary.created_at, Some((&created_at(LATEST)).into()));
     let (_, path) = active_records(data_dir.path(), TARGET, Some(scratch.path()));
+    server.checkpoint().await;
     let records = open_copy(&path, scratch.path()).expect("open copied generation");
     let txn = records.read_txn().unwrap();
     let table = txn
@@ -568,7 +574,7 @@ async fn near_duplicates_consolidate_into_a_summary_said_at_its_latest_source_an
 
     let started = Instant::now();
     loop {
-        let backlog = consolidation_backlog(data_dir.path(), scratch.path());
+        let backlog = consolidation_backlog(&server, data_dir.path(), scratch.path()).await;
         if backlog == (false, 0) {
             break;
         }
@@ -763,7 +769,7 @@ async fn a_summary_cut_off_at_its_budget_fails_visibly_then_gives_the_cluster_up
             .await
             .expect("the shard answers");
         let metrics = shard.space_consolidation_metrics().snapshot();
-        let backlog = consolidation_backlog(data_dir.path(), scratch.path());
+        let backlog = consolidation_backlog(&server, data_dir.path(), scratch.path()).await;
         if metrics.abandoned(ConsolidationFailure::Truncated) == 1 && backlog == (false, 0) {
             assert_eq!(
                 metrics.failures(ConsolidationFailure::Truncated),

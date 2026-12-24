@@ -240,7 +240,7 @@ impl Fixture {
         self.dispatcher.release();
     }
 
-    async fn wait_for_vectors(&self, expected: usize) {
+    async fn wait_for_vectors(&self, server: &Server, expected: usize) {
         wait_hint_cleared(
             self.data.path(),
             SPACE.namespace,
@@ -250,6 +250,7 @@ impl Fixture {
         )
         .await;
         let (_, records) = active_records(self.data.path(), SPACE, Some(self.copies.path()));
+        server.checkpoint().await;
         let db = open_copy(&records, self.copies.path()).expect("copy generation records");
         let txn = db.read_txn().expect("read copied generation records");
         assert_eq!(
@@ -489,7 +490,7 @@ async fn semantic_statement_recall_reuses_the_cue_embedding() {
     fixture
         .create_claims(&mut client, entity, evidence, [VALUE, "jasper"])
         .await;
-    fixture.wait_for_vectors(2).await;
+    fixture.wait_for_vectors(&server, 2).await;
 
     let embedded = fixture.dispatcher.embedded();
     let statement_text = embedded
@@ -566,7 +567,7 @@ async fn statement_vector_lane_survives_concurrent_statement_writes() {
     fixture
         .create_claims(&mut writer, entity, evidence, [VALUE, "baseline"])
         .await;
-    fixture.wait_for_vectors(2).await;
+    fixture.wait_for_vectors(&server, 2).await;
     assert!(cites(
         &wait_for_vector_lane(&mut reader, CUE, 2).await,
         evidence,
@@ -574,7 +575,7 @@ async fn statement_vector_lane_survives_concurrent_statement_writes() {
     ));
 
     let withdrawn = create(&mut writer, claim(entity, evidence, "jasper item 0")).await;
-    fixture.wait_for_vectors(3).await;
+    fixture.wait_for_vectors(&server, 3).await;
     assert!(cites(
         &wait_for_vector_lane(&mut reader, "gemstone", 2).await,
         evidence,
@@ -588,10 +589,10 @@ async fn statement_vector_lane_survives_concurrent_statement_writes() {
         for index in 1..4 {
             let value = format!("jasper item {index}");
             let statement = create(&mut writer, claim(entity, evidence, &value)).await;
-            fixture.wait_for_vectors(3).await;
+            fixture.wait_for_vectors(&server, 3).await;
             retract(&server, statement).await;
             retracted.send_replace(index + 1);
-            fixture.wait_for_vectors(2).await;
+            fixture.wait_for_vectors(&server, 2).await;
         }
     };
     let reads = async {
@@ -609,7 +610,7 @@ async fn statement_vector_lane_survives_concurrent_statement_writes() {
     tokio::time::timeout(POLL_DEADLINE, async { tokio::join!(writes, reads) })
         .await
         .expect("reads and writes both finish");
-    fixture.wait_for_vectors(2).await;
+    fixture.wait_for_vectors(&server, 2).await;
     assert!(cites(
         &wait_for_vector_lane(&mut reader, CUE, 2).await,
         evidence,
@@ -669,7 +670,7 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         warm_turns.wait_stored(seeded_before + end).await;
     }
     drop(writers);
-    fixture.wait_for_vectors(count).await;
+    fixture.wait_for_vectors(&server, count).await;
 
     let set = ResidentStatementVectors::cold();
     let width = StatementVectorWidth::new(width).expect("valid width");
@@ -743,7 +744,7 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
             (0..ALLOWANCE).map(|index| format!("relic item {index}")),
         )
         .await;
-    fixture.wait_for_vectors(ALLOWANCE as usize).await;
+    fixture.wait_for_vectors(&server, ALLOWANCE as usize).await;
     drop(client);
     server.stop().await;
 

@@ -38,7 +38,7 @@ use support_derived::{
     POLL_INTERVAL,
 };
 use support_extraction_provider::Provider;
-use support_harness::KeywordDispatcher;
+use support_harness::{KeywordDispatcher, Server};
 
 const NAMESPACE: &str = "tenant_space_hype";
 const SPACE: Space = Space::new(NAMESPACE, "hype");
@@ -309,8 +309,9 @@ async fn recall_by_question(
 }
 
 /// Stored answered-question rows of the space's active generation.
-fn stored_questions(data: &Path, space: Space, scratch: &Path) -> u64 {
+async fn stored_questions(server: &Server, data: &Path, space: Space, scratch: &Path) -> u64 {
     let (_, records) = active_records(data, space, Some(scratch));
+    server.checkpoint().await;
     let db = open_copy(&records, scratch).expect("open a copy of the generation records");
     table_rows(&db, HYPE_TABLE)
 }
@@ -341,8 +342,14 @@ async fn a_paraphrased_question_recalls_its_memory_within_its_own_space() {
     let archive = encode(&mut client, &mut events, OTHER, ARCHIVE).await;
     drop(events);
 
-    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 2);
-    assert_eq!(stored_questions(data.path(), OTHER, scratch.path()), 1);
+    assert_eq!(
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
+        2
+    );
+    assert_eq!(
+        stored_questions(&server, data.path(), OTHER, scratch.path()).await,
+        1
+    );
     assert!(
         writer.calls_matching(is_question) > 0,
         "questions were embedded"
@@ -399,7 +406,10 @@ async fn forgetting_a_memory_withdraws_its_answered_questions() {
     recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
 
     client.forget(SPACE, SUBJECT, notebook).await;
-    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 2);
+    assert_eq!(
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
+        2
+    );
     let frame = recall(&mut client, SPACE, "fiddle").await;
     assert!(
         frame.memories.iter().all(|hit| hit.memory_id != notebook),
@@ -407,7 +417,10 @@ async fn forgetting_a_memory_withdraws_its_answered_questions() {
         frame.memories
     );
     hard_forget(&mut client, SPACE, notebook).await;
-    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    assert_eq!(
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
+        1
+    );
     recall_by_question(&mut client, SPACE, "pedaling", journal).await;
 
     drop(client);
@@ -481,14 +494,20 @@ async fn answered_questions_survive_restart_without_re_embedding() {
     let mut events = Subscription::open(&server, SPACE).await;
     let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
     drop(events);
-    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    assert_eq!(
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
+        1
+    );
     drop(client);
     server.stop().await;
 
     let restarted = KeywordDispatcher::new(KEYWORDS, MODEL);
     let server = start(data.path(), &provider, restarted.clone()).await;
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
-    assert_eq!(stored_questions(data.path(), SPACE, scratch.path()), 1);
+    assert_eq!(
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
+        1
+    );
     recall_by_question(&mut client, SPACE, "fiddle", notebook).await;
     assert_eq!(
         restarted.calls_matching(is_question),
@@ -844,7 +863,7 @@ async fn judge_small_space(memories: &[&str]) {
         .filter(|(memory, _, _)| memories.contains(memory))
         .count() as u64;
     assert_eq!(
-        stored_questions(data.path(), SPACE, scratch.path()),
+        stored_questions(&server, data.path(), SPACE, scratch.path()).await,
         answered,
         "contrast questions are never stored as answered questions"
     );

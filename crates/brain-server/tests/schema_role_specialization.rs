@@ -376,14 +376,18 @@ fn entity_at(row: &AssertionInspectRow, slot: StructuralSlot) -> EntityId {
 /// The labelled `related_to` relations `row` projected from its entity
 /// subject are exactly `expected`, each naming its role and the predicate
 /// sense.
-fn assert_generic_edges(
+async fn assert_generic_edges(
     data_dir: &Path,
-    copy_dir: Option<&Path>,
+    live: Option<(&Server, &Path)>,
     space: Space,
     row: &AssertionInspectRow,
     expected: &[(GenericRelationSlot, EntityId)],
 ) {
+    let copy_dir = live.map(|(_, scratch)| scratch);
     let (identity, records) = active_records(data_dir, space, copy_dir);
+    if let Some((server, _)) = live {
+        server.checkpoint().await;
+    }
     let db = open_store(&records, copy_dir);
     let txn = db.read_txn().unwrap();
     let memory = row.assertion_id.key().memory_id();
@@ -498,11 +502,12 @@ async fn user_roles_specialise_structural_slots() {
     assert_pinned(old, initial);
     assert_generic_edges(
         dir.path(),
-        Some(copies.path()),
+        Some((&server, copies.path())),
         SPACE,
         open,
         &generic_endpoints(open),
-    );
+    )
+    .await;
 
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
     let sibling_memory = client.encode(SIBLING, SUBJECT, ORIGINAL).await.memory_id;
@@ -698,12 +703,13 @@ async fn user_roles_specialise_structural_slots() {
     };
     assert_eq!(sibling.fallback, AssertionFallbackView::Open);
     server.stop().await;
-    assert_generic_edges(dir.path(), None, SPACE, open, &[]);
+    assert_generic_edges(dir.path(), None, SPACE, open, &[]).await;
     assert_generic_edges(
         dir.path(),
         None,
         SIBLING,
         sibling,
         &generic_endpoints(sibling),
-    );
+    )
+    .await;
 }

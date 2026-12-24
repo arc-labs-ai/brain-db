@@ -294,8 +294,9 @@ fn identities(
     rows
 }
 
-fn statement_vectors(data: &Path, space: Space, scratch: &Path) -> u64 {
+async fn statement_vectors(server: &Server, data: &Path, space: Space, scratch: &Path) -> u64 {
     let (_, records) = active_records(data, space, Some(scratch));
+    server.checkpoint().await;
     let db = open_copy(&records, scratch).expect("copy generation records");
     let txn = db.read_txn().expect("read copied generation records");
     statement_vector_count(&txn).expect("count durable statement vectors")
@@ -330,8 +331,14 @@ fn occurrence_ordinals(
 
 /// Each open predicate qname `space`'s records file binds, with the space
 /// it is bound in.
-fn open_predicate_bindings(data: &Path, space: Space, scratch: &Path) -> Vec<([u8; 16], String)> {
+async fn open_predicate_bindings(
+    server: &Server,
+    data: &Path,
+    space: Space,
+    scratch: &Path,
+) -> Vec<([u8; 16], String)> {
     let (_, records) = active_records(data, space, Some(scratch));
+    server.checkpoint().await;
     let db = open_copy(&records, scratch).expect("copy generation records");
     let txn = db.read_txn().expect("read copied generation records");
     let table = txn
@@ -440,7 +447,10 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
         scratch.path(),
     )
     .await;
-    assert_eq!(statement_vectors(data.path(), PEOPLE, scratch.path()), 2);
+    assert_eq!(
+        statement_vectors(&server, data.path(), PEOPLE, scratch.path()).await,
+        2
+    );
     let lexical = recall_through_statements(&mut client, "violin", memories[1], 1).await;
     assert!(
         statement_lanes(&lexical)[0] >= 1,
@@ -471,7 +481,10 @@ async fn space_without_a_schema_projects_open_facts_into_statements_vectors_and_
         relations_from(&mut client, PEOPLE, johnson).await,
         edges_before
     );
-    assert_eq!(statement_vectors(data.path(), PEOPLE, scratch.path()), 2);
+    assert_eq!(
+        statement_vectors(&server, data.path(), PEOPLE, scratch.path()).await,
+        2
+    );
     recall_through_statements(&mut client, "citation", between, 2).await;
     assert_eq!(
         restarted.calls_matching(|text| text.contains(BASE_FORM)),
@@ -518,7 +531,7 @@ async fn each_space_coins_its_own_open_predicate() {
 
     // The same sense is bound in each space's own registry and only there.
     for space in [PEOPLE, SIBLING] {
-        let bindings = open_predicate_bindings(data.path(), space, scratch.path());
+        let bindings = open_predicate_bindings(&server, data.path(), space, scratch.path()).await;
         assert_eq!(bindings.len(), 1, "{space:?}: {bindings:?}");
         assert_eq!(bindings[0].0, space.id(), "{space:?}: {bindings:?}");
         assert_eq!(bindings[0].1, people[0].predicate);

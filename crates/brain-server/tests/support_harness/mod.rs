@@ -301,6 +301,17 @@ impl Server {
 }
 
 impl Server {
+    /// Make every commit acknowledged or applied before this call durable in
+    /// the store files before returning.
+    pub async fn checkpoint(&self) {
+        for shard in &self.handles {
+            shard
+                .take_snapshot()
+                .await
+                .unwrap_or_else(|error| panic!("checkpoint shard {}: {error}", shard.shard_id()));
+        }
+    }
+
     pub async fn stop(mut self) {
         self.trigger.signal();
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.listener_handle).await;

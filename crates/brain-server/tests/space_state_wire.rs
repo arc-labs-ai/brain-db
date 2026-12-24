@@ -14,7 +14,7 @@ mod support_derived;
 mod support_harness;
 
 use support_derived::{Client, Space, POLL_INTERVAL};
-use support_harness::start_with_real_keystore_drain_disabled;
+use support_harness::{start_with_real_keystore_drain_disabled, Server};
 
 const NAMESPACE: &str = "tenant_space_state";
 const SPACE: Space = Space::new(NAMESPACE, "state");
@@ -298,12 +298,15 @@ async fn space_state_wire_matches_mixed_write_recount() {
         if value.memories == exact(2) && value.entities == exact(2) && value.relations == exact(1)
             && value.sessions == exact(sessions + 1)));
     assert_recount(
+        Some(&server),
         &records,
         &populated,
         retained_memory,
         relation.relation_id,
         1,
-    );
+    )
+    .await;
+    server.checkpoint().await;
     let snapshot = open_copy(&records, scratch.path()).expect("open linked generation");
     assert_eq!(
         edges_from(&snapshot, source, brain_core::EdgeKind::Supports),
@@ -323,12 +326,14 @@ async fn space_state_wire_matches_mixed_write_recount() {
         panic!("{response:?}")
     };
     assert_recount(
+        Some(&server),
         &records,
         &exact_state(&mut client).await,
         retained_memory,
         relation.relation_id,
         1,
-    );
+    )
+    .await;
 
     let response = client
         .call(RequestBody::StatementTombstone(StatementTombstoneRequest {
@@ -355,15 +360,18 @@ async fn space_state_wire_matches_mixed_write_recount() {
         if value.memories == exact(1) && value.sessions == before_session.sessions));
     server.stop().await;
     assert_recount(
+        None,
         &records,
         &final_state,
         retained_memory,
         relation.relation_id,
         0,
-    );
+    )
+    .await;
 }
 
-fn assert_recount(
+async fn assert_recount(
+    server: Option<&Server>,
     path: &std::path::Path,
     state: &SpaceStateResponse,
     retained_memory: MemoryId,
@@ -379,6 +387,9 @@ fn assert_recount(
     use redb::{ReadableTable, Value};
 
     let scratch = tempfile::tempdir().unwrap();
+    if let Some(server) = server {
+        server.checkpoint().await;
+    }
     let db = support_derived::open_copy(path, scratch.path()).expect("open generation snapshot");
     let read = db.read_txn().unwrap();
     let (mut memories, mut entities, mut relations, mut sessions, mut forgotten) = (0, 0, 0, 0, 0);

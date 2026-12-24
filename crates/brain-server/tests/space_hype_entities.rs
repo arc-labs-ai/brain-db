@@ -36,7 +36,7 @@ use support_derived::{
     POLL_INTERVAL,
 };
 use support_extraction_provider::Provider;
-use support_harness::KeywordDispatcher;
+use support_harness::{KeywordDispatcher, Server};
 
 const NAMESPACE: &str = "tenant_space_hype_entities";
 const SPACE: Space = Space::new(NAMESPACE, "hype_entities");
@@ -275,8 +275,9 @@ async fn recall_by_entity(
 }
 
 /// Rows of the generation table `table` of the space's active generation.
-fn stored(data: &Path, space: Space, scratch: &Path, table: &str) -> u64 {
+async fn stored(server: &Server, data: &Path, space: Space, scratch: &Path, table: &str) -> u64 {
     let (_, records) = active_records(data, space, Some(scratch));
+    server.checkpoint().await;
     let db = open_copy(&records, scratch).expect("open a copy of the generation records");
     table_rows(&db, table)
 }
@@ -308,8 +309,14 @@ async fn a_cue_naming_an_entity_reaches_the_memory_whose_question_asks_about_it(
     let (founding, trophy, boathouse) = (memories[0], memories[1], memories[2]);
     // Orchid in the trophy's question (named by an earlier memory) and Juniper
     // in the boathouse's question (named by its own memory).
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), POSTINGS), 2);
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), ASKS_ABOUT), 2);
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), POSTINGS).await,
+        2
+    );
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), ASKS_ABOUT).await,
+        2
+    );
 
     let orchid = recall_by_entity(&mut client, SPACE, "Orchid", trophy).await;
     assert!(
@@ -337,8 +344,14 @@ async fn hard_forget_removes_a_memorys_question_postings_and_edges_at_once() {
     recall_by_entity(&mut client, SPACE, "Orchid", trophy).await;
 
     hard_forget(&mut client, SPACE, trophy).await;
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), POSTINGS), 1);
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), ASKS_ABOUT), 1);
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), POSTINGS).await,
+        1
+    );
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), ASKS_ABOUT).await,
+        1
+    );
     let frame = recall(&mut client, SPACE, "Orchid").await;
     assert!(
         frame.memories.iter().all(|hit| hit.memory_id != trophy)
@@ -363,14 +376,23 @@ async fn question_entity_links_survive_restart() {
     create_space(&mut client, SPACE).await;
     let memories = encode_all(&server, &mut client, SPACE, &[FOUNDING, TROPHY]).await;
     let trophy = memories[1];
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), POSTINGS), 1);
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), POSTINGS).await,
+        1
+    );
     drop(client);
     server.stop().await;
 
     let server = start(data.path(), &provider).await;
     let mut client = connect(&server).await;
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), POSTINGS), 1);
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), ASKS_ABOUT), 1);
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), POSTINGS).await,
+        1
+    );
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), ASKS_ABOUT).await,
+        1
+    );
     recall_by_entity(&mut client, SPACE, "Orchid", trophy).await;
     drop(client);
     server.stop().await;
@@ -390,8 +412,14 @@ async fn question_entity_links_stay_within_their_space() {
     let ours = encode_all(&server, &mut client, SPACE, &[FOUNDING, TROPHY]).await;
     // The other space never learns Orchid, so its trophy question links nothing.
     let theirs = encode_all(&server, &mut client, OTHER, &[TROPHY, BOATHOUSE]).await;
-    assert_eq!(stored(data.path(), SPACE, scratch.path(), POSTINGS), 1);
-    assert_eq!(stored(data.path(), OTHER, scratch.path(), POSTINGS), 1);
+    assert_eq!(
+        stored(&server, data.path(), SPACE, scratch.path(), POSTINGS).await,
+        1
+    );
+    assert_eq!(
+        stored(&server, data.path(), OTHER, scratch.path(), POSTINGS).await,
+        1
+    );
 
     let frame = recall_by_entity(&mut client, SPACE, "Orchid", ours[1]).await;
     assert!(frame

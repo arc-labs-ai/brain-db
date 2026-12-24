@@ -404,6 +404,7 @@ async fn derived_writes_sharing_one_background_seat_lose_no_work() {
     let records = active_records(data_dir.path(), TARGET, Some(scratch.path())).1;
     let started = Instant::now();
     loop {
+        server.checkpoint().await;
         let drained = open_copy(&records, scratch.path()).is_some_and(|copy| {
             link_queue_len(&copy) == 0
                 && embed_queue_len(&copy) == 0
