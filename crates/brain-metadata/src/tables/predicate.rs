@@ -34,10 +34,9 @@ pub const PREDICATES_TABLE: TableDefinition<'static, u32, PredicateDefinition> =
 /// The mark is a singleton because [`PREDICATES_TABLE`] is keyed on the bare
 /// id: one id space is shared by every namespace and space in the store.
 ///
-/// A store written before the mark existed has no row. The allocator then
-/// seeds the mark from the highest id still witnessed anywhere in the store,
-/// including statements, contradiction records, and leftover embeddings that
-/// may carry a retired predicate id after its registry row is gone.
+/// The row is written with the first id a store issues. A store with no row
+/// has issued none; the allocator refuses one with no row that still holds a
+/// registry row, embedding, statement or contradiction record naming an id.
 pub const PREDICATE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
     TableDefinition::new("predicate_id_high_water");
 

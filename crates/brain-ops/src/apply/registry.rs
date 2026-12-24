@@ -41,6 +41,7 @@ fn space_purge_err(e: SpacePurgeError) -> ApplyError {
         | SpacePurgeError::Aids(_)
         | SpacePurgeError::Namespace(_)
         | SpacePurgeError::MergeProposal(_)
+        | SpacePurgeError::EntityTypeIdMarkLost
         | SpacePurgeError::SourceDerivation(_) => metadata_fault("space_delete", e),
     }
 }

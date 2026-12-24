@@ -4,13 +4,13 @@
 //! Every allocator here is a persisted high-water mark, advanced inside the
 //! caller's write transaction:
 //!
-//! | id space | mark | seed when the mark row is absent |
+//! | id space | mark | when the mark row is absent |
 //! |---|---|---|
-//! | predicate | `predicate_id_high_water` (u32) | registry, embeddings, statements, contradiction audits |
-//! | relation type | `relation_type_id_high_water` (u32) | registry, embeddings, typed edges, relation sidecars |
-//! | extractor | `extractor_id_high_water` (u32) | registry only |
-//! | entity type | `entity_type_id_cursor` (u32) | registry only |
-//! | namespace | `namespace_id_cursor` (u32) | registry only |
+//! | predicate | `predicate_id_high_water` (u32) | refused if a registry row, embedding, statement or contradiction audit names an id |
+//! | relation type | `relation_type_id_high_water` (u32) | refused if a registry row, embedding, typed edge or relation sidecar names an id |
+//! | extractor | `extractor_id_high_water` (u32) | refused if an extractor or extraction-audit row exists |
+//! | entity type | `entity_type_id_cursor` (u32) | refused if the registry holds an entity type |
+//! | namespace | `namespace_id_cursor` (u32) | refused if a non-system namespace binding exists |
 //! | custom statement kind | `kind_byte_cursor` (u8) | highest registered byte, never below 5 |
 //! | arena slot | `arena_slot_cursor` (u64) + first-run witness | refused when the witness says a cursor existed |
 //! | MemoryId version | `slot_versions` (u32 per slot, namespace store) | absent row is version 1 |
@@ -26,7 +26,7 @@
 //!   transaction that is rolled back;
 //! - the ceiling: the last id is handed out and the next refuses rather than
 //!   wraps;
-//! - a store whose mark row is gone (a store older than the mark).
+//! - a store whose mark row is gone while rows still name an issued id: refused.
 //!
 //! Session ids are not here: the engine never mints one. A session id is the
 //! caller's `u64`, upserted by `touch_session_row`, so there is no allocator to
@@ -45,18 +45,19 @@ use brain_core::{
 use brain_storage::wal::payload::ReclaimPayload;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::entity::types::entity_type_intern;
+use crate::entity::types::{entity_type_intern, EntityTypeOpError};
 use crate::extractor::ops::{extractor_drop_declared, extractor_intern, ExtractorOpError};
 use crate::namespace::{
     namespace_intern_or_get, namespace_lookup_by_name, namespace_name, namespace_record,
     NamespaceOpError,
 };
 use crate::relation::types::{
-    relation_type_drop_one, relation_type_intern, relation_type_intern_or_get,
+    relation_type_drop_one, relation_type_intern, relation_type_intern_or_get, RelationTypeOpError,
 };
 use crate::schema::kind::{kind_intern, KindOpError};
 use crate::schema::predicate::{
     predicate_drop_one, predicate_intern, predicate_intern_or_get, ObjectConstraint,
+    PredicateOpError,
 };
 use crate::tables::audit::EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE;
 use crate::tables::edge::{EdgeData, EdgeKey, EDGES_TABLE};
@@ -493,10 +494,9 @@ mod predicate {
     }
 
     #[test]
-    fn a_store_without_a_mark_skips_a_dropped_id_that_statements_still_cite() {
+    fn a_store_that_lost_its_mark_refuses_while_statements_still_cite_a_dropped_id() {
         let mut store = Store::new();
         let c = write(store.db(), |w| {
-            declare(w, DeclScope::base("acme"), "alpha");
             let c = declare(w, DeclScope::base("acme"), "gamma");
             cite(w, c, 7);
             c
@@ -508,10 +508,22 @@ mod predicate {
 
         store.reopen();
 
-        let d = write(store.db(), |w| declare(w, DeclScope::base("acme"), "delta"));
+        let refused = write(store.db(), |w| {
+            predicate_intern(
+                w,
+                DeclScope::base("acme"),
+                "delta",
+                Some(StatementKind::Fact),
+                ObjectConstraint::ANY,
+                1,
+                "",
+                false,
+                T0,
+            )
+        });
         assert!(
-            d > c,
-            "a cited id {c} is retired even with no mark; got {d}"
+            matches!(refused, Err(PredicateOpError::IdMarkLost)),
+            "statements still cite predicate {c}; with no mark no id is safe to issue: {refused:?}"
         );
     }
 }
@@ -652,10 +664,9 @@ mod relation_type {
     }
 
     #[test]
-    fn a_store_without_a_mark_skips_a_dropped_id_that_edges_still_carry() {
+    fn a_store_that_lost_its_mark_refuses_while_edges_still_carry_a_dropped_id() {
         let mut store = Store::new();
         let c = write(store.db(), |w| {
-            declare(w, DeclScope::base("acme"), "alpha");
             let c = declare(w, DeclScope::base("acme"), "gamma");
             edge(w, c);
             c
@@ -667,10 +678,23 @@ mod relation_type {
 
         store.reopen();
 
-        let d = write(store.db(), |w| declare(w, DeclScope::base("acme"), "delta"));
+        let refused = write(store.db(), |w| {
+            relation_type_intern(
+                w,
+                DeclScope::base("acme"),
+                "delta",
+                None,
+                None,
+                Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                T0,
+            )
+        });
         assert!(
-            d > c,
-            "an id {c} a typed edge carries is retired even with no mark; got {d}"
+            matches!(refused, Err(RelationTypeOpError::IdMarkLost)),
+            "a typed edge still carries relation type {c}; with no mark no id is safe to issue: {refused:?}"
         );
     }
 }
@@ -867,22 +891,26 @@ mod entity_type {
     }
 
     #[test]
-    fn a_store_without_a_cursor_continues_above_its_highest_registered_type() {
+    fn a_store_that_lost_its_cursor_refuses_while_the_registry_holds_types() {
         let mut store = Store::new();
-        let (_, b) = write(store.db(), |w| {
-            (
-                declare(w, TypeScope::base(NS_ACME), "Gadget"),
-                declare(w, TypeScope::base(NS_ACME), "Widget"),
-            )
+        let b = write(store.db(), |w| {
+            declare(w, TypeScope::base(NS_ACME), "Widget")
         });
         write(store.db(), |w| remove_mark(w, ENTITY_TYPE_ID_CURSOR_TABLE));
 
         store.reopen();
 
-        let c = write(store.db(), |w| {
-            declare(w, TypeScope::base(NS_ACME), "Sprocket")
+        let refused = write(store.db(), |w| {
+            entity_type_intern(w, TypeScope::base(NS_ACME), "Sprocket", Vec::new(), T0)
         });
-        assert_eq!(c, b + 1);
+        assert!(
+            matches!(refused, Err(EntityTypeOpError::IdMarkLost)),
+            "the registry holds entity type {b}; with no cursor no id is safe to issue: {refused:?}"
+        );
+        assert!(
+            stored_mark_u32(store.db(), ENTITY_TYPE_ID_CURSOR_TABLE).is_none(),
+            "a refused allocation records no cursor"
+        );
     }
 
     #[test]

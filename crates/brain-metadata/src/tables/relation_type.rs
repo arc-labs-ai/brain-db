@@ -23,10 +23,10 @@ pub const RELATION_TYPES_TABLE: TableDefinition<'static, u32, RelationTypeDefini
 /// for the same reason: dropping a relation type removes its row, while an
 /// edge or sidecar can still carry the number and silently change meaning if
 /// that number is reissued to the next name interned.
-/// A store written before the mark existed has no row. The allocator seeds
-/// the mark from the highest id still witnessed anywhere in the store,
-/// including typed edges and relation metadata that may carry a retired
-/// relation-type id after its registry row is gone.
+///
+/// The row is written with the first id a store issues. A store with no row
+/// has issued none; the allocator refuses one with no row that still holds a
+/// registry row, embedding, typed edge or relation record naming an id.
 pub const RELATION_TYPE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
     TableDefinition::new("relation_type_id_high_water");
 

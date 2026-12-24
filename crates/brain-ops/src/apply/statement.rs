@@ -261,7 +261,7 @@ fn predicate_op_err(ctx: &'static str, e: PredicateOpError) -> ApplyError {
             what: "predicate",
             detail: format!("{ctx}: {e}"),
         },
-        E::Dependency(_) => ApplyError::Invariant(format!("{ctx}: {e}")),
+        E::Dependency(_) | E::IdMarkLost => ApplyError::Invariant(format!("{ctx}: {e}")),
     }
 }
 

@@ -231,7 +231,9 @@ fn schema_apply_err(ctx: &str, error: SchemaApplyError) -> ApplyError {
         | SchemaApplyError::Table(_)
         | SchemaApplyError::ExtractorEncode(_)
         | SchemaApplyError::EntityType(
-            EntityTypeOpError::Storage(_) | EntityTypeOpError::Table(_),
+            EntityTypeOpError::Storage(_)
+            | EntityTypeOpError::Table(_)
+            | EntityTypeOpError::IdMarkLost,
         )
         | SchemaApplyError::Kind(
             KindOpError::Storage(_) | KindOpError::Table(_) | KindOpError::Commit(_),
@@ -251,7 +253,8 @@ fn predicate_err(ctx: &str, error: PredicateOpError) -> ApplyError {
         PredicateOpError::Storage(_)
         | PredicateOpError::Table(_)
         | PredicateOpError::Dependency(_)
-        | PredicateOpError::NotFound(_) => ApplyError::Metadata(format!("{ctx}: {error}")),
+        | PredicateOpError::NotFound(_)
+        | PredicateOpError::IdMarkLost => ApplyError::Metadata(format!("{ctx}: {error}")),
     }
 }
 
@@ -263,9 +266,9 @@ fn relation_type_err(ctx: &str, error: RelationTypeOpError) -> ApplyError {
         RelationTypeOpError::AlreadyExists { .. } => {
             ApplyError::Refused(WriteRefusal::StateConflict(error.to_string()))
         }
-        RelationTypeOpError::Storage(_) | RelationTypeOpError::Table(_) => {
-            ApplyError::Metadata(format!("{ctx}: {error}"))
-        }
+        RelationTypeOpError::Storage(_)
+        | RelationTypeOpError::Table(_)
+        | RelationTypeOpError::IdMarkLost => ApplyError::Metadata(format!("{ctx}: {error}")),
     }
 }
 

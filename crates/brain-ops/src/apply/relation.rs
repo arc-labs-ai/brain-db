@@ -66,6 +66,7 @@ fn relation_type_op_err(ctx: &'static str, e: RelationTypeOpError) -> ApplyError
         E::InvalidIdentifier { .. } => ApplyError::InvalidRequest(format!("{ctx}: {e}")),
         E::Storage(e) => ApplyError::storage(ctx, &e),
         E::Table(e) => ApplyError::storage(ctx, &e),
+        E::IdMarkLost => ApplyError::Invariant(format!("{ctx}: {e}")),
     }
 }
 

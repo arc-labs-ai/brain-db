@@ -3785,6 +3785,9 @@ fn table_error(error: crate::entity::types::EntityTypeOpError) -> redb::TableErr
         E::AlreadyExists { .. } => {
             redb::TableError::Storage(redb::StorageError::Corrupted("entity type registry".into()))
         }
+        E::IdMarkLost => {
+            redb::TableError::Storage(redb::StorageError::Corrupted("entity type id mark".into()))
+        }
     }
 }
 

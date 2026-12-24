@@ -190,6 +190,11 @@ pub enum SpacePurgeError {
     SpaceKey(#[from] crate::registry::keys::SpaceKeyError),
     #[error("merge proposals: {0}")]
     MergeProposal(#[from] crate::entity::duplicates::MergeProposalError),
+    /// The space declares entity types but the store holds no entity-type id
+    /// mark, so it lost the record of which ids it issued; erasing the
+    /// declarations would let those ids be issued again.
+    #[error("the entity-type id mark is missing from a store that has issued entity-type ids")]
+    EntityTypeIdMarkLost,
     #[cfg(target_os = "linux")]
     #[error("source derivation: {0}")]
     SourceDerivation(#[from] brain_storage::recovery::MetadataSinkError),
@@ -1288,23 +1293,17 @@ fn purge_declarations(
         }
     }
     if !types.is_empty() {
-        // The entity-type cursor seeds itself from the highest id the registry
-        // holds. Seeding it before any row goes keeps every id this store
-        // issues from here on above every id it has ever issued.
-        let mut cursor = wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?;
-        let seeded = {
-            let hit = cursor.get(&())?;
-            hit.is_some()
-        };
-        if !seeded {
-            let types_table = wtxn.open_table(ENTITY_TYPES_TABLE)?;
-            let high = {
-                let last = types_table.last()?;
-                last.map(|(key, _)| key.value()).unwrap_or(0)
-            };
-            cursor.insert(&(), &high)?;
+        // The entity-type id mark keeps every id this store issues above every
+        // id it has issued, including the ones erased here. A store holding
+        // entity types without a mark lost it; erasing them would leave no
+        // witness of the ids issued, so the erase is refused.
+        if wtxn
+            .open_table(ENTITY_TYPE_ID_CURSOR_TABLE)?
+            .get(&())?
+            .is_none()
+        {
+            return Err(SpacePurgeError::EntityTypeIdMarkLost);
         }
-        drop(cursor);
         for (type_namespace, name, type_id) in &types {
             wtxn.open_table(ENTITY_TYPES_TABLE)?.remove(type_id)?;
             wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?.remove(&(
@@ -4500,16 +4499,6 @@ mod tests {
     fn erasing_entity_types_keeps_future_ids_above_every_issued_id() {
         let (_dir, db) = open_db();
         let seeded = seed(&db, "acme", "u:1");
-        // A store that has never advanced the cursor derives its next id from
-        // the highest declaration row, so clear it to reach that state.
-        {
-            let wtxn = db.write_txn().expect("write txn");
-            wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)
-                .expect("cursor")
-                .remove(&())
-                .expect("clear cursor");
-            wtxn.commit().expect("commit");
-        }
         purge(&db, seeded.namespace_id, seeded.space);
 
         let wtxn = db.write_txn().expect("write txn");
@@ -4527,6 +4516,51 @@ mod tests {
             reissued > seeded.entity_type,
             "entity-type id {reissued} was reissued at or below the erased id {}",
             seeded.entity_type
+        );
+    }
+
+    /// A store holding a space's entity types without the entity-type id mark
+    /// lost its record of the ids it issued: erasing those declarations is
+    /// refused and leaves them, so no erased id can be issued again.
+    #[test]
+    fn erasing_entity_types_from_a_store_that_lost_its_id_mark_is_refused() {
+        let (_dir, db) = open_db();
+        let seeded = seed(&db, "acme", "u:1");
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            wtxn.open_table(ENTITY_TYPE_ID_CURSOR_TABLE)
+                .expect("cursor")
+                .remove(&())
+                .expect("clear cursor");
+            wtxn.commit().expect("commit");
+        }
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut credentials = LlmCredentialDb::open(directory.path().join("llm_credentials.redb"))
+            .expect("credential store");
+        let wtxn = db.statement_write_txn().expect("write txn");
+        let refused = space_purge(
+            &wtxn,
+            db.aids(),
+            db.space_keys(),
+            Some(&mut credentials),
+            seeded.namespace_id,
+            DeclScope::space("purge-fixture", seeded.space),
+            T0 / 1_000_000,
+        );
+        assert!(
+            matches!(refused, Err(SpacePurgeError::EntityTypeIdMarkLost)),
+            "{refused:?}"
+        );
+        drop(wtxn);
+
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(
+            rtxn.open_table(ENTITY_TYPES_TABLE)
+                .expect("entity types")
+                .get(&seeded.entity_type)
+                .expect("read entity type")
+                .is_some(),
+            "the declaration stays when the erase is refused"
         );
     }
 

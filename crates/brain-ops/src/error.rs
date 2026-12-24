@@ -1361,6 +1361,8 @@ impl From<brain_metadata::schema::predicate::PredicateOpError> for OpError {
             // A neighbouring subsystem failed underneath a predicate op; the
             // caller did nothing wrong, so this is ours, not theirs.
             E::Dependency(detail) => OpError::Internal(format!("predicate dependency: {detail}")),
+            // The store lost the record of which predicate ids it issued.
+            E::IdMarkLost => OpError::Internal(err.to_string()),
         }
     }
 }
@@ -1522,6 +1524,8 @@ impl From<brain_metadata::relation::types::RelationTypeOpError> for OpError {
             )),
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
+            // The store lost the record of which relation-type ids it issued.
+            E::IdMarkLost => OpError::Internal(err.to_string()),
         }
     }
 }

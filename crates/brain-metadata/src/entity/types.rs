@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 
 use brain_core::{EntityTypeId, NamespaceId};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 use crate::scope_merge::merge_page;
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -40,6 +40,14 @@ pub enum EntityTypeOpError {
         name: String,
         existing_id: EntityTypeId,
     },
+
+    /// Refuses allocating an entity-type id in a store whose registry holds
+    /// entity types but no id mark: the mark is written with the first id, so
+    /// its absence there means it was lost, and allocating could reissue an id
+    /// that an entity, a predicate constraint or a relation-type endpoint still
+    /// names.
+    #[error("the entity-type id mark is missing from a store that has issued entity-type ids")]
+    IdMarkLost,
 }
 
 /// Look up an entity type in scope order, with the exact space first.
@@ -599,19 +607,18 @@ fn register(
 /// The mark is a single row because `ENTITY_TYPES_TABLE` is keyed on the bare
 /// id: one id space serves every namespace and space in the store.
 ///
-/// With no mark stored, the registry's highest key is the highest id ever
-/// issued — an entity type's registry row is never removed — so that key
-/// seeds the mark.
+/// A store with no mark has issued no entity-type id; one with no mark whose
+/// registry holds an entity type lost its mark and is refused.
 fn entity_type_next_id(wtxn: &WriteTransaction) -> Result<u32, EntityTypeOpError> {
     let next = next_u32(
         wtxn,
         ENTITY_TYPE_ID_CURSOR_TABLE,
         |wtxn| -> Result<u32, EntityTypeOpError> {
-            Ok(wtxn
-                .open_table(ENTITY_TYPES_TABLE)?
-                .last()?
-                .map(|(key, _)| key.value())
-                .unwrap_or(0))
+            if wtxn.open_table(ENTITY_TYPES_TABLE)?.is_empty()? {
+                Ok(0)
+            } else {
+                Err(EntityTypeOpError::IdMarkLost)
+            }
         },
     )?;
     Ok(next.expect("EntityTypeId space exhausted"))

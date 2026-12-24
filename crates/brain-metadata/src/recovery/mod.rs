@@ -335,7 +335,9 @@ impl SchemaReplayError {
                     | Hierarchy::WouldCloseCycle { .. }
                     | Hierarchy::SearchTooLarge(_),
                 ) => Refusal("hierarchy"),
-                Apply::Hierarchy(Hierarchy::KeyDecode(_)) | Apply::ExtractorEncode(_) => Corruption,
+                Apply::EntityType(EntityType::IdMarkLost)
+                | Apply::Hierarchy(Hierarchy::KeyDecode(_))
+                | Apply::ExtractorEncode(_) => Corruption,
             },
             Error::Store(Store::Predicate(e)) | Error::Predicate(e) => {
                 predicate_replay_disposition(e)
@@ -372,7 +374,7 @@ fn predicate_replay_disposition(
         AlreadyExists { .. } => Refusal("already_exists"),
         Storage(_) | Table(_) => Transient,
         NotFound(_) => Refusal("not_found"),
-        Dependency(_) => Corruption,
+        Dependency(_) | IdMarkLost => Corruption,
     }
 }
 
@@ -385,6 +387,7 @@ fn relation_type_replay_disposition(
         InvalidIdentifier { .. } => Refusal("invalid_identifier"),
         AlreadyExists { .. } => Refusal("already_exists"),
         Storage(_) | Table(_) => Transient,
+        IdMarkLost => Corruption,
     }
 }
 

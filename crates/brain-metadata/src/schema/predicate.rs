@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use brain_core::PredicateId;
 use brain_core::{Predicate, StatementKind, StatementObject};
 use brain_protocol::schema::validator::validate_predicate_name;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
 use crate::tables::entity::EntityMetadata;
@@ -54,6 +54,14 @@ pub enum PredicateOpError {
     /// orphan reclamation. Carries that error's message.
     #[error("dependency failed: {0}")]
     Dependency(String),
+
+    /// Refuses allocating a predicate id in a store that has issued one but
+    /// holds no id mark: the mark is written with the first id, so its absence
+    /// there means it was lost, and allocating could reissue an id that a
+    /// registry row, embedding, statement or contradiction record still
+    /// carries.
+    #[error("the predicate id mark is missing from a store that has issued predicate ids")]
+    IdMarkLost,
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,11 +1044,8 @@ pub fn predicate_intern_with_subject(
 /// id — one id space serves every namespace and space in the store, which is
 /// the same space the superseded `max(existing) + 1` scan covered.
 ///
-/// With no mark stored the store predates the table, so the mark is seeded
-/// from the highest id anything in the store still witnesses, not merely the
-/// highest live registry key. A store may already have dropped its
-/// highest-numbered predicate while statements, contradiction records, or a
-/// leftover embedding still carry that number.
+/// A store with no mark has issued no predicate id; one with no mark that
+/// holds any row naming a predicate id lost its mark and is refused.
 fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
     let stored: Option<u32> = wtxn
         .open_table(PREDICATE_ID_HIGH_WATER_TABLE)?
@@ -1048,7 +1053,7 @@ fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
         .map(|v| v.value());
     let high_water: u32 = match stored {
         Some(mark) => mark,
-        None => predicate_id_seed(wtxn)?,
+        None => unmarked_predicate_floor(wtxn)?,
     };
     let next = high_water
         .checked_add(1)
@@ -1060,43 +1065,23 @@ fn predicate_next_id(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
     Ok(next)
 }
 
-/// Find the highest predicate id that any durable table still witnesses.
-/// Stores without a high-water mark may have retired ids whose registry rows
-/// are gone, so a live registry row is not enough to identify the next safe
-/// number. The registry and embeddings count when they still have the
-/// highest witness, while statements and contradiction records pin ids that
-/// may outlive the registry row.
-fn predicate_id_seed(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
-    let mut seed: u32 = 0;
-    let highest_registry: Option<u32> = wtxn
-        .open_table(PREDICATES_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_registry {
-        seed = seed.max(v);
+/// The mark of a store with no predicate id mark: zero when no row names a
+/// predicate id. A registry row, an embedding, a statement or a contradiction
+/// record naming one means an id was issued and the mark that recorded it was
+/// lost, which is refused.
+fn unmarked_predicate_floor(wtxn: &WriteTransaction) -> Result<u32, PredicateOpError> {
+    let issued = !wtxn.open_table(PREDICATES_TABLE)?.is_empty()?
+        || !wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?.is_empty()?
+        || !wtxn
+            .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?
+            .is_empty()?
+        || !wtxn
+            .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
+            .is_empty()?;
+    if issued {
+        return Err(PredicateOpError::IdMarkLost);
     }
-    let highest_embedding: Option<u32> = wtxn
-        .open_table(PREDICATE_EMBEDDINGS_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_embedding {
-        seed = seed.max(v);
-    }
-    {
-        let t = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            seed = seed.max(k.value().2);
-        }
-    }
-    {
-        let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            seed = seed.max(k.value().3);
-        }
-    }
-    Ok(seed)
+    Ok(0)
 }
 
 /// Resolve a predicate in `scope`, coining it if nothing resolves.
@@ -3751,71 +3736,24 @@ mod tests {
         );
     }
 
-    /// A store without a recorded high-water mark continues numbering above
-    /// every predicate already persisted on disk, avoiding identifier clashes.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_continues_above_live_ids() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(7, "alpha"), (12, "beta")] {
-                let pred = Predicate {
-                    id: PredicateId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    kind_constraint: None,
-                    object_type_constraint_byte: 0,
-                    object_entity_type_id: 0,
-                    subject_entity_type_id: 0,
-                    schema_version: 0,
-                    description: String::new(),
-                    is_stateful: false,
-                    volatile: false,
-                };
-                let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = intern_at(&db, SPACE_BASE, "acme", "gamma");
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
-        assert_ne!(
-            next.raw(),
-            7,
-            "the new identifier must not clash with seeded rows"
-        );
-        assert_ne!(
-            next.raw(),
-            12,
-            "the new identifier must not clash with seeded rows"
-        );
+    /// A row that names a predicate id, written alone into a store that has
+    /// no predicate id mark.
+    #[derive(Clone, Copy, Debug)]
+    enum PredicateWitness {
+        Registry,
+        Embedding,
+        Statement,
+        ContradictionRecord,
     }
 
-    /// A retired predicate identifier still carried by statements remains
-    /// unavailable when a store has no recorded high-water mark.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_clears_a_dropped_but_referenced_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
+    fn write_predicate_witness(db: &redb::Database, witness: PredicateWitness) {
+        let wtxn = db.begin_write().unwrap();
+        match witness {
+            PredicateWitness::Registry => {
                 let pred = Predicate {
-                    id: PredicateId::from(id_raw),
+                    id: PredicateId::from(7),
                     namespace: "acme".to_string(),
-                    name: name.to_string(),
+                    name: "alpha".to_string(),
                     kind_constraint: None,
                     object_type_constraint_byte: 0,
                     object_entity_type_id: 0,
@@ -3826,81 +3764,29 @@ mod tests {
                     volatile: false,
                 };
                 let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
-            }
-            {
-                let mut idx = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE).unwrap();
-                for index in 0..3u8 {
-                    let mut stmt_bytes = [0u8; 16];
-                    stmt_bytes[15] = index;
-                    idx.insert(&(1u32, SPACE_BASE, 5u32, stmt_bytes), &())
-                        .unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = intern_at(&db, SPACE_BASE, "acme", "epsilon");
-        assert_eq!(
-            next.raw(),
-            6,
-            "a retired identifier that statements still carry must not be handed to a new name"
-        );
-        assert_ne!(
-            next.raw(),
-            5,
-            "a retired identifier that statements still carry must not be handed to a new name"
-        );
-    }
-
-    /// Every durable predicate witness contributes to the seed used without
-    /// a recorded high-water mark.
-    #[test]
-    fn seeding_predicates_without_a_high_water_mark_counts_every_table_that_witnesses_an_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
-                let pred = Predicate {
-                    id: PredicateId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    kind_constraint: None,
-                    object_type_constraint_byte: 0,
-                    object_entity_type_id: 0,
-                    subject_entity_type_id: 0,
-                    schema_version: 0,
-                    description: String::new(),
-                    is_stateful: false,
-                    volatile: false,
-                };
-                let row = PredicateDefinition::from_predicate(&pred, T0);
-                {
-                    let mut t = wtxn.open_table(PREDICATES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
-            }
-            {
-                let mut t = wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE).unwrap();
-                t.insert(&7u32, &[1u8, 2u8][..]).unwrap();
-            }
-            {
-                let mut t = wtxn
-                    .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                wtxn.open_table(PREDICATES_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &row)
                     .unwrap();
+                let q = qname("acme", "alpha");
+                wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .insert(&(SPACE_BASE, q.as_str()), &7u32)
+                    .unwrap();
+            }
+            PredicateWitness::Embedding => {
+                wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &[1u8, 2u8][..])
+                    .unwrap();
+            }
+            PredicateWitness::Statement => {
+                wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)
+                    .unwrap()
+                    .insert(&(1u32, SPACE_BASE, 5u32, [9u8; 16]), &())
+                    .unwrap();
+            }
+            PredicateWitness::ContradictionRecord => {
                 let audit = ContradictionAudit {
                     audit_id_bytes: [1u8; 16],
                     subject_bytes: [0u8; 16],
@@ -3910,18 +3796,66 @@ mod tests {
                     resolved_at_unix_nanos: None,
                     outcome: contradiction_outcome::PENDING,
                 };
-                t.insert(&(0u32, [0u8; 16], [0u8; 16], 9u32), &audit)
+                wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                    .unwrap()
+                    .insert(&(0u32, [0u8; 16], [0u8; 16], 9u32), &audit)
                     .unwrap();
             }
-            wtxn.commit().unwrap();
         }
+        wtxn.commit().unwrap();
+    }
 
-        let next = intern_at(&db, SPACE_BASE, "acme", "zeta");
-        assert_eq!(
-            next.raw(),
-            10,
-            "a witness outside the registry still retires its identifier"
-        );
+    /// A store with no predicate id mark that holds any row naming a
+    /// predicate id lost its mark: the next declaration is refused and records
+    /// neither a mark nor a registry row, whichever table witnesses the
+    /// issued id.
+    #[test]
+    fn a_store_that_lost_its_predicate_mark_refuses_the_next_id_whatever_row_witnesses_one() {
+        for witness in [
+            PredicateWitness::Registry,
+            PredicateWitness::Embedding,
+            PredicateWitness::Statement,
+            PredicateWitness::ContradictionRecord,
+        ] {
+            let (_dir, db) = open_db();
+            write_predicate_witness(&db, witness);
+            let wtxn = db.begin_write().unwrap();
+            let refused = predicate_intern_with_subject(
+                &wtxn,
+                DeclScope::base("acme"),
+                "gamma",
+                Some(StatementKind::Fact),
+                ObjectConstraint::ANY,
+                0,
+                1,
+                "",
+                false,
+                T0,
+            );
+            assert!(
+                matches!(refused, Err(PredicateOpError::IdMarkLost)),
+                "{witness:?}: {refused:?}"
+            );
+            drop(wtxn);
+            let rtxn = db.begin_read().unwrap();
+            assert!(
+                rtxn.open_table(PREDICATE_ID_HIGH_WATER_TABLE)
+                    .unwrap()
+                    .get(&())
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+            let q = qname("acme", "gamma");
+            assert!(
+                rtxn.open_table(PREDICATES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .get(&(SPACE_BASE, q.as_str()))
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+        }
     }
 }
 

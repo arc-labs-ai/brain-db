@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use brain_core::RelationType;
 use brain_core::{Cardinality, EdgeKindRef, EntityTypeId, NodeRef, RelationTypeId};
 use brain_protocol::schema::validator::validate_relation_type_name;
-use redb::{ReadTransaction, ReadableTable, TableHandle, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
 
 use crate::tables::edge::EDGES_TABLE;
 use crate::tables::relation::{RELATION_METADATA_TABLE, RELATION_TYPE_EMBEDDINGS_TABLE};
@@ -114,6 +114,14 @@ pub enum RelationTypeOpError {
         qname: String,
         existing_id: RelationTypeId,
     },
+
+    /// Refuses allocating a relation-type id in a store that has issued one
+    /// but holds no id mark: the mark is written with the first id, so its
+    /// absence there means it was lost, and allocating could reissue an id
+    /// that a registry row, embedding, typed edge or relation record still
+    /// carries.
+    #[error("the relation-type id mark is missing from a store that has issued relation-type ids")]
+    IdMarkLost,
 }
 
 // ---------------------------------------------------------------------------
@@ -580,11 +588,8 @@ pub fn relation_type_intern(
 /// bare id — one id space serves every namespace and space in the store,
 /// which is the same space the superseded `max(existing) + 1` scan covered.
 ///
-/// With no mark stored the store predates the table, so the mark is seeded
-/// from the highest id anything in the store still witnesses, not merely the
-/// highest live registry key. A store may already have dropped its
-/// highest-numbered relation type while edges or relation metadata still
-/// carry that number.
+/// A store with no mark has issued no relation-type id; one with no mark that
+/// holds any row naming a relation-type id lost its mark and is refused.
 fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
     let stored: Option<u32> = wtxn
         .open_table(RELATION_TYPE_ID_HIGH_WATER_TABLE)?
@@ -592,7 +597,7 @@ fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpE
         .map(|v| v.value());
     let high_water: u32 = match stored {
         Some(mark) => mark,
-        None => relation_type_id_seed(wtxn)?,
+        None => unmarked_relation_type_floor(wtxn)?,
     };
     let next = high_water
         .checked_add(1)
@@ -604,50 +609,36 @@ fn relation_type_next_id(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpE
     Ok(next)
 }
 
-/// Find the highest relation-type id that any durable table still witnesses.
-/// Stores without a high-water mark may have retired ids whose registry rows
-/// are gone, so the registry alone cannot identify the next safe number.
-/// The registry and embeddings count when they still have the highest
-/// witness, while typed edges and relation sidecars pin ids that may outlive
-/// the registry row.
-fn relation_type_id_seed(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
-    let mut seed: u32 = 0;
-    let highest_registry: Option<u32> = wtxn
-        .open_table(RELATION_TYPES_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_registry {
-        seed = seed.max(v);
-    }
-    let highest_embedding: Option<u32> = wtxn
-        .open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?
-        .last()?
-        .map(|(k, _)| k.value());
-    if let Some(v) = highest_embedding {
-        seed = seed.max(v);
-    }
-    {
-        let t = wtxn.open_table(EDGES_TABLE)?;
-        for entry in t.iter()? {
-            let (k, _) = entry?;
-            let bytes = k.value();
-            if bytes.len() > NodeRef::BYTES {
-                if let Ok((EdgeKindRef::Typed(id), _)) =
-                    EdgeKindRef::decode_from(&bytes[NodeRef::BYTES..])
-                {
-                    seed = seed.max(id.raw());
-                }
+/// The mark of a store with no relation-type id mark: zero when no row names
+/// a relation-type id. A registry row, an embedding, a typed edge or a
+/// relation record naming one means an id was issued and the mark that
+/// recorded it was lost, which is refused.
+fn unmarked_relation_type_floor(wtxn: &WriteTransaction) -> Result<u32, RelationTypeOpError> {
+    let mut issued = !wtxn.open_table(RELATION_TYPES_TABLE)?.is_empty()?
+        || !wtxn
+            .open_table(RELATION_TYPE_EMBEDDINGS_TABLE)?
+            .is_empty()?
+        || !wtxn.open_table(RELATION_METADATA_TABLE)?.is_empty()?;
+    if !issued {
+        let edges = wtxn.open_table(EDGES_TABLE)?;
+        for entry in edges.iter()? {
+            let (key, _) = entry?;
+            let bytes = key.value();
+            if bytes.len() > NodeRef::BYTES
+                && matches!(
+                    EdgeKindRef::decode_from(&bytes[NodeRef::BYTES..]),
+                    Ok((EdgeKindRef::Typed(_), _))
+                )
+            {
+                issued = true;
+                break;
             }
         }
     }
-    {
-        let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        for entry in t.iter()? {
-            let (_, value) = entry?;
-            seed = seed.max(value.value().relation_type_id);
-        }
+    if issued {
+        return Err(RelationTypeOpError::IdMarkLost);
     }
-    Ok(seed)
+    Ok(0)
 }
 
 /// Resolve a relation type in `scope`, coining it if nothing resolves.
@@ -1964,70 +1955,24 @@ mod tests {
         );
     }
 
-    /// A store without a recorded high-water mark continues numbering above
-    /// every relation type already persisted on disk, avoiding identifier clashes.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_continues_above_live_ids() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(7, "alpha"), (12, "beta")] {
-                let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    from_type: None,
-                    to_type: None,
-                    cardinality: Cardinality::ManyToMany,
-                    is_symmetric: false,
-                    schema_version: 0,
-                    description: String::new(),
-                    hierarchy_tier: None,
-                };
-                let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let next = rt_at(&db, SPACE_BASE, "acme", "gamma");
-        assert_eq!(
-            next.raw(),
-            13,
-            "a store without a mark must continue above its highest live identifier"
-        );
-        assert_ne!(
-            next.raw(),
-            7,
-            "the new identifier must not clash with seeded rows"
-        );
-        assert_ne!(
-            next.raw(),
-            12,
-            "the new identifier must not clash with seeded rows"
-        );
+    /// A row that names a relation-type id, written alone into a store that
+    /// has no relation-type id mark.
+    #[derive(Clone, Copy, Debug)]
+    enum RelationTypeWitness {
+        Registry,
+        Embedding,
+        TypedEdge,
+        RelationRecord,
     }
 
-    /// A retired relation-type identifier still carried by an edge remains
-    /// unavailable when a store has no recorded high-water mark.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_clears_a_dropped_but_referenced_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
+    fn write_witness(db: &redb::Database, witness: RelationTypeWitness) {
+        let wtxn = db.begin_write().unwrap();
+        match witness {
+            RelationTypeWitness::Registry => {
                 let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
+                    id: RelationTypeId::from(7),
                     namespace: "acme".to_string(),
-                    name: name.to_string(),
+                    name: "alpha".to_string(),
                     from_type: None,
                     to_type: None,
                     cardinality: Cardinality::ManyToMany,
@@ -2037,83 +1982,26 @@ mod tests {
                     hierarchy_tier: None,
                 };
                 let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
+                wtxn.open_table(RELATION_TYPES_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &row)
+                    .unwrap();
+                let q = qname("acme", "alpha");
+                wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .insert(&(SPACE_BASE, q.as_str()), &7u32)
+                    .unwrap();
             }
-            {
-                let key = crate::tables::edge::EdgeKey {
-                    from: NodeRef::Entity(brain_core::EntityId::from_bytes([1u8; 16])),
-                    kind: EdgeKindRef::Typed(RelationTypeId::from(5)),
-                    to: NodeRef::Entity(brain_core::EntityId::from_bytes([2u8; 16])),
-                    disambiguator: [3u8; 16],
-                }
-                .encode();
-                let mut t = wtxn.open_table(EDGES_TABLE).unwrap();
-                t.insert(
-                    key.as_slice(),
-                    &crate::tables::edge::EdgeData::new(1.0, 0, 0, 0),
-                )
-                .unwrap();
+            RelationTypeWitness::Embedding => {
+                wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE)
+                    .unwrap()
+                    .insert(&7u32, &[1u8, 2u8][..])
+                    .unwrap();
             }
-            wtxn.commit().unwrap();
-        }
-
-        let next = rt_at(&db, SPACE_BASE, "acme", "epsilon");
-        assert_eq!(
-            next.raw(),
-            6,
-            "a retired identifier that edges still carry must not be handed to a new name"
-        );
-        assert_ne!(
-            next.raw(),
-            5,
-            "a retired identifier that edges still carry must not be handed to a new name"
-        );
-    }
-
-    /// Every durable relation-type witness contributes to the seed used
-    /// without a recorded high-water mark.
-    #[test]
-    fn seeding_relation_types_without_a_high_water_mark_counts_every_table_that_witnesses_an_id() {
-        let (_dir, db) = open_db();
-        {
-            let wtxn = db.begin_write().unwrap();
-            for (id_raw, name) in [(1, "alpha"), (2, "beta"), (3, "gamma"), (4, "delta")] {
-                let relation_type = RelationType {
-                    id: RelationTypeId::from(id_raw),
-                    namespace: "acme".to_string(),
-                    name: name.to_string(),
-                    from_type: None,
-                    to_type: None,
-                    cardinality: Cardinality::ManyToMany,
-                    is_symmetric: false,
-                    schema_version: 0,
-                    description: String::new(),
-                    hierarchy_tier: None,
-                };
-                let row = RelationTypeDefinition::from_relation_type(&relation_type, RT_NOW);
-                {
-                    let mut t = wtxn.open_table(RELATION_TYPES_TABLE).unwrap();
-                    t.insert(&id_raw, &row).unwrap();
-                }
-                {
-                    let q = qname("acme", name);
-                    let mut idx = wtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE).unwrap();
-                    idx.insert(&(SPACE_BASE, q.as_str()), &id_raw).unwrap();
-                }
+            RelationTypeWitness::TypedEdge => {
+                write_edge(&wtxn, EdgeKindRef::Typed(RelationTypeId::from(5)));
             }
-            {
-                let mut t = wtxn.open_table(RELATION_TYPE_EMBEDDINGS_TABLE).unwrap();
-                t.insert(&7u32, &[1u8, 2u8][..]).unwrap();
-            }
-            {
+            RelationTypeWitness::RelationRecord => {
                 let relation = brain_core::Relation::new_root(
                     brain_core::RelationId::from_bytes([4; 16]),
                     RelationTypeId::from(9),
@@ -2134,17 +2022,100 @@ mod tests {
                     &crate::tables::relation::RelationAttribution::Unattributed,
                 )
                 .unwrap();
-                let mut t = wtxn.open_table(RELATION_METADATA_TABLE).unwrap();
-                t.insert(&[4u8; 16], &metadata).unwrap();
+                wtxn.open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .insert(&[4u8; 16], &metadata)
+                    .unwrap();
             }
+        }
+        wtxn.commit().unwrap();
+    }
+
+    fn write_edge(wtxn: &redb::WriteTransaction, kind: EdgeKindRef) {
+        let key = crate::tables::edge::EdgeKey {
+            from: NodeRef::Entity(brain_core::EntityId::from_bytes([1u8; 16])),
+            kind,
+            to: NodeRef::Entity(brain_core::EntityId::from_bytes([2u8; 16])),
+            disambiguator: [3u8; 16],
+        }
+        .encode();
+        wtxn.open_table(EDGES_TABLE)
+            .unwrap()
+            .insert(
+                key.as_slice(),
+                &crate::tables::edge::EdgeData::new(1.0, 0, 0, 0),
+            )
+            .unwrap();
+    }
+
+    fn try_declare(db: &redb::Database, name: &str) -> Result<RelationTypeId, RelationTypeOpError> {
+        let wtxn = db.begin_write().unwrap();
+        let declared = relation_type_intern(
+            &wtxn,
+            DeclScope::base("acme"),
+            name,
+            None,
+            None,
+            Cardinality::ManyToMany,
+            false,
+            1,
+            "",
+            RT_NOW,
+        );
+        if declared.is_ok() {
             wtxn.commit().unwrap();
         }
+        declared
+    }
 
-        let next = rt_at(&db, SPACE_BASE, "acme", "zeta");
-        assert_eq!(
-            next.raw(),
-            10,
-            "a witness outside the registry still retires its identifier"
-        );
+    fn stored_mark(db: &redb::Database) -> Option<u32> {
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(RELATION_TYPE_ID_HIGH_WATER_TABLE).unwrap();
+        table.get(&()).unwrap().map(|value| value.value())
+    }
+
+    /// A store with no relation-type id mark that holds any row naming a
+    /// relation-type id lost its mark: the next declaration is refused and
+    /// records neither a mark nor a registry row, whichever table witnesses
+    /// the issued id.
+    #[test]
+    fn a_store_that_lost_its_relation_type_mark_refuses_the_next_id_whatever_row_witnesses_one() {
+        for witness in [
+            RelationTypeWitness::Registry,
+            RelationTypeWitness::Embedding,
+            RelationTypeWitness::TypedEdge,
+            RelationTypeWitness::RelationRecord,
+        ] {
+            let (_dir, db) = open_db();
+            write_witness(&db, witness);
+            let refused = try_declare(&db, "gamma");
+            assert!(
+                matches!(refused, Err(RelationTypeOpError::IdMarkLost)),
+                "{witness:?}: {refused:?}"
+            );
+            assert_eq!(stored_mark(&db), None, "{witness:?}");
+            let rtxn = db.begin_read().unwrap();
+            let q = qname("acme", "gamma");
+            assert!(
+                rtxn.open_table(RELATION_TYPES_BY_SCOPE_TABLE)
+                    .unwrap()
+                    .get(&(SPACE_BASE, q.as_str()))
+                    .unwrap()
+                    .is_none(),
+                "{witness:?}"
+            );
+        }
+    }
+
+    /// An edge of a built-in kind names no relation-type id, so an unmarked
+    /// store holding only such edges has issued none and numbers from one.
+    #[test]
+    fn built_in_edges_alone_leave_an_unmarked_store_numbering_relation_types_from_one() {
+        let (_dir, db) = open_db();
+        let wtxn = db.begin_write().unwrap();
+        write_edge(&wtxn, EdgeKindRef::Mentions);
+        wtxn.commit().unwrap();
+        assert_eq!(try_declare(&db, "gamma").unwrap().raw(), 1);
+        assert_eq!(stored_mark(&db), Some(1));
     }
 }
