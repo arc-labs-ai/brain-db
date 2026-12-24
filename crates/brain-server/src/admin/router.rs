@@ -69,11 +69,11 @@ fn admin_authorized(req: &Request<Incoming>, state: &AdminState) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
     };
-    // protocol-token: HTTP Authorization scheme (RFC 6750)
     let Some((scheme, presented)) = value.split_once(' ') else {
         return false;
     };
     let presented = presented.trim_start_matches(' ');
+    // protocol-token: HTTP Authorization scheme (RFC 6750), case-insensitive (RFC 9110 §11.1)
     if !scheme.eq_ignore_ascii_case("Bearer") || presented.is_empty() {
         return false;
     }

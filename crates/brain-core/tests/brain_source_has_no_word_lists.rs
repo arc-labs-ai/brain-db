@@ -1156,6 +1156,49 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The files of every out-of-line module `path` declares under
+/// `#[cfg(test)]` or `#[cfg(all(test, …))]` (`mod name;` after any further
+/// attributes): `name.rs` and the `name/` directory beside the declaring
+/// module. Such a module compiles only into tests, wherever its file lives.
+fn test_only_modules(path: &Path, source: &str) -> Vec<PathBuf> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let dir = if matches!(stem, "mod" | "lib" | "main") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    let mut modules = Vec::new();
+    for attribute in ["#[cfg(test)]", "#[cfg(all(test,"] {
+        for (found, _) in source.match_indices(attribute) {
+            let Some(close) = source[found..].find(']').map(|end| found + end + 1) else {
+                continue;
+            };
+            let mut rest = source[close..].trim_start();
+            while rest.starts_with("#[") {
+                rest = rest
+                    .find(']')
+                    .map_or("", |end| rest[end + 1..].trim_start());
+            }
+            let rest = rest.strip_prefix("pub ").unwrap_or(rest);
+            let Some(declared) = rest.strip_prefix("mod ") else {
+                continue;
+            };
+            let Some(name) = declared.split(';').next().map(str::trim) else {
+                continue;
+            };
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                modules.push(dir.join(format!("{name}.rs")));
+                modules.push(dir.join(name));
+            }
+        }
+    }
+    modules
+}
+
 /// Every list of words and every comparison with a word in the production
 /// source of every Brain crate.
 fn brain_word_lists() -> Vec<Hit> {
@@ -1167,6 +1210,11 @@ fn brain_word_lists() -> Vec<Hit> {
         }
     }
     assert!(files.len() > 100, "scanned only {} files", files.len());
+    let test_only: Vec<PathBuf> = files
+        .iter()
+        .flat_map(|path| test_only_modules(path, &fs::read_to_string(path).unwrap()))
+        .collect();
+    files.retain(|path| !test_only.iter().any(|module| path.starts_with(module)));
     files.sort();
     let sources: Vec<(&PathBuf, String)> = files
         .iter()
