@@ -1726,7 +1726,9 @@ fn recall_degraded(
     } else {
         vector.and_then(|outcome| match outcome.path {
             _ if !outcome.complete => Some(RecallDegradedWire::SemanticPartial),
-            VectorPath::Ann { .. } => Some(RecallDegradedWire::SemanticApproximate),
+            VectorPath::Ann { .. } | VectorPath::Ivf { .. } => {
+                Some(RecallDegradedWire::SemanticApproximate)
+            }
             VectorPath::Exact | VectorPath::ExactBounded => None,
         })
     };
@@ -1749,6 +1751,7 @@ fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
             RecallTraceVectorPath::Ann,
             Some(u32::try_from(ef.get()).unwrap_or(u32::MAX)),
         ),
+        VectorPath::Ivf { .. } => (RecallTraceVectorPath::Ann, None),
         VectorPath::ExactBounded => (RecallTraceVectorPath::ExactBounded, None),
     };
     RecallTraceVectorPlan {
@@ -3443,7 +3446,10 @@ pub mod tests {
         let ann = VectorPath::Ann {
             ef: std::num::NonZeroUsize::new(64).unwrap(),
         };
-        let paths = [VectorPath::Exact, ann, VectorPath::ExactBounded];
+        let ivf = VectorPath::Ivf {
+            lists: std::num::NonZeroUsize::MIN,
+        };
+        let paths = [VectorPath::Exact, ann, ivf, VectorPath::ExactBounded];
         for path in paths {
             for walk in [false, true] {
                 for complete in [false, true] {
@@ -3454,7 +3460,7 @@ pub mod tests {
                     );
                     let expected = if !complete {
                         Some(RecallDegradedWire::SemanticPartial)
-                    } else if path == ann {
+                    } else if path == ann || path == ivf {
                         Some(RecallDegradedWire::SemanticApproximate)
                     } else if walk {
                         Some(RecallDegradedWire::GraphWalk)

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::mem::{size_of, size_of_val};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 
 use brain_core::VECTOR_DIM;
@@ -9,6 +10,8 @@ use brain_storage::vector_index::{
     ChunkPointer, IndexBinding, Manifest, ManifestChain, ManifestError,
 };
 use parking_lot::Mutex;
+
+use crate::query::{lists_for_target, IvfAccess, IvfReady, RecallTarget};
 
 mod payload;
 
@@ -95,6 +98,9 @@ pub struct DiskIvfView {
     live_lists: u64,
     codes: u64,
     dead: u64,
+    l1_cost: ChunkTotals,
+    l0_cost: ChunkTotals,
+    l0_codes: u64,
     resident_bytes: u64,
     // A retired view keeps its reservation until its last probe releases it.
     reservation: Option<PinnedBytes>,
@@ -183,6 +189,44 @@ impl DiskIvfView {
 
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
+    }
+
+    fn plan_access(&self, target: RecallTarget) -> IvfAccess {
+        let Some(lists) = NonZeroU64::new(self.lists()) else {
+            return IvfAccess::Unavailable;
+        };
+        let Some(depth) = lists_for_target(self.calibration().points(), target, lists) else {
+            return IvfAccess::Unavailable;
+        };
+        IvfReady::new(
+            lists,
+            self.codes(),
+            self.l1_cost.bytes,
+            self.l1_cost.seals,
+            self.l0_cost.bytes,
+            self.l0_cost.seals,
+            self.l0_codes,
+            depth,
+            // Backlog is charged once the recall snapshot supplies the encode watermark.
+            0,
+            None,
+            None,
+        )
+        .map_or(IvfAccess::Unavailable, IvfAccess::Ready)
+    }
+}
+
+#[derive(Default)]
+struct ChunkTotals {
+    bytes: u64,
+    seals: u64,
+}
+
+impl ChunkTotals {
+    fn add(&mut self, pointer: ChunkPointer) {
+        self.bytes = self.bytes.saturating_add(u64::from(pointer.sealed_len()));
+        // Each directory pointer names one seal.
+        self.seals = self.seals.saturating_add(1);
     }
 }
 
@@ -337,6 +381,10 @@ impl ViewBuilder {
         let mut l0 = Vec::new();
         let mut directory = Vec::with_capacity(chain.chunks().len());
         let mut range_bytes = 0;
+        let mut l1_cost = ChunkTotals::default();
+        let mut l0_cost = ChunkTotals::default();
+        // An empty L0 directory has no codes to score.
+        let mut l0_codes = 0_u64;
         for &pointer in chain.chunks() {
             let entry = self
                 .directory
@@ -346,8 +394,13 @@ impl ViewBuilder {
                 ChunkLevel::L0(ranges) => {
                     range_bytes += size_of_val(ranges.as_ref());
                     l0.push(pointer);
+                    l0_cost.add(pointer);
+                    l0_codes = l0_codes.saturating_add(u64::from(entry.codes()));
                 }
-                ChunkLevel::L1 { list } if self.is_live(*list) => l1[*list as usize].push(pointer),
+                ChunkLevel::L1 { list } if self.is_live(*list) => {
+                    l1[*list as usize].push(pointer);
+                    l1_cost.add(pointer);
+                }
                 ChunkLevel::L1 { .. } => {}
             }
             directory.push((pointer, entry));
@@ -358,7 +411,8 @@ impl ViewBuilder {
         let directory = directory.into_boxed_slice();
         let l0 = l0.into_boxed_slice();
         // Charge flat f32 rows (rows × VECTOR_DIM × sizeof(f32)), list fields,
-        // exact-size directory entries and ranges, probe pointers, and calibration points.
+        // exact-size directory entries and ranges, probe pointers, calibration points, and
+        // the per-view chunk totals used for planning.
         let resident_bytes = size_of_val(centroids.as_ref())
             + size_of_val(lists.as_ref())
             + size_of_val(directory.as_ref())
@@ -368,7 +422,10 @@ impl ViewBuilder {
             + l1.iter()
                 .map(|pointers| size_of_val(pointers.as_ref()))
                 .sum::<usize>()
-            + size_of_val(self.calibration.points());
+            + size_of_val(self.calibration.points())
+            + size_of_val(&l1_cost)
+            + size_of_val(&l0_cost)
+            + size_of_val(&l0_codes);
         Ok(DiskIvfView {
             seq,
             erasure_epoch: self.erasure_epoch,
@@ -382,6 +439,9 @@ impl ViewBuilder {
             live_lists,
             codes,
             dead,
+            l1_cost,
+            l0_cost,
+            l0_codes,
             resident_bytes: resident_bytes as u64,
             reservation: None,
         })
@@ -626,6 +686,20 @@ impl DiskIvf {
             State::Ready { view } => Some(Arc::clone(view)),
             _ => None,
         }
+    }
+
+    /// The planning offer from one residency snapshot. The view stays pinned while its
+    /// calibration determines the depth for this target.
+    #[must_use]
+    pub fn plan_access(&self, target: RecallTarget) -> IvfAccess {
+        let view = match &self.slot.lock().state {
+            State::Ready { view } => Arc::clone(view),
+            State::OverBudget { .. } => return IvfAccess::OverBudget,
+            State::Absent | State::Building | State::Loading { .. } => {
+                return IvfAccess::Unavailable;
+            }
+        };
+        view.plan_access(target)
     }
 
     pub fn evict_if_idle(&self) -> bool {
@@ -954,15 +1028,19 @@ mod tests {
     #[test]
     fn a_view_load_refused_by_the_budget_reads_over_budget() {
         let disk = DiskIvf::new();
+        // Full recall still requires a calibrated view before the planner can offer IVF.
+        let target = RecallTarget::new(1.0).unwrap();
         let decoded = view(1);
         let bytes = decoded.resident_bytes();
         disk.published(1);
+        assert_eq!(disk.plan_access(target), IvfAccess::Unavailable);
         let insufficient = FixedBudget::new(bytes - 1);
         assert_eq!(
             load(&disk, decoded, &insufficient),
             DiskIvfState::OverBudget { bytes }
         );
         assert_eq!(disk.state(), DiskIvfState::OverBudget { bytes });
+        assert_eq!(disk.plan_access(target), IvfAccess::OverBudget);
         assert!(disk.pin().is_none());
         assert_eq!(insufficient.used(), 0);
 
@@ -977,6 +1055,7 @@ mod tests {
             }
         );
         assert_eq!(sufficient.used(), bytes);
+        assert_eq!(disk.plan_access(target), IvfAccess::Unavailable);
     }
 
     #[test]
@@ -1143,6 +1222,31 @@ mod tests {
         assert_eq!((view.lists(), view.codes(), view.dead()), (1, 5, 2));
         assert!(view.list_metadata()[0].removed());
         assert_eq!(view.centroids()[0], [0.0; VECTOR_DIM]);
+
+        // The plan reads the surviving L1 seal, the replacement L0 seal and its two codes.
+        // The full-recall calibration depth is capped at the one surviving list.
+        let disk = DiskIvf::new();
+        let budget = FixedBudget::new(view.resident_bytes());
+        disk.published(view.sequence());
+        load(&disk, view, &budget);
+        let ready = IvfReady::new(
+            NonZeroU64::MIN,
+            5,
+            u64::from(split.sealed_len()),
+            1,
+            u64::from(replacement.sealed_len()),
+            1,
+            2,
+            NonZeroU64::MIN,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            disk.plan_access(RecallTarget::new(1.0).unwrap()),
+            IvfAccess::Ready(ready)
+        );
     }
 
     #[test]

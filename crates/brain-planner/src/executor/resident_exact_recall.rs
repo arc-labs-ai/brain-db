@@ -373,6 +373,7 @@ impl MemoryAccess<'_> {
                 .costs
                 .record_exact(outcome.elapsed, outcome.rows_visited),
             VectorPath::Ann { .. } => self.costs.record_ann(outcome.elapsed),
+            VectorPath::Ivf { .. } => return,
         }
         self.vectors
             .recall_costs()
@@ -2515,6 +2516,7 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                                 .ok_or(QueryExecutionError::InvalidRecallPlan)?,
                         ),
                         VectorPath::Exact | VectorPath::ExactBounded => None,
+                        VectorPath::Ivf { .. } => return Err(invalid),
                     };
                     semantic = Some(SemanticLane {
                         access,
@@ -3182,6 +3184,7 @@ impl ResidentSpaceUse {
                                 table.len().map_err(ResidentSpaceRecordsError::from)?
                             }
                             VectorPath::Ann { ef } => ef.get() as u64,
+                            VectorPath::Ivf { lists } => lists.get() as u64,
                         };
                         let mut relevance_scan =
                             inputs.answered_questions.and_then(|(questions, width)| {
@@ -5019,6 +5022,7 @@ fn run_vector_path(
                 }
             }
         }
+        VectorPath::Ivf { .. } => return Err(QueryExecutionError::InvalidRecallPlan),
     }
     keep_best(&mut candidates, plan.keep);
     Ok(VectorPathRun {
@@ -5028,7 +5032,7 @@ fn run_vector_path(
             rows_visited,
             rows_scored,
             elapsed: started.elapsed(),
-            complete,
+            complete: complete && !plan.access.capped_by_share(),
         },
     })
 }

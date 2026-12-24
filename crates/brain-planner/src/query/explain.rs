@@ -229,14 +229,17 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
     }
 }
 
-/// `Access strategy=Vector path=<name>[ ef=N] rows=<n|unknown> estimate_us=<n|unknown>
-/// share_us=<n|deadline>`: the planned path, the rows it plans over, its estimated cost and
-/// the share of the deadline it may spend (`deadline` when it runs to the request deadline).
+/// The planned path and probe depth, rows it plans over, estimated cost and deadline share.
 fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Result {
     let path = access.path();
     write!(output, "Access strategy=Vector path={}", path.name())?;
-    if let VectorPath::Ann { ef } = path {
-        write!(output, " ef={ef}")?;
+    match path {
+        VectorPath::Ann { ef } => write!(output, " ef={ef}")?,
+        VectorPath::Ivf { lists } => write!(output, " lists={lists}")?,
+        VectorPath::Exact | VectorPath::ExactBounded => {}
+    }
+    if access.capped_by_share() {
+        write!(output, " capped_by_share=true")?;
     }
     match access.rows() {
         Some(rows) => write!(output, " rows={rows}")?,
