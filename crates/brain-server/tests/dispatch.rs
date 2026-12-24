@@ -968,6 +968,7 @@ async fn native_request_panic_returns_internal_and_shard_serves_on() {
 
 /// One native request on `client`, answered within ten seconds: the reply's
 /// opcode and decoded body.
+#[cfg(feature = "deterministic-test-hooks")]
 async fn native_call(
     client: &mut TcpStream,
     stream_id: u32,
@@ -991,6 +992,7 @@ async fn native_call(
     (answered, body)
 }
 
+#[cfg(feature = "deterministic-test-hooks")]
 fn first_memory_page() -> RequestBody {
     use brain_protocol::{MemoryListDirWire, MemoryListRequest, MemoryListSortWire};
     RequestBody::MemoryList(MemoryListRequest {
