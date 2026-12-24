@@ -317,9 +317,11 @@ impl StatementQuestionHnswIndex {
         let mut ef = base_ef.min(self.params.ef_search_max);
         let mut best: HashMap<(StatementId, Slot), f32> = HashMap::new();
         let mut out = Vec::new();
+        // Widening ends at the node count; ef is capped at ef_search_max.
         loop {
             let covered = fetch_k >= total_nodes;
             best.clear();
+            best.reserve(fetch_k);
             let neighbours = if covered {
                 Vec::new()
             } else {
@@ -372,6 +374,7 @@ impl StatementQuestionHnswIndex {
             }
 
             out.clear();
+            out.reserve_exact(fetch_k);
             out.extend(best.iter().map(|(&(id, slot), &sim)| (id, slot, sim)));
             out.sort_unstable_by(|a, b| {
                 b.2.total_cmp(&a.2)

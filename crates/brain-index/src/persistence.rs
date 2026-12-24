@@ -686,7 +686,8 @@ pub struct LoadedDerived {
     pub taken_at_lsn: u64,
 }
 
-/// Loads a derived snapshot only when its identity, parameters, and sibling hashes validate.
+/// Requires a valid derived snapshot wrapper, matching shard identity and index parameters,
+/// valid sibling hashes, and header and graph node counts that match the forward-key count.
 ///
 /// A snapshot is a cache over authoritative redb rows. It is served only when
 /// the recorded source digest still matches those rows; every other outcome is
@@ -726,13 +727,30 @@ pub fn load_derived_snapshot(
     if body.source_digest != *expected_source_digest {
         return Err(SnapshotError::Stale);
     }
-    if blake3_file(&dir.join(format!("{basename}.hnsw.graph")))? != body.graph_hash {
+    let key_count = body.forward_keys.len();
+    if header.graph_node_count != key_count as u64 {
+        return Err(SnapshotError::Corrupt(format!(
+            "node count mismatch: header has {}, forward keys have {key_count}",
+            header.graph_node_count
+        )));
+    }
+    let graph_path = dir.join(format!("{basename}.hnsw.graph"));
+    if blake3_file(&graph_path)? != body.graph_hash {
         return Err(SnapshotError::Corrupt("graph BLAKE3 mismatch".into()));
     }
     if blake3_file(&dir.join(format!("{basename}.hnsw.data")))? != body.data_hash {
         return Err(SnapshotError::Corrupt("data BLAKE3 mismatch".into()));
     }
-    let next_id = u32::try_from(body.forward_keys.len())
+    let mut graph = std::io::BufReader::new(std::fs::File::open(&graph_path)?);
+    let description = hnsw_rs::hnswio::load_description(&mut graph)
+        .map_err(|e| SnapshotError::Corrupt(format!("graph description: {e}")))?;
+    if description.nb_point != key_count {
+        return Err(SnapshotError::Corrupt(format!(
+            "node count mismatch: graph has {}, forward keys have {key_count}",
+            description.nb_point
+        )));
+    }
+    let next_id = u32::try_from(key_count)
         .map_err(|e| SnapshotError::Corrupt(format!("wrapper key count: {e}")))?;
     let tombstones =
         TombstoneBitmap::from_snapshot(body.tombstone_words, body.tombstone_set_count, next_id)
@@ -892,6 +910,89 @@ mod tests {
         split.absorb_field(b"a");
         split.absorb_field(b"b");
         assert_ne!(whole.finish(), split.finish());
+    }
+
+    const DERIVED_PARAMS: ParamsFingerprint = ParamsFingerprint {
+        m: 4,
+        ef_construction: 16,
+        ef_search: 8,
+        ef_search_max: 32,
+        vector_dim: 2,
+    };
+    const DERIVED_SHARD: [u8; 16] = [0xab; 16];
+    const DERIVED_DIGEST: [u8; 32] = [1; 32];
+
+    fn write_derived_fixture(
+        dir: &std::path::Path,
+        header_count: u64,
+        keys: &[&[u8]],
+        tombstones: &TombstoneBitmap,
+    ) {
+        use hnsw_rs::prelude::{DistCosine, Hnsw};
+
+        let graph = Hnsw::new(4, 3, 16, 16, DistCosine);
+        graph.insert((&[1.0_f32, 0.0], 0));
+        graph.insert((&[0.0, 1.0], 1));
+        graph.insert((&[-1.0, 0.0], 2));
+        save_derived_snapshot(
+            &graph,
+            dir,
+            "derived",
+            DERIVED_PARAMS.header(DERIVED_SHARD, 7, header_count),
+            keys,
+            tombstones,
+            &DERIVED_DIGEST,
+        )
+        .unwrap();
+    }
+
+    fn load_derived_fixture(dir: &std::path::Path) -> Result<LoadedDerived, SnapshotError> {
+        load_derived_snapshot(
+            dir,
+            "derived",
+            4,
+            DERIVED_SHARD,
+            &DERIVED_DIGEST,
+            DERIVED_PARAMS,
+        )
+    }
+
+    #[test]
+    fn derived_snapshot_refuses_off_by_one_header() {
+        let dir = tempfile::tempdir().unwrap();
+        write_derived_fixture(
+            dir.path(),
+            4,
+            &[b"abcd", b"efgh", b"ijkl"],
+            &TombstoneBitmap::new(),
+        );
+        let result = load_derived_fixture(dir.path());
+        assert!(matches!(result, Err(SnapshotError::Corrupt(ref message))
+            if message == "node count mismatch: header has 4, forward keys have 3"));
+    }
+
+    #[test]
+    fn derived_snapshot_refuses_graph_count_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        write_derived_fixture(dir.path(), 2, &[b"abcd", b"efgh"], &TombstoneBitmap::new());
+        let result = load_derived_fixture(dir.path());
+        assert!(matches!(result, Err(SnapshotError::Corrupt(ref message))
+            if message == "node count mismatch: graph has 3, forward keys have 2"));
+    }
+
+    #[test]
+    fn derived_snapshot_restores_hidden_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tombstones = TombstoneBitmap::new();
+        tombstones.set(0);
+        tombstones.set(2);
+        write_derived_fixture(dir.path(), 3, &[b"abcd", b"efgh", b"ijkl"], &tombstones);
+        let loaded = load_derived_fixture(dir.path()).unwrap();
+        let hidden_keys: Vec<_> = (0_u32..3)
+            .filter(|&id| loaded.tombstones.is_set(id))
+            .map(|id| loaded.forward_keys[id as usize].as_slice())
+            .collect();
+        assert_eq!(hidden_keys, vec![b"abcd".as_slice(), b"ijkl".as_slice()]);
     }
 
     #[test]

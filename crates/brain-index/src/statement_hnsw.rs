@@ -379,12 +379,14 @@ impl StatementHnswIndex {
         // Widen the search when too few live hits remain or the fetch
         // window may cut through a tie at the result limit.
         let total_nodes = self.forward.len();
-        let mut ef = ef;
+        let mut ef = ef.min(self.params.ef_search_max);
         let mut fetch_k = k.saturating_mul(OVER_FACTOR).min(total_nodes);
-        let mut out: Vec<(StatementId, f32)> = Vec::with_capacity(k);
+        let mut out: Vec<(StatementId, f32)> = Vec::new();
+        // Widening ends at the node count; ef is capped at ef_search_max.
         loop {
             let covered = fetch_k >= total_nodes;
             out.clear();
+            out.reserve_exact(fetch_k);
             let neighbours = if covered {
                 Vec::new()
             } else {

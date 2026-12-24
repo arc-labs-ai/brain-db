@@ -316,8 +316,7 @@ mod corruption {
         assert!(loaded.is_ok(), "the loader panicked instead of refusing");
     }
 
-    /// Run alone: on a host that refuses the ~86 GB reservation this aborts the
-    /// whole test process rather than failing one test.
+    /// An ID map count that exceeds the available body returns BodyError::Truncated.
     #[test]
     fn an_id_map_count_beyond_the_body_is_truncated_not_an_allocation() {
         let mut body = Vec::new();
