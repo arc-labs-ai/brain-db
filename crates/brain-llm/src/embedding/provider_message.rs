@@ -1,8 +1,9 @@
 //! Redacts echoed credentials and embedding inputs from provider diagnostics.
 //! The resulting message is bounded by `MESSAGE_CAP`.
 
-/// Maximum diagnostic bytes, leaving room for the provider error's display prefix.
-const MESSAGE_CAP: usize = 8 * 1024;
+/// A provider diagnostic is relayed to the caller in an error message, so it
+/// is held to the wire spec's free-form text cap (§16.9.1).
+const MESSAGE_CAP: usize = brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES;
 
 const REDACTED: &str = "[redacted]";
 
@@ -143,6 +144,26 @@ mod tests {
             let body = format!("{prefix}{sensitive}");
             assert_eq!(provider_message(body.as_bytes(), key, &[input]), prefix);
         }
+    }
+
+    /// The wire spec's free-form text cap (§16.9.1), written out so the test
+    /// checks the protocol fact rather than the constant it replaces.
+    const SPEC_FREE_FORM_TEXT_BYTES: usize = 4096;
+
+    #[test]
+    fn a_relayed_provider_diagnostic_is_held_to_the_wire_free_form_text_cap() {
+        let json = format!(r#"{{"error":{{"message":"{}"}}}}"#, "y".repeat(6000));
+        assert_eq!(
+            provider_message(json.as_bytes(), "", &[]).len(),
+            SPEC_FREE_FORM_TEXT_BYTES
+        );
+        let plain = "z".repeat(SPEC_FREE_FORM_TEXT_BYTES + 1);
+        assert_eq!(
+            provider_message(plain.as_bytes(), "", &[]).len(),
+            SPEC_FREE_FORM_TEXT_BYTES
+        );
+        let fits = "w".repeat(SPEC_FREE_FORM_TEXT_BYTES);
+        assert_eq!(provider_message(fits.as_bytes(), "", &[]), fits);
     }
 
     #[test]

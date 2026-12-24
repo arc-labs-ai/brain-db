@@ -55,6 +55,7 @@ pub mod similarity_calibration;
 mod text;
 pub mod time;
 pub mod truth;
+pub mod wire_field_caps;
 pub mod worker_defaults;
 pub mod worker_state;
 

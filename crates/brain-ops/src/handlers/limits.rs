@@ -10,15 +10,13 @@
 //! Each cap is either derived from a constraint named in its own comment or
 //! labelled policy; there is no third kind.
 
+use brain_core::wire_field_caps::FREE_FORM_TEXT_MAX_BYTES;
+
 use crate::error::OpError;
 
 /// Identifier-ish string cap from the wire spec's universal field-cap table
 /// (§16.9.1): a name a caller types, looks up and indexes on.
 const IDENTIFIER_STRING_MAX_BYTES: usize = 256;
-
-/// Free-form text cap from the wire spec's universal field-cap table (§16.9.1):
-/// prose a human writes for another human to read back.
-const FREE_FORM_TEXT_MAX_BYTES: usize = 4096;
 
 /// Opaque blob cap from the wire spec's universal field-cap table (§16.9.1):
 /// bytes the server stores and returns without interpreting.
