@@ -1,8 +1,15 @@
 //! Exact (flat) cosine vector index for one space's in-memory vectors.
 //!
-//! Rows live in one contiguous `Vec<f32>` of `VECTOR_DIM`-lane vectors with
-//! parallel key, partition, model and norm arrays. Removal is swap-remove, so
-//! every array stays dense and row `i` of each array describes the same entry.
+//! Rows live in one contiguous `Vec<f32>` of `VECTOR_DIM`-lane unit directions
+//! with parallel key, partition, model and direction-flag arrays. Removal is
+//! swap-remove, so every array stays dense and row `i` of each array describes
+//! the same entry.
+//!
+//! A row stores its vector's [`UnitDirection`], whose norm is taken in f64, so a
+//! vector of any finite non-zero scale scores by its direction alone: a score
+//! is a dot product of two unit vectors and can neither overflow nor divide by
+//! a norm that underflowed. A vector with no direction (zero or non-finite) is
+//! held but never scores.
 //!
 //! An index holds at most the capacity its owner sizes it for from its memory
 //! budget. A query scores every row: O(n · `VECTOR_DIM`) multiply-adds for
@@ -69,7 +76,7 @@ pub struct FlatVectorIndex<K> {
     keys: Vec<K>,
     partitions: Vec<VectorTag>,
     models: Vec<VectorTag>,
-    norms: Vec<f32>,
+    directed: Vec<bool>,
 }
 
 impl<K: Copy + Ord> FlatVectorIndex<K> {
@@ -77,7 +84,7 @@ impl<K: Copy + Ord> FlatVectorIndex<K> {
     pub const ROW_BYTES: usize = VECTOR_DIM * size_of::<f32>()
         + size_of::<K>()
         + 2 * size_of::<VectorTag>()
-        + size_of::<f32>();
+        + size_of::<bool>();
 
     /// An empty index that refuses inserts beyond `capacity` rows. Memory is
     /// reserved as rows arrive, never beyond `capacity`.
@@ -90,7 +97,7 @@ impl<K: Copy + Ord> FlatVectorIndex<K> {
             keys: Vec::new(),
             partitions: Vec::new(),
             models: Vec::new(),
-            norms: Vec::new(),
+            directed: Vec::new(),
         }
     }
 
@@ -119,7 +126,7 @@ impl<K: Copy + Ord> FlatVectorIndex<K> {
         self.keys.reserve_exact(extra);
         self.partitions.reserve_exact(extra);
         self.models.reserve_exact(extra);
-        self.norms.reserve_exact(extra);
+        self.directed.reserve_exact(extra);
         self.reserved_rows = target;
     }
 }
@@ -134,12 +141,14 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
         model: VectorTag,
         vector: &[f32; VECTOR_DIM],
     ) -> Result<(), FlatIndexFull> {
-        let norm = dot(vector, vector).sqrt();
+        let direction = UnitDirection::new(vector);
+        let directed = direction.is_some();
+        let lanes = direction.map_or([0.0; VECTOR_DIM], |unit| unit.0);
         if let Some(row) = self.position(key) {
-            self.vectors[row * VECTOR_DIM..(row + 1) * VECTOR_DIM].copy_from_slice(vector);
+            self.vectors[row * VECTOR_DIM..(row + 1) * VECTOR_DIM].copy_from_slice(&lanes);
             self.partitions[row] = partition;
             self.models[row] = model;
-            self.norms[row] = norm;
+            self.directed[row] = directed;
             return Ok(());
         }
         if self.keys.len() >= self.capacity {
@@ -148,11 +157,11 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
             });
         }
         self.reserve_one();
-        self.vectors.extend_from_slice(vector);
+        self.vectors.extend_from_slice(&lanes);
         self.keys.push(key);
         self.partitions.push(partition);
         self.models.push(model);
-        self.norms.push(norm);
+        self.directed.push(directed);
         Ok(())
     }
 
@@ -169,7 +178,7 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
         self.keys.swap_remove(row);
         self.partitions.swap_remove(row);
         self.models.swap_remove(row);
-        self.norms.swap_remove(row);
+        self.directed.swap_remove(row);
         true
     }
 
@@ -177,20 +186,15 @@ impl<K: Copy + Ord> SpaceVectorIndex<K> for FlatVectorIndex<K> {
     where
         F: FnMut(&VectorTag, &VectorTag) -> bool,
     {
-        let query_norm = dot(query, query).sqrt();
-        if k == 0 || !usable_norm(query_norm) {
+        let Some(query) = UnitDirection::new(query).filter(|_| k > 0) else {
             return Vec::new();
-        }
+        };
         let mut best: Vec<(K, f32)> = Vec::with_capacity(k.min(self.keys.len()));
         for row in 0..self.keys.len() {
-            let norm = self.norms[row];
-            if !usable_norm(norm) || !filter(&self.partitions[row], &self.models[row]) {
+            if !self.directed[row] || !filter(&self.partitions[row], &self.models[row]) {
                 continue;
             }
-            let score = dot(query, self.row(row)) / (query_norm * norm);
-            if !score.is_finite() {
-                continue;
-            }
+            let score = unit_cosine(query.as_slice(), self.row(row));
             let candidate = (self.keys[row], score);
             if best.len() == k {
                 if !ranks_before(candidate, best[k - 1]) {
@@ -237,7 +241,7 @@ impl UnitDirection {
     }
 
     pub fn cosine(&self, other: &Self) -> f32 {
-        dot(&self.0, &other.0).clamp(-1.0, 1.0)
+        unit_cosine(&self.0, &other.0)
     }
 }
 
@@ -246,8 +250,10 @@ pub fn cosine(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> Option<f32> {
     Some(UnitDirection::new(a)?.cosine(&UnitDirection::new(b)?))
 }
 
-fn usable_norm(norm: f32) -> bool {
-    norm.is_finite() && norm > 0.0
+/// Cosine of two unit directions: their dot product, held to [-1, 1] against
+/// rounding.
+fn unit_cosine(a: &[f32], b: &[f32]) -> f32 {
+    dot(a, b).clamp(-1.0, 1.0)
 }
 
 /// Higher score first; equal scores order by ascending key.
@@ -465,7 +471,7 @@ mod tests {
     fn flat_bytes_match_layout() {
         assert_eq!(
             FlatVectorIndex::<u64>::ROW_BYTES,
-            VECTOR_DIM * 4 + 8 + 16 + 16 + 4
+            VECTOR_DIM * 4 + 8 + 16 + 16 + 1
         );
         let mut index = FlatVectorIndex::with_capacity(100);
         assert_eq!(index.bytes(), 0);
@@ -483,7 +489,7 @@ mod tests {
         assert_eq!(index.bytes(), 100 * FlatVectorIndex::<u64>::ROW_BYTES);
         assert_eq!(index.vectors.len(), 100 * VECTOR_DIM);
         assert!(index.keys.capacity() >= 100);
-        assert!(index.norms.capacity() >= 100);
+        assert!(index.directed.capacity() >= 100);
     }
 
     #[test]

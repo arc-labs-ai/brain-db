@@ -1387,8 +1387,8 @@ const SLOT_STORE_FDS: usize = 1;
 
 /// Heap bytes one row of a resident space's warm vector index occupies: a
 /// `VECTOR_DIM`-lane `f32` vector, a 16-byte key, 16-byte partition and model
-/// tags, and the vector's norm.
-pub const WARM_VECTOR_ROW_BYTES: u64 = (crate::VECTOR_DIM * 4 + 16 + 16 + 16 + 4) as u64;
+/// tags, and a one-byte flag for whether the vector has a direction.
+pub const WARM_VECTOR_ROW_BYTES: u64 = (crate::VECTOR_DIM * 4 + 16 + 16 + 16 + 1) as u64;
 
 /// The fewest rows one warm vector index holds: one warming step, so the
 /// smallest slot still completes the step it starts.
@@ -3720,7 +3720,7 @@ mod tests {
 
     #[test]
     fn slot_store_warm_vector_rows_fit_one_page_cache_within_bounds() {
-        assert_eq!(WARM_VECTOR_ROW_BYTES, 4148);
+        assert_eq!(WARM_VECTOR_ROW_BYTES, 4145);
         let store_at = |share| space_registry_at(share, 15).slot_store();
         for share in [0, MIB, 64 * MIB, GIB, 4 * GIB, 64 * GIB, u64::MAX] {
             let store = store_at(share);
@@ -3743,7 +3743,7 @@ mod tests {
             );
         }
         assert_eq!(store_at(0).warm_vector_rows().get(), MIN_WARM_VECTOR_ROWS);
-        assert_eq!(store_at(GIB).warm_vector_rows().get(), 2022);
+        assert_eq!(store_at(GIB).warm_vector_rows().get(), 2023);
         assert_eq!(
             store_at(u64::MAX).warm_vector_rows().get(),
             (MAX_SPACE_SLOT_CACHE_BYTES / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES)
