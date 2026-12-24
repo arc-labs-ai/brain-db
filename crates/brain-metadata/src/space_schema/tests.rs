@@ -918,6 +918,83 @@ impl Fixture {
     }
 }
 
+fn assert_prepare_refused(
+    fx: &Fixture,
+    request: &SpaceSchemaRequest,
+    expected: SpaceSchemaRefusal,
+) {
+    let activation = fx.activation();
+    let active = fx.active().unwrap();
+    let txn = fx.db.statement_write_txn().unwrap();
+    let err = prepare_schema_activation(&txn, request, SchemaSnapshotLimits::EMBEDDED, Lsn(10))
+        .unwrap_err();
+    let SpaceSchemaError::Refused(refusal) = err else {
+        panic!("expected schema refusal, got {err:?}");
+    };
+    assert_eq!(refusal, expected);
+    txn.commit().unwrap();
+    assert_eq!(fx.activation(), activation);
+    let after = fx.active().unwrap();
+    assert_eq!(after.version(), active.version());
+    assert_eq!(after.decls(), active.decls());
+}
+
+#[test]
+fn prepare_refuses_violating_adoption_before_sealing() {
+    let fx = fixture();
+    let initial = decls(&["org:person"], vec![]);
+    fx.commit(&fx.request(1, SpaceSchemaMode::Merge(initial), 1), 10)
+        .unwrap();
+    let role = fx.intern("org:role");
+    let statement = fx.seed_statement(fx.scope, role);
+    let upload = overlay(
+        r#"
+namespace org
+
+define entity_type person {}
+define predicate role {
+    kind: Attribute
+    subject: Entity<person>
+    object: Value<text>
+    stateful: true
+    volatile: true
+}
+"#,
+    );
+    assert_prepare_refused(
+        &fx,
+        &fx.request(2, SpaceSchemaMode::Merge(upload), 2),
+        SpaceSchemaRefusal::AdoptionViolated {
+            predicate: "org:role".into(),
+            statement: statement.into(),
+        },
+    );
+}
+
+#[test]
+fn prepare_refuses_removing_vocabulary_in_use_before_sealing() {
+    let fx = fixture();
+    let role = fx.intern("org:role");
+    let initial = decls(
+        &[],
+        vec![predicate("org:role", PredicateCardinality::Single, true)],
+    );
+    fx.commit(&fx.request(1, SpaceSchemaMode::Merge(initial), 1), 10)
+        .unwrap();
+    fx.seed_statement(fx.scope, role);
+    let upload = SpaceSchemaMode::Drop {
+        qualified_names: vec![name("org:role")],
+    };
+    assert_prepare_refused(
+        &fx,
+        &fx.request(2, upload, 2),
+        SpaceSchemaRefusal::VocabularyInUse {
+            kind: "predicate",
+            name: "org:role".into(),
+        },
+    );
+}
+
 /// Classification follows the space vocabulary and leaves sibling spaces independent.
 #[test]
 fn classification_follows_active_space_declarations() {

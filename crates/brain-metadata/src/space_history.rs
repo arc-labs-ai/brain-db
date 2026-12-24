@@ -1055,6 +1055,57 @@ mod tests {
     }
 
     #[test]
+    fn as_of_respects_a_lowered_retention_cap_before_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("history.redb")).unwrap();
+        let memory = MemoryId::pack(7, 1, 1);
+        let age = NonZeroU64::new(100).unwrap();
+        let original = HistoryRetention::new(NonZeroU32::new(4).unwrap(), age);
+        let lowered = HistoryRetention::new(NonZeroU32::new(2).unwrap(), age);
+        let txn = db.begin_write().unwrap();
+        initialize_history(&txn).unwrap();
+        for stamp in 1..=5 {
+            let change = if stamp % 2 == 0 {
+                HistoryChange::Forgotten(HistoryForgetMode::Soft)
+            } else {
+                HistoryChange::Restored
+            };
+            let event = HistoryEvent {
+                change,
+                by_memory: None,
+                actor: None,
+            };
+            append_history(&txn, memory, stamp, stamp, &[event], original).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let before = HistorySnapshot::open(&read, original, 6).unwrap();
+        before.require_as_of(memory, 2).unwrap();
+        let after = HistorySnapshot::open(&read, lowered, 6).unwrap();
+        let floor = HistoryPosition::new(3, 3, 0);
+        assert!(matches!(
+            after.require_as_of(memory, 2),
+            Err(HistoryStoreError::Trimmed(position)) if position == floor
+        ));
+        let section = HistorySection::LinkEndpointLifecycle;
+        assert!(matches!(
+            after.section_changes_since(memory, section, 2),
+            Err(HistoryStoreError::Trimmed(position)) if position == floor
+        ));
+        after.require_as_of(memory, 3).unwrap();
+        let positions = after
+            .section_changes_since(memory, section, 3)
+            .unwrap()
+            .map(|entry| entry.unwrap().position)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            positions,
+            [HistoryPosition::new(5, 5, 0), HistoryPosition::new(4, 4, 0)]
+        );
+    }
+
+    #[test]
     fn memories_history_timeline_visits() {
         use redb::ReadableTableMetadata;
 

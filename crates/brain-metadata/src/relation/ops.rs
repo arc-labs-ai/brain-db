@@ -2675,6 +2675,67 @@ mod tests {
     }
 
     #[test]
+    fn supersede_refuses_tombstoned_and_merged_endpoints_before_writes() {
+        use crate::entity::merge::{merge_entity, MergeActor};
+        use crate::entity::ops::entity_tombstone;
+        use crate::tables::entity_mention::fixture_entity_keys;
+
+        let (_dir, mut db) = open_db();
+        let from = make_entity(&mut db, "from");
+        let to = make_entity(&mut db, "to");
+        let tombstoned = make_entity(&mut db, "tombstoned");
+        let merged = make_entity(&mut db, "merged");
+        let ty = intern_type(&mut db, "directed", Cardinality::ManyToMany, false);
+        let old = fresh_rel(ty, from, to, false);
+        let session = brain_core::SessionId::NONE;
+        create_in_session(&mut db, session, &old);
+
+        let txn = db.statement_write_txn().unwrap();
+        entity_tombstone(&txn, &fixture_entity_keys(), tombstoned).unwrap();
+        merge_entity(
+            &txn,
+            to,
+            merged,
+            0.99,
+            "duplicate".into(),
+            MergeActor::System,
+            60,
+            10,
+        )
+        .unwrap();
+        let replacements = [
+            (tombstoned, fresh_rel(ty, tombstoned, to, false)),
+            (merged, fresh_rel(ty, from, merged, false)),
+        ];
+        for (unavailable, replacement) in &replacements {
+            let result = supersede_relation(
+                &txn,
+                test_scope(),
+                &RelationAttribution::Unattributed,
+                session,
+                old.id,
+                replacement,
+                11,
+                Supersession::Cardinality,
+            );
+            let Err(err) = result else {
+                panic!("superseded onto unavailable endpoint {unavailable:?}");
+            };
+            assert!(matches!(err, RelationOpError::UnknownEntity(id) if id == *unavailable));
+        }
+        txn.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let table = read.open_table(RELATION_METADATA_TABLE).unwrap();
+        let row = table.get(&old.id.to_bytes()).unwrap().unwrap().value();
+        assert!(row.is_current());
+        assert_eq!(relation_from_metadata(old.id, &row), old);
+        for (_, replacement) in replacements {
+            assert!(table.get(&replacement.id.to_bytes()).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn supersede_refuses_nonresident_endpoints_without_changing_the_old_relation() {
         let (_dir, mut db) = open_db();
         let from = make_entity(&mut db, "supersede-from");
