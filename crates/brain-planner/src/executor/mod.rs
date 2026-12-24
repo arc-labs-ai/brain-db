@@ -54,16 +54,16 @@ pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, EvidenceOmissions, ExactRecallInputs,
     ExactRecallMetrics, ExactRecallOutput, HitRowSource, PathEdge, PinnedRecordsSnapshot,
-    ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallReadPolicy, RecalledWalk,
-    RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot,
-    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, ResidentSpaceWrite, StampedEncode, VectorLaneOutcome, WalkCompletion,
-    WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy,
+    RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle,
+    ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite, StampedEncode,
+    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBudget, AnnBuildStep, AnnGraph,
-    EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange, MemoryRevision,
-    PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
+    AnnStepRead, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange,
+    MemoryRevision, PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
     ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
     StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementVisibility,
     StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait, WarmState, WarmStep,

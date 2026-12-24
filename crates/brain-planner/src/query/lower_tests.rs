@@ -664,6 +664,56 @@ fn leaf_estimates(plan: &PhysicalPlan) -> Vec<(AccessStrategy, Estimate)> {
     leaves
 }
 
+/// Planning reads the space's statistics as values only, so lowering a recall over a
+/// million rows takes no longer than the slowest of the same plans over a thousand.
+#[test]
+fn planning_time_does_not_grow_with_the_space_row_count() {
+    use std::time::Instant;
+    // Odd, so the median is one observed plan; large enough that the thousand-row run's
+    // slowest plan covers scheduler noise on the test host.
+    const SAMPLES: usize = 1001;
+    let bound = bound(3, Some(384));
+    let logical = recall(&bound, true);
+    let stats = |rows: u64| {
+        observed(rows, rows, LexicalState::Ready).with_vector_access(VectorAccessStats::new(
+            AnnState::Ready {
+                nodes: rows,
+                tombstoned: 0,
+            },
+            VectorCosts::new(
+                Some(Duration::from_micros(1)),
+                Some(Duration::from_millis(1)),
+                Some(Duration::from_millis(1)),
+            ),
+            Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        ))
+    };
+    let time = |rows: u64| {
+        let mut samples: Vec<Duration> = (0..SAMPLES)
+            .map(|_| {
+                let stats = stats(rows);
+                let started = Instant::now();
+                let plan = planned(&bound, &logical, None, stats).unwrap();
+                let elapsed = started.elapsed();
+                std::hint::black_box(plan);
+                elapsed
+            })
+            .collect();
+        samples.sort_unstable();
+        samples
+    };
+    time(1_000);
+    let small = time(1_000);
+    let large = time(1_000_000);
+    let slowest_small = *small.last().unwrap();
+    let median_large = large[SAMPLES / 2];
+    assert!(
+        median_large <= slowest_small,
+        "planning over 1M rows (median {median_large:?}) is slower than the slowest plan over 1k rows ({slowest_small:?})"
+    );
+}
+
 #[test]
 fn a_space_past_any_row_count_lowers_a_vector_lane() {
     let bound = bound(3, Some(384));

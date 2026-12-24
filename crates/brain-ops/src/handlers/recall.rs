@@ -26,7 +26,7 @@ use brain_planner::executor::{
     execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
     EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
     ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
-    RecallLaneMetrics, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
+    RecallLaneMetrics, RecallPlanning, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
     ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
     StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome,
     WeighingAccount,
@@ -1402,6 +1402,7 @@ impl ResidentRecall {
         let vector = VectorRead {
             planned: planned_vector.get(),
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
+            planning: output.planning(),
         };
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
@@ -1634,11 +1635,12 @@ fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
 }
 
 /// The memory-vector lane of one recall: the access the plan chose and what the executor
-/// carried out.
+/// carried out, with how long the recall took to plan.
 #[derive(Clone, Copy, Default)]
 struct VectorRead {
     planned: Option<VectorAccess>,
     outcome: Option<VectorReadOutcome>,
+    planning: Option<RecallPlanning>,
 }
 
 /// What the memory-vector lane carried out, as the frame and its trace report it.
@@ -1687,8 +1689,12 @@ fn recall_degraded(
         .max_by_key(|marker| marker.severity())
 }
 
+/// A duration in whole microseconds, saturating.
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
-    let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     let (path, ef) = match access.path() {
         VectorPath::Exact => (RecallTraceVectorPath::Exact, None),
         VectorPath::Ann { ef } => (
@@ -2146,6 +2152,10 @@ fn resident_recall_trace(
             after_order: Vec::new(),
         }),
         total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + cue_embed.ms,
+        plan_micros: vector.planning.map(|planning| micros(planning.total())),
+        plan_stats_micros: vector
+            .planning
+            .map(|planning| micros(planning.statistics())),
         fusion,
         assembly: RecallTraceAssembly {
             graph_only: memory_ids_wire(stages.graph_only),
@@ -3551,6 +3561,7 @@ pub mod tests {
                 rows_scored: 40,
                 elapsed: Duration::from_micros(450),
             }),
+            planning: None,
         };
         let trace = resident_recall_trace(Some(stages), space, cue_embed, vector, ids, &answer);
         let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();

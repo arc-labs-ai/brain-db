@@ -1090,6 +1090,8 @@ mod tests {
                     after_order: Vec::new(),
                 }),
                 total_latency_ms: 4.75,
+                plan_micros: Some(31),
+                plan_stats_micros: Some(12),
                 fusion: None,
                 space_reads: Vec::new(),
                 assembly: RecallTraceAssembly {

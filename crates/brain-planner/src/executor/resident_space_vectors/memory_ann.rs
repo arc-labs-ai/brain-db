@@ -307,6 +307,24 @@ impl PinnedAnn {
     }
 }
 
+/// One build step's rows, read from a vector snapshot and not yet in the index. Inserting
+/// them ([`MemoryAnn::absorb`]) needs no snapshot, so the generation's frame reader is free
+/// for recalls while the graph grows.
+pub struct AnnStepRows {
+    graph: Arc<AnnGraph>,
+    rows: Vec<(MemoryId, [f32; VECTOR_DIM])>,
+    last: Option<MemoryId>,
+    done: bool,
+    visited: usize,
+}
+
+/// What reading one build step found: rows to insert, or the step's outcome when the index
+/// is not building.
+pub enum AnnStepRead {
+    Rows(AnnStepRows),
+    Finished(AnnBuildStep),
+}
+
 /// What one build step left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnBuildStep {
@@ -423,22 +441,36 @@ impl MemoryAnn {
         true
     }
 
-    /// Read the next [`WARM_ROWS_PER_STEP`] memory rows after the build's
-    /// cursor and insert the active ones with a usable vector. Rows are read
-    /// and inserted outside the slot lock.
+    /// [`Self::read_step`] then [`Self::absorb`] in one call.
     ///
     /// # Errors
-    /// A foreign snapshot, or a row or frame that cannot be read.
+    /// As [`Self::read_step`].
     pub fn build_step(
         &self,
         snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     ) -> Result<AnnBuildStep, SpaceVectorsError> {
+        Ok(match self.read_step(snapshot)? {
+            AnnStepRead::Rows(rows) => self.absorb(rows),
+            AnnStepRead::Finished(step) => step,
+        })
+    }
+
+    /// Read the next [`WARM_ROWS_PER_STEP`] memory rows after the build's cursor and keep
+    /// the active ones with a usable vector, outside the slot lock. The rows enter the index
+    /// only through [`Self::absorb`], which the caller runs after releasing the snapshot.
+    ///
+    /// # Errors
+    /// A foreign snapshot, or a row or frame that cannot be read.
+    pub fn read_step(
+        &self,
+        snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    ) -> Result<AnnStepRead, SpaceVectorsError> {
         snapshot.require(self.identity)?;
         let (graph, from) = match &*self.slot.lock() {
             Slot::Building { graph, after } => (Arc::clone(graph), *after),
-            Slot::Ready(_) => return Ok(AnnBuildStep::Ready),
-            Slot::OverBudget => return Ok(AnnBuildStep::OverBudget),
-            Slot::Absent | Slot::Wanted => return Ok(AnnBuildStep::Idle),
+            Slot::Ready(_) => return Ok(AnnStepRead::Finished(AnnBuildStep::Ready)),
+            Slot::OverBudget => return Ok(AnnStepRead::Finished(AnnBuildStep::OverBudget)),
+            Slot::Absent | Slot::Wanted => return Ok(AnnStepRead::Finished(AnnBuildStep::Idle)),
         };
         let table = snapshot.txn.open_table(MEMORIES_TABLE)?;
         let lower = from.map_or(std::ops::Bound::Unbounded, |id| {
@@ -467,27 +499,46 @@ impl MemoryAnn {
                 rows.push((id, vector));
             }
         }
-        drop(table);
+        Ok(AnnStepRead::Rows(AnnStepRows {
+            graph,
+            rows,
+            last,
+            done,
+            visited,
+        }))
+    }
+
+    /// Insert one step's rows into the graph they were read for, outside the slot lock, and
+    /// advance the build; a graph the slot no longer holds (invalidated meanwhile) is left
+    /// alone and the step reports `Idle`.
+    pub fn absorb(&self, step: AnnStepRows) -> AnnBuildStep {
+        let AnnStepRows {
+            graph,
+            rows,
+            last,
+            done,
+            visited,
+        } = step;
         let absorbed = graph.absorb_step(&rows, last, done);
         drop(rows);
         let mut slot = self.slot.lock();
         if !slot.holds(&graph) {
-            return Ok(AnnBuildStep::Idle);
+            return AnnBuildStep::Idle;
         }
         if absorbed.is_err() {
             *slot = Slot::OverBudget;
-            return Ok(AnnBuildStep::OverBudget);
+            return AnnBuildStep::OverBudget;
         }
         if done {
             *slot = Slot::Ready(graph);
-            return Ok(AnnBuildStep::Ready);
+            return AnnBuildStep::Ready;
         }
         if let Slot::Building { after, .. } = &mut *slot {
             *after = (*after).max(last);
         }
-        Ok(AnnBuildStep::Building {
+        AnnBuildStep::Building {
             rows: u32::try_from(visited).unwrap_or(u32::MAX),
-        })
+        }
     }
 
     /// Insert vectors a committed write produced into a building or ready

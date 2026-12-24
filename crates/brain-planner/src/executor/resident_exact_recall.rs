@@ -1690,6 +1690,28 @@ pub struct ExactRecallOutput {
     evidence: RecallEvidence,
     walk: Option<RecalledWalk>,
     vector: Option<VectorLaneOutcome>,
+    planning: Option<RecallPlanning>,
+}
+
+/// How long a planned recall took to plan, read from the clock around planning only: the
+/// space statistics read from the snapshot, and the whole plan (statistics, the recall
+/// read's admission and lowering) up to the first executed operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecallPlanning {
+    statistics: Duration,
+    total: Duration,
+}
+
+impl RecallPlanning {
+    #[must_use]
+    pub const fn statistics(&self) -> Duration {
+        self.statistics
+    }
+
+    #[must_use]
+    pub const fn total(&self) -> Duration {
+        self.total
+    }
 }
 
 /// What the memory-vector lane carried out: the planned path, the rows it read, the rows
@@ -1742,6 +1764,12 @@ impl ExactRecallOutput {
     /// the recall read nothing.
     pub fn vector_outcome(&self) -> Option<VectorLaneOutcome> {
         self.vector
+    }
+
+    /// How long the recall took to plan; `None` for a recall executed from a plan made
+    /// elsewhere.
+    pub fn planning(&self) -> Option<RecallPlanning> {
+        self.planning
     }
 
     /// What the hits' matched statements and the planned sets state; empty
@@ -2717,6 +2745,7 @@ impl ResidentSpaceRead {
             .with_snapshot(|snapshot| {
                 let check = inputs.candidate_check(snapshot.txn);
                 let accepts = |row: &MemoryMetadata| accepts(row) && check.accepts(row);
+                let planning_started = Instant::now();
                 let vector_access = inputs
                     .memory_access
                     .as_ref()
@@ -2733,11 +2762,16 @@ impl ResidentSpaceRead {
                     },
                     vector_access,
                 )?;
+                let statistics = planning_started.elapsed();
                 let admitted =
                     resident.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
                 let planned = match plan(stats, admitted.as_ref()) {
                     Ok(planned) => planned,
                     Err(error) => return Ok(Err(error)),
+                };
+                let planning = RecallPlanning {
+                    statistics,
+                    total: planning_started.elapsed(),
                 };
                 let execute = Instant::now();
                 let mut output = resident.execute_recall(
@@ -2751,6 +2785,7 @@ impl ResidentSpaceRead {
                 if let Some(access) = &inputs.memory_access {
                     access.record(output.vector, execute.elapsed());
                 }
+                output.planning = Some(planning);
                 if let Some(read) = admitted.as_ref() {
                     let walk = output.walk.take();
                     output.evidence = RecallEvidence::read(
@@ -3910,6 +3945,7 @@ impl ResidentSpaceUse {
             evidence: RecallEvidence::default(),
             walk: walk_outcome,
             vector: vector_outcome,
+            planning: None,
         })
     }
 

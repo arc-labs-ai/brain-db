@@ -12,7 +12,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_planner::executor::{
-    with_vector_snapshot, AnnBuildStep, ResidentSpaceVectors, SpaceVectorsError,
+    with_vector_snapshot, AnnBuildStep, AnnStepRead, ResidentSpaceVectors, SpaceVectorsError,
 };
 use tracing::Instrument;
 
@@ -139,11 +139,17 @@ async fn build_memory_ann(
         let (step, nodes, bytes) = brain_blocking::spawn(move || {
             span.in_scope(|| {
                 let ann = generation.memory_ann();
+                // The rows are read under the generation's frame reader; the graph grows after
+                // it is released, so recalls of the generation never wait on inserts.
                 let step = with_vector_snapshot::<_, SpaceVectorsError>(
                     read.records(),
                     read.keys(),
-                    |snapshot| ann.build_step(snapshot),
-                );
+                    |snapshot| ann.read_step(snapshot),
+                )
+                .map(|read| match read {
+                    AnnStepRead::Rows(rows) => ann.absorb(rows),
+                    AnnStepRead::Finished(step) => step,
+                });
                 if step.is_err() {
                     ann.invalidate();
                 }

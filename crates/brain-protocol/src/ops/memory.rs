@@ -2814,6 +2814,14 @@ pub struct RecallTrace {
     pub rerank: Option<RecallTraceRerank>,
     /// End-to-end wall-time of the retrieval execution, in milliseconds.
     pub total_latency_ms: f64,
+    /// Planning wall-time in microseconds, from reading the space's statistics to the
+    /// finished plan (statistics, the recall read's admission and lowering), before any
+    /// lane ran. Absent when the recall executed a plan made elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_micros: Option<u64>,
+    /// The part of `plan_micros` spent reading the space's statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_stats_micros: Option<u64>,
     /// Full-detail mode only: per-fused-item score breakdown by
     /// contributing lane. `None` when trace detail wasn't requested or
     /// fusion produced nothing.

@@ -3073,6 +3073,8 @@ define predicate calibrated {
                 after_order: Vec::new(),
             }),
             total_latency_ms: 4.75,
+            plan_micros: None,
+            plan_stats_micros: None,
             fusion: None,
             space_reads: Vec::new(),
             assembly: RecallTraceAssembly {
