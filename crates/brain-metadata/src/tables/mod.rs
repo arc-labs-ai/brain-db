@@ -36,6 +36,7 @@ pub use memory_counts::{
     apply_memory_count_delta, read_memory_counts, read_memory_counts_with_dirty,
     recount_memory_counts, MemoryCountDelta, MemoryCountError, MemoryCounts,
 };
+pub mod memory_ivf_list;
 pub mod memory_payload;
 pub mod memory_source;
 pub mod merge;
@@ -276,6 +277,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::space_stats::materialize(wtxn)?;
     let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     vector_pointer::materialize_vector_placement_tables(wtxn)?;
+    memory_ivf_list::materialize(wtxn)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_MEMORY_TABLE)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_BY_EXTRACTOR_TABLE)?;

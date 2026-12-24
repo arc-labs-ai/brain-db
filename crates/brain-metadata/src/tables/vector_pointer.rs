@@ -22,6 +22,7 @@ use redb::{
 };
 
 use super::memory::{MemoryMetadata, MEMORIES_TABLE};
+use super::memory_ivf_list::MembershipTableError;
 use super::scope::RowScope;
 
 /// Which key opens the frame row this pointer names.
@@ -234,6 +235,15 @@ pub enum VectorPointerOpError {
     },
 }
 
+impl From<MembershipTableError> for VectorPointerOpError {
+    fn from(error: MembershipTableError) -> Self {
+        match error {
+            MembershipTableError::Storage(source) => Self::Storage(source),
+            MembershipTableError::Table(source) => Self::Table(source),
+        }
+    }
+}
+
 /// Store `memory_id`'s exact frame placement in the caller's write transaction.
 ///
 /// Requires a complete [`VectorPointer`]; an unplaced vector cannot be stored.
@@ -300,6 +310,9 @@ pub fn memory_vector_pointer_get(
 
 /// Remove `memory_id`'s placement in the caller's write transaction.
 ///
+/// Removing a pointer also removes the memory's IVF membership row and counts
+/// its code as dead in that list.
+///
 /// An absent id is a no-op. Removing a pointer does not remove its frame or any
 /// other row in that frame. The caller coordinates the memory's deletion in this
 /// transaction and frame reclamation after readers no longer need the frame.
@@ -330,6 +343,7 @@ pub fn memory_vector_pointer_remove(
         )?;
         (scope, old)
     };
+    super::memory_ivf_list::remove_memory(wtxn, memory_id)?;
     mark_reclaim_endpoints(wtxn, scope, std::iter::once(old))
 }
 
