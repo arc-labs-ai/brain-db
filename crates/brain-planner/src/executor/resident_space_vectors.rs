@@ -21,6 +21,10 @@
 //!
 //! [`MemoryAnn`] is the generation's approximate memory index for recall,
 //! built on demand and charged to the shard's [`AnnBudget`].
+//!
+//! [`DiskIvf`] holds the generation's published disk-tier view. The driver
+//! supplies one batch of manifest reads, and probes keep the decoded view
+//! and its budget reservation alive through their shared pin.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -41,11 +45,22 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
+mod disk_ivf;
 mod hype;
 mod memory_ann;
 mod statements;
 mod warm_readiness;
 
+#[expect(
+    unused_imports,
+    reason = "the executor facade exposes these when disk IVF is wired"
+)]
+pub use disk_ivf::{
+    open_chunk, Calibration, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused,
+    CorruptCause, DiskIvf, DiskIvfList, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain,
+    L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused, ManifestOpener, ManifestPayload,
+    PayloadError, PayloadRefusal, PinnedBytes, ViewBudget, ViewLoadError,
+};
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
 pub use memory_ann::{
     ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, AnnStepRead, MemoryAnn, PinnedAnn,
@@ -569,6 +584,7 @@ pub struct ResidentSpaceVectors {
     statements: ResidentStatementVectors,
     hype: ResidentHypeVectors,
     memory_ann: MemoryAnn,
+    disk_ivf: DiskIvf,
 }
 
 impl ResidentSpaceVectors {
@@ -590,6 +606,7 @@ impl ResidentSpaceVectors {
             hype: ResidentHypeVectors::cold(),
             memory_ann: MemoryAnn::new(identity, IndexParams::default())
                 .expect("the default index parameters are in range"),
+            disk_ivf: DiskIvf::new(),
         })
     }
 
@@ -614,6 +631,11 @@ impl ResidentSpaceVectors {
     /// The generation's approximate memory index for recall.
     pub fn memory_ann(&self) -> &MemoryAnn {
         &self.memory_ann
+    }
+
+    /// The generation's published disk-tier memory index.
+    pub fn disk_ivf(&self) -> &DiskIvf {
+        &self.disk_ivf
     }
 
     /// Whether `set` is ready for a recall; `None` while a change holds it.

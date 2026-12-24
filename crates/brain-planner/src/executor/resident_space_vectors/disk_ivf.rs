@@ -1,0 +1,1276 @@
+//! Resident directory and publication state of one generation's disk IVF index.
+
+use std::collections::HashMap;
+use std::mem::{size_of, size_of_val};
+use std::sync::{Arc, Weak};
+
+use brain_core::VECTOR_DIM;
+use brain_storage::vector_index::{
+    ChunkPointer, IndexBinding, Manifest, ManifestChain, ManifestError,
+};
+use parking_lot::Mutex;
+
+mod payload;
+
+use payload::{base_chunks_at, DELTA_UPDATES_AT};
+pub use payload::{
+    Calibration, ChunkEntry, ChunkLevel, KeyDomain, L0Range, ListRow, ListUpdate, ManifestPayload,
+    PayloadError, PayloadRefusal,
+};
+
+/// Opens the payload under the space payload key, authenticating the manifest's associated bytes.
+pub trait ManifestOpener: Send + Sync {
+    fn open(&self, manifest: &Manifest) -> Result<Vec<u8>, ManifestOpenRefused>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestOpenRefused {
+    #[error("space payload key unavailable")]
+    NoKey,
+    #[error("manifest payload seal unreadable")]
+    Unreadable,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ViewLoadError {
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("cannot open manifest {sequence}: {refused}")]
+    Open {
+        sequence: u64,
+        #[source]
+        refused: ManifestOpenRefused,
+    },
+    #[error("cannot apply manifest {sequence}: {source}")]
+    Payload {
+        sequence: u64,
+        #[source]
+        source: PayloadError,
+    },
+    #[error("manifest {sequence} regresses the erasure epoch from {previous} to {found}")]
+    EpochRegressed {
+        sequence: u64,
+        previous: u64,
+        found: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskIvfList {
+    radius: f32,
+    codes: u64,
+    dead: u64,
+    removed: bool,
+}
+
+impl DiskIvfList {
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    pub fn codes(&self) -> u64 {
+        self.codes
+    }
+
+    pub fn dead(&self) -> u64 {
+        self.dead
+    }
+
+    pub fn removed(&self) -> bool {
+        self.removed
+    }
+}
+
+/// Immutable decoded metadata for the effective manifest chain.
+pub struct DiskIvfView {
+    seq: u64,
+    erasure_epoch: u64,
+    rotation_seed: u64,
+    centroids: Box<[[f32; VECTOR_DIM]]>,
+    lists: Box<[DiskIvfList]>,
+    directory: Box<[(ChunkPointer, ChunkEntry)]>,
+    l1: Box<[Box<[ChunkPointer]>]>,
+    l0: Box<[ChunkPointer]>,
+    calibration: Calibration,
+    live_lists: u64,
+    codes: u64,
+    dead: u64,
+    resident_bytes: u64,
+    // A retired view keeps its reservation until its last probe releases it.
+    reservation: Option<PinnedBytes>,
+}
+
+impl DiskIvfView {
+    /// Decode the driver's single batch of manifest reads in a blocking step.
+    pub fn load(
+        reads: Vec<(u64, Vec<u8>)>,
+        binding: &IndexBinding,
+        opener: &dyn ManifestOpener,
+    ) -> Result<Self, ViewLoadError> {
+        let chain = ManifestChain::decode(reads, binding)?;
+        let mut view = ViewBuilder::default();
+        for manifest in chain.manifests() {
+            let sequence = manifest.sequence();
+            let plaintext = opener
+                .open(manifest)
+                .map_err(|refused| ViewLoadError::Open { sequence, refused })?;
+            let payload =
+                ManifestPayload::decode(manifest.kind(), &plaintext, manifest.added().len());
+            drop(plaintext);
+            let payload = payload.map_err(|source| ViewLoadError::Payload { sequence, source })?;
+            view.apply(manifest, payload)?;
+        }
+        view.finish(&chain)
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn erasure_epoch(&self) -> u64 {
+        self.erasure_epoch
+    }
+
+    pub fn rotation_seed(&self) -> u64 {
+        self.rotation_seed
+    }
+
+    /// Rows are indexed by stable list id. Consult the list metadata before probing a row.
+    pub fn centroids(&self) -> &[[f32; VECTOR_DIM]] {
+        &self.centroids
+    }
+
+    pub fn list_metadata(&self) -> &[DiskIvfList] {
+        &self.lists
+    }
+
+    /// Effective directory in pointer order.
+    pub fn directory(&self) -> &[(ChunkPointer, ChunkEntry)] {
+        &self.directory
+    }
+
+    pub fn chunk(&self, pointer: ChunkPointer) -> Option<&ChunkEntry> {
+        let index = self
+            .directory
+            .binary_search_by_key(&pointer, |(key, _)| *key)
+            .ok()?;
+        Some(&self.directory[index].1)
+    }
+
+    pub fn l0_chunks(&self) -> &[ChunkPointer] {
+        &self.l0
+    }
+
+    pub fn l1_chunks(&self, list: u32) -> &[ChunkPointer] {
+        self.l1.get(list as usize).map_or(&[], AsRef::as_ref)
+    }
+
+    pub fn calibration(&self) -> &Calibration {
+        &self.calibration
+    }
+
+    pub fn lists(&self) -> u64 {
+        self.live_lists
+    }
+
+    pub fn codes(&self) -> u64 {
+        self.codes
+    }
+
+    pub fn dead(&self) -> u64 {
+        self.dead
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
+    }
+}
+
+#[derive(Default)]
+struct ViewBuilder {
+    erasure_epoch: u64,
+    rotation_seed: u64,
+    centroids: Vec<[f32; VECTOR_DIM]>,
+    lists: Vec<DiskIvfList>,
+    directory: HashMap<ChunkPointer, ChunkEntry>,
+    calibration: Calibration,
+}
+
+impl ViewBuilder {
+    fn apply(
+        &mut self,
+        manifest: &Manifest,
+        payload: ManifestPayload,
+    ) -> Result<(), ViewLoadError> {
+        let sequence = manifest.sequence();
+        let (chunks, mut offset) = match payload {
+            ManifestPayload::Base {
+                erasure_epoch,
+                rotation_seed,
+                lists,
+                calibration,
+                chunks,
+            } => {
+                let offset = base_chunks_at(lists.len(), &calibration);
+                self.erasure_epoch = erasure_epoch;
+                self.rotation_seed = rotation_seed;
+                self.calibration = calibration;
+                self.centroids.reserve_exact(lists.len());
+                self.lists.reserve_exact(lists.len());
+                for row in lists {
+                    self.set_list(self.lists.len(), row);
+                }
+                (chunks, offset)
+            }
+            ManifestPayload::Delta {
+                erasure_epoch,
+                updates,
+                chunks,
+                calibration,
+            } => {
+                if erasure_epoch < self.erasure_epoch {
+                    return Err(ViewLoadError::EpochRegressed {
+                        sequence,
+                        previous: self.erasure_epoch,
+                        found: erasure_epoch,
+                    });
+                }
+                let mut offset = DELTA_UPDATES_AT;
+                for update in updates {
+                    let next = offset + update.wire_len();
+                    self.apply_update(update, offset)
+                        .map_err(|source| ViewLoadError::Payload { sequence, source })?;
+                    offset = next;
+                }
+                for pointer in manifest.retired() {
+                    self.directory.remove(pointer);
+                }
+                if let Some(curve) = calibration {
+                    self.calibration = curve;
+                }
+                self.erasure_epoch = erasure_epoch;
+                (chunks, offset)
+            }
+        };
+        for (&pointer, entry) in manifest.added().iter().zip(chunks) {
+            if let ChunkLevel::L1 { list } = *entry.level() {
+                if !self.is_live(list) {
+                    let source = PayloadError::new(
+                        offset + entry.wire_len() - 2 * size_of::<u32>(),
+                        PayloadRefusal::List { list },
+                    );
+                    return Err(ViewLoadError::Payload { sequence, source });
+                }
+            }
+            offset += entry.wire_len();
+            self.directory.insert(pointer, entry);
+        }
+        Ok(())
+    }
+
+    fn apply_update(&mut self, update: ListUpdate, offset: usize) -> Result<(), PayloadError> {
+        match update {
+            ListUpdate::Set { list, row }
+                if list as usize == self.lists.len() || self.is_live(list) =>
+            {
+                self.set_list(list as usize, *row);
+            }
+            ListUpdate::Removed { list } if self.is_live(list) => {
+                let list = list as usize;
+                self.centroids[list].fill(0.0);
+                self.lists[list] = DiskIvfList {
+                    radius: 0.0,
+                    codes: 0,
+                    dead: 0,
+                    removed: true,
+                };
+            }
+            ListUpdate::Set { list, .. } | ListUpdate::Removed { list } => {
+                return Err(PayloadError::new(
+                    offset + size_of::<u8>(),
+                    PayloadRefusal::List { list },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_live(&self, list: u32) -> bool {
+        self.lists
+            .get(list as usize)
+            .is_some_and(|stats| !stats.removed())
+    }
+
+    fn set_list(&mut self, list: usize, row: ListRow) {
+        let (centroid, radius, codes, dead) = row.into_parts();
+        let stats = DiskIvfList {
+            radius,
+            codes,
+            dead,
+            removed: false,
+        };
+        if list == self.lists.len() {
+            self.centroids.push(centroid);
+            self.lists.push(stats);
+        } else {
+            self.centroids[list] = centroid;
+            self.lists[list] = stats;
+        }
+    }
+
+    fn finish(mut self, chain: &ManifestChain) -> Result<DiskIvfView, ViewLoadError> {
+        let seq = chain.sequence();
+        let (mut live_lists, mut codes, mut dead) = (0, 0_u64, 0);
+        for list in self.lists.iter().filter(|list| !list.removed()) {
+            live_lists += 1;
+            codes = codes
+                .checked_add(list.codes())
+                .ok_or_else(|| ViewLoadError::Payload {
+                    sequence: seq,
+                    source: PayloadError::new(0, PayloadRefusal::CounterOverflow),
+                })?;
+            // Per-list dead counts are bounded by code counts.
+            dead += list.dead();
+        }
+
+        let mut l1 = vec![Vec::new(); self.lists.len()];
+        let mut l0 = Vec::new();
+        let mut directory = Vec::with_capacity(chain.chunks().len());
+        let mut range_bytes = 0;
+        for &pointer in chain.chunks() {
+            let entry = self
+                .directory
+                .remove(&pointer)
+                .expect("every added pointer has an entry");
+            match entry.level() {
+                ChunkLevel::L0(ranges) => {
+                    range_bytes += size_of_val(ranges.as_ref());
+                    l0.push(pointer);
+                }
+                ChunkLevel::L1 { list } if self.is_live(*list) => l1[*list as usize].push(pointer),
+                ChunkLevel::L1 { .. } => {}
+            }
+            directory.push((pointer, entry));
+        }
+        let l1: Box<[Box<[ChunkPointer]>]> = l1.into_iter().map(Vec::into_boxed_slice).collect();
+        let centroids = self.centroids.into_boxed_slice();
+        let lists = self.lists.into_boxed_slice();
+        let directory = directory.into_boxed_slice();
+        let l0 = l0.into_boxed_slice();
+        // Charge flat f32 rows (rows × VECTOR_DIM × sizeof(f32)), list fields,
+        // exact-size directory entries and ranges, probe pointers, and calibration points.
+        let resident_bytes = size_of_val(centroids.as_ref())
+            + size_of_val(lists.as_ref())
+            + size_of_val(directory.as_ref())
+            + range_bytes
+            + size_of_val(l0.as_ref())
+            + size_of_val(l1.as_ref())
+            + l1.iter()
+                .map(|pointers| size_of_val(pointers.as_ref()))
+                .sum::<usize>()
+            + size_of_val(self.calibration.points());
+        Ok(DiskIvfView {
+            seq,
+            erasure_epoch: self.erasure_epoch,
+            rotation_seed: self.rotation_seed,
+            centroids,
+            lists,
+            directory,
+            l1,
+            l0,
+            calibration: self.calibration,
+            live_lists,
+            codes,
+            dead,
+            resident_bytes: resident_bytes as u64,
+            reservation: None,
+        })
+    }
+}
+
+/// The shard budget that accounts for the view's lifetime.
+pub trait ViewBudget: Send + Sync {
+    /// Reserve bytes as pinned. A refusal reserves nothing.
+    fn pin(&self, bytes: u64) -> Option<PinnedBytes>;
+}
+
+/// Pinned bytes of a budget. Dropping the guard releases them.
+pub struct PinnedBytes {
+    bytes: u64,
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl PinnedBytes {
+    pub fn new(bytes: u64, guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            bytes,
+            _guard: Box::new(guard),
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// Executor-side snapshot. The planner reads `applied_seq` from its records snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskIvfState {
+    Absent,
+    Building,
+    Loading,
+    Ready {
+        lists: u64,
+        codes: u64,
+        dead: u64,
+        seq: u64,
+    },
+    OverBudget {
+        bytes: u64,
+    },
+}
+
+enum State {
+    Absent,
+    Building,
+    Loading { seq: u64 },
+    Ready { view: Arc<DiskIvfView> },
+    OverBudget { seq: u64, bytes: u64 },
+}
+
+impl State {
+    fn snapshot(&self) -> DiskIvfState {
+        match self {
+            Self::Absent => DiskIvfState::Absent,
+            Self::Building => DiskIvfState::Building,
+            Self::Loading { .. } => DiskIvfState::Loading,
+            Self::Ready { view } => DiskIvfState::Ready {
+                lists: view.lists(),
+                codes: view.codes(),
+                dead: view.dead(),
+                seq: view.sequence(),
+            },
+            Self::OverBudget { bytes, .. } => DiskIvfState::OverBudget { bytes: *bytes },
+        }
+    }
+}
+
+/// Exclusive right to finish one load. Dropping it allows the next caller to retry.
+#[must_use]
+pub struct LoadTicket {
+    seq: u64,
+    token: Arc<()>,
+}
+
+impl LoadTicket {
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+}
+
+struct Attempt {
+    target: Option<u64>,
+    token: Weak<()>,
+}
+
+struct Slot {
+    state: State,
+    attempt: Option<Attempt>,
+}
+
+impl Slot {
+    fn accepts(&self, ticket: &LoadTicket, loaded_seq: u64) -> bool {
+        let Some(attempt) = &self.attempt else {
+            return false;
+        };
+        let seq = match self.state {
+            State::Loading { seq } | State::OverBudget { seq, .. } => seq,
+            _ => return false,
+        };
+        attempt.target == Some(ticket.seq)
+            && attempt.token.as_ptr() == Arc::as_ptr(&ticket.token)
+            && loaded_seq >= seq
+    }
+
+    fn reset(&mut self) -> State {
+        if let Some(attempt) = &mut self.attempt {
+            attempt.target = None;
+        }
+        std::mem::replace(&mut self.state, State::Absent)
+    }
+}
+
+/// Load and residency state for one space generation.
+pub struct DiskIvf {
+    slot: Mutex<Slot>,
+}
+
+impl Default for DiskIvf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiskIvf {
+    pub fn new() -> Self {
+        Self {
+            slot: Mutex::new(Slot {
+                state: State::Absent,
+                attempt: None,
+            }),
+        }
+    }
+
+    pub fn begin_build(&self) -> bool {
+        let mut slot = self.slot.lock();
+        if matches!(slot.state, State::Absent) {
+            slot.state = State::Building;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn build_abandoned(&self) {
+        let mut slot = self.slot.lock();
+        if matches!(slot.state, State::Building) {
+            slot.state = State::Absent;
+        }
+    }
+
+    pub fn published(&self, seq: u64) {
+        let previous = {
+            let mut slot = self.slot.lock();
+            let seq = match &slot.state {
+                State::Ready { view } if view.sequence() >= seq => return,
+                State::Loading { seq: published } | State::OverBudget { seq: published, .. } => {
+                    seq.max(*published)
+                }
+                _ => seq,
+            };
+            std::mem::replace(&mut slot.state, State::Loading { seq })
+        };
+        drop(previous);
+    }
+
+    pub fn begin_load(&self) -> Option<LoadTicket> {
+        let mut slot = self.slot.lock();
+        let seq = match slot.state {
+            State::Loading { seq } | State::OverBudget { seq, .. } => seq,
+            _ => return None,
+        };
+        if slot
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.token.strong_count() != 0)
+        {
+            return None;
+        }
+        let token = Arc::new(());
+        slot.attempt = Some(Attempt {
+            target: Some(seq),
+            token: Arc::downgrade(&token),
+        });
+        Some(LoadTicket { seq, token })
+    }
+
+    pub fn finish_load(
+        &self,
+        ticket: LoadTicket,
+        result: Result<DiskIvfView, ViewLoadError>,
+        budget: &dyn ViewBudget,
+    ) -> DiskIvfState {
+        let mut view = match result {
+            Ok(view) => view,
+            Err(error) => {
+                {
+                    let mut slot = self.slot.lock();
+                    if !slot.accepts(&ticket, ticket.seq) {
+                        return slot.state.snapshot();
+                    }
+                    slot.state = State::Absent;
+                }
+                tracing::warn!(sequence = ticket.seq, error = %error, "disk IVF view load failed");
+                return DiskIvfState::Absent;
+            }
+        };
+        let seq = view.sequence();
+        {
+            let slot = self.slot.lock();
+            if !slot.accepts(&ticket, seq) {
+                return slot.state.snapshot();
+            }
+        }
+
+        let bytes = view.resident_bytes();
+        // The budget may evict another view, including one owned by this generation.
+        let next = match budget.pin(bytes) {
+            Some(reservation) => {
+                view.reservation = Some(reservation);
+                State::Ready {
+                    view: Arc::new(view),
+                }
+            }
+            None => State::OverBudget { seq, bytes },
+        };
+        // Publication or invalidation can race with the budget grant.
+        let mut slot = self.slot.lock();
+        if slot.accepts(&ticket, seq) {
+            slot.state = next;
+        }
+        slot.state.snapshot()
+    }
+
+    pub fn pin(&self) -> Option<Arc<DiskIvfView>> {
+        match &self.slot.lock().state {
+            State::Ready { view } => Some(Arc::clone(view)),
+            _ => None,
+        }
+    }
+
+    pub fn evict_if_idle(&self) -> bool {
+        let previous = {
+            let mut slot = self.slot.lock();
+            let State::Ready { view } = &slot.state else {
+                return false;
+            };
+            if Arc::strong_count(view) != 1 {
+                return false;
+            }
+            let seq = view.sequence();
+            std::mem::replace(&mut slot.state, State::Loading { seq })
+        };
+        drop(previous);
+        true
+    }
+
+    pub fn report_corrupt(&self, corrupt: &IndexCorrupt) {
+        self.invalidate();
+        tracing::warn!(
+            segment = corrupt.segment,
+            offset = corrupt.offset,
+            cause = %corrupt.cause,
+            "disk IVF chunk corrupt"
+        );
+    }
+
+    pub fn invalidate(&self) {
+        let previous = self.slot.lock().reset();
+        drop(previous);
+    }
+
+    pub fn state(&self) -> DiskIvfState {
+        self.slot.lock().state.snapshot()
+    }
+}
+
+pub use chunk_open::{
+    open_chunk, ChunkKeys, ChunkOpen, ChunkOpenRefused, CorruptCause, IndexCorrupt,
+};
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the driver calls this port when disk IVF is wired"
+    )
+)]
+mod chunk_open {
+    use brain_index::ivf::chunk::{ChunkError as LayoutError, DecodedChunk};
+    use brain_metadata::SubjectKeyState;
+    use brain_storage::vector_index::{ChunkError, ChunkPointer};
+
+    use super::{ChunkEntry, KeyDomain};
+
+    /// Key state and sealed chunk opening for the directory's key domains.
+    pub trait ChunkKeys {
+        /// A space domain is live while its payload key is held, otherwise unknown.
+        fn state(&self, domain: KeyDomain) -> SubjectKeyState;
+
+        fn open(
+            &self,
+            domain: KeyDomain,
+            pointer: ChunkPointer,
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, ChunkOpenRefused>;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+    pub enum ChunkOpenRefused {
+        #[error("chunk key unavailable")]
+        NoKey,
+        #[error("chunk seal unreadable")]
+        Unreadable,
+    }
+
+    #[derive(Debug)]
+    pub enum ChunkOpen {
+        Codes(DecodedChunk),
+        Erased,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("corrupt chunk at segment {segment}, offset {offset}: {cause}")]
+    pub struct IndexCorrupt {
+        pub segment: u64,
+        pub offset: u64,
+        #[source]
+        pub cause: CorruptCause,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum CorruptCause {
+        #[error("chunk framing refused: {0}")]
+        Checksum(#[source] ChunkError),
+        #[error("chunk seal unreadable under a live key")]
+        UnreadableUnderLiveKey,
+        #[error("unknown key state")]
+        UnknownKeyState,
+        #[error("chunk layout refused: {0}")]
+        Layout(#[source] LayoutError),
+    }
+
+    pub fn open_chunk(
+        keys: &dyn ChunkKeys,
+        pointer: ChunkPointer,
+        entry: &ChunkEntry,
+        framed: &[u8],
+    ) -> Result<ChunkOpen, IndexCorrupt> {
+        let corrupt = |cause| IndexCorrupt {
+            segment: pointer.segment(),
+            offset: pointer.offset(),
+            cause,
+        };
+        let domain = entry.domain();
+        match keys.state(domain) {
+            SubjectKeyState::Erased => return Ok(ChunkOpen::Erased),
+            SubjectKeyState::Unknown => return Err(corrupt(CorruptCause::UnknownKeyState)),
+            SubjectKeyState::Live => {}
+        }
+        let accepted = pointer
+            .accept(framed)
+            .map_err(|error| corrupt(CorruptCause::Checksum(error)))?;
+        let plaintext = keys
+            .open(domain, pointer, accepted.sealed())
+            .map_err(|_| corrupt(CorruptCause::UnreadableUnderLiveKey))?;
+        DecodedChunk::from_plaintext(plaintext)
+            .map(ChunkOpen::Codes)
+            .map_err(|error| corrupt(CorruptCause::Layout(error)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use brain_core::{SpaceId, SubjectId};
+    use brain_index::{ivf::chunk, rabitq::CodeBits};
+    use brain_metadata::SubjectKeyState;
+    use brain_storage::frames::FRAME_NONCE_BYTES;
+    use brain_storage::layout::SpacePaths;
+    use brain_storage::namespace_catalog::NamespaceUuid;
+    use brain_storage::vector_index::{ChunkSegmentWriter, ManifestDraft};
+    use brain_storage::{GenerationFileIdentity, SpaceIdentity};
+
+    use super::*;
+
+    struct Plaintext;
+
+    impl ManifestOpener for Plaintext {
+        fn open(&self, manifest: &Manifest) -> Result<Vec<u8>, ManifestOpenRefused> {
+            Ok(manifest.sealed_payload().to_vec())
+        }
+    }
+
+    struct FixedBudget {
+        limit: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    impl FixedBudget {
+        fn new(limit: u64) -> Self {
+            Self {
+                limit,
+                used: Arc::default(),
+            }
+        }
+
+        fn used(&self) -> u64 {
+            self.used.load(Ordering::Relaxed)
+        }
+    }
+
+    struct Reservation {
+        bytes: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+
+    impl ViewBudget for FixedBudget {
+        fn pin(&self, bytes: u64) -> Option<PinnedBytes> {
+            self.used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes).filter(|total| *total <= self.limit)
+                })
+                .ok()?;
+            Some(PinnedBytes::new(
+                bytes,
+                Reservation {
+                    bytes,
+                    used: Arc::clone(&self.used),
+                },
+            ))
+        }
+    }
+
+    struct Keys {
+        states: HashMap<KeyDomain, SubjectKeyState>,
+        refusal: Option<ChunkOpenRefused>,
+        opens: AtomicUsize,
+    }
+
+    impl Keys {
+        fn new(
+            domain: KeyDomain,
+            state: SubjectKeyState,
+            refusal: Option<ChunkOpenRefused>,
+        ) -> Self {
+            Self {
+                states: HashMap::from([(domain, state)]),
+                refusal,
+                opens: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ChunkKeys for Keys {
+        fn state(&self, domain: KeyDomain) -> SubjectKeyState {
+            self.states
+                .get(&domain)
+                .copied()
+                .unwrap_or(SubjectKeyState::Unknown)
+        }
+
+        fn open(
+            &self,
+            _: KeyDomain,
+            _: ChunkPointer,
+            sealed: &[u8],
+        ) -> Result<Vec<u8>, ChunkOpenRefused> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            match self.refusal {
+                Some(refusal) => Err(refusal),
+                None => Ok(sealed.to_vec()),
+            }
+        }
+    }
+
+    fn binding() -> IndexBinding {
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId(uuid::Uuid::new_v4()),
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+        IndexBinding::new(identity, GenerationFileIdentity::mint(), [0; 16])
+    }
+
+    fn l1(domain: KeyDomain, list: u32, codes: u32) -> ChunkEntry {
+        ChunkEntry::new(domain, ChunkLevel::L1 { list }, codes).unwrap()
+    }
+
+    fn subject() -> KeyDomain {
+        KeyDomain::Subject(SubjectId::from_bytes([1; 16]))
+    }
+
+    fn list(codes: u64, dead: u64) -> ListRow {
+        ListRow::new([1.0; VECTOR_DIM], 1.0, codes, dead).unwrap()
+    }
+
+    fn read(draft: ManifestDraft, payload: ManifestPayload) -> (u64, Vec<u8>) {
+        let manifest = draft
+            .finish(&[0; FRAME_NONCE_BYTES], &payload.encode().unwrap())
+            .unwrap();
+        (manifest.sequence(), manifest.as_bytes().to_vec())
+    }
+
+    fn base(
+        binding: IndexBinding,
+        seq: u64,
+        chunks: Vec<(ChunkPointer, ChunkEntry)>,
+    ) -> (u64, Vec<u8>) {
+        let (pointers, chunks) = chunks.into_iter().unzip();
+        read(
+            ManifestDraft::base(seq, binding, pointers).unwrap(),
+            ManifestPayload::Base {
+                erasure_epoch: 1,
+                rotation_seed: 31,
+                lists: vec![list(4, 1)],
+                calibration: Calibration::default(),
+                chunks,
+            },
+        )
+    }
+
+    fn view(seq: u64) -> DiskIvfView {
+        let binding = binding();
+        DiskIvfView::load(vec![base(binding, seq, vec![])], &binding, &Plaintext).unwrap()
+    }
+
+    fn load(state: &DiskIvf, view: DiskIvfView, budget: &dyn ViewBudget) -> DiskIvfState {
+        let ticket = state.begin_load().unwrap();
+        state.finish_load(ticket, Ok(view), budget)
+    }
+
+    fn chunks(binding: &IndexBinding, plaintexts: &[&[u8]]) -> Vec<(ChunkPointer, Vec<u8>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let space = binding.identity().space();
+        let paths = SpacePaths::at(dir.path(), space);
+        paths.ensure_dirs().unwrap();
+        std::fs::create_dir_all(paths.memory_ivf_chunks()).unwrap();
+        let mut writer = ChunkSegmentWriter::create(&paths, space, 2).unwrap();
+        let pointers: Vec<_> = plaintexts
+            .iter()
+            .map(|bytes| writer.append(&[0; FRAME_NONCE_BYTES], bytes).unwrap())
+            .collect();
+        writer.sync().unwrap();
+        let segment = std::fs::read(paths.memory_ivf_chunk_segment(writer.sequence())).unwrap();
+        pointers
+            .into_iter()
+            .map(|pointer| {
+                (
+                    pointer,
+                    segment[pointer.offset() as usize..pointer.end().unwrap() as usize].to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_view_load_refused_by_the_budget_reads_over_budget() {
+        let disk = DiskIvf::new();
+        let decoded = view(1);
+        let bytes = decoded.resident_bytes();
+        disk.published(1);
+        let insufficient = FixedBudget::new(bytes - 1);
+        assert_eq!(
+            load(&disk, decoded, &insufficient),
+            DiskIvfState::OverBudget { bytes }
+        );
+        assert_eq!(disk.state(), DiskIvfState::OverBudget { bytes });
+        assert!(disk.pin().is_none());
+        assert_eq!(insufficient.used(), 0);
+
+        let sufficient = FixedBudget::new(bytes);
+        assert_eq!(
+            load(&disk, view(1), &sufficient),
+            DiskIvfState::Ready {
+                lists: 1,
+                codes: 4,
+                dead: 1,
+                seq: 1
+            }
+        );
+        assert_eq!(sufficient.used(), bytes);
+    }
+
+    #[test]
+    fn a_chunk_failing_authentication_under_a_live_key_is_reported_corrupt() {
+        let binding = binding();
+        let domain = subject();
+        let entry = l1(domain, 0, 0);
+        let plaintext = chunk::encode(CodeBits::new(1).unwrap(), &[]).unwrap();
+        let (pointer, framed) = chunks(&binding, &[&plaintext]).pop().unwrap();
+        let disk = DiskIvf::new();
+        let decoded = DiskIvfView::load(
+            vec![base(binding, 1, vec![(pointer, entry)])],
+            &binding,
+            &Plaintext,
+        )
+        .unwrap();
+        let budget = FixedBudget::new(decoded.resident_bytes());
+        disk.published(1);
+        load(&disk, decoded, &budget);
+
+        let pin = disk.pin().unwrap();
+        for refusal in [ChunkOpenRefused::Unreadable, ChunkOpenRefused::NoKey] {
+            let keys = Keys::new(domain, SubjectKeyState::Live, Some(refusal));
+            let error =
+                open_chunk(&keys, pointer, pin.chunk(pointer).unwrap(), &framed).unwrap_err();
+            assert_eq!(
+                (error.segment, error.offset),
+                (pointer.segment(), pointer.offset())
+            );
+            assert!(matches!(error.cause, CorruptCause::UnreadableUnderLiveKey));
+            assert_eq!(keys.opens.load(Ordering::Relaxed), 1);
+            disk.report_corrupt(&error);
+            assert_eq!(disk.state(), DiskIvfState::Absent);
+        }
+        assert_eq!(budget.used(), pin.resident_bytes());
+        drop(pin);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn an_erased_key_domain_skips_its_chunk_without_opening_it() {
+        let (pointer, _) = chunks(&binding(), &[b"sealed"]).pop().unwrap();
+        let entry = l1(subject(), 0, 0);
+        let keys = Keys::new(subject(), SubjectKeyState::Erased, None);
+        assert!(matches!(
+            open_chunk(&keys, pointer, &entry, &[]).unwrap(),
+            ChunkOpen::Erased
+        ));
+        assert_eq!(keys.opens.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_unknown_key_state_is_reported_corrupt() {
+        let (pointer, _) = chunks(&binding(), &[b"sealed"]).pop().unwrap();
+        let entry = l1(subject(), 0, 0);
+        let keys = Keys::new(KeyDomain::Space, SubjectKeyState::Live, None);
+        let error = open_chunk(&keys, pointer, &entry, &[]).unwrap_err();
+        assert!(matches!(error.cause, CorruptCause::UnknownKeyState));
+        assert_eq!(keys.opens.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_live_key_checks_chunk_framing_before_opening_and_layout_afterward() {
+        let plaintext = chunk::encode(CodeBits::new(1).unwrap(), &[]).unwrap();
+        let frames = chunks(&binding(), &[&plaintext, b"bad"]);
+        let (good_ptr, good_frame) = &frames[0];
+        let (bad_ptr, bad_frame) = &frames[1];
+        let keys = Keys::new(KeyDomain::Space, SubjectKeyState::Live, None);
+        let entry = l1(KeyDomain::Space, 0, 0);
+        let mut damaged = good_frame.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            open_chunk(&keys, *good_ptr, &entry, &damaged)
+                .unwrap_err()
+                .cause,
+            CorruptCause::Checksum(_)
+        ));
+        assert_eq!(keys.opens.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            open_chunk(&keys, *bad_ptr, &entry, bad_frame)
+                .unwrap_err()
+                .cause,
+            CorruptCause::Layout(_)
+        ));
+        let ChunkOpen::Codes(chunk) = open_chunk(&keys, *good_ptr, &entry, good_frame).unwrap()
+        else {
+            panic!("a live key must open a valid chunk");
+        };
+        assert_eq!(chunk.rows(), 0);
+        assert_eq!(keys.opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_view_loads_a_base_and_its_deltas_into_one_directory() {
+        let binding = binding();
+        let pointers: Vec<_> = chunks(&binding, &[b"base", b"split", b"replacement"])
+            .into_iter()
+            .map(|(pointer, _)| pointer)
+            .collect();
+        let (original, split, replacement) = (pointers[0], pointers[1], pointers[2]);
+        let base = base(binding, 1, vec![(original, l1(KeyDomain::Space, 0, 4))]);
+        let added = read(
+            ManifestDraft::delta(2, 1, binding, vec![split], vec![]).unwrap(),
+            ManifestPayload::Delta {
+                erasure_epoch: 1,
+                updates: vec![ListUpdate::Set {
+                    list: 1,
+                    row: Box::new(list(3, 0)),
+                }],
+                chunks: vec![l1(subject(), 1, 3)],
+                calibration: None,
+            },
+        );
+        let l0_entry = ChunkEntry::new(
+            KeyDomain::Space,
+            ChunkLevel::L0(
+                vec![L0Range {
+                    list: 1,
+                    first_code: 0,
+                    codes: 2,
+                }]
+                .into(),
+            ),
+            2,
+        )
+        .unwrap();
+        let curve = Calibration::new(vec![(1, 0.5), (2, 1.0)].into()).unwrap();
+        let retired = read(
+            ManifestDraft::delta(3, 1, binding, vec![replacement], vec![original]).unwrap(),
+            ManifestPayload::Delta {
+                erasure_epoch: 2,
+                updates: vec![
+                    ListUpdate::Removed { list: 0 },
+                    ListUpdate::Set {
+                        list: 1,
+                        row: Box::new(list(5, 2)),
+                    },
+                ],
+                chunks: vec![l0_entry.clone()],
+                calibration: Some(curve.clone()),
+            },
+        );
+        let batch = vec![retired, base, added];
+        let chain = ManifestChain::decode(batch.clone(), &binding).unwrap();
+        let view = DiskIvfView::load(batch, &binding, &Plaintext).unwrap();
+
+        assert_eq!(
+            view.directory()
+                .iter()
+                .map(|(pointer, _)| *pointer)
+                .collect::<Vec<_>>(),
+            chain.chunks()
+        );
+        assert!(view.chunk(original).is_none());
+        assert_eq!(view.chunk(split).unwrap().domain(), subject());
+        assert_eq!(view.chunk(replacement), Some(&l0_entry));
+        assert_eq!(view.l1_chunks(1), &[split]);
+        assert!(view.l1_chunks(0).is_empty());
+        assert_eq!(view.l0_chunks(), &[replacement]);
+        assert_eq!(view.calibration(), &curve);
+        assert_eq!(view.sequence(), 3);
+        assert_eq!(view.erasure_epoch(), 2);
+        assert_eq!(view.rotation_seed(), 31);
+        assert_eq!((view.lists(), view.codes(), view.dead()), (1, 5, 2));
+        assert!(view.list_metadata()[0].removed());
+        assert_eq!(view.centroids()[0], [0.0; VECTOR_DIM]);
+    }
+
+    #[test]
+    fn a_pinned_view_is_never_evicted() {
+        let disk = DiskIvf::new();
+        let view = view(1);
+        let bytes = view.resident_bytes();
+        let budget = FixedBudget::new(bytes);
+        disk.published(1);
+        load(&disk, view, &budget);
+        let pin = disk.pin().unwrap();
+        assert_eq!(budget.used(), bytes);
+        assert!(!disk.evict_if_idle());
+        drop(pin);
+        assert!(disk.evict_if_idle());
+        assert_eq!(disk.state(), DiskIvfState::Loading);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_view_loaded_for_an_older_sequence_is_discarded() {
+        let disk = DiskIvf::new();
+        let old = view(1);
+        let budget = FixedBudget::new(old.resident_bytes());
+        disk.published(1);
+        let ticket = disk.begin_load().unwrap();
+        assert_eq!(ticket.sequence(), 1);
+        assert!(disk.begin_load().is_none());
+        disk.published(2);
+        disk.published(1);
+        assert!(disk.begin_load().is_none());
+        assert_eq!(
+            disk.finish_load(ticket, Ok(old), &budget),
+            DiskIvfState::Loading
+        );
+        assert_eq!(budget.used(), 0);
+        assert_eq!(disk.begin_load().unwrap().sequence(), 2);
+    }
+
+    #[test]
+    fn invalidation_during_budget_admission_releases_the_discarded_view() {
+        struct InvalidatingBudget<'a> {
+            disk: &'a DiskIvf,
+            budget: FixedBudget,
+        }
+
+        impl ViewBudget for InvalidatingBudget<'_> {
+            fn pin(&self, bytes: u64) -> Option<PinnedBytes> {
+                self.disk.invalidate();
+                self.disk.published(1);
+                self.budget.pin(bytes)
+            }
+        }
+
+        let disk = DiskIvf::new();
+        let view = view(1);
+        let budget = InvalidatingBudget {
+            disk: &disk,
+            budget: FixedBudget::new(view.resident_bytes()),
+        };
+        disk.published(1);
+        assert_eq!(load(&disk, view, &budget), DiskIvfState::Loading);
+        assert_eq!(budget.budget.used(), 0);
+        assert_eq!(disk.begin_load().unwrap().sequence(), 1);
+    }
+
+    #[test]
+    fn a_regressed_erasure_epoch_refuses_the_chain_and_drops_the_index() {
+        let binding = binding();
+        let delta = read(
+            ManifestDraft::delta(2, 1, binding, vec![], vec![]).unwrap(),
+            ManifestPayload::Delta {
+                erasure_epoch: 0,
+                updates: vec![],
+                chunks: vec![],
+                calibration: None,
+            },
+        );
+        let result = DiskIvfView::load(vec![base(binding, 1, vec![]), delta], &binding, &Plaintext);
+        assert!(matches!(
+            &result,
+            Err(ViewLoadError::EpochRegressed {
+                sequence: 2,
+                previous: 1,
+                found: 0
+            })
+        ));
+        let disk = DiskIvf::new();
+        assert!(disk.begin_build());
+        assert!(!disk.begin_build());
+        disk.build_abandoned();
+        assert_eq!(disk.state(), DiskIvfState::Absent);
+        disk.published(2);
+        let budget = FixedBudget::new(u64::MAX);
+        assert_eq!(
+            disk.finish_load(disk.begin_load().unwrap(), result, &budget),
+            DiskIvfState::Absent
+        );
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_removed_list_id_cannot_be_reused() {
+        let binding = binding();
+        let delta = read(
+            ManifestDraft::delta(2, 1, binding, vec![], vec![]).unwrap(),
+            ManifestPayload::Delta {
+                erasure_epoch: 1,
+                updates: vec![
+                    ListUpdate::Removed { list: 0 },
+                    ListUpdate::Set {
+                        list: 0,
+                        row: Box::new(list(1, 0)),
+                    },
+                ],
+                chunks: vec![],
+                calibration: None,
+            },
+        );
+        assert!(matches!(
+            DiskIvfView::load(vec![base(binding, 1, vec![]), delta], &binding, &Plaintext),
+            Err(ViewLoadError::Payload {
+                sequence: 2,
+                source: PayloadError {
+                    refusal: PayloadRefusal::List { list: 0 },
+                    ..
+                }
+            })
+        ));
+    }
+}
