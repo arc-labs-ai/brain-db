@@ -229,15 +229,8 @@ pub struct ParsedFilter {
     /// counterpart, so [`parse_filter`] always leaves this `None` and
     /// no event is gated on it.
     pub min_salience: Option<f32>,
-    /// Similarity gate. `Some` only after the connection layer has
-    /// resolved the reference memory's vector (once, at registration
-    /// time — see [`ParsedFilter::set_similarity_reference`]). When set,
-    /// only events whose envelope carries a vector cosine-similar to the
-    /// reference at or above the threshold match; vector-less events
-    /// (forget / graph / edge / stage) never match. [`parse_filter`]
-    /// validates the wire threshold but leaves this `None`; the
-    /// reference vector is injected shard-side because the network-layer
-    /// registry has no direct access to shard vectors.
+    /// Resolved reference vector and minimum cosine for live and journal events.
+    /// Events without a candidate vector fail an active similarity filter.
     pub similar_to: Option<SimilarityMatch>,
 }
 
@@ -251,11 +244,7 @@ pub struct SimilarityMatch {
 }
 
 impl ParsedFilter {
-    /// Inject the resolved reference vector for a similarity
-    /// subscription. Called by the connection layer after it has fetched
-    /// the reference memory's vector from the owning shard (once, at
-    /// registration). `threshold` was already validated by
-    /// [`parse_filter`].
+    /// Enable similarity matching with the reference vector resolved at stream open.
     pub fn set_similarity_reference(&mut self, reference: [f32; VECTOR_DIM], threshold: f32) {
         self.similar_to = Some(SimilarityMatch {
             reference,
@@ -276,46 +265,68 @@ impl ParsedFilter {
                 return false;
             }
         }
-        if let Some(sessions) = &self.session_filter {
-            // An encode stamps the session its memory was written under, and a
-            // sessionless encode stamps `0`: an `Encoded` event satisfies a
-            // session filter only when that filter names its session (or `0`
-            // for a sessionless write). Typed-graph and edge events belong to no
-            // conversation and are published unstamped, so a session-scoped
-            // subscriber still receives them and keeps the graph half of its
-            // feed.
-            let carries_session =
-                env.event_type == EventType::Encoded || env.session_id != SessionId(0);
-            if carries_session && !sessions.contains(&env.session_id) {
-                return false;
-            }
+        if self.min_salience.is_some_and(|t| env.salience < t) {
+            return false;
         }
-        if let Some(ks) = &self.kinds {
-            if !ks.contains(&env.kind) {
-                return false;
-            }
+
+        // Encodes carry a session, including zero for sessionless writes.
+        // Unstamped graph and edge events are exempt from the live session filter.
+        let session_exempt = env.event_type != EventType::Encoded && env.session_id == SessionId(0);
+        self.matches_memory(
+            Some(env.memory_id),
+            Some(env.session_id),
+            Some(env.kind),
+            env.vector.as_ref().map(|v| v.as_slice()),
+            session_exempt,
+        )
+    }
+
+    /// Match a journal entry using the memory attributes available in its page.
+    /// A missing attribute fails any active filter that needs it.
+    #[must_use]
+    pub fn matches_journal_entry(
+        &self,
+        memory_id: Option<MemoryId>,
+        session: Option<SessionId>,
+        kind: Option<MemoryKind>,
+        vector: Option<&[f32]>,
+    ) -> bool {
+        self.matches_memory(memory_id, session, kind, vector, false)
+    }
+
+    fn matches_memory(
+        &self,
+        memory_id: Option<MemoryId>,
+        session: Option<SessionId>,
+        kind: Option<MemoryKind>,
+        vector: Option<&[f32]>,
+        session_exempt: bool,
+    ) -> bool {
+        if !session_exempt
+            && self
+                .session_filter
+                .as_ref()
+                .is_some_and(|sessions| !session.is_some_and(|session| sessions.contains(&session)))
+        {
+            return false;
         }
-        if let Some(ids) = &self.memory_ids {
-            if !ids.contains(&env.memory_id) {
-                return false;
-            }
+        if self
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| !kind.is_some_and(|kind| kinds.contains(&kind)))
+        {
+            return false;
         }
-        if let Some(t) = self.min_salience {
-            if env.salience < t {
-                return false;
-            }
+        if self
+            .memory_ids
+            .as_ref()
+            .is_some_and(|ids| !memory_id.is_some_and(|id| ids.contains(&id)))
+        {
+            return false;
         }
-        if let Some(sim) = &self.similar_to {
-            // Similarity is about memory content: an event without a
-            // vector (forget / graph / edge / stage) can never satisfy a
-            // similarity subscription, so it drops rather than passing
-            // the gate vacuously.
-            match &env.vector {
-                Some(v) if cosine(v.as_slice(), sim.reference.as_slice()) >= sim.threshold => {}
-                _ => return false,
-            }
-        }
-        true
+        self.similar_to.as_ref().is_none_or(|sim| {
+            vector.is_some_and(|v| cosine(v, sim.reference.as_slice()) >= sim.threshold)
+        })
     }
 }
 
@@ -341,14 +352,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-/// Parse the wire `SubscribeRequest` into a registry-side
-/// [`ParsedFilter`]. Public so `brain-server`'s
-/// connection-layer registry can reuse the same shape.
+/// Validate and parse the wire filter for live and journal delivery.
+/// Empty lists leave the corresponding predicate unset. The native stream
+/// resolves and installs the similarity reference separately at open.
 pub fn parse_filter(req: &SubscribeRequest) -> Result<ParsedFilter, OpError> {
-    // Validate the similarity threshold up front. The reference *vector*
-    // is resolved later, shard-side (the network registry has no direct
-    // vector access), so `similar_to` is left `None` here and injected by
-    // `ParsedFilter::set_similarity_reference` after that round-trip.
+    // Parsing validates the threshold without resolving a reference vector.
     if let Some(sim) = req.filter.similar_to {
         if !sim.threshold.is_finite() || !(-1.0..=1.0).contains(&sim.threshold) {
             return Err(OpError::InvalidRequest(format!(
@@ -389,52 +397,38 @@ pub fn parse_filter(req: &SubscribeRequest) -> Result<ParsedFilter, OpError> {
         .filter
         .session_filter
         .as_ref()
+        .filter(|sessions| !sessions.is_empty())
         .map(|v| v.iter().copied().map(SessionId).collect::<HashSet<_>>());
-    let kinds = req.filter.kinds.as_ref().map(|v| {
-        v.iter()
-            .copied()
-            .map(MemoryKind::from)
-            .collect::<HashSet<_>>()
-    });
-    // An empty space list is "no filter" (same as None) — the wire
-    // encoding can't tell them apart cleanly, and an empty allowlist
-    // would silently drop every event, which is rarely what a
-    // subscriber means.
-    let spaces = req.filter.spaces.as_ref().and_then(|v| {
-        if v.is_empty() {
-            None
-        } else {
-            Some(
-                v.iter()
-                    .copied()
-                    .map(brain_core::SpaceId::from)
-                    .collect::<HashSet<_>>(),
-            )
-        }
-    });
-    // An empty memory_ids list is "no filter" (same as None), mirroring
-    // the `spaces` handling above — an empty allowlist would silently
-    // drop every event.
-    let memory_ids = req.filter.memory_ids.as_ref().and_then(|v| {
-        if v.is_empty() {
-            None
-        } else {
-            Some(
-                v.iter()
-                    .copied()
-                    .map(MemoryId::from)
-                    .collect::<HashSet<_>>(),
-            )
-        }
-    });
+    let kinds = req
+        .filter
+        .kinds
+        .as_ref()
+        .filter(|kinds| !kinds.is_empty())
+        .map(|kinds| kinds.iter().copied().map(MemoryKind::from).collect());
+    let spaces = req
+        .filter
+        .spaces
+        .as_ref()
+        .filter(|spaces| !spaces.is_empty())
+        .map(|spaces| {
+            spaces
+                .iter()
+                .copied()
+                .map(brain_core::SpaceId::from)
+                .collect()
+        });
+    let memory_ids = req
+        .filter
+        .memory_ids
+        .as_ref()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.iter().copied().map(MemoryId::from).collect());
     Ok(ParsedFilter {
         session_filter,
         kinds,
         spaces,
         memory_ids,
         min_salience: None,
-        // Resolved by the connection layer after the one-time
-        // reference-vector round-trip; see `set_similarity_reference`.
         similar_to: None,
     })
 }
@@ -759,6 +753,17 @@ mod similarity_tests {
             max_inflight: 0,
             act_as: None,
         }
+    }
+
+    #[test]
+    fn empty_session_and_kind_lists_leave_predicates_unset() {
+        let mut request = request_with_threshold(0.5);
+        request.filter.similar_to = None;
+        request.filter.session_filter = Some(Vec::new());
+        request.filter.kinds = Some(Vec::new());
+        let parsed = parse_filter(&request).expect("valid filter");
+        assert!(parsed.session_filter.is_none());
+        assert!(parsed.kinds.is_none());
     }
 
     #[test]

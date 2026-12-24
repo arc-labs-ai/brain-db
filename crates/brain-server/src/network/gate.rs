@@ -53,7 +53,8 @@ impl ConnectionGate {
         }
     }
 
-    /// Attempts to admit a connection from `ip`. On success returns a guard that
+    /// Attempts to admit a connection from `ip`. An IPv4-mapped IPv6 address
+    /// and its IPv4 form share one per-IP slot. On success returns a guard that
     /// releases both the global and the per-IP slot when dropped. On rejection
     /// (a cap is full) returns `None` and bumps the rejection counter.
     pub fn try_admit(&self, ip: IpAddr) -> Option<AdmissionGuard> {
@@ -61,6 +62,7 @@ impl ConnectionGate {
             self.inner.rejected.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        let ip = ip.to_canonical();
         {
             let mut map = self.inner.per_ip.lock();
             let count = map.entry(ip).or_insert(0);
@@ -116,6 +118,7 @@ impl ConnectionGate {
 
     /// Count of live admitted connections from `ip`.
     pub fn live_for_ip(&self, ip: IpAddr) -> usize {
+        let ip = ip.to_canonical();
         self.inner.per_ip.lock().get(&ip).copied().unwrap_or(0)
     }
 
@@ -176,6 +179,25 @@ mod tests {
         // ...while a different IP is still admitted.
         assert!(gate.try_admit(ip(2)).is_some());
         assert_eq!(gate.rejected(), 1);
+    }
+
+    #[test]
+    fn ipv4_mapped_and_native_ipv4_share_one_slot() {
+        let gate = ConnectionGate::new(0, 1);
+        let native = ip(1);
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("valid mapped address");
+
+        let guard = gate.try_admit(native).expect("native address admitted");
+        assert!(gate.try_admit(mapped).is_none());
+        assert_eq!(gate.live_for_ip(native), 1);
+        assert_eq!(gate.live_for_ip(mapped), 1);
+        drop(guard);
+        assert!(gate.inner.per_ip.lock().is_empty());
+
+        let guard = gate.try_admit(mapped).expect("mapped address admitted");
+        assert_eq!(gate.live_for_ip(native), 1);
+        drop(guard);
+        assert!(gate.inner.per_ip.lock().is_empty());
     }
 
     #[test]

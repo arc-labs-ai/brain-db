@@ -381,9 +381,9 @@ bytes) and `position` (uint64), or null. The default live start is the
 current journal tail. An explicit cursor takes precedence over
 `include_history`. The space filter must contain only the effective space ID as a 16-byte CBOR
 byte string and have at least one entry. Session, kind, similarity
-and memory filters govern ordinary change events. The memory-ID filter also
-applies to lifecycle, superseded and restored journal entries. Lag records
-cover the authorized space. See [SUBSCRIBE](../05_operations/05_subscribe.md).
+and memory filters govern ordinary change events and lifecycle, superseded and
+restored journal entries; a journal entry is judged by the memory it names.
+An empty list filters nothing. Lag records cover the authorized space. See [SUBSCRIBE](../05_operations/05_subscribe.md).
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
 

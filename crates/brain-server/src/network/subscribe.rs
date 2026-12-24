@@ -79,7 +79,8 @@ use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn, Instrument as _};
 
-use crate::connection::{OutgoingFrame, SubscriptionOwnerLease};
+use super::dispatch::{LiveRevocation, LiveRevocationError};
+use crate::connection::{JournalMemory, OutgoingFrame, SubscriptionOwnerLease};
 use crate::shard::ShardHandle;
 
 /// Capacity of the separate, live business change feed.
@@ -279,7 +280,7 @@ impl SubscriptionRegistry {
         self.inner.lock().streams.clear();
     }
 
-    /// Validate the cursor before emitting the metadata-only opening frame.
+    /// Validate the cursor and journal filters before opening the stream.
     #[allow(clippy::too_many_arguments, clippy::unused_async)]
     pub async fn start_authorized(
         &self,
@@ -290,6 +291,7 @@ impl SubscriptionRegistry {
         frame_tx: flume::Sender<OutgoingFrame>,
         similarity_reference: Option<[f32; brain_embed::VECTOR_DIM]>,
         opening: Option<Frame>,
+        live_revocation: LiveRevocation,
     ) -> Result<SubscriptionSetup, OpError> {
         if req.max_inflight == 0 {
             return Err(brain_ops::OpError::InvalidRequest(
@@ -309,13 +311,8 @@ impl SubscriptionRegistry {
             None => owner.opening_tail(),
         };
         let mut filter = parse_filter(req)?;
-        if let Some(similarity) = req.filter.similar_to {
-            let reference = similarity_reference.ok_or_else(|| {
-                brain_ops::OpError::InvalidRequest(
-                    "subscribe: similar_to reference vector was not resolved".into(),
-                )
-            })?;
-            filter.set_similarity_reference(reference, similarity.threshold);
+        if let (Some(selector), Some(reference)) = (&req.filter.similar_to, similarity_reference) {
+            filter.set_similarity_reference(reference, selector.threshold);
         }
         let business = self
             .hub
@@ -337,6 +334,7 @@ impl SubscriptionRegistry {
         }
         self.metrics.record_start();
         let delivery = Delivery {
+            live_revocation,
             owner,
             slot,
             frame_tx,
@@ -393,6 +391,8 @@ pub enum OpError {
     OversizeEvent,
     #[error(transparent)]
     Ops(#[from] brain_ops::OpError),
+    #[error(transparent)]
+    LiveRevocation(#[from] LiveRevocationError),
 }
 
 impl OpError {
@@ -402,6 +402,7 @@ impl OpError {
             Self::StreamLimitExceeded => (ErrorCode::StreamLimitExceeded, self.to_string()),
             Self::ShardOutOfRange(_) => (ErrorCode::ShardUnavailable, self.to_string()),
             Self::OversizeEvent => (ErrorCode::OversizePayload, self.to_string()),
+            Self::LiveRevocation(error) => return error.to_error_frame(stream_id),
             Self::Ops(e) => {
                 return super::dispatch::error_frame_from_op_error(
                     Opcode::SubscribeReq,
@@ -422,6 +423,7 @@ impl OpError {
 }
 
 struct Delivery {
+    live_revocation: LiveRevocation,
     owner: SubscriptionOwnerLease,
     slot: SubscriptionSlot,
     frame_tx: flume::Sender<OutgoingFrame>,
@@ -464,7 +466,7 @@ impl Delivery {
 
     async fn deliver(&mut self, opening: Option<Frame>) -> Result<(), OpError> {
         if let Some(frame) = opening {
-            if !self.slot.enqueue(&self.frame_tx, frame, None, false).await {
+            if !self.push(frame, None).await? {
                 return Ok(());
             }
         }
@@ -484,7 +486,7 @@ impl Delivery {
             if read_journal {
                 let page = self
                     .owner
-                    .read_events(self.position, self.page_limit)
+                    .read_events(self.position, self.page_limit, &self.filter)
                     .await?;
                 read_journal = page.missed().is_some() || !page.events().is_empty();
                 if let Some(missed) = page.missed() {
@@ -510,17 +512,18 @@ impl Delivery {
                 }
                 for &(item, memory_id) in page.events() {
                     let cursor = self.cursor(item.position());
-                    let delivered = self
+                    if !self
                         .slot
                         .deliver_journal_entry(
-                            &self.frame_tx,
                             &self.filter,
                             cursor,
                             item,
                             memory_id,
+                            page.memory(memory_id),
+                            |frame| self.push(frame, Some(cursor)),
                         )
-                        .await;
-                    if !delivered {
+                        .await?
+                    {
                         return Ok(());
                     }
                     self.position = cursor.position;
@@ -540,7 +543,7 @@ impl Delivery {
                     Ok(event) if self.filter.matches_business_event(space, &event) => {
                         let frame = event_frame(self.slot.stream_id, event.to_wire())
                             .map_err(|_| OpError::OversizeEvent)?;
-                        if !self.slot.enqueue(&self.frame_tx, frame, None, false).await {
+                        if !self.push(frame, None).await? {
                             return Ok(());
                         }
                     }
@@ -567,40 +570,50 @@ impl Delivery {
         frame: Result<Frame, OpError>,
     ) -> Result<bool, OpError> {
         let frame = frame?;
-        if !self
-            .slot
-            .enqueue(&self.frame_tx, frame, Some(self.cursor(position)), false)
-            .await
-        {
+        if !self.push(frame, Some(self.cursor(position))).await? {
             return Ok(false);
         }
         self.position = position;
         Ok(true)
+    }
+
+    async fn push(
+        &self,
+        frame: Frame,
+        cursor: Option<SubscriptionCursor>,
+    ) -> Result<bool, LiveRevocationError> {
+        self.live_revocation.enforce_live_revocation()?;
+        Ok(self
+            .slot
+            .enqueue(&self.frame_tx, frame, cursor, false)
+            .await)
     }
 }
 
 impl SubscriptionSlot {
     async fn deliver_journal_entry(
         &self,
-        frame_tx: &flume::Sender<OutgoingFrame>,
         filter: &ParsedFilter,
         cursor: SubscriptionCursor,
         item: JournalItem,
         memory_id: Option<MemoryId>,
-    ) -> bool {
-        if filter
-            .memory_ids
-            .as_ref()
-            .is_some_and(|ids| !memory_id.is_some_and(|id| ids.contains(&id)))
-        {
-            return self.advance_cursor(cursor);
+        memory: Option<&JournalMemory>,
+        send: impl AsyncFnOnce(Frame) -> Result<bool, LiveRevocationError>,
+    ) -> Result<bool, LiveRevocationError> {
+        if !filter.matches_journal_entry(
+            memory_id,
+            memory.and_then(JournalMemory::session),
+            memory.and_then(JournalMemory::kind),
+            memory.and_then(JournalMemory::vector),
+        ) {
+            return Ok(self.advance_cursor(cursor));
         }
         match lifecycle_frame(self.stream_id, cursor, item, memory_id) {
-            Ok(Some(frame)) => self.enqueue(frame_tx, frame, Some(cursor), false).await,
-            Ok(None) => self.advance_cursor(cursor),
+            Ok(Some(frame)) => send(frame).await,
+            Ok(None) => Ok(self.advance_cursor(cursor)),
             Err(error) => {
                 warn!(position = cursor.position, error = %error, "skipped oversized journal event");
-                self.advance_cursor(cursor)
+                Ok(self.advance_cursor(cursor))
             }
         }
     }
@@ -1149,10 +1162,13 @@ mod slot_reclaim_tests {
                 (superseded, Some(memory_id), false),
                 (restored, Some(memory_id), true),
             ] {
-                assert!(
-                    slot.deliver_journal_entry(&tx, &filter, cursor(item), item, id)
-                        .await
-                );
+                let position = cursor(item);
+                assert!(slot
+                    .deliver_journal_entry(&filter, position, item, id, None, async |frame| {
+                        Ok(slot.enqueue(&tx, frame, Some(position), false).await)
+                    })
+                    .await
+                    .unwrap());
                 assert_eq!(rx.len(), usize::from(should_send));
                 if should_send {
                     rx.try_recv().unwrap();

@@ -57,7 +57,7 @@ use crate::shard::{DispatchError, ShardHandle};
 // ---------------------------------------------------------------------------
 
 /// Connection lifecycle phase.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ConnPhase {
     AwaitingHello,
     AwaitingAuth,
@@ -68,6 +68,7 @@ pub enum ConnPhase {
         /// the space id and permissions are read from here rather than
         /// duplicated alongside it.
         scope: RequestScope,
+        live_revocation: LiveRevocation,
     },
 }
 
@@ -77,13 +78,6 @@ pub struct ConnState {
     operation_sequence: u32,
     pub phase: ConnPhase,
     pub connection_id: [u8; 16],
-    /// Monotonic instant of the last authoritative revocation check for
-    /// this connection's key. Stamped at AUTH (the full credential
-    /// resolution) and refreshed by the live re-check in `dispatch_frame`.
-    /// The common per-op path only compares this against
-    /// [`REVOCATION_RECHECK_WINDOW`]; the redb read fires at most once per
-    /// window. See [`enforce_live_revocation`].
-    pub last_revocation_check: Instant,
     /// Set once this connection dispatches a `TXN_BEGIN`. Gates the
     /// disconnect-time orphan-txn sweep: a connection that never opened a
     /// transaction has nothing to abort, so it skips the per-shard sweep
@@ -113,10 +107,19 @@ impl ConnState {
             operation_sequence: 0,
             phase: ConnPhase::AwaitingHello,
             connection_id: [0u8; 16],
-            last_revocation_check: Instant::now(),
             opened_txn: false,
             txn_shards: TxnShardRouter::new(),
             transport_confidential,
+        }
+    }
+
+    #[cfg(test)]
+    fn live_revocation(&self) -> &LiveRevocation {
+        match &self.phase {
+            ConnPhase::Established {
+                live_revocation, ..
+            } => live_revocation,
+            _ => panic!("expected an established connection"),
         }
     }
 
@@ -484,6 +487,7 @@ pub struct SubscribeStart {
     /// lookup against the owning shard.
     pub space: SpaceId,
     pub caller: brain_ops::RequestCaller,
+    pub live_revocation: LiveRevocation,
 }
 
 pub enum CancelSubscribe {
@@ -576,10 +580,12 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
     }
 
     // Everything else requires `Established`.
-    let (bound_shard, scope) = match &state.phase {
+    let (bound_shard, scope, live_revocation) = match &state.phase {
         ConnPhase::Established {
-            bound_shard, scope, ..
-        } => (*bound_shard, scope.clone()),
+            bound_shard,
+            scope,
+            live_revocation,
+        } => (*bound_shard, scope.clone(), live_revocation),
         _ => {
             return Action::Inline(error_frame(
                 frame.header.stream_id_u32(),
@@ -589,16 +595,8 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
         }
     };
 
-    // Live revocation re-check. The key is fully resolved once at AUTH, but
-    // a long-lived connection (notably a wildcard gateway/edge with
-    // `may_act = ["*"]`) can outlive a mid-session revoke; without a live
-    // re-check a revoked key keeps full access until the TCP connection
-    // drops. Re-look-up the key by its hash at a bounded interval so
-    // revocation takes effect promptly while the common per-op path stays a
-    // single monotonic-clock comparison. Fail-closed: a revoked/gone key —
-    // or a store error — denies the in-flight op and closes the connection.
-    if let Some(action) = enforce_live_revocation(state, &scope, topology, stream_id) {
-        return action;
+    if let Err(error) = live_revocation.enforce_live_revocation() {
+        return Action::CloseWith(error.to_error_frame(stream_id));
     }
 
     // Reject opcodes we don't expect from the client (response opcodes,
@@ -701,6 +699,7 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
                 "subscribe: filter.spaces must name only the effective space",
             ));
         }
+        let live_revocation = live_revocation.clone();
         return Action::Subscribe(SubscribeStart {
             receipt_id: state.next_refusal_id(topology),
             stream_id,
@@ -711,6 +710,7 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
                 .shard_for_namespace(&caller.namespace),
             space: effective_space,
             caller,
+            live_revocation,
         });
     }
 
@@ -918,11 +918,8 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     state.phase = ConnPhase::Established {
         bound_shard,
         scope: scope.clone(),
+        live_revocation: LiveRevocation::new(scope.key_hash, topology.auth_store.clone()),
     };
-    // AUTH is the authoritative revocation check; anchor the live-re-check
-    // window here so the first post-AUTH op inside the window skips the redb
-    // read.
-    state.last_revocation_check = Instant::now();
 
     let auth_ok = AuthOkPayload {
         // The space is resolved entirely from the key — the client never
@@ -1186,11 +1183,14 @@ fn classify_txn_route_outcome(
         TxnReqKind::Commit(txn_id, shard) | TxnReqKind::Abort(txn_id, shard) => {
             let confirmed = match result {
                 Ok(_) => true,
-                Err(DispatchError::Op(e)) => matches!(
-                    e.error_code(),
+                Err(DispatchError::Op(e)) => match e.error_code() {
                     brain_ops::error::ErrorCode::TxnNotFound
-                        | brain_ops::error::ErrorCode::TxnExpired
-                ),
+                    | brain_ops::error::ErrorCode::TxnExpired => true,
+                    brain_ops::error::ErrorCode::TransactionTooLarge => {
+                        matches!(kind, TxnReqKind::Commit(..))
+                    }
+                    _ => false,
+                },
                 Err(DispatchError::ShardDisconnected) => false,
             };
             confirmed.then_some(TxnRouteOutcome {
@@ -1269,61 +1269,103 @@ fn check_act_as(
     Ok(())
 }
 
-/// Maximum staleness of a connection's revocation status.
-///
-/// A revoked key loses access on an OPEN connection within this window on
-/// the connection's next op after the window elapses. 5s is short enough
-/// that revocation is effectively prompt for an operator, yet long enough
-/// that the redb read is amortised to at most once per 5s per connection —
-/// every other op on the hot path pays only a monotonic-clock comparison.
+/// Maximum age of an active-key check when admitting a request or push.
 const REVOCATION_RECHECK_WINDOW: Duration = Duration::from_secs(5);
 
-/// Bounded-staleness live revocation re-check for a data-plane op.
-///
-/// Returns `None` to admit the op (window not yet elapsed, or the key is
-/// still active) and `Some(Action::CloseWith(..))` to deny it and tear the
-/// connection down. Off the hot path except for the `Instant` comparison:
-/// the redb read fires only when the window has elapsed, and stamps
-/// `state.last_revocation_check` so the next window starts fresh. Fail-closed
-/// — a revoked row, a missing row, or a store error all deny.
-fn enforce_live_revocation(
-    state: &mut ConnState,
-    scope: &RequestScope,
-    topology: &Topology,
-    stream_id: u32,
-) -> Option<Action> {
-    let now = Instant::now();
-    if now.duration_since(state.last_revocation_check) < REVOCATION_RECHECK_WINDOW {
-        return None;
+/// Live authorization shared by an authenticated connection and its subscriptions.
+#[derive(Clone)]
+pub struct LiveRevocation {
+    inner: Arc<LiveRevocationInner>,
+}
+
+struct LiveRevocationInner {
+    key_hash: [u8; 32],
+    auth_store: Arc<AuthStore>,
+    status: parking_lot::Mutex<RevocationStatus>,
+}
+
+enum RevocationStatus {
+    Active(Instant),
+    Denied(LiveRevocationError),
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum LiveRevocationError {
+    #[error("API key has been revoked")]
+    Revoked,
+    #[error("api-key store unavailable; closing connection")]
+    BackendUnavailable,
+}
+
+impl LiveRevocationError {
+    pub fn to_error_frame(self, stream_id: u32) -> Frame {
+        let code = match self {
+            Self::Revoked => ErrorCode::Unauthenticated,
+            Self::BackendUnavailable => ErrorCode::AuthBackendUnavailable,
+        };
+        error_frame(stream_id, code, &self.to_string())
     }
-    state.last_revocation_check = now;
-    match topology.auth_store.is_key_active(&scope.key_hash) {
-        Ok(true) => None,
-        Ok(false) => {
-            tracing::warn!(
-                key_hash = %hex32(&scope.key_hash),
-                "revoked key detected on live connection; denying op and closing"
-            );
-            Some(Action::CloseWith(error_frame(
-                stream_id,
-                ErrorCode::Unauthenticated,
-                "API key has been revoked",
-            )))
+}
+
+impl LiveRevocation {
+    fn new(key_hash: [u8; 32], auth_store: Arc<AuthStore>) -> Self {
+        Self {
+            inner: Arc::new(LiveRevocationInner {
+                key_hash,
+                auth_store,
+                status: parking_lot::Mutex::new(RevocationStatus::Active(Instant::now())),
+            }),
         }
-        Err(e) => {
-            // Fail-closed: an unavailable key store means we cannot prove the
-            // key is still valid, so we deny rather than trust the cached
-            // AUTH-time scope.
-            tracing::warn!(
-                key_hash = %hex32(&scope.key_hash),
-                error = %e,
-                "api-key store unavailable during live revocation re-check; closing"
-            );
-            Some(Action::CloseWith(error_frame(
-                stream_id,
-                ErrorCode::AuthBackendUnavailable,
-                "api-key store unavailable; closing connection",
-            )))
+    }
+
+    /// Recheck at most once per window. A denial remains terminal for this AUTH.
+    pub fn enforce_live_revocation(&self) -> Result<(), LiveRevocationError> {
+        let mut status = self.inner.status.lock();
+        let now = Instant::now();
+        match *status {
+            RevocationStatus::Denied(error) => return Err(error),
+            RevocationStatus::Active(last_check)
+                if now.duration_since(last_check) < REVOCATION_RECHECK_WINDOW =>
+            {
+                return Ok(());
+            }
+            RevocationStatus::Active(_) => {}
+        }
+        let error = match self.inner.auth_store.is_key_active(&self.inner.key_hash) {
+            Ok(true) => {
+                *status = RevocationStatus::Active(now);
+                return Ok(());
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    key_hash = %hex32(&self.inner.key_hash),
+                    "revoked key detected on live connection"
+                );
+                LiveRevocationError::Revoked
+            }
+            Err(error) => {
+                tracing::warn!(
+                    key_hash = %hex32(&self.inner.key_hash),
+                    error = %error,
+                    "api-key store unavailable during live revocation re-check"
+                );
+                LiveRevocationError::BackendUnavailable
+            }
+        };
+        *status = RevocationStatus::Denied(error);
+        Err(error)
+    }
+
+    #[cfg(test)]
+    fn set_last_check(&self, instant: Instant) {
+        *self.inner.status.lock() = RevocationStatus::Active(instant);
+    }
+
+    #[cfg(test)]
+    fn last_check(&self) -> Instant {
+        match *self.inner.status.lock() {
+            RevocationStatus::Active(instant) => instant,
+            RevocationStatus::Denied(_) => panic!("expected an active key"),
         }
     }
 }
@@ -2025,12 +2067,14 @@ mod tests {
             ("ungranted selector", 0, denied, ErrorCodeWire::ActAsDenied),
         ] {
             let mut state = ConnState::new(true);
+            let scope = RequestScope {
+                permissions,
+                ..test_scope()
+            };
             state.phase = ConnPhase::Established {
                 bound_shard: 0,
-                scope: RequestScope {
-                    permissions,
-                    ..test_scope()
-                },
+                live_revocation: LiveRevocation::new(scope.key_hash, topology.auth_store.clone()),
+                scope,
             };
             let request = RequestBody::Subscribe(subscribe);
             let frame = operation_frame(request.opcode().as_u16(), 5, &request);
@@ -2175,9 +2219,11 @@ mod tests {
 
         // Revoke mid-connection, then force the window to have elapsed.
         assert!(topo.auth_store.revoke(&minted.key_hash).unwrap());
-        state.last_revocation_check = Instant::now()
-            .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
-            .unwrap();
+        state.live_revocation().set_last_check(
+            Instant::now()
+                .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+                .unwrap(),
+        );
 
         // The next op re-looks-up the key, finds it revoked, denies, and closes.
         match dispatch_frame(encode_op_frame(), &mut state, &topo) {
@@ -2208,16 +2254,18 @@ mod tests {
         let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Force the window to have elapsed without revoking the key.
-        state.last_revocation_check = Instant::now()
-            .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
-            .unwrap();
+        state.live_revocation().set_last_check(
+            Instant::now()
+                .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+                .unwrap(),
+        );
 
         match dispatch_frame(encode_op_frame(), &mut state, &topo) {
             Action::OpDispatch(_) => {}
             _ => panic!("expected OpDispatch for an active key across the window"),
         }
         // The re-check refreshed the anchor, so the next op stays on the cheap path.
-        assert!(state.last_revocation_check.elapsed() < REVOCATION_RECHECK_WINDOW);
+        assert!(state.live_revocation().last_check().elapsed() < REVOCATION_RECHECK_WINDOW);
     }
 
     /// The wire code carried by an ERROR frame.
@@ -2307,9 +2355,11 @@ mod tests {
         let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         break_key_store(&topo);
-        state.last_revocation_check = Instant::now()
-            .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
-            .unwrap();
+        state.live_revocation().set_last_check(
+            Instant::now()
+                .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+                .unwrap(),
+        );
 
         match dispatch_frame(encode_op_frame(), &mut state, &topo) {
             Action::CloseWith(f) => assert_eq!(
@@ -3701,6 +3751,30 @@ mod tests {
                 ),
                 "a txn the shard reports gone is a confirmed terminal"
             );
+        }
+    }
+
+    #[test]
+    fn classify_commit_too_large_confirms_terminal() {
+        for error in [
+            brain_ops::error::OpError::TransactionTooLarge {
+                ops: 1001,
+                cap: 1000,
+            },
+            brain_ops::error::OpError::TransactionWalPayloadTooLarge {
+                bytes: 17_000_000,
+                limit: 16_777_216,
+            },
+        ] {
+            let result = Err(DispatchError::Op(error));
+            assert!(matches!(
+                classify_txn_route_outcome(TxnReqKind::Commit([1; 16], 4), &result),
+                Some(TxnRouteOutcome {
+                    kind: TxnRouteOutcomeKind::ConfirmedTerminal(4),
+                    ..
+                })
+            ));
+            assert!(classify_txn_route_outcome(TxnReqKind::Abort([1; 16], 4), &result).is_none());
         }
     }
 

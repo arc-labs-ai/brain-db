@@ -18,12 +18,16 @@ with session zero are exempt from the ordinary session filter. A similarity
 filter requires a finite threshold in [-1, 1] and a live reference memory with
 a vector in the effective space. Ordinary events without vectors do not
 match a similarity filter. Each filter list is limited to 1,024 entries.
-The journal applies the memory-ID filter to lifecycle, superseded and
-restored entries. It skips entries with an unknown or nonmatching memory
-ID under that filter and advances the cursor. Session, kind and similarity
-filters apply only to ordinary events. Lag notices still cover the authorized
-space. A superseded notice without a replacement ID is skipped and the
-cursor advances. See the
+Empty session, kind and memory-ID lists impose no filter. The space list
+must still satisfy the authorization requirement above.
+
+The journal combines the same predicates with AND and uses the attributes of
+the memory each entry names, including for forgotten, superseded and restored
+entries. A missing memory ID or an unknown attribute fails the predicate that
+requires it. Similarity uses the memory's vector when the journal page is read.
+Skipped entries advance the cursor. Lag notices cover the authorized space
+regardless of the filters. A superseded notice without a replacement ID is
+skipped and the cursor advances. See the
 [request layout](../04_wire_protocol/05_frame_layouts.md#7-subscribe_req-0x30).
 
 ## 2. Starting, resuming and closing
@@ -76,7 +80,7 @@ member ordinal identify the write. Multiple writes in one WAL record share
 an LSN. The cursor orders the journal independently of the write LSN.
 The initial attempt is zero.
 
-See the [journal delivery filter](../../crates/brain-server/src/network/subscribe.rs#L578),
+See the [journal delivery filter](../../crates/brain-server/src/network/subscribe.rs#L594),
 [notice projection](../../crates/brain-server/src/network/subscribe.rs#L721),
 [lifecycle fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_lifecycle_event.json),
 and [native resume and lag cases](../../crates/brain-server/tests/memories_events.rs#L192).
@@ -180,5 +184,7 @@ recorded unresolved failure. Both are null when no failed write remains.
 | The cursor belongs to another generation or its position is ahead of the current tail | `InvalidArgument` (0x0040, decimal 64) before a successful opening |
 | The cursor encoding is malformed | `MalformedPayload` |
 | A limit is zero, a filter list is oversized, or a similarity selector is invalid | `InvalidArgument` (0x0040, decimal 64) |
+| A live authorization check finds the subscribing key revoked or missing | Terminal `ERROR` with `Unauthenticated` |
+| The API-key store is unavailable during a live authorization check | Terminal `ERROR` with `AuthBackendUnavailable` |
 | The connection has reached its stream limit | `StreamLimitExceeded` (0x0074) |
 | The cursor is valid and its next position is older than retained history | `lagged` with the missing inclusive range, followed by resumed delivery |
