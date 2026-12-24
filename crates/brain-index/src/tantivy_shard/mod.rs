@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -224,7 +224,18 @@ pub struct IndexHandle {
     pub space: SpaceAddress,
     admission: KeyedLexicalDirectory,
     commit_generation: Arc<AtomicU64>,
-    commit_uncertain: Arc<AtomicBool>,
+    commit_state: Arc<AtomicU8>,
+}
+
+/// Determines whether a reader may certify memory coverage or must retry.
+#[repr(u8)]
+enum MemoryCommitState {
+    /// A reader may certify coverage after a reload.
+    Published,
+    /// A commit is being written, so a reader retries.
+    InFlight,
+    /// The last commit failed, so a reader cannot certify coverage until a commit succeeds.
+    Failed,
 }
 
 impl IndexHandle {
@@ -237,7 +248,7 @@ impl IndexHandle {
             space: admission.space,
             admission,
             commit_generation: Arc::new(AtomicU64::new(0)),
-            commit_uncertain: Arc::new(AtomicBool::new(false)),
+            commit_state: Arc::new(AtomicU8::new(MemoryCommitState::Published as u8)),
         }
     }
 
@@ -251,6 +262,12 @@ impl IndexHandle {
     #[must_use]
     pub fn commit_generation(&self) -> u64 {
         self.commit_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether a memory commit is in progress.
+    #[must_use]
+    pub fn commit_in_flight(&self) -> bool {
+        self.commit_state.load(Ordering::Acquire) == MemoryCommitState::InFlight as u8
     }
 
     /// A shared reference to this handle's commit-generation counter, so the
@@ -672,20 +689,27 @@ impl IndexHandle {
                 "memory coverage requires a memory text writer".into(),
             ));
         }
-        self.commit_uncertain.store(true, Ordering::Release);
-        let mut prepared = writer.prepare_commit()?;
-        prepared.set_payload(&coverage.payload(self.identity(), self.scope));
-        prepared.commit()?;
-        self.commit_uncertain.store(false, Ordering::Release);
-        self.bump_commit_generation();
-        Ok(())
+        self.commit_state
+            .store(MemoryCommitState::InFlight as u8, Ordering::Release);
+        let result = writer.prepare_commit().and_then(|mut prepared| {
+            prepared.set_payload(&coverage.payload(self.identity(), self.scope));
+            prepared.commit().map(|_| ())
+        });
+        let state = if result.is_ok() {
+            self.bump_commit_generation();
+            MemoryCommitState::Published
+        } else {
+            MemoryCommitState::Failed
+        };
+        self.commit_state.store(state as u8, Ordering::Release);
+        result
     }
 
     fn reload_covered_searcher(
         &self,
         reader: &tantivy::IndexReader,
     ) -> tantivy::Result<Option<(tantivy::Searcher, Option<LexicalFrontier>)>> {
-        if self.commit_uncertain.load(Ordering::Acquire) {
+        if self.commit_state.load(Ordering::Acquire) != MemoryCommitState::Published as u8 {
             return Ok(None);
         }
         let before = self.index.load_metas()?;
@@ -701,7 +725,9 @@ impl IndexHandle {
                 .segments
                 .iter()
                 .all(|segment| segments.get(&segment.id()) == Some(&segment.delete_opstamp()));
-        if !matched || self.commit_uncertain.load(Ordering::Acquire) {
+        if !matched
+            || self.commit_state.load(Ordering::Acquire) != MemoryCommitState::Published as u8
+        {
             return Ok(None);
         }
         let frontier = match LexicalCoverage::from_meta(&after, self.identity(), self.scope) {

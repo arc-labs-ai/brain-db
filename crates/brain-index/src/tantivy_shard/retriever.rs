@@ -370,29 +370,45 @@ impl SpaceReaders {
 }
 
 impl MemoryReader {
+    /// A searcher covers at least the commit generation observed by the read.
+    /// Retries yield only for an active or newly published commit. Commit
+    /// progress is independent of the reader's view lock.
     fn searcher(&self) -> Result<(Searcher, Option<LexicalFrontier>), LexicalError> {
         let mut view = self
             .view
             .lock()
             .map_err(|_| LexicalError::Internal("memory reader state unavailable".into()))?;
-        let current = self.handle.commit_generation();
-        if let Some(view) = view
-            .as_ref()
-            .filter(|view| view.reload_generation == current)
-        {
-            return Ok((view.searcher.clone(), view.frontier));
+        loop {
+            let current = self.handle.commit_generation();
+            if let Some(view) = view
+                .as_ref()
+                .filter(|view| view.reload_generation == current)
+            {
+                return Ok((view.searcher.clone(), view.frontier));
+            }
+            if self.handle.commit_in_flight() {
+                std::thread::yield_now();
+                continue;
+            }
+            if let Some((searcher, frontier)) = self
+                .handle
+                .reload_covered_searcher(&self.reader)
+                .map_err(|error| LexicalError::Internal(format!("memory reader reload: {error}")))?
+            {
+                *view = Some(MemorySearcher {
+                    reload_generation: current,
+                    searcher: searcher.clone(),
+                    frontier,
+                });
+                return Ok((searcher, frontier));
+            }
+            if !self.handle.commit_in_flight() && self.handle.commit_generation() == current {
+                return Err(LexicalError::Internal(
+                    "memory commit changed during reload".into(),
+                ));
+            }
+            std::thread::yield_now();
         }
-        let (searcher, frontier) = self
-            .handle
-            .reload_covered_searcher(&self.reader)
-            .map_err(|error| LexicalError::Internal(format!("memory reader reload: {error}")))?
-            .ok_or_else(|| LexicalError::Internal("memory commit changed during reload".into()))?;
-        *view = Some(MemorySearcher {
-            reload_generation: current,
-            searcher: searcher.clone(),
-            frontier,
-        });
-        Ok((searcher, frontier))
     }
 
     /// A commit or merge releases cached deleted segments even without a search request.
@@ -1469,3 +1485,79 @@ fn project(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod commit_race_tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use brain_core::{NamespaceId, SpaceId};
+    use tantivy::{merge_policy::NoMergePolicy, TantivyDocument};
+    use tempfile::TempDir;
+
+    use super::SpaceReaders;
+    use crate::tantivy_shard::{LexicalCoverage, SpaceAddress, SpaceLexical, TestDirs};
+
+    #[test]
+    fn a_searcher_requested_while_commits_land_covers_a_finished_commit() {
+        // Two readers share one cached view across a bounded series of commits.
+        const READERS: usize = 2;
+        const COMMITS: u64 = 16;
+
+        let dir = TempDir::new().expect("tempdir");
+        let space = SpaceAddress::new(NamespaceId::SYSTEM, SpaceId::from([1; 16]));
+        let lexical = SpaceLexical::open(&TestDirs::at(dir.path()), space)
+            .expect("open lexical indexes")
+            .lexical;
+        let readers = SpaceReaders::build(Arc::clone(&lexical), 0).expect("open readers");
+        let handle = &lexical.memory_text;
+        let mut writer = handle
+            .index
+            .writer_with_num_threads(
+                1,
+                usize::try_from(brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES).unwrap(),
+            )
+            .expect("open writer");
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        handle
+            .commit_memory(&mut writer, LexicalCoverage::Complete(1))
+            .expect("commit initial coverage");
+
+        let text = handle.index.schema().get_field("text").expect("text field");
+        let start = Barrier::new(READERS + 1);
+        thread::scope(|scope| {
+            let committer = scope.spawn(|| {
+                start.wait();
+                for generation in 2..=COMMITS {
+                    let mut doc = TantivyDocument::default();
+                    doc.add_text(text, generation.to_string());
+                    writer.add_document(doc).expect("add memory");
+                    handle
+                        .commit_memory(&mut writer, LexicalCoverage::Complete(generation))
+                        .expect("commit memory");
+                }
+            });
+
+            thread::scope(|scope| {
+                for _ in 0..READERS {
+                    scope.spawn(|| {
+                        start.wait();
+                        loop {
+                            let finished = committer.is_finished();
+                            let before = handle.commit_generation();
+                            let (searcher, frontier) =
+                                readers.memory_reader.searcher().expect("searcher");
+                            let covered = frontier.expect("covered searcher").through_lsn();
+                            assert!(covered >= before, "covered {covered}, required {before}");
+                            assert_eq!(searcher.num_docs(), covered - 1);
+                            if finished {
+                                break;
+                            }
+                            thread::yield_now();
+                        }
+                    });
+                }
+            });
+        });
+    }
+}
