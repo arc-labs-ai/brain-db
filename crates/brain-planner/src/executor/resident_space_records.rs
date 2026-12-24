@@ -6,8 +6,9 @@ mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
-    HitRowSource, PathEdge, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecalledWalk,
-    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane, RecallEvidence,
+    RecallLaneMetrics, RecallPlanning, RecalledWalk, VectorLaneOutcome, WalkCompletion, WalkDepth,
+    WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
@@ -669,7 +670,37 @@ pub struct PinnedRecordsSnapshot {
     namespace: NamespaceId,
 }
 
+/// One admitted generation's records and read keys for the lifetime of a recall.
+/// Redb retains pages freed by later commits until this read ends, and the lease
+/// excludes the records store from eviction. The recall deadline bounds this hold.
+pub struct RecallSnapshot<K> {
+    records: PinnedRecordsSnapshot,
+    _generation: ResidentSpaceUse,
+    keys: Arc<K>,
+}
+
+impl<K> RecallSnapshot<K> {
+    pub fn identity(&self) -> SpaceIdentity {
+        self.records.identity
+    }
+
+    pub fn keys(&self) -> &Arc<K> {
+        &self.keys
+    }
+
+    pub fn records(&self) -> &PinnedRecordsSnapshot {
+        &self.records
+    }
+}
+
 impl PinnedRecordsSnapshot {
+    pub fn check_identity(&self, identity: SpaceIdentity) -> Result<(), ResidentSpaceRecordsError> {
+        if self.identity != identity {
+            return Err(ResidentSpaceRecordsError::RecallSnapshotMismatch);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn phase(&self) -> RecordsPhaseSnapshot<'_> {
         RecordsPhaseSnapshot {
@@ -681,6 +712,14 @@ impl PinnedRecordsSnapshot {
 }
 
 impl RecordsPhaseSnapshot<'_> {
+    pub fn transaction(&self) -> &redb::ReadTransaction {
+        self.txn
+    }
+
+    pub fn scope(&self) -> RowScope {
+        RowScope::new(self.namespace, self.identity.space())
+    }
+
     pub fn frontier(&self) -> Result<RecordsFrontier, ResidentSpaceRecordsError> {
         let next_lsn = self
             .txn
@@ -2444,6 +2483,18 @@ impl ResidentSpaceRead {
 
     pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {
         self.resident.pin_snapshot()
+    }
+
+    /// Pin the admitted records transaction, generation, and its read keys.
+    pub fn open_recall_snapshot<K>(
+        &self,
+        keys: Arc<K>,
+    ) -> Result<RecallSnapshot<K>, ResidentSpaceRecordsError> {
+        Ok(RecallSnapshot {
+            records: self.pin_snapshot()?,
+            _generation: self.resident.share_for_blocking(),
+            keys,
+        })
     }
 
     pub fn recall_read<'a>(

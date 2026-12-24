@@ -74,13 +74,22 @@ pub enum QueryExecutionError {
 }
 
 /// Read context for sequential blocking phases on one admitted generation.
-/// Every phase reads the one snapshot the first phase pinned.
+/// Every phase reads the supplied snapshot or the one pinned by the first phase.
 pub struct ExecutionContext<'g> {
     scope: QueryScope,
     resident: &'g ResidentSpaceUse,
     deadline: QueryDeadline,
     budget: QueryBudget,
-    snapshot: OnceCell<PinnedRecordsSnapshot>,
+    snapshot: SnapshotSource<'g>,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Lazy snapshot ownership stays inline to avoid a heap allocation."
+)]
+enum SnapshotSource<'g> {
+    Lazy(OnceCell<PinnedRecordsSnapshot>),
+    Pinned(&'g PinnedRecordsSnapshot),
 }
 
 impl<'g> ExecutionContext<'g> {
@@ -90,6 +99,39 @@ impl<'g> ExecutionContext<'g> {
         deadline: QueryDeadline,
         budget: QueryBudget,
     ) -> Result<Self, QueryExecutionError> {
+        Self::with_source(
+            scope,
+            resident,
+            deadline,
+            budget,
+            SnapshotSource::Lazy(OnceCell::new()),
+        )
+    }
+
+    pub fn from_pinned(
+        scope: QueryScope,
+        resident: &'g ResidentSpaceUse,
+        deadline: QueryDeadline,
+        budget: QueryBudget,
+        snapshot: &'g PinnedRecordsSnapshot,
+    ) -> Result<Self, QueryExecutionError> {
+        snapshot.check_identity(resident.identity())?;
+        Self::with_source(
+            scope,
+            resident,
+            deadline,
+            budget,
+            SnapshotSource::Pinned(snapshot),
+        )
+    }
+
+    fn with_source(
+        scope: QueryScope,
+        resident: &'g ResidentSpaceUse,
+        deadline: QueryDeadline,
+        budget: QueryBudget,
+        snapshot: SnapshotSource<'g>,
+    ) -> Result<Self, QueryExecutionError> {
         if resident.identity() != scope.identity() {
             return Err(QueryExecutionError::ScopeMismatch);
         }
@@ -98,7 +140,7 @@ impl<'g> ExecutionContext<'g> {
             resident,
             deadline,
             budget,
-            snapshot: OnceCell::new(),
+            snapshot,
         })
     }
 
@@ -117,7 +159,7 @@ impl<'g> ExecutionContext<'g> {
     }
 
     /// Run a synchronous read phase against the query's pinned snapshot. The
-    /// first phase opens it; later phases read the same committed state.
+    /// first phase opens it if none was supplied.
     /// The caller checks for interruption between batches within the phase.
     pub fn with_snapshot<T>(
         &self,
@@ -132,11 +174,16 @@ impl<'g> ExecutionContext<'g> {
     }
 
     fn pinned(&self) -> Result<&PinnedRecordsSnapshot, QueryExecutionError> {
-        if let Some(snapshot) = self.snapshot.get() {
-            return Ok(snapshot);
+        match &self.snapshot {
+            SnapshotSource::Pinned(snapshot) => Ok(snapshot),
+            SnapshotSource::Lazy(cell) => {
+                if let Some(snapshot) = cell.get() {
+                    return Ok(snapshot);
+                }
+                let snapshot = self.resident.pin_snapshot()?;
+                Ok(cell.get_or_init(|| snapshot))
+            }
         }
-        let snapshot = self.resident.pin_snapshot()?;
-        Ok(self.snapshot.get_or_init(|| snapshot))
     }
 }
 

@@ -814,25 +814,35 @@ impl SpaceOperations {
         let (result, stages) = brain_blocking::spawn(move || {
             span.in_scope(|| {
                 let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
-                let keys = published.keys();
-                let watermark = reader.with_scoped_snapshot(unavailable, |txn, _| {
-                    brain_metadata::read_status(txn)
-                        .map(|status| (status.accepted_write_lsn(), status.settled_through_lsn()))
-                        .map_err(unavailable)
-                });
-                let result = query
-                    .with_occurrence_names(Arc::clone(keys))
-                    .execute_recorded(
+                let result = (|| {
+                    let keys = published.keys();
+                    let planned = query.with_occurrence_names(Arc::clone(keys)).plan(
                         &reader,
-                        deadline,
+                        &deadline,
                         txn_context,
+                    )?;
+                    let snapshot = reader
+                        .open_recall_snapshot(Arc::clone(keys))
+                        .map_err(unavailable)?;
+                    let status =
+                        brain_metadata::read_status(snapshot.records().phase().transaction())
+                            .map_err(unavailable)?;
+                    let mut frame = planned.execute_recorded(
+                        &reader,
+                        &snapshot,
+                        None,
+                        deadline,
                         |subject| {
                             #[cfg(feature = "wal-crash-test-hooks")]
                             tracing::debug!("recall worker key lookup");
-                            keys.payload_key(subject).map(ReadPayloadKey)
+                            snapshot.keys().payload_key(subject).map(ReadPayloadKey)
                         },
                         &mut stages,
-                    );
+                    )?;
+                    frame.accepted_write_lsn = status.accepted_write_lsn();
+                    frame.settled_through_lsn = status.settled_through_lsn();
+                    Ok::<_, OpError>(frame)
+                })();
                 #[cfg(feature = "wal-crash-test-hooks")]
                 tracing::debug!(
                     cancelled = matches!(
@@ -843,12 +853,6 @@ impl SpaceOperations {
                     ),
                     "recall worker finished"
                 );
-                let result = result.and_then(|mut frame| {
-                    let (accepted, settled) = watermark?;
-                    frame.accepted_write_lsn = accepted;
-                    frame.settled_through_lsn = settled;
-                    Ok(frame)
-                });
                 (result, stages)
             })
         })

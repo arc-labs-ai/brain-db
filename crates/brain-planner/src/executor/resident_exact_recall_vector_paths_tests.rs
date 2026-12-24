@@ -19,6 +19,7 @@ use brain_storage::frames::SegmentHandles;
 use brain_storage::{NamespacePaths, SpaceIdentity};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
+use redb::ReadableTable;
 
 use super::super::planning::predicate_matches_tests::{resident_with_facets, soft_forget};
 use super::{
@@ -31,8 +32,9 @@ use crate::executor::resident_space_vectors::fixture::{
 };
 use crate::executor::{
     with_vector_snapshot, AnnBuildStep, AnnGraph, ExactRecallOutput, MatchFacet, MemoryAnn,
-    QueryDeadline, QueryExecutionError, ResidentSpaceRead, ResidentSpaceVectors, VectorAccessCosts,
-    VectorBudget,
+    PlannedSpaceRecall, PreparedVectorLane, ProbeCandidates, ProbeOutcome, QueryDeadline,
+    QueryExecutionError, RecallSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
+    ResidentSpaceVectors, VectorAccessCosts, VectorBudget,
 };
 use crate::query::{
     AccessStrategy, AdmittedRows, AnnState, AnnTopK, BoundQuery, Estimate, ExactRecallPlan,
@@ -231,47 +233,62 @@ fn the_executed_vector_path_is_the_planned_path() {
 
 #[test]
 fn an_index_path_executes_only_over_the_index_it_was_planned_on() {
-    let g = Generation::new(1);
-    g.add(
-        &(1..=8)
-            .map(|slot| Memory::new(slot, axis(slot as usize)))
-            .collect::<Vec<_>>(),
-    );
-    let vectors = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
-    build(&g, vectors.memory_ann());
-    let access = ann_plan(8, vectors.memory_ann(), NonZeroUsize::MIN);
-    let (bound, scope) = bound_query();
-    let plan = recall_plan(&bound, scope, access);
-    let envelope = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
-    let vector = axis(1);
-
-    let unpinned = ExactRecallInputs::new("cue", Some((MODEL, &vector)), 0.0);
-    assert!(matches!(
-        RecallPipeline::validate(&plan, &unpinned, envelope(), (None, None)),
-        Err(QueryExecutionError::InvalidRecallPlan)
-    ));
-
+    let query = axis(1);
+    let memories: Vec<_> = (1..=8)
+        .map(|slot| Memory::new(slot, axis(slot as usize)))
+        .collect();
+    let (records, _dir) = Generation::resident(&memories, "cue");
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let ann = vectors.memory_ann();
+    ann.want();
+    assert!(ann.begin_build(&VectorBudget::new(u64::MAX)));
+    loop {
+        match with_vector_snapshot(&read, &keys(), |snapshot| ann.build_step(snapshot)).unwrap() {
+            AnnBuildStep::Building { .. } => {}
+            AnnBuildStep::Ready => break,
+            step => panic!("the build ended {step:?}"),
+        }
+    }
     let costs = VectorAccessCosts::default();
-    let pinned = ExactRecallInputs::new("cue", Some((MODEL, &vector)), 0.0)
-        .with_memory_access(&vectors, &costs);
-    let lane = RecallPipeline::validate(&plan, &pinned, envelope(), (None, None))
-        .unwrap()
-        .semantic
-        .expect("the plan reads vectors");
-    assert_eq!(lane.access.path(), access.path());
-    assert!(matches!(lane.rows, VectorRows::Ann { .. }));
-
-    // The index dropped after the pin: the recall still probes the graph it pinned.
-    vectors.memory_ann().invalidate();
-    let lane = RecallPipeline::validate(&plan, &pinned, envelope(), (None, None))
-        .unwrap()
-        .semantic
-        .unwrap();
-    let VectorRows::Ann { graph, .. } = lane.rows else {
-        panic!("the lane must keep its pinned graph");
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_memory_access(&vectors, &costs)
     };
-    let (run, _) = carry_out(&g, lane.access, Some(graph), &vector, Duration::ZERO);
-    assert_eq!(ids(&run).first().copied(), Some(id(1)));
+    let ann_stats = VectorAccessStats::new(
+        ann.pin().state(),
+        VectorCosts::new(
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_millis(1)),
+            None,
+        ),
+        Duration::from_secs(30),
+        NonZeroUsize::MIN,
+    );
+    let (plan, deadline) = plan_vector_recall(&read, &inputs(), Some(ann_stats));
+    let path = plan.vector_access().unwrap().path();
+    assert!(matches!(path, VectorPath::Ann { .. }));
+
+    ann.invalidate();
+    assert!(ann.pin().graph().is_none());
+    let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+    let result = read
+        .execute_planned_recall(
+            snapshot.records(),
+            plan,
+            deadline,
+            inputs(),
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            None,
+        )
+        .unwrap();
+    let lane = result.vector_outcome().unwrap();
+    assert_eq!(lane.path(), path);
+    assert!(lane.complete());
+    assert_eq!(hits(result)[0].0, id(1));
 }
 
 fn counted_matches(stats: VectorAccessStats, matches: PredicateMatches) -> VectorAccessStats {
@@ -770,7 +787,7 @@ fn a_deepened_beam_probes_with_the_widened_ef() {
 }
 
 #[test]
-fn an_ivf_regime_is_refused_typed() {
+fn an_ivf_plan_without_a_prepared_lane_is_refused() {
     // One code per list, cheaper to scan than an exact row, with half the rows admitted.
     let lists = NonZeroU64::new(4).unwrap();
     let matches = PredicateMatches::exactly(lists.get() / 2);
@@ -798,10 +815,14 @@ fn an_ivf_regime_is_refused_typed() {
         Duration::from_secs(30),
         NonZeroUsize::MIN,
     );
-    let (bound, scope) = bound_query();
     let query = axis(1);
-    let inputs = ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
-    let budget = QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+    let memories: Vec<_> = (1..=lists.get())
+        .map(|slot| Memory::new(slot, query))
+        .collect();
+    let (records, _dir) = Generation::resident(&memories, "cue");
+    let read = records.try_read(records.identity()).unwrap();
+    let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+    let inputs = || ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
     for (stats, regime) in [
         (
             stats.with_ivf(IvfAccess::Ready(ready)),
@@ -819,15 +840,286 @@ fn an_ivf_regime_is_refused_typed() {
             },
         ),
     ] {
-        let access = VectorAccess::plan(lists.get(), &stats, NonZeroUsize::MIN);
+        let (plan, deadline) = plan_vector_recall(&read, &inputs(), Some(stats));
+        let access = plan.vector_access().unwrap();
         assert_eq!(access.regime(), regime);
         assert!(matches!(access.path(), VectorPath::Ivf { .. }));
-        let plan = recall_plan(&bound, scope, access);
         assert!(matches!(
-            RecallPipeline::validate(&plan, &inputs, budget, (None, None)),
+            read.execute_planned_recall(
+                snapshot.records(),
+                plan,
+                deadline,
+                inputs(),
+                |_| true,
+                |_| Ok(keys()),
+                false,
+                None,
+            ),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
     }
+}
+
+fn plan_vector_recall(
+    read: &ResidentSpaceRead,
+    inputs: &ExactRecallInputs<'_>,
+    vector_stats: Option<VectorAccessStats>,
+) -> (PlannedSpaceRecall, QueryDeadline) {
+    let bound = bound_in(QueryScope::from_authorized(read.identity()));
+    let deadline = QueryDeadline::new(bound.deadline(), Arc::default());
+    let limit = bound.limit().get();
+    let semantic = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, limit).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(semantic, limit).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let config = PlannerConfig::default();
+    let plan = read
+        .plan_recall(
+            &deadline,
+            inputs,
+            (
+                |stats| {
+                    let stats =
+                        vector_stats.map_or(stats, |vector| stats.with_vector_access(vector));
+                    let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+                    Ok(
+                        PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context)
+                            .unwrap(),
+                    )
+                },
+                std::convert::identity::<QueryExecutionError>,
+            ),
+        )
+        .unwrap();
+    (plan, deadline)
+}
+
+fn ready_ivf_stats() -> VectorAccessStats {
+    // The indexed path reads one list of one code, cheaper than either row of an exact scan.
+    let lists = NonZeroU64::MIN;
+    let ready = IvfReady::new(lists, lists.get(), 0, 0, 0, 0, 0, lists, 0, Some(0), None).unwrap();
+    let costs = VectorCosts::new(Some(Duration::from_millis(1)), None, Some(Duration::ZERO))
+        .with_ivf(IvfCosts::new(
+            None,
+            None,
+            None,
+            None,
+            Some(Duration::from_nanos(1)),
+            None,
+            None,
+        ));
+    VectorAccessStats::new(
+        AnnState::Absent,
+        costs,
+        Duration::from_secs(30),
+        NonZeroUsize::MIN,
+    )
+    .with_ivf(IvfAccess::Ready(ready))
+}
+
+#[test]
+fn executing_a_plan_uses_the_share_start_from_planning() {
+    let query = axis(1);
+    let (records, _dir) = Generation::resident(&[Memory::new(1, query)], "cue");
+    let read = records.try_read(records.identity()).unwrap();
+    let vectors = ResidentSpaceVectors::new(read.identity(), SlotStoreBounds::default());
+    let costs = VectorAccessCosts::default();
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_memory_access(&vectors, &costs)
+    };
+    // A measured rest of zero reserves the supplied time left for the vector lane.
+    let share = Duration::from_millis(100);
+    let stats = VectorAccessStats::new(
+        AnnState::Absent,
+        VectorCosts::new(Some(Duration::from_micros(1)), None, Some(Duration::ZERO)),
+        share,
+        NonZeroUsize::MIN,
+    );
+    let (plan, deadline) = plan_vector_recall(&read, &inputs(), Some(stats));
+    let start = plan.vector_share_start().unwrap();
+    let access = plan.vector_access().unwrap();
+    assert_eq!(access.path(), VectorPath::Exact);
+    assert_eq!(access.share(), Some(share));
+    let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+
+    std::thread::sleep(share.saturating_sub(start.elapsed()));
+    let output = read
+        .execute_planned_recall(
+            snapshot.records(),
+            plan,
+            deadline,
+            inputs(),
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            None,
+        )
+        .unwrap();
+    let lane = output.vector_outcome().unwrap();
+    assert_eq!(lane.rows_visited(), 0);
+    assert!(!lane.complete());
+}
+
+#[test]
+fn a_prepared_ivf_lane_is_admitted_and_scored_on_the_snapshot() {
+    let query = axis(1);
+    let memories = [
+        (Memory::new(1, toward(1, 2, 0.7)), MemoryKind::Episodic),
+        (Memory::new(2, query), MemoryKind::Episodic),
+    ];
+    let (records, _dir, placement) = resident_with_facets(&memories, "cue");
+    soft_forget(&records, placement, id(2), memories[1].0.at + 1);
+    let read = records.try_read(records.identity()).unwrap();
+    let inputs = || ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+    let (exact, deadline) = plan_vector_recall(&read, &inputs(), None);
+    assert_eq!(exact.vector_access().unwrap().path(), VectorPath::Exact);
+    let expected = hits(
+        read.execute_planned_recall(
+            snapshot.records(),
+            exact,
+            deadline,
+            inputs(),
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].0, id(1));
+
+    // Both probe results propose a snapshot miss, a forgotten row, and a live row.
+    let candidates = vec![(id(3), 0.0), (id(2), 0.1), (id(1), 0.2)];
+    for candidates in [
+        ProbeCandidates::Exact(candidates.clone()),
+        ProbeCandidates::EstimatedNeedsSnapshotCheck(candidates),
+    ] {
+        let (plan, deadline) = plan_vector_recall(&read, &inputs(), Some(ready_ivf_stats()));
+        let path = plan.vector_access().unwrap().path();
+        let VectorPath::Ivf { lists } = path else {
+            panic!("expected an IVF plan, got {path:?}");
+        };
+        let prepared = PreparedVectorLane {
+            lists,
+            candidates,
+            outcome: ProbeOutcome::default(),
+        };
+        let output = read
+            .execute_planned_recall(
+                snapshot.records(),
+                plan,
+                deadline,
+                inputs(),
+                |_| true,
+                |_| Ok(keys()),
+                false,
+                Some(prepared),
+            )
+            .unwrap();
+        let outcome = output.vector_outcome().unwrap();
+        assert_eq!(outcome.path(), path);
+        assert_eq!(outcome.rows_visited(), 2);
+        assert_eq!(outcome.rows_scored(), 1);
+        assert!(!outcome.complete());
+        assert_eq!(hits(output), expected);
+    }
+}
+
+#[test]
+fn a_prepared_lane_for_another_path_is_refused() {
+    let query = axis(1);
+    let (records, _dir) =
+        Generation::resident(&[Memory::new(1, query), Memory::new(2, query)], "cue");
+    let read = records.try_read(records.identity()).unwrap();
+    let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+    let inputs = || ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let (ivf, deadline) = plan_vector_recall(&read, &inputs(), Some(ready_ivf_stats()));
+    let VectorPath::Ivf { lists } = ivf.vector_access().unwrap().path() else {
+        panic!("expected an IVF plan");
+    };
+    let prepared = |lists| PreparedVectorLane {
+        lists,
+        candidates: ProbeCandidates::Exact(Vec::new()),
+        outcome: ProbeOutcome::default(),
+    };
+    let wrong_depth = NonZeroUsize::new(lists.get() + 1).unwrap();
+    let (exact, _) = plan_vector_recall(&read, &inputs(), None);
+    for (plan, lane) in [(exact, prepared(lists)), (ivf, prepared(wrong_depth))] {
+        assert!(matches!(
+            read.execute_planned_recall(
+                snapshot.records(),
+                plan,
+                deadline.clone(),
+                inputs(),
+                |_| true,
+                |_| Ok(keys()),
+                false,
+                Some(lane),
+            ),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
+    }
+}
+
+#[test]
+fn a_recall_snapshot_moves_between_blocking_steps() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+    assert_send_sync::<RecallSnapshot<brain_metadata::GenerationReadKeys>>();
+    assert_send::<PlannedSpaceRecall>();
+    assert_send::<PreparedVectorLane>();
+
+    let memory = Memory::new(1, axis(1));
+    let (records, _dir, placement) = resident_with_facets(&[(memory, MemoryKind::Episodic)], "cue");
+    let read = records.try_read(records.identity()).unwrap();
+    let snapshot = std::thread::spawn(move || read.open_recall_snapshot(Arc::new(keys())).unwrap())
+        .join()
+        .unwrap();
+    soft_forget(&records, placement, id(1), memory.at + 1);
+    let is_active = |snapshot: &RecallSnapshot<_>| {
+        snapshot
+            .records()
+            .phase()
+            .transaction()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id(1).to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+            .is_active()
+    };
+    let read = records.try_read(records.identity()).unwrap();
+    assert!(!is_active(
+        &read.open_recall_snapshot(Arc::new(keys())).unwrap()
+    ));
+    assert!(std::thread::spawn(move || is_active(&snapshot))
+        .join()
+        .unwrap());
+
+    let (other, _other_dir) = Generation::resident(&[], "cue");
+    let other_read = other.try_read(other.identity()).unwrap();
+    let other_snapshot = other_read.open_recall_snapshot(Arc::new(keys())).unwrap();
+    let query = axis(1);
+    let inputs = ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0);
+    let (plan, deadline) = plan_vector_recall(&read, &inputs, None);
+    assert!(matches!(
+        read.execute_planned_recall(
+            other_snapshot.records(),
+            plan,
+            deadline,
+            inputs,
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            None,
+        ),
+        Err(QueryExecutionError::Records(
+            ResidentSpaceRecordsError::RecallSnapshotMismatch
+        ))
+    ));
 }
 
 #[test]
@@ -1027,25 +1319,42 @@ fn recall_planning_reads_no_store() {
     }
 
     let source = include_str!("resident_exact_recall.rs");
-    let (_, implementation) = source
-        .split_once("pub fn plan_and_execute_recall")
-        .expect("the resident recall entry point");
-    let (body, _) = implementation
-        .split_once("\n    }\n}")
-        .expect("the end of the resident recall implementation");
-    let snapshot = body
-        .find("with_snapshot(")
+    let function = |name| {
+        source
+            .split_once(name)
+            .unwrap()
+            .1
+            .split_once("\n    }\n")
+            .unwrap()
+            .0
+    };
+    let composition = function("pub fn plan_and_execute_recall");
+    let snapshot = composition
+        .find("pin_snapshot(")
         .expect("the recall opens a snapshot");
-    for planning in ["planning_stats(", "plan(stats"] {
+    assert!(composition.find("plan_recall(").unwrap() < snapshot);
+    assert!(snapshot < composition.find("execute_planned_recall(").unwrap());
+
+    let planning = function("pub fn plan_recall");
+    for step in ["planning_stats(", "plan(stats"] {
+        assert!(planning.contains(step), "recall planning omits {step}");
+    }
+    for forbidden in [
+        "pin_snapshot(",
+        "open_recall_snapshot(",
+        "with_snapshot(",
+        "recall_stats(",
+        "cue_document_frequency(",
+    ] {
         assert!(
-            body.find(planning).expect("a recall planning step") < snapshot,
-            "{planning} must run before the snapshot opens"
+            !planning.contains(forbidden),
+            "recall planning calls {forbidden}"
         );
     }
     for forbidden in ["recall_stats(", "cue_document_frequency("] {
         assert!(
-            !body.contains(forbidden),
-            "recall planning calls {forbidden}"
+            !composition.contains(forbidden),
+            "recall composition calls {forbidden}"
         );
     }
 }

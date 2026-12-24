@@ -25,11 +25,12 @@ use brain_planner::executor::statement_lanes::{
 use brain_planner::executor::{
     execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
     EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
-    ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
-    RecallLaneMetrics, RecallPlanning, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
-    ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
-    StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome,
-    WeighingAccount,
+    ExactRecallInputs, ExactRecallMetrics, FacetPredicate, HypeAdmission, MatchFacet,
+    PinnedRecordsSnapshot, PlannedSpaceRecall, PreparedVectorLane, QueryDeadline,
+    QueryExecutionError, RecallLaneMetrics, RecallPlanning, RecallSnapshot, ResidentHypeScorer,
+    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
+    ResidentStatementVectorScorer, StatementVectorAdmission, StatementVectorWidth,
+    VectorAccessCosts, VectorLaneOutcome, WeighingAccount,
 };
 use brain_planner::plan::recall::SaidAtWindow;
 use brain_planner::query::{
@@ -727,6 +728,16 @@ pub struct ResidentRecall {
     metrics: Arc<crate::QueryMetrics>,
 }
 
+/// A recall ready to open its snapshot and carry out the chosen vector path.
+pub struct PlannedResidentRecall {
+    recall: ResidentRecall,
+    planned: PlannedSpaceRecall,
+    plan_end: Instant,
+    fusion_k: Option<std::num::NonZeroU32>,
+    facet: Option<FacetPredicate>,
+    txn_context: Option<RecallTxnContext>,
+}
+
 /// How a recall's query-cue embed went, as its trace reports it.
 #[derive(Clone, Copy, Debug, Default)]
 struct CueEmbedReport {
@@ -1122,7 +1133,7 @@ impl ResidentRecall {
     }
 
     /// Plans the recall from the space's published statistics.
-    fn plan(
+    fn lower_plan(
         &self,
         identity: brain_storage::SpaceIdentity,
         deadline: &QueryDeadline,
@@ -1182,38 +1193,87 @@ impl ResidentRecall {
         Ok(planned)
     }
 
-    pub fn execute<K: brain_metadata::SubjectDataKeys + Sync>(
-        self,
-        resident: &ResidentSpaceRead,
-        deadline: QueryDeadline,
-        txn_context: Option<RecallTxnContext>,
-        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
-    ) -> Result<RecallResponseFrame, OpError> {
-        self.execute_inner(resident, deadline, txn_context, keys, None)
+    fn recall_inputs(&self, facet: Option<FacetPredicate>) -> ExactRecallInputs<'_> {
+        let req = &self.request;
+        let mut inputs = ExactRecallInputs::new(
+            &req.cue_text,
+            self.query_vector
+                .as_ref()
+                .map(|(model, vector)| (*model, vector)),
+            req.confidence_threshold,
+        );
+        if let Some((vectors, costs)) = &self.memory_access {
+            inputs = inputs.with_memory_access(vectors, costs);
+        }
+        if req.state == MemoryListStateWire::Forgotten {
+            inputs = inputs.with_restorable_tombstones();
+        }
+        if let Some(facet) = facet {
+            inputs = inputs.with_vector_match_facet(facet);
+        }
+        inputs
     }
 
-    pub fn execute_recorded<K: brain_metadata::SubjectDataKeys + Sync>(
-        self,
+    /// The counted facet that bounds the vector predicate: the whole predicate when it is
+    /// the request's only filter, otherwise one conjunct of it.
+    fn vector_match_facet(
+        &self,
         resident: &ResidentSpaceRead,
-        deadline: QueryDeadline,
-        txn_context: Option<RecallTxnContext>,
-        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
-        stages: &mut ResidentRecallStages,
-    ) -> Result<RecallResponseFrame, OpError> {
-        self.execute_inner(resident, deadline, txn_context, keys, Some(stages))
+        in_transaction: bool,
+    ) -> Option<FacetPredicate> {
+        let req = &self.request;
+        let kinds = || {
+            MatchFacet::Kinds(
+                req.kinds
+                    .iter()
+                    .copied()
+                    .map(brain_core::MemoryKind::from)
+                    .collect(),
+            )
+        };
+        if req.state == MemoryListStateWire::Forgotten {
+            return Some(FacetPredicate::OtherState(MatchFacet::Forgotten));
+        }
+        if req.state != MemoryListStateWire::Current {
+            return (!req.kinds.is_empty()).then(|| FacetPredicate::OtherState(kinds()));
+        }
+        let speaker = req
+            .speaker
+            .as_deref()
+            .and_then(|name| resident.speaker_match_facet(name));
+        let session = match req.session_filter.as_deref() {
+            Some([session]) => Some(MatchFacet::Session(brain_core::SessionId(*session))),
+            _ => None,
+        };
+        let facet = speaker
+            .or(session)
+            .or_else(|| (!req.kinds.is_empty()).then(kinds))?;
+        let filters = [
+            req.speaker.is_some(),
+            req.session_filter.is_some(),
+            !req.kinds.is_empty(),
+            req.entity.is_some(),
+            req.age_bound_unix_nanos.is_some(),
+            req.as_of_record_time_unix_nanos.is_some(),
+            req.salience_floor > 0.0,
+            in_transaction,
+        ];
+        Some(
+            if filters.into_iter().filter(|present| *present).count() == 1 {
+                FacetPredicate::Whole(facet)
+            } else {
+                FacetPredicate::CurrentConjunct(facet)
+            },
+        )
     }
 
-    fn execute_inner<K: brain_metadata::SubjectDataKeys + Sync>(
-        mut self,
+    /// Choose the recall plan before opening the records snapshot.
+    pub fn plan(
+        self,
         resident: &ResidentSpaceRead,
-        deadline: QueryDeadline,
+        deadline: &QueryDeadline,
         txn_context: Option<RecallTxnContext>,
-        mut keys: impl FnMut(
-            Option<brain_core::SubjectId>,
-        ) -> Result<K, brain_metadata::GenerationKeyError>,
-        mut stages: Option<&mut ResidentRecallStages>,
-    ) -> Result<RecallResponseFrame, OpError> {
-        deadline.check().map_err(OpError::RecallInterrupted)?;
+    ) -> Result<PlannedResidentRecall, OpError> {
         let identity = resident.identity();
         if self
             .occurrence_names
@@ -1225,8 +1285,128 @@ impl ResidentRecall {
                 QueryExecutionError::ScopeMismatch,
             ));
         }
-        let statement_lanes = std::mem::take(&mut self.statement_lanes);
-        let req = &self.request;
+        let mut fusion_k = None;
+        let facet = self.vector_match_facet(resident, txn_context.is_some());
+        let planned = resident.plan_recall(
+            deadline,
+            &self.recall_inputs(facet),
+            (
+                |stats| {
+                    let plan = self.lower_plan(identity, deadline, stats)?;
+                    fusion_k = plan.plan().pipeline().and_then(PhysicalPlan::fusion_k);
+                    Ok(plan)
+                },
+                |error| resident_recall_execution_error(identity, error),
+            ),
+        )?;
+        Ok(PlannedResidentRecall {
+            recall: self,
+            planned,
+            plan_end: Instant::now(),
+            fusion_k,
+            facet,
+            txn_context,
+        })
+    }
+
+    pub fn execute<K: brain_metadata::SubjectDataKeys + Sync>(
+        self,
+        resident: &ResidentSpaceRead,
+        deadline: QueryDeadline,
+        txn_context: Option<RecallTxnContext>,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        let mut planned = self.plan(resident, &deadline, txn_context)?;
+        let open_error = |error: ResidentSpaceRecordsError| {
+            resident_recall_execution_error(resident.identity(), error.into())
+        };
+        if let Some(read_keys) = planned.recall.occurrence_names.take() {
+            let snapshot = resident
+                .open_recall_snapshot(read_keys)
+                .map_err(open_error)?;
+            planned.execute_on_snapshot(
+                resident,
+                (snapshot.records(), Some(snapshot.keys())),
+                None,
+                deadline,
+                keys,
+                None,
+            )
+        } else {
+            let snapshot = resident.pin_snapshot().map_err(open_error)?;
+            planned.execute_on_snapshot(resident, (&snapshot, None), None, deadline, keys, None)
+        }
+    }
+}
+
+impl PlannedResidentRecall {
+    pub fn vector_access(&self) -> Option<VectorAccess> {
+        self.planned.vector_access()
+    }
+
+    pub fn vector_share_start(&self) -> Option<Instant> {
+        self.planned.vector_share_start()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_recorded<K: brain_metadata::SubjectDataKeys + Sync>(
+        self,
+        resident: &ResidentSpaceRead,
+        snapshot: &RecallSnapshot<brain_metadata::GenerationReadKeys>,
+        prepared: Option<PreparedVectorLane>,
+        deadline: QueryDeadline,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+        stages: &mut ResidentRecallStages,
+    ) -> Result<RecallResponseFrame, OpError> {
+        self.execute_on_snapshot(
+            resident,
+            (snapshot.records(), Some(snapshot.keys())),
+            prepared,
+            deadline,
+            keys,
+            Some(stages),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_on_snapshot<K: brain_metadata::SubjectDataKeys + Sync>(
+        self,
+        resident: &ResidentSpaceRead,
+        (snapshot, occurrence_names): (
+            &PinnedRecordsSnapshot,
+            Option<&brain_metadata::GenerationReadKeys>,
+        ),
+        prepared: Option<PreparedVectorLane>,
+        deadline: QueryDeadline,
+        mut keys: impl FnMut(
+            Option<brain_core::SubjectId>,
+        ) -> Result<K, brain_metadata::GenerationKeyError>,
+        mut stages: Option<&mut ResidentRecallStages>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        let identity = resident.identity();
+        let map_error = |error| resident_recall_execution_error(identity, error);
+        snapshot
+            .check_identity(identity)
+            .map_err(QueryExecutionError::from)
+            .map_err(map_error)?;
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        if occurrence_names.is_some_and(|keys| keys.identity() != identity) {
+            return Err(map_error(QueryExecutionError::ScopeMismatch));
+        }
+        let planned_vector = self.vector_access();
+        let Self {
+            mut recall,
+            planned,
+            plan_end,
+            fusion_k,
+            facet,
+            txn_context,
+        } = self;
+        if let Some(stages) = stages.as_deref_mut() {
+            stages.plan_end = Some(plan_end);
+        }
+        let statement_lanes = std::mem::take(&mut recall.statement_lanes);
+        let req = &recall.request;
         let limit = req.max_results as usize;
         let now = crate::clock::now_unix_nanos();
         let sessions = req.session_filter.as_deref().unwrap_or_default();
@@ -1301,133 +1481,71 @@ impl ResidentRecall {
             Ok(())
         };
         // A later statement searcher covers changes already settled in this snapshot.
-        let statement_tail = self
+        let statement_tail = recall
             .statement_retriever
             .as_ref()
             .map(|_| {
-                resident.with_scoped_snapshot(
-                    |error| OpError::space_records(error, OpError::RecallRecords),
-                    |txn, scope| {
-                        let records_error = |message| {
-                            OpError::space_records(
-                                ResidentSpaceRecordsError::SearchIndex(message),
-                                OpError::RecallRecords,
-                            )
-                        };
-                        if let Some(keys) = self.occurrence_names.as_deref() {
-                            return crate::index::text_indexer::read_statement_tail(
-                                txn, identity, scope, keys,
-                            )
-                            .map_err(|error| records_error(error.to_string()));
-                        }
-                        let pending = brain_metadata::pending_lexical_change_count(txn)
-                            .map_err(|error| records_error(error.to_string()))?;
-                        if pending == 0 {
-                            Ok(StatementTail::default())
-                        } else {
-                            Err(records_error(
-                                "statement tail requires generation read keys".into(),
-                            ))
-                        }
-                    },
-                )
+                let phase = snapshot.phase();
+                let txn = phase.transaction();
+                let records_error = |message| {
+                    OpError::space_records(
+                        ResidentSpaceRecordsError::SearchIndex(message),
+                        OpError::RecallRecords,
+                    )
+                };
+                if let Some(keys) = occurrence_names {
+                    return crate::index::text_indexer::read_statement_tail(
+                        txn,
+                        identity,
+                        phase.scope(),
+                        keys,
+                    )
+                    .map_err(|error| records_error(error.to_string()));
+                }
+                let pending = brain_metadata::pending_lexical_change_count(txn)
+                    .map_err(|error| records_error(error.to_string()))?;
+                if pending == 0 {
+                    Ok(StatementTail::default())
+                } else {
+                    Err(records_error(
+                        "statement tail requires generation read keys".into(),
+                    ))
+                }
             })
             .transpose()?;
-        let mut inputs = ExactRecallInputs::new(
-            &req.cue_text,
-            self.query_vector
-                .as_ref()
-                .map(|(model, vector)| (*model, vector)),
-            req.confidence_threshold,
-        )
-        .with_eligibility(identity, &eligible)
-        .with_hit_row_projector(&project_hit)
-        .read_at(now)
-        .with_record_as_of(req.as_of_record_time_unix_nanos)
-        .with_salience_floor(req.salience_floor)
-        .with_text(req.include_text)
-        .with_statement_lanes(statement_lanes, self.planner_config.statement_candidates)
-        .with_passage_search(
-            self.occurrence_names
-                .as_deref()
-                .map(|keys| keys as &dyn brain_metadata::EntityKeys),
-            &admits_mention,
-            self.memory_retriever.as_deref(),
-            sessions,
-            kind,
-            req.include_graph,
-        );
+        let mut inputs = recall
+            .recall_inputs(facet)
+            .with_eligibility(identity, &eligible)
+            .with_hit_row_projector(&project_hit)
+            .read_at(now)
+            .with_record_as_of(req.as_of_record_time_unix_nanos)
+            .with_salience_floor(req.salience_floor)
+            .with_text(req.include_text)
+            .with_statement_lanes(statement_lanes, recall.planner_config.statement_candidates)
+            .with_passage_search(
+                occurrence_names.map(|keys| keys as &dyn brain_metadata::EntityKeys),
+                &admits_mention,
+                recall.memory_retriever.as_deref(),
+                sessions,
+                kind,
+                req.include_graph,
+            );
         if let Some(filter) = &source_time_filter {
             inputs = inputs.with_source_time_filter(filter);
         }
         if let Some(window) = &said_at_window {
             inputs = inputs.with_said_at_window(window);
         }
-        if let Some((vectors, width)) = &self.statement_vectors {
+        if let Some((vectors, width)) = &recall.statement_vectors {
             inputs = inputs.with_statement_similarity(vectors.statements(), *width);
         }
-        if let Some((vectors, width)) = &self.answered_questions {
+        if let Some((vectors, width)) = &recall.answered_questions {
             inputs = inputs.with_answered_questions(vectors.hype(), *width);
         }
-        if let Some((build, request)) = self.trace_identity {
+        if let Some((build, request)) = recall.trace_identity {
             inputs = inputs.with_trace_identity(build, request);
         }
-        if let Some((vectors, costs)) = &self.memory_access {
-            inputs = inputs.with_memory_access(vectors, costs);
-        }
-        {
-            use brain_planner::executor::{FacetPredicate, MatchFacet};
-
-            let kinds = || {
-                MatchFacet::Kinds(
-                    req.kinds
-                        .iter()
-                        .copied()
-                        .map(brain_core::MemoryKind::from)
-                        .collect(),
-                )
-            };
-            if req.state == MemoryListStateWire::Forgotten {
-                inputs = inputs
-                    .with_restorable_tombstones()
-                    .with_vector_match_facet(FacetPredicate::OtherState(MatchFacet::Forgotten));
-            } else if req.state != MemoryListStateWire::Current {
-                if !req.kinds.is_empty() {
-                    inputs = inputs.with_vector_match_facet(FacetPredicate::OtherState(kinds()));
-                }
-            } else {
-                let speaker = req
-                    .speaker
-                    .as_deref()
-                    .and_then(|name| resident.speaker_match_facet(name));
-                let session = match req.session_filter.as_deref() {
-                    Some([session]) => Some(MatchFacet::Session(brain_core::SessionId(*session))),
-                    _ => None,
-                };
-                let facet = speaker
-                    .or(session)
-                    .or_else(|| (!req.kinds.is_empty()).then(kinds));
-                if let Some(facet) = facet {
-                    let filters = [
-                        req.speaker.is_some(),
-                        req.session_filter.is_some(),
-                        !req.kinds.is_empty(),
-                        req.entity.is_some(),
-                        req.age_bound_unix_nanos.is_some(),
-                        req.as_of_record_time_unix_nanos.is_some(),
-                        req.salience_floor > 0.0,
-                        txn_context.is_some(),
-                    ];
-                    let predicate = if filters.into_iter().filter(|present| *present).count() == 1 {
-                        FacetPredicate::Whole(facet)
-                    } else {
-                        FacetPredicate::CurrentConjunct(facet)
-                    };
-                    inputs = inputs.with_vector_match_facet(predicate);
-                }
-            }
-        }
-        if let Some((retriever, tail)) = self
+        if let Some((retriever, tail)) = recall
             .statement_retriever
             .as_deref()
             .zip(statement_tail.as_ref())
@@ -1447,45 +1565,29 @@ impl ResidentRecall {
                 inputs,
             )?;
         }
-        let (plan_end, retrieve_end) = match stages.as_deref_mut() {
-            Some(stages) => (Some(&mut stages.plan_end), Some(&mut stages.retrieve_end)),
-            None => (None, None),
-        };
-        if let Some(end) = retrieve_end {
-            inputs = inputs.recording_retrieval_end(end);
+        if let Some(stages) = stages.as_deref_mut() {
+            inputs = inputs.recording_retrieval_end(&mut stages.retrieve_end);
         }
-        let fusion_k = std::cell::Cell::new(None);
-        let planned_vector = std::cell::Cell::new(None);
-        let mut output = resident.plan_and_execute_recall(
-            deadline.clone(),
-            inputs,
-            |row| {
-                req.as_of_record_time_unix_nanos
-                    .is_none_or(|at| row.ingested_at <= at)
-                    && req
-                        .session_filter
-                        .as_ref()
-                        .is_none_or(|filter| filter.contains(&row.session_id))
-                    && row_matches_memory_filters(req, row, now, grace)
-            },
-            keys,
-            req.trace,
-            (
-                |stats| {
-                    let planned = self.plan(identity, &deadline, stats);
-                    if let Ok(planned) = &planned {
-                        let pipeline = planned.plan().pipeline();
-                        fusion_k.set(pipeline.and_then(PhysicalPlan::fusion_k));
-                        planned_vector.set(pipeline.and_then(planned_vector_access));
-                    }
-                    if let Some(end) = plan_end {
-                        *end = Some(Instant::now());
-                    }
-                    planned
+        let mut output = resident
+            .execute_planned_recall(
+                snapshot,
+                planned,
+                deadline.clone(),
+                inputs,
+                |row| {
+                    req.as_of_record_time_unix_nanos
+                        .is_none_or(|at| row.ingested_at <= at)
+                        && req
+                            .session_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.contains(&row.session_id))
+                        && row_matches_memory_filters(req, row, now, grace)
                 },
-                |error| resident_recall_execution_error(identity, error),
-            ),
-        )?;
+                keys,
+                req.trace,
+                prepared,
+            )
+            .map_err(map_error)?;
         let claim_outcome = output.take_claim();
         let evidence = output.take_evidence();
         let relevance = output.relevance();
@@ -1497,7 +1599,7 @@ impl ResidentRecall {
             .map(|premise| premise.contested().to_vec())
             .unwrap_or_default();
         let vector = VectorRead {
-            planned: planned_vector.get(),
+            planned: planned_vector,
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
             planning: output.planning(),
             binding: output.binding(),
@@ -1648,7 +1750,7 @@ impl ResidentRecall {
                 edges_in_count: row.edges_in_count,
             });
         }
-        let answer = match (&self.claim, &claim_outcome) {
+        let answer = match (&recall.claim, &claim_outcome) {
             (Some(claim), Some(outcome)) => {
                 if let Some(lane) = metrics.as_ref().and_then(ExactRecallMetrics::claim) {
                     tracing::debug!(
@@ -1680,19 +1782,19 @@ impl ResidentRecall {
         let trace = resident_recall_trace(
             metrics.as_ref().map(ResidentTraceStages::from),
             identity.space(),
-            self.cue_embed,
+            recall.cue_embed,
             vector,
             &ids,
             &answer,
         );
-        let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
+        let declared_cell = recall.claim.as_ref().and(req.resolved_cell.clone());
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
         let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence);
         frame.paths = paths;
         frame.degraded = recall_degraded(
-            self.cue_embed.semantic_unavailable,
+            recall.cue_embed.semantic_unavailable,
             vector.outcome,
             vector.slots_partial,
             walk_deadline,
@@ -1713,9 +1815,9 @@ impl ResidentRecall {
             stages.rank_end = Some(Instant::now());
         }
         deadline.check().map_err(OpError::RecallInterrupted)?;
-        self.metrics.record(
-            self.started.elapsed().as_secs_f64() * 1000.0,
-            fusion_k.get().map(std::num::NonZeroU32::get),
+        recall.metrics.record(
+            recall.started.elapsed().as_secs_f64() * 1000.0,
+            fusion_k.map(std::num::NonZeroU32::get),
             query_outcome(&answer.shape),
         );
         Ok(frame)
@@ -4732,7 +4834,9 @@ pub mod tests {
 
         let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
         let recall = passage_recall("needle");
-        let planned = recall.plan(permit.identity(), &deadline, stats).unwrap();
+        let planned = recall
+            .lower_plan(permit.identity(), &deadline, stats)
+            .unwrap();
         let explained = explain_resident_recall_with_stats(
             recall.request,
             permit.identity(),
@@ -4826,7 +4930,7 @@ pub mod tests {
 
         let stats = resident_recall_stats(&permit, "needle").unwrap();
         let needle = passage_recall("needle")
-            .plan(permit.identity(), &deadline, stats)
+            .lower_plan(permit.identity(), &deadline, stats)
             .unwrap();
         let (_, unfiltered) = exact_resident_recall_plan(
             &passage_recall("needle").request,
