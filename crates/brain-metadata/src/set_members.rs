@@ -52,6 +52,10 @@ use crate::tables::statement::{
     STATEMENTS_BY_OBJECT_ENTITY_TABLE,
 };
 
+mod occurrence_recency;
+
+pub use occurrence_recency::{refile_occurrence_time, RecentOccurrences};
+
 /// The entries one filed claim supports, each in the sets of the holder it
 /// is paired with. The inline capacity is layout only: a claim about an
 /// entity of any number of classes files them all.
@@ -370,5 +374,6 @@ pub fn purge_sets(txn: &WriteTransaction, scope: RowScope) -> Result<u64, Storag
     let mut claims = txn
         .open_table(SET_MEMBER_CLAIMS_TABLE)
         .map_err(table_error)?;
+    occurrence_recency::purge(txn, scope)?;
     crate::tables::set_members::purge_scope(&mut members, &mut claims, scope)
 }

@@ -18,7 +18,7 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTra
 use serde::{Deserialize, Serialize};
 
 use super::{corruption, StorageResult, MAX_OCCURRENCE_LOOKUP};
-use crate::set_members::{refile_occurrence, OccurrenceWitness};
+use crate::set_members::{refile_occurrence, refile_occurrence_time, OccurrenceWitness};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{decode_object, OpenStatementRows};
@@ -696,6 +696,20 @@ impl EventMember {
         }
     }
 
+    fn refile_time(
+        &self,
+        txn: &WriteTransaction,
+        key: MemberKey,
+        filed: bool,
+    ) -> StorageResult<()> {
+        let start = self
+            .time
+            .indexed_interval()?
+            .map(|interval| interval.start_unix_nanos());
+        refile_occurrence_time(txn, &self.occurrence(key), start, filed)?;
+        Ok(())
+    }
+
     fn decode(raw: &[u8]) -> StorageResult<Self> {
         let (packed, raw) = raw
             .split_first_chunk::<{ EventPostingTime::ENCODED_LEN }>()
@@ -899,7 +913,7 @@ fn update_postings(
         }
         Ok(())
     })?;
-    Ok(())
+    member.refile_time(txn, key, insert)
 }
 
 fn update_time(
@@ -1159,8 +1173,14 @@ pub fn withdraw_event_source(
             EventMember::decode(row.value())?
         };
         let resolution = member.time.authored_resolution().ok_or_else(corruption)?;
-        if !in_archive {
+        let was_timed = !in_archive
+            && matches!(
+                member.time,
+                EventMemberTime::Authored(StoredTime::Resolved(_))
+            );
+        if was_timed {
             update_time_range(txn, key, member.time, false)?;
+            member.refile_time(txn, key, false)?;
         }
         let reason = resolution.source.withdrawn_reason(source);
         member.time = EventMemberTime::Authored(if hard {
@@ -1169,6 +1189,9 @@ pub fn withdraw_event_source(
         } else {
             StoredTime::Suspended { resolution, reason }
         });
+        if was_timed {
+            member.refile_time(txn, key, true)?;
+        }
         let encoded = member.encode()?;
         let rows = if in_archive {
             &mut archive
@@ -1246,10 +1269,17 @@ pub fn restore_event_source(
         };
         let time = EventMemberTime::Authored(time.with_liveness(live)?);
         if time != member.time {
+            let is_timed = matches!(time, EventMemberTime::Authored(StoredTime::Resolved(_)));
+            if is_timed {
+                member.refile_time(txn, key, false)?;
+            }
             member.time = time;
             let encoded = member.encode()?;
             members.insert(key, encoded.as_slice())?;
-            update_time_range(txn, key, time, true)?;
+            if is_timed {
+                update_time_range(txn, key, time, true)?;
+                member.refile_time(txn, key, true)?;
+            }
         }
     }
     Ok(())
