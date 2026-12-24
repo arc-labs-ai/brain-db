@@ -18,8 +18,8 @@ use crate::tables::{
     scope::RowScope,
     space::{space_key, SPACES_TABLE},
     statement::{
-        evidence_overflow_key, statement_evidence_key, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-        STATEMENTS_BY_EVIDENCE_TABLE,
+        decode_object, evidence_overflow_key, statement_evidence_key, StatementMetadata,
+        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     },
     MemoryCountDelta,
 };
@@ -106,6 +106,20 @@ enum StatementCountError {
     MissingOverflow { statement: [u8; 16] },
     #[error("statement scope does not match the registered records owner")]
     Scope,
+}
+
+/// A statement row whose object bytes do not decode.
+/// Such a row is never written, so reading one back indicates corruption.
+#[derive(Debug, thiserror::Error)]
+#[error("statement {:032x} holds an object that does not decode", u128::from_be_bytes(*statement))]
+pub struct UndecodableObject {
+    statement: [u8; 16],
+}
+
+impl UndecodableObject {
+    pub fn storage_error(statement: [u8; 16]) -> StorageError {
+        storage_error(Self { statement })
+    }
 }
 
 pub struct StatementWriteTransaction {
@@ -422,6 +436,9 @@ impl StatementRowWriter<'_> {
         row: &StatementMetadata,
     ) -> Result<(), StorageError> {
         let result = (|| {
+            if decode_object(&row.object_blob).is_none() {
+                return Err(UndecodableObject::storage_error(row.statement_id_bytes));
+            }
             let before = self.rows.insert(key, row)?.map(|previous| previous.value());
             self.txn.maintain_evidence(before.as_ref(), Some(row))?;
             crate::set_members::refile_statement(self.txn, before.as_ref(), Some(row))?;
@@ -450,6 +467,7 @@ impl StatementRowWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::statement::resolve::polarity_to_byte;
     use crate::tables::statement::metadata_from_statement;
     use crate::MetadataDb;
     use brain_core::{
@@ -580,6 +598,40 @@ mod tests {
             .unwrap()
             .put_graph_row(&row.statement_id_bytes, row)
             .unwrap();
+    }
+
+    #[test]
+    fn a_statement_row_whose_object_does_not_decode_is_never_written() {
+        let (_dir, db, _) = fixture(2);
+        let mut row = row();
+        row.polarity = polarity_to_byte(Polarity::Denied);
+        row.object_blob = b"garbage".to_vec();
+        let id = row.statement_id_bytes;
+
+        let txn = db.statement_write_txn().unwrap();
+        {
+            let mut rows = txn.open_statement_rows_mut().unwrap();
+            let error = rows.put_graph_row(&id, &row).unwrap_err();
+            let StorageError::Io(cause) = error else {
+                panic!("expected storage I/O error, got {error:?}");
+            };
+            let undecodable = cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<UndecodableObject>())
+                .unwrap();
+            assert_eq!(undecodable.statement, id);
+            assert!(rows.get(id).unwrap().is_none());
+        }
+        assert!(matches!(
+            txn.commit(),
+            Err(CommitError::TransactionPoisoned)
+        ));
+        let snapshot = db.read_txn().unwrap();
+        assert!(statement_snapshot(&snapshot)
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(not(miri))]

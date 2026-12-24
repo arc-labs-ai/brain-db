@@ -28,6 +28,7 @@ pub use graph_rows::{
     materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
     ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,
     StatementIndexMaintainer, StatementMaintainers, StatementRowWriter, StatementWriteTransaction,
+    UndecodableObject,
 };
 pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
 pub use image::{

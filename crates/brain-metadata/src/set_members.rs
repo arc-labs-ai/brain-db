@@ -39,6 +39,7 @@ use brain_core::{EntityId, EntityTypeId, PredicateId, StatementId, StatementObje
 use redb::{ReadableTable, StorageError, TableError, WriteTransaction};
 use smallvec::SmallVec;
 
+use crate::space_stats::UndecodableObject;
 use crate::statement::resolve::{currency_byte, modality_from_byte, polarity_byte};
 use crate::tables::entity_class::{classes_of_entity, CLASSES_BY_ENTITY_TABLE};
 use crate::tables::scope::RowScope;
@@ -50,13 +51,6 @@ use crate::tables::statement::{
     decode_object, object_index_bounds, OpenStatementRows, StatementMetadata,
     STATEMENTS_BY_OBJECT_ENTITY_TABLE,
 };
-
-/// A statement row whose object bytes do not decode.
-#[derive(Debug, thiserror::Error)]
-#[error("statement {:032x} holds an object that does not decode", u128::from_be_bytes(*statement))]
-struct UndecodableObject {
-    statement: [u8; 16],
-}
 
 /// The entries one filed claim supports, each in the sets of the holder it
 /// is paired with. The inline capacity is layout only: a claim about an
@@ -110,11 +104,8 @@ fn filing(txn: &WriteTransaction, row: &StatementMetadata) -> Result<Option<Fili
     if !is_member_claim(row) {
         return Ok(None);
     }
-    let object = decode_object(&row.object_blob).ok_or_else(|| {
-        StorageError::Io(std::io::Error::other(UndecodableObject {
-            statement: row.statement_id_bytes,
-        }))
-    })?;
+    let object = decode_object(&row.object_blob)
+        .ok_or_else(|| UndecodableObject::storage_error(row.statement_id_bytes))?;
     let scope = row.scope();
     let predicate = PredicateId::from(row.predicate_id);
     let holder = EntityId::from_bytes(row.subject_entity_bytes);
