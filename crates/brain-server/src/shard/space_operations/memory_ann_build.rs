@@ -5,10 +5,13 @@
 //! whose rows cannot fit the shard's budget before any build work). The build reads
 //! the generation's memory rows in steps, each step on the blocking pool
 //! under its own reader and vector snapshot, so the shard executor only
-//! awaits it. Between steps the build holds no reader: the space may be
+//! awaits it. A step codes and links its rows on the shard's share of the
+//! machine's cores (the lanes its blocking pool keeps however idle it is), the
+//! step's own lane among them. Between steps the build holds no reader: the space may be
 //! evicted, and the build ends when its generation is no longer the one the
 //! slot publishes.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -123,7 +126,13 @@ impl SpaceOperations {
             AnnBuildStart::NotWanted => return,
         }
         glommio::spawn_local(
-            build_memory_ann(Arc::downgrade(self), key, Arc::downgrade(vectors)).instrument(span),
+            build_memory_ann(
+                Arc::downgrade(self),
+                key,
+                Arc::downgrade(vectors),
+                self.ann_build_workers,
+            )
+            .instrument(span),
         )
         .detach();
     }
@@ -136,6 +145,7 @@ async fn build_memory_ann(
     owner: Weak<SpaceOperations>,
     key: SlotKey,
     vectors: Weak<ResidentSpaceVectors>,
+    workers: NonZeroUsize,
 ) {
     let started = Instant::now();
     let mut summary = BuildSummary {
@@ -165,7 +175,7 @@ async fn build_memory_ann(
                     |snapshot| ann.read_step(snapshot),
                 )
                 .map(|read| match read {
-                    AnnStepRead::Rows(rows) => ann.absorb(rows),
+                    AnnStepRead::Rows(rows) => ann.absorb(rows, workers),
                     AnnStepRead::Finished(step) => step,
                 });
                 if step.is_err() {

@@ -37,7 +37,7 @@ use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
@@ -333,15 +333,21 @@ impl FrameHandles {
     ) -> (Result<T, E>, FrameReadWork) {
         let mut handles = self.0.lock();
         let opens_before = handles.opens();
-        let (result, decodes, hits) = {
+        let (result, decodes, decode_time, hits) = {
             let mut scan = handles.scan();
             let mut reader = GenerationFrameReader::new(&mut scan, rtxn, scope, cache_budget_bytes);
             let result = read(&mut reader);
-            (result, reader.decodes(), reader.hits())
+            (
+                result,
+                reader.decodes(),
+                reader.decode_time(),
+                reader.hits(),
+            )
         };
         let work = FrameReadWork {
             segment_opens: handles.opens() - opens_before,
             frame_decodes: decodes,
+            frame_decode_time: decode_time,
             cache_hits: hits,
         };
         (result, work)
@@ -354,6 +360,7 @@ impl FrameHandles {
 pub struct FrameReadWork {
     segment_opens: u64,
     frame_decodes: u64,
+    frame_decode_time: Duration,
     cache_hits: u64,
 }
 
@@ -366,6 +373,12 @@ impl FrameReadWork {
     #[must_use]
     pub const fn frame_decodes(&self) -> u64 {
         self.frame_decodes
+    }
+
+    /// Time spent reading, authenticating and decoding those frames.
+    #[must_use]
+    pub const fn frame_decode_time(&self) -> Duration {
+        self.frame_decode_time
     }
 
     #[must_use]

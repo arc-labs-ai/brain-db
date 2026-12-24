@@ -42,6 +42,7 @@
 //! **Single-writer:** `insert` takes `&mut self`.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brain_core::MemoryId;
 use hnsw_rs::prelude::{Distance, Hnsw};
@@ -341,11 +342,48 @@ impl CompactHnsw {
         memory_id: MemoryId,
         vector: &[f32; VECTOR_DIM],
     ) -> Result<(), CompactHnswError> {
-        if self.id_map.contains(memory_id) {
-            return Err(CompactHnswError::DuplicateMemoryId {
-                memory_id_bytes: memory_id.to_be_bytes(),
-            });
+        self.insert_batch(&[(memory_id, vector)], NonZeroUsize::MIN)
+            .pop()
+            .expect("one result per row")
+    }
+
+    /// Insert the code of each row's direction under its id, on at most `workers` threads, the
+    /// calling thread among them. Every row is coded first, then the coded rows join the graph
+    /// together; each step hands each thread the next row no thread has taken. A row is
+    /// refused exactly as [`Self::insert`] refuses it, takes no id when refused, and the
+    /// results come back in `rows`' order. Rows inserted together form one HNSW over the
+    /// graph's nodes; which neighbours a node keeps depends on the order the threads reach
+    /// it, and the probe rule holds for any of them.
+    pub fn insert_batch(
+        &mut self,
+        rows: &[(MemoryId, &[f32; VECTOR_DIM])],
+        workers: NonZeroUsize,
+    ) -> Vec<Result<(), CompactHnswError>> {
+        let coded = in_parallel(rows, workers, |(_, vector)| self.code(vector));
+        let mut results = Vec::with_capacity(rows.len());
+        let mut nodes = Vec::with_capacity(rows.len());
+        for (&(memory_id, _), coded) in rows.iter().zip(coded) {
+            results.push(coded.and_then(|(code, width)| {
+                let internal = self.id_map.insert(memory_id)?;
+                let slot = internal as usize;
+                if self.widths.len() <= slot {
+                    self.widths.resize(slot + 1, 0.0);
+                }
+                self.widths[slot] = width;
+                self.widest = self.widest.max(width);
+                nodes.push((GraphPoint::Node(code), slot));
+                Ok(())
+            }));
         }
+        let inner = &self.inner;
+        in_parallel(&nodes, workers, |(node, slot)| {
+            inner.insert_slice((std::slice::from_ref(node), *slot));
+        });
+        results
+    }
+
+    /// The code of `vector`'s direction and its interval half-width.
+    fn code(&self, vector: &[f32; VECTOR_DIM]) -> Result<(LevelCode, f32), CompactHnswError> {
         if let Some(lane) = vector.iter().position(|x| !x.is_finite()) {
             return Err(RabitqError::NonFiniteLane { lane }.into());
         }
@@ -353,18 +391,7 @@ impl CompactHnsw {
             .rotated_unit(vector)
             .ok_or(CompactHnswError::NoDirection)?;
         let (code, alignment) = LevelCode::new(&unit, self.bits);
-        let node = GraphPoint::Node(code);
-        let width = interval_half_width(alignment) as f32;
-        let internal = self.id_map.insert(memory_id)?;
-        let slot = internal as usize;
-        if self.widths.len() <= slot {
-            self.widths.resize(slot + 1, 0.0);
-        }
-        self.widths[slot] = width;
-        self.inner
-            .insert_slice((std::slice::from_ref(&node), internal as usize));
-        self.widest = self.widest.max(width);
-        Ok(())
+        Ok((code, interval_half_width(alignment) as f32))
     }
 
     /// The candidates for the `k` nodes nearest `query`, nearest estimate first, under the
@@ -476,6 +503,50 @@ impl CompactHnsw {
             sum: lanes.iter().sum(),
         })
     }
+}
+
+/// `work` applied to every item, on at most `workers` threads with the calling thread among
+/// them, each thread taking the next item no thread has taken; the results in `items`' order.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: NonZeroUsize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let threads = workers.get().min(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let claim = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else {
+                return done;
+            };
+            done.push((index, work(item)));
+        }
+    };
+    let parts = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(claim)).collect();
+        let mut parts = vec![claim()];
+        for other in others {
+            parts.push(
+                other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        parts
+    });
+    let mut ordered: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    for (index, result) in parts.into_iter().flatten() {
+        ordered[index] = Some(result);
+    }
+    ordered
+        .into_iter()
+        .map(|result| result.expect("every item is taken by exactly one thread"))
+        .collect()
 }
 
 /// The k-th smallest upper end `estimate + width` among `live`; infinite when fewer than `k`

@@ -204,6 +204,9 @@ pub struct SpaceOperations {
     vector_costs: Arc<VectorAccessCosts>,
     /// The shard's shared bytes for resident vector indexes and decoded chunks.
     vector_budget: Arc<VectorBudget>,
+    /// Threads one memory ANN build step codes and links its rows on: the shard's share of
+    /// the machine's cores, the lanes its blocking pool keeps however idle it is.
+    ann_build_workers: NonZeroUsize,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
@@ -527,6 +530,10 @@ impl SpaceOperations {
             vector_budget: VectorBudget::new(
                 brain_core::bounds::active().space_graph_cache_bytes_per_store,
             ),
+            ann_build_workers: NonZeroUsize::new(
+                brain_core::bounds::active().blocking_lanes().min(),
+            )
+            .unwrap_or(NonZeroUsize::MIN),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
             #[cfg(test)]

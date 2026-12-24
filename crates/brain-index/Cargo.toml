@@ -55,3 +55,7 @@ harness = false
 [[bench]]
 name = "rabitq_scan"
 harness = false
+
+[[bench]]
+name = "compact_hnsw_build"
+harness = false

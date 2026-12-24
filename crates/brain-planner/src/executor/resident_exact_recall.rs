@@ -378,6 +378,12 @@ impl MemoryAccess<'_> {
             (_, VectorPath::Exact | VectorPath::ExactBounded) => {
                 self.costs
                     .record_exact(outcome.elapsed, outcome.rows_visited);
+                self.costs.record_random_row(
+                    outcome.elapsed,
+                    outcome.rows_visited,
+                    outcome.frame_decodes,
+                    outcome.frame_decode_time,
+                );
             }
             (_, VectorPath::Ann { .. }) => self.costs.record_ann(outcome.elapsed),
             (_, VectorPath::Ivf { .. }) => {}
@@ -1808,6 +1814,9 @@ pub struct VectorLaneOutcome {
     rows_scored: u64,
     elapsed: Duration,
     complete: bool,
+    /// Frames the lane decoded to open the rows it scored, and the time decoding them took.
+    frame_decodes: u64,
+    frame_decode_time: Duration,
 }
 
 impl VectorLaneOutcome {
@@ -4399,8 +4408,10 @@ impl ResidentSpaceUse {
         );
         let VectorPathRun {
             candidates,
-            outcome,
+            mut outcome,
         } = lane_read?;
+        outcome.frame_decodes = reads.frame_decodes();
+        outcome.frame_decode_time = reads.frame_decode_time();
         if let Some(work) = work {
             work.record_vector_reads(outcome.rows_visited(), reads);
         }
@@ -5407,6 +5418,8 @@ fn run_vector_path(
             rows_scored,
             elapsed: started.elapsed(),
             complete: complete && !plan.access.capped_by_share(),
+            frame_decodes: 0,
+            frame_decode_time: Duration::ZERO,
         },
     })
 }

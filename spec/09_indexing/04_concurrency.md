@@ -6,18 +6,18 @@ How reads and writes coexist on the vector indexes. The first part covers the ti
 
 ### E1. One generation, one pin
 
-A recall reads one exact space generation. The plan and its execution see one pin of the generation's RAM ANN (`MemoryAnn::pin`, `crates/brain-planner/src/executor/resident_space_vectors/memory_ann.rs:516`): `PinnedAnn` holds the graph exactly when the state it read was `Ready`, and the graph stays usable for the pin's life whatever happens to the index afterwards (`memory_ann.rs:401-417`). An eviction or invalidation that runs meanwhile swaps the slot; it never takes a graph from a recall that pinned it, because eviction passes over any graph a recall holds (`memory_ann.rs:120-123`).
+A recall reads one exact space generation. The plan and its execution see one pin of the generation's RAM ANN (`MemoryAnn::pin`, `crates/brain-planner/src/executor/resident_space_vectors/memory_ann.rs`): `PinnedAnn` holds the graph exactly when the state it read was `Ready`, and the graph stays usable for the pin's life whatever happens to the index afterwards (`PinnedAnn`, `memory_ann.rs`). An invalidation that runs meanwhile swaps the slot, and an eviction empties an unpinned graph; neither takes a graph from a recall that pinned it, because eviction passes over any graph a recall holds (`GraphEviction::evict` for `AnnGraph`, `memory_ann.rs`).
 
 The exact scan has no index to race: it reads the generation's sealed vector frames through the query's vector snapshot, and every candidate of every path is re-read from the query's records snapshot ([`00_purpose.md §1`](00_purpose.md)).
 
 ### E2. Locks
 
-`MemoryAnn` has two locks, and no code holds the graph lock while taking the slot lock (`memory_ann.rs:488-494`):
+`MemoryAnn` has two locks, and no code holds the graph lock while taking the slot lock (`MemoryAnn` type docs, `memory_ann.rs`):
 
 - the **slot lock** (`Mutex<Slot>`), held only to read or move the state (`Absent`, `Wanted`, `Building`, `Ready`, `OverBudget`, `Refused`);
-- the **graph lock** (`RwLock<GraphState>` inside `AnnGraph`, `memory_ann.rs:212-213`): a probe takes it shared (`memory_ann.rs:273-283`); a build step, an admit and a retire take it exclusive.
+- the **graph lock** (`RwLock<Option<GraphState>>` inside `AnnGraph`, `memory_ann.rs`): a probe takes it shared (`AnnGraph::probe`); a build step, an admit and a retire take it exclusive (`AnnGraph::absorb_step`, `AnnGraph::insert`, `AnnGraph::retire`).
 
-The budget's graph list is a third, short `Mutex` held only to collect candidates for eviction (`memory_ann.rs:105-129`); eviction takes a graph's lock with `try_write` and skips a graph whose lock is held, so it never waits on another graph (`memory_ann.rs:256-269`). Reservations are an atomic add checked against the capacity (`memory_ann.rs:141-148`).
+The budget's cache of chunks and graphs is a third `Mutex`, held only while it picks and detaches eviction victims (`VectorBudget::make_room`, `crates/brain-planner/src/executor/vector_cache.rs`); eviction takes a graph's pin gate with `try_lock` and its lock with `try_write` and skips a graph whose gate or lock is held, so it never waits on another graph (`GraphEviction::evict` for `AnnGraph`, `memory_ann.rs`). Reservations are an atomic add checked against the capacity (`VectorBudget::try_reserve`, `vector_cache.rs`).
 
 ### E3. Writers
 
@@ -25,11 +25,11 @@ There is no insert on the ENCODE path. Three writers touch a generation's RAM AN
 
 | Writer | When | What it does |
 |---|---|---|
-| the build job | after a plan set `ann_wanted` | `begin_build` admits exactly one builder per wanted build (`memory_ann.rs:561`). Each step reads `WARM_ROWS_PER_STEP` rows on the blocking pool under its own reader and vector snapshot, then inserts them after releasing the snapshot, so recalls keep the frame reader while the graph grows (`memory_ann.rs:595`, `:645`; `crates/brain-server/src/shard/space_operations/memory_ann_build.rs:1-9`) |
-| the memory-vector apply | after the memory-vector record commits | `admit` inserts the batch's stored vectors into a `Building` or `Ready` index, skipping ids it holds (`memory_ann.rs:677`; `crates/brain-server/src/shard/space_operations/memory_vectors.rs:113-118`) |
-| a lane apply that retires memories | after its commit | `MemoryChange::finish` tombstones retired ids, or drops the index on an invalidating write (a restore, a subject erasure) (`crates/brain-planner/src/executor/resident_space_vectors.rs:470-492`). A retire during a build withholds the id so no later step inserts it (`memory_ann.rs:203-208`, `:688`) |
+| the build job | after a plan set `ann_wanted` | `begin_build` admits exactly one builder per wanted build (`MemoryAnn::begin_build`, `memory_ann.rs`). Each step reads `WARM_ROWS_PER_STEP` rows on the blocking pool under its own reader and vector snapshot, then inserts them after releasing the snapshot, so recalls keep the frame reader while the graph grows. A step reserves every node it inserts before inserting any, then codes and links its rows on the shard's share of the machine's cores, the step's own blocking lane among them (`CompactHnsw::insert_batch`, `crates/brain-index/src/compact_hnsw.rs`) (`MemoryAnn::read_step`, `MemoryAnn::absorb`, `memory_ann.rs`; `crates/brain-server/src/shard/space_operations/memory_ann_build.rs` module docs) |
+| the memory-vector apply | after the memory-vector record commits | `admit` inserts the batch's stored vectors into a `Building` or `Ready` index, skipping ids it holds (`MemoryAnn::admit`, `memory_ann.rs`; `PendingMemoryVectors::finish`, `crates/brain-server/src/shard/space_operations/memory_vectors.rs`) |
+| a lane apply that retires memories | after its commit | `MemoryChange::finish` tombstones retired ids, or drops the index on an invalidating write (a restore, a subject erasure) (`MemoryChange::finish`, `crates/brain-planner/src/executor/resident_space_vectors.rs`). A retire during a build withholds the id so no later step inserts it (`AnnGraph::retire`, `MemoryAnn::retire`, `memory_ann.rs`) |
 
-A lane apply that does not finish drops the index rather than leave it unreconciled (`resident_space_vectors.rs:495-509`).
+A lane apply that does not finish drops the index rather than leave it unreconciled (`Drop` for `MemoryChange`, `resident_space_vectors.rs`).
 
 ### E4. Visibility
 
@@ -40,13 +40,13 @@ A memory enters the semantic lane when its memory-vector record commits ([08.03 
 1. A probe returns ids from one graph: the one its pin holds.
 2. A tombstoned or withheld id is never returned by a probe, and a returned id is admitted only after the query's own snapshot vouches for it.
 3. An invalidation drops the whole graph; no plaintext vector of an erased subject stays resident after the last pin drops.
-4. The shard's index budget is never exceeded: a refused reservation evicts colder finished graphs or moves the index to `OverBudget` (`memory_ann.rs:12-21`).
+4. The shard's index budget is never exceeded: a refused reservation evicts colder finished graphs or moves the index to `OverBudget` (`memory_ann.rs` module docs).
 
 ## The shard-level memory HNSW
 
 ## 1. The single-writer discipline
 
-Within a shard there is exactly one `Writer` handle for the shard-level HNSW. It is not `Clone` (`crates/brain-index/src/shared.rs:619-623`), so the type system permits no second one, and every upsert, tombstone and erase goes through it.
+Within a shard there is exactly one `Writer` handle for the shard-level HNSW. It is not `Clone` (`Writer`, `crates/brain-index/src/shared.rs`), so the type system permits no second one, and every upsert, tombstone and erase goes through it.
 
 Across shards, writers run in parallel — each shard has its own writer.
 
@@ -68,7 +68,7 @@ Single-writer-per-shard:
 
 ## 3. Lock-free reads
 
-A search loads one **read view** with a single atomic load and holds no lock (`shared.rs:699-722`):
+A search loads one **read view** with a single atomic load and holds no lock (`SharedHnsw::search`, `shared.rs`):
 
 ```rust
 struct SharedState {
@@ -84,30 +84,30 @@ struct ReadView {
 }
 ```
 
-(`shared.rs:228-233`, `:302-336`, `:438-445`.) The search scores the graph, skipping ids the overlay shadows or erasure revoked, brute-forces the overlay's live vectors at exact cosine, and merges the two (`shared.rs:713-721`).
+(`SharedState`, `ReadView`, `MainEpoch`, `shared.rs`.) The search scores the graph, skipping ids the overlay shadows or erasure revoked, brute-forces the overlay's live vectors at exact cosine, and merges the two (`SharedHnsw::search`, `merge_dedupe_descending`, `shared.rs`).
 
-A reader's view is valid until dropped. A publication or a write swaps in a new view; the reader's `Arc` keeps the old graph and overlay alive until it drops them. A published graph is never mutated except for its revocation bits, which are atomic words set by subject erasure (`shared.rs:256-266`).
+A reader's view is valid until dropped. A publication or a write swaps in a new view; the reader's `Arc` keeps the old graph and overlay alive until it drops them. A published graph is never mutated except for its revocation bits, which are atomic words set by subject erasure (`MainEpoch::revoke`, `shared.rs`).
 
 ## 4. The publication of inserts
 
-A published graph is immutable, so a write cannot modify one. Instead, a write commits its batch to the **pending overlay**: under the `mutations` mutex it clones the current view, applies the batch, and swaps the new view in (`shared.rs:472-482`). The overlay is bounded: a write reserves one slot per mutation before its WAL append and is refused retryably (`PendingIndexFull`) when the overlay is full (`shared.rs:914`; `crates/brain-ops/src/writer/submit.rs:653-675`).
+A published graph is immutable, so a write cannot modify one. Instead, a write commits its batch to the **pending overlay**: under the `mutations` mutex it clones the current view, applies the batch, and swaps the new view in (`PendingReservation::commit`, `SharedState::update`, `shared.rs`). The overlay is bounded: a write reserves one slot per mutation before its WAL append and is refused retryably (`PendingIndexFull`) when the overlay is full (`Writer::try_reserve`, `shared.rs`; `RealWriterHandle::submit`, `crates/brain-ops/src/writer/submit.rs`).
 
-Publication folds the overlay into a new graph. A publisher claims a lease that captures the current view (`shared.rs:839-879`), builds the graph on the blocking pool from the durable vectors plus the captured overlay (`shared.rs:504-549`), and `publish` installs it only if no other epoch, erasure or retired epoch intervened; it drops exactly the overlay entries whose revision the build folded, so an entry rewritten while the build ran survives (`shared.rs:553-597`). The retired epoch is reclaimed on the blocking pool once no search pins it (`shared.rs:823-837`).
+Publication folds the overlay into a new graph. A publisher claims a lease that captures the current view (`SharedHnsw::try_begin_publication`, `SharedHnsw::try_begin_count_publication`, `shared.rs`), builds the graph on the blocking pool from the durable vectors plus the captured overlay (`PendingPublication::fold_unreadable_and_pending_into`, `PendingPublication::prepare`, `shared.rs`), and `publish` installs it only if no other epoch, erasure or retired epoch intervened; it drops exactly the overlay entries whose revision the build folded, so an entry rewritten while the build ran survives (`PreparedPublication::publish`, `shared.rs`). The retired epoch is reclaimed on the blocking pool once no search pins it (`SharedHnsw::reclaim_retired_epoch`, `shared.rs`).
 
 Nothing in that sequence costs the reader a wait.
 
 ## 5. What advances an epoch
 
-Two triggers claim a publication, both through the `hnsw_maintenance` worker (`crates/brain-workers/src/workers/hnsw_maint.rs:1-12`):
+Two triggers claim a publication, both through the `hnsw_maintenance` worker (`crates/brain-workers/src/workers/hnsw_maint.rs` module docs):
 
-- **Pending-count demand.** When the overlay holds at least half its capacity (default 1,024 slots, `shared.rs:366-370`), or a write was refused and the overlay is not empty, the writer signals the worker, which claims a count publication (`shared.rs:468-470`, `:847-860`; `hnsw_maint.rs:426-457`).
-- **The maintenance cycle.** Every 300 s by default (`crates/brain-workers/src/config.rs:195`, `workers.hnsw_maintenance_interval_sec`) the worker collects the index's entry and tombstone counts and decides (`hnsw_maint.rs:78`): tombstone ratio > 0.30 → rebuild now; > 0.15 → record the intent and rebuild nothing; otherwise nothing.
+- **Pending-count demand.** When the overlay holds at least half its capacity (default 1,024 slots, `Default` for `PendingCapacity`, `shared.rs`), or a write was refused and the overlay is not empty, the writer signals the worker, which claims a count publication (`SharedState::has_count_demand`, `SharedHnsw::try_begin_count_publication`, `shared.rs`; `HnswMaintenanceWorker::run_notified_work`, `hnsw_maint.rs`).
+- **The maintenance cycle.** Every 300 s by default (`WorkerConfig::defaults_for`, `crates/brain-workers/src/config.rs`; `workers.hnsw_maintenance_interval_sec`) the worker collects the index's entry and tombstone counts and decides (`decide_action`, `hnsw_maint.rs`): tombstone ratio > 0.30 → rebuild now; > 0.15 → record the intent and rebuild nothing; otherwise nothing.
 
 An operator's explicit rebuild op also publishes. No write waits for publication and no read needs it.
 
 ## 5a. A tombstone frees nothing until the next generation
 
-Reclamation needs no epoch protocol of its own, and it does not operate per node — in either direction. A FORGET commits a tombstone entry to the overlay; subject erasure sets the id's revocation bit on the published graph without reserving overlay capacity (`shared.rs:981`). The node stays in the graph with its vector and its edges, and search skips it. There is no per-node free path in the index.
+Reclamation needs no epoch protocol of its own, and it does not operate per node — in either direction. A FORGET commits a tombstone entry to the overlay; subject erasure sets the id's revocation bit on the published graph without reserving overlay capacity (`Writer::erase_batch`, `shared.rs`). The node stays in the graph with its vector and its edges, and search skips it. There is no per-node free path in the index.
 
 Memory comes back only when the generation is replaced. A rebuild constructs a fresh graph from the live set, which omits the tombstoned and revoked memories, and the old graph is freed once the last search holding its view drops it.
 
@@ -148,11 +148,11 @@ struct PendingView {
 }
 ```
 
-(`shared.rs:290-331`.) Each mutation writes the entry for its id with the next revision, so re-encoding an id leaves exactly one entry — the latest — and a tombstone replaces a buffered vector. A reservation that is dropped without committing releases its slots (`shared.rs:430-436`).
+(`PendingView`, `PendingView::apply`, `shared.rs`.) Each mutation writes the entry for its id with the next revision, so re-encoding an id leaves exactly one entry — the latest — and a tombstone replaces a buffered vector. A reservation that is dropped without committing releases its slots (`Drop` for `PendingReservation`, `shared.rs`).
 
 ## 11. Read-after-write needs no hint
 
-**In the shard-level HNSW, read-after-write is immediate once the write's redb transaction commits.** The overlay batch commits right after the redb commit and before the ack (`submit.rs:919-932`).
+**In the shard-level HNSW, read-after-write is immediate once the write's redb transaction commits.** The overlay batch commits right after the redb commit and before the ack (`RealWriterHandle::submit`, `submit.rs`).
 
 A **fused** RECALL is a weaker guarantee: the lexical entry waits on tantivy's group commit, and its arrival shifts RRF fusion. See [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) §3.
 

@@ -358,6 +358,8 @@ impl IvfCosts {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VectorCosts {
     exact_row: Option<Duration>,
+    /// One row read by id: the decode of its own frame plus a scanned row's other work.
+    random_row: Option<Duration>,
     ann_probe: Option<Duration>,
     rest: Option<Duration>,
     /// How far one recall's rest of execution typically strays from another's.
@@ -376,6 +378,7 @@ impl VectorCosts {
     ) -> Self {
         Self {
             exact_row,
+            random_row: None,
             ann_probe,
             rest,
             rest_spread: None,
@@ -395,6 +398,20 @@ impl VectorCosts {
     #[must_use]
     pub const fn rest_spread(&self) -> Option<Duration> {
         self.rest_spread
+    }
+
+    /// The same costs with the shard's measured cost of one row read by id.
+    #[must_use]
+    pub const fn with_random_row(self, random_row: Duration) -> Self {
+        Self {
+            random_row: Some(random_row),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn random_row(&self) -> Option<Duration> {
+        self.random_row
     }
 
     #[must_use]
@@ -1324,13 +1341,14 @@ fn deepened_ann(
 
 /// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, the rows
 /// the index is expected to re-score for that beam ([`RescoreDepth::expected_rows`]) at the
-/// exact row cost (each candidate is re-read and re-scored like a scanned row). Callers hold a
-/// measured per-row cost.
+/// cost of a row read by id. A candidate is re-read at random, so it decodes its own frame
+/// where a scanned row shares its frame's decode; the scan's row cost stands in only while
+/// no scan has measured a frame's decode. Callers hold a measured per-row cost.
 fn probe_estimate(stats: &VectorAccessStats, ef: NonZeroUsize) -> Duration {
     let costs = stats.costs;
     costs.ann_probe.unwrap_or_else(|| {
         scaled(
-            costs.exact_row.unwrap_or_default(),
+            costs.random_row.or(costs.exact_row).unwrap_or_default(),
             stats.rescore.expected_rows(ef),
         )
     })

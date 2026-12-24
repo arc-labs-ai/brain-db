@@ -6,6 +6,7 @@
 use brain_core::{MemoryId, NamespaceId, SpaceId, VECTOR_DIM};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use brain_storage::frames::pipeline::{
     open_frame, open_frame_with_context, FrameAppender, PipelineError, Placement,
@@ -152,6 +153,7 @@ pub struct GenerationFrameReader<'a, 'h> {
     cache_budget_bytes: usize,
     cached_bytes: usize,
     decodes: u64,
+    decode_time: Duration,
     hits: u64,
 }
 
@@ -172,6 +174,7 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
             cache_budget_bytes,
             cached_bytes: 0,
             decodes: 0,
+            decode_time: Duration::ZERO,
             hits: 0,
         }
     }
@@ -181,6 +184,12 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
     #[must_use]
     pub const fn decodes(&self) -> u64 {
         self.decodes
+    }
+
+    /// Time spent reading, authenticating and decoding the [`Self::decodes`] frames.
+    #[must_use]
+    pub const fn decode_time(&self) -> Duration {
+        self.decode_time
     }
 
     /// Reads served from an already decoded frame.
@@ -262,6 +271,7 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
         segment: u64,
         frame_offset: u64,
     ) -> Result<DecodedRows, MemoryPayloadError> {
+        let started = Instant::now();
         let crypto = FrameCrypto::new(self.scope, keys);
         let key = FrameKey {
             space: self.scope.space(),
@@ -291,6 +301,7 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
         self.decodes += 1;
         let decoded = brain_storage::frames::decode_body(&body);
         body.zeroize();
+        self.decode_time = self.decode_time.saturating_add(started.elapsed());
         decoded.map_err(storage)
     }
 }

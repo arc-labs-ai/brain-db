@@ -99,11 +99,17 @@ impl ClusteredSet {
         Self { rows, queries }
     }
 
-    fn graph(&self, params: IndexParams, bits: u8) -> CompactHnsw {
+    /// The graph of the rows' codes at `bits` per lane, inserted in batches of a resident
+    /// build step on `workers` threads.
+    fn graph(&self, params: IndexParams, bits: u8, workers: usize) -> CompactHnsw {
         let mut graph =
             CompactHnsw::with_code_bits(params, 7, CodeBits::new(bits).unwrap()).unwrap();
-        for (id, vector) in &self.rows {
-            graph.insert(*id, vector).unwrap();
+        let workers = NonZeroUsize::new(workers).unwrap();
+        for step in self.rows.chunks(512) {
+            let batch: Vec<_> = step.iter().map(|(id, vector)| (*id, vector)).collect();
+            for inserted in graph.insert_batch(&batch, workers) {
+                inserted.unwrap();
+            }
         }
         graph
     }
@@ -146,15 +152,58 @@ fn clustered_set() -> ClusteredSet {
     ClusteredSet::new(3_000, 0.5, 20)
 }
 
-/// The clustered set and its graph of eight-bit codes at the default parameters, built once for
-/// the tests that read it.
+/// The clustered set and its graph of eight-bit codes at the default parameters, inserted by four
+/// threads, built once for the tests that read it.
 fn clustered() -> &'static (ClusteredSet, CompactHnsw) {
     static CLUSTERED: std::sync::OnceLock<(ClusteredSet, CompactHnsw)> = std::sync::OnceLock::new();
     CLUSTERED.get_or_init(|| {
         let set = clustered_set();
-        let graph = set.graph(IndexParams::default(), NODE_CODE_BITS);
+        let graph = set.graph(IndexParams::default(), NODE_CODE_BITS, 4);
         (set, graph)
     })
+}
+
+/// A generated set of near-ties: for each of `cues` random cues, `4·k` rows whose exact cosine
+/// distance to it is spread evenly over twice the half-width of an eight-bit code, so every
+/// row's interval overlaps the k-th nearest row's and the estimates' error is as wide as the
+/// band; and `background` uniform directions. Each band row is the cue turned by its angle
+/// toward its own random orthogonal direction.
+fn near_ties(k: usize, cues: usize, background: usize) -> ClusteredSet {
+    let mut normal = Normal(0x71E5);
+    let width = {
+        let mut unit = normal.unit();
+        Rotation::from_seed(7).apply(&mut unit);
+        let (_, alignment) = LevelCode::new(&unit, CodeBits::new(NODE_CODE_BITS).unwrap());
+        interval_half_width(alignment) as f32
+    };
+    // Any distance well inside (0, 1) leaves the band's rows apart from every other cue's.
+    let nearest = 0.2_f32;
+    let band = 4 * k;
+    let mut vectors = Vec::new();
+    let mut queries = Vec::new();
+    for _ in 0..cues {
+        let cue = normal.unit();
+        for row in 0..band {
+            let distance = nearest + 2.0 * width * row as f32 / (band - 1) as f32;
+            let cosine = 1.0 - distance;
+            let mut side = normal.unit();
+            let along: f32 = side.iter().zip(&cue).map(|(s, c)| s * c).sum();
+            side.iter_mut().zip(&cue).for_each(|(s, c)| *s -= along * c);
+            let side = normalise(side);
+            let sine = (1.0 - cosine * cosine).sqrt();
+            vectors.push(std::array::from_fn(|lane| {
+                cosine * cue[lane] + sine * side[lane]
+            }));
+        }
+        queries.push(cue);
+    }
+    vectors.extend((0..background).map(|_| normal.unit()));
+    let rows = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(n, vector)| (id(n as u64), vector))
+        .collect();
+    ClusteredSet { rows, queries }
 }
 
 /// The two-sided normal tail at ε₀ = 1.9, 2·(1 − Φ(1.9)) ≈ 0.0574 (standard normal table): the
@@ -201,6 +250,23 @@ fn exactly_rescored_probes_keep_recall_within_the_code_interval_bound() {
     assert!(recall >= 1.0 - TAIL, "recall@10 {recall}");
 }
 
+/// Where near-ties crowd the k-th nearest row, the order of the estimates is noise: a probe keeps
+/// every top-k row only by returning each node whose interval's lower end reaches the k-th
+/// smallest upper end. Re-scored exactly, probes of the default beam on the near-tie set keep
+/// recall@k at least one minus the code interval's two-sided tail at ε₀, on a graph inserted by
+/// four threads.
+#[test]
+fn exactly_rescored_probes_keep_recall_when_near_ties_crowd_the_kth_interval() {
+    let k = NonZeroUsize::new(IndexParams::default().ef_search).unwrap();
+    let set = near_ties(k.get(), 6, 512);
+    let graph = set.graph(IndexParams::default(), NODE_CODE_BITS, 4);
+    let (recall, rescored) = set.probe(&graph, k);
+    assert!(
+        recall >= 1.0 - TAIL,
+        "recall@{k} {recall}, re-scored {rescored:?}"
+    );
+}
+
 /// The search window always doubles once from `k` (the k-th node's own interval reaches past
 /// it) and doubles again only while the 2k-th estimate lies within the threshold's margin. With
 /// eight-bit codes the margin is narrower than the spacing of near-duplicate rows, so every probe
@@ -225,7 +291,7 @@ fn a_probe_rescores_at_most_twice_its_beam_when_codes_separate_near_duplicates()
 #[test]
 fn one_bit_codes_rescore_past_twice_the_beam_on_near_duplicates() {
     let set = clustered_set();
-    let graph = set.graph(narrow(), 1);
+    let graph = set.graph(narrow(), 1, 1);
     let k = NonZeroUsize::new(narrow().ef_search).unwrap();
     let (_, rescored) = set.probe(&graph, k);
     let mean = rescored.iter().sum::<usize>() / rescored.len();

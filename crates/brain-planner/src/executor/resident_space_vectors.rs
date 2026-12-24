@@ -1167,6 +1167,16 @@ pub mod fixture {
             memories: &[Memory],
             text: &str,
         ) -> (crate::executor::ResidentSpaceRecords, tempfile::TempDir) {
+            Self::resident_in_frames(memories, text, memories.len().max(1))
+        }
+
+        /// [`Self::resident`] with the vectors sealed `frame_rows` to a frame, the way writes
+        /// committed in small batches seal them.
+        pub fn resident_in_frames(
+            memories: &[Memory],
+            text: &str,
+            frame_rows: usize,
+        ) -> (crate::executor::ResidentSpaceRecords, tempfile::TempDir) {
             use std::num::NonZeroU64;
             use std::sync::Arc;
 
@@ -1255,7 +1265,9 @@ pub mod fixture {
                 frames: pin.generation().frame_paths().unwrap(),
                 next_lsn: Mutex::new(2),
             };
-            generation.add(memories);
+            for batch in memories.chunks(frame_rows) {
+                generation.add(batch);
+            }
             let txn = generation.db.write_txn().unwrap();
             for memory in memories {
                 write_memory_text(&txn, id(memory.slot), text);

@@ -1656,3 +1656,87 @@ fn recall_plan(bound: &BoundQuery, scope: QueryScope, access: VectorAccess) -> P
         Estimate::Unknown,
     )
 }
+
+/// Before the shard has timed a probe, the plan prices each row the probe re-scores at the
+/// shard's measured cost of a row read by id: the decode of the row's own frame plus a scanned
+/// row's other work. The scan's row cost shares each frame's decode among the frame's rows, so
+/// pricing a re-read at it underestimates a probe by about the rows per frame. Vectors sealed
+/// eight to a frame, as small committed batches seal them, make that gap visible; the first
+/// probe's estimate lands within a factor of four of its measured time either way.
+#[test]
+fn the_first_probe_is_priced_within_a_factor_of_four_of_its_measured_time() {
+    let rows = 1_024_u64;
+    let memories: Vec<_> = (1..=rows)
+        .map(|slot| Memory::new(slot, random(slot)))
+        .collect();
+    let (records, _dir) = Generation::resident_in_frames(&memories, "cue", 8);
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let costs = VectorAccessCosts::default();
+    let query = random(rows + 1);
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_memory_access(&vectors, &costs)
+    };
+    let execute = |plan: PlannedSpaceRecall, deadline: QueryDeadline| {
+        let snapshot = read.open_recall_snapshot(Arc::new(keys())).unwrap();
+        read.execute_planned_recall(
+            snapshot.records(),
+            plan,
+            deadline,
+            inputs(),
+            |_| true,
+            |_| Ok(keys()),
+            false,
+            None,
+        )
+        .unwrap()
+        .vector_outcome()
+        .unwrap()
+    };
+
+    let (plan, deadline) = plan_vector_recall(&read, &inputs(), None);
+    assert_eq!(plan.vector_access().unwrap().path(), VectorPath::Exact);
+    assert!(execute(plan, deadline).complete());
+    let measured = costs
+        .access_stats(&vectors, AnnState::Absent, Duration::from_secs(30))
+        .costs();
+    let (exact_row, random_row) = (
+        measured.exact_row().unwrap(),
+        measured.random_row().unwrap(),
+    );
+    assert!(
+        random_row > exact_row,
+        "{random_row:?} against {exact_row:?}"
+    );
+
+    let ann = vectors.memory_ann();
+    ann.want(rows);
+    assert_eq!(
+        ann.begin_build(&VectorBudget::new(u64::MAX)),
+        AnnBuildStart::Started
+    );
+    loop {
+        match with_vector_snapshot(&read, &keys(), |snapshot| ann.build_step(snapshot)).unwrap() {
+            AnnBuildStep::Building { .. } => {}
+            AnnBuildStep::Ready => break,
+            step => panic!("the build ended {step:?}"),
+        }
+    }
+    let (plan, deadline) = plan_vector_recall(&read, &inputs(), None);
+    let access = plan.vector_access().unwrap();
+    assert!(
+        matches!(access.path(), VectorPath::Ann { .. }),
+        "{access:?}"
+    );
+    let estimate = access.estimate().unwrap();
+    let probe = execute(plan, deadline);
+    assert!(probe.complete());
+    let elapsed = probe.elapsed();
+    assert!(
+        estimate * 4 >= elapsed && estimate <= elapsed * 4,
+        "estimated {estimate:?}, measured {elapsed:?} over {} rows",
+        probe.rows_visited()
+    );
+}

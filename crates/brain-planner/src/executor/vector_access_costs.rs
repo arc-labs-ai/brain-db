@@ -29,11 +29,12 @@ impl BindingCost {
     }
 }
 
-/// Adaptive estimates for one slot binding, one exact-scan row, and one index probe with its
-/// exact re-scores. Lock-free and shared by every recall the shard runs.
+/// Adaptive estimates for one slot binding, one exact-scan row, one row read by id, and one
+/// index probe with its exact re-scores. Lock-free and shared by every recall the shard runs.
 #[derive(Debug, Default)]
 pub struct VectorAccessCosts {
     exact_row: AdaptiveCost,
+    random_row: AdaptiveCost,
     ann_probe: AdaptiveCost,
     binding: BindingCost,
     ivf: AdaptiveIvfCosts,
@@ -123,6 +124,10 @@ impl VectorAccessCosts {
         let (rest, spread) = vectors.recall_costs().rest();
         let costs = VectorCosts::new(self.exact_row.mean(), self.ann_probe.mean(), rest)
             .with_ivf(self.ivf.estimates());
+        let costs = match self.random_row.mean() {
+            Some(random_row) => costs.with_random_row(random_row),
+            None => costs,
+        };
         let costs = match spread {
             Some(spread) => costs.with_rest_spread(spread),
             None => costs,
@@ -144,6 +149,21 @@ impl VectorAccessCosts {
         let nanos = elapsed.as_nanos() / u128::from(rows);
         self.exact_row.record(Duration::from_nanos(
             u64::try_from(nanos).unwrap_or(u64::MAX),
+        ));
+    }
+
+    /// One exact scan that visited `rows` rows in `elapsed`, `decode` of it spent decoding
+    /// `frames` frames. A row read by id decodes its own frame and does a scanned row's other
+    /// work, so it costs one frame's decode plus the scan's time per row outside decoding. A
+    /// scan that decoded no frame or visited no row measures nothing.
+    pub fn record_random_row(&self, elapsed: Duration, rows: u64, frames: u64, decode: Duration) {
+        if rows == 0 || frames == 0 {
+            return;
+        }
+        let frame = decode.as_nanos() / u128::from(frames);
+        let row = elapsed.saturating_sub(decode).as_nanos() / u128::from(rows);
+        self.random_row.record(Duration::from_nanos(
+            u64::try_from(frame.saturating_add(row)).unwrap_or(u64::MAX),
         ));
     }
 

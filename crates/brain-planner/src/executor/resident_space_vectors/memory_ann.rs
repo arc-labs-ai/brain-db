@@ -31,7 +31,7 @@
 //! candidates its probes were asked for and the rows they returned, so plans
 //! expect the rows a probe re-scores ([`MemoryAnn::rescore_depth`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -179,11 +179,14 @@ impl AnnGraph {
         self.reservation.bytes()
     }
 
-    /// Insert scorable vectors the graph neither holds nor withholds. A step
-    /// requests eviction at most once for its remaining insert candidates.
+    /// Insert scorable vectors the graph neither holds nor withholds, coded and
+    /// linked on at most `workers` threads ([`CompactHnsw::insert_batch`]). Each
+    /// inserted node is reserved before any is inserted; a step requests
+    /// eviction at most once for its remaining insert candidates.
     fn insert<'v>(
         &self,
         rows: impl IntoIterator<Item = (MemoryId, &'v [f32; VECTOR_DIM]), IntoIter: Clone>,
+        workers: NonZeroUsize,
     ) -> Result<(), OverBudget> {
         let mut state = self.state.write();
         let Some(state) = state.as_mut() else {
@@ -192,16 +195,18 @@ impl AnnGraph {
         let before = self.bytes();
         let mut rows = rows.into_iter();
         let mut requested_eviction = false;
+        let mut admitted: Vec<(MemoryId, &[f32; VECTOR_DIM])> = Vec::new();
+        let mut taken = HashSet::new();
         while let Some((id, vector)) = rows.next() {
-            if !state.can_insert(id, vector) {
+            if !state.can_insert(id, vector) || !taken.insert(id) {
                 continue;
             }
             if !self.reservation.grow(self.bytes_per_node) {
                 if !requested_eviction {
                     requested_eviction = true;
-                    let remaining = rows
-                        .clone()
-                        .filter(|&(id, vector)| state.can_insert(id, vector));
+                    let remaining = rows.clone().filter(|&(id, vector)| {
+                        state.can_insert(id, vector) && !taken.contains(&id)
+                    });
                     // Include the candidate that discovered the shortage.
                     let nodes = 1_u64.saturating_add(remaining.count() as u64);
                     self.reservation
@@ -211,14 +216,23 @@ impl AnnGraph {
                     return Err(OverBudget);
                 }
             }
-            if state.index.insert(id, vector).is_err() {
-                // A scorable vector always has a code, so only an exhausted
-                // internal id space refuses a new id: the graph cannot grow
-                // further.
-                self.reservation.shrink(self.bytes_per_node);
-                return Err(OverBudget);
-            }
-            self.nodes.fetch_add(1, Ordering::AcqRel);
+            admitted.push((id, vector));
+        }
+        let inserted = state
+            .index
+            .insert_batch(&admitted, workers)
+            .into_iter()
+            .filter(Result::is_ok)
+            .count();
+        self.nodes.fetch_add(inserted as u64, Ordering::AcqRel);
+        if inserted < admitted.len() {
+            // A scorable vector always has a code and a new id, so only an
+            // exhausted internal id space refuses a row: the graph cannot grow
+            // further.
+            let refused = (admitted.len() - inserted) as u64;
+            self.reservation
+                .shrink(self.bytes_per_node.saturating_mul(refused));
+            return Err(OverBudget);
         }
         if state.withheld.is_none() && self.bytes() != before {
             self.reservation.resize(None);
@@ -256,9 +270,10 @@ impl AnnGraph {
         rows: &[(MemoryId, [f32; VECTOR_DIM])],
         last: Option<MemoryId>,
         done: bool,
+        workers: NonZeroUsize,
     ) -> Result<(), OverBudget> {
         let started = Instant::now();
-        self.insert(rows.iter().map(|(id, vector)| (*id, vector)))?;
+        self.insert(rows.iter().map(|(id, vector)| (*id, vector)), workers)?;
         let mut state = self.state.write();
         let Some(state) = state.as_mut() else {
             return Ok(());
@@ -574,7 +589,8 @@ impl MemoryAnn {
         ann_bytes_per_node(self.params)
     }
 
-    /// [`Self::read_step`] then [`Self::absorb`] in one call.
+    /// [`Self::read_step`] then [`Self::absorb`] in one call, inserting on the
+    /// calling thread.
     ///
     /// # Errors
     /// As [`Self::read_step`].
@@ -583,7 +599,7 @@ impl MemoryAnn {
         snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     ) -> Result<AnnBuildStep, SpaceVectorsError> {
         Ok(match self.read_step(snapshot)? {
-            AnnStepRead::Rows(rows) => self.absorb(rows),
+            AnnStepRead::Rows(rows) => self.absorb(rows, NonZeroUsize::MIN),
             AnnStepRead::Finished(step) => step,
         })
     }
@@ -643,10 +659,10 @@ impl MemoryAnn {
         }))
     }
 
-    /// Insert one step's rows into the graph they were read for, outside the slot lock, and
-    /// advance the build; a graph the slot no longer holds (invalidated meanwhile) is left
-    /// alone and the step reports `Idle`.
-    pub fn absorb(&self, step: AnnStepRows) -> AnnBuildStep {
+    /// Insert one step's rows into the graph they were read for, outside the slot lock, on at
+    /// most `workers` threads, and advance the build; a graph the slot no longer holds
+    /// (invalidated meanwhile) is left alone and the step reports `Idle`.
+    pub fn absorb(&self, step: AnnStepRows, workers: NonZeroUsize) -> AnnBuildStep {
         let AnnStepRows {
             graph,
             rows,
@@ -654,7 +670,7 @@ impl MemoryAnn {
             done,
             visited,
         } = step;
-        let absorbed = graph.absorb_step(&rows, last, done);
+        let absorbed = graph.absorb_step(&rows, last, done, workers);
         drop(rows);
         let mut slot = self.slot.lock();
         if !slot.holds(&graph) {
@@ -677,7 +693,7 @@ impl MemoryAnn {
     }
 
     /// Insert vectors a committed write produced into a building or ready
-    /// index, skipping ids it holds.
+    /// index on the calling thread, skipping ids it holds.
     pub fn admit<'v>(
         &self,
         rows: impl IntoIterator<Item = (MemoryId, &'v [f32; VECTOR_DIM]), IntoIter: Clone>,
@@ -685,7 +701,7 @@ impl MemoryAnn {
         let Some(graph) = self.slot.lock().graph().cloned() else {
             return;
         };
-        if graph.insert(rows).is_err() {
+        if graph.insert(rows, NonZeroUsize::MIN).is_err() {
             self.drop_over_budget(&graph);
         }
     }
@@ -1103,13 +1119,16 @@ mod tests {
                 .collect();
             let step = |ann: &MemoryAnn, count: u64| {
                 let graph = ann.slot.lock().graph().cloned().unwrap();
-                let result = ann.absorb(AnnStepRows {
-                    graph: Arc::clone(&graph),
-                    rows: batch[..count as usize].to_vec(),
-                    last: Some(id(count)),
-                    done: true,
-                    visited: count as usize,
-                });
+                let result = ann.absorb(
+                    AnnStepRows {
+                        graph: Arc::clone(&graph),
+                        rows: batch[..count as usize].to_vec(),
+                        last: Some(id(count)),
+                        done: true,
+                        visited: count as usize,
+                    },
+                    NonZeroUsize::MIN,
+                );
                 (result, graph.nodes())
             };
             start(&warm, &budget, rows);
@@ -1133,7 +1152,9 @@ mod tests {
                 assert_eq!(budget.reserved(), budget.capacity());
             } else {
                 assert_eq!(result, AnnBuildStep::OverBudget);
-                assert_eq!(inserted, 2 * rows);
+                // Every node of a step is reserved before any is inserted, so a step the
+                // budget cannot hold inserts none.
+                assert_eq!(inserted, 0);
                 assert_eq!(warm.pin().state(), AnnState::Absent);
                 assert_eq!(target.pin().state(), AnnState::OverBudget);
                 assert_eq!(budget.reserved(), 0);
