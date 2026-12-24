@@ -6,11 +6,19 @@
 
 use std::{collections::HashSet, ops::Range};
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-/// Whether `text[from..to]` stands as whole words: neither end cuts through a
-/// word of `text`. A word continues across an edge only through a letter or
-/// digit.
+/// Whether an ordered byte span starts and ends between user-perceived
+/// characters. An edge before a combining mark attached to its base or inside
+/// a ZWJ emoji sequence is refused.
+#[must_use]
+pub fn on_grapheme_boundaries(text: &str, from: usize, to: usize) -> bool {
+    from <= to && is_grapheme_boundary(text, from) && is_grapheme_boundary(text, to)
+}
+
+/// Whether both edges of `text[from..to]` fall on extended grapheme boundaries
+/// and neither cuts through a word. A word continues across an edge only
+/// through a letter or digit.
 /// - "Mariah" holds `Maria` → no; "Maria's" → yes.
 /// - "マリア・ロペスは" holds `マリア・ロペス` → yes; the particle is its own word.
 #[must_use]
@@ -18,13 +26,25 @@ pub fn stands_as_words(text: &str, from: usize, to: usize) -> bool {
     stands_as_words_by(text, from, to, char::is_alphanumeric)
 }
 
-/// Whether `text[from..to]` stands as whole words, where a word continues
-/// across an edge only through a character `word` accepts.
+/// Whether both edges fall on extended grapheme boundaries and neither cuts
+/// through a word. A word continues across an edge only through a character
+/// `word` accepts.
 #[must_use]
 pub fn stands_as_words_by(text: &str, from: usize, to: usize, word: fn(char) -> bool) -> bool {
+    if !on_grapheme_boundaries(text, from, to) {
+        return false;
+    }
     let before = text[..from].chars().next_back();
     let after = text[to..].chars().next();
     !cuts_word(text, from, before, word) && !cuts_word(text, to, after, word)
+}
+
+fn is_grapheme_boundary(text: &str, at: usize) -> bool {
+    text.is_char_boundary(at)
+        && GraphemeCursor::new(at, text.len(), true)
+            .is_boundary(text, 0)
+            // The cursor receives the whole text from byte 0.
+            .expect("complete text")
 }
 
 /// The words of `text`, case-folded: "Dr. Lena Brandt" → {dr, lena, brandt}.
@@ -67,6 +87,26 @@ mod tests {
     fn whole(text: &str, name: &str) -> bool {
         text.match_indices(name)
             .any(|(from, _)| stands_as_words(text, from, from + name.len()))
+    }
+
+    #[test]
+    fn grapheme_boundaries_keep_the_base_and_combining_mark_together() {
+        assert!(!on_grapheme_boundaries("Jose\u{301}", 0, 4));
+        assert!(on_grapheme_boundaries("Jose\u{301}", 0, 6));
+    }
+
+    #[test]
+    fn combining_mark_stays_with_its_base() {
+        assert!(!whole("Jose\u{301}", "Jose"));
+        assert!(!whole("Jose\u{301}", "\u{301}"));
+        assert!(whole("Meet Jose\u{301}.", "Jose\u{301}"));
+    }
+
+    #[test]
+    fn emoji_zwj_sequence_stays_whole() {
+        assert!(!whole("👩‍💻", "👩"));
+        assert!(!whole("👩‍💻", "💻"));
+        assert!(whole("Meet 👩‍💻.", "👩‍💻"));
     }
 
     #[test]

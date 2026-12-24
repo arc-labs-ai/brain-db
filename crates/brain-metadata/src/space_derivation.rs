@@ -349,8 +349,19 @@ impl SourceSpan {
         if quote.trim().is_empty() || quote.len() > MAX_DERIVED_TEXT_BYTES {
             return Err(CandidateRefusal::InvalidQuote);
         }
-        let start = turn.find(quote).ok_or(CandidateRefusal::QuoteAbsent)?;
-        let end = u32::try_from(start + quote.len()).map_err(|_| CandidateRefusal::InvalidQuote)?;
+        let mut search_from = 0;
+        let (start, end) = loop {
+            let offset = turn[search_from..]
+                .find(quote)
+                .ok_or(CandidateRefusal::QuoteAbsent)?;
+            let start = search_from + offset;
+            let end = start + quote.len();
+            if brain_core::on_grapheme_boundaries(turn, start, end) {
+                break (start, end);
+            }
+            search_from = turn.ceil_char_boundary(start + 1);
+        };
+        let end = u32::try_from(end).map_err(|_| CandidateRefusal::InvalidQuote)?;
         let start = u32::try_from(start).map_err(|_| CandidateRefusal::InvalidQuote)?;
         Self::new(start, end).map_err(|_| CandidateRefusal::InvalidQuote)
     }
@@ -4482,6 +4493,24 @@ mod tests {
     const NAMESPACE: NamespaceId = NamespaceId(7);
     const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
     const AT: u64 = 1_700_000_000_000_000_000;
+
+    #[test]
+    fn locate_accepts_partial_words_on_grapheme_boundaries() {
+        let name = SourceSpan::locate("마리아는 메트포르민을 시작했다", "마리아").unwrap();
+        assert_eq!(name.byte_range(), 0..9);
+        assert!(SourceSpan::locate("Ana started metformin", "start").is_ok());
+        assert!(SourceSpan::locate("قرأت الكتاب", "كتاب").is_ok());
+    }
+
+    #[test]
+    fn locate_rejects_a_quote_ending_before_a_combining_mark() {
+        assert_eq!(
+            SourceSpan::locate("Jose\u{301}", "Jose"),
+            Err(CandidateRefusal::QuoteAbsent)
+        );
+        let span = SourceSpan::locate("Jose\u{301} met Jose.", "Jose").unwrap();
+        assert_eq!(span.byte_range(), 11..15);
+    }
 
     fn identity() -> SpaceIdentity {
         SpaceIdentity::new(

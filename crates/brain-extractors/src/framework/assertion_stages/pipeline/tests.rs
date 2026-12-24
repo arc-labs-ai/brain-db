@@ -14,6 +14,16 @@ use brain_core::nodes::StructuralSlot;
 
 const TEXT: &str = "Ana arrived. Lee departed.";
 
+#[test]
+fn a_name_never_spells_inside_another_by_splitting_a_character() {
+    assert!(!super::spells_inside("Dr. Jose\u{301} Ruiz", "Jose"));
+    assert!(super::spells_inside(
+        "Dr. Jose\u{301} Ruiz",
+        "Jose\u{301} Ruiz"
+    ));
+    assert!(!super::spells_inside("👩‍💻 team", "👩"));
+}
+
 /// One referent label, for things: grounding is judged apart from the
 /// evidence a person's name needs.
 fn schema() -> AssertionSchema {

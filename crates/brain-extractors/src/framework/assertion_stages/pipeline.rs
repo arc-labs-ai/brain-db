@@ -944,11 +944,9 @@ fn same_fact(left: &AssertionCandidate, right: &AssertionCandidate) -> bool {
 /// Whether `name` occurs in `longer` as whole words and `longer` has more.
 fn spells_inside(longer: &str, name: &str) -> bool {
     longer.len() > name.len()
-        && longer.match_indices(name).any(|(at, _)| {
-            let before = longer[..at].chars().next_back();
-            let after = longer[at + name.len()..].chars().next();
-            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-        })
+        && longer
+            .match_indices(name)
+            .any(|(at, matched)| brain_core::stands_as_words(longer, at, at + matched.len()))
 }
 
 /// One word of a memory: a run of letters and digits, joined by an inner

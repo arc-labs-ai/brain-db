@@ -65,7 +65,9 @@ pub use fault_containment::{
 pub use leading_zero_lanes::LeadingZeroLanes;
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};
-pub use text::{stands_as_words, stands_as_words_by, word_ranges, word_set};
+pub use text::{
+    on_grapheme_boundaries, stands_as_words, stands_as_words_by, word_ranges, word_set,
+};
 
 pub use edges::{
     edge::{Edge, EdgeKind, EdgeOrigin},

@@ -354,13 +354,16 @@ fn whole_word_occurrences<'a>(
 ) -> impl Iterator<Item = Span> + 'a {
     let start = scope.start() as usize;
     let window = text.get(start..scope.end() as usize).unwrap_or_default();
-    window.match_indices(name).filter_map(move |(offset, _)| {
-        let from = start + offset;
-        let to = from + name.len();
-        stands_as_words(text, from, to)
-            .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
-            .flatten()
-    })
+    window
+        .match_indices(name)
+        .filter_map(move |(offset, matched)| {
+            let from = start + offset;
+            let to = from + matched.len();
+            if matched.is_empty() || !stands_as_words(text, from, to) {
+                return None;
+            }
+            Some(Span::new(from as u32, to as u32).expect("nonempty match inside the scope"))
+        })
 }
 
 /// The proposed questions whose answer quotes are found in the window, at most
