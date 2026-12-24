@@ -1,11 +1,12 @@
 //! The access path of a recall's memory-vector lane, chosen at plan time from the space's
 //! statistics, the shard's measured costs and the time the request has left.
 //!
-//! A space is never refused because it grew: the plan reads every vector exactly when the
-//! estimated scan fits the lane's share of the deadline, reads the space's approximate
-//! nearest-neighbour index when one is ready and the scan does not fit, and otherwise scans
-//! exactly for as long as its share lasts. The executor carries out the planned path and
-//! stops a path at its share's end, reporting the read incomplete.
+//! A space is never refused because it grew. The plan takes the cheaper path by estimate: the
+//! space's approximate nearest-neighbour index when one is ready and its probe is estimated
+//! cheaper than the exact scan, otherwise the exact scan. A scan estimated dearer than a probe
+//! asks for the index, so later recalls of a growing space probe instead of scanning. The
+//! lane's share of the deadline is only an upper bound: a scan that does not fit it stops at
+//! its end, reporting the read incomplete. The executor carries out the planned path.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -135,12 +136,14 @@ impl VectorAccessStats {
 /// How the lane reads the space's vectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VectorPath {
-    /// Every row scored exactly; the estimate fits the lane's share, or no cost is known yet.
+    /// Every row scored exactly: no ready index is estimated cheaper, and the scan's estimate
+    /// fits the lane's share or no cost is known yet.
     Exact,
-    /// The approximate index probed with a beam of `ef`, every candidate re-scored exactly.
+    /// The approximate index probed with a beam of `ef`, every candidate re-scored exactly;
+    /// chosen when the probe is estimated cheaper than the exact scan.
     Ann { ef: NonZeroUsize },
-    /// The estimate does not fit and no index is ready: rows are scored exactly until the
-    /// share ends, so the read covers part of the space.
+    /// The scan's estimate does not fit its share and no ready index is cheaper: rows are
+    /// scored exactly until the share ends, so the read covers part of the space.
     ExactBounded,
 }
 
@@ -181,23 +184,21 @@ impl VectorAccess {
 
     /// Chooses the path for a lane over `rows` memory rows returning a page of `limit`.
     ///
-    /// An exact scan is chosen when its estimate (`rows` × the measured per-row cost) fits
-    /// its share of the time left, the share being the estimate's part of the estimate plus
-    /// the measured cost of the execution after the lane. A cost not yet measured is learned
-    /// by scanning, so the first plan on a shard is exact. Otherwise a ready index is probed
-    /// with a beam widened by the inverse of its live ratio, so the tombstoned nodes it skips
-    /// still leave the beam it asked for; with no ready index the exact scan runs to its
-    /// share and the plan asks for an index.
+    /// The exact estimate is `rows` × the measured per-row cost; a cost not yet measured is
+    /// learned by scanning, so the first plan on a shard is exact. A probe's estimate is the
+    /// shard's measured probe cost, or before any probe ran, `ef` × the per-row cost: a probe
+    /// re-reads and re-scores each of its `ef` candidates through the scan's row routine. A
+    /// ready index whose probe is estimated cheaper is probed with a beam widened by the
+    /// inverse of its live ratio, so the tombstoned nodes it skips still leave the beam it
+    /// asked for. Otherwise the scan runs, within its share of the time left (the estimate's
+    /// part of the estimate plus the measured execution after the lane), and a scan estimated
+    /// dearer than a probe asks for the index when the space has none.
     #[must_use]
     pub fn plan(rows: u64, stats: &VectorAccessStats, limit: NonZeroUsize) -> Self {
         let costs = stats.costs;
         let estimate = costs.exact_row.map(|row| scaled(row, rows));
         let exact_share = share_of(estimate, costs.rest, stats.time_left);
-        let fits = match estimate {
-            None => true,
-            Some(estimate) => estimate <= exact_share,
-        };
-        if fits {
+        let Some(exact) = estimate else {
             return Self {
                 path: VectorPath::Exact,
                 rows: Some(rows),
@@ -205,32 +206,31 @@ impl VectorAccess {
                 share: Some(exact_share),
                 ann_wanted: false,
             };
-        }
-        match stats.ann {
-            AnnState::Ready { nodes, .. } if stats.ann.live_nodes() > 0 => {
-                let base = stats.ef_search.get().max(limit.get()) as u64;
-                let live = stats.ann.live_nodes();
-                let widened = base.saturating_mul(nodes).div_ceil(live).min(nodes.max(1));
-                let ef = NonZeroUsize::new(usize::try_from(widened).unwrap_or(usize::MAX))
-                    .unwrap_or(NonZeroUsize::MIN);
-                Self {
+        };
+        if let Some(ef) = probe_beam(stats, limit) {
+            let probe = probe_estimate(costs, ef);
+            if probe < exact {
+                return Self {
                     path: VectorPath::Ann { ef },
                     rows: Some(rows),
-                    estimate: costs.ann_probe,
-                    share: Some(share_of(costs.ann_probe, costs.rest, stats.time_left)),
+                    estimate: Some(probe),
+                    share: Some(share_of(Some(probe), costs.rest, stats.time_left)),
                     ann_wanted: false,
-                }
+                };
             }
-            AnnState::Ready { .. }
-            | AnnState::Absent
-            | AnnState::Building
-            | AnnState::OverBudget => Self {
-                path: VectorPath::ExactBounded,
-                rows: Some(rows),
-                estimate,
-                share: Some(exact_share),
-                ann_wanted: stats.ann == AnnState::Absent,
+        }
+        let wanted = stats.ann == AnnState::Absent
+            && probe_estimate(costs, unwidened_beam(stats, limit)) < exact;
+        Self {
+            path: if exact <= exact_share {
+                VectorPath::Exact
+            } else {
+                VectorPath::ExactBounded
             },
+            rows: Some(rows),
+            estimate,
+            share: Some(exact_share),
+            ann_wanted: wanted,
         }
     }
 
@@ -260,6 +260,39 @@ impl VectorAccess {
     pub const fn ann_wanted(&self) -> bool {
         self.ann_wanted
     }
+}
+
+/// The beam a probe asks for before tombstones: the index's default width, never narrower
+/// than the page.
+fn unwidened_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> NonZeroUsize {
+    stats.ef_search.max(limit)
+}
+
+/// The beam a probe of the ready index reads: the unwidened beam × nodes ÷ live nodes, at
+/// most every node. `None` when no index is ready or it holds no live node.
+fn probe_beam(stats: &VectorAccessStats, limit: NonZeroUsize) -> Option<NonZeroUsize> {
+    let AnnState::Ready { nodes, .. } = stats.ann else {
+        return None;
+    };
+    let live = stats.ann.live_nodes();
+    if live == 0 {
+        return None;
+    }
+    let base = unwidened_beam(stats, limit).get() as u64;
+    let widened = base.saturating_mul(nodes).div_ceil(live).min(nodes.max(1));
+    Some(
+        NonZeroUsize::new(usize::try_from(widened).unwrap_or(usize::MAX))
+            .unwrap_or(NonZeroUsize::MIN),
+    )
+}
+
+/// A probe of beam `ef`: the shard's measured probe cost, or before any probe ran, `ef`
+/// exact rows (each candidate is re-read and re-scored like a scanned row). Callers hold a
+/// measured per-row cost.
+fn probe_estimate(costs: VectorCosts, ef: NonZeroUsize) -> Duration {
+    costs
+        .ann_probe
+        .unwrap_or_else(|| scaled(costs.exact_row.unwrap_or_default(), ef.get() as u64))
 }
 
 /// `per_row` × `rows`, saturating.
@@ -331,35 +364,72 @@ mod tests {
             prop_assert!(access.share().is_some());
         }
 
-        /// Exact is planned only when its estimate fits its share (or is unknown), an index
-        /// probe only when the exact estimate does not fit, and no share exceeds the time left.
+        /// The plan takes the cheaper path by estimate: an index probe only when a ready
+        /// index's probe is estimated cheaper than the scan, the scan otherwise, bounded when
+        /// it does not fit its share; no share exceeds the time left.
         #[test]
-        fn the_chosen_vector_path_fits_its_deadline_share(
+        fn the_planned_vector_path_is_the_cheaper_one_and_its_share_bounds_it(
             rows in 0u64..100_000_000,
             stats in stats(),
             limit in 1usize..1000,
         ) {
-            let access = VectorAccess::plan(rows, &stats, NonZeroUsize::new(limit).unwrap());
+            let limit = NonZeroUsize::new(limit).unwrap();
+            let access = VectorAccess::plan(rows, &stats, limit);
             let share = access.share().unwrap();
             prop_assert!(share <= stats.time_left());
             let exact = stats.costs().exact_row().map(|row| scaled(row, rows));
             let exact_share =
                 StageShare::of_costs(&[exact, stats.costs().rest()]).of(stats.time_left());
+            let cheaper_probe = exact.zip(probe_beam(&stats, limit)).and_then(|(exact, ef)| {
+                (probe_estimate(stats.costs(), ef) < exact).then_some(ef)
+            });
             match access.path() {
-                VectorPath::Exact => prop_assert!(exact.is_none_or(|exact| exact <= exact_share)),
+                VectorPath::Exact => {
+                    prop_assert!(cheaper_probe.is_none());
+                    prop_assert!(exact.is_none_or(|exact| exact <= exact_share));
+                }
                 VectorPath::Ann { ef } => {
-                    prop_assert!(exact.is_some_and(|exact| exact > exact_share));
-                    let ready = matches!(stats.ann(), AnnState::Ready { .. });
-                    prop_assert!(ready);
-                    let live = stats.ann().live_nodes();
-                    prop_assert!(live > 0);
-                    prop_assert!(ef.get() as u64 >= limit.min(live as usize) as u64);
+                    prop_assert_eq!(Some(ef), cheaper_probe);
+                    prop_assert!(stats.ann().live_nodes() > 0);
+                    prop_assert!(ef.get() as u64 >= limit.get().min(stats.ann().live_nodes() as usize) as u64);
+                    prop_assert!(!access.ann_wanted());
                 }
                 VectorPath::ExactBounded => {
+                    prop_assert!(cheaper_probe.is_none());
                     prop_assert!(exact.is_some_and(|exact| exact > exact_share));
-                    prop_assert!(stats.ann().live_nodes() == 0);
                 }
             }
+            if access.ann_wanted() {
+                prop_assert_eq!(stats.ann(), AnnState::Absent);
+                let probe = probe_estimate(stats.costs(), unwidened_beam(&stats, limit));
+                prop_assert!(exact.is_some_and(|exact| probe < exact));
+            }
+        }
+
+        /// A ready index whose probe is estimated cheaper than the scan is probed, however
+        /// much time the request has left.
+        #[test]
+        fn a_ready_index_cheaper_than_the_scan_is_probed_even_when_the_scan_fits(
+            rows in 1u64..10_000_000,
+            row_nanos in 1u64..100_000,
+            probe_share in 0u64..1000,
+            dead_share in 0u64..1000,
+            time_left_s in 1u64..3600,
+        ) {
+            let exact = Duration::from_nanos(row_nanos.saturating_mul(rows));
+            let probe = exact.mul_f64(probe_share as f64 / 1000.0);
+            prop_assume!(probe < exact);
+            let tombstoned = rows * dead_share / 1000;
+            prop_assume!(tombstoned < rows);
+            let stats = VectorAccessStats::new(
+                AnnState::Ready { nodes: rows, tombstoned },
+                VectorCosts::new(Some(Duration::from_nanos(row_nanos)), Some(probe), None),
+                Duration::from_secs(time_left_s),
+                NonZeroUsize::new(64).unwrap(),
+            );
+            let access = VectorAccess::plan(rows, &stats, NonZeroUsize::new(10).unwrap());
+            prop_assert!(matches!(access.path(), VectorPath::Ann { .. }), "{:?}", access);
+            prop_assert_eq!(access.estimate(), Some(probe));
         }
 
         /// A probe's beam grows with the index's tombstoned share: the live part of the
@@ -374,13 +444,13 @@ mod tests {
             prop_assume!(tombstoned < nodes);
             let stats = VectorAccessStats::new(
                 AnnState::Ready { nodes, tombstoned },
-                VectorCosts::new(Some(Duration::from_secs(1)), None, None),
+                VectorCosts::new(Some(Duration::from_secs(1)), Some(Duration::from_millis(1)), None),
                 Duration::from_millis(1),
                 NonZeroUsize::new(ef_search).unwrap(),
             );
             let access = VectorAccess::plan(nodes, &stats, NonZeroUsize::MIN);
             let VectorPath::Ann { ef } = access.path() else {
-                return Err(TestCaseError::fail("a ready index serves a scan that does not fit"));
+                return Err(TestCaseError::fail("a ready index cheaper than the scan is probed"));
             };
             let live = nodes - tombstoned;
             let expected = (ef_search as u64).min(live);
@@ -419,5 +489,22 @@ mod tests {
         assert!(access.ann_wanted());
         let small = VectorAccess::plan(100, &stats, NonZeroUsize::MIN);
         assert_eq!(small.path(), VectorPath::Exact);
+    }
+
+    #[test]
+    fn a_scan_dearer_than_a_probe_answers_exactly_and_asks_for_an_index() {
+        let stats = VectorAccessStats::new(
+            AnnState::Absent,
+            VectorCosts::new(Some(Duration::from_micros(5)), None, None),
+            Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        let large = VectorAccess::plan(10_000, &stats, NonZeroUsize::MIN);
+        assert_eq!(large.path(), VectorPath::Exact);
+        assert!(large.ann_wanted());
+        // A space no larger than one probe's beam never pays for an index.
+        let small = VectorAccess::plan(64, &stats, NonZeroUsize::MIN);
+        assert_eq!(small.path(), VectorPath::Exact);
+        assert!(!small.ann_wanted());
     }
 }

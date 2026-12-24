@@ -73,14 +73,20 @@ fn stats(ann: AnnState, exact_row: Option<Duration>, time_left: Duration) -> Vec
     )
 }
 
-/// Plans a lane over `g`'s rows that no exact scan fits, so a ready index is probed.
+/// Plans a lane over `g`'s rows whose measured probe is cheaper than the exact scan, so a
+/// ready index is probed.
 fn ann_plan(rows: u64, ann: &MemoryAnn, limit: NonZeroUsize) -> VectorAccess {
     let access = VectorAccess::plan(
         rows,
-        &stats(
+        &VectorAccessStats::new(
             ann.pin().state(),
-            Some(Duration::from_secs(1)),
+            VectorCosts::new(
+                Some(Duration::from_secs(1)),
+                Some(Duration::from_millis(1)),
+                None,
+            ),
             Duration::from_secs(1),
+            NonZeroUsize::new(narrow().ef_search).unwrap(),
         ),
         limit,
     );
