@@ -52,7 +52,6 @@ use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use crate::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
 use crate::tables::memory_payload::put_text_self_scoped;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::OpenStatementRows;
 use crate::MetadataDb;
 
 const T0: u64 = 1_700_000_000_000_000_000;

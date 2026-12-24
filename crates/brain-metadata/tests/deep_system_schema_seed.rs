@@ -62,6 +62,12 @@ use brain_protocol::schema::{
 use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use std::path::{Path, PathBuf};
 
+/// A named edit of one stored definition row.
+type Edit<T> = (&'static str, fn(&mut T));
+
+/// An entity type's scoped registry key: namespace id, space id, name.
+type EntityTypeScopeKey = (u32, [u8; 16], String);
+
 const T0: u64 = 1_700_000_000_000_000_000;
 const BRAIN: &str = "brain";
 const HOLDS: &str = "brain:holds";
@@ -90,9 +96,10 @@ impl Store {
     }
 
     fn open_err(&self) -> MetadataDbError {
-        MetadataDb::open(&self.path)
-            .err()
-            .expect("open must refuse the stored system schema")
+        match MetadataDb::open(&self.path) {
+            Ok(_) => panic!("open must refuse the stored system schema"),
+            Err(error) => error,
+        }
     }
 
     /// Edit the closed store's rows, as an older build would have left them.
@@ -137,7 +144,7 @@ struct Snapshot {
     extractors_by_scope: Vec<(([u8; 16], String), u32)>,
     extractor_high_water: Option<u32>,
     entity_types: Vec<String>,
-    entity_types_by_scope: Vec<((u32, [u8; 16], String), u32)>,
+    entity_types_by_scope: Vec<(EntityTypeScopeKey, u32)>,
     schema_versions: Vec<String>,
     schema_active: Vec<((String, [u8; 16]), u32)>,
 }
@@ -788,7 +795,7 @@ mod constraints_change {
 
     #[test]
     fn every_identity_constraint_of_a_system_predicate_refuses_open_when_it_differs() {
-        let edits: [(&str, fn(&mut PredicateDefinition)); 5] = [
+        let edits: [Edit<PredicateDefinition>; 5] = [
             ("kind", |row| {
                 row.kind_constraint = encode_kind_constraint(Some(StatementKind::Event));
             }),
@@ -812,7 +819,7 @@ mod constraints_change {
 
     #[test]
     fn every_identity_constraint_of_a_system_relation_type_refuses_open_when_it_differs() {
-        let edits: [(&str, fn(&mut RelationTypeDefinition)); 4] = [
+        let edits: [Edit<RelationTypeDefinition>; 4] = [
             ("cardinality", |row| {
                 row.cardinality = Cardinality::OneToMany.as_u8();
             }),
