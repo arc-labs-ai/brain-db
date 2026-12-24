@@ -49,3 +49,6 @@ impl MemoryTextCoverage {
         self.pending
     }
 }
+
+#[cfg(test)]
+mod tests;
