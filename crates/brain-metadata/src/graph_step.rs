@@ -9,6 +9,9 @@
 //! The planner's relation join and the executor's walk both read through
 //! [`StepRead::edges`], so they never disagree about which claims are live.
 
+use std::cell::RefCell;
+use std::collections::{hash_map::Entry, HashMap};
+
 use brain_core::nodes::statement::StatementObject;
 use brain_core::{EntityId, MemoryId, PredicateId, StatementId};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
@@ -246,6 +249,9 @@ pub struct StepRead<'t> {
     scope: RowScope,
     at: ReadInstant,
     admits: &'t dyn Fn(&MemoryMetadata) -> bool,
+    // Admission is fixed for this snapshot and reader. Each entry consumes
+    // one lookup from the caller's inventory or walk budget.
+    admitted: RefCell<HashMap<MemoryId, bool>>,
 }
 
 impl<'t> StepRead<'t> {
@@ -261,6 +267,7 @@ impl<'t> StepRead<'t> {
             scope,
             at,
             admits,
+            admitted: RefCell::new(HashMap::new()),
         }
     }
 
@@ -508,14 +515,21 @@ impl<'t> StepRead<'t> {
         let mut sources = 0_u32;
         let mut evidence = SmallVec::new();
         let mut cited: SmallVec<[MemoryId; 8]> = SmallVec::new();
+        let mut admitted = self.admitted.borrow_mut();
         for entry in &claim.evidence_inline {
             let source = MemoryId::from_be_bytes(entry.memory_id_bytes);
             if cited.contains(&source) {
                 continue;
             }
             cited.push(source);
-            *lookups += 1;
-            if self.admitted(source, memories)? {
+            let is_admitted = match admitted.entry(source) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    *lookups += 1;
+                    *entry.insert(self.admitted(source, memories)?)
+                }
+            };
+            if is_admitted {
                 sources += 1;
                 if evidence.len() < STEP_EVIDENCE {
                     evidence.push(source);

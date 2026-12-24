@@ -1,11 +1,15 @@
+use std::cell::Cell;
+
+use brain_core::nodes::statement::INLINE_EVIDENCE_CAP;
 use brain_core::{
     ClaimModality, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-    PredicateId, Statement, StatementKind, StatementObject, SubjectRef,
+    Polarity, PredicateId, Statement, StatementKind, StatementObject, SubjectRef,
 };
-use redb::WriteTransaction;
+use proptest::prelude::*;
+use redb::{ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
-use super::{ReadInstant, RefusalCounts, StepEdge, StepEnd, StepFar, StepRead};
+use super::{ReadInstant, RefusalCounts, StepEdge, StepEnd, StepFar, StepOutcome, StepRead};
 use crate::entity::types::entity_type_intern;
 use crate::schema::predicate::predicate_intern_open;
 use crate::tables::entity_mention::{
@@ -13,6 +17,9 @@ use crate::tables::entity_mention::{
 };
 use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope};
+use crate::tables::statement::{
+    object_index_bounds, OpenStatementRows, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+};
 
 const SPACE: [u8; 16] = [0xC3; 16];
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -239,7 +246,7 @@ impl Ward {
         sense: PredicateId,
         end: StepEnd,
         take: u32,
-    ) -> (Vec<StepEdge>, super::StepOutcome) {
+    ) -> (Vec<StepEdge>, StepOutcome) {
         let rtxn = self.db.read_txn().unwrap();
         let withheld = self.withheld;
         let admits = move |memory: &MemoryMetadata| memory.memory_id() != withheld;
@@ -247,6 +254,23 @@ impl Ward {
         let mut out = Vec::new();
         let outcome = read.edges(entity, sense, end, take, &mut out).unwrap();
         (out, outcome)
+    }
+
+    fn store_sightings(&self, sightings: impl IntoIterator<Item = Statement>) {
+        let wtxn = self.db.statement_write_txn().unwrap();
+        for (occurrence, mut sighting) in sightings.into_iter().enumerate() {
+            sighting.kind = StatementKind::Event;
+            sighting.event_at_unix_nanos = Some(T0 + occurrence as u64);
+            crate::statement::crud::statement_create(
+                &wtxn,
+                self.scope,
+                brain_core::SessionId(1),
+                &sighting,
+                T0,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
     }
 }
 
@@ -290,6 +314,112 @@ fn a_step_carries_only_admitted_evidence_memories() {
     assert_eq!(edges[0].evidence(), &[ward.admitted]);
     assert_eq!(edges[0].sources(), 1, "the withheld memory is not a source");
     assert_eq!(edges[0].predicate(), ward.prescribe);
+}
+
+#[test]
+fn a_memory_cited_by_many_claims_is_admitted_once_per_step_read() {
+    let ward = Ward::new();
+    let sources = [ward.admitted, ward.withheld];
+    let citations = [&sources[..1], &sources[1..], &sources[..]];
+    ward.store_sightings(citations.map(|evidence| {
+        let mut sighting = claim(SubjectRef::Entity(ward.maria), ward.see, ward.apixaban);
+        cite(&mut sighting, evidence);
+        sighting
+    }));
+
+    let admissions = Cell::new(0);
+    let admits = |memory: &MemoryMetadata| {
+        admissions.set(admissions.get() + 1);
+        memory.memory_id() != ward.withheld
+    };
+    let rtxn = ward.db.read_txn().unwrap();
+    let read = StepRead::new(&rtxn, ward.scope, AT, &admits);
+    let mut edges = Vec::new();
+    let take = citations.len() as u32;
+    let forward = read
+        .edges(ward.maria, ward.see, StepEnd::Subject, take, &mut edges)
+        .unwrap();
+    let reverse = read
+        .edges(ward.apixaban, ward.see, StepEnd::Object, take, &mut edges)
+        .unwrap();
+    assert_eq!((forward.rows, reverse.rows), (take, take));
+    assert_eq!(
+        (forward.lookups, reverse.lookups),
+        (forward.rows + sources.len() as u32, reverse.rows)
+    );
+    assert_eq!(admissions.get(), sources.len());
+}
+
+proptest! {
+    #[test]
+    fn a_step_read_with_admission_memo_matches_a_fresh_read_per_claim(
+        // Generate up to one claim per inline evidence slot. Each claim can fill its slots.
+        sightings in prop::collection::vec(
+            (
+                prop::collection::vec(any::<bool>(), 0..=INLINE_EVIDENCE_CAP),
+                prop_oneof![
+                    Just((Polarity::Affirmed, ClaimModality::Actual)),
+                    Just((Polarity::Denied, ClaimModality::Actual)),
+                    Just((Polarity::Affirmed, ClaimModality::Intended)),
+                ],
+            ),
+            0..=INLINE_EVIDENCE_CAP,
+        ),
+        admission in any::<[bool; 2]>(),
+    ) {
+        let ward = Ward::new();
+        let sources = [ward.admitted, ward.withheld];
+        let take = sightings.len() as u32;
+        ward.store_sightings(sightings.into_iter().map(|(citations, (polarity, modality))| {
+            let mut sighting = claim(SubjectRef::Entity(ward.maria), ward.see, ward.apixaban);
+            let evidence: Vec<_> = citations
+                .into_iter()
+                .map(|source| sources[usize::from(source)])
+                .collect();
+            cite(&mut sighting, &evidence);
+            sighting.polarity = polarity;
+            sighting.modality = modality;
+            sighting
+        }));
+
+        let admits = |memory: &MemoryMetadata| {
+            sources.into_iter().zip(admission).any(|(source, allowed)| {
+                allowed && source == memory.memory_id()
+            })
+        };
+        let rtxn = ward.db.read_txn().unwrap();
+        let read = StepRead::new(&rtxn, ward.scope, AT, &admits);
+        let mut edges = Vec::new();
+        let cached = read
+            .edges(ward.apixaban, ward.see, StepEnd::Object, take, &mut edges)
+            .unwrap();
+        prop_assert_eq!(cached.rows, take);
+        prop_assert!(!cached.more);
+
+        let claims = rtxn.open_statement_rows().unwrap();
+        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let objects = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE).unwrap();
+        let (lo, hi) = object_index_bounds(ward.scope, ward.apixaban.to_bytes(), Some(ward.see.raw()));
+        let mut fresh_edges = Vec::new();
+        let mut fresh_refusals = RefusalCounts::default();
+        for row in objects.range(lo..=hi).unwrap() {
+            let (_, id) = row.unwrap();
+            let mut outcome = StepOutcome::default();
+            StepRead::new(&rtxn, ward.scope, AT, &admits)
+                .read(
+                    std::iter::once(Ok(id.value())),
+                    (ward.apixaban, ward.see, StepEnd::Object),
+                    1,
+                    (&claims, &memories),
+                    &mut fresh_edges,
+                    &mut outcome,
+                )
+                .unwrap();
+            fresh_refusals.add(outcome.refused);
+        }
+        prop_assert_eq!(edges, fresh_edges);
+        prop_assert_eq!(cached.refused, fresh_refusals);
+    }
 }
 
 #[test]
