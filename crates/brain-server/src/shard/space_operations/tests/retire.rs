@@ -163,6 +163,7 @@ fn assert_quarantined_delete(order: QuarantineOrder) {
             .unwrap();
         assert_eq!(published.identity(), fixture.first);
         drop(published);
+        planning_builds_settled(&owner, slot_key).await;
 
         let writer = fixture.caller(fixture.first, None);
         let intent = fixture.intent(fixture.first, &writer, 1, RequestId::from([1; 16]), 11);

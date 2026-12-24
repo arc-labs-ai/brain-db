@@ -2273,6 +2273,31 @@ fn deliver(message: WalAppendMessage, owner: &SpaceOperations, lsn: Lsn) {
     );
 }
 
+/// Waits until the resident space at `key` wants no planning build (facet
+/// counts or term summary) and runs none, so its lane holds only the jobs the
+/// caller submits next. A resident space builds its planning counts in the
+/// background through lane jobs of its own.
+async fn planning_builds_settled(owner: &Arc<SpaceOperations>, key: SlotKey) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let published = owner.registry.resident(key).expect("a resident space");
+        let records = published.records();
+        let settled = !records.facet_counts_wanted()
+            && !records.term_summary_wanted()
+            && owner
+                .admit_term_summary_build(published.identity())
+                .is_some();
+        if settled {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the space's planning builds never settled"
+        );
+        glommio::timer::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 fn expect_payload(message: &WalAppendMessage, identity: SpaceIdentity) {
     let [record] = message.records.as_slice() else {
         panic!("a native ENCODE must issue one WAL record");

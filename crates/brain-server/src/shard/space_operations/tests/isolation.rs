@@ -391,6 +391,7 @@ fn writes_of_one_space_apply_in_admission_order() {
         let a = fixture.first;
         encode_committed(&fixture, &owner, &drain, a, 1, 1).await;
         encode_committed(&fixture, &owner, &drain, a, 2, 2).await;
+        planning_builds_settled(&owner, key(&fixture, a)).await;
 
         // Five LINKs, each admitted to A's lane before the next is submitted.
         let answered = Rc::new(RefCell::new(Vec::new()));
