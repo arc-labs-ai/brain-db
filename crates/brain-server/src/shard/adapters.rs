@@ -31,7 +31,7 @@
 // the full rationale.
 #![allow(clippy::await_holding_refcell_ref)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,7 +51,7 @@ use brain_storage::wal::Wal;
 use brain_workers::hnsw_maint::{RebuildScan, RebuildSource, RebuildSourceError};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
-    SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture,
+    SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture, WalProgress,
 };
 use brain_workers::wal_retention::{
     CheckpointDesc, CheckpointFuture, DeleteFuture as WalDeleteFuture, SegmentDesc,
@@ -494,6 +494,12 @@ pub struct ShardSnapshotSource {
     /// commit, so stamping it would let recovery skip a WAL-durable
     /// record whose redb commit had not run at power loss.
     redb_committed_watermark: RedbCommittedWatermark,
+    /// The log's appended-byte count when the last completed checkpoint
+    /// began: a restart replays what was appended after it.
+    checkpoint_began_at_appended: Cell<u64>,
+    /// Log bytes boot replayed, which a restart replays again until this
+    /// process completes a checkpoint.
+    boot_replay_bytes: Cell<u64>,
 }
 
 // Allocated ids survive snapshot deletion and restore; losing this marker leaves
@@ -551,7 +557,17 @@ impl ShardSnapshotSource {
             next_checkpoint_id: RefCell::new(next_id),
             snapshot_id_persist: Rc::new(glommio::sync::Semaphore::new(1)),
             redb_committed_watermark,
+            checkpoint_began_at_appended: Cell::new(0),
+            boot_replay_bytes: Cell::new(0),
         }
+    }
+
+    /// Counts `bytes` of log that boot replayed toward the next restart's
+    /// replay, until this process completes a checkpoint.
+    #[must_use]
+    pub fn with_boot_replay_bytes(self, bytes: u64) -> Self {
+        self.boot_replay_bytes.set(bytes);
+        self
     }
 
     async fn next_ckpt_id(&self) -> Result<u64, SnapshotSourceError> {
@@ -775,6 +791,7 @@ impl SnapshotSource for ShardSnapshotSource {
 
             // Step 1: CHECKPOINT_BEGIN.
             let target_lsn_hint: u64;
+            let began_at_appended: u64;
             {
                 let wal_guard = self.wal.borrow();
                 let wal = match wal_guard.as_ref() {
@@ -790,6 +807,7 @@ impl SnapshotSource for ShardSnapshotSource {
                     started_at_unix_nanos: started,
                 });
                 let record = WalRecord::from_typed(Lsn(0), 0, started, 0, &payload);
+                began_at_appended = wal.appended_bytes();
                 wal.append(record)
                     .await
                     .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint begin: {e}")))?;
@@ -857,6 +875,8 @@ impl SnapshotSource for ShardSnapshotSource {
             self.metadata
                 .record_checkpoint_end(end_lsn, completed_at, &end_payload)
                 .map_err(|e| SnapshotSourceError::Failed(format!("record checkpoint end: {e}")))?;
+            self.checkpoint_began_at_appended.set(began_at_appended);
+            self.boot_replay_bytes.set(0);
 
             // The bundle is built under a staging name and takes its final name
             // only after all files and the manifest are durable. A failed or
@@ -1096,6 +1116,20 @@ impl SnapshotSource for ShardSnapshotSource {
                 ))),
             }
         })
+    }
+
+    fn wal_progress(&self) -> WalProgress {
+        let appended_bytes = self
+            .wal
+            .borrow()
+            .as_ref()
+            .map_or(0, brain_storage::wal::Wal::appended_bytes);
+        WalProgress {
+            appended_bytes,
+            since_checkpoint_bytes: self.boot_replay_bytes.get().saturating_add(
+                appended_bytes.saturating_sub(self.checkpoint_began_at_appended.get()),
+            ),
+        }
     }
 }
 

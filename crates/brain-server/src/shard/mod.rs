@@ -74,6 +74,7 @@ pub mod llm_bridge;
 pub mod llm_setup;
 pub mod quarantine;
 mod rebuild;
+mod replay_rate;
 pub mod restore;
 mod snapshot_bundle;
 pub mod snapshot_manifest;
@@ -131,7 +132,6 @@ use brain_storage::arena::{
 use brain_storage::recovery::recover;
 use brain_storage::recovery::{MetadataSink, RecoveryError, RecoverySinks, SinkRouteError};
 use brain_storage::wal::kinds::WalRecordKind;
-use brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT;
 use brain_storage::wal::{Lsn, Wal, WalConfig, WalError, WalRecord};
 use brain_storage::ShardPaths;
 use brain_workers::cache_evict::CacheEvictionSource;
@@ -143,9 +143,9 @@ use brain_workers::{
     AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, CounterReconcileWorker,
     DecayWorker, DisabledCacheEvictionSource, EdgeScrubWorker, ExtractorKnobs, ExtractorWorker,
     GlommioClassifierOffload, HnswMaintenanceWorker, IdempotencyCleanupWorker,
-    LiveWorkerIntervalPublisher, LlmCacheSweeper, MetricsSnapshot, SlotReclamationWorker,
-    SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker, WalRetentionWorker, Worker,
-    WorkerConfig, WorkerKind, WorkerScheduler,
+    LiveWorkerIntervalPublisher, LlmCacheSweeper, MetricsSnapshot, ReplayBudget,
+    SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker,
+    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -804,7 +804,9 @@ pub struct ShardSpawnConfig {
     statement_vectors: Option<Arc<StatementVectorShard>>,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
-    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 10],
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 9],
+    /// How long a restart may spend replaying the log, from `[server]`.
+    boot_replay_budget: std::time::Duration,
     forget_grace: ForgetGrace,
     list_visit_budget: NonZeroUsize,
     history_retention: brain_metadata::HistoryRetention,
@@ -1382,6 +1384,7 @@ impl ShardSpawnConfig {
             pending_capacity: PendingCapacity::default(),
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
+            boot_replay_budget: brain_core::bounds::DEFAULT_BOOT_REPLAY_BUDGET,
             forget_grace: ForgetGrace::DEFAULT,
             list_visit_budget: crate::config::MemoryConfig::default().list_visit_budget(),
             history_retention: crate::config::MemoryConfig::default().history_retention(),
@@ -1470,6 +1473,7 @@ impl ShardSpawnConfig {
             index_params: cfg.hnsw.index_params(),
             pending_capacity,
             maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
+            boot_replay_budget: cfg.server.boot_replay_budget(),
             forget_grace: cfg.memory.forget_grace(),
             list_visit_budget: cfg.memory.list_visit_budget(),
             history_retention: cfg.memory.history_retention(),
@@ -4340,8 +4344,9 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
 /// Register the eleven maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Ten of the eleven take their cadence from `[workers]`;
-/// `access_boost` has no cadence key and keeps its built-in tick.
+/// one. Nine of the eleven take their cadence from `[workers]`;
+/// `access_boost` has no cadence key and keeps its built-in tick, and the
+/// snapshot worker polls at the cadence `replay_budget` derives.
 ///
 /// The shard's other workers — backfill, the extractor, statement
 /// embedding, the edge workers and the reclaim / sweep family — are
@@ -4350,13 +4355,14 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Rc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 10],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 9],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     access_boost: AccessBoostWorker,
     forget_grace: ForgetGrace,
+    replay_budget: ReplayBudget,
 ) -> Result<(), brain_workers::WorkerError> {
     // Register a worker on the cadence `[workers]` declares for the kind the
     // worker itself reports. Reading the kind off the instance is what keeps a
@@ -4390,7 +4396,7 @@ fn register_phase8_workers(
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));
-    register_tuned!(SnapshotWorker::new(snapshot_source));
+    register_tuned!(SnapshotWorker::new(snapshot_source).with_replay_budget(replay_budget));
     Ok(())
 }
 
@@ -5116,6 +5122,9 @@ struct ShardBootSummary {
     wal_replayed: u64,
     wal_skipped: u64,
     wal_discarded: u64,
+    wal_replay_ms: u64,
+    replay_floor_bytes_per_sec: u64,
+    checkpoint_wal_bytes: u64,
     next_lsn: u64,
     workers: usize,
     init_ms: u64,
@@ -5137,6 +5146,18 @@ impl ShardBootSummary {
             self.wal_discarded = report.records_discarded;
         }
         self.next_lsn = next_lsn;
+    }
+
+    /// Zero floor and threshold mean no boot has measured a replay yet.
+    fn record_replay(&mut self, elapsed: std::time::Duration, replay: ReplayBudget) {
+        self.wal_replay_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let floor = replay
+            .measured()
+            .map_or(0.0, |rate| rate.floor_bytes_per_sec());
+        // `as` saturates and truncates, which reports at or under the floor.
+        self.replay_floor_bytes_per_sec = floor as u64;
+        self.checkpoint_wal_bytes =
+            brain_core::bounds::checkpoint_interval(floor, replay.budget()).wal_bytes();
     }
 
     fn record_arena(&mut self, arena: &ArenaFile, allocator: &SlotAllocator) {
@@ -5200,6 +5221,9 @@ impl ShardBootSummary {
             wal_replayed = self.wal_replayed,
             wal_skipped = self.wal_skipped,
             wal_discarded = self.wal_discarded,
+            wal_replay_ms = self.wal_replay_ms,
+            replay_floor_bytes_per_sec = self.replay_floor_bytes_per_sec,
+            checkpoint_wal_bytes = self.checkpoint_wal_bytes,
             next_lsn = self.next_lsn,
             workers = self.workers,
             init_ms = self.init_ms,
@@ -5274,9 +5298,6 @@ impl WalReplyDisposition {
         }
         let mut disposition = Self::MayAbandon;
         for record in records {
-            if record.flags & FLAG_SUBSCRIBE_EVENT != 0 {
-                return Self::OutsideMetadata;
-            }
             if matches!(
                 record.kind,
                 WalRecordKind::Reclaim
@@ -5589,6 +5610,7 @@ fn spawn_shard_with_bounds(
             .max_resident(),
     )
     .unwrap_or(NonZeroUsize::MIN);
+    let replay_started = std::time::Instant::now();
     let (report, allocator, mut reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
         &mut arena,
         paths.clone(),
@@ -5598,6 +5620,17 @@ fn spawn_shard_with_bounds(
         &quarantine,
         resident,
     )?;
+    let replay_elapsed = replay_started.elapsed();
+    // Records recovery replayed, out of every record it read.
+    let replayed_records = report.as_ref().map_or((0, 0), |report| {
+        (
+            report.records_replayed,
+            report.records_replayed
+                + report.records_skipped
+                + report.records_discarded
+                + report.records_held,
+        )
+    });
     let segments_present = report.is_some();
     let next_lsn_after_recovery = report.as_ref().map_or(1, |report| report.next_lsn);
     // Physical tail the WAL segment must be truncated to before reopening
@@ -5748,6 +5781,7 @@ fn spawn_shard_with_bounds(
     let classifier = cfg.classifier;
     let index_spawn_cfg = cfg.index;
     let maintenance_worker_configs = cfg.maintenance_worker_configs;
+    let boot_replay_budget = cfg.boot_replay_budget;
     let forget_grace = cfg.forget_grace;
     let list_visit_budget = cfg.list_visit_budget;
     let live_worker_intervals = cfg.live_worker_intervals;
@@ -5987,7 +6021,6 @@ fn spawn_shard_with_bounds(
             // The writer and the resident owner share one WAL sink. The
             // receiver stays on the shard executor with the open WAL.
             let (wal_sink, wal_drain_rx) = brain_ops::writer::channel_wal_sink();
-            let wal_sink_for_ops: Arc<dyn brain_ops::writer::WalSink> = wal_sink.clone();
 
             // Per-shard AutoEdgeWorker channel. The sender
             // lives on the writer; the worker (registered below in
@@ -6446,7 +6479,6 @@ fn spawn_shard_with_bounds(
                 ))
                 .with_lexical_updates(lexical_updates)
                 .with_cross_encoder(cross_encoder_for_closure)
-                .with_wal_sink(Some(wal_sink_for_ops))
                 .with_recall_metrics(
                     retriever_metrics_for_closure.clone(),
                     query_metrics_for_closure.clone(),
@@ -6520,6 +6552,35 @@ fn spawn_shard_with_bounds(
             // (before the ExecutorContext build). Single-threaded executor →
             // sound; the discipline is "drop the borrow before .await".
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
+
+            // Boot's replay throughput: the log recovery read over the time it
+            // took. A restart replays again what boot replayed until the first
+            // checkpoint; the replayed records' share of the bytes read
+            // estimates it.
+            let scanned_bytes = if segments_present {
+                wal_cell.borrow().as_ref().map_or(0, Wal::retained_bytes)
+            } else {
+                0
+            };
+            let (replay_rate, persisted) =
+                replay_rate::record_boot(&shard_dir_for_executor, scanned_bytes, replay_elapsed);
+            if let Err(error) = persisted {
+                warn!(
+                    %error,
+                    "the measured replay rate was not persisted; the next boot measures afresh"
+                );
+            }
+            let (replayed, read) = replayed_records;
+            let boot_replay_bytes = if read == 0 {
+                0
+            } else {
+                u64::try_from(
+                    (u128::from(scanned_bytes) * u128::from(replayed)).div_ceil(u128::from(read)),
+                )
+                .unwrap_or(scanned_bytes)
+            };
+            let replay_budget = ReplayBudget::new(boot_replay_budget, replay_rate);
+            summary.record_replay(replay_elapsed, replay_budget);
 
             // WAL drain task: takes every batch the writer's and the space
             // owners' `ChannelWalSink`s send, in channel order, assigns its
@@ -6638,21 +6699,24 @@ fn spawn_shard_with_bounds(
                     shard_uuid,
                     metadata.clone(),
                 ));
-            let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
-                shard_uuid,
-                snapshots_root_for_executor,
-                arena_path_for_executor,
-                metadata_path_for_executor,
-                arena_cell.clone(),
-                wal_cell.clone(),
-                metadata.clone(),
-                stores.clone(),
-                hnsw_shared.clone(),
-                redb_committed_watermark.clone(),
-                self::rebuild::DerivedIndexes {
-                    entity: entity_hnsw_for_shard.clone(),
-                },
-            ));
+            let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(
+                ShardSnapshotSource::new(
+                    shard_uuid,
+                    snapshots_root_for_executor,
+                    arena_path_for_executor,
+                    metadata_path_for_executor,
+                    arena_cell.clone(),
+                    wal_cell.clone(),
+                    metadata.clone(),
+                    stores.clone(),
+                    hnsw_shared.clone(),
+                    redb_committed_watermark.clone(),
+                    self::rebuild::DerivedIndexes {
+                        entity: entity_hnsw_for_shard.clone(),
+                    },
+                )
+                .with_boot_replay_bytes(boot_replay_bytes),
+            );
             // The log forces this checkpoint once its retained bytes outgrow the
             // WAL's total bound: the bundle it writes is what makes those bytes
             // replaceable, and the LSN it reports is the highest record a restart
@@ -6684,6 +6748,7 @@ fn spawn_shard_with_bounds(
                 cache_eviction_source,
                 AccessBoostWorker::new().with_space_source(space_operations.clone()),
                 forget_grace,
+                replay_budget,
             )
             .expect("register Phase-8 workers");
 
@@ -8841,7 +8906,7 @@ mod tests {
     }
 
     #[test]
-    fn wal_reply_disposition_keeps_empty_failed_and_subscriber_results_outside_metadata() {
+    fn wal_reply_disposition_keeps_empty_and_failed_results_outside_metadata() {
         let watermark = RedbCommittedWatermark::sealed_through(10);
 
         let (reply, receiver) = flume::bounded(1);
@@ -8855,17 +8920,6 @@ mod tests {
             receiver.try_recv().unwrap(),
             Err(WalSinkError::Disconnected)
         ));
-
-        let (reply, receiver) = flume::bounded(1);
-        WalReplyDisposition::for_records(&[wal_reply_record(
-            WalRecordKind::Encode,
-            FLAG_SUBSCRIBE_EVENT,
-        )])
-        .complete(&watermark, reply, Ok(vec![Lsn(11)]));
-        assert_eq!(receiver.try_recv().unwrap().unwrap(), [Lsn(11)]);
-        watermark.reserve(12, 12);
-        watermark.commit(12, 12);
-        assert_eq!(watermark.load(), 12);
     }
 
     struct WorkerSnapshotFixture {
@@ -10618,6 +10672,7 @@ mod tests {
                     Arc::new(DisabledCacheEvictionSource),
                     AccessBoostWorker::new(),
                     ForgetGrace::DEFAULT,
+                    ReplayBudget::default(),
                 )
                 .expect("registration");
                 let names: Vec<String> =

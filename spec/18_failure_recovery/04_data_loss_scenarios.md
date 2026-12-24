@@ -218,7 +218,7 @@ Common settings:
 
 Snapshots are the only cadence available. **A continuous, replication-backed RPO near zero is not an option Brain offers** — nothing replicates — so the floor is the snapshot interval plus the time to get the bundle off the machine.
 
-`[workers] snapshot_interval_sec` sets the cadence. Shipping the bundle is the operator's, with standard tools; Brain has no cloud-storage integration.
+The snapshot worker checkpoints by log volume, from `[server] boot_replay_budget_ms`: an active shard snapshots often, an idle one not at all. Shipping the bundle is the operator's, with standard tools; Brain has no cloud-storage integration.
 
 ## 19. The "data warmup" recovery semantics
 

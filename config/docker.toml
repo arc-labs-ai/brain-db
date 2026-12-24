@@ -37,6 +37,11 @@ loopback_confidential = false
 # every wait it causes ends by then. Matches the HTTP edge's request timeout.
 request_deadline_ms = 30000
 
+# How long a restart may spend replaying the log. Each shard checkpoints once the
+# log bytes since its last checkpoint would take this long to replay at the
+# throughput its boots measured.
+boot_replay_budget_ms = 5000
+
 # TLS on the data-plane listener. Off: the image carries no certificate, and
 # `enabled = true` without both PEM paths is refused at boot rather than serving
 # plaintext. Mount a pair and point these at it, or terminate TLS in the proxy in
@@ -221,8 +226,9 @@ service_name = "brain-server"
 # leaves the built-in cadence in place. Each value must be >= 1; a zero is
 # refused at boot. Most operators never touch these.
 #
-# `access_boost` is a twelfth maintenance worker with no key here — its tick is
-# a property of the build.
+# `access_boost` has no key here — its tick is a property of the build — and
+# neither has the snapshot worker, which polls at the cadence
+# `[server] boot_replay_budget_ms` derives.
 #
 # `hnsw_maintenance_interval_sec` is how often a shard's tombstone ratio is
 # CHECKED, not how often the index is reclaimed. Above 0.30 the check rebuilds
@@ -237,7 +243,6 @@ wal_retention_interval_sec = 60
 edge_scrub_interval_sec = 1800
 counter_reconciliation_interval_sec = 3600
 embedder_cache_eviction_interval_sec = 60
-snapshot_interval_sec = 3600
 
 # per-shard AutoEdgeWorker. Derives SimilarTo edges from
 # HNSW knn after each ENCODE. Every field defaults if the section

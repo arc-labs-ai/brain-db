@@ -98,8 +98,8 @@ pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOT
 pub use workers::llm_cache_sweeper::LlmCacheSweeper;
 pub use workers::slot_reclaim::SlotReclamationWorker;
 pub use workers::snapshot::{
-    decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
-    SnapshotSource, SnapshotSourceError, SnapshotWorker,
+    decide_retention, DisabledSnapshotSource, ReplayBudget, RetentionPolicy, SnapshotDesc,
+    SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker, WalProgress,
 };
 pub use workers::space_graph_warm::SpaceGraphWarmWorker;
 pub use workers::space_link::{

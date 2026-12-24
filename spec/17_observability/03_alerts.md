@@ -108,11 +108,13 @@ rather than a proxy:
   summary: "WAL segment count is growing on shard {{ $labels.shard }}"
 ```
 
-`10800` is three hours: three times the **default** cadence. `WorkerKind::Snapshot`
-carries a 3600 s built-in interval (`crates/brain-workers/src/config.rs:168`).
+The snapshot worker polls every half of `[server] boot_replay_budget_ms` and
+checkpoints only once the log bytes since the last checkpoint reach its derived
+threshold. `last_run` records every attempted poll, so `10800` is far past any
+poll period and the first rule catches a stopped worker; a worker that polls
+but whose checkpoints fail shows as the segment growth the second rule watches.
 
-**`[workers] snapshot_interval_sec` is live** — it and the other ten
-`[workers] *_interval_sec` keys reach their workers. `WorkersConfig::maintenance_worker_configs()`
+The nine `[workers] *_interval_sec` keys reach their workers. `WorkersConfig::maintenance_worker_configs()`
 resolves each key against the built-in default for its kind
 (`crates/brain-server/src/config/mod.rs:666-674`), the resolved array is ferried
 into the per-shard spawn config (`crates/brain-server/src/lib.rs:761`), and
@@ -120,12 +122,11 @@ into the per-shard spawn config (`crates/brain-server/src/lib.rs:761`), and
 instance (`crates/brain-server/src/shard/mod.rs:2692-2734`). A test asserts the
 inventory and that every declared cadence arrives, with non-default probes so a
 carried field cannot be mistaken for an ignored one
-(`crates/brain-server/src/config/mod.rs:2146-2270`). So set the rule's window
-from the deployment's configured cadence, not from 3600.
+(`crates/brain-server/src/config/mod.rs:2146-2270`).
 
 Two keys have no cadence surface and keep their built-in tick: `access_boost`
-is a registered maintenance worker with no key at all — twelve workers, eleven
-keys (`crates/brain-server/src/config/mod.rs:662-664`) — and an omitted key
+and `snapshot` are registered maintenance workers with no key at all — eleven
+workers, nine keys (`crates/brain-server/src/config/mod.rs:662-664`) — and an omitted key
 leaves its worker on the built-in cadence.
 
 **The cadence is restart-only.** The scheduler reads it once into `cfg` before

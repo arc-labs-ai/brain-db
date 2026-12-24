@@ -47,6 +47,13 @@
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
+mod replay;
+
+pub use replay::{
+    checkpoint_interval, CheckpointInterval, ReplayRate, ReplayRateParts,
+    DEFAULT_BOOT_REPLAY_BUDGET,
+};
+
 // ---------------------------------------------------------------------------
 // Evidence
 // ---------------------------------------------------------------------------
@@ -1848,6 +1855,43 @@ pub fn install(bounds: MachineBounds) -> bool {
 #[must_use]
 pub fn active() -> &'static MachineBounds {
     BOUNDS.get_or_init(MachineBounds::default)
+}
+
+/// A shard checkpointing at the derived interval restarts within its boot
+/// replay budget: the threshold's bytes plus one poll's worth of appends replay
+/// in no more than the budget at the throughput the boots measured.
+#[cfg(test)]
+#[test]
+fn checkpoint_interval_keeps_replay_under_the_boot_budget() {
+    use std::time::Duration;
+
+    let boots = [
+        (3 * 1024 * 1024 * 1024_u64, Duration::from_millis(2_400)),
+        (512 * 1024 * 1024, Duration::from_millis(700)),
+        (64 * 1024 * 1024, Duration::from_millis(40)),
+    ];
+    let rate = boots[1..].iter().fold(
+        ReplayRate::measured(boots[0].0, boots[0].1).unwrap(),
+        |r, b| r.with_sample(b.0, b.1),
+    );
+    let floor = rate.floor_bytes_per_sec();
+    assert!(floor > 0.0 && floor <= rate.mean_bytes_per_sec());
+
+    for budget in [
+        DEFAULT_BOOT_REPLAY_BUDGET,
+        Duration::from_millis(1),
+        Duration::from_secs(60),
+    ] {
+        let interval = checkpoint_interval(floor, budget);
+        let worst_replay = interval.wal_bytes() as f64 / floor + interval.poll().as_secs_f64();
+        assert!(
+            worst_replay <= budget.as_secs_f64() * (1.0 + 1e-12),
+            "a {budget:?} budget replays {worst_replay} s at the floor"
+        );
+        assert!(interval.wal_bytes() > 1);
+        assert!(!interval.is_due(interval.wal_bytes() - 1));
+        assert!(interval.is_due(interval.wal_bytes()));
+    }
 }
 
 #[cfg(test)]

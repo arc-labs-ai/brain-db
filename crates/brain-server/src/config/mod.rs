@@ -509,6 +509,12 @@ pub struct ServerConfig {
     /// 30 s, so work past it produces an answer nobody reads.
     #[serde(default = "default_request_deadline_ms")]
     pub request_deadline_ms: std::num::NonZeroU32,
+    /// Milliseconds a restart may spend replaying the log. The checkpoint
+    /// interval is derived from it and the measured replay throughput, so a
+    /// shard checkpoints often enough that its next boot replays within it.
+    /// Default 5 000.
+    #[serde(default = "default_boot_replay_budget_ms")]
+    pub boot_replay_budget_ms: std::num::NonZeroU32,
 }
 
 fn default_loopback_confidential() -> bool {
@@ -523,7 +529,19 @@ fn default_request_deadline_ms() -> std::num::NonZeroU32 {
         .expect("the shipped service deadline is a nonzero u32 of milliseconds")
 }
 
+fn default_boot_replay_budget_ms() -> std::num::NonZeroU32 {
+    u32::try_from(brain_core::bounds::DEFAULT_BOOT_REPLAY_BUDGET.as_millis())
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .expect("the shipped boot replay budget is a nonzero u32 of milliseconds")
+}
+
 impl ServerConfig {
+    /// How long a restart may spend replaying the log.
+    pub fn boot_replay_budget(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.boot_replay_budget_ms.get()))
+    }
+
     /// The deadline of a request whose client sends none.
     pub fn request_deadline(&self) -> brain_core::deadline::ServiceDeadline {
         brain_core::deadline::ServiceDeadline::new(std::time::Duration::from_millis(u64::from(
@@ -1072,7 +1090,6 @@ pub struct WorkersConfig {
     pub edge_scrub_interval_sec: Option<u64>,
     pub counter_reconciliation_interval_sec: Option<u64>,
     pub embedder_cache_eviction_interval_sec: Option<u64>,
-    pub snapshot_interval_sec: Option<u64>,
     /// Substrate auto-derived `SimilarTo` edges. Defaults
     /// kick in when the section is omitted from TOML.
     #[serde(default)]
@@ -1181,11 +1198,12 @@ impl WorkersConfig {
     /// The array is fixed-width: a key cannot drop out of the inventory
     /// without a compile error.
     ///
-    /// `access_boost` is deliberately absent. It is a registered maintenance
-    /// worker with no cadence key — twelve workers, eleven keys — and its
-    /// tick is a property of the build.
+    /// `access_boost` and `snapshot` are deliberately absent: eleven
+    /// maintenance workers, nine keys. `access_boost`'s tick is a property of
+    /// the build, and `snapshot` polls at the cadence `[server]
+    /// boot_replay_budget_ms` derives.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 10] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 9] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -1221,7 +1239,6 @@ impl WorkersConfig {
                 WorkerKind::EmbedderCacheEvict,
                 self.embedder_cache_eviction_interval_sec,
             ),
-            resolve(WorkerKind::Snapshot, self.snapshot_interval_sec),
         ]
     }
 }
@@ -2637,6 +2654,7 @@ impl Config {
                 tls: TlsConfig::default(),
                 loopback_confidential: default_loopback_confidential(),
                 request_deadline_ms: default_request_deadline_ms(),
+                boot_replay_budget_ms: default_boot_replay_budget_ms(),
             },
             storage: StorageConfig {
                 data_dir: PathBuf::from("/tmp/brain-test"),
@@ -2811,7 +2829,6 @@ impl Config {
                 "workers.embedder_cache_eviction_interval_sec",
                 w.embedder_cache_eviction_interval_sec,
             ),
-            ("workers.snapshot_interval_sec", w.snapshot_interval_sec),
         ] {
             if let Some(v) = v {
                 require_nonzero(name, v)?;
@@ -3620,7 +3637,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             edge_scrub_interval_sec: Some(1_007),
             counter_reconciliation_interval_sec: Some(1_008),
             embedder_cache_eviction_interval_sec: Some(1_010),
-            snapshot_interval_sec: Some(1_011),
             ..WorkersConfig::default()
         };
 
@@ -3634,7 +3650,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             edge_scrub_interval_sec,
             counter_reconciliation_interval_sec,
             embedder_cache_eviction_interval_sec,
-            snapshot_interval_sec,
             auto_edge: _,
             extractor: _,
             temporal_edge: _,
@@ -3695,11 +3710,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
                 "workers.embedder_cache_eviction_interval_sec",
                 WorkerKind::EmbedderCacheEvict,
                 embedder_cache_eviction_interval_sec,
-            ),
-            (
-                "workers.snapshot_interval_sec",
-                WorkerKind::Snapshot,
-                snapshot_interval_sec,
             ),
         ];
 
@@ -3770,8 +3780,8 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         }
 
         // `access_boost` is a registered maintenance worker with no cadence
-        // key — twelve workers, eleven keys. It must not appear here, or
-        // registration would claim a cadence no config declares.
+        // key. It must not appear here, or registration would claim a cadence
+        // no config declares.
         assert!(
             !resolved
                 .iter()

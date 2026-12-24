@@ -128,16 +128,24 @@ There is therefore no heartbeat worker, no node-failure detector, no rebalancer 
 
 ## 5. Snapshot Worker
 
-**On by default, hourly.** An hourly snapshot bounds the WAL replay the next restart has to do, which is why it is not opt-in.
+**On by default.** Its checkpoint bounds the WAL replay the next restart has to do, which is why it is not opt-in.
 
 ### 5.1 The cycle
 
-Every hour (`[workers] snapshot_interval_sec`, default 3 600):
+The worker polls every half of the boot replay budget (`[server] boot_replay_budget_ms`, default 5 000). A poll checkpoints only when the log bytes appended since the last checkpoint began reach the derived threshold:
 
-1. Take a snapshot through the injected `SnapshotSource`.
-2. Apply the retention policy, deleting older snapshots but never dropping below `MIN_SNAPSHOTS_KEPT = 1`.
+- threshold = replay floor × (budget − poll);
+- replay floor = the larger of the boots' measured replay throughput less `sqrt(n − 1)` standard deviations (`n` boots measured; Cantelli bounds the share of measured replay time slower than it by `1/n`), and the fastest the log has grown between two polls of this process;
+- a boot measures the log bytes recovery read over the wall time it took, and the shard keeps the time-weighted record in `replay-rate` at its root.
 
-A shard whose HNSW is empty is skipped, so an idle shard does not write redundant `CHECKPOINT` records every hour.
+The threshold's bytes replay within `budget − poll` at the floor, and the bytes appended during one poll replay within the poll, because a shard cannot append faster than it replays. A shard with no measurement and no observed growth checkpoints whenever its log has grown.
+
+When it checkpoints, it:
+
+1. Takes a snapshot through the injected `SnapshotSource`.
+2. Applies the retention policy, deleting older snapshots but never dropping below `MIN_SNAPSHOTS_KEPT = 1`.
+
+A shard whose HNSW is empty is skipped, so an idle shard does not write redundant `CHECKPOINT` records.
 
 ### 5.2 What a snapshot contains
 
@@ -147,11 +155,11 @@ Deployments that want real backups use external tooling against the data directo
 
 ### 5.3 Configuration
 
-One key, and it sets the cadence:
+One key, the boot replay budget, and the worker derives its threshold and cadence from it:
 
 ```toml
-[workers]
-snapshot_interval_sec = 3600
+[server]
+boot_replay_budget_ms = 5000
 ```
 
 There is **no `[workers.snapshot]` section** — no `enabled`, no `retention_count`, no `retention_max_age`. Writing one fails boot under `deny_unknown_fields`. The retention policy and `MIN_SNAPSHOTS_KEPT` are code defaults.
@@ -179,9 +187,9 @@ Each row's key is the one `[workers]` cadence key that governs it. There is no `
 | Edge scrub | `edge_scrub` | `edge_scrub_interval_sec` | 1 800 |
 | Counter reconciliation | `counter_reconcile` | `counter_reconciliation_interval_sec` | 3 600 |
 | Embedder cache eviction | `embedder_cache_evict` | `embedder_cache_eviction_interval_sec` | 60 |
-| Snapshot | `snapshot` | `snapshot_interval_sec` | 3 600 |
+| Snapshot | `snapshot` | — (derived from `[server] boot_replay_budget_ms`) | budget ÷ 2 |
 
-Eleven of the twelve workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
+Ten of the twelve workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
 
 All run per-shard. No server-global or cluster worker exists (§4).
 

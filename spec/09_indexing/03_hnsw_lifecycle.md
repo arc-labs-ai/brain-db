@@ -156,14 +156,14 @@ These are not two modes to choose between. The dump is always written; which pat
 | Dump loads | 3-5 s | ~150 MB per snapshot |
 | Dump missing or refused | ~30 s | — |
 
-The only knob is how often the snapshot worker runs:
+The only knob is the boot replay budget, from which the snapshot worker derives how many log bytes may accumulate before it checkpoints (§15 04_misc_workers §5):
 
 ```
-[workers]
-snapshot_interval_sec = 3600   # compiled default, and the value both shipped configs set
+[server]
+boot_replay_budget_ms = 5000   # compiled default
 ```
 
-Lengthening it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
+Raising it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
 
 ### 7. Rebuild after restoring durable state
 

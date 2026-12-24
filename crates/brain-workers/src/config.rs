@@ -199,8 +199,10 @@ impl WorkerConfig {
             WorkerKind::EdgeScrub => (true, Duration::from_secs(1800), 5_000, 5_000),
             WorkerKind::CounterReconcile => (true, Duration::from_secs(3600), 43_000, 30_000),
             WorkerKind::EmbedderCacheEvict => (true, Duration::from_secs(60), 5_000, 2_000),
-            // On by default: an hourly snapshot bounds the next restart's
-            // WAL replay. `do_snapshot_cycle` skips empty-HNSW shards to
+            // On by default: the checkpoint it takes bounds the next
+            // restart's WAL replay. `SnapshotWorker` polls at the cadence its
+            // boot replay budget derives, so this interval is never the one
+            // it runs on. `do_snapshot_cycle` skips empty-HNSW shards to
             // avoid writing redundant CHECKPOINT records.
             WorkerKind::Snapshot => (true, Duration::from_secs(3600), 1, 300_000),
             // Typed-graph workers.

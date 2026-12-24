@@ -114,6 +114,9 @@ struct WalInner {
     fault: Rc<WalFault>,
     /// Apparent size of every segment in `dir`, header bytes included.
     retained_bytes: u64,
+    /// Record bytes appended since this handle opened the log. Never
+    /// decreases: retention retires segments, not appends.
+    appended_bytes: u64,
     /// The checkpoint the shard runs when `retained_bytes` passes
     /// `config.max_total_bytes`.
     barrier: Option<Rc<dyn CheckpointBarrier>>,
@@ -241,6 +244,7 @@ impl Wal {
                 config,
                 fault,
                 retained_bytes: WAL_SEGMENT_HEADER_LEN as u64,
+                appended_bytes: 0,
                 barrier: None,
                 barrier_running: false,
             }),
@@ -296,6 +300,11 @@ impl Wal {
     #[must_use]
     pub fn retained_bytes(&self) -> u64 {
         self.inner.borrow().retained_bytes
+    }
+
+    /// Record bytes appended since this handle opened the log.
+    pub fn appended_bytes(&self) -> u64 {
+        self.inner.borrow().appended_bytes
     }
 
     /// Install the checkpoint this log forces once it outgrows
@@ -442,6 +451,7 @@ impl Wal {
                 config,
                 fault,
                 retained_bytes,
+                appended_bytes: 0,
                 barrier: None,
                 barrier_running: false,
             }),
@@ -532,6 +542,7 @@ impl Wal {
                     segment,
                     fault,
                     retained_bytes,
+                    appended_bytes,
                     ..
                 } = &mut *inner;
                 if let Some(reason) = fault.reason() {
@@ -553,6 +564,7 @@ impl Wal {
                             let handle = committer.append(record.clone())?;
                             *bytes += record_bytes;
                             *retained_bytes += record_bytes as u64;
+                            *appended_bytes += record_bytes as u64;
                             *next_lsn = lsn + 1;
                             Action::Enqueued { lsn, handle }
                         }
@@ -685,6 +697,7 @@ impl Wal {
                             next_lsn,
                             segment,
                             retained_bytes,
+                            appended_bytes,
                             ..
                         } = &mut *inner;
                         match segment {
@@ -692,6 +705,7 @@ impl Wal {
                                 let h = committer.append(record.clone())?;
                                 *bytes += record_bytes;
                                 *retained_bytes += record_bytes as u64;
+                                *appended_bytes += record_bytes as u64;
                                 *next_lsn = lsn + 1;
                                 Some(h)
                             }

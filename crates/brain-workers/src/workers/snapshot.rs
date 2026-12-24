@@ -1,10 +1,21 @@
 //! Snapshot worker.
 //!
-//! Periodic snapshot trigger with retention policy. This worker is
-//! **on by default** (hourly): a periodic snapshot bounds the WAL
-//! replay the next restart has to do. Deployments that prefer external
-//! backup tooling disable it via `[workers.snapshot].enabled = false`
-//! (or leave the source `DisabledSnapshotSource`).
+//! Checkpoint trigger with retention policy. This worker is **on by
+//! default**: it checkpoints once the log bytes appended since the last
+//! checkpoint reach the interval derived from the boot replay budget
+//! ([`brain_core::bounds::checkpoint_interval`]), so a restart replays the
+//! log for no longer than that budget. It polls at the interval's cadence
+//! and takes no checkpoint on a log that has not grown past the threshold.
+//! Deployments that prefer external backup tooling leave the source
+//! `DisabledSnapshotSource`.
+//!
+//! ## The replay throughput it assumes
+//!
+//! The boots' measured replay rate ([`ReplayRate`]), when the shard has one,
+//! and the fastest the log has grown while this process ran. Each is a lower
+//! bound on replay throughput: a measured boot replayed at least that fast,
+//! and a shard cannot append faster than it replays. The worker assumes the
+//! larger. A shard that has neither checkpoints whenever its log has grown.
 //!
 //! ## What a snapshot covers
 //!
@@ -19,10 +30,15 @@
 //! [`DisabledSnapshotSource`] is the default for deployments that
 //! prefer exactly that; `ShardSnapshotSource` is the live source.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use brain_core::bounds::{
+    checkpoint_interval, CheckpointInterval, ReplayRate, DEFAULT_BOOT_REPLAY_BUDGET,
+};
 
 use thiserror::Error;
 use tracing::trace;
@@ -132,6 +148,17 @@ pub type ListFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<SnapshotDesc>, SnapshotSourceError>> + 'a>>;
 pub type DeleteFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SnapshotSourceError>> + 'a>>;
 
+/// How far the shard's log has grown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalProgress {
+    /// Log bytes appended since this process opened the log. Never decreases.
+    pub appended_bytes: u64,
+    /// Log bytes a restart now would replay: those appended since the last
+    /// completed checkpoint began, or since boot when this process has not
+    /// checkpointed, plus what boot replayed.
+    pub since_checkpoint_bytes: u64,
+}
+
 /// Pluggable seam for the snapshot worker. Production deployments
 /// inject an impl backed by the per-shard arena + WAL + metadata
 /// (`ShardSnapshotSource`).
@@ -143,6 +170,7 @@ pub trait SnapshotSource: 'static {
     fn take_snapshot(&self) -> TakeFuture<'_>;
     fn list_snapshots(&self) -> ListFuture<'_>;
     fn delete_snapshot(&self, id: SnapshotId) -> DeleteFuture<'_>;
+    fn wal_progress(&self) -> WalProgress;
 }
 
 pub struct DisabledSnapshotSource;
@@ -157,6 +185,62 @@ impl SnapshotSource for DisabledSnapshotSource {
     fn delete_snapshot(&self, _id: SnapshotId) -> DeleteFuture<'_> {
         Box::pin(async { Err(SnapshotSourceError::Disabled) })
     }
+    fn wal_progress(&self) -> WalProgress {
+        WalProgress::default()
+    }
+}
+
+/// The boot replay budget the checkpoint interval keeps, and the replay rate
+/// the shard's earlier boots measured, if any.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplayBudget {
+    budget: Duration,
+    measured: Option<ReplayRate>,
+}
+
+impl ReplayBudget {
+    #[must_use]
+    pub fn new(budget: Duration, measured: Option<ReplayRate>) -> Self {
+        Self { budget, measured }
+    }
+
+    #[must_use]
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    #[must_use]
+    pub fn measured(&self) -> Option<ReplayRate> {
+        self.measured
+    }
+}
+
+impl Default for ReplayBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_BOOT_REPLAY_BUDGET, None)
+    }
+}
+
+/// The fastest the log has grown between two polls of this process.
+#[derive(Default)]
+struct LiveGrowth {
+    last_poll: Cell<Option<(Instant, u64)>>,
+    peak_bytes_per_sec: Cell<f64>,
+}
+
+impl LiveGrowth {
+    fn observe(&self, now: Instant, appended_bytes: u64) -> f64 {
+        if let Some((at, appended)) = self.last_poll.get() {
+            let secs = now.saturating_duration_since(at).as_secs_f64();
+            if secs > 0.0 && appended_bytes >= appended {
+                let rate = (appended_bytes - appended) as f64 / secs;
+                self.peak_bytes_per_sec
+                    .set(self.peak_bytes_per_sec.get().max(rate));
+            }
+        }
+        self.last_poll.set(Some((now, appended_bytes)));
+        self.peak_bytes_per_sec.get()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +251,8 @@ pub struct SnapshotWorker {
     config: WorkerConfig,
     retention: RetentionPolicy,
     source: Rc<dyn SnapshotSource>,
+    replay: ReplayBudget,
+    growth: LiveGrowth,
 }
 
 impl SnapshotWorker {
@@ -177,7 +263,32 @@ impl SnapshotWorker {
             config: WorkerConfig::defaults_for(WorkerKind::Snapshot),
             retention: RetentionPolicy::default(),
             source,
+            replay: ReplayBudget::default(),
+            growth: LiveGrowth::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_replay_budget(mut self, replay: ReplayBudget) -> Self {
+        self.replay = replay;
+        self
+    }
+
+    /// The interval in force for a replay throughput of `bytes_per_sec`.
+    #[must_use]
+    pub fn interval_at(&self, bytes_per_sec: f64) -> CheckpointInterval {
+        checkpoint_interval(bytes_per_sec, self.replay.budget)
+    }
+
+    /// Whether the log's growth makes a checkpoint due at `now`.
+    fn checkpoint_due(&self, progress: WalProgress, now: Instant) -> bool {
+        let live = self.growth.observe(now, progress.appended_bytes);
+        let measured = self
+            .replay
+            .measured
+            .map_or(0.0, |rate| rate.floor_bytes_per_sec());
+        self.interval_at(measured.max(live))
+            .is_due(progress.since_checkpoint_bytes)
     }
 
     #[must_use]
@@ -206,7 +317,12 @@ impl Worker for SnapshotWorker {
         WorkerKind::Snapshot
     }
     fn config(&self) -> WorkerConfig {
-        self.config.clone()
+        // The poll cadence is the checkpoint interval's, which depends only
+        // on the budget.
+        WorkerConfig {
+            interval: self.interval_at(0.0).poll(),
+            ..self.config.clone()
+        }
     }
     fn skip_first_tick(&self) -> bool {
         // Don't snapshot at shard spawn — see Worker::skip_first_tick.
@@ -233,6 +349,10 @@ async fn do_snapshot_cycle(
     // (recovery tests, downstream tooling). Admin-driven take_snapshot
     // calls bypass the worker and don't need this gate.
     if ctx.ops.executor.index.is_empty() {
+        return Ok(0);
+    }
+    let progress = worker.source.wal_progress();
+    if !worker.checkpoint_due(progress, Instant::now()) {
         return Ok(0);
     }
 

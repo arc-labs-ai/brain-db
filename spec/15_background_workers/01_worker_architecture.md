@@ -254,7 +254,6 @@ wal_retention_interval_sec = 60
 edge_scrub_interval_sec = 1800
 counter_reconciliation_interval_sec = 3600
 embedder_cache_eviction_interval_sec = 60
-snapshot_interval_sec = 3600
 
 [workers.auto_edge]
 enabled = true
