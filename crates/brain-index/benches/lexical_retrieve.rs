@@ -56,7 +56,10 @@ fn registry(root: &Path) -> Arc<LexicalIndexes> {
         // and reopened mid-run: a reopen hands the retriever fresh readers and
         // shows up as a latency step the bench itself caused.
         DEFAULT_RESIDENT_SPACES,
-        WriterPermits::new(4),
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
     ))
 }
 

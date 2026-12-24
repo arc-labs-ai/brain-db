@@ -27,6 +27,8 @@ use super::{RebuildError, RebuildReport, RebuildSnapshot};
 use brain_metadata::GenerationReadKeys;
 use std::sync::Arc;
 
+mod writer_wait;
+
 const PERSON_TYPE: &str = "fixture:Person";
 
 /// The namespace these fixtures write into. A memory id packs its namespace,
@@ -131,7 +133,10 @@ fn rebuild_memory_text(
     address: brain_index::SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    let writers = brain_index::WriterPermits::new(1);
+    let writers = brain_index::WriterPermits::new(
+        1,
+        std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+    );
     dirs.snapshot(address, metadata, |snapshot| {
         super::rebuild_memory_text(&**dirs, &writers, snapshot)
     })
@@ -142,7 +147,10 @@ fn rebuild_statements(
     address: brain_index::SpaceAddress,
     metadata: &MetadataDb,
 ) -> Result<RebuildReport, RebuildError> {
-    let writers = brain_index::WriterPermits::new(1);
+    let writers = brain_index::WriterPermits::new(
+        1,
+        std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+    );
     dirs.snapshot(address, metadata, |snapshot| {
         super::rebuild_statements(&**dirs, &writers, snapshot)
     })
@@ -367,7 +375,10 @@ fn rebuild_holds_its_permit_while_populating_the_writer() {
     let dir = TempDir::new().unwrap();
     let metadata = fresh_metadata(dir.path());
     let dirs = lexical_dirs(&dir);
-    let writers = brain_index::WriterPermits::new(1);
+    let writers = brain_index::WriterPermits::new(
+        1,
+        std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+    );
     dirs.snapshot(home(), &metadata, |source| {
         super::rebuild_with(
             &*dirs,

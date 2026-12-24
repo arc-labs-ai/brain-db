@@ -485,7 +485,10 @@ fn rebuild_scope(
     source: &RebuildSnapshot<'_>,
     scope: LexicalScope,
 ) -> Result<brain_ops::index::text_indexer::RebuildReport, RebuildError> {
-    let writers = brain_index::WriterPermits::new(1);
+    let writers = brain_index::WriterPermits::new(
+        1,
+        std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+    );
     match scope {
         LexicalScope::MemoryText => rebuild_memory_text(dirs, &writers, source),
         LexicalScope::StatementText => rebuild_statements(dirs, &writers, source),

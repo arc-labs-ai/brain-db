@@ -193,25 +193,32 @@ impl LexicalDirs for ShardLexicalDirs {
 
 /// A registry whose writer pool grants the machine bounds' `text_writers_per_shard`
 /// heaps — the same installed table `writer_heap::bytes()` reads the heap per writer
-/// from. Processes that have never installed bounds use
-/// `MachineBounds::default()`.
+/// from — to indexers committing at the default commit interval. Processes that
+/// have never installed bounds use `MachineBounds::default()`.
 #[must_use]
 pub fn lexical_indexes(dirs: Arc<ShardLexicalDirs>) -> Arc<brain_index::LexicalIndexes> {
-    lexical_indexes_sized(dirs, brain_core::bounds::active().text_writers_per_shard)
+    lexical_indexes_sized(
+        dirs,
+        brain_core::bounds::active().text_writers_per_shard,
+        CommitPolicy::default(),
+    )
 }
 
 /// The pool grants at most `writers` writer heaps at once across every space
 /// and both scopes. A shard passes its machine bounds' `text_writers_per_shard`,
-/// the count of heaps reserved by its memory budget.
+/// the count of heaps reserved by its memory budget, and the commit policy its
+/// indexers run: an indexer wakes at least once per commit interval and gives
+/// an idle writer back then, so that interval bounds a waiter's wait.
 #[must_use]
 pub fn lexical_indexes_sized(
     dirs: Arc<ShardLexicalDirs>,
     writers: usize,
+    policy: CommitPolicy,
 ) -> Arc<brain_index::LexicalIndexes> {
     Arc::new(brain_index::LexicalIndexes::new(
         dirs,
         brain_index::DEFAULT_RESIDENT_SPACES,
-        brain_index::WriterPermits::new(writers),
+        brain_index::WriterPermits::new(writers, policy.interval),
     ))
 }
 
@@ -286,6 +293,11 @@ impl Default for CommitPolicy {
     }
 }
 
+/// How long shard teardown waits for a text indexer's final commit before it
+/// stops waiting and logs. It bounds the wait rather than racing a commit of
+/// one batch.
+pub const TEARDOWN_FLUSH_WAIT: Duration = Duration::from_secs(5);
+
 impl CommitPolicy {
     /// Build from explicit values (the `[index]` config knobs
     /// `tantivy_commit_n` / `tantivy_commit_ms`, plumbed at shard
@@ -295,6 +307,19 @@ impl CommitPolicy {
         Self { n_writes, interval }
     }
 }
+
+/// How long a stopping indexer keeps retrying deferred writer checkouts: the
+/// teardown wait less one writer release bound, the longest a holder of an
+/// idle writer takes to give it back. The stopping indexer's own commit
+/// interval does not shorten it. A release bound at or past the teardown wait
+/// leaves no retry.
+#[must_use]
+pub fn shutdown_retry_window(writers: &brain_index::WriterPermits) -> Duration {
+    TEARDOWN_FLUSH_WAIT.saturating_sub(writers.release_bound())
+}
+
+#[cfg(test)]
+mod teardown_window_tests;
 
 #[cfg(test)]
 mod tests {

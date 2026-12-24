@@ -618,7 +618,14 @@ fn the_two_scopes_of_one_space_keep_separate_commit_generations() {
 #[test]
 fn opening_a_space_takes_no_writer_permit() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        8,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     indexes.get(space(1)).expect("open one");
     indexes.get(space(2)).expect("open two");
     indexes.get(space(3)).expect("open three");
@@ -630,7 +637,14 @@ fn opening_a_space_takes_no_writer_permit() {
 #[test]
 fn a_space_is_resident_only_once_something_has_opened_it() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        8,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     assert_eq!(indexes.resident(), 0);
     assert!(!indexes.is_resident(space(7)));
     indexes.get(space(7)).expect("open");
@@ -645,7 +659,14 @@ fn a_space_is_resident_only_once_something_has_opened_it() {
 #[test]
 fn the_resident_set_never_exceeds_its_cap() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 2, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        2,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     for raw in 1..=6 {
         indexes.get(space(raw)).expect("open");
         assert!(indexes.resident() <= 2);
@@ -660,7 +681,14 @@ fn the_resident_set_never_exceeds_its_cap() {
 #[test]
 fn the_cap_closes_the_least_recently_used_space() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 2, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        2,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     indexes.get(space(1)).expect("open one");
     indexes.get(space(2)).expect("open two");
     indexes.get(space(1)).expect("touch one");
@@ -674,7 +702,10 @@ fn the_cap_closes_the_least_recently_used_space() {
 /// permit returns to the pool when it is dropped.
 #[test]
 fn the_writer_pool_refuses_rather_than_allocating_past_its_total() {
-    let permits = WriterPermits::new(2);
+    let permits = WriterPermits::new(
+        2,
+        std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+    );
     let first = permits.try_acquire().expect("first permit");
     let second = permits.try_acquire().expect("second permit");
     assert_eq!(permits.available(), 0);
@@ -693,7 +724,14 @@ fn the_writer_pool_refuses_rather_than_allocating_past_its_total() {
 #[test]
 fn each_space_gets_its_own_open_indexes() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        8,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     let one = indexes.get(space(1)).expect("open one");
     let two = indexes.get(space(2)).expect("open two");
     assert!(!Arc::ptr_eq(&one, &two));
@@ -714,7 +752,14 @@ fn each_space_gets_its_own_open_indexes() {
 #[test]
 fn replacing_one_space_leaves_another_spaces_entry_alone() {
     let dir = TempDir::new().expect("tempdir");
-    let indexes = LexicalIndexes::new(Arc::new(TestDirs::at(dir.path())), 8, WriterPermits::new(4));
+    let indexes = LexicalIndexes::new(
+        Arc::new(TestDirs::at(dir.path())),
+        8,
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
+    );
     let one = indexes.get(space(1)).expect("open one");
     let two = indexes.get(space(2)).expect("open two");
     indexes.open_with_status(space(1)).expect("republish one");
@@ -944,7 +989,10 @@ impl WithdrawDuringOpen {
         let indexes = Arc::new(LexicalIndexes::new(
             Arc::clone(&dirs) as Arc<dyn LexicalDirs>,
             8,
-            WriterPermits::new(4),
+            WriterPermits::new(
+                4,
+                std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+            ),
         ));
         dirs.registry
             .set(Arc::downgrade(&indexes))
@@ -1064,7 +1112,10 @@ fn concurrent_cold_opens_survive_unrelated_withdrawals() {
     let indexes = Arc::new(LexicalIndexes::new(
         Arc::new(TestDirs::at(dir.path())),
         64,
-        WriterPermits::new(4),
+        WriterPermits::new(
+            4,
+            std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+        ),
     ));
     let dirs = TestDirs::at(dir.path());
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -1225,27 +1225,48 @@ pub fn create_fresh(
     })
 }
 
-/// A shared, non-blocking checkout pool for lexical writers. A tantivy
-/// writer's heap has a hard floor
-/// ([`brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES`]), so writers are
-/// borrowed: the whole lexical writer heap is `total()` floors regardless of
-/// space count, idle spaces hold no writer, and a single-space deployment pays
-/// one or two floors rather than `total()`.
+/// A shared checkout pool for lexical writers. A tantivy writer's heap has a
+/// hard floor ([`brain_core::bounds::MIN_TEXT_WRITER_HEAP_BYTES`]), so writers
+/// are borrowed: the whole lexical writer heap is `total()` floors regardless
+/// of space count, idle spaces hold no writer, and a single-space deployment
+/// pays one or two floors rather than `total()`.
+///
+/// A holder of an idle writer gives it back at its next wake when a waiter has
+/// asked, and every holder wakes at least once per `release_bound()`, so a
+/// waiter that has seen no permit for that long faces writers that are all
+/// busy rather than idle.
 #[derive(Clone, Debug)]
 pub struct WriterPermits {
     total: usize,
-    available: Arc<AtomicUsize>,
+    pool: Arc<PermitPool>,
     release_requested: Arc<AtomicBool>,
+    release_bound: std::time::Duration,
+}
+
+/// The free permit count, and the signal a returned permit raises for a
+/// waiter.
+#[derive(Debug)]
+struct PermitPool {
+    available: AtomicUsize,
+    returned: std::sync::Mutex<()>,
+    wake: std::sync::Condvar,
 }
 
 impl WriterPermits {
+    /// A pool of `total` permits whose holders wake at least once per
+    /// `release_bound`.
     #[must_use]
-    pub fn new(total: usize) -> Self {
+    pub fn new(total: usize, release_bound: std::time::Duration) -> Self {
         let total = total.max(1);
         Self {
             total,
-            available: Arc::new(AtomicUsize::new(total)),
+            pool: Arc::new(PermitPool {
+                available: AtomicUsize::new(total),
+                returned: std::sync::Mutex::new(()),
+                wake: std::sync::Condvar::new(),
+            }),
             release_requested: Arc::new(AtomicBool::new(false)),
+            release_bound,
         }
     }
 
@@ -1274,17 +1295,23 @@ impl WriterPermits {
 
     #[must_use]
     pub fn available(&self) -> usize {
-        self.available.load(Ordering::Acquire)
+        self.pool.available.load(Ordering::Acquire)
+    }
+
+    /// The longest a holder of an idle writer takes to see a release request.
+    #[must_use]
+    pub fn release_bound(&self) -> std::time::Duration {
+        self.release_bound
     }
 
     #[must_use]
     pub fn try_acquire(&self) -> Option<WriterPermit> {
-        let mut current = self.available.load(Ordering::Acquire);
+        let mut current = self.pool.available.load(Ordering::Acquire);
         loop {
             if current == 0 {
                 return None;
             }
-            match self.available.compare_exchange_weak(
+            match self.pool.available.compare_exchange_weak(
                 current,
                 current - 1,
                 Ordering::AcqRel,
@@ -1292,20 +1319,50 @@ impl WriterPermits {
             ) {
                 Ok(_) => {
                     return Some(WriterPermit {
-                        available: Arc::clone(&self.available),
+                        pool: Arc::clone(&self.pool),
                     })
                 }
                 Err(next) => current = next,
             }
         }
     }
+
+    /// A permit, asking holders to give an idle writer back and blocking the
+    /// calling thread until one is returned. `None` once `release_bound()`
+    /// passes with none free: every writer is then busy, not idle. Never call
+    /// this on an async executor thread.
+    #[must_use]
+    pub fn acquire_blocking(&self) -> Option<WriterPermit> {
+        let deadline = std::time::Instant::now() + self.release_bound;
+        let mut returned = self
+            .pool
+            .returned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(permit) = self.try_acquire() {
+                return Some(permit);
+            }
+            self.request_release();
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            returned = self
+                .pool
+                .wake
+                .wait_timeout(returned, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 /// A borrowed lexical writer slot. Callers defer a batch when no slot is
-/// available; acquiring never blocks and never creates capacity.
+/// available; acquiring never creates capacity.
 #[must_use]
 pub struct WriterPermit {
-    available: Arc<AtomicUsize>,
+    pool: Arc<PermitPool>,
 }
 
 impl std::fmt::Debug for WriterPermit {
@@ -1316,7 +1373,13 @@ impl std::fmt::Debug for WriterPermit {
 
 impl Drop for WriterPermit {
     fn drop(&mut self) {
-        self.available.fetch_add(1, Ordering::Release);
+        self.pool.available.fetch_add(1, Ordering::Release);
+        let _returned = self
+            .pool
+            .returned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.pool.wake.notify_all();
     }
 }
 

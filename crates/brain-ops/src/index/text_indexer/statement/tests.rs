@@ -89,7 +89,11 @@ fn fresh_shard_with_spaces(
         matches!(startup.statements_status, IndexStatus::NeedsRebuild { .. }),
         "an empty lexical directory means the space's rows have not been indexed, which a rebuild is what settles",
     );
-    let indexes = crate::index::text_indexer::lexical_indexes_sized(dirs.clone(), writer_permits);
+    let indexes = crate::index::text_indexer::lexical_indexes_sized(
+        dirs.clone(),
+        writer_permits,
+        crate::index::text_indexer::CommitPolicy::default(),
+    );
     let handle = indexes
         .get(home())
         .expect("get lexical space")
@@ -807,7 +811,10 @@ fn a_batch_whose_checkout_is_withdrawn_is_requeued_and_indexed() {
         let indexes = std::sync::Arc::new(brain_index::LexicalIndexes::new(
             withdrawing.clone(),
             brain_index::DEFAULT_RESIDENT_SPACES,
-            brain_index::WriterPermits::new(4),
+            brain_index::WriterPermits::new(
+                4,
+                std::time::Duration::from_millis(brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS),
+            ),
         ));
         withdrawing
             .registry

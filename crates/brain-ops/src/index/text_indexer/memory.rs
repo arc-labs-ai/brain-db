@@ -608,12 +608,6 @@ const CHECKOUT_RETRY_BASE_MS: u64 = 25;
 #[cfg(target_os = "linux")]
 const CHECKOUT_RETRY_CAP_MS: u64 = 1_000;
 
-/// The final flush gives up waiting for writers before shard teardown stops
-/// waiting for the indexer, so it can report how many publications stayed
-/// uncommitted. See brain-server/src/shard/mod.rs:7377.
-#[cfg(target_os = "linux")]
-const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(4);
-
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 enum PendingCheckout {
@@ -1007,7 +1001,8 @@ async fn run_loop(
             NextOp::Disconnected | NextOp::Shutdown => {
                 let retry_budget =
                     Duration::from_millis(u64::from(CHECKOUT_RETRIES) * CHECKOUT_RETRY_CAP_MS);
-                let retry_until = Instant::now() + retry_budget.min(SHUTDOWN_FLUSH_BUDGET);
+                let retry_until = Instant::now()
+                    + retry_budget.min(super::shutdown_retry_window(writers.indexes().writers()));
                 if let Some(flight) = repair_flight.take() {
                     let ack = flight.ack.try_recv().unwrap_or(MemoryRepairAck::Retry);
                     settle_repair(&mut pending, &mut pending_total, flight, ack);

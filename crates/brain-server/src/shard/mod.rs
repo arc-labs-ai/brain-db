@@ -1247,6 +1247,17 @@ impl Default for IndexSpawnConfig {
     }
 }
 
+impl IndexSpawnConfig {
+    /// The commit cadence the text indexers run, at least one write and one
+    /// millisecond.
+    pub fn commit_policy(self) -> brain_ops::index::text_indexer::CommitPolicy {
+        brain_ops::index::text_indexer::CommitPolicy::new(
+            self.tantivy_commit_n.max(1),
+            std::time::Duration::from_millis(self.tantivy_commit_ms.max(1)),
+        )
+    }
+}
+
 /// Process-wide dependencies shared by all shards.
 pub struct ShardDeps {
     dispatcher: Arc<dyn Dispatcher>,
@@ -5470,8 +5481,13 @@ fn configure_shard_metadata(
 fn shard_lexical_indexes(
     dirs: Arc<brain_ops::index::text_indexer::ShardLexicalDirs>,
     bounds: &brain_core::bounds::MachineBounds,
+    policy: brain_ops::index::text_indexer::CommitPolicy,
 ) -> Arc<brain_index::LexicalIndexes> {
-    brain_ops::index::text_indexer::lexical_indexes_sized(dirs, bounds.text_writers_per_shard)
+    brain_ops::index::text_indexer::lexical_indexes_sized(
+        dirs,
+        bounds.text_writers_per_shard,
+        policy,
+    )
 }
 
 fn spawn_shard_with_bounds(
@@ -5770,7 +5786,8 @@ fn spawn_shard_with_bounds(
         brain_core::bounds::SlotStoreBounds::for_machine(bounds),
     ));
     let lexical_dirs = lexical_keys.dirs();
-    let lexical_indexes = shard_lexical_indexes(lexical_dirs.clone(), bounds);
+    let lexical_indexes =
+        shard_lexical_indexes(lexical_dirs.clone(), bounds, cfg.index.commit_policy());
     // Every on-disk namespace must finish recovery before it can serve.
     // Catalog entries without directories have no rows to recover.
     let tenant_stores = rebuild::NamespaceSweep::complete(&stores, &dir).map_err(|reason| {
@@ -6260,10 +6277,7 @@ fn spawn_shard_with_bounds(
             > = None;
             let (memory_repair_tx, memory_repair_rx) = flume::bounded(1);
             let lexical_updates = {
-                let policy = brain_ops::index::text_indexer::CommitPolicy::new(
-                    index_spawn_cfg.tantivy_commit_n.max(1),
-                    std::time::Duration::from_millis(index_spawn_cfg.tantivy_commit_ms.max(1)),
-                );
+                let policy = index_spawn_cfg.commit_policy();
 
                 let memory_dispatcher = {
                     let (dispatcher, receiver) =
@@ -7371,9 +7385,9 @@ fn spawn_shard_with_bounds(
 // ---------------------------------------------------------------------------
 
 /// How long shard teardown waits for a lexical indexer's final commit
-/// before giving up and logging. Generous relative to a tantivy commit
-/// of a single batch; the point is to bound the wait, not to race it.
-const LEXICAL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// before giving up and logging.
+const LEXICAL_FLUSH_TIMEOUT: std::time::Duration =
+    brain_ops::index::text_indexer::TEARDOWN_FLUSH_WAIT;
 
 /// The WAL configuration a shard is spawned with: the operator's segment
 /// size. A shard spawned without this ran the library default whatever the
@@ -12418,9 +12432,13 @@ mod tests {
                 ..*brain_core::bounds::active()
             };
             assert_eq!(
-                shard_lexical_indexes(dirs.clone(), &bounds)
-                    .writers()
-                    .total(),
+                shard_lexical_indexes(
+                    dirs.clone(),
+                    &bounds,
+                    brain_ops::index::text_indexer::CommitPolicy::default()
+                )
+                .writers()
+                .total(),
                 count
             );
         }

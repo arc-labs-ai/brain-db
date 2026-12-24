@@ -24,9 +24,6 @@ use super::memory::{IndexerError, MemoryDocument, MemoryDocumentFields, ReindexE
 use super::statement::{self, StatementFields, StatementPublicationError};
 
 const COMMIT_CHUNK: usize = 1024;
-// A rebuild gives idle lexical writers up to three seconds to return a shard slot.
-const WRITER_WAIT_LIMIT: Duration = Duration::from_secs(3);
-const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The owning shard repairs this exact generation and acknowledges its committed memory frontier.
 #[cfg(target_os = "linux")]
@@ -312,19 +309,16 @@ pub fn rebuild_statements(
     )
 }
 
+/// A writer permit for a rebuild. Holders of idle writers give one back
+/// within the pool's release bound; past it every writer is busy and the
+/// rebuild is refused with how long it waited.
 fn acquire_writer_permit(writers: &WriterPermits) -> Result<WriterPermit, RebuildError> {
     let started = Instant::now();
-    loop {
-        let elapsed = started.elapsed();
-        if elapsed >= WRITER_WAIT_LIMIT {
-            return Err(RebuildError::WriterUnavailable { waited: elapsed });
-        }
-        if let Some(permit) = writers.try_acquire() {
-            return Ok(permit);
-        }
-        writers.request_release();
-        std::thread::sleep(WRITER_RETRY_INTERVAL.min(WRITER_WAIT_LIMIT - elapsed));
-    }
+    writers
+        .acquire_blocking()
+        .ok_or_else(|| RebuildError::WriterUnavailable {
+            waited: started.elapsed(),
+        })
 }
 
 fn rebuild_with(

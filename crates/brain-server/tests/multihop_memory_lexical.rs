@@ -411,7 +411,16 @@ impl OfflineGeneration {
             ring,
             custody,
             records,
-            indexes: Arc::new(LexicalIndexes::new(dirs, 1, WriterPermits::new(1))),
+            indexes: Arc::new(LexicalIndexes::new(
+                dirs,
+                1,
+                WriterPermits::new(
+                    1,
+                    std::time::Duration::from_millis(
+                        brain_core::worker_defaults::TEXT_INDEX_COMMIT_MS,
+                    ),
+                ),
+            )),
         }
     }
 
