@@ -1,18 +1,52 @@
-# 09.08 ANN Index Failure Modes
+# 09.08 Vector Index Failure Modes
 
-What can go wrong with the HNSW index and how Brain responds.
+What can go wrong with the vector indexes and how Brain responds. The first part covers an exact space's tiers ([`00_purpose.md §2`](00_purpose.md)); the rest covers the shard-level memory HNSW over the namespace store.
 
-## 1. Insert OOM
+## The tiers of an exact space
 
-**Failure mode.** The HNSW insert tries to allocate (for new edges, ID maps, etc.) and fails.
+No failure of an index fails a recall or a write. Every index is derived from the space's vector frames and `MEMORIES_TABLE`, and every candidate is re-read and re-scored from the query's snapshot, so an index fault can lose candidates but never return a wrong row ([`00_purpose.md §1`](00_purpose.md)).
 
-**Detection.** Allocation returns null / error.
+### X1. The budget refuses the RAM ANN
 
-**Response.** The encode **fails**. The insert runs after the WAL append and before the redb write transaction opens, so a failed insert abandons the encode before any metadata commits: the client gets an error and no `memories` row exists.
+**Failure mode.** The shard's `AnnBudget` cannot hold the generation's graph.
 
-There is no degraded-success state and no retry worker. A WAL record for the attempt is durable, and replay is what resolves it.
+**Response.** A refused reservation first evicts finished indexes of the shard last probed before the refused index began, least recently probed first. When nothing colder remains, the index moves to `OverBudget` and drops its graph and every byte it reserved; a later want rebuilds it once other indexes hold fewer bytes (`crates/brain-planner/src/executor/resident_space_vectors/memory_ann.rs:12-21`, `:105-129`). Meanwhile the planner runs `exact`, or `exact-bounded` when the scan does not fit its share, and the frame carries `SemanticPartial` for a bounded read ([`00_purpose.md §4`](00_purpose.md)).
 
-**Operator action.** Address memory pressure: add RAM, reduce shard count per node, restart.
+**Detection.** One INFO line per build, `memory ann index built`, with `outcome=over_budget`, `nodes`, `index_bytes` and `build_ms` (`crates/brain-server/src/shard/space_operations/memory_ann_build.rs:63-89`). The recall trace's `index_wanted` and `strategy` show which path ran.
+
+**Operator action.** None required. Give the shard more index memory (the machine's graph-cache share) if large spaces should probe instead of scan.
+
+### X2. A build step cannot read a row or frame
+
+**Response.** The index is dropped and the build ends `Failed`; a later recall asks for a new one. Recalls run exact meanwhile.
+
+**Detection.** WARN `memory ann index build failed` with the error (`memory_ann_build.rs:80-86`).
+
+**Operator action.** Investigate the space's storage; the same fault surfaces on the exact path.
+
+### X3. The generation changes during a build
+
+**Response.** A build whose generation left residency, was replaced, or whose index was invalidated (a restore or a subject erasure) ends `Withdrawn` and changes nothing (`memory_ann_build.rs:22-35`, `:74-79`).
+
+### X4. Restart
+
+**Response.** The RAM ANN is never persisted, so every generation starts `Absent` after a restart (`memory_ann.rs:19-21`). Recalls are exact, or `exact-bounded` with `SemanticPartial`, until a plan asks for the index and its background build finishes. Nothing blocks the shard on it.
+
+### X5. A heavily tombstoned RAM ANN
+
+**Response.** There is no rebuild worker for the RAM ANN. The planned beam widens by the index's tombstoned share; a beam wider than `ef_search_max` is never planned, and the scan runs instead ([`02_hnsw_operations.md` R3–R4](02_hnsw_operations.md)). An invalidation or eviction drops the graph, and the next want rebuilds it from the live rows.
+
+## The shard-level memory HNSW
+
+## 1. Pending overlay full
+
+**Failure mode.** A write's index mutations do not fit the bounded pending overlay ([`04_concurrency.md §4`](04_concurrency.md)).
+
+**Response.** The write reserves its overlay slots **before** its WAL append, so a refusal leaves nothing durable: `PendingIndexFull` is retryable once a publication or a dropped reservation frees slots, and a batch larger than the whole capacity is refused as an invalid request (`crates/brain-ops/src/writer/submit.rs:653-675`). A refusal also signals the maintenance worker to publish (`crates/brain-index/src/shared.rs:468-470`).
+
+Once reserved, the overlay commit after the redb commit cannot be refused (`submit.rs:928-932`).
+
+**Operator action.** None for transient refusals. Sustained refusals mean publication cannot keep up; see §11.
 
 ## 2. Search returns empty when results expected
 
@@ -30,7 +64,7 @@ There is no degraded-success state and no retry worker. A WAL record for the att
 
 **Response.** None automatic. The diagnostic is `TRACE`, which executes the query and renders per-retriever latency, status and result count plus the filter chain's survivor counts, alongside the effective fusion `k`. `EXPLAIN` renders the plan without executing it.
 
-There are no per-search candidate-count metrics. The only HNSW series on `GET /metrics` are `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` and `brain_hnsw_tombstone_ratio`.
+There are no per-search candidate-count metrics and no HNSW series on `GET /metrics`. `GET /v1/diagnostics/debug-snapshot` reports each shard's HNSW `node_count` and `tombstone_count` (`crates/brain-server/src/admin/handlers/diagnostics/debug_snapshot.rs:67-72`).
 
 ## 3. HNSW corruption
 
@@ -56,7 +90,7 @@ There are no per-search candidate-count metrics. The only HNSW series on `GET /m
 
 **Failure mode.** Tombstone ratio rises; search spends its over-fetch on tombstoned candidates and escalates its beam to compensate.
 
-**Detection.** `brain_hnsw_tombstone_ratio{shard}` on `GET /metrics`, and the maintenance worker's own 300 s sample.
+**Detection.** The debug snapshot's `node_count` and `tombstone_count` (§2), and the maintenance worker's own sample every `workers.hnsw_maintenance_interval_sec` (300 s by default, `crates/brain-workers/src/config.rs:195`).
 
 **Response.** Above 0.30 the worker rebuilds, and the rebuild drops every tombstoned node. Between 0.15 and 0.30 it records the intent and **rebuilds nothing** — the forgotten memories keep their full index footprint indefinitely in that band.
 
@@ -66,7 +100,7 @@ There are no per-search candidate-count metrics. The only HNSW series on `GET /m
 
 **Failure mode.** A read sees a stale entry point because an insert was updating it.
 
-**Detection.** This cannot occur. An insert on the write path appends to the pending buffer and never touches a published graph, so no insert changes an entry point that a reader can observe. The entry point changes only when a flush builds a new graph and publishes it whole through `ArcSwap`, and a published `MainEpoch` is immutable.
+**Detection.** This cannot occur. A write commits to the pending overlay and never touches a published graph, so no write changes an entry point that a reader can observe. The entry point changes only when a publication builds a new graph and swaps the whole read view through `ArcSwap` ([`04_concurrency.md §4`](04_concurrency.md)).
 
 **Response.** None needed; this is correctness-preserving.
 
@@ -104,7 +138,7 @@ What makes the id itself safe is retirement: reclamation records a version above
 - Tombstone accumulation, which makes the search escalate its over-fetch and beam.
 - A large `ef` from the planner, since the beam is derived from `k`.
 - Concurrent heavy operations on the same shard executor.
-- The pending buffer being large, since a search brute-forces it alongside the graph.
+- A full pending overlay, since a search brute-forces it alongside the graph; its size is bounded by the overlay capacity.
 
 **Detection.** `TRACE` reports per-retriever latency for the query it ran.
 
@@ -126,7 +160,7 @@ What makes the id itself safe is retirement: reclamation records a version above
 
 **Failure mode.** The workload generates tombstones faster than rebuilds remove them.
 
-**Detection.** `brain_hnsw_tombstone_ratio` stays high across the worker's 300 s ticks. There is no `last_rebuild_at` series to pair it with — that metric family is deferred.
+**Detection.** The debug snapshot's tombstone count stays high across the worker's cycles, or writes keep returning `PendingIndexFull` (§1). There is no `last_rebuild_at` series.
 
 **Response.** None automatic, and nothing rate-limits a rebuild either: the worker's only cadence is its interval.
 
@@ -136,7 +170,7 @@ What makes the id itself safe is retirement: reclamation records a version above
 
 **Failure mode.** A search runs during a rebuild. Which HNSW does it use?
 
-**Detection.** Implementation handles this via arc-swap: the search uses whichever HNSW was published when it loaded its reference. Rebuilds publish atomically; searches don't see partial state.
+**Detection.** Implementation handles this via arc-swap: the search uses the read view it loaded. Rebuilds run on the blocking pool and publish atomically; searches don't see partial state. A publication whose captured view was overtaken by another epoch or a subject erasure is discarded rather than installed (`crates/brain-index/src/shared.rs:553-565`).
 
 **Response.** None needed.
 

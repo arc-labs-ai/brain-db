@@ -1,6 +1,31 @@
 # 09.05 Filtering
 
-How Brain restricts ANN search to a subset of memories, and what the closed set of filters is.
+How Brain restricts vector search to a subset of memories. The first part covers an exact space's tiers ([`00_purpose.md §2`](00_purpose.md)); the rest covers the shard-level retriever over the namespace store, which no exact-space read reaches.
+
+## The tiers of an exact space
+
+### F1. The space is the scope
+
+An exact-space recall reads one authorized space generation (`QueryScope`, `crates/brain-planner/src/query/scope.rs:6-20`). There is no namespace or space filter inside the lane: the generation's vector frames, its RAM ANN and its disk IVF hold only that space's rows, so another space's row cannot be a candidate.
+
+### F2. A filtered read never probes an index
+
+The RAM ANN holds the generation's current rows only. The recall binds its row predicate as `Filtered` when it names any of `kinds`, `speaker`, `entity`, a `state` other than current, a `salience_floor` above zero, `age_bound_unix_nanos`, `as_of_record_time_unix_nanos` or `session_filter` (`crates/brain-ops/src/handlers/recall.rs:563-568`, `:619-634`). A `Filtered` read plans with `with_filtered_rows` (`crates/brain-planner/src/query/lower.rs:509-516`), and such a read never probes the index and never asks for one (`crates/brain-planner/src/query/vector_access.rs:131-137`, `:316-330`): a probe's beam cannot stand for the rows a predicate admits. It runs `exact`, or `exact-bounded` when the scan does not fit its deadline share ([`00_purpose.md §3`](00_purpose.md)).
+
+An unfiltered read may run `ann`; there is no over-fetch multiplier and no escalation loop. The planned beam is widened by the index's tombstoned share instead ([`02_hnsw_operations.md` R3](02_hnsw_operations.md)).
+
+### F3. Every candidate passes the predicate on its row
+
+Whatever the path, each candidate is re-read from the query's `MEMORIES_TABLE` snapshot and admitted only when its row passes (`recall.rs:1362-1373`):
+
+1. `as_of_record_time_unix_nanos` set and the row was ingested after it → refuse.
+2. `session_filter` set and omits the row's session → refuse.
+3. The row's lifecycle does not match `state` (current: active and not superseded; superseded: active and superseded; forgotten: within its restore deadline), or the row is hard-forgotten → refuse.
+4. `kinds` non-empty and omits the row's kind → refuse.
+
+`speaker` and `entity` bind the recall's eligibility set, and `salience_floor` is applied by the executor (`recall.rs:1300-1304`). A row the predicate refuses is never scored, so a filtered read's candidates are exact over the rows it admits.
+
+## The shard-level retriever
 
 ## 1. The filter set is closed
 
@@ -87,7 +112,13 @@ loop {
 
 Every memory belongs to a space, and many spaces coexist on a shard. `space_ids` is a soft filter: empty admits the whole shard, which is why the namespace wall above it is the one that cannot be omitted.
 
-A query naming exactly **one** space takes a different lane entirely when that space is small: an exact-cosine scan of only that space's vectors, gated at `SPACE_BRUTEFORCE_MAX = 20_000` memories ([`02_hnsw_operations.md`](02_hnsw_operations.md) §24). A sparse tenant on a crowded shard is the case a filtered graph walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
+A query naming exactly **one** space takes a different lane (`SpaceLane::choose`, `crates/brain-ops/src/index/semantic_retriever.rs:159-175`):
+
+- at most `SPACE_BRUTEFORCE_MAX = 20_000` rows (live plus unreclaimed tombstones, `semantic_retriever.rs:148-157`): an exact-cosine scan of only that space's vectors ([`02_hnsw_operations.md`](02_hnsw_operations.md) §24);
+- above it, the space's own HNSW graph when one is ready;
+- otherwise, the filtered shard-wide walk.
+
+A sparse tenant on a crowded shard is the case a filtered shard-wide walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
 
 ## 7. Composition is AND, and there is no OR
 
