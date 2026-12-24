@@ -437,7 +437,7 @@ async fn query_explain_returns_plan_text_without_execution() {
         "Filter predicate=filtered",
         "Access strategy=GenerationPostings",
         "If embedding is available choice=estimated/deferred",
-        "Access strategy=ExactVectorScan",
+        "Access strategy=Vector path=exact rows=",
         "Fuse rrf_k=",
     ] {
         assert!(plan.contains(expected), "missing {expected:?} in {plan}");
@@ -1344,7 +1344,7 @@ async fn query_no_signal_returns_error() {
         panic!("expected filter-only plan, got {body:?}");
     };
     assert!(response.plan_text.contains("estimate=exact(0)"));
-    assert!(!response.plan_text.contains("ExactVectorScan"));
+    assert!(!response.plan_text.contains("strategy=Vector"));
 
     drop(client);
     server.stop().await;

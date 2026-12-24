@@ -33,8 +33,6 @@ mod linux {
 
     const DEFAULT_ROWS: [u64; 3] = [1_000, 10_000, 100_000];
     const DEFAULT_SAMPLES: usize = 30;
-    /// A vectored RECALL above this many rows is refused.
-    const SCAN_ROWS: u64 = 4_096;
     /// Cold samples each follow a committed write, so there are fewer of them.
     const COLD_SAMPLES: usize = 5;
     const MAX_RESULTS: u32 = 10;
@@ -313,35 +311,6 @@ mod linux {
         }
     }
 
-    /// A vectored RECALL on a space above the scan ceiling must be refused with
-    /// `OpError::RecallQuota`; prints one `result=refused` line.
-    fn run_refused(space: &SeededSpace) {
-        let (_root, fixture) = context(true);
-        let caller = caller(space);
-        let reader = space.read();
-        let outcome = recall_once(
-            &fixture,
-            &caller,
-            space,
-            &reader,
-            request(Mode::Hybrid, false),
-        );
-        match outcome {
-            Err(brain_ops::OpError::RecallQuota(cause)) => println!(
-                "rows={} arm=hybrid-refused result=refused error=RecallQuota cause=\"{cause}\"",
-                space.rows()
-            ),
-            Err(other) => panic!(
-                "hybrid at {} rows failed with {other}, expected RecallQuota",
-                space.rows()
-            ),
-            Ok(_) => panic!(
-                "hybrid at {} rows was answered, expected RecallQuota",
-                space.rows()
-            ),
-        }
-    }
-
     fn report_reverse_sources(space: &SeededSpace, frame: &RecallResponseFrame) {
         let trace = frame
             .trace
@@ -388,17 +357,12 @@ mod linux {
             let lexical = SeededSpace::build(rows, false);
             run_arm(Mode::LexicalWarm, &lexical, args.samples);
             run_arm(Mode::LexicalCold, &lexical, args.samples.min(COLD_SAMPLES));
-            if rows > SCAN_ROWS {
-                run_refused(&lexical);
-            }
             drop(lexical);
-            if rows <= SCAN_ROWS {
-                let hybrid = SeededSpace::build(rows, true);
-                run_arm(Mode::Hybrid, &hybrid, args.samples);
-                drop(hybrid);
-                let structured = SeededSpace::build_structured(rows);
-                run_arm(Mode::Structured, &structured, args.samples);
-            }
+            let hybrid = SeededSpace::build(rows, true);
+            run_arm(Mode::Hybrid, &hybrid, args.samples);
+            drop(hybrid);
+            let structured = SeededSpace::build_structured(rows);
+            run_arm(Mode::Structured, &structured, args.samples);
         }
     }
 }

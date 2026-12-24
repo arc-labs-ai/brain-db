@@ -1997,7 +1997,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     "Limit limit=1",
                     "Access strategy=GenerationPostings",
                     "If embedding is available",
-                    "Access strategy=ExactVectorScan",
+                    "Access strategy=Vector path=exact rows=",
                 ] {
                     assert!(explain.contains(expected), "{explain}");
                 }

@@ -19,7 +19,7 @@ use brain_core::{MemoryId, NamespaceId};
 use brain_embed::EmbedError;
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
-use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
+use brain_planner::query::ExactRecallLoweringError;
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_protocol::error::MemoryLifecycleReason;
 use brain_storage::SpaceIdentity;
@@ -868,22 +868,6 @@ mod tests {
             OpError::RecallLowering(ExactRecallLoweringError::MissingCue)
         ));
         assert_eq!(fault.error_code(), ErrorCode::InternalError);
-
-        let oversized = OpError::from(ExactRecallLoweringError::InvalidShape {
-            operator: "AnnTopK",
-            cause: UnsupportedShape::ScanRowsExceeded {
-                rows: 4097,
-                cap: 4096,
-            },
-        });
-        assert!(matches!(
-            &oversized,
-            OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
-                resource: "row",
-                limit: 4096,
-            })
-        ));
-        assert_eq!(oversized.error_code(), ErrorCode::QuotaExceeded);
     }
 
     #[test]
@@ -1452,20 +1436,12 @@ mod permanent_fault_tests {
 }
 
 /// A plan over the cost budget is the caller's to narrow, so it reaches the wire as
-/// an invalid request naming the estimate and the budget. A vector scan over a space
-/// larger than one exact scan reads is the same row-budget refusal execution gives.
-/// Every other lowering failure is an internal fault.
+/// an invalid request naming the estimate and the budget. Every other lowering
+/// failure is an internal fault.
 impl From<ExactRecallLoweringError> for OpError {
     fn from(error: ExactRecallLoweringError) -> Self {
         match error {
             ExactRecallLoweringError::Cost(plan) => OpError::PlanError(plan),
-            ExactRecallLoweringError::InvalidShape {
-                cause: UnsupportedShape::ScanRowsExceeded { cap, .. },
-                ..
-            } => OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
-                resource: "row",
-                limit: cap,
-            }),
             other => OpError::RecallLowering(other),
         }
     }

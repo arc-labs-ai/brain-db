@@ -60,10 +60,12 @@ impl TryFrom<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpace
                 label => return Err(SpaceReadLabelError::Strategy(label)),
             },
             frames_opened: scanned.then_some(read.frames_opened),
+            rows_visited: None,
             rows_scored: scanned.then_some(read.rows_scored),
             rows_dropped_dead: scanned.then_some(read.rows_dropped_dead),
             hits: read.hits,
             latency_micros: read.micros,
+            planned: None,
         })
     }
 }

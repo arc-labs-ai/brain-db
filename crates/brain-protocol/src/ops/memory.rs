@@ -2348,9 +2348,34 @@ pub enum RecallDegradedWire {
     SemanticUnavailable = 0,
     /// The graph walk of a chain of relations stopped at the deadline before
     /// its last relation: the frame's paths include partial ones marked
-    /// `deadline`. A recall also read without the semantic lane reports
-    /// `SemanticUnavailable`.
+    /// `deadline`. A recall that also lost semantic information reports that
+    /// marker instead.
     GraphWalk = 1,
+    /// The semantic lane stopped at the end of its share of the deadline after
+    /// scoring part of the space: a memory it did not reach can be missing from
+    /// the answer. Every returned memory's rank and score are exact. Reported
+    /// over `SemanticApproximate` and `GraphWalk`.
+    SemanticPartial = 2,
+    /// The semantic lane's candidates came from the space's approximate index:
+    /// a memory the index did not offer can be missing from the answer. Every
+    /// returned memory was re-read and re-scored exactly. Reported over
+    /// `GraphWalk`.
+    SemanticApproximate = 3,
+}
+
+impl RecallDegradedWire {
+    /// Orders markers by how much of the answer they leave unread: a frame
+    /// reports the greatest one that applies (`SemanticUnavailable` >
+    /// `SemanticPartial` > `SemanticApproximate` > `GraphWalk`).
+    #[must_use]
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::GraphWalk => 0,
+            Self::SemanticApproximate => 1,
+            Self::SemanticPartial => 2,
+            Self::SemanticUnavailable => 3,
+        }
+    }
 }
 
 /// Whether a passage recall's evidence holds the cue's premise, judged by
@@ -3013,6 +3038,9 @@ pub struct RecallTraceSpaceRead {
     pub strategy: RecallTraceReadStrategy,
     /// Frame-scan counters are absent for graph walks without a scan report.
     pub frames_opened: Option<u64>,
+    /// Rows the read took from the space: every row an exact scan visited, or
+    /// every candidate an index probe re-read. Absent without a scan report.
+    pub rows_visited: Option<u64>,
     pub rows_scored: Option<u64>,
     pub rows_dropped_dead: Option<u64>,
     /// Hits across this space's reads, including repeated retrieval passes.
@@ -3020,6 +3048,47 @@ pub struct RecallTraceSpaceRead {
     /// Shared graph walks charge their elapsed time to every participating
     /// space; these latencies must not be summed across those spaces.
     pub latency_micros: u64,
+    /// The access path the plan chose for this read before it ran, beside what
+    /// `strategy`, `coverage` and the counters report it carried out. Absent
+    /// when the read was not planned from the space's statistics.
+    pub planned: Option<RecallTraceVectorPlan>,
+}
+
+/// The memory-vector access path a recall planned for one space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceVectorPlan {
+    pub path: RecallTraceVectorPath,
+    /// The probe beam of an `Ann` path; absent on an exact path.
+    pub ef: Option<u32>,
+    /// Memory rows the plan counted, the read's own pending writes included;
+    /// absent when the plan had no row count.
+    pub rows: Option<u64>,
+    /// The planned cost of the path in microseconds: the whole exact scan for
+    /// `Exact` and `ExactBounded`, one probe with its re-scores for `Ann`.
+    /// Absent while the shard has not measured that cost.
+    pub estimate_micros: Option<u64>,
+    /// The part of the request's remaining time the read may spend, in
+    /// microseconds; absent when the read runs to the request deadline.
+    pub share_micros: Option<u64>,
+    /// The plan asked for the space's approximate index to be built for later
+    /// reads.
+    pub index_wanted: bool,
+}
+
+/// How a planned memory-vector read takes rows from the space.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceVectorPath {
+    /// Every row scored exactly; the estimate fits the share, or no cost is
+    /// measured yet.
+    Exact = 0,
+    /// The approximate index probed, every candidate re-scored exactly.
+    Ann = 1,
+    /// The estimate does not fit its share and no index is ready: rows are
+    /// scored exactly until the share ends.
+    ExactBounded = 2,
 }
 
 /// Published counts in the space's active vector segment.
@@ -4429,6 +4498,33 @@ mod serde_smoke {
     }
 
     #[test]
+    fn recall_degraded_markers_keep_their_codes_and_rank_by_information_lost() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let ranked = [
+            RecallDegradedWire::GraphWalk,
+            RecallDegradedWire::SemanticApproximate,
+            RecallDegradedWire::SemanticPartial,
+            RecallDegradedWire::SemanticUnavailable,
+        ];
+        for pair in ranked.windows(2) {
+            assert!(pair[0].severity() < pair[1].severity(), "{pair:?}");
+        }
+        for (marker, code) in [
+            (RecallDegradedWire::SemanticUnavailable, 0),
+            (RecallDegradedWire::GraphWalk, 1),
+            (RecallDegradedWire::SemanticPartial, 2),
+            (RecallDegradedWire::SemanticApproximate, 3),
+        ] {
+            assert_eq!(to_cbor_bytes(&marker), vec![code]);
+            assert_eq!(
+                from_cbor_bytes::<RecallDegradedWire>(&[code]).unwrap(),
+                marker
+            );
+        }
+        assert!(from_cbor_bytes::<RecallDegradedWire>(&[4]).is_err());
+    }
+
+    #[test]
     fn recall_space_read_round_trips_through_the_wire_codec() {
         use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
         let read = RecallTraceSpaceRead {
@@ -4440,10 +4536,19 @@ mod serde_smoke {
             coverage: RecallTraceCoverage::Behind,
             strategy: RecallTraceReadStrategy::Rescore,
             frames_opened: Some(2),
+            rows_visited: Some(300),
             rows_scored: Some(298),
             rows_dropped_dead: Some(2),
             hits: 3,
             latency_micros: 80,
+            planned: Some(RecallTraceVectorPlan {
+                path: RecallTraceVectorPath::ExactBounded,
+                ef: None,
+                rows: Some(300),
+                estimate_micros: Some(9_000),
+                share_micros: Some(4_000),
+                index_wanted: true,
+            }),
         };
         assert_eq!(
             from_cbor_bytes::<RecallTraceSpaceRead>(&to_cbor_bytes(&read)).unwrap(),
@@ -4451,6 +4556,8 @@ mod serde_smoke {
         );
         assert_eq!(to_cbor_bytes(&RecallTraceCoverage::Behind), vec![2]);
         assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
+        assert_eq!(to_cbor_bytes(&RecallTraceVectorPath::ExactBounded), vec![2]);
+        assert!(from_cbor_bytes::<RecallTraceVectorPath>(&[3]).is_err());
         assert!(from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).is_err());
         assert!(from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).is_err());
     }

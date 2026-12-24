@@ -184,8 +184,6 @@ pub enum UnsupportedShape {
     OverlayInsideLane,
     #[error("graph expansion must seed from the fusion of its sibling direct lanes")]
     GraphInputNotDirectLanes,
-    #[error("exact vector scan reads at most {cap} rows; the space holds {rows}")]
-    ScanRowsExceeded { rows: u64, cap: u64 },
 }
 
 impl PhysicalPlan {

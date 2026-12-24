@@ -28,14 +28,16 @@ use brain_planner::executor::{
     ExactRecallInputs, ExactRecallMetrics, HypeAdmission, QueryDeadline, QueryExecutionError,
     RecallLaneMetrics, ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead,
     ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
-    StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, WeighingAccount,
+    StatementVectorAdmission, StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome,
+    WeighingAccount,
 };
 use brain_planner::plan::recall::{SaidAtWindow, ScopedRecallLoweringError};
 use brain_planner::query::{
-    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
-    LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget, OperatorMetrics,
-    PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan, SpacePlanContext,
-    SpaceStats, VectorAccessStats, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
+    GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
+    OperatorMetrics, PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan,
+    SpacePlanContext, SpaceStats, VectorAccess, VectorAccessStats, VectorPath, EXACT_RECALL_BUDGET,
+    GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -49,13 +51,13 @@ use brain_protocol::envelope::response::{
     RecallTraceEmbed, RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem,
     RecallTraceGap, RecallTraceReadStrategy, RecallTraceRerank, RecallTraceResolution,
     RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
-    RecallTraceSpaceRead, RecallTraceStatementSource,
+    RecallTraceSpaceRead, RecallTraceStatementSource, RecallTraceVectorPath, RecallTraceVectorPlan,
 };
 use brain_protocol::ops::memory::{
     validate_event_operator, validate_time_window, EventIncompleteReasonWire, EventOperandWire,
     EventOperatorWire, EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire,
-    EventWitnessWire, EventWitnessesWire, RecallTraceLane, TraceSpan, EVENT_MAX_FILTERS_PER_KIND,
-    EVENT_MAX_INTERSECT_OPERANDS,
+    EventWitnessWire, EventWitnessesWire, RecallDegradedWire, RecallTraceLane, TraceSpan,
+    EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS,
 };
 use brain_protocol::{
     ExchangeMember, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire, RetrieverNameWire,
@@ -1356,6 +1358,7 @@ impl ResidentRecall {
             inputs = inputs.recording_retrieval_end(end);
         }
         let fusion_k = std::cell::Cell::new(None);
+        let planned_vector = std::cell::Cell::new(None);
         let mut output = resident.plan_and_execute_recall(
             deadline.clone(),
             inputs,
@@ -1374,7 +1377,9 @@ impl ResidentRecall {
                 |stats, admitted| {
                     let planned = self.plan(identity, &deadline, stats, admitted);
                     if let Ok(planned) = &planned {
-                        fusion_k.set(planned.plan().pipeline().and_then(PhysicalPlan::fusion_k));
+                        let pipeline = planned.plan().pipeline();
+                        fusion_k.set(pipeline.and_then(PhysicalPlan::fusion_k));
+                        planned_vector.set(pipeline.and_then(planned_vector_access));
                     }
                     if let Some(end) = plan_end {
                         *end = Some(Instant::now());
@@ -1394,6 +1399,10 @@ impl ResidentRecall {
             .premise()
             .map(|premise| premise.contested().to_vec())
             .unwrap_or_default();
+        let vector = VectorRead {
+            planned: planned_vector.get(),
+            outcome: output.vector_outcome().map(VectorReadOutcome::from),
+        };
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -1572,22 +1581,21 @@ impl ResidentRecall {
             metrics.as_ref().map(ResidentTraceStages::from),
             identity.space(),
             self.cue_embed,
+            vector,
             &ids,
             &answer,
         );
         let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
-        frame.degraded = self
-            .cue_embed
-            .semantic_unavailable
-            .then_some(brain_protocol::ops::memory::RecallDegradedWire::SemanticUnavailable);
         frame.relevance = relevance.into();
         frame.premise = premise;
         let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence);
         frame.paths = paths;
-        if walk_deadline && frame.degraded.is_none() {
-            frame.degraded = Some(brain_protocol::ops::memory::RecallDegradedWire::GraphWalk);
-        }
+        frame.degraded = recall_degraded(
+            self.cue_embed.semantic_unavailable,
+            vector.outcome,
+            walk_deadline,
+        );
         if let Some(trace) = frame.trace.as_mut() {
             trace.walk = walk;
         }
@@ -1610,6 +1618,92 @@ impl ResidentRecall {
             query_outcome(&answer.shape),
         );
         Ok(frame)
+    }
+}
+
+/// The memory-vector access path the plan chose, found at the plan's vector leaf.
+fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
+    match plan {
+        PhysicalPlan::Access(node) => match node.strategy() {
+            AccessStrategy::Vector(access) => Some(access),
+            _ => None,
+        },
+        PhysicalPlan::Unary(node) => planned_vector_access(node.input()),
+        PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(planned_vector_access),
+    }
+}
+
+/// The memory-vector lane of one recall: the access the plan chose and what the executor
+/// carried out.
+#[derive(Clone, Copy, Default)]
+struct VectorRead {
+    planned: Option<VectorAccess>,
+    outcome: Option<VectorReadOutcome>,
+}
+
+/// What the memory-vector lane carried out, as the frame and its trace report it.
+#[derive(Clone, Copy)]
+struct VectorReadOutcome {
+    path: VectorPath,
+    complete: bool,
+    rows_visited: u64,
+    rows_scored: u64,
+    elapsed: Duration,
+}
+
+impl From<VectorLaneOutcome> for VectorReadOutcome {
+    fn from(outcome: VectorLaneOutcome) -> Self {
+        Self {
+            path: outcome.path(),
+            complete: outcome.complete(),
+            rows_visited: outcome.rows_visited(),
+            rows_scored: outcome.rows_scored(),
+            elapsed: outcome.elapsed(),
+        }
+    }
+}
+
+/// The frame's degraded marker: the one losing the most information among a cue read
+/// without the semantic lane, a semantic lane that stopped at its share, a semantic lane
+/// whose candidates came from the approximate index, and a graph walk cut at the deadline.
+fn recall_degraded(
+    semantic_unavailable: bool,
+    vector: Option<VectorReadOutcome>,
+    walk_deadline: bool,
+) -> Option<RecallDegradedWire> {
+    let semantic = if semantic_unavailable {
+        Some(RecallDegradedWire::SemanticUnavailable)
+    } else {
+        vector.and_then(|outcome| match outcome.path {
+            _ if !outcome.complete => Some(RecallDegradedWire::SemanticPartial),
+            VectorPath::Ann { .. } => Some(RecallDegradedWire::SemanticApproximate),
+            VectorPath::Exact | VectorPath::ExactBounded => None,
+        })
+    };
+    let walk = walk_deadline.then_some(RecallDegradedWire::GraphWalk);
+    semantic
+        .into_iter()
+        .chain(walk)
+        .max_by_key(|marker| marker.severity())
+}
+
+fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
+    let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+    let (path, ef) = match access.path() {
+        VectorPath::Exact => (RecallTraceVectorPath::Exact, None),
+        VectorPath::Ann { ef } => (
+            RecallTraceVectorPath::Ann,
+            Some(u32::try_from(ef.get()).unwrap_or(u32::MAX)),
+        ),
+        VectorPath::ExactBounded => (RecallTraceVectorPath::ExactBounded, None),
+    };
+    RecallTraceVectorPlan {
+        path,
+        ef,
+        rows: access.rows(),
+        estimate_micros: access.estimate().map(micros),
+        share_micros: access.share().map(micros),
+        index_wanted: access.ann_wanted(),
     }
 }
 
@@ -1908,6 +2002,7 @@ fn resident_recall_trace(
     stages: Option<ResidentTraceStages<'_>>,
     space: brain_core::SpaceId,
     cue_embed: CueEmbedReport,
+    vector: VectorRead,
     ids: &[RankedItemId],
     answer: &brain_planner::resolution::Answer,
 ) -> Option<Box<RecallTrace>> {
@@ -1983,17 +2078,35 @@ fn resident_recall_trace(
         space_reads: stages
             .semantic
             .iter()
-            .map(|lane| RecallTraceSpaceRead {
-                space: *space.0.as_bytes(),
-                tip: None,
-                coverage: RecallTraceCoverage::Unavailable,
-                strategy: RecallTraceReadStrategy::Rescore,
-                frames_opened: Some(lane.frame_opens),
-                rows_scored: Some(lane.rows_scored),
-                rows_dropped_dead: Some(lane.dead_rows),
-                hits: lane.operator.counts().candidates(),
-                latency_micros: u64::try_from(lane.operator.elapsed().as_micros())
+            .map(|lane| {
+                let outcome = vector.outcome;
+                RecallTraceSpaceRead {
+                    space: *space.0.as_bytes(),
+                    tip: None,
+                    coverage: match outcome {
+                        Some(outcome) if outcome.complete => RecallTraceCoverage::Covered,
+                        Some(_) => RecallTraceCoverage::Behind,
+                        None => RecallTraceCoverage::Unavailable,
+                    },
+                    strategy: match outcome.map(|outcome| outcome.path) {
+                        Some(VectorPath::Ann { .. }) => RecallTraceReadStrategy::ResidentHnsw,
+                        _ => RecallTraceReadStrategy::Rescore,
+                    },
+                    frames_opened: Some(lane.frame_opens),
+                    rows_visited: outcome.map(|outcome| outcome.rows_visited),
+                    rows_scored: Some(
+                        outcome.map_or(lane.rows_scored, |outcome| outcome.rows_scored),
+                    ),
+                    rows_dropped_dead: Some(lane.dead_rows),
+                    hits: lane.operator.counts().candidates(),
+                    latency_micros: u64::try_from(
+                        outcome
+                            .map_or(lane.operator.elapsed(), |outcome| outcome.elapsed)
+                            .as_micros(),
+                    )
                     .unwrap_or(u64::MAX),
+                    planned: vector.planned.map(trace_vector_plan),
+                }
             })
             .collect(),
         filter_chain: RecallTraceFilterChain {
@@ -3211,6 +3324,7 @@ pub mod tests {
             Some(stages),
             space,
             CueEmbedReport::default(),
+            VectorRead::default(),
             &ids,
             &answer,
         )
@@ -3249,12 +3363,58 @@ pub mod tests {
             Some(untraced_graph),
             space,
             CueEmbedReport::default(),
+            VectorRead::default(),
             &ids,
             &answer,
         )
         .unwrap();
         assert_eq!(trace.retrievers.len(), 2);
         assert!(trace.assembly.graph_only.is_empty());
+    }
+
+    #[test]
+    fn the_degraded_marker_reports_the_reading_that_lost_the_most() {
+        let lane = |path, complete| VectorReadOutcome {
+            path,
+            complete,
+            rows_visited: 1,
+            rows_scored: 1,
+            elapsed: Duration::ZERO,
+        };
+        let ann = VectorPath::Ann {
+            ef: std::num::NonZeroUsize::new(64).unwrap(),
+        };
+        let paths = [VectorPath::Exact, ann, VectorPath::ExactBounded];
+        for path in paths {
+            for walk in [false, true] {
+                for complete in [false, true] {
+                    let read = Some(lane(path, complete));
+                    assert_eq!(
+                        recall_degraded(true, read, walk),
+                        Some(RecallDegradedWire::SemanticUnavailable)
+                    );
+                    let expected = if !complete {
+                        Some(RecallDegradedWire::SemanticPartial)
+                    } else if path == ann {
+                        Some(RecallDegradedWire::SemanticApproximate)
+                    } else if walk {
+                        Some(RecallDegradedWire::GraphWalk)
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        recall_degraded(false, read, walk),
+                        expected,
+                        "{path:?} complete={complete} walk={walk}"
+                    );
+                }
+            }
+        }
+        assert_eq!(recall_degraded(false, None, false), None);
+        assert_eq!(
+            recall_degraded(false, None, true),
+            Some(RecallDegradedWire::GraphWalk)
+        );
     }
 
     #[test]
@@ -3355,7 +3515,8 @@ pub mod tests {
             hedge: crate::HedgeOutcome::HedgeWon,
             semantic_unavailable: false,
         };
-        let untraced = resident_recall_trace(None, space, cue_embed, ids, &answer);
+        let untraced =
+            resident_recall_trace(None, space, cue_embed, VectorRead::default(), ids, &answer);
         assert!(untraced.is_none());
         let payload =
             ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, untraced)).encode();
@@ -3366,7 +3527,32 @@ pub mod tests {
             .iter()
             .all(|(key, _)| key.as_text() != Some("trace")));
 
-        let trace = resident_recall_trace(Some(stages), space, cue_embed, ids, &answer);
+        let planned = VectorAccess::plan(
+            84,
+            &VectorAccessStats::new(
+                brain_planner::query::AnnState::Absent,
+                brain_planner::query::VectorCosts::new(
+                    Some(Duration::from_micros(10)),
+                    None,
+                    Some(Duration::from_millis(1)),
+                ),
+                Duration::from_millis(1),
+                std::num::NonZeroUsize::new(64).unwrap(),
+            ),
+            std::num::NonZeroUsize::new(10).unwrap(),
+        );
+        assert_eq!(planned.path(), VectorPath::ExactBounded);
+        let vector = VectorRead {
+            planned: Some(planned),
+            outcome: Some(VectorReadOutcome {
+                path: VectorPath::ExactBounded,
+                complete: false,
+                rows_visited: 42,
+                rows_scored: 40,
+                elapsed: Duration::from_micros(450),
+            }),
+        };
+        let trace = resident_recall_trace(Some(stages), space, cue_embed, vector, ids, &answer);
         let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();
         let ResponseBody::Recall(decoded) =
             ResponseBody::decode(brain_protocol::Opcode::RecallResp, &payload).unwrap()
@@ -3403,13 +3589,24 @@ pub mod tests {
             vec![RecallTraceSpaceRead {
                 space: *space.0.as_bytes(),
                 tip: None,
-                coverage: RecallTraceCoverage::Unavailable,
+                coverage: RecallTraceCoverage::Behind,
                 strategy: RecallTraceReadStrategy::Rescore,
                 frames_opened: Some(81),
-                rows_scored: Some(81),
+                rows_visited: Some(42),
+                rows_scored: Some(40),
                 rows_dropped_dead: Some(1),
                 hits: over_wire_count,
-                latency_micros: 4000,
+                latency_micros: 450,
+                planned: Some(RecallTraceVectorPlan {
+                    path: RecallTraceVectorPath::ExactBounded,
+                    ef: None,
+                    rows: Some(84),
+                    estimate_micros: Some(840),
+                    share_micros: planned
+                        .share()
+                        .map(|share| u64::try_from(share.as_micros()).unwrap()),
+                    index_wanted: true,
+                }),
             }],
         );
         assert_eq!(trace.filter_chain.before, u32::MAX);
@@ -3709,9 +3906,11 @@ pub mod tests {
         assert!(known.contains("SingleLaneRrf rrf_k="));
         assert!(known.contains("Access strategy=GenerationPostings"));
         assert!(known.contains("Filter predicate=filtered"));
-        assert!(!known.contains("ExactVectorScan"));
+        assert!(!known.contains("strategy=Vector"));
         assert!(conditional.contains("Fuse rrf_k="));
-        assert!(conditional.contains("ExactVectorScan row_cap="));
+        assert!(conditional.contains(
+            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline"
+        ));
         assert_eq!(conditional.matches("choice=estimated/deferred").count(), 2);
         let conditional = conditional
             .lines()
@@ -3759,7 +3958,9 @@ pub mod tests {
             assert!(plan.contains("Access strategy=Graph"));
             assert!(plan.contains("Access strategy=GenerationPostings"));
         }
-        assert!(conditional.contains("ExactVectorScan row_cap="));
+        assert!(conditional.contains(
+            "Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline"
+        ));
 
         req.subject_name = "subject".into();
         assert!(matches!(
@@ -3807,37 +4008,107 @@ pub mod tests {
         assert_eq!(refused.error_code(), ErrorCode::InvalidRequest);
         assert!(refused.to_string().contains("budget"), "{refused}");
 
-        let (_, unread) = plan(&tight, SpaceStats::unknown(), SemanticInput::Present)
-            .expect("unknown statistics charge only the fixed part");
-        assert!(unread.estimated_cost_ms() <= tight.cost_budget_ms);
+        let (_, unread) = plan(
+            &PlannerConfig::default(),
+            SpaceStats::unknown(),
+            SemanticInput::Present,
+        )
+        .expect("unknown statistics charge only the fixed part");
+        assert!(unread.estimated_cost_ms() < estimate);
+        let fixed = PlannerConfig {
+            cost_budget_ms: unread.estimated_cost_ms(),
+            ..PlannerConfig::default()
+        };
+        plan(&fixed, SpaceStats::unknown(), SemanticInput::Present)
+            .expect("a budget of the fixed part admits a plan over unknown statistics");
 
-        let oversized = observed_stats(4_097);
-        let row_budget = plan(&PlannerConfig::default(), oversized, SemanticInput::Present)
-            .expect_err("vector scan over the exact scan cap");
-        assert_eq!(row_budget.error_code(), ErrorCode::QuotaExceeded);
-        let explained = explain_resident_recall(req.clone(), identity, oversized, deadline)
-            .expect_err("EXPLAIN refuses the plan RECALL refuses");
-        assert_eq!(explained.to_string(), row_budget.to_string());
-        plan(&PlannerConfig::default(), oversized, SemanticInput::Absent)
-            .expect("the lexical lane alone has no scan cap");
+        // The deadline share bounds the vector lane, so admission leaves out its planned
+        // spend however large the space and its measured per-row cost are.
+        let past_any_cap = observed_stats(1 << 40);
+        let measured = past_any_cap.with_vector_access(VectorAccessStats::new(
+            brain_planner::query::AnnState::Absent,
+            brain_planner::query::VectorCosts::new(
+                Some(Duration::from_millis(1)),
+                None,
+                Some(Duration::from_millis(1)),
+            ),
+            Duration::from_secs(30),
+            std::num::NonZeroUsize::new(64).unwrap(),
+        ));
+        for stats in [past_any_cap, measured] {
+            plan(&PlannerConfig::default(), stats, SemanticInput::Present)
+                .expect("a vector lane is planned at any row count and measured cost");
+        }
+        let explained = explain_resident_recall(req, identity, past_any_cap, deadline)
+            .expect("EXPLAIN plans what RECALL plans");
+        assert!(explained.plan_text.contains("rows=unknown"));
     }
 
-    /// RECALL plans against the generation's own statistics: a vector lane over a
-    /// space holding more rows than one exact scan reads is refused with the row
-    /// quota before any row, key or vector is read.
+    /// QUERY_EXPLAIN renders the memory-vector access path RECALL plans from the same
+    /// statistics: the path, its beam, the rows, the estimate and the deadline share.
     #[test]
-    fn recall_over_the_exact_scan_cap_is_refused_at_plan_time() {
-        use crate::error::ErrorCode;
+    fn explain_shows_the_vector_path_recall_plans() {
+        use brain_planner::query::{AnnState, VectorCosts};
+        use std::num::NonZeroUsize;
 
-        let (_root, _resident, permit) = recall_test_resident_holding(4_097);
-        let stats = resident_recall_stats(&permit, "cue", recall_test_space_key).unwrap();
+        let identity = recall_test_identity();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut req = req_with_max(10);
+        req.cue_text = "cue".into();
+        let rows = 100_000;
+        let costs = VectorCosts::new(
+            Some(Duration::from_micros(10)),
+            Some(Duration::from_micros(500)),
+            Some(Duration::from_millis(1)),
+        );
+        let ef_search = NonZeroUsize::new(64).unwrap();
+        let limit = NonZeroUsize::new(10).unwrap();
+        for ann in [
+            AnnState::Ready {
+                nodes: rows,
+                tombstoned: rows / 4,
+            },
+            AnnState::Absent,
+            AnnState::Building,
+        ] {
+            let access = VectorAccessStats::new(ann, costs, Duration::from_millis(50), ef_search);
+            let planned = VectorAccess::plan(rows, &access, limit);
+            let mut line = format!("Access strategy=Vector path={}", planned.path().name());
+            if let VectorPath::Ann { ef } = planned.path() {
+                line.push_str(&format!(" ef={ef}"));
+            }
+            line.push_str(&format!(
+                " rows={rows} estimate_us={} share_us={}",
+                planned.estimate().unwrap().as_micros(),
+                planned.share().unwrap().as_micros(),
+            ));
+            let stats = observed_stats(rows).with_vector_access(access);
+            let explained = explain_resident_recall(req.clone(), identity, stats, deadline)
+                .expect("EXPLAIN plans what RECALL plans");
+            assert!(
+                explained.plan_text.contains(&line),
+                "{line}\n{}",
+                explained.plan_text
+            );
+            let expected = match ann {
+                AnnState::Ready { .. } => "path=ann ef=86 ",
+                _ => "path=exact-bounded ",
+            };
+            assert!(line.contains(expected), "{line}");
+        }
+    }
+
+    /// A vector lane over more rows than any count the planner once capped it at is
+    /// read, not refused: with no measured cost it scans to the request deadline.
+    #[test]
+    fn a_vector_recall_past_the_old_scan_cap_is_answered() {
+        let (_root, _resident, permit) =
+            recall_test_resident_filed(4_097, Some(needle_every_hundredth));
+        let stats = resident_recall_stats(&permit, "needle", recall_test_space_key).unwrap();
         assert_eq!(stats.vector_rows(), Some(4_097));
         let mut request = req_with_max(10);
-        request.cue_text = "cue".into();
+        request.cue_text = "needle".into();
         let claim = refuse_unsupported_resident_recall(&mut request).unwrap();
-        // The executor refuses this threshold before its first read, so only a
-        // refusal made while planning answers with the row quota.
-        request.confidence_threshold = 2.0;
         let recall = ResidentRecall {
             request,
             claim,
@@ -3859,27 +4130,10 @@ pub mod tests {
             Instant::now() + Duration::from_secs(30),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let refused = recall
-            .execute(
-                &permit,
-                deadline,
-                None,
-                |_| -> Result<brain_metadata::InMemoryEntityKeys, _> {
-                    panic!("a refused plan reads no subject keys")
-                },
-            )
-            .expect_err("vector scan over the exact scan cap");
-        assert_eq!(refused.error_code(), ErrorCode::QuotaExceeded);
-        assert!(
-            matches!(
-                &refused,
-                OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
-                    resource: "row",
-                    limit: 4_096,
-                })
-            ),
-            "{refused:?}"
-        );
+        let frame = recall
+            .execute(&permit, deadline, None, recall_test_space_key)
+            .expect("a vector recall past the old scan cap is answered");
+        assert_eq!(frame.degraded, None);
     }
 
     #[test]
