@@ -99,10 +99,10 @@ impl From<Vec<u8>> for StatementValueWire {
 /// other variants use `WireUuid` ([u8; 16]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StatementObjectWire {
-    EntityRef(#[serde(with = "serde_bytes")] WireUuid),
+    EntityRef(#[serde(with = "crate::cbor::byte_array16")] WireUuid),
     Value(StatementValueWire),
-    MemoryRef(#[serde(with = "serde_bytes")] [u8; 16]),
-    StatementRef(#[serde(with = "serde_bytes")] WireUuid),
+    MemoryRef(#[serde(with = "crate::cbor::byte_array16")] [u8; 16]),
+    StatementRef(#[serde(with = "crate::cbor::byte_array16")] WireUuid),
 }
 
 impl StatementObjectWire {
@@ -159,7 +159,7 @@ pub enum EvidenceRefWire {
 #[serde(deny_unknown_fields)]
 pub struct StatementCreateRequest {
     pub kind: StatementKindWire,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub predicate: String,
     pub object: StatementObjectWire,
@@ -189,7 +189,7 @@ pub struct StatementCreateRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementGetRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// If `true` and the row is superseded, the server returns the
     /// current statement in the chain (with
@@ -211,7 +211,7 @@ pub struct StatementGetRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementSupersedeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub old_statement_id: WireUuid,
     pub new_statement: StatementCreateRequest,
     /// Effective identity this supersede runs as, on behalf of the
@@ -235,7 +235,7 @@ pub struct StatementSupersedeRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementTombstoneRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
@@ -255,7 +255,7 @@ pub struct StatementTombstoneRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementRetractRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
@@ -284,7 +284,7 @@ pub struct StatementRetractRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementResolveConflictRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub survivor_statement_id: WireUuid,
     /// Audit note recorded with the resolution. Capped at 4 KiB.
     pub reason_message: String,
@@ -315,7 +315,7 @@ pub struct StatementResolveConflictRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementVoidRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// Why the interval was never valid. Audit-only; capped at 4 KiB.
     pub reason_message: String,
@@ -340,7 +340,7 @@ pub struct StatementVoidRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementRetierRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// Target tier as a `TrustTier` discriminant.
     pub new_tier: u8,
@@ -365,7 +365,7 @@ pub struct StatementRetierRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementHistoryRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub anchor_id: WireUuid,
     pub include_tombstoned: bool,
     pub limit: u32,
@@ -394,7 +394,7 @@ pub struct StatementHistoryRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatementListRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub predicate: String,
     pub kind: u8,
@@ -548,12 +548,12 @@ use smallvec::SmallVec;
 /// subject as a contested claim.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementView {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     pub kind: StatementKindWire,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject_pending_audit_id: WireUuid,
     pub predicate: String,
     pub object: StatementObjectWire,
@@ -581,11 +581,11 @@ pub struct StatementView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_time: Option<brain_core::StatedTime>,
     pub version: u32,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub superseded_by: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub supersedes: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
@@ -1012,13 +1012,13 @@ impl StatementView {
 /// Reply to `STATEMENT_CREATE` (`0x01C0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatementCreateResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// `[0; 16]` unless auto-supersession fired (Preference kind with a
     /// prior current row at same `(subject, predicate)`).
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub auto_superseded: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
 }
 
@@ -1034,9 +1034,9 @@ pub struct StatementGetResponse {
 /// Reply to `STATEMENT_SUPERSEDE` (`0x01C2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatementSupersedeResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub new_statement_id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
     pub version: u32,
 }
@@ -1086,7 +1086,7 @@ pub struct StatementRetierResponse {
 pub struct StatementHistoryResponseFrame {
     /// Chain entries in `version` ascending order (one page).
     pub items: Vec<StatementView>,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub chain_root: WireUuid,
     /// The full chain length (not the page size), so a client can render
     /// "page of N".

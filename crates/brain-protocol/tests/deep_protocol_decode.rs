@@ -1149,6 +1149,172 @@ mod major_types {
             }
         }
     }
+
+    #[test]
+    fn every_entity_relation_statement_and_memory_request_id_refuses_an_array_of_integers() {
+        let cases: &[(Opcode, &str, &[&str])] = &[
+            (Opcode::EntityGetReq, "entity_get", &["entity_id"]),
+            (Opcode::EntityMergeReq, "entity_merge", &["survivor"]),
+            (Opcode::EntityMergeReq, "entity_merge", &["merged"]),
+            (Opcode::EntityRenameReq, "entity_rename", &["entity_id"]),
+            (
+                Opcode::EntityTombstoneReq,
+                "entity_tombstone",
+                &["entity_id"],
+            ),
+            (
+                Opcode::EntityUnmergeReq,
+                "entity_unmerge",
+                &["merged_entity"],
+            ),
+            (Opcode::EntityUpdateReq, "entity_update", &["entity_id"]),
+            (
+                Opcode::RelationCreateReq,
+                "relation_create",
+                &["from_entity"],
+            ),
+            (Opcode::RelationCreateReq, "relation_create", &["to_entity"]),
+            (Opcode::RelationGetReq, "relation_get", &["relation_id"]),
+            (
+                Opcode::RelationListFromReq,
+                "relation_list_from",
+                &["from_entity"],
+            ),
+            (
+                Opcode::RelationListToReq,
+                "relation_list_to",
+                &["to_entity"],
+            ),
+            (
+                Opcode::RelationSupersedeReq,
+                "relation_supersede",
+                &["old_relation_id"],
+            ),
+            (
+                Opcode::RelationTombstoneReq,
+                "relation_tombstone",
+                &["relation_id"],
+            ),
+            (
+                Opcode::RelationTraverseReq,
+                "relation_traverse",
+                &["start_entity"],
+            ),
+            (Opcode::StatementCreateReq, "statement_create", &["subject"]),
+            (
+                Opcode::StatementCreateReq,
+                "statement_create",
+                &["object", "EntityRef"],
+            ),
+            (
+                Opcode::StatementCreateReq,
+                "statement_create",
+                &["object", "MemoryRef"],
+            ),
+            (
+                Opcode::StatementCreateReq,
+                "statement_create",
+                &["object", "StatementRef"],
+            ),
+            (Opcode::StatementGetReq, "statement_get", &["statement_id"]),
+            (
+                Opcode::StatementHistoryReq,
+                "statement_history",
+                &["anchor_id"],
+            ),
+            (Opcode::StatementListReq, "statement_list", &["subject"]),
+            (
+                Opcode::StatementResolveConflictReq,
+                "statement_resolve_conflict",
+                &["survivor_statement_id"],
+            ),
+            (
+                Opcode::StatementRetierReq,
+                "statement_retier",
+                &["statement_id"],
+            ),
+            (
+                Opcode::StatementRetractReq,
+                "statement_retract",
+                &["statement_id"],
+            ),
+            (
+                Opcode::StatementSupersedeReq,
+                "statement_supersede",
+                &["old_statement_id"],
+            ),
+            (
+                Opcode::StatementTombstoneReq,
+                "statement_tombstone",
+                &["statement_id"],
+            ),
+            (
+                Opcode::StatementVoidReq,
+                "statement_void",
+                &["statement_id"],
+            ),
+            (Opcode::RecallReq, "recall", &["resolved_cell", "subject"]),
+            (
+                Opcode::EncodeVectorDirectReq,
+                "encode_vector_direct",
+                &["model_fingerprint"],
+            ),
+        ];
+        let corpus =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/corpus");
+
+        for &(opcode, fixture, path) in cases {
+            let bytes = std::fs::read(corpus.join(format!("req_{fixture}.bin")))
+                .unwrap_or_else(|error| panic!("{fixture}: {error}"));
+            let payload = if brain_protocol::envelope::carries_envelope(opcode) {
+                RequestEnvelope::decode_prefix(&bytes)
+                    .expect("corpus request envelope")
+                    .1
+            } else {
+                bytes.as_slice()
+            };
+            let body = RequestBody::decode(opcode, payload)
+                .unwrap_or_else(|error| panic!("{opcode:?} corpus body: {error:?}"));
+
+            let with_id = |id| {
+                let mut encoded = match path {
+                    [field] => with_field(&body, field, id),
+                    [field, key] => {
+                        let mut entries = entries_of(&body.encode());
+                        let (_, parent) = entries
+                            .iter_mut()
+                            .find(|(name, _)| name.as_text() == Some(*field))
+                            .expect("nested ID parent");
+                        let nested = parent.as_map_mut().expect("nested ID map");
+                        if *field == "object" {
+                            nested.clear();
+                        }
+                        set_entry(nested, key, id);
+                        cbor(&Value::Map(entries))
+                    }
+                    _ => panic!("unexpected ID path: {path:?}"),
+                };
+                if let RequestBody::EncodeVectorDirect(request) = &body {
+                    encoded.extend(request.vector.iter().flat_map(|value| value.to_le_bytes()));
+                }
+                encoded
+            };
+            let sent = with_id(Value::Bytes((1..=16).collect::<Vec<u8>>()));
+            let decoded = RequestBody::decode(opcode, &sent)
+                .unwrap_or_else(|error| panic!("{opcode:?} {path:?} with 16 bytes: {error:?}"));
+            assert_eq!(decoded.encode(), sent, "{opcode:?} {path:?}");
+            for (case, value) in [
+                ("16 integers", Value::Array(vec![uint(1); 16])),
+                ("15 bytes", Value::Bytes(vec![1; 15])),
+                ("17 bytes", Value::Bytes(vec![1; 17])),
+            ] {
+                assert_malformed(
+                    RequestBody::decode(opcode, &with_id(value)),
+                    &format!("{opcode:?} {path:?} with {case}"),
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

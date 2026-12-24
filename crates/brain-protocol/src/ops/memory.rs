@@ -295,7 +295,7 @@ pub struct EncodeVectorDirectRequest {
     /// the shard's loaded model fingerprint — a mismatch fails the
     /// write because the resulting memory would be unsearchable
     /// against future text-cued recalls.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub model_fingerprint: [u8; 16],
     pub session_id: WireSessionId,
     pub kind: MemoryKindWire,
@@ -466,7 +466,7 @@ pub enum RecallScopeWire {
 pub struct ResolvedCell {
     /// The subject's resolved entity id. `[0; 16]` declares no subject,
     /// which leaves the cell unaddressed.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     /// The canonical `"namespace:name"` predicate qname. Empty declares no
     /// predicate, which leaves the cell unaddressed.
@@ -1079,7 +1079,7 @@ pub enum MemoryPipelineWire {
 pub struct MemoryListItem {
     pub memory_id: WireMemoryId,
     /// Owner space (16-byte storage key) the row belongs to.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: [u8; 16],
     /// Session (conversation) the memory was encoded under; `0` = no session.
     pub session_id: WireSessionId,
@@ -1359,9 +1359,9 @@ pub enum MemoryInspectSectionName {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectStatementWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub predicate: String,
     pub object: crate::ops::statement::StatementObjectWire,
@@ -1382,7 +1382,7 @@ pub struct InspectStatementWire {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectEntityWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: WireUuid,
     pub name: Option<String>,
     pub type_qname: String,
@@ -1395,12 +1395,12 @@ pub struct InspectEntityWire {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectRelationWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub predicate: String,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub object: WireUuid,
     pub valid_from: u64,
     pub valid_to: Option<u64>,
@@ -1808,7 +1808,7 @@ pub struct EncodeResponse {
     pub lsn: u64,
     /// Space the row was attributed to. Echoes the connection's
     /// AUTH-time space so the client can verify routing.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: WireUuid,
     /// Context the row was filed under. Echoes the request's
     /// `session_id`.
@@ -1823,7 +1823,7 @@ pub struct EncodeResponse {
     pub edges_out_count: u32,
     /// Embedding-model fingerprint stamped on the row. Lets the
     /// client detect which model produced the vector.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub embedding_model_fp: [u8; 16],
     /// Background stages of the acknowledged memory still outstanding when
     /// the request was answered. A new write lists every stage it queued. A
@@ -2000,7 +2000,7 @@ pub struct EncodeStageKeywordField {
 pub struct EncodeGraphNode {
     /// Stable node id: the entity id, the memory id, or a synthetic id for a
     /// literal value node.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// Display name / value. `None` for an entity node that is unnamed: a
     /// renderer chooses its own placeholder rather than reading one here.
@@ -2095,7 +2095,7 @@ pub struct EncodeTraceArtifacts {
 /// One entity artifact in an `EncodeTrace`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeTraceEntity {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// The entity's rendered name; `None` when it is unnamed (no readable
     /// mention). A renderer that must print something chooses its own
@@ -2116,7 +2116,7 @@ pub struct EncodeTraceEntity {
 /// One statement artifact in an `EncodeTrace`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EncodeTraceStatement {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// As [`EnrichedStatement::subject_name`]: `None` when the subject is not
     /// an entity, or is one that is unnamed or gone.
@@ -2500,12 +2500,12 @@ pub enum PremiseUnknownWire {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PremiseClaimWire {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement: WireUuid,
     /// The memory evidencing the claim.
     pub memory: WireMemoryId,
     /// The entity the claim binds as its subject.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub subject: WireUuid,
     pub basis: PremiseBasisWire,
 }
@@ -2579,7 +2579,7 @@ pub struct ClaimView {
     /// `STATEMENT_RETRACT`, `STATEMENT_VOID` and
     /// `STATEMENT_RESOLVE_CONFLICT` name, so a contested answer is
     /// addressable by the operation that closes it.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// Rendered object — the entity's canonical name for an entity object,
     /// the formatted scalar for a literal.
@@ -3241,7 +3241,7 @@ pub struct RecallTraceStatementSource {
     pub memory_id: WireMemoryId,
     /// The statement that surfaced it. This is the handle `STATEMENT_GET`
     /// names, so a caller can read the provenance the row came through.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub statement_id: WireUuid,
     /// The statement's zero-based position in the fused order the projector
     /// walked. This is the position the memory inherited.
@@ -3663,7 +3663,7 @@ pub struct MemoryResult {
     /// Space that owns this memory row — always the calling key's own
     /// space, since recall is isolated to the caller. Echoed for
     /// provenance / routing verification.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub space_id: WireUuid,
     pub session_id: WireSessionId,
     pub session_ordinal: Option<u64>,
@@ -3765,7 +3765,7 @@ pub struct GraphEnrichment {
 /// follow back-references to the entity table.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnrichedEntity {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// The entity's rendered name; `None` when it is unnamed (no readable
     /// mention). A renderer that must print something chooses its own
@@ -3789,7 +3789,7 @@ pub struct EnrichedEntity {
 /// renderer doesn't have to chase predicate-id / object-blob lookups.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnrichedStatement {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub id: [u8; 16],
     /// The subject entity's rendered name. `None` when the subject is not an
     /// entity, or is an entity that is unnamed or gone.

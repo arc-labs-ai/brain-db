@@ -24,9 +24,9 @@ pub struct RelationCreateRequest {
     pub relation_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub from_entity: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub to_entity: WireUuid,
     pub properties_blob: Vec<u8>,
     pub evidence: EvidenceRefWire,
@@ -52,7 +52,7 @@ pub struct RelationCreateRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationGetRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
     pub follow_supersession: bool,
     /// Effective identity this get runs as, on behalf of the authenticated
@@ -68,7 +68,7 @@ pub struct RelationGetRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationSupersedeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub old_relation_id: WireUuid,
     pub new_relation: RelationCreateRequest,
     /// Effective identity this supersede runs as, on behalf of the
@@ -94,7 +94,7 @@ pub struct RelationSupersedeRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationTombstoneRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
@@ -114,7 +114,7 @@ pub struct RelationTombstoneRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationListFromRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub from_entity: WireUuid,
     pub relation_type_filter: String,
     pub label_filter: String,
@@ -136,7 +136,7 @@ pub struct RelationListFromRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationListToRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub to_entity: WireUuid,
     pub relation_type_filter: String,
     pub label_filter: String,
@@ -162,7 +162,7 @@ pub struct RelationListToRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationTraverseRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub start_entity: WireUuid,
     pub relation_types: Vec<String>,
     pub labels: Vec<String>,
@@ -544,7 +544,7 @@ pub struct TraversalPathWire {
 /// Reply to `RELATION_CREATE` (`0x01D0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelationCreateResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub relation_id: WireUuid,
 }
 
@@ -558,7 +558,7 @@ pub struct RelationGetResponse {
 /// Reply to `RELATION_SUPERSEDE` (`0x01D2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelationSupersedeResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub new_relation_id: WireUuid,
     pub version: u32,
 }

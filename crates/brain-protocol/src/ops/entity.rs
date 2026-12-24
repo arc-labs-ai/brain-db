@@ -36,7 +36,7 @@ pub struct EntityCreateRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityGetRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     /// Effective identity this get runs as, on behalf of the authenticated
     /// connection principal. `None` (the common case, and omitted on the wire)
@@ -55,7 +55,7 @@ pub struct EntityGetRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityUpdateRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     /// New canonical_name (the handler treats unchanged-vs-rename
     /// using the same comparison as `entity_update`).
@@ -78,7 +78,7 @@ pub struct EntityUpdateRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityRenameRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub new_canonical_name: String,
     /// Effective identity this rename runs as, on behalf of the
@@ -93,9 +93,9 @@ pub struct EntityRenameRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMergeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub survivor: WireUuid,
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub merged: WireUuid,
     pub confidence: f32,
     pub reason: String,
@@ -112,7 +112,7 @@ pub struct EntityMergeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityUnmergeRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub merged_entity: WireUuid,
     /// Effective identity this unmerge runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -178,7 +178,7 @@ pub struct EntityListRequest {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityTombstoneRequest {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub reason: String,
     /// Effective identity this tombstone runs as, on behalf of the
@@ -288,7 +288,7 @@ mod tests {
 /// value types.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EntityView {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
     /// The entity's open, coarse kind: the detection label key of the
@@ -313,7 +313,7 @@ pub struct EntityView {
     pub updated_at_unix_nanos: Option<u64>,
     /// `[0; 16]` when not merged (the wire form avoids `Option<[u8; 16]>`;
     /// consumers treat all-zero as None).
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub merged_into: WireUuid,
     pub embedding_version: u32,
     pub flags: u32,
@@ -322,7 +322,7 @@ pub struct EntityView {
 /// Reply to `ENTITY_CREATE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityCreateResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub entity_id: WireUuid,
 }
 
@@ -366,7 +366,7 @@ pub struct EntityRenameResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityMergeResponse {
     /// MergeId (the audit row id), not an EntityId.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
     pub grace_period_seconds: u64,
 }
@@ -374,7 +374,7 @@ pub struct EntityMergeResponse {
 /// Reply to `ENTITY_UNMERGE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityUnmergeResponse {
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub restored_entity_id: WireUuid,
 }
 
@@ -401,13 +401,13 @@ pub struct EntityResolveResponse {
     pub confidence: f32,
     /// Populated when outcome == Resolved or Created (single id).
     /// `[0; 16]` for Ambiguous / NotFound.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub resolved_entity: WireUuid,
     /// Populated when outcome == Ambiguous; ranked by score.
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub candidate_ids: Vec<WireUuid>,
     /// `[0; 16]` unless an ambiguity audit was written.
-    #[serde(with = "serde_bytes")]
+    #[serde(with = "crate::cbor::byte_array16")]
     pub audit_id: WireUuid,
 }
 
