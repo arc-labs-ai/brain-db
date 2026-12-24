@@ -126,51 +126,33 @@ There is therefore no heartbeat worker, no node-failure detector, no rebalancer 
 
 ---
 
-## 5. Snapshot Worker
+## 5. Replay checkpoints and backup bundles
 
-**On by default.** Its checkpoint bounds the WAL replay the next restart has to do, which is why it is not opt-in.
+### 5.1 Checkpoint worker
 
-### 5.1 The cycle
+The checkpoint worker polls every half of `[server] boot_replay_budget_ms`, which defaults to 5 000 ms. It compares the bytes a restart would replay with the threshold:
 
-The worker polls every half of the boot replay budget (`[server] boot_replay_budget_ms`, default 5 000). A poll checkpoints only when the log bytes appended since the last checkpoint began reach the derived threshold:
-
-- threshold = replay floor × (budget − poll);
-- replay floor = the larger of the boots' measured replay throughput less `sqrt(n − 1)` standard deviations (`n` boots measured; Cantelli bounds the share of measured replay time slower than it by `1/n`), and the fastest the log has grown between two polls of this process;
-- a boot measures the log bytes recovery read over the wall time it took, and the shard keeps the time-weighted record in `replay-rate` at its root.
-
-The threshold's bytes replay within `budget − poll` at the floor, and the bytes appended during one poll replay within the poll, because a shard cannot append faster than it replays. A shard with no measurement and no observed growth checkpoints whenever its log has grown.
-
-When it checkpoints, it:
-
-1. Takes a snapshot through the injected `SnapshotSource`.
-2. Applies the retention policy, deleting older snapshots but never dropping below `MIN_SNAPSHOTS_KEPT = 1`.
-
-A shard whose HNSW is empty is skipped, so an idle shard does not write redundant `CHECKPOINT` records.
-
-### 5.2 What a snapshot contains
-
-Partial, and the gap matters for restore expectations: `ShardSnapshotSource` persists **the memory HNSW graph** (`SharedHnsw::save_snapshot`), which is what gives a fast index cold-start. Full-shard orchestration — the arena plus metadata-redb plus WAL-tail reflink bundle, its `manifest.json`, and the checkpoint-then-copy sequencing — is **not wired**. A snapshot is an index accelerator, not a backup.
-
-Deployments that want real backups use external tooling against the data directory. That remains the recommendation.
-
-### 5.3 Configuration
-
-One key, the boot replay budget, and the worker derives its threshold and cadence from it:
-
-```toml
-[server]
-boot_replay_budget_ms = 5000
+```text
+threshold = max(0, replay_rate × (budget − poll) − peak_append_rate × longest_checkpoint)
 ```
 
-There is **no `[workers.snapshot]` section** — no `enabled`, no `retention_count`, no `retention_max_age`. Writing one fails boot under `deny_unknown_fields`. The retention policy and `MIN_SNAPSHOTS_KEPT` are code defaults.
+The replay rate is the larger of the floor measured at boot and the fastest WAL growth observed between polls. The shard keeps the time-weighted boot measurements in `replay-rate`. A crash just before a checkpoint finishes can leave the threshold's bytes, one poll's appends and the appends made while the checkpoint ran. At the replay floor, the threshold plus those appends fit the budget when the checkpoint overrun fits the threshold share. When that overrun alone exceeds the share, the budget is unattainable at that cost. The threshold becomes zero, so every poll that sees growth checkpoints. A shard with no measured rate also checkpoints whenever it has replay work.
 
-An operator who wants snapshots off pauses the worker: `POST /v1/workers/snapshot/stop`. On-demand snapshots and restore are admin routes — `POST /v1/snapshots`, `GET /v1/snapshots`, `POST /v1/snapshots/{id}/restore`, `DELETE /v1/snapshots/{id}` — and are independent of this worker.
+The checkpoint appends `CHECKPOINT_BEGIN`, syncs the arena mapping, and makes the sampled applied prefix durable with one durable commit per dirty generation. It then appends `CHECKPOINT_END` and records the durable replay point in shard metadata. The operation makes no backup copy and creates no files under the snapshots root. WAL retention can force the same operation when the log crosses its retained-byte limit.
+
+### 5.2 Snapshot worker
+
+The snapshot worker writes a restorable bundle once per `[workers] snapshot_interval_sec` (3 600 seconds by default). The bundle contains the arena, metadata, WAL tail and a manifest with file digests. Available HNSW dumps in the bundle can accelerate boot. Creating a bundle first establishes a durable checkpoint, but backup cadence never gates replay checkpoints.
+
+The worker keeps up to seven bundles and expires those at least 30 days old. It always preserves the newest bundle. These are code defaults.
+
+Both workers are enabled by default, wait one interval before running, and skip shards whose memory HNSW is empty. The on-demand snapshot routes operate independently of the snapshot worker's cadence.
 
 ---
 
 ## 6. The "all workers" list
 
-Twelve of the 32 `WorkerKind` variants belong to the **substrate maintenance** family. The other twenty are in [`00_purpose.md`](00_purpose.md) and [`06_typed_graph_workers.md`](06_typed_graph_workers.md).
+Eleven `WorkerKind` variants belong to the **substrate maintenance** family. The other workers are in [`00_purpose.md`](00_purpose.md) and [`06_typed_graph_workers.md`](06_typed_graph_workers.md).
 
 Each row's key is the one `[workers]` cadence key that governs it. There is no `[workers.<name>]` section for any of them, and no `enabled` key for any of them:
 
@@ -178,7 +160,6 @@ Each row's key is the one `[workers]` cadence key that governs it. There is no `
 |---|---|---|---|
 | Decay | `decay` | `decay_interval_sec` | 3 600 |
 | Access boost | `access_boost` | **none** | 10 s, a property of the build |
-| Consolidation | `consolidation` | `consolidation_interval_sec` | 300 |
 | HNSW maintenance | `hnsw_maintenance` | `hnsw_maintenance_interval_sec` | 300 |
 | Idempotency cleanup | `idempotency_cleanup` | `idempotency_cleanup_interval_sec` | 3 600 |
 | Slot reclamation | `slot_reclamation` | `slot_reclamation_interval_sec` | 600 |
@@ -186,9 +167,10 @@ Each row's key is the one `[workers]` cadence key that governs it. There is no `
 | Edge scrub | `edge_scrub` | `edge_scrub_interval_sec` | 1 800 |
 | Counter reconciliation | `counter_reconcile` | `counter_reconciliation_interval_sec` | 3 600 |
 | Embedder cache eviction | `embedder_cache_evict` | `embedder_cache_eviction_interval_sec` | 60 |
-| Snapshot | `snapshot` | — (derived from `[server] boot_replay_budget_ms`) | budget ÷ 2 |
+| Snapshot | `snapshot` | `snapshot_interval_sec` | 3 600 |
+| Replay checkpoint | `checkpoint` | none | boot replay budget ÷ 2 |
 
-Ten of the twelve workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
+Nine of the eleven workers have cadence keys. The registry name is also the `worker=` metric label and the `{name}` in `POST /v1/workers/{name}/{stop|start|run-now}`. The keys for `counter_reconcile` and `embedder_cache_evict` are `counter_reconciliation_interval_sec` and `embedder_cache_eviction_interval_sec`, respectively.
 
 All run per-shard. No server-global or cluster worker exists (§4).
 

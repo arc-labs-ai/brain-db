@@ -22,7 +22,7 @@ use support_harness::{KeywordDispatcher, Server};
 use support_native_workload::{recall, SUBJECT};
 
 const SPACE: Space = Space::new("latency", "workload");
-const WORKERS: [WorkerKind; 10] = [
+const WORKERS: [WorkerKind; 11] = [
     WorkerKind::Decay,
     WorkerKind::AccessBoost,
     WorkerKind::HnswMaintenance,
@@ -33,6 +33,7 @@ const WORKERS: [WorkerKind; 10] = [
     WorkerKind::CounterReconcile,
     WorkerKind::EmbedderCacheEvict,
     WorkerKind::Snapshot,
+    WorkerKind::Checkpoint,
 ];
 
 async fn fixture(data: &std::path::Path) -> (Server, Client) {

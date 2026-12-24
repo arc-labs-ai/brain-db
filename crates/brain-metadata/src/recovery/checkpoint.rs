@@ -16,6 +16,7 @@
 
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::CheckpointEndPayload;
+use redb::ReadableTable;
 
 use crate::checkpoint_progress::CheckpointState;
 use crate::db::MetadataDb;
@@ -24,6 +25,14 @@ use crate::tables::checkpoint::{CheckpointMeta, CHECKPOINTS_TABLE};
 use super::transient;
 
 impl MetadataDb {
+    /// The largest recorded checkpoint ID, used to allocate a fresh ID on boot.
+    pub fn last_checkpoint_id(&self) -> Result<Option<u64>, MetadataSinkError> {
+        let read = self.read_txn().map_err(transient)?;
+        let table = read.open_table(CHECKPOINTS_TABLE).map_err(transient)?;
+        let last = table.last().map_err(transient)?;
+        Ok(last.map(|(key, _)| key.value()))
+    }
+
     /// Note the start of a checkpoint so the matching
     /// [`Self::record_checkpoint_end`] can stamp its row with the real
     /// start time.
@@ -81,7 +90,6 @@ impl MetadataDb {
 mod tests {
     use super::*;
     use brain_storage::recovery::MetadataSink;
-    use redb::ReadableTable;
 
     const TS: u64 = 1_700_000_000_000_000_000;
 
@@ -91,6 +99,21 @@ mod tests {
             durable_lsn,
             arena_capacity: 1024,
         }
+    }
+
+    #[test]
+    fn last_checkpoint_id_is_the_highest_recorded_key_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.redb");
+        {
+            let db = MetadataDb::open(&path).unwrap();
+            assert_eq!(db.last_checkpoint_id().unwrap(), None);
+            // Record the larger ID first and the smaller ID at a later WAL position.
+            db.record_checkpoint_end(11, TS, &end(8, 10)).unwrap();
+            db.record_checkpoint_end(12, TS, &end(3, 11)).unwrap();
+        }
+        let db = MetadataDb::open(&path).unwrap();
+        assert_eq!(db.last_checkpoint_id().unwrap(), Some(8));
     }
 
     #[test]

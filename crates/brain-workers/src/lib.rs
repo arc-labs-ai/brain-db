@@ -51,9 +51,9 @@ pub use worker::{drive_batch, Worker};
 // Each worker module is re-exported at the crate root, so a worker type
 // is reachable as `brain_workers::<worker>::<Type>`.
 pub use workers::{
-    access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
-    counter_reconcile, decay, edge_scrub, extractor, hnsw_maint, idempotency_cleanup, slot_reclaim,
-    snapshot, space_link, temporal_edge, wal_retention,
+    access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, checkpoint,
+    confidence_sweep, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
+    idempotency_cleanup, slot_reclaim, snapshot, space_link, temporal_edge, wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -72,6 +72,10 @@ pub use workers::cache_evict::{
 pub use workers::causal_edge::{
     CausalEdgeKnobs, CausalEdgeWorker, DEFAULT_MAX_CAUSE_MEMORIES, DEFAULT_MAX_EFFECT_MEMORIES,
     DEFAULT_MAX_RELATED_STATEMENTS,
+};
+pub use workers::checkpoint::{
+    CheckpointFuture, CheckpointSource, CheckpointSourceError, CheckpointWorker,
+    DisabledCheckpointSource, ReplayBudget, WalProgress,
 };
 pub use workers::confidence_sweep::{ConfidenceSweepKnobs, ConfidenceSweepWorker};
 pub use workers::counter_reconcile::CounterReconcileWorker;
@@ -98,8 +102,8 @@ pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOT
 pub use workers::llm_cache_sweeper::LlmCacheSweeper;
 pub use workers::slot_reclaim::SlotReclamationWorker;
 pub use workers::snapshot::{
-    decide_retention, DisabledSnapshotSource, ReplayBudget, RetentionPolicy, SnapshotDesc,
-    SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker, WalProgress,
+    decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
+    SnapshotSource, SnapshotSourceError, SnapshotWorker,
 };
 pub use workers::space_link::{
     SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
@@ -110,9 +114,8 @@ pub use workers::temporal_edge::{
     DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD, DEFAULT_WEIGHT_MIN, DEFAULT_WINDOW_SECONDS,
 };
 pub use workers::wal_retention::{
-    decide_deletions, CheckpointDesc, CheckpointFuture, DeleteFuture, DisabledWalRetentionSource,
-    SegmentDesc, SegmentListFuture, WalRetentionSource, WalRetentionSourceError,
-    WalRetentionWorker,
+    decide_deletions, CheckpointDesc, DeleteFuture, DisabledWalRetentionSource, SegmentDesc,
+    SegmentListFuture, WalRetentionSource, WalRetentionSourceError, WalRetentionWorker,
 };
 pub use workers::{
     DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,

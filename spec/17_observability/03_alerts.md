@@ -81,7 +81,7 @@ Pre-shard refusals contribute to the denominator with `shard="none"`. The
 - alert: BrainCheckpointStalled
   expr: |
     time() - max by (shard) (
-      brain_worker_last_run_unixtime{worker="snapshot"}
+      brain_worker_last_run_unixtime{worker="checkpoint"}
     ) > 10800
   for: 15m
   severity: critical
@@ -92,13 +92,11 @@ A checkpoint bounds how much WAL the next restart has to replay. When
 checkpointing stops, recovery time grows without bound and WAL retention has
 nothing to retire against.
 
-`brain_metadata_last_checkpoint_unixtime` is not emitted, so the alert has to
-watch the worker that writes CHECKPOINT records — the **snapshot** worker, not
-the WAL-retention worker; retention deletes segments a checkpoint has already
-made redundant, so it is downstream of the problem, not the problem. Pair the
-staleness check with `brain_wal_segments`, which is what actually grows when
-checkpointing stalls, and which has the advantage of being a direct measure
-rather than a proxy:
+The `checkpoint` worker polls every half of `[server] boot_replay_budget_ms`
+and runs a checkpoint when the WAL reaches its derived byte threshold.
+`last_run` records attempted polls, so the first rule detects a stopped worker.
+The segment growth rule catches a shard whose worker polls while checkpoints
+keep failing.
 
 ```yaml
 - alert: BrainWalSegmentsGrowing
@@ -108,64 +106,19 @@ rather than a proxy:
   summary: "WAL segment count is growing on shard {{ $labels.shard }}"
 ```
 
-The snapshot worker polls every half of `[server] boot_replay_budget_ms` and
-checkpoints only once the log bytes since the last checkpoint reach its derived
-threshold. `last_run` records every attempted poll, so `10800` is far past any
-poll period and the first rule catches a stopped worker; a worker that polls
-but whose checkpoints fail shows as the segment growth the second rule watches.
+Backups run on `[workers] snapshot_interval_sec` with a 3 600-second default.
+WAL retention runs on `[workers] wal_retention_interval_sec` with a 60-second
+default and deletes segments the durable checkpoint already covers.
 
-The nine `[workers] *_interval_sec` keys reach their workers. `WorkersConfig::maintenance_worker_configs()`
-resolves each key against the built-in default for its kind
-(`crates/brain-server/src/config/mod.rs:666-674`), the resolved array is ferried
-into the per-shard spawn config (`crates/brain-server/src/lib.rs:761`), and
-`register_phase8_workers` applies it per worker by reading the kind off the
-instance (`crates/brain-server/src/shard/mod.rs:2692-2734`). A test asserts the
-inventory and that every declared cadence arrives, with non-default probes so a
-carried field cannot be mistaken for an ignored one
-(`crates/brain-server/src/config/mod.rs:2146-2270`).
+Eleven maintenance workers have nine `[workers] *_interval_sec` keys.
+`access_boost` uses its built-in cadence, and `checkpoint` derives its poll from
+the replay budget. An omitted cadence key uses the worker's default. Snapshot
+cadence and the replay budget are applied at restart. Worker controls expose
+`stop`, `start` and `run-now`.
 
-Two keys have no cadence surface and keep their built-in tick: `access_boost`
-and `snapshot` are registered maintenance workers with no key at all — eleven
-workers, nine keys (`crates/brain-server/src/config/mod.rs:662-664`) — and an omitted key
-leaves its worker on the built-in cadence.
-
-**The cadence is restart-only.** The scheduler reads it once into `cfg` before
-entering its loop (`crates/brain-workers/src/scheduler.rs:377`) and sleeps on
-`cfg.interval` every iteration (`:462`), so changing the TOML needs a restart;
-`POST /v1/config` refuses every key but `monitoring.logging.level`. The
-worker-control routes offer `stop`, `start` and `run-now` — `run-now` is the
-only way to make a worker act off-cadence without one.
-
-**Two reasons this alert must not fire on a healthy shard**, both of which an
-age-based rule gets wrong by default:
-
-- A shard whose index is empty **never checkpoints at all**. Both the worker
-  and the shutdown path skip it, so that a shard which never received an encode
-  does not write a redundant `CHECKPOINT_BEGIN`/`END` pair and throw off
-  consumers that reason about exact LSN positions
-  (`crates/brain-workers/src/workers/snapshot.rs:228-239`,
-  `crates/brain-server/src/shard/mod.rs:5160-5175`). Gate the rule on the shard
-  holding data — `and on(shard) brain_hnsw_node_count > 0`.
-- The worker skips its first tick
-  (`crates/brain-workers/src/workers/snapshot.rs:212-215`), so the earliest
-  checkpoint on a fresh process is one interval in. Give the rule a startup
-  grace longer than the configured cadence, or it pages on every deploy.
-
-There is also **no checkpoint worker** to look for: `WorkerKind` has no
-`Checkpoint` variant, and the shared `write_checkpoint` helper has no
-non-test caller — every production CHECKPOINT pair comes from a copy inlined in
-`take_snapshot`, so the arena borrow never spans an `await`
-(`crates/brain-server/src/shard/adapters.rs:540-560`). Three things produce one:
-the hourly snapshot worker, graceful shutdown, and
-`POST /v1/snapshots?shard=N`. Watching the `snapshot` worker therefore covers
-the only automatic producer.
-
-Do not confuse this cadence with WAL retention's, which is a different worker
-doing a different job — retention deletes segments a checkpoint has already
-made redundant. Its default is **60 s**
-(`crates/brain-workers/src/config.rs:160`), overridable by
-`[workers] wal_retention_interval_sec` through the same path as the snapshot
-key. Retention cadence says nothing about when a checkpoint last completed.
+The checkpoint worker waits one poll before its first cycle and skips when the
+shard's memory index is empty. Allow for startup grace when alerting on the
+worker's last-run timestamp.
 
 ## 4. High alerts
 

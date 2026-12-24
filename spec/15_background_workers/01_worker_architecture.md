@@ -169,14 +169,17 @@ Workers self-rate-limit by sleeping between cycles. Default intervals:
 
 - Decay: every 1 hour.
 - Access boost: every 10 seconds.
-- Consolidation: every 5 minutes (with threshold trigger).
 - index maintenance check: every 5 minutes.
 - Idempotency cleanup: every 1 hour.
 - Slot reclamation: every 10 minutes.
 - WAL retention: every 1 minute.
 
-Eleven maintenance cadences can be overridden from `[workers]`; everything
-else, including `access_boost`'s tick, is a property of the build (§16).
+- Backup bundles every hour.
+- Replay checkpoint polls every half of the boot replay budget.
+
+Nine of the eleven maintenance cadences can be overridden from `[workers]`.
+Access boost uses a built-in cadence, and replay checkpoints use the server's
+boot replay budget (§16).
 
 ## 12. What happens under load
 
@@ -245,7 +248,7 @@ section with their own knobs.
 # Sleep between cycles, in seconds. Omitting a key leaves the built-in
 # cadence. Each value must be >= 1; a zero is refused at boot.
 decay_interval_sec = 3600
-consolidation_interval_sec = 300
+snapshot_interval_sec = 3600
 hnsw_maintenance_interval_sec = 300
 idempotency_cleanup_interval_sec = 3600
 slot_reclamation_interval_sec = 600
@@ -270,13 +273,12 @@ retention_seconds = 0      # 0 keeps superseded rows forever
 
 Rules the shape implies:
 
-- **A cadence is read once, at registration**, and kept for the life of the
-  process, so changing one needs a restart. The eleven keys are held in a
-  fixed-width table paired with the worker kind each governs, precisely so a
-  key cannot be added to the file and never arrive at a scheduler — an
-  operator who edits a value that reaches nothing sees no error and no change.
-- **`access_boost` has no key.** Twelve maintenance workers, eleven cadences:
-  its tick is a property of the build.
+- **Ten maintenance workers have cadence keys.** Registration resolves each
+  of them against its default. The embedder-cache eviction cadence supports
+  live reload. The other nine take effect at restart.
+- **Access boost and checkpoint have no cadence keys in `[workers]`.** Access
+  boost uses its built-in tick, and checkpoint polls at half of
+  `[server] boot_replay_budget_ms`.
 - **Unknown keys are refused** (`deny_unknown_fields`), so a typo fails boot
   rather than being silently ignored.
 - **Not every knob is configurable.** The audit-log sweeper's 90-day

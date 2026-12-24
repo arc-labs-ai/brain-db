@@ -99,7 +99,11 @@ aws s3 sync <data_dir>/0/snapshots/00000000000000001234/ \
   s3://my-brain-backups/shard-0/1234/
 ```
 
-**There is no off-site uploader to configure.** The snapshot worker has exactly one knob — `[server] boot_replay_budget_ms` — and Brain has no cloud-storage integration of any kind. Taking bundles off the machine is entirely the operator's, with standard tools.
+The snapshot worker takes one backup bundle per `[workers] snapshot_interval_sec`.
+At the hourly default, seven retained bundles provide about seven hours of
+backup history. Replay checkpoints follow `[server] boot_replay_budget_ms` and
+leave backup retention alone. Operators use their own tools to ship bundles
+off-site.
 
 ## 5. Snapshot retention policy
 

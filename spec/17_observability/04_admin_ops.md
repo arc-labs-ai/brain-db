@@ -238,8 +238,8 @@ spawn config (`crates/brain-server/src/lib.rs:761`), and applied per worker by
 `register_phase8_workers`, which reads the kind off the instance so a cadence
 cannot be paired with the wrong worker
 (`crates/brain-server/src/shard/mod.rs:2692-2734`). An omitted key leaves its
-worker on the built-in cadence. `access_boost` is the twelfth registered
-maintenance worker and has no key — twelve workers, eleven keys.
+worker on the built-in cadence. `access_boost` and the replay `checkpoint` worker have no key — eleven
+maintenance workers, nine keys.
 
 Two limits on that tunability:
 

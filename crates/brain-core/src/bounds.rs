@@ -50,7 +50,7 @@ use std::sync::OnceLock;
 mod replay;
 
 pub use replay::{
-    checkpoint_interval, CheckpointInterval, ReplayRate, ReplayRateParts,
+    checkpoint_interval, CheckpointInterval, CheckpointOverrun, ReplayRate, ReplayRateParts,
     DEFAULT_BOOT_REPLAY_BUDGET,
 };
 
@@ -1878,7 +1878,7 @@ fn checkpoint_interval_keeps_replay_under_the_boot_budget() {
         Duration::from_millis(1),
         Duration::from_secs(60),
     ] {
-        let interval = checkpoint_interval(floor, budget);
+        let interval = checkpoint_interval(floor, budget, CheckpointOverrun::NONE);
         let worst_replay = interval.wal_bytes() as f64 / floor + interval.poll().as_secs_f64();
         assert!(
             worst_replay <= budget.as_secs_f64() * (1.0 + 1e-12),

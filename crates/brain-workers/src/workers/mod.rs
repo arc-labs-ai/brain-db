@@ -14,6 +14,7 @@ pub mod auto_edge;
 pub mod backfill;
 pub mod cache_evict;
 pub mod causal_edge;
+pub mod checkpoint;
 pub mod confidence_sweep;
 pub mod counter_reconcile;
 mod cycle_deadline;

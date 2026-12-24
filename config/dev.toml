@@ -151,9 +151,8 @@ query_embed_hedge_ms = 450
 # leaves the built-in cadence in place. Each value must be >= 1; a zero is
 # refused at boot.
 #
-# `access_boost` has no key here — its tick is a property of the build — and
-# neither has the snapshot worker, which polls at the cadence
-# `[server] boot_replay_budget_ms` derives.
+# The access-boost worker uses its built-in cadence. The replay checkpoint is
+# driven by `[server] boot_replay_budget_ms`.
 #
 # `hnsw_maintenance_interval_sec` is how often a shard's tombstone ratio is
 # CHECKED, not how often the index is reclaimed. Above 0.30 the check rebuilds
@@ -161,6 +160,8 @@ query_embed_hedge_ms = 450
 # rebuild is due, so a workload sitting in that band reclaims nothing however
 # often it is checked.
 [workers]
+# Backup bundle cadence in seconds. The hourly default is 60 × 60 seconds.
+snapshot_interval_sec = 3600
 decay_interval_sec = 3600
 edge_scrub_interval_sec = 1800
 wal_retention_interval_sec = 60

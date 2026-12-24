@@ -768,6 +768,8 @@ fn default_cadence_table_is_pinned() {
             true,
         ),
         (WorkerKind::Snapshot, Duration::from_secs(3600), true),
+        // The kind inherits the hourly backup row. The worker supplies its actual poll.
+        (WorkerKind::Checkpoint, Duration::from_secs(3600), true),
     ];
     for (kind, interval, enabled) in cases {
         let cfg = WorkerConfig::defaults_for(*kind);

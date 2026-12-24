@@ -191,28 +191,61 @@ impl CheckpointInterval {
     }
 }
 
-/// The checkpoint interval that keeps a restart's replay within `budget` when
-/// replay runs at no less than `replay_bytes_per_sec`.
+/// The cost of the appends made while a checkpoint is in progress.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckpointOverrun {
+    duration: Duration,
+    append_bytes_per_sec: f64,
+}
+
+impl CheckpointOverrun {
+    pub const NONE: Self = Self::new(Duration::ZERO, 0.0);
+
+    #[must_use]
+    pub const fn new(duration: Duration, append_bytes_per_sec: f64) -> Self {
+        Self {
+            duration,
+            append_bytes_per_sec,
+        }
+    }
+}
+
+/// The threshold and poll cadence for a restart's replay budget.
 ///
-/// A restart replays the bytes the threshold admits plus whatever the shard
-/// appended between the poll that last found the log under the threshold and
-/// the crash. The second share replays within one poll period because a shard
-/// cannot append faster than it replays: replaying a record applies the same
-/// state change its write applied, without the client round trip or the sync
-/// wait. So the threshold covers `budget - poll` at the floor rate, and the
-/// overshoot covers `poll`.
+/// A crash just before a checkpoint ends can leave the threshold's bytes,
+/// one poll's appends and the appends made while the checkpoint ran. Appends
+/// never outrun replay, so each of the latter two shares replays within its
+/// own time. Reserving their cost keeps
+/// `threshold / rate + (poll + duration) * append_rate / rate <= budget`.
 ///
-/// The poll period is half the budget. A saturated shard checkpoints once per
-/// `budget - poll` and polls once per `poll`, and `1/poll + 1/(budget - poll)`
-/// is smallest at `poll = budget / 2`.
+/// The worker polls every half-budget. If checkpoint appends alone exceed
+/// the threshold's share, the threshold is zero and every poll with replay
+/// work checkpoints. The budget is unattainable at that checkpoint cost.
 #[must_use]
-pub fn checkpoint_interval(replay_bytes_per_sec: f64, budget: Duration) -> CheckpointInterval {
+pub fn checkpoint_interval(
+    replay_bytes_per_sec: f64,
+    budget: Duration,
+    overrun: CheckpointOverrun,
+) -> CheckpointInterval {
     let poll = budget / 2;
     let threshold_share = budget.saturating_sub(poll).as_secs_f64();
-    let wal_bytes = if replay_bytes_per_sec.is_finite() && replay_bytes_per_sec > 0.0 {
-        // `as` saturates at u64::MAX and truncates toward zero, which keeps the
-        // threshold at or under the bytes the share replays.
-        (replay_bytes_per_sec * threshold_share) as u64
+    let append = overrun.append_bytes_per_sec;
+    let wal_bytes = if replay_bytes_per_sec.is_finite()
+        && replay_bytes_per_sec > 0.0
+        && append.is_finite()
+        && append >= 0.0
+    {
+        let duration = overrun.duration.as_secs_f64();
+        let available = replay_bytes_per_sec * threshold_share;
+        let overrun_bytes = append * duration;
+        let bytes = if available.is_infinite() && overrun_bytes.is_infinite() {
+            // Subtract times before multiplying when both byte counts overflow.
+            replay_bytes_per_sec * (threshold_share - (append / replay_bytes_per_sec) * duration)
+        } else {
+            available - overrun_bytes
+        };
+        // The cast saturates at zero or u64::MAX and rounds toward zero.
+        bytes as u64
     } else {
         0
     };
@@ -271,7 +304,8 @@ mod tests {
 
     #[test]
     fn an_unmeasured_rate_admits_no_bytes() {
-        let interval = checkpoint_interval(0.0, DEFAULT_BOOT_REPLAY_BUDGET);
+        let interval =
+            checkpoint_interval(0.0, DEFAULT_BOOT_REPLAY_BUDGET, CheckpointOverrun::NONE);
         assert_eq!(interval.wal_bytes(), 0);
         assert!(interval.is_due(1));
         assert!(!interval.is_due(0), "an unchanged log needs no checkpoint");
@@ -296,7 +330,7 @@ mod tests {
             prop_assert!(floor > 0.0);
 
             let budget = Duration::from_millis(budget_ms);
-            let interval = checkpoint_interval(floor, budget);
+            let interval = checkpoint_interval(floor, budget, CheckpointOverrun::NONE);
             let threshold_secs = interval.wal_bytes() as f64 / floor;
             let share = budget.saturating_sub(interval.poll()).as_secs_f64();
             prop_assert!(threshold_secs <= share * (1.0 + 1e-12));
@@ -311,6 +345,33 @@ mod tests {
                 .map(|(_, e)| e.as_secs_f64())
                 .sum();
             prop_assert!(slower / total <= 1.0 / samples.len() as f64 + 1e-9);
+        }
+
+        #[test]
+        fn checkpoint_interval_reserves_bytes_appended_during_the_checkpoint(
+            // Span fractional rates through GiB/s, durations from zero through an hour,
+            // and any ratio of append throughput up to the replay floor.
+            floor in 0.001f64..=(1u64 << 40) as f64,
+            fraction in f64::EPSILON..=1.0f64,
+            checkpoint_ns in 0u64..=3_600_000_000_000,
+            budget_ns in 1u64..=3_600_000_000_000,
+        ) {
+            let budget = Duration::from_nanos(budget_ns);
+            let duration = Duration::from_nanos(checkpoint_ns);
+            let append = floor * fraction;
+            let interval = checkpoint_interval(floor, budget, CheckpointOverrun::new(duration, append));
+            let share = (budget - interval.poll()).as_secs_f64();
+            let elapsed = duration.as_secs_f64();
+            if append * elapsed <= floor * share {
+                let replay = (interval.wal_bytes() as f64 + (interval.poll().as_secs_f64() + elapsed) * append) / floor;
+                // The tolerance allows rounding in the independent floating-point calculation.
+                prop_assert!(replay <= budget.as_secs_f64() * (1.0 + 1e-12));
+            } else {
+                prop_assert_eq!(interval.wal_bytes(), 0);
+            }
+
+            let without_overrun = checkpoint_interval(floor, budget, CheckpointOverrun::NONE);
+            prop_assert_eq!(without_overrun.wal_bytes(), (floor * share) as u64);
         }
 
         /// Boots of equal duration never measured slower than the floor.

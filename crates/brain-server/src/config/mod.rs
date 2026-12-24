@@ -510,8 +510,8 @@ pub struct ServerConfig {
     #[serde(default = "default_request_deadline_ms")]
     pub request_deadline_ms: std::num::NonZeroU32,
     /// Milliseconds a restart may spend replaying the log. The checkpoint
-    /// interval is derived from it and the measured replay throughput, so a
-    /// shard checkpoints often enough that its next boot replays within it.
+    /// interval is derived from it, the replay throughput and the measured
+    /// checkpoint duration.
     /// Default 5 000.
     #[serde(default = "default_boot_replay_budget_ms")]
     pub boot_replay_budget_ms: std::num::NonZeroU32,
@@ -1077,6 +1077,8 @@ fn default_resolver_embed_threshold() -> f32 {
 #[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
+    /// Time between restorable backup bundles.
+    pub snapshot_interval_sec: Option<u64>,
     pub hnsw_maintenance_interval_sec: Option<u64>,
     pub idempotency_cleanup_interval_sec: Option<u64>,
     pub slot_reclamation_interval_sec: Option<u64>,
@@ -1192,12 +1194,11 @@ impl WorkersConfig {
     /// The array is fixed-width: a key cannot drop out of the inventory
     /// without a compile error.
     ///
-    /// `access_boost` and `snapshot` are deliberately absent: ten
-    /// maintenance workers, eight keys. `access_boost`'s tick is a property of
-    /// the build, and `snapshot` polls at the cadence `[server]
-    /// boot_replay_budget_ms` derives.
+    /// Eleven maintenance workers have nine cadence keys. `access_boost`
+    /// uses its built-in tick and `checkpoint` polls at the cadence derived
+    /// from `[server] boot_replay_budget_ms`.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 8] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 9] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -1207,6 +1208,7 @@ impl WorkersConfig {
         };
         [
             resolve(WorkerKind::Decay, self.decay_interval_sec),
+            resolve(WorkerKind::Snapshot, self.snapshot_interval_sec),
             resolve(
                 WorkerKind::HnswMaintenance,
                 self.hnsw_maintenance_interval_sec,
@@ -2790,6 +2792,7 @@ impl Config {
         // Optional maintenance cadences: only constrained when set.
         for (name, v) in [
             ("workers.decay_interval_sec", w.decay_interval_sec),
+            ("workers.snapshot_interval_sec", w.snapshot_interval_sec),
             (
                 "workers.hnsw_maintenance_interval_sec",
                 w.hnsw_maintenance_interval_sec,
@@ -3465,6 +3468,14 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     }
 
     #[test]
+    fn snapshot_cadence_refuses_zero() {
+        let mut cfg = Config::for_tests();
+        cfg.workers = toml::from_str("snapshot_interval_sec = 0").unwrap();
+        let error = cfg.validate_post().unwrap_err().to_string();
+        assert!(error.contains("workers.snapshot_interval_sec"), "{error}");
+    }
+
+    #[test]
     fn frame_reclaim_rejects_zero_frame_ceiling() {
         let parsed: FrameReclaimTestConfig =
             toml::from_str("[workers.frame_reclaim]\nframe_ceiling = 0\n").unwrap();
@@ -3615,6 +3626,8 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     fn every_workers_cadence_reaches_its_worker() {
         let cfg = WorkersConfig {
             decay_interval_sec: Some(1_001),
+            // Each cadence probe uses a distinct value away from its default.
+            snapshot_interval_sec: Some(1_002),
             hnsw_maintenance_interval_sec: Some(1_003),
             idempotency_cleanup_interval_sec: Some(1_004),
             slot_reclamation_interval_sec: Some(1_005),
@@ -3627,6 +3640,7 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
 
         let WorkersConfig {
             decay_interval_sec,
+            snapshot_interval_sec,
             hnsw_maintenance_interval_sec,
             idempotency_cleanup_interval_sec,
             slot_reclamation_interval_sec,
@@ -3654,6 +3668,11 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
                 "workers.decay_interval_sec",
                 WorkerKind::Decay,
                 decay_interval_sec,
+            ),
+            (
+                "workers.snapshot_interval_sec",
+                WorkerKind::Snapshot,
+                snapshot_interval_sec,
             ),
             (
                 "workers.hnsw_maintenance_interval_sec",
@@ -3758,15 +3777,13 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             );
         }
 
-        // `access_boost` is a registered maintenance worker with no cadence
-        // key. It must not appear here, or registration would claim a cadence
-        // no config declares.
-        assert!(
-            !resolved
-                .iter()
-                .any(|(kind, _)| *kind == WorkerKind::AccessBoost),
-            "access_boost has no [workers] key and must resolve no cadence"
-        );
+        for kind in [WorkerKind::AccessBoost, WorkerKind::Checkpoint] {
+            assert!(
+                !resolved.iter().any(|(declared, _)| *declared == kind),
+                "{} has no [workers] key and must resolve no cadence",
+                kind.name()
+            );
+        }
     }
 
     #[test]

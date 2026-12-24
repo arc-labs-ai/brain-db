@@ -17,20 +17,13 @@ use brain_ops::{OpsContext, RealWriterHandle};
 use brain_planner::WriterHandle;
 use brain_workers::snapshot::{DeleteFuture, ListFuture, TakeFuture};
 use brain_workers::{
-    decide_retention, DisabledSnapshotSource, ReplayBudget, RetentionPolicy, SnapshotDesc,
-    SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker, WalProgress, Worker,
-    WorkerConfig, WorkerContext, WorkerKind,
+    decide_retention, CheckpointFuture, CheckpointSource, CheckpointWorker, DisabledSnapshotSource,
+    RetentionPolicy, SnapshotDesc, SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker,
+    WalProgress, Worker, WorkerConfig, WorkerContext, WorkerKind,
 };
 use parking_lot::Mutex;
 
 const DAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
-
-/// A log that has grown since the last checkpoint, with no measured replay
-/// rate: the worker's first poll finds a checkpoint due.
-const GROWN_LOG: WalProgress = WalProgress {
-    appended_bytes: 1,
-    since_checkpoint_bytes: 1,
-};
 
 // ---------------------------------------------------------------------------
 // Fixture.
@@ -85,7 +78,7 @@ fn make_ops_context() -> (Rc<OpsContext>, tempfile::TempDir) {
 }
 
 async fn run_one(
-    worker: &SnapshotWorker,
+    worker: &dyn Worker,
     ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -228,7 +221,8 @@ struct StubSource {
     next_id: AtomicU64,
     snapshots: Mutex<Vec<SnapshotDesc>>,
     deleted: Arc<Mutex<Vec<SnapshotId>>>,
-    take_age_offset_nanos: u64,
+    now: Cell<Option<u64>>,
+    checkpoints: Cell<u64>,
 }
 
 impl StubSource {
@@ -237,7 +231,8 @@ impl StubSource {
             next_id: AtomicU64::new(1),
             snapshots: Mutex::new(Vec::new()),
             deleted: Arc::new(Mutex::new(Vec::new())),
-            take_age_offset_nanos: 0,
+            now: Cell::new(None),
+            checkpoints: Cell::new(0),
         })
     }
 }
@@ -245,7 +240,7 @@ impl StubSource {
 impl SnapshotSource for StubSource {
     fn take_snapshot(&self) -> TakeFuture<'_> {
         let id = SnapshotId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let taken_at = now_unix_nanos().saturating_sub(self.take_age_offset_nanos);
+        let taken_at = self.now.get().unwrap_or_else(now_unix_nanos);
         self.snapshots.lock().push(SnapshotDesc {
             id,
             taken_at_unix_nanos: taken_at,
@@ -262,9 +257,6 @@ impl SnapshotSource for StubSource {
         self.deleted.lock().push(id);
         Box::pin(async move { Ok(()) })
     }
-    fn wal_progress(&self) -> WalProgress {
-        GROWN_LOG
-    }
 }
 
 struct FailingSource;
@@ -277,9 +269,6 @@ impl SnapshotSource for FailingSource {
     }
     fn delete_snapshot(&self, _: SnapshotId) -> DeleteFuture<'_> {
         Box::pin(async { Err(SnapshotSourceError::Failed("io".into())) })
-    }
-    fn wal_progress(&self) -> WalProgress {
-        GROWN_LOG
     }
 }
 
@@ -324,9 +313,6 @@ impl SnapshotSource for FailingTakeSource {
     fn delete_snapshot(&self, id: SnapshotId) -> DeleteFuture<'_> {
         self.deleted.lock().push(id);
         Box::pin(async move { Ok(()) })
-    }
-    fn wal_progress(&self) -> WalProgress {
-        GROWN_LOG
     }
 }
 
@@ -421,12 +407,12 @@ fn enabled_worker_deletes_old_snapshots_per_retention() {
 // ===========================================================================
 
 #[test]
-fn default_config_enabled_and_worker_skips_first_tick() {
+fn backups_default_to_an_hour_and_skip_the_first_tick() {
     glommio_run(|| async {
-        let cfg = WorkerConfig::defaults_for(WorkerKind::Snapshot);
-        assert!(cfg.enabled, "Snapshot enabled by default post-Task-3");
-        // skip-first-tick is a Worker trait method, not a config knob.
         let worker = SnapshotWorker::new(Rc::new(DisabledSnapshotSource));
+        assert!(worker.config().enabled);
+        // One hour is sixty minutes of sixty seconds.
+        assert_eq!(worker.config().interval, Duration::from_secs(60 * 60));
         assert!(
             brain_workers::Worker::skip_first_tick(&worker),
             "Snapshot worker skips its first tick"
@@ -448,83 +434,60 @@ where
         .expect("test executor join")
 }
 
-// ===========================================================================
-// Replay-budget trigger.
-// ===========================================================================
+impl CheckpointSource for StubSource {
+    fn checkpoint(&self) -> CheckpointFuture<'_> {
+        Box::pin(async move {
+            self.checkpoints.set(self.checkpoints.get() + 1);
+            Ok(())
+        })
+    }
 
-/// Reports whatever log growth the test sets and counts the checkpoints taken.
-struct GrowingLogSource {
-    progress: Cell<WalProgress>,
-    taken: Cell<u64>,
-}
-
-impl SnapshotSource for GrowingLogSource {
-    fn take_snapshot(&self) -> TakeFuture<'_> {
-        self.taken.set(self.taken.get() + 1);
-        let id = SnapshotId(self.taken.get());
-        Box::pin(async move { Ok(id) })
-    }
-    fn list_snapshots(&self) -> ListFuture<'_> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn delete_snapshot(&self, _: SnapshotId) -> DeleteFuture<'_> {
-        Box::pin(async { Ok(()) })
-    }
     fn wal_progress(&self) -> WalProgress {
-        self.progress.get()
+        // An unchanged process counter isolates the byte gate from the fake clock.
+        // Each poll sees a saturated amount of WAL awaiting checkpoint.
+        WalProgress {
+            appended_bytes: u64::MAX,
+            since_checkpoint_bytes: u64::MAX,
+        }
     }
 }
 
 #[test]
-fn checkpoint_is_taken_once_wal_bytes_since_the_last_checkpoint_cross_the_replay_threshold() {
+fn retained_backups_span_the_configured_cadence_under_replay_checkpoint_load() {
     glommio_run(|| async {
         let (ops, _td) = make_ops_context();
-        let measured = brain_core::bounds::ReplayRate::measured(64 << 20, Duration::from_secs(1));
-        let budget = ReplayBudget::new(Duration::from_secs(5), measured);
-        let source = Rc::new(GrowingLogSource {
-            progress: Cell::new(WalProgress::default()),
-            taken: Cell::new(0),
-        });
-        let worker = SnapshotWorker::new(source.clone() as Rc<dyn SnapshotSource>)
-            .with_replay_budget(budget);
-        let interval = worker.interval_at(measured.unwrap().floor_bytes_per_sec());
-        let threshold = interval.wal_bytes();
-        assert!(threshold > 0);
-        assert_eq!(
-            worker.config().interval,
-            interval.poll(),
-            "the worker polls at the interval's cadence"
-        );
+        let source = StubSource::new();
+        let mut config = WorkerConfig::defaults_for(WorkerKind::Snapshot);
+        // Double the hourly default to exercise the supplied nondefault cadence.
+        config.interval *= 2;
+        let backup = SnapshotWorker::new(source.clone()).with_config(config.clone());
+        let checkpoint = CheckpointWorker::new(source.clone());
+        let interval = u64::try_from(backup.config().interval.as_nanos()).unwrap();
+        assert_eq!(backup.config().interval, config.interval);
+        let max_count = backup.retention().max_count;
+        // Run one cycle past capacity to prove the oldest bundle is retired.
+        let cycles = max_count + 1;
+        let start = now_unix_nanos() - (cycles as u64 - 1) * interval;
+        // Simulate all the replay polls in one interval of continuous backlog.
+        let polls = backup.config().interval.as_nanos() / checkpoint.config().interval.as_nanos();
 
-        // The appended counter holds still, so the process's own growth rate
-        // stays zero and the measured rate alone sets the threshold.
-        let appended_bytes = threshold;
-        for since_checkpoint_bytes in [0, 1, threshold - 1] {
-            source.progress.set(WalProgress {
-                appended_bytes,
-                since_checkpoint_bytes,
-            });
-            assert_eq!(run_one(&worker, ops.clone()).await.unwrap(), 0);
-            assert_eq!(
-                source.taken.get(),
-                0,
-                "{since_checkpoint_bytes} bytes are under the threshold"
-            );
+        for cycle in 0..cycles {
+            let before = source.next_id.load(Ordering::Relaxed);
+            for _ in 0..polls {
+                assert_eq!(run_one(&checkpoint, ops.clone()).await.unwrap(), 1);
+            }
+            assert_eq!(source.next_id.load(Ordering::Relaxed), before);
+            source.now.set(Some(start + cycle as u64 * interval));
+            run_one(&backup, ops.clone()).await.unwrap();
         }
 
-        source.progress.set(WalProgress {
-            appended_bytes,
-            since_checkpoint_bytes: threshold,
-        });
-        assert_eq!(run_one(&worker, ops.clone()).await.unwrap(), 1);
-        assert_eq!(source.taken.get(), 1, "crossing the threshold checkpoints");
-
-        // The checkpoint resets the bytes since it; the next poll waits again.
-        source.progress.set(WalProgress {
-            appended_bytes,
-            since_checkpoint_bytes: 0,
-        });
-        assert_eq!(run_one(&worker, ops).await.unwrap(), 0);
-        assert_eq!(source.taken.get(), 1);
+        let snapshots = source.snapshots.lock();
+        assert_eq!(snapshots.len(), max_count);
+        assert_eq!(
+            snapshots.last().unwrap().taken_at_unix_nanos
+                - snapshots.first().unwrap().taken_at_unix_nanos,
+            (max_count as u64 - 1) * interval,
+        );
+        assert_eq!(u128::from(source.checkpoints.get()), cycles as u128 * polls);
     });
 }

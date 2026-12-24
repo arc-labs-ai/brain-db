@@ -1,33 +1,29 @@
 //! Background-worker source adapters wired to per-shard state.
 //!
-//! There are four pluggable "source" traits with `Disabled*` defaults:
+//! These shard adapters implement the worker source traits:
 //!
 //! - `RebuildSource`: feeds `HnswMaintenanceWorker` the active
 //!   `(MemoryId, vector)` pairs for full rebuild.
 //! - `WalRetentionSource`: tells `WalRetentionWorker` which segments
 //!   are past `durable_lsn` and removes them.
-//! - `SnapshotSource`: backs `SnapshotWorker`'s take / list / delete.
+//! - `CheckpointSource`: advances the durable replay point.
+//! - `SnapshotSource`: takes, lists and deletes restorable backup bundles.
 //! - `CacheEvictionSource`: always `DisabledCacheEvictionSource`. The
 //!   process's `CueCache` has no age-based prune for an adapter to call,
 //!   so `EmbedderCacheEvict` evicts nothing
 //!   and `[workers] embedder_cache_eviction_interval_sec` only changes
 //!   how often that no-op ticks.
 //!
-//! Every worker is registered against the per-shard scheduler with the
-//! `Disabled*` defaults; real adapters are plugged in for the first
-//! three. The fourth — cache eviction — stays disabled and is
-//! constructed at the call-site (no adapter struct here).
-//!
 //! The WAL retention and snapshot adapters hold `Rc<RefCell<…>>` references
 //! into per-shard state and are `!Send + !Sync`. `RedbRebuildSource` is
 //! `Send + Sync` as required by `RebuildSource` and runs on the blocking pool.
 
 #![cfg(target_os = "linux")]
-// `ShardSnapshotSource::take_snapshot` holds immutable `borrow()` on
+// `ShardSnapshotSource::run_checkpoint` holds immutable `borrow()` on
 // `self.wal` across two `Wal::append(...).await` points. The single-
 // threaded Glommio executor + the discipline that `borrow_mut` only
 // runs at shutdown (after the scheduler drains) means a runtime panic
-// is structurally impossible. See shard.rs's module-level note for
+// is structurally impossible. See the shard module-level note for
 // the full rationale.
 #![allow(clippy::await_holding_refcell_ref)]
 
@@ -51,12 +47,13 @@ use brain_storage::wal::Wal;
 use brain_workers::hnsw_maint::{RebuildScan, RebuildSource, RebuildSourceError};
 use brain_workers::snapshot::{
     DeleteFuture as SnapshotDeleteFuture, ListFuture as SnapshotListFuture, SnapshotDesc,
-    SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture, WalProgress,
+    SnapshotId, SnapshotSource, SnapshotSourceError, TakeFuture,
 };
 use brain_workers::wal_retention::{
-    CheckpointDesc, CheckpointFuture, DeleteFuture as WalDeleteFuture, SegmentDesc,
-    SegmentListFuture, WalRetentionSource, WalRetentionSourceError,
+    CheckpointDesc, CheckpointFuture as RetentionCheckpointFuture, DeleteFuture as WalDeleteFuture,
+    SegmentDesc, SegmentListFuture, WalRetentionSource, WalRetentionSourceError,
 };
+use brain_workers::{CheckpointFuture, CheckpointSource, CheckpointSourceError, WalProgress};
 use redb::ReadableTable;
 
 use crate::shard::snapshot_bundle::{parse_snapshot_id, staging_dir, NewSnapshotManifest};
@@ -335,7 +332,7 @@ impl WalDirRetentionSource {
 }
 
 impl WalRetentionSource for WalDirRetentionSource {
-    fn current_checkpoint(&self) -> CheckpointFuture<'_> {
+    fn current_checkpoint(&self) -> RetentionCheckpointFuture<'_> {
         let metadata = self.metadata.clone();
         Box::pin(async move {
             // brain_metadata::MetadataDb caches durable_lsn in memory;
@@ -428,7 +425,7 @@ fn list_retention_segments(
 // SnapshotSource — checkpoint the arena and generation stores, then copy.
 // ---------------------------------------------------------------------------
 
-/// Backs `SnapshotWorker` against the per-shard arena + WAL + metadata.
+/// Backs replay checkpoints and backup bundles against the same shard state.
 ///
 /// Snapshot directory layout:
 ///
@@ -483,7 +480,7 @@ pub struct ShardSnapshotSource {
     /// The derived HNSW indexes whose snapshots ride in the same bundle as
     /// the memory graph's.
     derived: crate::shard::rebuild::DerivedIndexes,
-    next_checkpoint_id: RefCell<u64>,
+    next_checkpoint_id: Cell<Option<u64>>,
     snapshot_id_persist: Rc<glommio::sync::Semaphore>,
     /// The applied redb prefix. A checkpoint makes this sampled prefix
     /// durable, clamped to the WAL tail sampled at CHECKPOINT_BEGIN.
@@ -505,9 +502,15 @@ pub struct ShardSnapshotSource {
 // the first, and an external reference to it verifies clean against other bytes.
 const SNAPSHOT_ID_HIGH_WATER_FILE: &str = "snapshot-id-high-water";
 
+struct CompletedCheckpoint {
+    id: u64,
+    target_lsn_hint: u64,
+    started: u64,
+}
+
 impl ShardSnapshotSource {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub async fn new(
         shard_uuid: [u8; 16],
         snapshots_root: PathBuf,
         arena_path: PathBuf,
@@ -519,7 +522,7 @@ impl ShardSnapshotSource {
         hnsw: SharedHnsw,
         redb_committed_watermark: RedbCommittedWatermark,
         derived: crate::shard::rebuild::DerivedIndexes,
-    ) -> Self {
+    ) -> Result<Self, CheckpointSourceError> {
         // metadata.redb lives at the shard root; the WAL directory is a
         // sibling. Derive it through ShardPaths so the snapshot bundle's
         // WAL-tail copy reads from the same layout the writer uses.
@@ -530,13 +533,28 @@ impl ShardSnapshotSource {
         let shard_root = metadata_path
             .parent()
             .map_or_else(|| metadata_path.clone(), std::path::Path::to_path_buf);
-        let high_water =
-            read_snapshot_high_water(&snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
-                .unwrap_or(0);
-        let next_id = scan_max_snapshot_id(&snapshots_root)
-            .max(high_water)
-            .saturating_add(1);
-        Self {
+        let next_id = {
+            let root = snapshots_root.clone();
+            let metadata = metadata.clone();
+            brain_blocking::spawn(move || {
+                let id_error =
+                    |error| CheckpointSourceError::Failed(format!("read snapshot IDs: {error}"));
+                let high_water = read_snapshot_high_water(&root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
+                    .map_err(id_error)?;
+                let scanned = scan_max_snapshot_id(&root).map_err(id_error)?;
+                let recorded = metadata.last_checkpoint_id().map_err(|error| {
+                    CheckpointSourceError::Failed(format!("read last checkpoint ID: {error}"))
+                })?;
+                Ok::<_, CheckpointSourceError>(
+                    high_water
+                        .max(scanned)
+                        .max(recorded.unwrap_or(0))
+                        .checked_add(1),
+                )
+            })
+            .await?
+        };
+        Ok(Self {
             shard_uuid,
             snapshots_root,
             arena_path,
@@ -549,12 +567,12 @@ impl ShardSnapshotSource {
             shard_root,
             hnsw,
             derived,
-            next_checkpoint_id: RefCell::new(next_id),
+            next_checkpoint_id: Cell::new(next_id),
             snapshot_id_persist: Rc::new(glommio::sync::Semaphore::new(1)),
             redb_committed_watermark,
             checkpoint_began_at_appended: Cell::new(0),
             checkpoint_carry_bytes: Cell::new(0),
-        }
+        })
     }
 
     /// Counts `bytes` of log that boot replayed toward the next restart's
@@ -565,15 +583,16 @@ impl ShardSnapshotSource {
         self
     }
 
-    async fn next_ckpt_id(&self) -> Result<u64, SnapshotSourceError> {
-        let id = {
-            let mut next_id = self.next_checkpoint_id.borrow_mut();
-            let id = *next_id;
-            *next_id = id
-                .checked_add(1)
-                .ok_or_else(|| SnapshotSourceError::Failed("snapshot id space exhausted".into()))?;
-            id
-        };
+    fn next_ckpt_id(&self) -> Result<u64, CheckpointSourceError> {
+        let id = self
+            .next_checkpoint_id
+            .get()
+            .ok_or_else(|| CheckpointSourceError::Failed("checkpoint ID space exhausted".into()))?;
+        self.next_checkpoint_id.set(id.checked_add(1));
+        Ok(id)
+    }
+
+    async fn persist_bundle_id(&self, id: u64) -> Result<(), SnapshotSourceError> {
         let permit = self
             .snapshot_id_persist
             .acquire_static_permit(1)
@@ -606,8 +625,7 @@ impl ShardSnapshotSource {
         })?
         .map_err(|e| {
             SnapshotSourceError::Failed(format!("persist snapshot id high-water mark: {e}"))
-        })?;
-        Ok(id)
+        })
     }
 
     fn snapshot_dir(&self, id: SnapshotId) -> PathBuf {
@@ -617,11 +635,12 @@ impl ShardSnapshotSource {
 
 fn read_snapshot_high_water(path: &std::path::Path) -> std::io::Result<u64> {
     match std::fs::read_to_string(path) {
-        Ok(value) => Ok(value.trim().parse().unwrap_or(0)),
-        Err(error) => match error.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData => Ok(0),
-            _ => Err(error),
-        },
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
     }
 }
 
@@ -748,369 +767,144 @@ fn now_unix_nanos() -> u64 {
         .unwrap_or(0)
 }
 
-/// Highest numeric snapshot id present under `root`, or 0 if the
-/// directory is missing, empty, or holds no numerically-named
-/// sub-directories. Non-numeric entries are ignored (mirrors
-/// `list_snapshots`). A read error is treated as "no snapshots" (0).
-fn scan_max_snapshot_id(root: &std::path::Path) -> u64 {
+/// The highest numeric bundle ID. A missing snapshots root holds no bundles.
+fn scan_max_snapshot_id(root: &Path) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(root) {
-        Ok(e) => e,
-        Err(_) => return 0,
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
     };
-    let mut max_id = 0u64;
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        if let Some(id) = entry.file_name().to_str().and_then(parse_snapshot_id) {
-            max_id = max_id.max(id);
+    let mut max_id = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            if let Some(id) = entry.file_name().to_str().and_then(parse_snapshot_id) {
+                max_id = max_id.max(id);
+            }
         }
     }
-    max_id
+    Ok(max_id)
 }
 
-impl SnapshotSource for ShardSnapshotSource {
-    fn take_snapshot(&self) -> TakeFuture<'_> {
-        Box::pin(async move {
-            let ckpt_id = self.next_ckpt_id().await?;
-            let started = now_unix_nanos();
+impl ShardSnapshotSource {
+    async fn run_checkpoint(&self) -> Result<CompletedCheckpoint, CheckpointSourceError> {
+        let ckpt_id = self.next_ckpt_id()?;
+        let started = now_unix_nanos();
 
-            // CHECKPOINT_BEGIN.
-            let target_lsn_hint: u64;
-            let began_at_appended: u64;
-            let before_begin_lsn: u64;
-            {
-                let wal_guard = self.wal.borrow();
-                let wal = match wal_guard.as_ref() {
-                    Some(w) => w,
-                    None => {
-                        return Err(SnapshotSourceError::Failed(
-                            "wal not initialised (shutdown?)".into(),
-                        ));
-                    }
-                };
-                let payload = WalPayload::CheckpointBegin(CheckpointBeginPayload {
-                    checkpoint_id: ckpt_id,
-                    started_at_unix_nanos: started,
-                });
-                let record = WalRecord::from_typed(Lsn(0), 0, started, 0, &payload);
-                began_at_appended = wal.appended_bytes();
-                before_begin_lsn = wal.next_lsn().saturating_sub(1);
-                wal.append(record)
-                    .await
-                    .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint begin: {e}")))?;
-                target_lsn_hint = wal.next_lsn().saturating_sub(1);
-            }
-
-            // Sync arena writes before sampling the applied watermark.
-            let arena_capacity_at_checkpoint = {
-                let arena = self.arena.borrow();
-                arena
-                    .msync_all()
-                    .map_err(|e| SnapshotSourceError::Failed(format!("arena msync_all: {e}")))?;
-                arena.capacity_slots()
+        // CHECKPOINT_BEGIN.
+        let target_lsn_hint: u64;
+        let began_at_appended: u64;
+        let before_begin_lsn: u64;
+        {
+            let wal_guard = self.wal.borrow();
+            let wal = match wal_guard.as_ref() {
+                Some(w) => w,
+                None => {
+                    return Err(CheckpointSourceError::Failed(
+                        "wal not initialised (shutdown?)".into(),
+                    ));
+                }
             };
-
-            // Persist the sampled applied prefix. Commits racing the offload
-            // may also reach disk, and replay recognizes their receipts.
-            let applied_through = self.redb_committed_watermark.load();
-            let checkpoint = self.metadata.checkpoint_durability().clone();
-            let wal_dir = self.wal_dir.clone();
-            let shard_uuid = self.shard_uuid;
-            let (checkpoint_durable_lsn, carry_bytes) = brain_blocking::spawn(move || {
-                checkpoint
-                    .persist()
-                    .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
-                let durable_lsn = applied_through.min(target_lsn_hint);
-                let carry_bytes =
-                    log_gap_bytes(&wal_dir, shard_uuid, durable_lsn, before_begin_lsn);
-                Ok::<_, SnapshotSourceError>((durable_lsn, carry_bytes))
-            })
-            .await?;
-
-            // CHECKPOINT_END.
-            let end_payload = CheckpointEndPayload {
+            let payload = WalPayload::CheckpointBegin(CheckpointBeginPayload {
                 checkpoint_id: ckpt_id,
-                durable_lsn: checkpoint_durable_lsn,
-                arena_capacity: arena_capacity_at_checkpoint,
-            };
-            let completed_at = now_unix_nanos();
-            let end_lsn = {
-                let wal_guard = self.wal.borrow();
-                let wal = match wal_guard.as_ref() {
-                    Some(w) => w,
-                    None => {
-                        return Err(SnapshotSourceError::Failed(
-                            "wal disappeared mid-checkpoint".into(),
-                        ));
-                    }
-                };
-                let record = WalRecord::from_typed(
-                    Lsn(0),
-                    0,
-                    completed_at,
-                    0,
-                    &WalPayload::CheckpointEnd(end_payload),
-                );
-                wal.append(record)
-                    .await
-                    .map_err(|e| SnapshotSourceError::Failed(format!("checkpoint end: {e}")))?
-                    .raw()
-            };
+                started_at_unix_nanos: started,
+            });
+            let record = WalRecord::from_typed(Lsn(0), 0, started, 0, &payload);
+            began_at_appended = wal.appended_bytes();
+            before_begin_lsn = wal.next_lsn().saturating_sub(1);
+            wal.append(record)
+                .await
+                .map_err(|e| CheckpointSourceError::Failed(format!("checkpoint begin: {e}")))?;
+            target_lsn_hint = wal.next_lsn().saturating_sub(1);
+        }
 
-            // The checkpoint becomes the recovery target here: the row is
-            // durable in metadata before the durable point it promises is
-            // reported, so WAL retention retires a segment only once every
-            // record in it is recoverable without the log.
-            self.metadata.note_checkpoint_begin(ckpt_id, started);
-            self.metadata
-                .record_checkpoint_end(end_lsn, completed_at, &end_payload)
-                .map_err(|e| SnapshotSourceError::Failed(format!("record checkpoint end: {e}")))?;
-            // Keep the previous bound if the pre-BEGIN suffix could not be
-            // read, for example after a concurrent checkpoint retired it.
-            if let Some(bytes) = carry_bytes {
+        // The flush covers the arena extent and applied prefix sampled before
+        // it starts. Writes applied while the flush is running stay replayable.
+        let (flush, arena_capacity_at_checkpoint) = {
+            let arena = self.arena.borrow();
+            (arena.msync_task(), arena.capacity_slots())
+        };
+        let covered = self.redb_committed_watermark.load();
+        brain_blocking::spawn(flush)
+            .await
+            .map_err(|error| CheckpointSourceError::Failed(format!("arena msync_all: {error}")))?;
+
+        let applied_through = self.redb_committed_watermark.load().min(covered);
+        let checkpoint = self.metadata.checkpoint_durability().clone();
+        let wal_dir = self.wal_dir.clone();
+        let shard_uuid = self.shard_uuid;
+        let (checkpoint_durable_lsn, carry_bytes) = brain_blocking::spawn(move || {
+            checkpoint
+                .persist()
+                .map_err(|error| CheckpointSourceError::Failed(error.to_string()))?;
+            let durable_lsn = applied_through.min(target_lsn_hint);
+            let carry_bytes = log_gap_bytes(&wal_dir, shard_uuid, durable_lsn, before_begin_lsn);
+            Ok::<_, CheckpointSourceError>((durable_lsn, carry_bytes))
+        })
+        .await?;
+
+        // CHECKPOINT_END.
+        let end_payload = CheckpointEndPayload {
+            checkpoint_id: ckpt_id,
+            durable_lsn: checkpoint_durable_lsn,
+            arena_capacity: arena_capacity_at_checkpoint,
+        };
+        let completed_at = now_unix_nanos();
+        let end_lsn = {
+            let wal_guard = self.wal.borrow();
+            let wal = match wal_guard.as_ref() {
+                Some(w) => w,
+                None => {
+                    return Err(CheckpointSourceError::Failed(
+                        "wal disappeared mid-checkpoint".into(),
+                    ));
+                }
+            };
+            let record = WalRecord::from_typed(
+                Lsn(0),
+                0,
+                completed_at,
+                0,
+                &WalPayload::CheckpointEnd(end_payload),
+            );
+            wal.append(record)
+                .await
+                .map_err(|e| CheckpointSourceError::Failed(format!("checkpoint end: {e}")))?
+                .raw()
+        };
+
+        // The checkpoint becomes the recovery target here: the row is
+        // durable in metadata before the durable point it promises is
+        // reported, so WAL retention retires a segment only once every
+        // record in it is recoverable without the log.
+        let metadata = self.metadata.clone();
+        brain_blocking::spawn(move || {
+            metadata.note_checkpoint_begin(ckpt_id, started);
+            metadata.record_checkpoint_end(end_lsn, completed_at, &end_payload)
+        })
+        .await
+        .map_err(|error| {
+            CheckpointSourceError::Failed(format!("record checkpoint end: {error}"))
+        })?;
+        // A later BEGIN may complete first. Keep the newest usable baseline.
+        if let Some(bytes) = carry_bytes {
+            if began_at_appended >= self.checkpoint_began_at_appended.get() {
                 self.checkpoint_began_at_appended.set(began_at_appended);
                 self.checkpoint_carry_bytes.set(bytes);
             }
+        }
 
-            // The bundle is built under a staging name and takes its final name
-            // only after all files and the manifest are durable. A failed or
-            // interrupted build leaves no bundle that boot or restore can select.
-            let snap_id = SnapshotId(ckpt_id);
-            let final_dir = self.snapshot_dir(snap_id);
-            let staging = SnapshotStagingDir::create(staging_dir(&final_dir))?;
-            let dir = staging.path();
-
-            // 5. Reflink arena.bin. The checkpoint-sequence msync has already
-            //    put every reactor-side arena write on disk. This image is a
-            //    derived copy; the bundle's authoritative record of the
-            //    checkpoint's durable_lsn is metadata.redb. The reflink
-            //    (FICLONE) shares blocks copy-on-write where the filesystem
-            //    supports it, falling back to a full copy.
-            let arena_dst = dir.join("arena.bin");
-            brain_storage::reflink_or_copy(&self.arena_path, &arena_dst).map_err(|e| {
-                SnapshotSourceError::Failed(format!(
-                    "reflink arena.bin → {}: {e}",
-                    arena_dst.display()
-                ))
-            })?;
-
-            // 6. Reflink metadata.redb. Take a read txn first to flush
-            //    any in-memory state to disk; release it before copying
-            //    so redb's file lock is dropped. (redb's read txns are
-            //    snapshot-isolated; a copy of the file *while a read txn
-            //    is alive* gives a consistent point-in-time image.)
-            let metadata_dst = dir.join("metadata.redb");
-            {
-                let _rtxn = self
-                    .metadata
-                    .read_txn()
-                    .map_err(|e| SnapshotSourceError::Failed(format!("metadata read_txn: {e}")))?;
-                brain_storage::reflink_or_copy(&self.metadata_path, &metadata_dst).map_err(
-                    |e| {
-                        SnapshotSourceError::Failed(format!(
-                            "reflink metadata.redb → {}: {e}",
-                            metadata_dst.display()
-                        ))
-                    },
-                )?;
-            }
-
-            // 6a. Copy shard.uuid so the bundle is self-describing and a
-            //     restore onto a freshly-laid-out data dir lands the
-            //     identity file too. Best-effort: the manifest's
-            //     shard_uuid is the authoritative identity, so a missing
-            //     uuid file here doesn't fail the snapshot.
-            let uuid_src = self
-                .metadata_path
-                .parent()
-                .map(|root| brain_storage::ShardPaths::at(root).shard_uuid());
-            if let Some(uuid_src) = uuid_src {
-                if uuid_src.exists() {
-                    let uuid_dst = dir.join(brain_storage::layout::SHARD_UUID_FILE);
-                    if let Err(e) = brain_storage::reflink_or_copy(&uuid_src, &uuid_dst) {
-                        tracing::warn!(
-                            error = %e,
-                            "snapshot: copying shard.uuid into bundle failed (non-fatal)"
-                        );
-                    }
-                }
-            }
-
-            // 6b. Copy the WAL tail. A snapshot that can't be replayed
-            //     back to its LSN is useless, so the bundle must carry
-            //     every segment that covers [.. durable_lsn]. We copy
-            //     each segment whose starting_lsn <= durable_lsn — that
-            //     set always includes the segment containing durable_lsn
-            //     and every earlier one, so recovery can replay the WAL
-            //     to the snapshot LSN. Segments live in `<dir>/wal/`.
-            let wal_dst_dir = dir.join("wal");
-            std::fs::create_dir_all(&wal_dst_dir).map_err(|e| {
-                SnapshotSourceError::Failed(format!(
-                    "create_dir_all {}: {e}",
-                    wal_dst_dir.display()
-                ))
-            })?;
-            let mut wal_segment_rel_paths: Vec<String> = Vec::new();
-            {
-                let reader = WalReader::open(&self.wal_dir, self.shard_uuid).map_err(|e| {
-                    SnapshotSourceError::Failed(format!("WalReader::open for snapshot tail: {e}"))
-                })?;
-                for seg in reader.segments() {
-                    if seg.starting_lsn > target_lsn_hint {
-                        // Segment begins after the snapshot LSN — its
-                        // records are entirely post-snapshot. Skip so the
-                        // bundle is a true point-in-time view.
-                        continue;
-                    }
-                    let name = format!("{:010}.wal", seg.segment_seq);
-                    let src = self.wal_dir.join(&name);
-                    let dst = wal_dst_dir.join(&name);
-                    brain_storage::reflink_or_copy(&src, &dst).map_err(|e| {
-                        SnapshotSourceError::Failed(format!(
-                            "reflink wal segment {} → {}: {e}",
-                            src.display(),
-                            dst.display()
-                        ))
-                    })?;
-                    wal_segment_rel_paths.push(format!("wal/{name}"));
-                }
-            }
-
-            // 7. HNSW snapshot (graph + data + brain wrapper). Writes
-            //    three files under `dir` with basename "hnsw"; per
-            //    SD-4.5-1, `hnsw_rs::file_dump` is a 2-file format and
-            //    the wrapper carries shard_uuid + durable_lsn + the
-            //    BLAKE3 footer.
-            let durable_lsn_for_hnsw =
-                brain_storage::recovery::MetadataSink::durable_lsn(self.metadata.as_ref());
-            let memory_graph_present = self
-                .hnsw
-                .save_snapshot(dir, "hnsw", durable_lsn_for_hnsw, self.shard_uuid)
-                .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
-            // The derived snapshots are caches over rows this bundle already
-            // captured, so a sweep that cannot be completed costs the bundle
-            // nothing but the snapshots: the restore rebuilds them from rows.
-            // A quarantined namespace makes the currency proof ineligible,
-            // so the bundle never records its rows as absent.
-            match crate::shard::rebuild::NamespaceSweep::complete(
-                &self.tenant_stores,
-                &self.shard_root,
-            ) {
-                Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
-                    dir,
-                    self.shard_uuid,
-                    durable_lsn_for_hnsw,
-                    &stores,
-                    &self.derived,
-                ),
-                Err(reason) => tracing::debug!(
-                    %reason,
-                    "derived HNSW snapshots skipped: the per-namespace stores could not be \
-                     swept completely",
-                ),
-            }
-
-            // 8. Manifest. The snapshot's LSN is the checkpoint's
-            //    durable_lsn — the point recovery replays the bundled WAL
-            //    up to. Hash every bundle file (arena, metadata, each WAL
-            //    segment) with BLAKE3 so restore can verify integrity
-            //    before swapping files into the live data dir. The HNSW
-            //    triple is intentionally excluded: it's rebuilt on
-            //    restore, never trusted from the bundle.
-            let mut files = std::collections::BTreeMap::new();
-            for rel in std::iter::once("arena.bin".to_string())
-                .chain(std::iter::once("metadata.redb".to_string()))
-                .chain(wal_segment_rel_paths.iter().cloned())
-            {
-                let path = dir.join(&rel);
-                let size = std::fs::metadata(&path)
-                    .map_err(|e| {
-                        SnapshotSourceError::Failed(format!("stat {}: {e}", path.display()))
-                    })?
-                    .len();
-                let blake3 = blake3_hex(&path).map_err(|e| {
-                    SnapshotSourceError::Failed(format!("blake3 {}: {e}", path.display()))
-                })?;
-                files.insert(rel, FileDigest { size, blake3 });
-            }
-
-            let manifest = SnapshotManifest::new(
-                target_lsn_hint,
-                ckpt_id,
-                hex_lower(&self.shard_uuid),
-                started,
-                files,
-                memory_graph_present,
-            );
-            let snapshots_root = self.snapshots_root.clone();
-            let snapshot_span = tracing::Span::current();
-            brain_blocking::spawn(move || -> Result<(), SnapshotSourceError> {
-                let _entered = snapshot_span.enter();
-                publish_snapshot_bundle(
-                    staging,
-                    &manifest,
-                    &final_dir,
-                    &snapshots_root,
-                    snap_id,
-                    sync_path,
-                )
-            })
-            .await?;
-
-            Ok(snap_id)
+        Ok(CompletedCheckpoint {
+            id: ckpt_id,
+            target_lsn_hint,
+            started,
         })
     }
+}
 
-    fn list_snapshots(&self) -> SnapshotListFuture<'_> {
-        let root = self.snapshots_root.clone();
-        Box::pin(async move {
-            if !root.exists() {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::new();
-            let entries = std::fs::read_dir(&root).map_err(|e| {
-                SnapshotSourceError::Failed(format!("read_dir {}: {e}", root.display()))
-            })?;
-            for entry in entries {
-                let entry = entry
-                    .map_err(|e| SnapshotSourceError::Failed(format!("read_dir entry: {e}")))?;
-                let file_type = entry
-                    .file_type()
-                    .map_err(|e| SnapshotSourceError::Failed(format!("file_type: {e}")))?;
-                if !file_type.is_dir() {
-                    continue;
-                }
-                let Some(id_u64) = entry.file_name().to_str().and_then(parse_snapshot_id) else {
-                    continue;
-                };
-                let manifest_path = entry.path().join(MANIFEST_FILE);
-                let taken_at = SnapshotManifest::read_from(&manifest_path)
-                    .map(|m| m.taken_at_unix_nanos)
-                    .unwrap_or(0);
-                let size_bytes = dir_size_bytes(&entry.path()).unwrap_or(0);
-                out.push(SnapshotDesc {
-                    id: SnapshotId(id_u64),
-                    taken_at_unix_nanos: taken_at,
-                    size_bytes,
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    fn delete_snapshot(&self, id: SnapshotId) -> SnapshotDeleteFuture<'_> {
-        let dir = self.snapshot_dir(id);
-        Box::pin(async move {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(SnapshotSourceError::Failed(format!(
-                    "remove_dir_all {}: {e}",
-                    dir.display()
-                ))),
-            }
-        })
+impl CheckpointSource for ShardSnapshotSource {
+    fn checkpoint(&self) -> CheckpointFuture<'_> {
+        Box::pin(async move { self.run_checkpoint().await.map(|_| ()) })
     }
 
     fn wal_progress(&self) -> WalProgress {
@@ -1128,6 +922,265 @@ impl SnapshotSource for ShardSnapshotSource {
     }
 }
 
+impl SnapshotSource for ShardSnapshotSource {
+    fn take_snapshot(&self) -> TakeFuture<'_> {
+        Box::pin(async move {
+            let CompletedCheckpoint {
+                id: ckpt_id,
+                target_lsn_hint,
+                started,
+            } = self
+                .run_checkpoint()
+                .await
+                .map_err(|error| SnapshotSourceError::Failed(error.to_string()))?;
+            self.persist_bundle_id(ckpt_id).await?;
+            let snap_id = SnapshotId(ckpt_id);
+            let final_dir = self.snapshot_dir(snap_id);
+            let snapshots_root = self.snapshots_root.clone();
+            let arena_path = self.arena_path.clone();
+            let metadata = self.metadata.clone();
+            let metadata_path = self.metadata_path.clone();
+            let wal_dir = self.wal_dir.clone();
+            let shard_uuid = self.shard_uuid;
+            let hnsw = self.hnsw.clone();
+            let tenant_stores = self.tenant_stores.clone();
+            let shard_root = self.shard_root.clone();
+            let derived = self.derived.clone();
+            let snapshot_span = tracing::Span::current();
+            brain_blocking::spawn(move || {
+                let _entered = snapshot_span.enter();
+                // The bundle is built under a staging name and takes its final name
+                // only after all files and the manifest are durable. A failed or
+                // interrupted build leaves no bundle that boot or restore can select.
+                let staging = SnapshotStagingDir::create(staging_dir(&final_dir))?;
+                let dir = staging.path();
+
+                // 5. Reflink arena.bin. The checkpoint-sequence msync has already
+                //    put every reactor-side arena write on disk. This image is a
+                //    derived copy; the bundle's authoritative record of the
+                //    checkpoint's durable_lsn is metadata.redb. The reflink
+                //    (FICLONE) shares blocks copy-on-write where the filesystem
+                //    supports it, falling back to a full copy.
+                let arena_dst = dir.join("arena.bin");
+                brain_storage::reflink_or_copy(&arena_path, &arena_dst).map_err(|e| {
+                    SnapshotSourceError::Failed(format!(
+                        "reflink arena.bin → {}: {e}",
+                        arena_dst.display()
+                    ))
+                })?;
+
+                // 6. Reflink metadata.redb. Take a read txn first to flush
+                //    any in-memory state to disk; release it before copying
+                //    so redb's file lock is dropped. (redb's read txns are
+                //    snapshot-isolated; a copy of the file *while a read txn
+                //    is alive* gives a consistent point-in-time image.)
+                let metadata_dst = dir.join("metadata.redb");
+                {
+                    let _rtxn = metadata.read_txn().map_err(|e| {
+                        SnapshotSourceError::Failed(format!("metadata read_txn: {e}"))
+                    })?;
+                    brain_storage::reflink_or_copy(&metadata_path, &metadata_dst).map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "reflink metadata.redb → {}: {e}",
+                            metadata_dst.display()
+                        ))
+                    })?;
+                }
+
+                // 6a. Copy shard.uuid so the bundle is self-describing and a
+                //     restore onto a freshly-laid-out data dir lands the
+                //     identity file too. Best-effort: the manifest's
+                //     shard_uuid is the authoritative identity, so a missing
+                //     uuid file here doesn't fail the snapshot.
+                let uuid_src = metadata_path
+                    .parent()
+                    .map(|root| brain_storage::ShardPaths::at(root).shard_uuid());
+                if let Some(uuid_src) = uuid_src {
+                    if uuid_src.exists() {
+                        let uuid_dst = dir.join(brain_storage::layout::SHARD_UUID_FILE);
+                        if let Err(e) = brain_storage::reflink_or_copy(&uuid_src, &uuid_dst) {
+                            tracing::warn!(
+                                error = %e,
+                                "snapshot: copying shard.uuid into bundle failed (non-fatal)"
+                            );
+                        }
+                    }
+                }
+
+                // 6b. Copy the WAL tail. A snapshot that can't be replayed
+                //     back to its LSN is useless, so the bundle must carry
+                //     every segment that covers [.. durable_lsn]. We copy
+                //     each segment whose starting_lsn <= durable_lsn — that
+                //     set always includes the segment containing durable_lsn
+                //     and every earlier one, so recovery can replay the WAL
+                //     to the snapshot LSN. Segments live in `<dir>/wal/`.
+                let wal_dst_dir = dir.join("wal");
+                std::fs::create_dir_all(&wal_dst_dir).map_err(|e| {
+                    SnapshotSourceError::Failed(format!(
+                        "create_dir_all {}: {e}",
+                        wal_dst_dir.display()
+                    ))
+                })?;
+                let mut wal_segment_rel_paths: Vec<String> = Vec::new();
+                {
+                    let reader = WalReader::open(&wal_dir, shard_uuid).map_err(|e| {
+                        SnapshotSourceError::Failed(format!(
+                            "WalReader::open for snapshot tail: {e}"
+                        ))
+                    })?;
+                    for seg in reader.segments() {
+                        if seg.starting_lsn > target_lsn_hint {
+                            // Segment begins after the snapshot LSN — its
+                            // records are entirely post-snapshot. Skip so the
+                            // bundle is a true point-in-time view.
+                            continue;
+                        }
+                        let name = format!("{:010}.wal", seg.segment_seq);
+                        let src = wal_dir.join(&name);
+                        let dst = wal_dst_dir.join(&name);
+                        brain_storage::reflink_or_copy(&src, &dst).map_err(|e| {
+                            SnapshotSourceError::Failed(format!(
+                                "reflink wal segment {} → {}: {e}",
+                                src.display(),
+                                dst.display()
+                            ))
+                        })?;
+                        wal_segment_rel_paths.push(format!("wal/{name}"));
+                    }
+                }
+
+                // 7. HNSW snapshot (graph + data + brain wrapper). Writes
+                //    three files under `dir` with basename "hnsw"; per
+                //    SD-4.5-1, `hnsw_rs::file_dump` is a 2-file format and
+                //    the wrapper carries shard_uuid + durable_lsn + the
+                //    BLAKE3 footer.
+                let durable_lsn_for_hnsw =
+                    brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
+                let memory_graph_present = hnsw
+                    .save_snapshot(dir, "hnsw", durable_lsn_for_hnsw, shard_uuid)
+                    .map_err(|e| SnapshotSourceError::Failed(format!("hnsw save_snapshot: {e}")))?;
+                // The derived snapshots are caches over rows this bundle already
+                // captured, so a sweep that cannot be completed costs the bundle
+                // nothing but the snapshots: the restore rebuilds them from rows.
+                // A quarantined namespace makes the currency proof ineligible,
+                // so the bundle never records its rows as absent.
+                match crate::shard::rebuild::NamespaceSweep::complete(&tenant_stores, &shard_root) {
+                    Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
+                        dir,
+                        shard_uuid,
+                        durable_lsn_for_hnsw,
+                        &stores,
+                        &derived,
+                    ),
+                    Err(reason) => tracing::debug!(
+                        %reason,
+                        "derived HNSW snapshots skipped: the per-namespace stores could not be \
+                         swept completely",
+                    ),
+                }
+
+                // 8. Manifest. The snapshot's LSN is the checkpoint's
+                //    durable_lsn — the point recovery replays the bundled WAL
+                //    up to. Hash every bundle file (arena, metadata, each WAL
+                //    segment) with BLAKE3 so restore can verify integrity
+                //    before swapping files into the live data dir. The HNSW
+                //    triple is intentionally excluded: it's rebuilt on
+                //    restore, never trusted from the bundle.
+                let mut files = std::collections::BTreeMap::new();
+                for rel in std::iter::once("arena.bin".to_string())
+                    .chain(std::iter::once("metadata.redb".to_string()))
+                    .chain(wal_segment_rel_paths.iter().cloned())
+                {
+                    let path = dir.join(&rel);
+                    let size = std::fs::metadata(&path)
+                        .map_err(|e| {
+                            SnapshotSourceError::Failed(format!("stat {}: {e}", path.display()))
+                        })?
+                        .len();
+                    let blake3 = blake3_hex(&path).map_err(|e| {
+                        SnapshotSourceError::Failed(format!("blake3 {}: {e}", path.display()))
+                    })?;
+                    files.insert(rel, FileDigest { size, blake3 });
+                }
+
+                let manifest = SnapshotManifest::new(
+                    target_lsn_hint,
+                    ckpt_id,
+                    hex_lower(&shard_uuid),
+                    started,
+                    files,
+                    memory_graph_present,
+                );
+                publish_snapshot_bundle(
+                    staging,
+                    &manifest,
+                    &final_dir,
+                    &snapshots_root,
+                    snap_id,
+                    sync_path,
+                )?;
+                Ok(snap_id)
+            })
+            .await
+        })
+    }
+
+    fn list_snapshots(&self) -> SnapshotListFuture<'_> {
+        let root = self.snapshots_root.clone();
+        Box::pin(async move {
+            brain_blocking::spawn(move || {
+                if !root.exists() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                let entries = std::fs::read_dir(&root).map_err(|e| {
+                    SnapshotSourceError::Failed(format!("read_dir {}: {e}", root.display()))
+                })?;
+                for entry in entries {
+                    let entry = entry
+                        .map_err(|e| SnapshotSourceError::Failed(format!("read_dir entry: {e}")))?;
+                    let file_type = entry
+                        .file_type()
+                        .map_err(|e| SnapshotSourceError::Failed(format!("file_type: {e}")))?;
+                    if !file_type.is_dir() {
+                        continue;
+                    }
+                    let Some(id_u64) = entry.file_name().to_str().and_then(parse_snapshot_id)
+                    else {
+                        continue;
+                    };
+                    let manifest_path = entry.path().join(MANIFEST_FILE);
+                    let taken_at = SnapshotManifest::read_from(&manifest_path)
+                        .map(|m| m.taken_at_unix_nanos)
+                        .unwrap_or(0);
+                    let size_bytes = dir_size_bytes(&entry.path()).unwrap_or(0);
+                    out.push(SnapshotDesc {
+                        id: SnapshotId(id_u64),
+                        taken_at_unix_nanos: taken_at,
+                        size_bytes,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+        })
+    }
+
+    fn delete_snapshot(&self, id: SnapshotId) -> SnapshotDeleteFuture<'_> {
+        let dir = self.snapshot_dir(id);
+        Box::pin(brain_blocking::spawn(
+            move || match std::fs::remove_dir_all(&dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(SnapshotSourceError::Failed(format!(
+                    "remove_dir_all {}: {e}",
+                    dir.display()
+                ))),
+            },
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CheckpointBarrier — back the WAL's total-retention bound with the shard's
 // checkpoint.
@@ -1138,12 +1191,10 @@ impl SnapshotSource for ShardSnapshotSource {
 ///
 /// One log serves every namespace a shard owns, so a segment may be retired
 /// only once every record in it is reproducible from the data directory alone.
-/// Running the snapshot is what makes that true: it brackets the arena msync in
-/// CHECKPOINT_BEGIN / CHECKPOINT_END and lays down a verifiable bundle. The
-/// reported LSN is the applied prefix sampled before the checkpoint began.
-/// A successful checkpoint makes at least that prefix recoverable without WAL.
+/// The returned LSN is the applied prefix sampled before the checkpoint
+/// began and made recoverable by the source.
 pub struct ShardCheckpointBarrier {
-    snapshot: Rc<dyn SnapshotSource>,
+    source: Rc<dyn CheckpointSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 }
 
@@ -1151,26 +1202,21 @@ impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
     fn checkpoint(&self) -> WalCheckpointFuture<'_> {
         Box::pin(async move {
             let applied = self.redb_committed_watermark.load();
-            self.snapshot
-                .take_snapshot()
-                .await
-                .map_err(|e| e.to_string())?;
+            self.source.checkpoint().await.map_err(|e| e.to_string())?;
             Ok(applied)
         })
     }
 }
 
 /// Install the checkpoint `wal` forces once it outgrows its retention bound.
-/// A shard installs exactly one barrier for the whole log, over the same
-/// snapshot source its snapshot worker drives, so one shared log shrinks on a
-/// single LSN rather than on whichever namespace checkpointed last.
+/// The shared log retires segments through the shard-wide durable point.
 pub fn install_wal_checkpoint_barrier(
     wal: &Wal,
-    snapshot: Rc<dyn SnapshotSource>,
+    source: Rc<dyn CheckpointSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 ) {
     wal.install_checkpoint_barrier(Rc::new(ShardCheckpointBarrier {
-        snapshot,
+        source,
         redb_committed_watermark,
     }));
 }
@@ -1744,7 +1790,9 @@ mod tests {
                     hnsw,
                     RedbCommittedWatermark::sealed_through(u64::MAX),
                     crate::shard::rebuild::DerivedIndexes::empty(),
-                );
+                )
+                .await
+                .unwrap();
                 src.take_snapshot().await.expect("take_snapshot");
                 let durable_lsn =
                     brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref());
@@ -1824,7 +1872,7 @@ mod tests {
             let name = entry.unwrap().file_name();
             !name.to_string_lossy().ends_with(".tmp")
         }));
-        assert_eq!(scan_max_snapshot_id(root), snap_id.0);
+        assert_eq!(scan_max_snapshot_id(root).unwrap(), snap_id.0);
     }
 
     #[test]
@@ -1862,7 +1910,9 @@ mod tests {
                 hnsw_shared,
                 RedbCommittedWatermark::sealed_through(u64::MAX),
                 crate::shard::rebuild::DerivedIndexes::empty(),
-            );
+            )
+            .await
+            .unwrap();
 
             let error = src.take_snapshot().await.unwrap_err();
             assert!(error.to_string().contains("reflink arena.bin"), "{error}");
@@ -1983,7 +2033,9 @@ mod tests {
                     // (all-committed) checkpoint path.
                     RedbCommittedWatermark::sealed_through(u64::MAX),
                     crate::shard::rebuild::DerivedIndexes::empty(),
-                );
+                )
+                .await
+                .unwrap();
 
                 let id = src.take_snapshot().await.expect("take_snapshot");
                 assert_eq!(id.0, 1);
@@ -2114,7 +2166,9 @@ mod tests {
                     hnsw_shared,
                     RedbCommittedWatermark::new(),
                     crate::shard::rebuild::DerivedIndexes::empty(),
-                );
+                )
+                .await
+                .unwrap();
                 src.delete_snapshot(SnapshotId(1))
                     .await
                     .expect("delete_snapshot");
@@ -2229,7 +2283,9 @@ mod tests {
                     hnsw_shared,
                     RedbCommittedWatermark::sealed_through(u64::MAX),
                     crate::shard::rebuild::DerivedIndexes::empty(),
-                );
+                )
+                .await
+                .unwrap();
                 let id = src.take_snapshot().await.expect("take_snapshot");
                 let durable_lsn =
                     brain_storage::recovery::MetadataSink::durable_lsn(shard_store.as_ref());
@@ -2273,10 +2329,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("snapshots");
         // Missing dir → 0.
-        assert_eq!(scan_max_snapshot_id(&root), 0);
+        assert_eq!(scan_max_snapshot_id(&root).unwrap(), 0);
         // Empty dir → 0.
         std::fs::create_dir_all(&root).unwrap();
-        assert_eq!(scan_max_snapshot_id(&root), 0);
+        assert_eq!(scan_max_snapshot_id(&root).unwrap(), 0);
         // Populated {1,2,3} using the 20-digit names take_snapshot writes,
         // plus a stray non-numeric entry that must be ignored.
         for id in [1u64, 2, 3] {
@@ -2285,10 +2341,10 @@ mod tests {
         std::fs::create_dir_all(root.join("not-a-snapshot")).unwrap();
         std::fs::create_dir(root.join(format!("{:020}.tmp", 4))).unwrap();
         std::fs::create_dir(root.join("+5")).unwrap();
-        assert_eq!(scan_max_snapshot_id(&root), 3);
+        assert_eq!(scan_max_snapshot_id(&root).unwrap(), 3);
     }
 
-    fn snapshot_id_test_source(
+    async fn snapshot_id_test_source(
         shard_root: &std::path::Path,
         uuid: [u8; 16],
     ) -> ShardSnapshotSource {
@@ -2318,6 +2374,8 @@ mod tests {
             RedbCommittedWatermark::new(),
             crate::shard::rebuild::DerivedIndexes::empty(),
         )
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -2326,7 +2384,7 @@ mod tests {
         let tmp_path = tmp.path().to_path_buf();
         let next_id = glommio_run(move || async move {
             let uuid = *uuid::Uuid::now_v7().as_bytes();
-            let src = snapshot_id_test_source(&tmp_path, uuid);
+            let src = snapshot_id_test_source(&tmp_path, uuid).await;
             std::fs::create_dir_all(&src.wal_dir).unwrap();
             let wal = Wal::create_with_config(&src.wal_dir, src.shard_uuid, WalConfig::default())
                 .await
@@ -2344,17 +2402,14 @@ mod tests {
             src.delete_snapshot(SnapshotId(2))
                 .await
                 .expect("delete highest snapshot");
-            assert_eq!(scan_max_snapshot_id(&src.snapshots_root), 1);
+            assert_eq!(scan_max_snapshot_id(&src.snapshots_root).unwrap(), 1);
 
             let wal = src.wal.borrow_mut().take().expect("active WAL");
             wal.shutdown().await.expect("Wal::shutdown");
             drop(src);
 
-            let restarted = snapshot_id_test_source(&tmp_path, uuid);
-            restarted
-                .next_ckpt_id()
-                .await
-                .expect("allocate after restart")
+            let restarted = snapshot_id_test_source(&tmp_path, uuid).await;
+            restarted.next_ckpt_id().expect("allocate after restart")
         });
         assert_eq!(next_id, 3);
     }
@@ -2370,9 +2425,8 @@ mod tests {
                 std::fs::create_dir_all(snapshots_root.join(format!("{id:020}"))).unwrap();
             }
             assert!(!snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE).exists());
-            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes());
+            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes()).await;
             src.next_ckpt_id()
-                .await
                 .expect("allocate past existing snapshots")
         });
         assert_eq!(next_id, 4);
@@ -2386,18 +2440,16 @@ mod tests {
             let snapshots_root = tmp_path.join("snapshots");
             std::fs::create_dir_all(snapshots_root.join(format!("{:020}", 1))).unwrap();
             let uuid = *uuid::Uuid::now_v7().as_bytes();
-            let src = snapshot_id_test_source(&tmp_path, uuid);
-            assert_eq!(
-                src.next_ckpt_id().await.expect("allocate without a bundle"),
-                2
-            );
-            assert_eq!(scan_max_snapshot_id(&snapshots_root), 1);
+            let src = snapshot_id_test_source(&tmp_path, uuid).await;
+            let reserved = src.next_ckpt_id().expect("allocate a bundle ID");
+            assert_eq!(reserved, 2);
+            src.persist_bundle_id(reserved).await.unwrap();
+            assert_eq!(scan_max_snapshot_id(&snapshots_root).unwrap(), 1);
             drop(src);
 
-            let restarted = snapshot_id_test_source(&tmp_path, uuid);
+            let restarted = snapshot_id_test_source(&tmp_path, uuid).await;
             restarted
                 .next_ckpt_id()
-                .await
                 .expect("allocate past high-water mark")
         });
         assert_eq!(next_id, 3);
@@ -2418,11 +2470,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tmp_path = tmp.path().to_path_buf();
         glommio_run(move || async move {
-            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes());
-            let (first, second) =
-                futures_lite::future::zip(src.next_ckpt_id(), src.next_ckpt_id()).await;
-            let first = first.expect("first snapshot id");
-            let second = second.expect("second snapshot id");
+            let src = snapshot_id_test_source(&tmp_path, *uuid::Uuid::now_v7().as_bytes()).await;
+            let first = src.next_ckpt_id().expect("first snapshot ID");
+            let second = src.next_ckpt_id().expect("second snapshot ID");
+            let (a, b) = futures_lite::future::zip(
+                src.persist_bundle_id(first),
+                src.persist_bundle_id(second),
+            )
+            .await;
+            a.unwrap();
+            b.unwrap();
             assert_ne!(first, second);
             let high_water =
                 std::fs::read_to_string(src.snapshots_root.join(SNAPSHOT_ID_HIGH_WATER_FILE))
@@ -2530,7 +2587,9 @@ mod tests {
                     hnsw,
                     wm,
                     crate::shard::rebuild::DerivedIndexes::empty(),
-                );
+                )
+                .await
+                .unwrap();
                 src.take_snapshot().await.expect("take_snapshot");
                 let mut g = wal_cell.borrow_mut();
                 if let Some(w) = g.take() {
@@ -2575,24 +2634,24 @@ mod tests {
             let watermark = RedbCommittedWatermark::sealed_through(2);
             let (hnsw, _writer) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
-            let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
-                uuid,
-                snapshot_root_for_executor,
-                arena_path,
-                metadata_path,
-                arena_cell,
-                wal_cell.clone(),
-                metadata.clone(),
-                test_resolver(&metadata),
-                hnsw,
-                watermark.clone(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
-            ));
-            install_wal_checkpoint_barrier(
-                wal_cell.borrow().as_ref().unwrap(),
-                snapshot,
-                watermark,
+            let source: Rc<dyn CheckpointSource> = Rc::new(
+                ShardSnapshotSource::new(
+                    uuid,
+                    snapshot_root_for_executor,
+                    arena_path,
+                    metadata_path,
+                    arena_cell,
+                    wal_cell.clone(),
+                    metadata.clone(),
+                    test_resolver(&metadata),
+                    hnsw,
+                    watermark.clone(),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
+                )
+                .await
+                .unwrap(),
             );
+            install_wal_checkpoint_barrier(wal_cell.borrow().as_ref().unwrap(), source, watermark);
             for i in 0..6 {
                 wal_cell
                     .borrow()
@@ -2606,15 +2665,9 @@ mod tests {
             wal.shutdown().await.expect("Wal::shutdown");
         });
 
-        let snapshot_dir = snapshots_root.join("00000000000000000001");
-        assert!(
-            snapshot_dir.join(MANIFEST_FILE).is_file(),
-            "crossing the log's total bound must run the shard's checkpoint"
-        );
-        assert!(
-            snapshot_dir.join("arena.bin").is_file(),
-            "crossing the log's total bound must write the checkpoint arena"
-        );
+        assert!(!snapshots_root.exists(), "WAL retention writes no bundle");
+        let metadata = MetadataDb::open(base.join("metadata.redb")).unwrap();
+        assert!(brain_storage::recovery::MetadataSink::durable_lsn(&metadata) > 0);
     }
 
     #[test]
@@ -2640,30 +2693,42 @@ mod tests {
             let wal = Wal::create_with_config(&wal_dir, uuid, WalConfig::default())
                 .await
                 .expect("Wal::create_with_config");
+            // The watermark covers the three records placed in this fixture.
+            for slot in 1..=watermark.load() {
+                wal.append(encode_record(slot)).await.unwrap();
+            }
             let wal_cell = Rc::new(RefCell::new(Some(wal)));
             let (hnsw, _writer) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
-            let snapshot: Rc<dyn SnapshotSource> = Rc::new(ShardSnapshotSource::new(
-                uuid,
-                base.join("snapshots"),
-                arena_path,
-                metadata_path,
-                arena_cell,
-                wal_cell.clone(),
-                metadata.clone(),
-                test_resolver(&metadata),
-                hnsw,
-                watermark.clone(),
-                crate::shard::rebuild::DerivedIndexes::empty(),
-            ));
+            let source: Rc<dyn CheckpointSource> = Rc::new(
+                ShardSnapshotSource::new(
+                    uuid,
+                    base.join("snapshots"),
+                    arena_path,
+                    metadata_path,
+                    arena_cell,
+                    wal_cell.clone(),
+                    metadata.clone(),
+                    test_resolver(&metadata),
+                    hnsw,
+                    watermark.clone(),
+                    crate::shard::rebuild::DerivedIndexes::empty(),
+                )
+                .await
+                .unwrap(),
+            );
             let barrier = ShardCheckpointBarrier {
-                snapshot,
-                redb_committed_watermark: watermark,
+                source,
+                redb_committed_watermark: watermark.clone(),
             };
             let lsn = brain_storage::wal::CheckpointBarrier::checkpoint(&barrier)
                 .await
                 .expect("checkpoint");
-            assert_eq!(lsn, 3);
+            assert_eq!(lsn, watermark.load());
+            assert_eq!(
+                lsn,
+                brain_storage::recovery::MetadataSink::durable_lsn(metadata.as_ref())
+            );
             let wal = wal_cell.borrow_mut().take().unwrap();
             wal.shutdown().await.expect("Wal::shutdown");
         });

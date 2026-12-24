@@ -140,12 +140,12 @@ use brain_workers::wal_retention::WalRetentionSource;
 use brain_workers::workers::frame_reclaim::FrameReclaimKnobs;
 use brain_workers::{rebuild_memory_index, RebuildOutcome, RebuildSource};
 use brain_workers::{
-    AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, CounterReconcileWorker,
-    DecayWorker, DisabledCacheEvictionSource, EdgeScrubWorker, ExtractorKnobs, ExtractorWorker,
-    GlommioClassifierOffload, HnswMaintenanceWorker, IdempotencyCleanupWorker,
-    LiveWorkerIntervalPublisher, LlmCacheSweeper, MetricsSnapshot, ReplayBudget,
-    SlotReclamationWorker, SnapshotWorker, SpaceLinkWorker, WalRetentionWorker, Worker,
-    WorkerConfig, WorkerKind, WorkerScheduler,
+    AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, CheckpointSource,
+    CheckpointWorker, CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource,
+    EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, GlommioClassifierOffload,
+    HnswMaintenanceWorker, IdempotencyCleanupWorker, LiveWorkerIntervalPublisher, LlmCacheSweeper,
+    MetricsSnapshot, ReplayBudget, SlotReclamationWorker, SnapshotWorker, SpaceLinkWorker,
+    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -804,7 +804,7 @@ pub struct ShardSpawnConfig {
     statement_vectors: Option<Arc<StatementVectorShard>>,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
-    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 8],
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 9],
     /// How long a restart may spend replaying the log, from `[server]`.
     boot_replay_budget: std::time::Duration,
     forget_grace: ForgetGrace,
@@ -1772,6 +1772,9 @@ pub enum ShardError {
 
     #[error("failed to join shard executor thread: {0}")]
     Join(String),
+
+    #[error("failed to initialize the shard checkpoint source: {0}")]
+    CheckpointSource(#[source] brain_workers::CheckpointSourceError),
 
     #[error("snapshot operation failed: {0}")]
     Snapshot(String),
@@ -3391,9 +3394,10 @@ struct Shard {
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
     classifier_offload: Arc<GlommioClassifierOffload>,
-    /// Snapshot source for the admin HTTP routes.
-    /// Cloned from the same `Arc` the `SnapshotWorker` holds.
+    /// Backup source shared with the scheduler for the admin routes.
     snapshot_source: Rc<dyn SnapshotSource>,
+    /// Durable replay checkpoint source for shutdown.
+    checkpoint_source: Rc<dyn CheckpointSource>,
     /// Rebuild source for the admin `rebuild-ann` route.
     /// Same `Arc` the `HnswMaintenanceWorker` holds.
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
@@ -4341,12 +4345,9 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
     }
 }
 
-/// Register the ten maintenance workers against `scheduler`,
-/// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
-/// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Eight of the ten take their cadence from `[workers]`;
-/// `access_boost` has no cadence key and keeps its built-in tick, and the
-/// snapshot worker polls at the cadence `replay_budget` derives.
+/// Register the eleven maintenance workers. Nine take their cadence from
+/// `[workers]`. Access boost uses its built-in tick and the checkpoint worker
+/// polls at the cadence derived from `replay_budget`.
 ///
 /// The shard's other workers — backfill, the extractor, statement
 /// embedding, the edge workers and the reclaim / sweep family — are
@@ -4355,10 +4356,11 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Rc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 8],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 9],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
+    checkpoint_source: Rc<dyn CheckpointSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     access_boost: AccessBoostWorker,
     forget_grace: ForgetGrace,
@@ -4395,7 +4397,11 @@ fn register_phase8_workers(
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));
-    register_tuned!(SnapshotWorker::new(snapshot_source).with_replay_budget(replay_budget));
+    register_tuned!(SnapshotWorker::new(snapshot_source));
+    scheduler.register(
+        Rc::new(CheckpointWorker::new(checkpoint_source).with_replay_budget(replay_budget)),
+        ops,
+    )?;
     Ok(())
 }
 
@@ -5155,8 +5161,12 @@ impl ShardBootSummary {
             .map_or(0.0, |rate| rate.floor_bytes_per_sec());
         // `as` saturates and truncates, which reports at or under the floor.
         self.replay_floor_bytes_per_sec = floor as u64;
-        self.checkpoint_wal_bytes =
-            brain_core::bounds::checkpoint_interval(floor, replay.budget()).wal_bytes();
+        self.checkpoint_wal_bytes = brain_core::bounds::checkpoint_interval(
+            floor,
+            replay.budget(),
+            brain_core::bounds::CheckpointOverrun::NONE,
+        )
+        .wal_bytes();
     }
 
     fn record_arena(&mut self, arena: &ArenaFile, allocator: &SlotAllocator) {
@@ -6698,34 +6708,38 @@ fn spawn_shard_with_bounds(
                     shard_uuid,
                     metadata.clone(),
                 ));
-            let snapshot_source: Rc<dyn SnapshotSource> = Rc::new(
-                ShardSnapshotSource::new(
-                    shard_uuid,
-                    snapshots_root_for_executor,
-                    arena_path_for_executor,
-                    metadata_path_for_executor,
-                    arena_cell.clone(),
-                    wal_cell.clone(),
-                    metadata.clone(),
-                    stores.clone(),
-                    hnsw_shared.clone(),
-                    redb_committed_watermark.clone(),
-                    self::rebuild::DerivedIndexes {
-                        entity: entity_hnsw_for_shard.clone(),
-                    },
-                )
-                .with_boot_replay_bytes(boot_replay_bytes),
-            );
-            // The log forces this checkpoint once its retained bytes outgrow the
-            // WAL's total bound: the bundle it writes is what makes those bytes
-            // replaceable, and the LSN it reports is the highest record a restart
-            // recovers from metadata without replaying the log.
+            let source = ShardSnapshotSource::new(
+                shard_uuid,
+                snapshots_root_for_executor,
+                arena_path_for_executor,
+                metadata_path_for_executor,
+                arena_cell.clone(),
+                wal_cell.clone(),
+                metadata.clone(),
+                stores.clone(),
+                hnsw_shared.clone(),
+                redb_committed_watermark.clone(),
+                self::rebuild::DerivedIndexes {
+                    entity: entity_hnsw_for_shard.clone(),
+                },
+            )
+            .await;
+            let source = match source {
+                Ok(source) => Rc::new(source.with_boot_replay_bytes(boot_replay_bytes)),
+                Err(error) => {
+                    let _ = shard_ready_tx.send(Err(ShardError::CheckpointSource(error)));
+                    return;
+                }
+            };
+            let snapshot_source: Rc<dyn SnapshotSource> = source.clone();
+            let checkpoint_source: Rc<dyn CheckpointSource> = source;
+            // Force a durable replay point once the WAL outgrows its bound.
             install_wal_checkpoint_barrier(
                 wal_cell
                     .borrow()
                     .as_ref()
                     .expect("a shard's log is live for the whole of its setup"),
-                snapshot_source.clone(),
+                checkpoint_source.clone(),
                 redb_committed_watermark.clone(),
             );
             // The cue cache has no age-based prune, so the eviction
@@ -6744,6 +6758,7 @@ fn spawn_shard_with_bounds(
                 redb_rebuild_source,
                 wal_retention_source,
                 snapshot_source.clone(),
+                checkpoint_source.clone(),
                 cache_eviction_source,
                 AccessBoostWorker::new().with_space_source(space_operations.clone()),
                 forget_grace,
@@ -7221,6 +7236,7 @@ fn spawn_shard_with_bounds(
                 scheduler: Some(scheduler),
                 classifier_offload,
                 snapshot_source,
+                checkpoint_source,
                 rebuild_source: rebuild_source_for_shard,
                 hnsw_shared,
                 entity_hnsw: entity_hnsw_for_shard.clone(),
@@ -8398,18 +8414,7 @@ async fn shard_main_loop(
     shard.receipts.flush().await;
     shard.space_operations.clone().close().await;
 
-    // Clean shutdown: drain worker scheduler and classifier → final snapshot → WAL
-    // committer → arena msync. Order matters:
-    //   - Workers drain first so in-flight WAL appends complete and the
-    //     background snapshot worker can't race with the final snapshot.
-    //   - Classifier passes can outlive a worker cycle and still need the
-    //     reactor to collect their responses.
-    //   - Final snapshot runs while the WAL is still alive (it writes
-    //     CHECKPOINT_BEGIN/END records) and bounds the next start's
-    //     replay tail to "nothing since just now."
-    //   - WAL committer closes after the snapshot's BEGIN/END are acked.
-    //   - Arena msync runs last so all pre-msync writes (including the
-    //     snapshot's redb checkpoint flag) are visible to a fresh process.
+    // Drain workers and classifier responses before closing shard storage.
     let scheduler_drained = match shard.scheduler.take() {
         Some(scheduler) => match scheduler.shutdown().await {
             Ok(drained) => drained,
@@ -8421,22 +8426,6 @@ async fn shard_main_loop(
         None => true,
     };
     shard.classifier_offload.drain().await;
-    // Final snapshot, only if there's something to snapshot. Mirrors the
-    // worker's empty-HNSW guard: a shard that never received an encode
-    // has no semantic state worth checkpointing, and writing
-    // CHECKPOINT_BEGIN/END for it would just pollute the WAL and break
-    // recovery-tooling assumptions about LSN positions. Best-effort: a
-    // failure here doesn't break shutdown; the arena-rebuild fallback on
-    // next start keeps correctness intact.
-    if !shard.ops.executor.index.is_empty() {
-        if let Err(e) = shard.snapshot_source.take_snapshot().await {
-            warn!(
-                error = ?e,
-                "final snapshot at shutdown failed; next start will replay more WAL"
-            );
-        }
-    }
-
     let _ = repair_stop.try_send(());
     repair_task.await;
 
@@ -8514,6 +8503,13 @@ async fn shard_main_loop(
     if let Some(t) = shard.fanout_task.take() {
         t.cancel().await;
     }
+    // With writes drained, persist the applied prefix before closing the WAL.
+    // A shard with no indexed memories skips this final checkpoint.
+    if !shard.ops.executor.index.is_empty() {
+        if let Err(error) = shard.checkpoint_source.checkpoint().await {
+            warn!(%error, "final checkpoint at shutdown failed; next start will replay more WAL");
+        }
+    }
     // Take the WAL out of its cell. The scheduler is drained and the WAL
     // drain task is cancelled/joined above, so no `Rc` clone of `shard.wal`
     // holds a live borrow. `take()` is therefore safe.
@@ -8523,7 +8519,8 @@ async fn shard_main_loop(
             warn!(error = %e, "wal shutdown failed");
         }
     }
-    if let Err(e) = shard.arena.borrow().msync_all() {
+    let flush = shard.arena.borrow().msync_task();
+    if let Err(e) = brain_blocking::spawn(flush).await {
         warn!(error = %e, "msync_all at shutdown failed");
     }
     ShardShutdownSummary {
@@ -10668,6 +10665,7 @@ mod tests {
                     Arc::new(brain_workers::DisabledRebuildSource),
                     Arc::new(brain_workers::DisabledWalRetentionSource),
                     Rc::new(brain_workers::DisabledSnapshotSource),
+                    Rc::new(brain_workers::DisabledCheckpointSource),
                     Arc::new(DisabledCacheEvictionSource),
                     AccessBoostWorker::new(),
                     ForgetGrace::DEFAULT,
@@ -10690,6 +10688,9 @@ mod tests {
                 kind.name()
             );
         }
+        assert!(registered
+            .iter()
+            .any(|name| name == WorkerKind::Checkpoint.name()));
     }
 
     #[test]

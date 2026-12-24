@@ -5,7 +5,7 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::writer::channel_wal_sink;
 use brain_ops::RedbCommittedWatermark;
 use brain_protocol::ops::memory::MemoryGetRequest;
-use brain_workers::snapshot::SnapshotSource;
+use brain_workers::{CheckpointSource, SnapshotSource};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -21,6 +21,8 @@ enum CrashAt {
     Persist,
     CheckpointEnd,
     CheckpointWithUnappliedTail,
+    ReplayCheckpointAfterBackup,
+    ReplayCheckpointOnly,
 }
 
 struct WritePosition {
@@ -33,6 +35,7 @@ struct CrashImage {
     fixture: Fixture,
     writes: Vec<WritePosition>,
     durable_lsn: u64,
+    backup_durable_lsn: u64,
     since_checkpoint_bytes: u64,
 }
 
@@ -134,7 +137,9 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 hnsw,
                 watermark.clone(),
                 crate::shard::rebuild::DerivedIndexes::empty(),
-            );
+            )
+            .await
+            .unwrap();
 
             // Each seed chooses both the length of the checkpointed prefix and
             // the number and sizes of writes after it. Each append is a group.
@@ -142,6 +147,8 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
             let count = prefix + 3 + ((seed >> 8) % 5) as u8;
             let mut writes = Vec::new();
             let mut first_checkpoint = 0;
+            // Leave two acknowledged writes above the replay checkpoint.
+            let replay_prefix = count - 2;
             for index in 0..count {
                 let request = request(index);
                 let memory = memory(&fixture, index);
@@ -190,10 +197,15 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                     break;
                 }
                 watermark.commit(lsn.raw(), lsn.raw());
-                if index + 1 == prefix {
+                if index + 1 == prefix && !matches!(crash, CrashAt::ReplayCheckpointOnly) {
                     snapshots.take_snapshot().await.unwrap();
                     first_checkpoint = MetadataSink::durable_lsn(metadata.as_ref());
                     assert_eq!(first_checkpoint, lsn.raw());
+                }
+                if index + 1 == replay_prefix
+                    && matches!(crash, CrashAt::ReplayCheckpointAfterBackup)
+                {
+                    snapshots.checkpoint().await.unwrap();
                 }
             }
 
@@ -245,11 +257,19 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
             if matches!(crash, CrashAt::CheckpointWithUnappliedTail) {
                 snapshots.take_snapshot().await.unwrap();
             }
+            if matches!(crash, CrashAt::ReplayCheckpointOnly) {
+                assert_eq!(durable_row_count(&fixture, template.identity()), 0);
+                assert_eq!(MetadataSink::durable_lsn(metadata.as_ref()), 0);
+                snapshots.checkpoint().await.unwrap();
+            }
             let durable_lsn = MetadataSink::durable_lsn(metadata.as_ref());
             assert_eq!(
                 durable_lsn,
                 match crash {
-                    CrashAt::CheckpointEnd => writes.last().unwrap().lsn.raw(),
+                    CrashAt::CheckpointEnd | CrashAt::ReplayCheckpointOnly =>
+                        writes.last().unwrap().lsn.raw(),
+                    CrashAt::ReplayCheckpointAfterBackup =>
+                        writes[usize::from(replay_prefix - 1)].lsn.raw(),
                     CrashAt::CheckpointWithUnappliedTail => writes[writes.len() - 2].lsn.raw(),
                     _ => first_checkpoint,
                 }
@@ -258,7 +278,8 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
             // copy sees none of redb's final-close promotion of volatile roots.
             let copied = copied_fixture(&fixture);
             let expected_rows = match crash {
-                CrashAt::Persist | CrashAt::CheckpointEnd => count,
+                CrashAt::Persist | CrashAt::CheckpointEnd | CrashAt::ReplayCheckpointOnly => count,
+                CrashAt::ReplayCheckpointAfterBackup => replay_prefix,
                 CrashAt::CheckpointWithUnappliedTail => count - 1,
                 _ => prefix,
             };
@@ -275,6 +296,7 @@ fn image(seed: u64, crash: CrashAt) -> CrashImage {
                 fixture: copied,
                 writes,
                 durable_lsn,
+                backup_durable_lsn: first_checkpoint,
                 since_checkpoint_bytes,
             }
         })
@@ -415,6 +437,80 @@ fn a_crash_replays_only_the_log_appended_since_the_last_checkpoint() {
         assert_eq!(bytes, image.since_checkpoint_bytes);
         state(&image);
     }
+}
+
+#[test]
+fn a_crash_after_a_replay_checkpoint_recovers_from_it_not_from_the_last_backup() {
+    // Seed zero uses the shortest prefix and tail provided by the fixture.
+    let image = image(0, CrashAt::ReplayCheckpointAfterBackup);
+    assert!(image.backup_durable_lsn > 0);
+    assert!(image.durable_lsn > image.backup_durable_lsn);
+
+    let report = replay_all(&image.fixture);
+    assert_eq!(report.records_skipped, image.durable_lsn);
+    let trailing_writes = image
+        .writes
+        .iter()
+        .filter(|write| write.lsn.raw() > image.durable_lsn)
+        .count() as u64;
+    assert!(trailing_writes > 0);
+    // Recovery counts the two checkpoint markers as well as the trailing writes.
+    let checkpoint_markers = 2;
+    assert_eq!(
+        report.records_replayed,
+        trailing_writes + checkpoint_markers
+    );
+    assert_eq!(state(&image).len(), image.writes.len());
+
+    let root = image.fixture.layout.root().join("snapshots");
+    let bundles: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .collect();
+    assert_eq!(bundles.len(), 1);
+    let manifest = crate::shard::snapshot_manifest::SnapshotManifest::read_from(
+        &bundles[0]
+            .path()
+            .join(crate::shard::snapshot_manifest::MANIFEST_FILE),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("snapshot-id-high-water"))
+            .unwrap()
+            .trim(),
+        manifest.checkpoint_id.to_string(),
+    );
+}
+
+#[test]
+fn a_replay_checkpoint_makes_generations_durable_without_writing_a_bundle() {
+    // Seed zero uses the shortest write sequence provided by the fixture.
+    let image = image(0, CrashAt::ReplayCheckpointOnly);
+    assert!(!image.fixture.layout.root().join("snapshots").exists());
+    let last_write = image.writes.last().unwrap().lsn.raw();
+    assert_eq!(image.durable_lsn, last_write);
+
+    let records: Vec<_> = WalReader::open(image.fixture.layout.wal_dir(), SHARD)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (writes, checkpoint) = records.split_at(image.writes.len());
+    assert!(writes
+        .iter()
+        .zip(&image.writes)
+        .all(|(record, write)| record.lsn == write.lsn));
+    let [begin, end] = checkpoint else {
+        panic!("expected exactly a checkpoint BEGIN and END");
+    };
+    let WalPayload::CheckpointBegin(begin) = begin.typed_payload().unwrap() else {
+        panic!("missing checkpoint BEGIN");
+    };
+    let WalPayload::CheckpointEnd(end) = end.typed_payload().unwrap() else {
+        panic!("missing checkpoint END");
+    };
+    assert_eq!(begin.checkpoint_id, end.checkpoint_id);
+    assert_eq!(end.durable_lsn, last_write);
 }
 
 #[test]

@@ -37,9 +37,8 @@ loopback_confidential = false
 # every wait it causes ends by then. Matches the HTTP edge's request timeout.
 request_deadline_ms = 30000
 
-# How long a restart may spend replaying the log. Each shard checkpoints once the
-# log bytes since its last checkpoint would take this long to replay at the
-# throughput its boots measured.
+# Target time for replaying the log on restart. Each shard polls every half of
+# this budget and derives its checkpoint threshold from replay rate and checkpoint cost.
 boot_replay_budget_ms = 5000
 
 # TLS on the data-plane listener. Off: the image carries no certificate, and
@@ -220,15 +219,16 @@ endpoint = ""
 service_name = "brain-server"
 
 [workers]
+# Backup bundle cadence in seconds. The hourly default is 60 × 60 seconds.
+snapshot_interval_sec = 3600
 # Maintenance-worker cadences, in seconds: the sleep between one worker's
 # cycles. A worker takes its cadence when it is registered and keeps it for the
 # life of the process, so changing one of these needs a restart. Omitting a key
 # leaves the built-in cadence in place. Each value must be >= 1; a zero is
 # refused at boot. Most operators never touch these.
 #
-# `access_boost` has no key here — its tick is a property of the build — and
-# neither has the snapshot worker, which polls at the cadence
-# `[server] boot_replay_budget_ms` derives.
+# The access-boost worker uses its built-in cadence. The replay checkpoint is
+# driven by `[server] boot_replay_budget_ms`.
 #
 # `hnsw_maintenance_interval_sec` is how often a shard's tombstone ratio is
 # CHECKED, not how often the index is reclaimed. Above 0.30 the check rebuilds

@@ -94,7 +94,7 @@ Taking a snapshot brackets a checkpoint and then lays out a bundle. The graph du
 1. Write the published graph as three files under the bundle directory, at the basename `hnsw`.
 2. Stamp the checkpoint's durable LSN into the wrapper as `taken_at_lsn`.
 
-Writes are never paused — not for the checkpoint and not for the dump. There is no drain anywhere in the path, and no stall to budget for. The whole sequence runs as a task on the shard's own executor, so a write that interleaves with it simply lands above `taken_at_lsn`, which is exactly what the restore's tail-replay is for. See [08.05 Checkpointing](../08_storage/05_checkpointing.md) §3a for why the durable watermark makes a drain unnecessary.
+Writes are never paused — not for the checkpoint and not for the dump. There is no drain anywhere in the path, and no stall to budget for. The shard runs blocking persistence and bundle I/O on the blocking pool. Recovery replays writes above the durable checkpoint. See [08.05 Checkpointing](../08_storage/05_checkpointing.md) §3a for why the durable watermark makes a drain unnecessary.
 
 A snapshot is a **triple**, because hnsw_rs's own dump is two files and Brain's wrapper is the third:
 
@@ -149,21 +149,19 @@ If the snapshot is older than the metadata (some checkpointing failure), the LSN
 
 ### 6. What a restart actually costs
 
-These are not two modes to choose between. The dump is always written; which path a restart takes depends only on whether a dump verifies.
+The graph dump rides in the backup bundle, taken every
+`[workers] snapshot_interval_sec` (3 600 seconds by default). Boot uses the
+dump when it verifies and rebuilds the index when it is missing or refused.
 
 | Path | Restart time (1M) | Disk overhead |
 |---|---|---|
 | Dump loads | 3-5 s | ~150 MB per snapshot |
 | Dump missing or refused | ~30 s | — |
 
-The only knob is the boot replay budget, from which the snapshot worker derives how many log bytes may accumulate before it checkpoints (§15 04_misc_workers §5):
-
-```
-[server]
-boot_replay_budget_ms = 5000   # compiled default
-```
-
-Raising it widens the WAL tail a restart must replay past `taken_at_lsn`; it does not turn persistence off.
+WAL replay is governed separately by `[server] boot_replay_budget_ms` (5 000 ms
+by default). The checkpoint worker uses this budget and measured rates to
+bound the WAL above the durable checkpoint. The replay checkpoint writes no
+graph dump. See [Background workers §5](../15_background_workers/04_misc_workers.md#5-replay-checkpoints-and-backup-bundles).
 
 ### 7. Rebuild after restoring durable state
 

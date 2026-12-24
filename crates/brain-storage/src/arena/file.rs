@@ -32,6 +32,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_DIM};
 
@@ -191,7 +192,7 @@ pub enum ArenaGrowError {
 
 /// Owns one shard's `arena.bin` and the mmap'd view of it.
 pub struct ArenaFile {
-    file: File,
+    file: Arc<File>,
     base: NonNull<u8>,
     file_size: usize,
     capacity_slots: u64,
@@ -302,7 +303,7 @@ impl ArenaFile {
         }
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
             base,
             file_size,
             capacity_slots: initial_capacity_slots,
@@ -400,7 +401,7 @@ impl ArenaFile {
         let shard_uuid = header_shard_uuid;
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
             base,
             file_size,
             capacity_slots,
@@ -480,36 +481,27 @@ impl ArenaFile {
         Ok(Some(fp))
     }
 
-    /// `msync(MS_SYNC)` the entire mmap region.
-    ///
-    /// Blocks until all dirty pages in `[0, file_size)` are durable. The
-    /// shard calls it between `CHECKPOINT_BEGIN` and `CHECKPOINT_END` when
-    /// taking a snapshot, and once more on the shutdown path, so every
-    /// arena write made before that point reaches stable storage.
-    ///
-    /// `&self` rather than `&mut self`: the syscall doesn't need exclusive
-    /// access (the kernel handles synchronization), and the "no in-flight
-    /// writes during a checkpoint" guarantee is enforced at the caller
-    /// layer, around the surrounding `CHECKPOINT_BEGIN`/`END` appends.
-    pub fn msync_all(&self) -> std::io::Result<()> {
-        #[cfg(test)]
-        MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        // SAFETY: `base` is a valid mmap returned by `mmap_rw`, of length
-        // `file_size`. `MS_SYNC` blocks until the dirty pages reach stable
-        // storage. No concurrent unmap is possible because `Drop` requires
-        // owned `self`.
-        let rc = unsafe {
-            libc::msync(
-                self.base.as_ptr() as *mut c_void,
-                self.file_size,
-                libc::MS_SYNC,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+    /// Prepare a blocking flush of the arena's current extent. A separate shared
+    /// mapping pins that extent while the reactor may grow or drop its mapping.
+    pub fn msync_task(&self) -> impl FnOnce() -> io::Result<()> + Send + 'static {
+        let file = Arc::clone(&self.file);
+        let len = self.file_size;
+        move || {
+            // SAFETY: the open file owns at least this extent. Arena growth
+            // only extends the file. The mapping is used only for the syscall.
+            let base = unsafe { mmap_rw(file.as_raw_fd(), len) }.map_err(io::Error::other)?;
+            // SAFETY: this task keeps the mapping alive until the flush returns.
+            let result = unsafe { sync_mapping(base, len) };
+            // SAFETY: this task exclusively owns the mapping returned above.
+            unsafe { libc::munmap(base.as_ptr().cast(), len) };
+            result
         }
-        Ok(())
+    }
+
+    /// Flush all dirty pages in the current arena extent to stable storage.
+    pub fn msync_all(&self) -> io::Result<()> {
+        // SAFETY: a shared borrow keeps the arena mapping alive and prevents remap.
+        unsafe { sync_mapping(self.base, self.file_size) }
     }
 
     /// Read a slot.
@@ -676,11 +668,22 @@ impl Drop for ArenaFile {
 // Helpers.
 // ---------------------------------------------------------------------------
 
-/// `mmap` with `PROT_READ | PROT_WRITE | MAP_SHARED` over the entire file.
+unsafe fn sync_mapping(base: NonNull<u8>, len: usize) -> io::Result<()> {
+    #[cfg(test)]
+    MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    // SAFETY: the caller holds the full mapping live for this synchronous call.
+    if unsafe { libc::msync(base.as_ptr().cast(), len, libc::MS_SYNC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `mmap` with `PROT_READ | PROT_WRITE | MAP_SHARED` over a file extent.
 ///
 /// # Safety
 /// `fd` must be a valid open file descriptor opened with read+write access,
-/// and `len` must equal the file's current size.
+/// and `len` must be within the file's current size.
 unsafe fn mmap_rw(fd: i32, len: usize) -> Result<NonNull<u8>, ArenaOpenError> {
     let raw = libc::mmap(
         core::ptr::null_mut(),
