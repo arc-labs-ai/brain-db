@@ -413,6 +413,7 @@ const MAX_VICTIM_PROBES: usize = 8;
 #[derive(Default)]
 struct StoreRegistry {
     state: Mutex<RegistryState>,
+    /// Signalled whenever a slot leaves its opening or closing.
     released: Condvar,
     #[cfg(test)]
     before_open: Mutex<Option<Arc<std::sync::Barrier>>>,
@@ -427,6 +428,8 @@ struct RegistryState {
     victim_probes: usize,
     #[cfg(test)]
     closing_waiters: usize,
+    #[cfg(test)]
+    opening_waiters: usize,
 }
 
 enum StoreSlot {
@@ -457,6 +460,22 @@ impl OpeningStore {
     fn complete(&self, outcome: Result<SharedMetadataDb, Arc<MetadataDbError>>) {
         *self.outcome.lock() = Some(outcome);
         self.ready.notify_all();
+    }
+}
+
+/// Whether an admission hands its caller the store it admitted.
+#[derive(Clone, Copy)]
+enum Handle {
+    Held,
+    Released,
+}
+
+impl Handle {
+    fn of(self, store: &SharedMetadataDb) -> Option<SharedMetadataDb> {
+        match self {
+            Self::Held => Some(Arc::clone(store)),
+            Self::Released => None,
+        }
     }
 }
 
@@ -891,6 +910,11 @@ impl NamespaceStores {
     /// An outstanding handle keeps it resident. A failed close keeps the
     /// slot unavailable for the lifetime of the registry.
     ///
+    /// With every slot taken, an idle store is evicted for the miss. A slot
+    /// still opening another namespace's store is waited for, then probed
+    /// again; the miss is refused [`StoreAdmission::Saturated`] only when
+    /// every slot holds a store in use, closing, or failed.
+    ///
     /// Returns an owned handle, which is what lets a call site write
     /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
     /// handle it came from, pinned by
@@ -899,16 +923,35 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.resident(namespace, Handle::Held)
+            .map(|store| store.expect("a held admission hands out its store"))
+    }
+
+    /// Open `namespace`'s store when no slot holds it, and leave it resident
+    /// and idle: no handle is handed out, so the next miss may evict it.
+    /// Admission is refused as [`Self::get`] refuses it.
+    pub fn open_idle(
+        &self,
+        namespace: brain_core::NamespaceId,
+    ) -> Result<(), brain_metadata::MetadataDbError> {
+        self.resident(namespace, Handle::Released).map(drop)
+    }
+
+    fn resident(
+        &self,
+        namespace: brain_core::NamespaceId,
+        handle: Handle,
+    ) -> Result<Option<SharedMetadataDb>, brain_metadata::MetadataDbError> {
         self.check_admission(namespace)?;
         let mut state = self.registry.state.lock();
         let mut evicted = false;
         let (opening, grants) = loop {
             match state.slots.get(&namespace) {
-                Some(StoreSlot::Open(opened)) => return Ok(Arc::clone(&opened.store)),
+                Some(StoreSlot::Open(opened)) => return Ok(handle.of(&opened.store)),
                 Some(StoreSlot::Opening(opening)) => {
                     let opening = Arc::clone(opening);
                     drop(state);
-                    return opening.wait();
+                    return opening.wait().map(|store| handle.of(&store));
                 }
                 Some(StoreSlot::Closing { .. }) => {
                     #[cfg(test)]
@@ -940,6 +983,23 @@ impl NamespaceStores {
             }
             let victim = if evicted { None } else { state.evict() };
             let Some(victim) = victim else {
+                if state
+                    .slots
+                    .values()
+                    .any(|slot| matches!(slot, StoreSlot::Opening(_)))
+                {
+                    #[cfg(test)]
+                    {
+                        state.opening_waiters += 1;
+                    }
+                    self.registry.released.wait(&mut state);
+                    #[cfg(test)]
+                    {
+                        state.opening_waiters -= 1;
+                    }
+                    evicted = false;
+                    continue;
+                }
                 return Err(StoreAdmission::Saturated {
                     capacity: self.partition.capacity,
                 }
@@ -965,14 +1025,18 @@ impl NamespaceStores {
         }
         let result = self.open_budgeted(namespace, grants);
         let mut state = self.registry.state.lock();
+        // Callers waiting on an opening slot probe again once this open ends.
+        self.registry.released.notify_all();
         match result {
             Ok(opened) => {
                 let store = Arc::clone(&opened.store);
                 state.slots.insert(namespace, StoreSlot::Open(opened));
                 state.published.insert(namespace);
                 state.refresh_idle(namespace);
-                opening.complete(Ok(Arc::clone(&store)));
-                Ok(store)
+                if Arc::strong_count(&opening) > 1 {
+                    opening.complete(Ok(Arc::clone(&store)));
+                }
+                Ok(handle.of(&store))
             }
             Err(error) => {
                 state.slots.remove(&namespace);
@@ -1672,6 +1736,50 @@ mod namespace_stores_tests {
             Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
         ));
         assert_eq!(budget.reserved_bytes(), CACHE_BYTES);
+    }
+
+    #[test]
+    fn an_admission_waits_for_another_namespace_store_still_opening_then_evicts_it() {
+        use std::time::{Duration, Instant};
+
+        const CACHE_BYTES: u64 = 1 << 20;
+        let (_dir, stores, budget, ids) = setup(1, Some(2 * CACHE_BYTES));
+        drop(stores.get(ids[0]).unwrap());
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        *stores.registry.before_open.lock() = Some(Arc::clone(&gate));
+
+        std::thread::scope(|scope| {
+            // The idle open evicts the resident store and holds the only
+            // slot while its own open is gated.
+            let idle = scope.spawn(|| stores.open_idle(ids[1]));
+            gate.wait();
+            assert!(stores.open_store(ids[0]).is_none());
+            let request = scope.spawn(|| stores.get(ids[0]).map(drop));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let waited = loop {
+                if stores.registry.state.lock().opening_waiters > 0 {
+                    break true;
+                }
+                if request.is_finished() || Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            // Release the gated open whatever the request did, so a failure
+            // is reported rather than left waiting on the gate.
+            gate.wait();
+            idle.join().unwrap().unwrap();
+            let answer = request.join().unwrap();
+            assert!(
+                waited,
+                "the request did not wait for the opening slot: {:?}",
+                answer.as_ref().err()
+            );
+            answer.unwrap();
+        });
+        assert!(stores.open_store(ids[0]).is_some());
+        assert!(stores.open_store(ids[1]).is_none());
+        assert_eq!(budget.reserved_bytes(), 2 * CACHE_BYTES);
     }
 
     #[test]

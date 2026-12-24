@@ -4589,8 +4589,7 @@ async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
         let stores = stores.clone();
         let span = tracing::Span::current();
         let result =
-            brain_blocking::spawn(move || span.in_scope(move || stores.get(namespace).map(drop)))
-                .await;
+            brain_blocking::spawn(move || span.in_scope(move || stores.open_idle(namespace))).await;
         match result {
             Ok(()) => summary.opened += 1,
             Err(error) => {
