@@ -476,7 +476,9 @@ async fn native_txn_operation_admission() {
 #[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_txn_admission_refusal_retry() {
-    use brain_storage::wal::payload::{SpaceTransactionOperationPayload, SpaceTransactionPayload};
+    use brain_storage::wal::payload::{
+        OperationReceiptPayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+    };
     use brain_storage::wal::{WalReader, WalRecord, WalRecordKind};
 
     let data_dir = tempfile::tempdir().expect("isolated transaction refusal directory");
@@ -528,6 +530,23 @@ async fn native_txn_admission_refusal_retry() {
             .filter(|frame| frame.transaction_id().0.as_bytes() == &txn_id)
             .collect::<Vec<_>>()
     };
+    // A refused keyed request appends exactly its own receipt, in the requesting space,
+    // and nothing else: no data record and no record in any other space.
+    let assert_only_receipt = |before: &[WalRecord], after: &[WalRecord], space, key, what| {
+        assert_eq!(
+            &after[..before.len()],
+            before,
+            "{what} rewrote earlier WAL records"
+        );
+        let [appended] = &after[before.len()..] else {
+            panic!("{what} appended {:?}", &after[before.len()..]);
+        };
+        assert_eq!(appended.kind, WalRecordKind::OperationReceipt, "{what}");
+        let receipt = OperationReceiptPayload::from_wal_record(appended)
+            .expect("decode the refusal's operation receipt");
+        assert_eq!(receipt.space(), space, "{what} wrote outside its own space");
+        assert_eq!(receipt.key(), key, "{what} receipt names another request");
+    };
     let baseline = read_wal();
     assert!(transaction_frames(&baseline).is_empty());
 
@@ -549,7 +568,13 @@ async fn native_txn_admission_refusal_retry() {
         ErrorCodeWire::TxnNotFound,
     );
     let after_wrong_scope = read_wal();
-    assert_eq!(after_wrong_scope, baseline, "wrong scope changed the WAL");
+    assert_only_receipt(
+        &baseline,
+        &after_wrong_scope,
+        sibling_space,
+        [0xA6; 16],
+        "wrong scope",
+    );
     assert!(transaction_frames(&after_wrong_scope).is_empty());
 
     let error = preview_error(
@@ -558,9 +583,12 @@ async fn native_txn_admission_refusal_retry() {
     );
     assert!(error.message.contains("weight 2 out of range"), "{error:?}");
     let after_invalid = read_wal();
-    assert_eq!(
-        after_invalid, after_wrong_scope,
-        "invalid LINK changed the WAL"
+    assert_only_receipt(
+        &after_wrong_scope,
+        &after_invalid,
+        target_space,
+        [0xA7; 16],
+        "invalid LINK",
     );
     assert!(transaction_frames(&after_invalid).is_empty());
 

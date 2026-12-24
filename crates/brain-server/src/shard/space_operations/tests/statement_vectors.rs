@@ -627,6 +627,69 @@ fn statement_visibility_ack_invalidates_a_set_behind_the_stored_revision() {
 }
 
 #[test]
+fn a_job_waiting_for_the_background_seat_holds_no_publication() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+
+        let admissions = owner.registry.observe_admissions();
+        // A background write holds the lane's background seat while its
+        // record waits on the log.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        let store_record = drain.recv_async().await.unwrap();
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Background))
+        );
+        let holders = Arc::strong_count(&published);
+
+        // A second background job waits in line for the seat. While it waits
+        // it holds no reference to the generation's publication, so a delete
+        // or eviction ahead of it can close the generation's records.
+        let warm = owner.clone().warm_statement_vectors(target);
+        tokio::pin!(warm);
+        let admitted = tokio::select! {
+            biased;
+            warm = &mut warm => panic!(
+                "the second background job finished while a write held the seat: {warm:?}"
+            ),
+            admitted = admissions.recv_async() => admitted,
+        };
+        assert_eq!(admitted, Ok(LaneArrival::SeatLine));
+        assert_eq!(
+            Arc::strong_count(&published),
+            holders,
+            "a job waiting in the seat line holds the publication"
+        );
+
+        deliver(store_record, &owner, Lsn(seeded.next_lsn));
+        assert_eq!(store.await.unwrap(), 1);
+        warm.await.unwrap();
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
 fn stored_statement_vectors_of_a_set_over_capacity_are_visible_and_settle_their_writes() {
     let fixture = Fixture::with_statement_vector_assertions();
     run_on_shard(move || async move {

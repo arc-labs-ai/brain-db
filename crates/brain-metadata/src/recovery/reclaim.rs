@@ -1464,6 +1464,10 @@ mod tests {
             // statement index publishes it; no indexer runs here, and
             // reclamation keeps that change.
             ("__space_lexical_changes", 1),
+            // Every memory-row transition records one change position for resident
+            // planning summaries: the victim's encode, its FORGET and reclamation's
+            // row delete. The space's head row advances in place.
+            ("memory_facet_changes", 3),
         ];
         let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
         for name in names {

@@ -704,7 +704,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let mut reservation = None;
         let mut seat: Option<BackgroundSeat> = None;
         let (slot, admission, queued) = loop {
-            let (slot, _published, _) = self.resolve(key, deadline, None, class).await?;
+            // A job waiting for its seat or its budget holds no publication,
+            // so a delete or eviction ahead of it on the lane can close the
+            // generation's records.
+            let (slot, _, _) = self.resolve(key, deadline, None, class).await?;
             let admit = match class {
                 JobClass::Background => {
                     // A seat handed on a lane the slot no longer owns is
