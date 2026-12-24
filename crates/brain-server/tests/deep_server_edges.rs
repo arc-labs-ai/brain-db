@@ -989,6 +989,113 @@ mod connection {
         server.stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unread_peer_is_closed_at_the_write_deadline_and_its_transactions_are_swept() {
+        use brain_protocol::connection::handshake::{AuthCredentials, AuthMethod, AuthPayload};
+        use brain_protocol::RequestBody;
+        use std::sync::atomic::Ordering;
+        use tokio::net::TcpSocket;
+
+        let data = tempfile::tempdir().expect("data directory");
+        let (server, _setup) = served_space(data.path(), None, ABANDONED).await;
+        let key = mint_service(&server.auth_store, ABANDONED);
+        let write_timeout = Duration::from_secs(2);
+        let listener = listen(
+            "127.0.0.1:0",
+            None,
+            ConnectionLimits {
+                write_timeout,
+                outgoing_capacity: 4,
+                ..ConnectionLimits::default()
+            },
+            topology_over(&server),
+            true,
+        );
+        let socket = TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+        let mut peer = Wire::over(socket.connect(listener.addr).await.expect("connect"));
+        peer.stream
+            .write_all(&hello_frame().encode())
+            .await
+            .expect("HELLO");
+        let ResponseBody::Welcome(welcome) = body(&peer.next_frame().await) else {
+            panic!("expected WELCOME");
+        };
+        let auth = RequestBody::Auth(AuthPayload {
+            method: AuthMethod::Token,
+            credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
+        });
+        peer.stream
+            .write_all(&Frame::new(Opcode::Auth.as_u16(), 0, 0, auth.encode()).encode())
+            .await
+            .expect("AUTH");
+        assert_eq!(
+            peer.next_frame().await.header.opcode_u16(),
+            Opcode::AuthOk.as_u16()
+        );
+        let (opcode, reply) = peer
+            .call(RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id: *uuid::Uuid::now_v7().as_bytes(),
+                timeout_seconds: 60,
+                act_as: ABANDONED.act_as(SUBJECT),
+            }))
+            .await;
+        assert_eq!(opcode, Opcode::TxnBeginResp.as_u16(), "{reply:?}");
+
+        let burst = ping_frame().encode().repeat(1024);
+        let pump = async {
+            loop {
+                if let Err(error) = peer.stream.write_all(&burst).await {
+                    break error;
+                }
+            }
+        };
+        let stalled = async {
+            let mut last = listener.metrics.frame_send_total.load(Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
+                if sent == last && sent > 1024 {
+                    break;
+                }
+                last = sent;
+            }
+        };
+        tokio::select! {
+            result = pump => panic!("peer disconnected before its writer stalled: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(15), stalled) => {
+                result.expect("writer should stall on the unread socket");
+            }
+        }
+
+        let healthy = admitted_within(listener.addr, Duration::from_secs(1))
+            .await
+            .expect("another peer gets a PONG while the first writer is stalled");
+        assert_eq!(listener.active(), 2);
+        tokio::time::timeout(write_timeout + Duration::from_secs(1), async {
+            while listener.active() == 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("unread peer should be disconnected even while its socket stays open");
+        assert_eq!(listener.active(), 1);
+        for shard in &server.handles {
+            assert_eq!(
+                shard
+                    .abort_orphaned_for_connection(welcome.connection_id)
+                    .await
+                    .expect("orphan probe"),
+                0,
+                "disconnect must already have swept the transaction"
+            );
+        }
+        drop(healthy);
+        drop(peer);
+        listener.stop().await;
+        server.stop().await;
+    }
+
     const VANISHED: Space = Space::new("edges", "vanished-writer");
 
     /// A client that sends ENCODE and closes its socket before the ack: the
@@ -1530,7 +1637,7 @@ mod shutdown {
     use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
     use brain_protocol::error::ErrorCode;
     use brain_protocol::{Opcode, RequestBody, SubscribeRequest, SubscriptionFilter};
-    use brain_server::network::connection::ConnectionLimits;
+    use brain_server::network::connection::{CloseReason, ConnectionLimits};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpSocket, TcpStream};
 
@@ -1545,6 +1652,7 @@ mod shutdown {
         let (topology, _keys) = empty_topology();
         let limits = ConnectionLimits {
             outgoing_capacity: 4,
+            write_timeout: Duration::from_secs(1),
             ..ConnectionLimits::default()
         };
         let listener = listen("127.0.0.1:0", None, limits, topology, false);
@@ -1598,6 +1706,63 @@ mod shutdown {
             ended.is_ok(),
             "the connection task of a peer that stopped reading outlived shutdown"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stalled_writer_wakes_a_reader_waiting_for_the_next_request() {
+        const PINGS: usize = 128 * 1024;
+        let (topology, _keys) = empty_topology();
+        let write_timeout = Duration::from_secs(3);
+        let limits = ConnectionLimits {
+            write_timeout,
+            outgoing_capacity: PINGS + 1,
+            ..ConnectionLimits::default()
+        };
+        let listener = listen("127.0.0.1:0", None, limits, topology, false);
+        let socket = TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+        let mut peer = socket.connect(listener.addr).await.expect("connect");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            peer.write_all(&ping_frame().encode().repeat(PINGS))
+                .await
+                .expect("send bounded PING burst");
+            while listener.metrics.frame_recv_total.load(Ordering::Relaxed) < PINGS as u64 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut last = listener.metrics.frame_send_total.load(Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let sent = listener.metrics.frame_send_total.load(Ordering::Relaxed);
+                assert!(sent < PINGS as u64, "burst must fill the socket window");
+                if sent > 0 && sent == last {
+                    break;
+                }
+                last = sent;
+            }
+        })
+        .await
+        .expect("reader consumes the burst and writer stalls");
+
+        let healthy = admitted_within(listener.addr, Duration::from_secs(1))
+            .await
+            .expect("another peer gets a PONG while the first writer is stalled");
+        assert_eq!(listener.active(), 2);
+        tokio::time::timeout(write_timeout + Duration::from_secs(1), async {
+            while listener.active() == 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stalled writer ends the reader while the unread socket stays open");
+        assert_eq!(listener.active(), 1);
+        assert_eq!(
+            listener.metrics.closed_by_reason[CloseReason::Timeout.idx()].load(Ordering::Relaxed),
+            1,
+        );
+        drop(peer);
+        drop(healthy);
+        listener.stop().await;
     }
 
     const IN_FLIGHT: Space = Space::new("edges", "shutdown-in-flight");
@@ -1712,6 +1877,7 @@ mod shutdown {
         let drain = Duration::from_millis(300);
         let limits = ConnectionLimits {
             shutdown_drain: drain,
+            write_timeout: Duration::from_secs(1),
             ..ConnectionLimits::default()
         };
         let budget = limits.shutdown_budget();

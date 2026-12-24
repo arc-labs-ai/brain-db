@@ -47,7 +47,7 @@ use redb::ReadableTable;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::rustls::ServerConfig;
@@ -80,7 +80,6 @@ use gate::ConnectionGate;
 mod in_flight;
 use in_flight::{InFlightSet, TerminalClaim};
 
-const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const PRE_AUTH_MAX_PAYLOAD_BYTES: u32 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -160,6 +159,10 @@ pub struct ConnectionLimits {
     /// SERVER_PING path instead; bounding it here too closes idle
     /// connections before the application-level keepalive can fire.
     pub read_timeout: Duration,
+    /// Maximum time without write progress to the peer. On expiry the connection
+    /// closes and its open transactions are swept. Also bounds the shutdown
+    /// flush. Defaults to 30 s.
+    pub write_timeout: Duration,
     /// Budget for TLS negotiation and protocol authentication. Defaults to 30 s.
     pub auth_timeout: Duration,
     /// Time allowed for admitted requests to finish on shutdown. Defaults to 30 s.
@@ -201,7 +204,7 @@ impl ConnectionLimits {
     /// Drain and writer flush budget for an established connection.
     #[must_use]
     pub fn shutdown_budget(&self) -> Duration {
-        self.shutdown_drain.saturating_add(SHUTDOWN_WRITE_TIMEOUT)
+        self.shutdown_drain.saturating_add(self.write_timeout)
     }
 
     /// The limits a process sized by `bounds` enforces: the live-connection
@@ -212,6 +215,7 @@ impl ConnectionLimits {
         Self {
             max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
             read_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
             auth_timeout: Duration::from_secs(30),
             shutdown_drain: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(300),
@@ -667,8 +671,24 @@ where
     let limits = channel.limits;
     let (mut read_half, write_half) = split(stream);
     let (frame_tx, frame_rx) = flume::bounded::<OutgoingFrame>(limits.outgoing_capacity);
-    let mut writer =
-        tokio::spawn(writer_loop(write_half, frame_rx, metrics.clone()).in_current_span());
+    let (writer_end, writer_done) = oneshot::channel();
+    let writer_metrics = metrics.clone();
+    let write_timeout = limits.write_timeout;
+    let mut writer = tokio::spawn(
+        async move {
+            let result = writer_loop(write_half, &frame_rx, writer_metrics, write_timeout).await;
+            let end = match &result {
+                Ok(()) => WriterEnd::Drained,
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriterEnd::TimedOut,
+                Err(_) => WriterEnd::Failed,
+            };
+            match writer_end.send(end) {
+                // A reader that has already exited owns the close reason.
+                Ok(()) | Err(_) => result,
+            }
+        }
+        .in_current_span(),
+    );
     let mut shutdown = shutdown;
     let subscriptions = Arc::new(SubscriptionRegistry::new(
         event_hub,
@@ -687,7 +707,10 @@ where
         &topology,
         channel,
         &mut shutdown,
-        &frame_tx,
+        ReceiverWriter {
+            frame_tx: &frame_tx,
+            done: writer_done,
+        },
         &subscriptions,
         metrics,
     )
@@ -731,16 +754,16 @@ where
             drop(subscribe_setups);
             let flush = async {
                 report.flush(frame_tx).await;
-                observe_writer((&mut writer).await);
+                observe_writer((&mut writer).await, connection_id);
             };
-            let flush_deadline = Instant::now() + SHUTDOWN_WRITE_TIMEOUT;
+            let flush_deadline = Instant::now() + limits.write_timeout;
             if tokio::time::timeout_at(flush_deadline, flush)
                 .await
                 .is_err()
             {
                 debug!("shutdown writer flush timed out");
                 writer.abort();
-                observe_writer(writer.await);
+                observe_writer(writer.await, connection_id);
             }
             // Shard shutdown discards uncommitted transaction buffers, so the
             // connection sweeps them on a best-effort basis within its flush deadline.
@@ -759,17 +782,17 @@ where
             drop(frame_tx);
             let flush_deadline = tokio::select! {
                 result = &mut writer => {
-                    observe_writer(result);
+                    observe_writer(result, connection_id);
                     None
                 }
                 () = shutdown.recv() => {
-                    let deadline = Instant::now() + SHUTDOWN_WRITE_TIMEOUT;
+                    let deadline = Instant::now() + limits.write_timeout;
                     match tokio::time::timeout_at(deadline, &mut writer).await {
-                        Ok(result) => observe_writer(result),
+                        Ok(result) => observe_writer(result, connection_id),
                         Err(error) => {
                             debug!(%error, "shutdown writer flush timed out");
                             writer.abort();
-                            observe_writer(writer.await);
+                            observe_writer(writer.await, connection_id);
                         }
                     }
                     Some(deadline)
@@ -780,7 +803,7 @@ where
                 Some(deadline) => deadline,
                 None => tokio::select! {
                     () = &mut sweep => return result,
-                    () = shutdown.recv() => Instant::now() + SHUTDOWN_WRITE_TIMEOUT,
+                    () = shutdown.recv() => Instant::now() + limits.write_timeout,
                 },
             };
             if let Err(error) = tokio::time::timeout_at(deadline, sweep).await {
@@ -791,11 +814,17 @@ where
     }
 }
 
-fn observe_writer(result: Result<(), tokio::task::JoinError>) {
-    if let Err(error) = result {
-        if !error.is_cancelled() {
-            debug!(%error, "connection writer task failed");
+fn observe_writer(result: Result<io::Result<()>, tokio::task::JoinError>, connection_id: [u8; 16]) {
+    let connection_id = uuid::Uuid::from_bytes(connection_id);
+    match result {
+        Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            debug!(%connection_id, "connection frame write timed out");
         }
+        Ok(Err(error)) => debug!(%connection_id, %error, "connection frame write failed"),
+        Err(error) if !error.is_cancelled() => {
+            debug!(%connection_id, %error, "connection writer task failed");
+        }
+        Ok(Ok(())) | Err(_) => {}
     }
 }
 
@@ -872,9 +901,11 @@ impl OutgoingFrame {
 
 async fn writer_loop<W>(
     mut write: W,
-    rx: flume::Receiver<OutgoingFrame>,
+    rx: &flume::Receiver<OutgoingFrame>,
     metrics: Arc<ConnectionMetrics>,
-) where
+    write_timeout: Duration,
+) -> io::Result<()>
+where
     W: AsyncWrite + Unpin,
 {
     while let Ok(out) = rx.recv_async().await {
@@ -888,17 +919,40 @@ async fn writer_loop<W>(
         }) {
             continue;
         }
-        if let Err(e) = write.write_all(&out.bytes).await {
-            debug!(error = %e, "writer flush failed");
-            break;
+        let stalled = |error| io::Error::new(io::ErrorKind::TimedOut, error);
+        let mut remaining = out.bytes.as_slice();
+        while !remaining.is_empty() {
+            let written = tokio::time::timeout(write_timeout, write.write(remaining))
+                .await
+                .map_err(stalled)??;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[written..];
         }
-        if let Err(e) = write.flush().await {
-            debug!(error = %e, "writer flush failed");
-            break;
-        }
+        tokio::time::timeout(write_timeout, write.flush())
+            .await
+            .map_err(stalled)??;
         metrics.observe_send(out.bytes.len());
         if out.close_after {
             break;
+        }
+    }
+    Ok(())
+}
+
+enum WriterEnd {
+    Drained,
+    TimedOut,
+    Failed,
+}
+
+impl WriterEnd {
+    fn close_reason(self) -> Option<CloseReason> {
+        match self {
+            Self::Drained => None,
+            Self::TimedOut => Some(CloseReason::Timeout),
+            Self::Failed => Some(CloseReason::Fatal),
         }
     }
 }
@@ -917,12 +971,17 @@ struct ReceiverExit {
     subscription_slots: HashMap<u32, watch::Receiver<bool>>,
 }
 
+struct ReceiverWriter<'a> {
+    frame_tx: &'a flume::Sender<OutgoingFrame>,
+    done: oneshot::Receiver<WriterEnd>,
+}
+
 async fn receiver_loop<R>(
     read: &mut R,
     topology: &Topology,
     channel: Channel<'_>,
     shutdown: &mut ShutdownSignal,
-    frame_tx: &flume::Sender<OutgoingFrame>,
+    ReceiverWriter { frame_tx, mut done }: ReceiverWriter<'_>,
     subscriptions: &Arc<SubscriptionRegistry>,
     metrics: Arc<ConnectionMetrics>,
 ) -> ReceiverExit
@@ -972,11 +1031,25 @@ where
         }};
     }
 
+    macro_rules! writer_exit {
+        ($end:expr) => {{
+            let reason = match $end {
+                Ok(end) => end.close_reason(),
+                Err(_) => Some(CloseReason::Fatal),
+            };
+            if let Some(reason) = reason {
+                metrics.record_close(reason);
+            }
+            exit!(ReceiverEnd::Peer(Ok(())));
+        }};
+    }
+
     macro_rules! send_or_exit {
         ($send:expr) => {
             tokio::select! {
                 biased;
                 () = shutdown.recv() => exit!(ReceiverEnd::Shutdown(Instant::now() + limits.shutdown_drain)),
+                end = &mut done => writer_exit!(end),
                 result = $send => {
                     if let Err(error) = result {
                         debug!(%error, "connection response queue closed");
@@ -1002,6 +1075,7 @@ where
             tokio::select! {
                 biased;
                 () = shutdown.recv() => exit!(ReceiverEnd::Shutdown(Instant::now() + limits.shutdown_drain)),
+                end = &mut done => writer_exit!(end),
                 _ = tokio::time::sleep_until(next_deadline) => {
                     if handshake_deadline.is_some() {
                         // — auth timeout before AUTH_OK.
@@ -1224,12 +1298,12 @@ where
                         } else {
                             CloseReason::ProtocolError
                         };
-                        metrics.record_close(reason);
                         send_or_exit!(frame_tx.send_async(OutgoingFrame {
                             bytes: frame.encode(),
                             close_after: true,
                             publication: None,
                         }));
+                        metrics.record_close(reason);
                         exit!(ReceiverEnd::Peer(Ok(())));
                     }
                     Action::Nothing => {}
@@ -1241,12 +1315,12 @@ where
             }
             Err(FrameReadError::Protocol(code, category, detail)) => {
                 let frame = build_close_error_frame_with_category(code, category, &detail);
-                metrics.record_close(CloseReason::ProtocolError);
                 send_or_exit!(frame_tx.send_async(OutgoingFrame {
                     bytes: frame.encode(),
                     close_after: true,
                     publication: None,
                 }));
+                metrics.record_close(CloseReason::ProtocolError);
                 exit!(ReceiverEnd::Peer(Ok(())));
             }
             Err(FrameReadError::Timeout) => {
@@ -1861,7 +1935,9 @@ mod tests {
         drop(tx);
 
         let mut written = Vec::new();
-        writer_loop(&mut written, rx, metrics.clone()).await;
+        writer_loop(&mut written, &rx, metrics.clone(), Duration::from_secs(1))
+            .await
+            .expect("write cancellation frame");
         let (frame, rest) = Frame::decode(&written).expect("Cancelled frame");
         assert_eq!(frame.header.stream_id_u32(), 5);
         assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
@@ -1875,11 +1951,122 @@ mod tests {
         drop(tx);
 
         written.clear();
-        writer_loop(&mut written, rx, metrics).await;
+        writer_loop(&mut written, &rx, metrics, Duration::from_secs(1))
+            .await
+            .expect("write reply");
         assert_eq!(written.as_slice(), reply.as_slice());
         assert!(
             !claim.claim(),
             "the written reply already owns the terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_keeps_sending_while_the_peer_makes_progress() {
+        const CHUNK: usize = 64 * 1024;
+        const FRAME: usize = 8 * 1024 * 1024;
+        let (write, mut read) = tokio::io::duplex(CHUNK);
+        let (tx, rx) = flume::bounded(1);
+        tx.send(OutgoingFrame::new(vec![0x5a; FRAME])).unwrap();
+        drop(tx);
+
+        let drain = async {
+            let mut chunk = vec![0; CHUNK];
+            for _ in 0..(FRAME / CHUNK) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                read.read_exact(&mut chunk).await.expect("read whole chunk");
+                assert!(chunk.iter().all(|byte| *byte == 0x5a));
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                writer_loop(write, &rx, Arc::default(), Duration::from_secs(1)),
+                drain,
+            )
+        })
+        .await
+        .expect("slow transfer finishes");
+        result.expect("steady write progress keeps the connection open");
+    }
+
+    #[tokio::test]
+    async fn writer_times_out_when_the_peer_never_drains() {
+        let (write, _unread) = tokio::io::duplex(64);
+        let (tx, rx) = flume::bounded(1);
+        tx.send(OutgoingFrame::new(vec![0; 128])).unwrap();
+        drop(tx);
+        let stall_limit = Duration::from_millis(100);
+        let started = Instant::now();
+
+        let error = tokio::time::timeout(
+            stall_limit + Duration::from_millis(250),
+            writer_loop(write, &rx, Arc::default(), stall_limit),
+        )
+        .await
+        .expect("stall ends near its deadline")
+        .expect_err("unread frame must stall");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= stall_limit);
+    }
+
+    #[tokio::test]
+    async fn writer_io_failure_records_one_fatal_close() {
+        use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
+        use brain_protocol::envelope::request::{PingRequest, RequestBody};
+
+        let dir = tempfile::tempdir().expect("key store directory");
+        let topology = Topology {
+            boot_nonce: crate::shard::BootNonce::from_clock(),
+            connection_sequence: Arc::new(AtomicU64::new(1)),
+            shards: Arc::default(),
+            routing: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::routing::RoutingTable::new(1, HashMap::new()).expect("routing table"),
+            )),
+            server_caps: Arc::new(ServerCapabilities::streaming_only(
+                "brain-server/writer-test",
+                vec![AuthMethod::Token],
+            )),
+            request_metrics: Arc::default(),
+            auth_store: Arc::new(
+                crate::auth::AuthStore::open(dir.path().join("keys.redb")).unwrap(),
+            ),
+        };
+        let (read, mut peer) = tokio::io::duplex(64);
+        let (write, closed_peer) = tokio::io::duplex(64);
+        drop(closed_peer);
+        let ping = RequestBody::Ping(PingRequest {
+            client_timestamp_unix_nanos: 1,
+        });
+        peer.write_all(&Frame::new(Opcode::Ping.as_u16(), 0, 0, ping.encode()).encode())
+            .await
+            .expect("queue PING");
+        let (_trigger, shutdown) = ShutdownSignal::channel();
+        let limits = ConnectionLimits::default();
+        let metrics = Arc::new(ConnectionMetrics::default());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_connection(
+                tokio::io::join(read, write),
+                topology,
+                ShardEventHub::spawn(&[]),
+                shutdown,
+                metrics.clone(),
+                Channel {
+                    limits: &limits,
+                    auth_deadline: Instant::now() + limits.auth_timeout,
+                    confidential: true,
+                },
+            ),
+        )
+        .await
+        .expect("write failure wakes the reader")
+        .expect("connection cleanup");
+        assert_eq!(
+            metrics
+                .closed_by_reason
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed)),
+            [0, 0, 0, 0, 1],
         );
     }
 
