@@ -93,9 +93,9 @@ use brain_embed::Dispatcher;
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{
-    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record, entity_put,
-    entity_resolve_canonical_all_types_wtxn, entity_vector_put, name_tag_of, normalize_name,
-    EntityOpError, MentionWrite, MERGE_REDIRECT_MAX_HOPS,
+    entity_canonical_name_inside_wtxn, entity_get_inside_wtxn, entity_identity_get_inside_wtxn,
+    entity_mention_record, entity_put, entity_resolve_canonical_all_types_wtxn, entity_vector_put,
+    name_tag_of, normalize_name, EntityOpError, MentionWrite, MERGE_REDIRECT_MAX_HOPS,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
 use brain_metadata::entity::trigram::{
@@ -1627,7 +1627,7 @@ fn read_entity_rendered_name(
     ctx: &MentionContext<'_>,
     id: EntityId,
 ) -> Result<Option<String>, ResolverError> {
-    Ok(entity_get_inside_wtxn(wtxn, ctx.keys, id)?.and_then(|e| e.canonical_name))
+    Ok(entity_canonical_name_inside_wtxn(wtxn, ctx.keys, id)?)
 }
 
 /// Whether `id`'s rendered name carries the same digit runs as `normalized`.
