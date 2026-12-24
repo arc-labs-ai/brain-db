@@ -107,14 +107,6 @@ pub enum WorkerKind {
     /// the partial-match floor (default 0.7), and expires proposals
     /// older than `expire_after_secs` (default 30 days).
     AmbiguityResolver,
-    /// Builds the per-space HNSW graphs the read path asked for. A read
-    /// scoped to one tenant too large for an exact scan walks that tenant's
-    /// own graph, and no query builds one — a query marks the space and takes
-    /// the shared path — so without this worker the per-space lane never
-    /// becomes available and every large tenant stays on the shared graph.
-    /// Its own cadence, not the rebuild decision's: construction is bursty
-    /// and finite, a rebuild decision periodic forever.
-    SpaceGraphWarm,
     /// Runs §8c's eviction pass: reconciles each namespace's resident budget
     /// against its `spaces` rows, then evicts coldest-first in any namespace
     /// over a ceiling. **Off by default** — inert without a residency source,
@@ -161,7 +153,6 @@ impl WorkerKind {
             Self::CausalEdge => "causal_edge",
             Self::ConfidenceSweep => "confidence_sweep",
             Self::AmbiguityResolver => "ambiguity_resolver",
-            Self::SpaceGraphWarm => "space_graph_warm",
             Self::Residency => "residency",
             Self::SpaceLink => "space_link",
             Self::SpaceConsolidation => "space_consolidation",
@@ -263,16 +254,6 @@ impl WorkerConfig {
             // ~ low seconds; max_runtime=10s defends against a stuck
             // embedder.
             WorkerKind::AmbiguityResolver => (true, Duration::from_secs(3600), 64, 10_000),
-            // A marked space waits at most one interval for its graph, so
-            // the interval is the degraded window a cold large tenant sees.
-            // 30s keeps that window short; a cycle with nothing marked is one
-            // read txn and one lock, so a shard with no large spaces pays
-            // almost nothing for it. max_runtime=120s lets a space of ~100k
-            // vectors finish in a single cycle at the measured fold rate
-            // rather than spanning several. batch_size is unread: the fold
-            // chunk is SPACE_GRAPH_WARM_BUDGET, sized to bound how long one
-            // chunk holds the executor between yields.
-            WorkerKind::SpaceGraphWarm => (true, Duration::from_secs(30), 1, 120_000),
             // Disabled deliberately: the only residency source that exists is
             // the inert one, and a live source would evict against budgets
             // nobody has provisioned yet.

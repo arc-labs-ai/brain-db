@@ -1,12 +1,8 @@
 //! Unit tests for `BrainSemanticRetriever`.
 //!
-//! The single-space lanes — the exact scan and a space's own HNSW graph — are
-//! built over an EMPTY shared HNSW wherever a test asserts a hit, so any hit
-//! returned was served by that space's own lane and not by the shared graph,
-//! which has nothing to return. `register_space` declares a row count
-//! independently of the rows planted, which is how the routing gate is reached
-//! without planting twenty thousand memories: the gate reads the registry, the
-//! coverage proof reads the timeline.
+//! Exact-scan fixtures can leave the shared HNSW empty to isolate the scan.
+//! `register_space` sets the registry count independently of the planted
+//! rows, so routing tests can exercise the cap with small fixtures.
 
 use brain_metadata::DeclScope;
 use redb::ReadableTable;
@@ -29,10 +25,7 @@ use brain_metadata::MetadataDb;
 use brain_planner::executor::context::{NamespaceStorePartition, NamespaceStores};
 use tempfile::TempDir;
 
-use super::{BrainSemanticRetriever, SPACE_HNSW_BYTES_PER_NODE};
-
-const ONE_ELIGIBLE_SPACE_BYTES: usize =
-    (super::SPACE_BRUTEFORCE_MAX as usize + 1) * SPACE_HNSW_BYTES_PER_NODE;
+use super::BrainSemanticRetriever;
 
 // ---------------------------------------------------------------------------
 // Fixtures.
@@ -241,9 +234,8 @@ fn write_tombstoned_row(
 }
 
 /// Plant a memory: its `MEMORIES_TABLE` row, its
-/// `MEMORIES_BY_SPACE_TIMELINE_TABLE` key (which both single-space lanes
-/// range-scan), and its vector frame (the durable store the lanes
-/// resolve against). `tombstoned` flips the row's `ACTIVE` flag off, which is
+/// `MEMORIES_BY_SPACE_TIMELINE_TABLE` key and its vector frame for the
+/// exact scan. `tombstoned` flips the row's `ACTIVE` flag off, which is
 /// what a soft FORGET leaves behind.
 // Test fixture: the params map 1:1 onto the row/timeline/artifact fields a
 // planted memory needs; bundling them into a struct would only obscure them.
@@ -365,59 +357,6 @@ fn plant_in_txn(
     if let Some(v) = vector.as_ref() {
         plant_vector(metadata, wtxn, id, v);
     }
-    id
-}
-
-/// `plant_space_memory` in a chosen namespace: the id is packed with that
-/// namespace, the row and timeline key carry it, and the caller passes the
-/// store that namespace owns. Lets a test give two namespaces rows in the same
-/// space name.
-fn plant_ns(
-    metadata: &MetadataDb,
-    namespace: u32,
-    slot: u64,
-    space: SpaceId,
-    created_ms: u64,
-    vector: [f32; VECTOR_DIM],
-) -> MemoryId {
-    let id = MemoryId::pack(namespace, slot, 1);
-    let ns_id = brain_core::NamespaceId::from(namespace);
-    let mem = MemoryMetadata::new_active(
-        id,
-        ns_id,
-        space,
-        SessionId::from(0),
-        id.slot(),
-        id.version(),
-        None,
-        brain_core::TrustTier::Observed,
-        MemoryKind::Semantic,
-        [0u8; 16],
-        0.5,
-        0,
-        created_ms.saturating_mul(1_000_000),
-    );
-    let space_bytes: [u8; 16] = space.into();
-    let wtxn = metadata.write_txn().expect("wtxn");
-    {
-        let mut t = wtxn.open_table(MEMORIES_TABLE).expect("open memories");
-        t.insert(&id.raw().to_be_bytes(), &mem).expect("insert row");
-        let mut tl = wtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .expect("open timeline");
-        let key = space_timeline_key(
-            namespace,
-            space_bytes,
-            created_ms.saturating_mul(1_000_000),
-            0,
-            id.raw().to_be_bytes(),
-        );
-        tl.insert(&key[..], &()).expect("insert timeline");
-    }
-    // Outside the block: the vector seals against the memory row, so this
-    // reads MEMORIES and the table above must be closed first.
-    plant_vector(metadata, &wtxn, id, &vector);
-    wtxn.commit().expect("commit");
     id
 }
 
@@ -592,29 +531,6 @@ fn retrieve_space(
         )
         .expect("retrieve")
         .into_items()
-}
-
-/// One warm call, through the `SemanticRetriever` trait object the background
-/// driver holds — so the wiring the driver depends on is exercised, not only
-/// the inherent method.
-fn warm_once(retriever: &BrainSemanticRetriever, budget: usize) -> usize {
-    let driver: &dyn SemanticRetriever = retriever;
-    driver.warm_space_graphs(budget)
-}
-
-/// Drive the warm pass to completion and return the vectors it folded. One
-/// call folds at most `SPACE_GRAPH_WARM_BUDGET`, so a space wider than one
-/// budget takes several.
-fn warm(retriever: &BrainSemanticRetriever) -> usize {
-    let mut total = 0usize;
-    for _ in 0..100_000 {
-        let folded = warm_once(retriever, super::SPACE_GRAPH_WARM_BUDGET);
-        if folded == 0 {
-            return total;
-        }
-        total += folded;
-    }
-    panic!("warm pass never drained: folded {total}");
 }
 
 fn bruteforce_config(threshold: f32) -> SemanticRetrieverConfig {
@@ -1542,7 +1458,6 @@ fn memory_frame_reader_and_scan_agree_on_relocation_and_fresh_absence() {
             segment: current.segment
         }
     );
-    assert!(!super::vector_will_not_open(&error));
 }
 
 #[test]
@@ -2152,31 +2067,28 @@ fn forgotten_session_returns_nothing() {
 }
 
 #[test]
-fn a_space_too_large_to_scan_is_served_by_its_own_graph() {
+fn a_space_above_the_exact_scan_limit_is_served_by_the_shard_graph() {
     let (_dir, stores, metadata) = fresh_metadata();
-    let space_a = SpaceId::new();
-    let id = plant_memory(&metadata, 10, 1, space_a, 0, 100, one_hot(0), false);
-    // memory_count above the cap → the exact scan declines and the space is
-    // served by its own HNSW graph instead.
-    register_space(&metadata, space_a, super::SPACE_BRUTEFORCE_MAX + 1);
+    let space = SpaceId::new();
+    let id = plant_row_only(&metadata, 10, space, 100);
+    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
+    writer.insert(id, &one_hot(0)).expect("insert hnsw");
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: one_hot(0),
+        fingerprint: [0u8; 16],
+    });
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
+    let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
 
-    let retriever = build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let result = retrieve_space(&retriever, &filters_for(space_a, vec![]), one_hot(0));
-    // The shared HNSW is empty, so the hit can only have come from the
-    // space's own graph.
-    assert_eq!(
-        result.len(),
-        1,
-        "the space's own graph serves the oversized space"
-    );
-    assert_eq!(result[0].id, RankedItemId::Memory(id));
+    assert_eq!(ids(&result), vec![id]);
 }
 
 #[test]
 fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    let id = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
+    plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
     let mut meta = SpaceMetadata::new(0, String::new(), None);
     meta.memory_count = 1;
     meta.tombstone_count = super::SPACE_BRUTEFORCE_MAX;
@@ -2187,22 +2099,17 @@ fn unreclaimed_tombstones_count_toward_the_scan_cost_gate() {
         .unwrap();
     wtxn.commit().unwrap();
 
-    let retriever = build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    assert_eq!(
-        retriever
-            .space_scope(&filters_for(space, vec![]).filters.0, space)
-            .unwrap()
-            .1,
-        super::SPACE_BRUTEFORCE_MAX + 1,
-    );
-    let result = retrieve_space(&retriever, &filters_for(space, vec![]), one_hot(0));
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, RankedItemId::Memory(id));
-    assert!(retriever
-        .space_graphs
-        .read()
-        .graphs
-        .contains_key(&(ns(), space.into())));
+    let retriever = build_retriever(stores);
+    let config = filters_for(space, vec![]);
+    let (bound, rows) = retriever.space_scope(&config.filters.0, space).unwrap();
+    assert_eq!(rows, super::SPACE_BRUTEFORCE_MAX + 1);
+    assert!(matches!(
+        super::SpaceLane::choose(bound, rows),
+        super::SpaceLane::Shared
+    ));
+    let (hits, work) = collect_exact_scan(|| retrieve_space(&retriever, &config, one_hot(0)));
+    assert!(hits.is_empty());
+    assert!(work.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -2255,57 +2162,21 @@ fn bruteforce_skips_unplaced_rows_even_when_the_shared_graph_holds_them() {
     );
 }
 
-/// `include_tombstoned` does not widen a read scoped to a single space.
-///
-/// Both single-space lanes enumerate the space's own timeline, and a FORGET
-/// removes a memory's timeline row, so a forgotten memory is outside what the
-/// space lists and neither lane can reach it. The same planted space is read
-/// twice — once small enough for the exact scan, once large enough that its
-/// own graph serves it — under both settings of the flag, and the lane that
-/// served is pinned, so the test fails if either lane admits the forgotten row
-/// or if routing stops exercising both.
 #[test]
-fn include_tombstoned_never_widens_a_single_space_read() {
-    for rows in [2u64, super::SPACE_BRUTEFORCE_MAX + 1] {
-        for requested in [false, true] {
-            let (_dir, stores, metadata) = fresh_metadata();
-            let space = SpaceId::new();
-            // Both at the exact cue, so only the tombstone gate can separate
-            // them.
-            let live = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
-            let dead = plant_memory(&metadata, 11, 1, space, 0, 101, one_hot(0), true);
-            register_space(&metadata, space, rows);
-            let retriever =
-                build_retriever(stores).with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
+fn include_tombstoned_does_not_widen_the_exact_scan() {
+    let (_dir, stores, metadata) = fresh_metadata();
+    let space = SpaceId::new();
+    let live = plant_memory(&metadata, 10, 1, space, 0, 100, one_hot(0), false);
+    plant_memory(&metadata, 11, 1, space, 0, 101, one_hot(0), true);
+    register_space(&metadata, space, 2);
+    let retriever = build_retriever(stores);
 
-            let mut cfg = filters_for(space, vec![]);
-            let SemanticFiltersConfigSlot(ref mut f) = cfg.filters;
-            f.include_tombstoned = requested;
+    let mut config = filters_for(space, vec![]);
+    for requested in [false, true] {
+        config.filters.0.include_tombstoned = requested;
 
-            let found = ids(&retrieve_space(&retriever, &cfg, one_hot(0)));
-
-            let graph = retriever.space_graph_nodes(ns(), space.into());
-            if rows <= super::SPACE_BRUTEFORCE_MAX {
-                assert_eq!(
-                    graph, None,
-                    "a space at or below the cap is exact-scanned, holding no graph"
-                );
-            } else {
-                assert_eq!(
-                    graph,
-                    Some(2),
-                    "a space past the cap is served by its own graph"
-                );
-            }
-            assert!(
-                found.contains(&live),
-                "the live memory must surface ({rows} rows, include_tombstoned={requested}): {found:?}"
-            );
-            assert!(
-                !found.contains(&dead),
-                "a forgotten memory is outside a single-space read ({rows} rows, include_tombstoned={requested}): {found:?}"
-            );
-        }
+        let found = ids(&retrieve_space(&retriever, &config, one_hot(0)));
+        assert_eq!(found, vec![live], "include_tombstoned={requested}");
     }
 }
 
@@ -2408,290 +2279,51 @@ fn hnsw_lane_excludes_tombstoned_and_preserves_live_recall() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-space HNSW lane: routing, the build's home, and coverage.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn a_space_over_the_threshold_is_served_by_its_own_graph() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    for slot in 1..=5usize {
-        plant_space_memory(
-            &metadata,
-            slot as u64,
-            space,
-            slot as u64,
-            one_hot(slot),
-            false,
-        );
-    }
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, one_hot(1))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    retrieve_space(&retriever, &config, one_hot(1));
-    warm(&retriever);
-    let result = retrieve_space(&retriever, &config, one_hot(1));
-
-    assert_eq!(
-        result[0].id,
-        RankedItemId::Memory(MemoryId::pack(0, 1, 1)),
-        "the space's own graph must rank the exact match first"
-    );
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(5),
-        "every row the space's timeline lists must be in its graph"
-    );
-}
-
-/// The recall the lane actually delivers, against an exhaustive scan of
-/// the same space. `graded` makes the exhaustive top-10 the ten lowest
-/// `n`, so the truth set needs no second scan to compute. The walk is
-/// approximate, so the bar is a recall floor plus an exact top-1 — not an
-/// identity assertion, which would pass on one layer seeding and fail on
-/// the next.
-#[test]
-fn a_space_graph_matches_an_exhaustive_scan_of_the_space() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    for n in 1..=200usize {
-        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
-    }
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    assert!(
-        retrieve_space(&retriever, &config, graded(0)).is_empty(),
-        "the first query marks the space; it does not build it"
-    );
-    assert_eq!(
-        warm(&retriever),
-        200,
-        "the warm pass folds every row the space's timeline lists"
-    );
-
-    let result = retrieve_space(&retriever, &config, graded(0));
-
-    assert_eq!(result.len(), 10, "the lane must fill top_k");
-    let truth: std::collections::HashSet<MemoryId> =
-        (1..=10).map(|n| MemoryId::pack(0, n, 1)).collect();
-    let found = ids(&result);
-    let hit = found.iter().filter(|id| truth.contains(id)).count();
-    let recall = hit as f32 / truth.len() as f32;
-    println!("per-space graph recall@10 over a 200-row space: {recall:.3}");
-    assert!(
-        recall >= 0.9,
-        "recall@10 against an exhaustive scan was {recall:.3}, found {found:?}"
-    );
-    assert_eq!(
-        found[0],
-        MemoryId::pack(0, 1, 1),
-        "the nearest row must rank first"
-    );
-    assert!(
-        result.windows(2).all(|pair| pair[0].score >= pair[1].score),
-        "similarity must be non-increasing: {result:?}"
-    );
-}
-
-#[test]
-fn a_space_under_the_threshold_still_takes_brute_force() {
+fn a_space_at_the_scan_limit_is_served_by_the_exact_scan() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let top = plant_space_memory(&metadata, 1, space, 1, one_hot(1), false);
     plant_space_memory(&metadata, 2, space, 2, one_hot(2), false);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX);
-    let retriever = build_retriever_for_query(stores, one_hot(1))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
+    let retriever = build_retriever_for_query(stores, one_hot(1));
 
     let result = retrieve_space(&retriever, &space_config(space), one_hot(1));
 
     assert_eq!(result[0].id, RankedItemId::Memory(top));
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        None,
-        "a space at or below the exact-scan cap must hold no graph"
-    );
 }
 
-/// The build belongs to the warm pass, not to a caller. A space with more
-/// rows outstanding than a query absorbs is served by the shared graph —
-/// empty here — however many times it is queried, and a part-folded graph
-/// never answers as if it covered the space.
 #[test]
-fn a_cold_space_is_built_by_the_warm_pass_not_by_its_queries() {
+fn the_shard_graph_respects_include_tombstoned_for_a_named_space() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
-    let rows = super::SPACE_GRAPH_WARM_BUDGET + super::SPACE_GRAPH_CATCHUP_MAX + 1;
-    for n in 1..=rows {
-        plant_space_memory(&metadata, n as u64, space, n as u64, graded(n), false);
-    }
+    let live = plant_row_only(&metadata, 1, space, 1);
+    let dead = MemoryId::pack(0, 2, 1);
+    write_tombstoned_row(&metadata, dead, space, MemoryKind::Episodic, 2);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
+    writer.insert(live, &graded(1)).expect("insert live");
+    writer.insert(dead, &graded(0)).expect("insert dead");
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: graded(0),
+        fingerprint: [0u8; 16],
+    });
+    let retriever = BrainSemanticRetriever::new(embedder, reader, None, stores);
 
-    for n in 1..=3 {
-        assert!(
-            retrieve_space(&retriever, &config, graded(0)).is_empty(),
-            "query {n} must not build the space's graph"
-        );
-    }
+    let mut config = space_config(space);
     assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(0),
-        "the space holds an empty graph, waiting on the warm pass"
+        ids(&retrieve_space(&retriever, &config, graded(0))),
+        vec![live]
     );
-
+    config.filters.0.include_tombstoned = true;
     assert_eq!(
-        warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET),
-        super::SPACE_GRAPH_WARM_BUDGET,
-        "one warm call folds exactly its budget"
-    );
-    assert!(
-        retrieve_space(&retriever, &config, graded(0)).is_empty(),
-        "a graph that does not cover its space must not answer"
-    );
-
-    warm(&retriever);
-    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(rows),
-        "the warm pass covers the space"
-    );
-    assert_eq!(
-        found.first(),
-        Some(&MemoryId::pack(0, 1, 1)),
-        "the covered graph ranks the nearest row first: {found:?}"
-    );
-}
-
-/// A write that lands behind where the warm pass had reached is folded in
-/// like any other. The warm pass resumes from a cursor, so a row whose
-/// timeline key sorts before it would otherwise be skipped forever; the
-/// coverage proof scans the whole timeline and sends the space back to the
-/// start. A backdated write, a clock step, and a restored row all look like
-/// this.
-#[test]
-fn a_write_behind_the_warm_cursor_is_folded_in() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    // Wide enough that one warm call leaves the cursor partway through.
-    let ahead = super::SPACE_GRAPH_WARM_BUDGET + 4;
-    for n in 1..=ahead {
-        plant_space_memory(&metadata, n as u64, space, 100 + n as u64, graded(n), false);
-    }
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    retrieve_space(&retriever, &config, graded(0));
-    assert_eq!(
-        warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET),
-        super::SPACE_GRAPH_WARM_BUDGET,
-        "the cursor is left partway through the space"
-    );
-
-    // More rows than a query's catch-up absorbs, every one timestamped
-    // before the cursor.
-    let behind = super::SPACE_GRAPH_CATCHUP_MAX + 1;
-    for n in 1..=behind {
-        plant_space_memory(
-            &metadata,
-            (ahead + n) as u64,
-            space,
-            n as u64,
-            graded(ahead + n),
-            false,
-        );
-    }
-
-    assert!(
-        retrieve_space(&retriever, &config, graded(0)).is_empty(),
-        "the space is uncovered again, so it must not be read"
-    );
-    warm(&retriever);
-
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(ahead + behind),
-        "every row the timeline lists must be folded, including those behind the cursor"
-    );
-    assert!(
-        !retrieve_space(&retriever, &config, graded(0)).is_empty(),
-        "a covered graph must serve the query"
+        ids(&retrieve_space(&retriever, &config, graded(0))),
+        vec![dead, live]
     );
 }
 
 #[test]
-fn a_space_graph_never_surfaces_a_forgotten_memory() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    for n in 1..=4u64 {
-        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
-    }
-    // Its vector is the query itself, so only the tombstone can keep it
-    // out of the result.
-    let dead = plant_space_memory(&metadata, 5, space, 5, graded(0), true);
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    retrieve_space(&retriever, &config, graded(0));
-    warm(&retriever);
-    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
-
-    assert!(
-        !found.contains(&dead),
-        "a forgotten memory must not surface: {found:?}"
-    );
-    for n in 1..=4 {
-        assert!(
-            found.contains(&MemoryId::pack(0, n, 1)),
-            "live row {n} missing from {found:?}"
-        );
-    }
-}
-
-/// A memory written after the graph already covered the space is absorbed by
-/// the next query's catch-up, so no write is ever invisible to the lane.
-#[test]
-fn a_write_after_the_graph_completed_is_folded_in() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    for n in 1..=3u64 {
-        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
-    }
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-    assert!(!retrieve_space(&retriever, &config, graded(0)).is_empty());
-
-    let late = plant_space_memory(&metadata, 4, space, 4, graded(0), false);
-
-    let result = retrieve_space(&retriever, &config, graded(0));
-    assert_eq!(
-        result[0].id,
-        RankedItemId::Memory(late),
-        "the later write must rank first on its own vector"
-    );
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(4));
-}
-
-/// The space's own graph applies the same HyPE union the shared and
-/// exact-scan lanes apply, so a memory the cue matches only through a
-/// generated question still joins the lane.
-#[test]
-fn a_space_graph_unions_hype_hits() {
+fn shard_graph_hits_are_unioned_with_current_hype_hits_for_a_named_space() {
     use brain_index::entity_hnsw::EntityHnswParams;
     use brain_index::hype_hnsw::{HypeHnswIndex, HypeQuestionId};
     use brain_metadata::tables::memory_artifacts::{ArtifactQuestion, ArtifactQuestionSource};
@@ -2705,13 +2337,19 @@ fn a_space_graph_unions_hype_hits() {
     // Its own vector is orthogonal to the cue, so at a 0.3 threshold the
     // direct lane cannot reach it; only a question-vector hit can.
     let bridged = plant_space_memory(&metadata, 1, space, 1, one_hot(7), false);
-    plant_space_memory(&metadata, 2, space, 2, graded(40), false);
+    let direct = plant_row_only(&metadata, 2, space, 2);
     register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
+    let (reader, mut writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
+    writer.insert(bridged, &one_hot(7)).expect("insert hnsw");
+    writer.insert(direct, &graded(40)).expect("insert hnsw");
+    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
+        vector: graded(0),
+        fingerprint: [0u8; 16],
+    });
     let mut config = space_config(space);
     config.similarity_threshold = 0.3;
 
-    let unbridged = build_retriever_for_query(stores.clone(), graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
+    let unbridged = BrainSemanticRetriever::new(embedder, reader, None, stores);
     assert!(
         !ids(&retrieve_space(&unbridged, &config, graded(0))).contains(&bridged),
         "the direct lane must not reach an orthogonal memory on its own"
@@ -2758,7 +2396,7 @@ fn a_space_graph_unions_hype_hits() {
         "a question-bridge hit must join the space lane: {found:?}"
     );
     assert!(
-        found.contains(&MemoryId::pack(0, 2, 1)),
+        found.contains(&direct),
         "the direct hit must survive the union: {found:?}"
     );
 }
@@ -2855,132 +2493,6 @@ fn memories_semantic_candidate_provenance() {
     }
 }
 
-#[test]
-fn a_space_beyond_the_node_budget_keeps_the_shared_path() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    for n in 1..=3u64 {
-        plant_space_memory(&metadata, n, space, n, graded(n as usize), false);
-    }
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 2);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-
-    assert!(
-        retrieve_space(&retriever, &space_config(space), graded(0)).is_empty(),
-        "a space past the resident node budget must fall through"
-    );
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
-}
-
-/// A space that can never hold a graph takes none of the budget from the
-/// spaces that can: it is refused before any resident graph is considered
-/// for eviction.
-#[test]
-fn a_space_beyond_the_node_budget_evicts_nobody() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let served = SpaceId::new();
-    plant_space_memory(&metadata, 1, served, 1, graded(1), false);
-    register_space(&metadata, served, super::SPACE_BRUTEFORCE_MAX + 1);
-    let huge = SpaceId::new();
-    plant_space_memory(&metadata, 2, huge, 1, graded(2), false);
-    register_space(&metadata, huge, super::SPACE_BRUTEFORCE_MAX + 2);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    retrieve_space(&retriever, &space_config(served), graded(0));
-    assert_eq!(retriever.space_graph_nodes(ns(), served.into()), Some(1));
-
-    retrieve_space(&retriever, &space_config(huge), graded(0));
-
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), served.into()),
-        Some(1),
-        "the refused space must leave the resident graph standing"
-    );
-    assert_eq!(retriever.space_graph_nodes(ns(), huge.into()), None);
-}
-
-/// The resident graphs are bounded by space count, and the space that
-/// went longest without a query is the one dropped.
-#[test]
-fn the_least_recently_queried_space_is_the_one_evicted() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let max_spaces = 2;
-    let spaces: Vec<SpaceId> = (0..=max_spaces).map(|_| SpaceId::new()).collect();
-    for (n, space) in spaces.iter().enumerate() {
-        plant_space_memory(&metadata, n as u64 + 1, *space, 1, graded(n + 1), false);
-        register_space(&metadata, *space, super::SPACE_BRUTEFORCE_MAX + 1);
-    }
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(max_spaces * ONE_ELIGIBLE_SPACE_BYTES);
-
-    // Fill the cache, then query every space but the first again, so the
-    // first is the one that went longest without a query.
-    for space in &spaces[..max_spaces] {
-        retrieve_space(&retriever, &space_config(*space), graded(0));
-    }
-    for space in &spaces[1..max_spaces] {
-        retrieve_space(&retriever, &space_config(*space), graded(0));
-    }
-    // The extra space needs a slot.
-    retrieve_space(&retriever, &space_config(spaces[max_spaces]), graded(0));
-
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), spaces[0].into()),
-        None,
-        "the longest-idle space must be the one dropped"
-    );
-    for space in &spaces[1..] {
-        assert_eq!(
-            retriever.space_graph_nodes(ns(), (*space).into()),
-            Some(1),
-            "a recently queried space must keep its graph"
-        );
-    }
-}
-
-/// A row with no frame pointer leaves the graph short of
-/// the space, so the lane declines rather than answer from a partial
-/// graph — and picks the row up once its vector lands.
-#[test]
-fn a_row_without_a_stored_vector_declines_the_lane() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    plant_space_memory(&metadata, 1, space, 1, graded(1), false);
-    let late = plant_row_only(&metadata, 2, space, 2);
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores.clone(), graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    assert!(
-        retrieve_space(&retriever, &config, graded(0)).is_empty(),
-        "a graph that cannot cover the space must not be read"
-    );
-    assert_eq!(
-        retriever.space_graph_nodes(ns(), space.into()),
-        Some(1),
-        "the row that has a vector is folded; the vectorless row leaves the space uncovered"
-    );
-    assert_eq!(
-        warm(&retriever),
-        0,
-        "the warm pass cannot fold a row with no stored vector either"
-    );
-
-    let wtxn = metadata.write_txn().unwrap();
-    plant_vector(&metadata, &wtxn, late, &graded(0));
-    wtxn.commit().unwrap();
-
-    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
-    assert_eq!(
-        found.first(),
-        Some(&late),
-        "the row must join the graph once its vector lands: {found:?}"
-    );
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
-}
-
 /// Plant a subject-owned vector and the membership entry the erasure sweep reads.
 fn plant_subject_memory(metadata: &MetadataDb, slot: u64, space: SpaceId) -> MemoryId {
     use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
@@ -3024,170 +2536,22 @@ fn erase_fixture_subject(metadata: &MetadataDb, space: SpaceId) {
 }
 
 #[test]
-fn erased_vectors_count_as_covered_and_leave_the_warm_cursor_complete() {
-    // Both sides of the catch-up limit must keep serving the space's own graph.
-    for erased_count in [1, 4, 5, 6] {
-        let (_dir, stores, metadata) = fresh_metadata();
-        let space = SpaceId::new();
-        for slot in 1..=erased_count {
-            plant_subject_memory(&metadata, slot, space);
-        }
-        let live: Vec<_> = (20..26)
-            .map(|slot| plant_space_memory(&metadata, slot, space, slot, graded(1), false))
-            .collect();
-        erase_fixture_subject(&metadata, space);
-        register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-        let retriever = build_retriever_for_query(stores, graded(1))
-            .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-        let config = space_config(space);
-
-        assert!(retrieve_space(&retriever, &config, graded(1)).is_empty());
-        assert_eq!(warm(&retriever), live.len());
-        let cursor = {
-            let cache = retriever.space_graphs.read();
-            let graph = &cache.graphs[&(ns(), space.into())];
-            assert!(graph.warm_complete);
-            graph.warm_cursor.clone()
-        };
-        for _ in 0..3 {
-            let found = ids(&retrieve_space(&retriever, &config, graded(1)));
-            assert_eq!(found.len(), live.len());
-            assert!(live.iter().all(|id| found.contains(id)));
-            let cache = retriever.space_graphs.read();
-            let graph = &cache.graphs[&(ns(), space.into())];
-            assert_eq!(graph.index.len(), live.len());
-            assert!(
-                graph.warm_complete,
-                "covered erased rows must not request a build"
-            );
-            assert_eq!(
-                graph.warm_cursor, cursor,
-                "coverage must not reset the warm cursor"
-            );
-        }
-        assert_eq!(warm(&retriever), 0);
-    }
-}
-
-#[test]
-fn a_temporarily_unreadable_vector_leaves_coverage_missing_until_its_row_returns() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    let live = plant_space_memory(&metadata, 1, space, 1, graded(1), false);
-    let retry = plant_space_memory(&metadata, 2, space, 2, graded(0), false);
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    // Keep the frame and timeline but temporarily remove its owning row.
-    let wtxn = metadata.write_txn().unwrap();
-    let row = wtxn
-        .open_table(MEMORIES_TABLE)
-        .unwrap()
-        .remove(retry.to_be_bytes())
-        .unwrap()
-        .unwrap()
-        .value();
-    wtxn.commit().unwrap();
-    {
-        let rtxn = metadata.read_txn().unwrap();
-        let reader = brain_metadata::memory_frames::MemoryFrameReader::new(
-            &metadata,
-            &rtxn,
-            brain_metadata::RowScope::from_bytes(ns(), space.into()),
-        );
-        assert!(matches!(reader.get(retry), Ok(None),));
-    }
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-    assert!(retrieve_space(&retriever, &config, graded(0)).is_empty());
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(1));
-    assert_eq!(warm(&retriever), 0);
-    {
-        let cache = retriever.space_graphs.read();
-        assert!(!cache.graphs[&(ns(), space.into())].warm_complete);
-    }
-
-    let wtxn = metadata.write_txn().unwrap();
-    wtxn.open_table(MEMORIES_TABLE)
-        .unwrap()
-        .insert(retry.to_be_bytes(), row)
-        .unwrap();
-    wtxn.commit().unwrap();
-    let found = ids(&retrieve_space(&retriever, &config, graded(0)));
-    assert_eq!(found.first(), Some(&retry));
-    assert!(found.contains(&live));
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
-}
-
-#[test]
-fn storage_errors_are_retryable_and_never_payload_open_refusals() {
-    use brain_metadata::tables::memory_payload::MemoryPayloadError;
-
-    assert!(!super::vector_will_not_open(&MemoryPayloadError::Storage(
-        "transient read failure".into(),
-    )));
-    assert!(!super::vector_will_not_open(&MemoryPayloadError::NoRow));
-    assert!(super::vector_will_not_open(
-        &MemoryPayloadError::SubjectUnnamed
-    ));
-    assert!(super::vector_will_not_open(
-        &MemoryPayloadError::NoSubjectKey
-    ));
-    assert!(super::vector_will_not_open(&MemoryPayloadError::Unreadable));
-}
-
-#[test]
-fn dropping_an_erased_spaces_graph_rebuilds_only_readable_vectors() {
+fn the_exact_scan_excludes_an_erased_subjects_vector() {
     let (_dir, stores, metadata) = fresh_metadata();
     let space = SpaceId::new();
     let erased = plant_subject_memory(&metadata, 1, space);
     let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-    assert_eq!(
-        ids(&retrieve_space(&retriever, &config, graded(0)))[0],
-        erased
-    );
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), Some(2));
-
-    erase_fixture_subject(&metadata, space);
-    // A clone shares the cache, as the shard's erasure handle does.
-    assert!(!retriever.drop_space_graph(ns() + 1, space.into()));
-    assert!(!retriever.drop_space_graph(ns(), SpaceId::new().into()));
-    assert!(retriever.clone().drop_space_graph(ns(), space.into()));
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
-    assert_eq!(
-        ids(&retrieve_space(&retriever, &config, graded(0))),
-        vec![live]
-    );
-    let cache = retriever.space_graphs.read();
-    let graph = &cache.graphs[&(ns(), space.into())];
-    assert_eq!(graph.index.len(), 1);
-    assert!(!graph.index.contains(erased));
-}
-
-#[test]
-fn erasure_in_a_small_space_has_no_cached_graph_to_drop() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    plant_subject_memory(&metadata, 1, space);
-    let live = plant_space_memory(&metadata, 2, space, 2, graded(1), false);
     register_space(&metadata, space, 2);
-    let retriever = build_retriever_for_query(stores, graded(0))
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
+    let retriever = build_retriever_for_query(stores, graded(0));
     let config = space_config(space);
-    retrieve_space(&retriever, &config, graded(0));
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
+    let before = ids(&retrieve_space(&retriever, &config, graded(0)));
+    assert!(before.contains(&erased));
 
     erase_fixture_subject(&metadata, space);
-    assert!(!retriever.drop_space_graph(ns(), space.into()));
-    assert!(!retriever.drop_space_graph(ns(), space.into()));
     assert_eq!(
         ids(&retrieve_space(&retriever, &config, graded(0))),
         vec![live]
     );
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -3910,61 +3274,6 @@ fn vector_for_resolves_the_store_from_the_ids_own_namespace() {
     assert_ne!(got, one_hot(3), "the shard store's row must be unreachable");
 }
 
-#[test]
-fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
-    // The warm pass keys its graphs on (namespace, space), so the rows it
-    // folds come from that namespace's store. Two namespaces each hold a
-    // same-named space with rows of their own; neither graph may fold the
-    // other's.
-    let (_dir, stores, _system) = fresh_metadata();
-    let space = SpaceId::new();
-    let left = admit_namespace(&stores, "left-tenant");
-    let right = admit_namespace(&stores, "right-tenant");
-    assert_ne!(
-        left, right,
-        "two tenants, or one namespace folds both graphs into one and the wall proves nothing",
-    );
-    let left_store = store_for(&stores, left);
-    let right_store = store_for(&stores, right);
-    // Above the exact-scan cap, so the query routes to the space's own graph
-    // and the warm pass is what builds it.
-    register_space_in(&left_store, left, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    register_space_in(&right_store, right, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    for slot in 1..=3u64 {
-        plant_ns(
-            &left_store,
-            left,
-            slot,
-            space,
-            1_000 + slot,
-            graded(slot as usize),
-        );
-    }
-    plant_ns(&right_store, right, 1, space, 1_000, graded(1));
-
-    let retriever = build_retriever_for_query(stores, graded(1))
-        .with_space_graph_budget(2 * ONE_ELIGIBLE_SPACE_BYTES);
-    // Each namespace's own query marks its own graph resident.
-    let mut left_cfg = space_config(space);
-    left_cfg.filters.0.namespace_id = left;
-    let _ = retrieve_space(&retriever, &left_cfg, graded(1));
-    let mut right_cfg = space_config(space);
-    right_cfg.filters.0.namespace_id = right;
-    let _ = retrieve_space(&retriever, &right_cfg, graded(1));
-
-    warm(&retriever);
-    assert_eq!(
-        retriever.space_graph_nodes(left, space.into()),
-        Some(3),
-        "the left namespace's graph holds exactly its own three rows",
-    );
-    assert_eq!(
-        retriever.space_graph_nodes(right, space.into()),
-        Some(1),
-        "the right namespace's graph holds exactly its own one row",
-    );
-}
-
 fn space_lane_hit(slot: u64, score: f32) -> RankedItem {
     RankedItem {
         id: RankedItemId::Memory(MemoryId::pack(0, slot, 1)),
@@ -4338,48 +3647,4 @@ fn a_corpus_with_no_hits_leaves_the_other_untouched() {
         merged.iter().map(|i| i.rank).collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
-}
-
-#[test]
-fn the_instance_budget_rounds_down_to_whole_nodes_and_eligible_spaces() {
-    let (_dir, stores, _metadata) = fresh_metadata();
-    let base = build_retriever(stores);
-    let eligible_rows = super::SPACE_BRUTEFORCE_MAX as usize + 1;
-    for (bytes, nodes, spaces) in [
-        (0, 0, 0),
-        (SPACE_HNSW_BYTES_PER_NODE - 1, 0, 0),
-        (SPACE_HNSW_BYTES_PER_NODE, 1, 0),
-        (ONE_ELIGIBLE_SPACE_BYTES - 1, eligible_rows - 1, 0),
-        (ONE_ELIGIBLE_SPACE_BYTES, eligible_rows, 1),
-        (
-            2 * ONE_ELIGIBLE_SPACE_BYTES + SPACE_HNSW_BYTES_PER_NODE / 2,
-            2 * eligible_rows,
-            2,
-        ),
-    ] {
-        let retriever = base.clone().with_space_graph_budget(bytes);
-        assert_eq!(retriever.space_hnsw_max_nodes(), nodes, "{bytes} bytes");
-        assert_eq!(retriever.space_hnsw_max_spaces(), spaces, "{bytes} bytes");
-    }
-}
-
-#[test]
-fn a_retriever_without_a_graph_budget_admits_no_per_space_graph() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    let id = plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
-    register_space(&metadata, space, super::SPACE_BRUTEFORCE_MAX + 1);
-    let retriever = build_retriever(stores);
-    let budgeted = retriever
-        .clone()
-        .with_space_graph_budget(ONE_ELIGIBLE_SPACE_BYTES);
-    let config = space_config(space);
-
-    assert_eq!(
-        ids(&retrieve_space(&budgeted, &config, one_hot(0))),
-        vec![id]
-    );
-    assert!(retrieve_space(&retriever, &config, one_hot(0)).is_empty());
-    assert_eq!(retriever.space_graph_nodes(ns(), space.into()), None);
-    assert_eq!(warm_once(&retriever, super::SPACE_GRAPH_WARM_BUDGET), 0);
 }

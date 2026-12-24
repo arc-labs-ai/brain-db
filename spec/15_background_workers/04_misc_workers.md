@@ -180,7 +180,6 @@ Each row's key is the one `[workers]` cadence key that governs it. There is no `
 | Access boost | `access_boost` | **none** | 10 s, a property of the build |
 | Consolidation | `consolidation` | `consolidation_interval_sec` | 300 |
 | HNSW maintenance | `hnsw_maintenance` | `hnsw_maintenance_interval_sec` | 300 |
-| Space graph warming | `space_graph_warm` | `space_graph_warm_interval_sec` | 30 |
 | Idempotency cleanup | `idempotency_cleanup` | `idempotency_cleanup_interval_sec` | 3 600 |
 | Slot reclamation | `slot_reclamation` | `slot_reclamation_interval_sec` | 600 |
 | WAL retention | `wal_retention` | `wal_retention_interval_sec` | 60 |

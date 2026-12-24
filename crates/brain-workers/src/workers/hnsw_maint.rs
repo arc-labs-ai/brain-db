@@ -5,7 +5,6 @@
 //! lease, scans the source, folds the captured pending overlay, and builds
 //! the whole shard-wide index on the blocking pool. The shard installs the
 //! result if the lease is still valid. The build does not catch up from the WAL.
-//! Per-space graph construction lives in `crate::workers::space_graph_warm`.
 //!
 //! Optional cycles set `recall_estimate` to 1.0 and rebuild on the tombstone
 //! threshold. Pending-count notifications request publication independently

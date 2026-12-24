@@ -247,7 +247,6 @@ section with their own knobs.
 decay_interval_sec = 3600
 consolidation_interval_sec = 300
 hnsw_maintenance_interval_sec = 300
-space_graph_warm_interval_sec = 30
 idempotency_cleanup_interval_sec = 3600
 slot_reclamation_interval_sec = 600
 wal_retention_interval_sec = 60

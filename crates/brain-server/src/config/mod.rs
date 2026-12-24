@@ -1078,12 +1078,6 @@ fn default_resolver_embed_threshold() -> f32 {
 pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
     pub hnsw_maintenance_interval_sec: Option<u64>,
-    /// Cadence of the per-space HNSW graph build. A marked space waits at
-    /// most this long for its own graph, so it is the degraded window a cold
-    /// large tenant sees — separate from the rebuild decision's cadence
-    /// because construction is bursty and finite where a rebuild decision is
-    /// periodic.
-    pub space_graph_warm_interval_sec: Option<u64>,
     pub idempotency_cleanup_interval_sec: Option<u64>,
     pub slot_reclamation_interval_sec: Option<u64>,
     pub wal_retention_interval_sec: Option<u64>,
@@ -1198,12 +1192,12 @@ impl WorkersConfig {
     /// The array is fixed-width: a key cannot drop out of the inventory
     /// without a compile error.
     ///
-    /// `access_boost` and `snapshot` are deliberately absent: eleven
-    /// maintenance workers, nine keys. `access_boost`'s tick is a property of
+    /// `access_boost` and `snapshot` are deliberately absent: ten
+    /// maintenance workers, eight keys. `access_boost`'s tick is a property of
     /// the build, and `snapshot` polls at the cadence `[server]
     /// boot_replay_budget_ms` derives.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 9] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 8] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -1216,10 +1210,6 @@ impl WorkersConfig {
             resolve(
                 WorkerKind::HnswMaintenance,
                 self.hnsw_maintenance_interval_sec,
-            ),
-            resolve(
-                WorkerKind::SpaceGraphWarm,
-                self.space_graph_warm_interval_sec,
             ),
             resolve(
                 WorkerKind::IdempotencyCleanup,
@@ -2805,10 +2795,6 @@ impl Config {
                 w.hnsw_maintenance_interval_sec,
             ),
             (
-                "workers.space_graph_warm_interval_sec",
-                w.space_graph_warm_interval_sec,
-            ),
-            (
                 "workers.idempotency_cleanup_interval_sec",
                 w.idempotency_cleanup_interval_sec,
             ),
@@ -3630,7 +3616,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         let cfg = WorkersConfig {
             decay_interval_sec: Some(1_001),
             hnsw_maintenance_interval_sec: Some(1_003),
-            space_graph_warm_interval_sec: Some(1_012),
             idempotency_cleanup_interval_sec: Some(1_004),
             slot_reclamation_interval_sec: Some(1_005),
             wal_retention_interval_sec: Some(1_006),
@@ -3643,7 +3628,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         let WorkersConfig {
             decay_interval_sec,
             hnsw_maintenance_interval_sec,
-            space_graph_warm_interval_sec,
             idempotency_cleanup_interval_sec,
             slot_reclamation_interval_sec,
             wal_retention_interval_sec,
@@ -3675,11 +3659,6 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
                 "workers.hnsw_maintenance_interval_sec",
                 WorkerKind::HnswMaintenance,
                 hnsw_maintenance_interval_sec,
-            ),
-            (
-                "workers.space_graph_warm_interval_sec",
-                WorkerKind::SpaceGraphWarm,
-                space_graph_warm_interval_sec,
             ),
             (
                 "workers.idempotency_cleanup_interval_sec",

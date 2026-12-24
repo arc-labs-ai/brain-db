@@ -46,7 +46,7 @@ pub enum CacheConsumer {
     NamespaceMetadataPageCaches,
     /// Temporary record page caches used during space publication.
     SpacePublicationPageCaches,
-    /// Every shard’s space graph cache.
+    /// Memory ANN index budgets across all shards.
     SpaceGraphs,
     /// Scratch page caches held by dedicated space stats rebuild scans.
     StatsRebuildScans,

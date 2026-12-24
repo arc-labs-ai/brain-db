@@ -53,7 +53,7 @@ pub use worker::{drive_batch, Worker};
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
     counter_reconcile, decay, edge_scrub, extractor, hnsw_maint, idempotency_cleanup, slot_reclaim,
-    snapshot, space_graph_warm, space_link, temporal_edge, wal_retention,
+    snapshot, space_link, temporal_edge, wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -101,7 +101,6 @@ pub use workers::snapshot::{
     decide_retention, DisabledSnapshotSource, ReplayBudget, RetentionPolicy, SnapshotDesc,
     SnapshotId, SnapshotSource, SnapshotSourceError, SnapshotWorker, WalProgress,
 };
-pub use workers::space_graph_warm::SpaceGraphWarmWorker;
 pub use workers::space_link::{
     LinkSettled, SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
     SPACE_LINK_WARM_STEPS_PER_CYCLE,

@@ -306,7 +306,6 @@ impl LexicalCipher for FixtureLexicalCipher {
 /// Build a real `SemanticRetriever` over the in-memory HNSW. The
 /// statement-side HNSW is left `None` — the integration tests that
 /// exercise statement-semantic paths build the index themselves.
-/// The fixture can warm one space just above the exact-scan limit.
 ///
 /// Takes the resolver, not one store: the retriever reads each row from the
 /// store of the namespace the query names. Pass the fixture's own resolver
@@ -318,15 +317,14 @@ pub fn semantic_for_tests(
     memory_index: SharedHnsw,
     stores: brain_planner::executor::context::NamespaceStores,
 ) -> Arc<dyn SemanticRetriever> {
-    use crate::index::semantic_retriever::{
-        BrainSemanticRetriever, SPACE_BRUTEFORCE_MAX, SPACE_HNSW_BYTES_PER_NODE,
-    };
+    use crate::index::semantic_retriever::BrainSemanticRetriever;
 
-    let graph_rows = SPACE_BRUTEFORCE_MAX as usize + 1;
-    Arc::new(
-        BrainSemanticRetriever::new(embedder, memory_index, None, stores)
-            .with_space_graph_budget(graph_rows * SPACE_HNSW_BYTES_PER_NODE),
-    )
+    Arc::new(BrainSemanticRetriever::new(
+        embedder,
+        memory_index,
+        None,
+        stores,
+    ))
 }
 
 /// Build a real `GraphRetriever` over the namespace store set.

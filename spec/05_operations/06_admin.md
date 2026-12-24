@@ -325,7 +325,7 @@ namespace-sweep preparation.
 | `namespace_metadata_cache_bytes_per_store` | Bytes per namespace metadata database |
 | `shard_metadata_cache_bytes_per_store` | Bytes per shard metadata database |
 | `space_records_cache_bytes_per_store` | Bytes per space record database |
-| `space_graph_cache_bytes_per_store` | Bytes per shard space graph cache |
+| `space_graph_cache_bytes_per_store` | Memory ANN index budget in bytes per shard |
 | `space_publication_cache_bytes_per_store` | Bytes per temporary space publication database |
 | `aids_cache_bytes_per_store` | Bytes per namespace aid database |
 | `credentials_cache_bytes_per_store` | Bytes per namespace LLM credential database |

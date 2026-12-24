@@ -144,8 +144,8 @@ use brain_workers::{
     DecayWorker, DisabledCacheEvictionSource, EdgeScrubWorker, ExtractorKnobs, ExtractorWorker,
     GlommioClassifierOffload, HnswMaintenanceWorker, IdempotencyCleanupWorker,
     LiveWorkerIntervalPublisher, LlmCacheSweeper, MetricsSnapshot, ReplayBudget,
-    SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker,
-    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
+    SlotReclamationWorker, SnapshotWorker, SpaceLinkWorker, WalRetentionWorker, Worker,
+    WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -804,7 +804,7 @@ pub struct ShardSpawnConfig {
     statement_vectors: Option<Arc<StatementVectorShard>>,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
-    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 9],
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 8],
     /// How long a restart may spend replaying the log, from `[server]`.
     boot_replay_budget: std::time::Duration,
     forget_grace: ForgetGrace,
@@ -4341,10 +4341,10 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
     }
 }
 
-/// Register the eleven maintenance workers against `scheduler`,
+/// Register the ten maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Nine of the eleven take their cadence from `[workers]`;
+/// one. Eight of the ten take their cadence from `[workers]`;
 /// `access_boost` has no cadence key and keeps its built-in tick, and the
 /// snapshot worker polls at the cadence `replay_budget` derives.
 ///
@@ -4355,7 +4355,7 @@ impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Rc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 9],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 8],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
@@ -4389,7 +4389,6 @@ fn register_phase8_workers(
     let hnsw_worker =
         HnswMaintenanceWorker::new(rebuild_source).with_pending_count(&ops.executor.index);
     register_tuned!(hnsw_worker);
-    register_tuned!(SpaceGraphWarmWorker::new());
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
     register_tuned!(SlotReclamationWorker::new().with_forget_grace(forget_grace));
@@ -10691,13 +10690,6 @@ mod tests {
                 kind.name()
             );
         }
-        assert!(
-            registered
-                .iter()
-                .any(|n| n == WorkerKind::SpaceGraphWarm.name()),
-            "the per-space graph build must run on a shard, or no large tenant \
-             ever gets its own graph"
-        );
     }
 
     #[test]

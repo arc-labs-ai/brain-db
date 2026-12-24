@@ -104,23 +104,6 @@ pub trait SemanticRetriever: Send + Sync {
         arena: Option<&dyn crate::SpaceVectorSource>,
     ) -> Result<SemanticRetrieval, SemanticError>;
 
-    /// Fold vectors into the per-space graphs the read path asked for, and
-    /// report how many were folded. Called by a background driver until it
-    /// reports `0`, which means nothing is left to fold.
-    ///
-    /// A space's own graph holds only that space's vectors, so a read scoped
-    /// to one large tenant walks its own graph instead of a shared one. No
-    /// query builds that graph: a query over a space whose graph does not yet
-    /// cover it is served by the shared path and marks the space for this
-    /// pass, so index construction never costs a caller latency. `budget`
-    /// bounds the vectors one call folds, so the driver can hand the
-    /// executor back between chunks.
-    ///
-    /// Default `0`: a retriever with no per-space graphs has nothing to fold.
-    fn warm_space_graphs(&self, _budget: usize) -> usize {
-        0
-    }
-
     /// Return a memory's stored embedding by id. Used to cue-condition
     /// graph-walk candidates — a structurally-walked node's score is
     /// multiplied by its cosine to the query — so the always-on entity-graph

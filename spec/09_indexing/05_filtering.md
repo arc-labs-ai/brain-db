@@ -112,11 +112,10 @@ loop {
 
 Every memory belongs to a space, and many spaces coexist on a shard. `space_ids` is a soft filter: empty admits the whole shard, which is why the namespace wall above it is the one that cannot be omitted.
 
-A query naming exactly **one** space takes a different lane (`SpaceLane::choose`, `crates/brain-ops/src/index/semantic_retriever.rs:159-175`):
+For a memory query naming exactly **one** space on the shard read path, an empty scope returns no hits. A nonempty scope is routed by its scan cost (`SpaceLane::choose`, `crates/brain-ops/src/index/semantic_retriever.rs:152-166`):
 
-- at most `SPACE_BRUTEFORCE_MAX = 20_000` rows (live plus unreclaimed tombstones, `semantic_retriever.rs:148-157`): an exact-cosine scan of only that space's vectors ([`02_hnsw_operations.md`](02_hnsw_operations.md) §24);
-- above it, the space's own HNSW graph when one is ready;
-- otherwise, the filtered shard-wide walk.
+- At most `SPACE_BRUTEFORCE_MAX = 20_000` rows (live plus unreclaimed tombstones, `semantic_retriever.rs:146-150`), the retriever scans the space's stored vectors for exact cosine scores ([`02_hnsw_operations.md`](02_hnsw_operations.md) §24).
+- Above the cap, the retriever walks the shared shard graph with the space filter.
 
 A sparse tenant on a crowded shard is the case a filtered shard-wide walk serves badly, because the beam fills with other spaces' neighbours before it reaches the caller's.
 

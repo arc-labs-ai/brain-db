@@ -338,9 +338,8 @@ declared by `WorkerKind::name` in `crates/brain-workers/src/config.rs`
 `statement_reclaim`, `frame_reclaim`, `predicate_gc`, `audit_log_sweeper`,
 `llm_cache_sweeper`, `entity_gc`,
 `entity_collect`, `auto_edge`, `extractor`, `temporal_edge`, `causal_edge`,
-`confidence_sweep`, `ambiguity_resolver`,
-`space_graph_warm`, `residency`. The name is the full word: `hnsw_maintenance`, not an
-abbreviation of it.
+`confidence_sweep`, `ambiguity_resolver`, `residency`. The HNSW maintenance worker
+uses the registry name `hnsw_maintenance`.
 
 A worker contributes rows only on shards where it is registered, so a selector
 naming a worker that is disabled in a deployment returns nothing rather than

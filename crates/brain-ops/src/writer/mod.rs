@@ -729,10 +729,6 @@ pub struct ErasureIndexEviction {
     pub hype_memories_tombstoned: usize,
     /// Orphaned entities hidden from entity search.
     pub entities_tombstoned: usize,
-    /// Per-space graph entries dropped, releasing their copies of the vectors.
-    pub space_graphs_dropped: usize,
-    /// Space graph caches whose retriever handle was unavailable.
-    pub unavailable_space_graphs: usize,
     /// Requested nodes absent from their index, including optional HyPE points.
     pub absent_nodes: usize,
     /// Requested nodes whose index handle was unavailable.
@@ -744,7 +740,7 @@ pub struct ErasureIndexEviction {
 impl ErasureIndexEviction {
     /// Logs the memory, HyPE, entity, absent, unavailable, and failed node
     /// counters at WARN if any node was unavailable or failed to tombstone,
-    /// and at INFO otherwise. The caller fills and reports the space-graph counters.
+    /// and at INFO otherwise.
     fn log(&self) {
         macro_rules! log_summary {
             ($level:expr, $message:literal) => {

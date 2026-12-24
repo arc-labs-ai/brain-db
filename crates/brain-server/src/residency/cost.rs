@@ -1,11 +1,9 @@
 //! What a resident space costs, in bytes, and which model computed it.
 //!
-//! A resident space's cost is its own HNSW graph: one full-precision vector per
-//! memory plus that node's edge lists. The graph is RAM-only and derived, so it
-//! is the one resident artifact a per-space eviction reclaims. A space's row
+//! The cost model charges one HNSW node per resident vector. A space's row
 //! store, lexical index and retrieval-aid cache are per namespace, not per
-//! space, so none is charged to a space or reclaimed by evicting one. A charge
-//! is comparable only to a limit set under the same model, so the model version
+//! space, so none is charged to a space or reclaimed by evicting one. A charge is
+//! comparable only to a limit set under the same model, so the model version
 //! travels with every charge.
 
 use brain_ops::index::semantic_retriever::SPACE_HNSW_BYTES_PER_NODE;
@@ -13,12 +11,10 @@ use brain_ops::index::semantic_retriever::SPACE_HNSW_BYTES_PER_NODE;
 /// The cost model this build charges under.
 pub const COST_MODEL: u16 = 1;
 
-/// Bytes one resident vector occupies in a space's own graph: the graph's own
-/// per-node size, the full-precision vector plus that node's edge lists.
+/// Charge for one resident vector at the HNSW node size.
 pub const BYTES_PER_RESIDENT_VECTOR: u64 = SPACE_HNSW_BYTES_PER_NODE as u64;
 
-/// The per-space cost that is not proportional to its vectors — the graph's
-/// own allocation overhead and the handles held open for it.
+/// The fixed charge per resident space, independent of its vector count.
 ///
 /// Zero, because it has never been measured. A fabricated value would make the
 /// byte ceiling bind on a number nobody can defend. What bounds a namespace of
