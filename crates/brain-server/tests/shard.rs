@@ -460,6 +460,14 @@ fn register_tenant(data_dir: &std::path::Path) -> brain_core::NamespaceId {
 /// named in both places a record states one — the memory id and the payload —
 /// because replay refuses a record whose two statements disagree. `byte` only
 /// varies the record's other fields.
+/// A searchable direction per slot: the memory indexes refuse a zero vector,
+/// which has no cosine with any query.
+fn unit_vector(slot: u64) -> Vec<f32> {
+    let mut vector = vec![0.0f32; brain_core::VECTOR_DIM];
+    vector[usize::try_from(slot).expect("slot fits usize") % brain_core::VECTOR_DIM] = 1.0;
+    vector
+}
+
 fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> WalRecord {
     let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
     let sealed = brain_metadata::recovery::memory::seal_encode_payloads(
@@ -468,7 +476,7 @@ fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> Wal
         MemoryId::pack(namespace.raw(), slot, 1),
         None,
         &format!("memory {slot}"),
-        &vec![0.0f32; brain_core::VECTOR_DIM],
+        &unit_vector(slot),
     )
     .expect("the fixture key source holds the space-level payload key");
     let p = EncodePayload {

@@ -1019,7 +1019,7 @@ async fn exercise_lexical_frontier(data: &Path) {
     drop(client);
     server.stop().await;
 
-    let memory_path = {
+    let (memory_path, committed_lsn) = {
         let generation = OfflineGeneration::open(data);
         let committed_lsn = generation.applied_lsn();
         assert!(committed_lsn >= recent.lsn);
@@ -1062,24 +1062,36 @@ async fn exercise_lexical_frontier(data: &Path) {
             frontier, None,
             "a committed payload for another generation certifies no coverage"
         );
-        dirs.dir(generation.address, LexicalScope::MemoryText)
-            .unwrap()
+        (
+            dirs.dir(generation.address, LexicalScope::MemoryText)
+                .unwrap(),
+            committed_lsn,
+        )
     };
 
+    // A memory-text index whose coverage certifies another generation proves
+    // nothing about this one, so the space rebuilds it at open: recall answers
+    // from the rebuilt index with no fallback, and its reader covers every
+    // record the space holds.
     let (server, mut client) = start(data, BLOCKED_COMMIT_MS, &provider).await;
     let mut live: Vec<_> = settled.into_iter().chain([recent.memory_id]).collect();
-    let native: Vec<_> = live.iter().map(|&id| (id, NativePostings)).collect();
-    let unavailable = Some(RecallTraceLexicalFallback::UnprovenFrontier);
-    let native_order = assert_recall(&recall(&mut client, None).await, &native, unavailable);
+    let rebuilt_at_open: Vec<_> = live.iter().map(|&id| (id, Tantivy)).collect();
+    let rebuilt_order = assert_recall(&recall(&mut client, None).await, &rebuilt_at_open, None);
     assert_eq!(
-        assert_recall(&recall(&mut client, None).await, &native, unavailable),
-        native_order
+        assert_recall(&recall(&mut client, None).await, &rebuilt_at_open, None),
+        rebuilt_order
     );
+    let reader = reader_parity(&mut client, recent.memory_id).await;
+    assert_eq!(reader.state, InspectReaderState::Visible);
+    assert_eq!(reader.reader_frontier, Some(committed_lsn));
     forget(&mut client, speaker.memory_id, None).await;
     live.retain(|id| *id != speaker.memory_id);
-    let native: Vec<_> = live.iter().map(|&id| (id, NativePostings)).collect();
     let after_delete = recall(&mut client, None).await;
-    assert_recall(&after_delete, &native, unavailable);
+    assert_recall(
+        &after_delete,
+        &live.iter().map(|&id| (id, Tantivy)).collect::<Vec<_>>(),
+        None,
+    );
     let deleted_at = detail(&after_delete).identity.records_frontier;
     assert!(deleted_at > recent.lsn);
     drop(client);
