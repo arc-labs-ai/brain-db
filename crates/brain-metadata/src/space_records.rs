@@ -3306,6 +3306,31 @@ mod space_encode_commit {
     }
 
     #[test]
+    fn empty_space_opens_ready_and_accepts_its_first_write_after_a_restart() {
+        let fixture = Fixture::new().reopen();
+        let analyzer = WordAnalyzer;
+        let stamp = || postings::analyzer_fingerprint(&fixture.db.read_txn().unwrap()).unwrap();
+        assert_eq!(stamp(), None);
+
+        let refile = LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap())
+            .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+            .unwrap()
+            .unwrap();
+        assert_eq!(refile.documents(), 0);
+        assert_eq!(stamp(), Some(analyzer.fingerprint()));
+
+        let body = fixture.body_at(0, 81, "Alpha beta");
+        let memory = body.memory_id;
+        let group = fixture.encode_group(90, &[body]);
+        let receipts = fixture
+            .commit_indexed_transaction(LSN, &group, &analyzer)
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(fixture.memories_for("alpha"), vec![memory]);
+        assert_eq!(stamp(), Some(analyzer.fingerprint()));
+    }
+
+    #[test]
     fn postings_encode_inserts_and_replay_is_a_noop() {
         let fixture = Fixture::new();
         let analyzer = WordAnalyzer;

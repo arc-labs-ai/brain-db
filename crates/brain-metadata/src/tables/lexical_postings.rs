@@ -239,10 +239,18 @@ pub fn clear_corpus(txn: &redb::WriteTransaction) -> Result<(), LexicalPostingsE
         txn.open_multimap_table(LEXICAL_FORWARD_TABLE)
             .map_err(storage)?,
     );
-    update_totals(txn, |mut totals| {
+    let mut table = txn.open_table(POSTINGS_TOTALS).map_err(storage)?;
+    let existing = table
+        .get(SINGLETON_ROW)
+        .map_err(storage)?
+        .map(|row| PostingsTotals::from_row(row.value()));
+    if let Some(mut totals) = existing {
         totals.tokens = 0;
-        Some(totals)
-    })
+        table
+            .insert(SINGLETON_ROW, totals.into_row())
+            .map_err(storage)?;
+    }
+    Ok(())
 }
 
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
