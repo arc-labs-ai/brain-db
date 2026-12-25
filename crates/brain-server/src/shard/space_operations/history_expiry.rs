@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::{PlacementState, PublishedSpaceRecords, SpacePlacements, SpaceSummaries};
-use brain_ops::{BackpressureCause, OpError};
+use brain_ops::OpError;
 
-use super::errors::unavailable;
+use super::errors::{defers_maintenance, unavailable};
 use super::registry::{JobClass, SlotKey};
 use super::writes::LaneCtx;
 use super::SpaceOperations;
@@ -15,19 +15,6 @@ use super::SpaceOperations;
 pub struct HistoryExpiry {
     now: u64,
     budget: NonZeroUsize,
-}
-
-/// Busy or draining lanes, residency still held by an earlier draining
-/// generation, and overload defer expiry until the next sweep.
-fn skip_background_space(error: &OpError) -> bool {
-    matches!(
-        error,
-        OpError::Overloaded(_)
-            | OpError::SpaceWriteBackpressure {
-                cause: BackpressureCause::Busy | BackpressureCause::ResidencyFull,
-                ..
-            }
-    )
 }
 
 impl SpaceOperations {
@@ -63,7 +50,7 @@ impl SpaceOperations {
             .await
         {
             Err(OpError::NotFound { what: "space", .. }) => Ok(0),
-            Err(error) if skip_background_space(&error) => Ok(0),
+            Err(error) if defers_maintenance(&error) => Ok(0),
             Err(OpError::SpaceRepairFaulted { detail }) => {
                 tracing::debug!(
                     namespace = namespace.raw(),
@@ -704,6 +691,3 @@ mod tests {
             .unwrap();
     }
 }
-
-#[cfg(test)]
-mod background_skip_tests;
