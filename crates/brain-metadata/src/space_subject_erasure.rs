@@ -53,6 +53,8 @@ use crate::space_link::{unlink_derived_memory_edges, SpaceLinkError};
 use crate::tables::edge::ScopedEdgeWriter;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+use crate::tables::memory_ivf_list::{advance_erasure_epoch, MemoryIvfListError};
+use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::vector_pointer::{mark_reclaim_identity_changed, VectorPointerOpError};
 
@@ -93,6 +95,8 @@ pub enum SpaceSubjectErasureError {
     Steps { lsn: Lsn },
     #[error("subject erasure progress: {0}")]
     Progress(#[source] redb::Error),
+    #[error("disk IVF erasure epoch: {0}")]
+    IvfEpoch(#[from] MemoryIvfListError),
     #[error("memory rows: {0}")]
     Store(#[from] redb::Error),
     #[error("vector reclaim watch: {0}")]
@@ -165,8 +169,9 @@ impl GenerationSubjectErased {
     }
 
     /// Sweeps the next step of this WAL record and checkpoints its progress
-    /// in the same transaction as its rows and history. The final step
-    /// clears the checkpoint; its caller advances the WAL cursor before commit.
+    /// in the same transaction as its rows and history. The first step
+    /// fences disk IVF publications. The final step clears the checkpoint
+    /// and advances the WAL cursor in that transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn sweep_record_step<R: WriteOnceReplica>(
         &self,
@@ -178,6 +183,16 @@ impl GenerationSubjectErased {
         limit: SubjectSweepLimit,
         lsn: Lsn,
     ) -> Result<SubjectSweep, SpaceSubjectErasureError> {
+        let mut wal_cursor = txn
+            .open_table(NEXT_LSN_TABLE)
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+        let next_lsn = wal_cursor
+            .get(())
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?
+            .map_or(0, |value| value.value());
+        if next_lsn > lsn.raw() {
+            return Ok(SubjectSweep::Done(SubjectSweepStep::default()));
+        }
         let mut progress = txn
             .open_table(NEXT_ERASURE_STEP)
             .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
@@ -185,6 +200,9 @@ impl GenerationSubjectErased {
             .get(lsn.raw())
             .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?
             .map_or(0, |value| value.value());
+        if next == 0 {
+            advance_erasure_epoch(txn)?;
+        }
         let ordinal = u16::try_from(next).map_err(|_| SpaceSubjectErasureError::Steps { lsn })?;
         let swept = space_subject_sweep(
             records,
@@ -205,6 +223,9 @@ impl GenerationSubjectErased {
             SubjectSweep::Done(_) => {
                 progress
                     .remove(lsn.raw())
+                    .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+                wal_cursor
+                    .insert((), lsn.raw().saturating_add(1))
                     .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
             }
         }

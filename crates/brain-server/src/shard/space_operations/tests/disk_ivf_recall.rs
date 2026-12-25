@@ -275,6 +275,82 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
 }
 
 #[test]
+fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
+    use super::super::ivf_files::probe_fixture;
+
+    let fixture = Arc::new(Fixture::new());
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let subject = SubjectId::from_bytes([9; 16]);
+        let erased_id = fixture.memory(1).raw();
+        for slot in 1..=MEMORIES {
+            encode_vector(
+                &fixture,
+                &owner,
+                &drain,
+                (slot, (slot == 1).then_some(subject)),
+                embedding(slot),
+            )
+            .await;
+        }
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let vectors = published.vectors();
+        let ctx = std::rc::Rc::new(recall_context(&fixture));
+        recall_until_disk_ready(&owner, &fixture, &ctx, vectors).await;
+        let before = recall(&owner, &fixture, &ctx, traced_request()).await;
+        assert_eq!(planned(&before).path, RecallTraceVectorPath::Ivf);
+        assert_eq!(ranked(&before)[0].0, erased_id);
+        let base = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(base.view().erasure_epoch(), 0);
+
+        let probe = probe_fixture::observe();
+        let in_flight = glommio::spawn_local({
+            let (owner, fixture, ctx) = (
+                Arc::clone(&owner),
+                Arc::clone(&fixture),
+                std::rc::Rc::clone(&ctx),
+            );
+            async move { recall(&owner, &fixture, &ctx, traced_request()).await }
+        });
+        observe(&probe.planned).await;
+        let erasure = super::subject_erase::erase(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            subject,
+            MEMORIES + 1,
+        )
+        .await;
+        assert_eq!(erasure.memories(), 1);
+        probe.resume.send(()).unwrap();
+
+        for after in [
+            in_flight.await,
+            recall(&owner, &fixture, &ctx, traced_request()).await,
+        ] {
+            assert_eq!(planned(&after).path, RecallTraceVectorPath::Ivf);
+            let returned = ranked(&after);
+            assert!(!returned.is_empty(), "surviving vectors remain recallable");
+            assert!(
+                returned.iter().all(|(id, _)| *id != erased_id),
+                "the pre-erasure index exposed the erased vector: {returned:?}"
+            );
+        }
+        assert_eq!(
+            vectors.disk_ivf().pin().unwrap().sequence(),
+            base.sequence()
+        );
+        drop((base, published));
+        owner.close().await;
+    });
+}
+
+#[test]
 fn filtered_reads_scan_and_a_forgotten_row_never_returns_from_the_disk_index() {
     let fixture = Fixture::new();
     run_until_complete(move || async move {

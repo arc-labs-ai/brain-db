@@ -1663,11 +1663,7 @@ impl SpaceOperations {
                 | PendingWrite::SubjectErase(..)
                 | PendingWrite::Reclaim(..)
         );
-        let erasure_records = matches!(&pending, PendingWrite::SubjectErase(..))
-            .then(|| held.write.subject_erasure_records());
-        let records = erasure_records
-            .as_ref()
-            .unwrap_or_else(|| held.write.resident());
+        let records = held.write.resident();
         let before = changes
             .as_ref()
             .map(|_| records.pin_snapshot().map_err(|error| error.to_string()))

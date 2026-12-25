@@ -152,7 +152,11 @@ fn replay_all(fixture: &Fixture, first: u64, records: &[Sealed]) -> u64 {
 
 /// The subject's keys in the generation destroyed and nothing swept: the
 /// live erasure's first part, done before the crash.
-fn destroy_subject_keys(fixture: &Fixture, identity: SpaceIdentity, binding: GenerationBindingId) {
+fn destroy_subject_keys(
+    fixture: &Fixture,
+    identity: SpaceIdentity,
+    binding: GenerationBindingId,
+) -> brain_crypto::Destroyed {
     let cache = CustodyCache::new(Some(fixture.custody.clone()));
     let signer = cache.sources().unwrap().signer().unwrap();
     cache
@@ -166,9 +170,9 @@ fn destroy_subject_keys(fixture: &Fixture, identity: SpaceIdentity, binding: Gen
                     subject(),
                     ERASED_AT_UNIX_NANOS / 1_000_000,
                 )
-                .map(|_| ())
+                .map(|destroyed| *destroyed.data_key())
         })
-        .unwrap();
+        .unwrap()
 }
 
 fn boot(fixture: &Fixture) {
@@ -477,6 +481,118 @@ fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
 /// A derivation record naming the erased subject in one entry and the space
 /// in another: the boot applies the tenant entry, leaves out the subject's,
 /// and converges to the live erasure's state.
+#[test]
+fn subject_erasure_recovers_from_every_committed_step_with_the_same_epoch() {
+    use brain_metadata::tables::memory_ivf_list::erasure_epoch;
+    use brain_metadata::tables::vector_pointer::memory_vector_pointer_get;
+    use brain_metadata::{GenerationSubjectErased, SubjectSweep, SubjectSweepLimit};
+
+    // Two memories with a one-memory bound fill two steps. A third step completes the record.
+    for committed_steps in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let fixture = Fixture::new();
+        let recovery =
+            || SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+        let (first, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+        let second = subject_encode(&fixture, identity, binding, second_memory(&fixture));
+        let lsn = Lsn(3);
+        let erase = SpaceSubjectErasePayload::new(
+            identity,
+            fixture.namespace,
+            subject(),
+            RequestId::from(ERASE),
+            ERASED_AT_UNIX_NANOS,
+            1,
+        )
+        .unwrap();
+        let records = [first.wal_record(), second.wal_record(), erase.wal_record()];
+        {
+            let stores = stores_of(&fixture);
+            let replay = recovery();
+            replay.apply(&stores, Lsn(1), &first).unwrap();
+            replay.apply(&stores, Lsn(2), &second).unwrap();
+            replay.finish(&stores).unwrap();
+        }
+        fixture.write_wal(records.to_vec());
+
+        if let Some(committed_steps) = committed_steps {
+            let destruction = destroy_subject_keys(&fixture, identity, binding);
+            let licence = GenerationSubjectErased::new(identity, subject(), &destruction).unwrap();
+            let stores = stores_of(&fixture);
+            let replay = recovery();
+            let owner = replay
+                .ensure_owner(&stores, identity, fixture.namespace, lsn)
+                .unwrap()
+                .unwrap();
+            // At the first boundary, also abandon a prepared sweep transaction.
+            for step in 1..=committed_steps.max(1) {
+                let swept = owner
+                    .custody()
+                    .write(|keystore, ring| {
+                        let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                        let result = owner.commit_step(|records, txn| {
+                            let swept = licence
+                                .sweep_record_step(
+                                    records,
+                                    &txn,
+                                    &root,
+                                    binding,
+                                    fixture.namespace,
+                                    SubjectSweepLimit::new(1).unwrap(),
+                                    lsn,
+                                )
+                                .map_err(SubjectEraseError::Rows)?;
+                            if committed_steps > 0 {
+                                txn.commit()
+                                    .map_err(|error| SubjectEraseError::Store(error.into()))?;
+                            }
+                            Ok(swept)
+                        });
+                        Ok(result)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(matches!(swept, SubjectSweep::Done(_)), step == 3);
+            }
+        }
+        with_target(&fixture, |_, db, _, _| {
+            assert_eq!(
+                erasure_epoch(&db.read_txn().unwrap()).unwrap(),
+                u64::from(committed_steps.is_some_and(|steps| steps > 0)),
+                "epoch at crash after {committed_steps:?} sweep steps"
+            );
+        });
+        let assert_erased = || {
+            with_target(&fixture, |_, db, _, keys| {
+                let txn = db.read_txn().unwrap();
+                assert_eq!(keys.subject_key_state(subject()), SubjectKeyState::Erased);
+                assert_eq!(
+                    erasure_epoch(&txn).unwrap(),
+                    1,
+                    "crash after {committed_steps:?} steps"
+                );
+                let next = txn.open_table(NEXT_LSN_TABLE).unwrap();
+                assert_eq!(next.get(()).unwrap().unwrap().value(), lsn.raw() + 1);
+                let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+                for id in [fixture.memory(), second_memory(&fixture)] {
+                    let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+                    assert!(row.is_hard_forgotten());
+                    assert_eq!(row.subject(), None);
+                    assert!(memory_vector_pointer_get(&txn, id).unwrap().is_none());
+                }
+            });
+        };
+        boot(&fixture);
+        assert_erased();
+        {
+            let stores = stores_of(&fixture);
+            let replay = recovery();
+            replay.apply_subject_erase(&stores, lsn, &erase).unwrap();
+            replay.finish(&stores).unwrap();
+        }
+        assert_erased();
+    }
+}
+
 #[test]
 fn derivation_of_an_erased_subject_converges_after_a_crash() {
     let seal =

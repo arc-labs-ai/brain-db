@@ -442,7 +442,7 @@ fn a_damaged_manifest_rebuilds_a_base_past_its_old_membership_frontier() {
 }
 
 #[test]
-fn erasure_overtaking_a_build_refuses_its_publication() {
+fn a_disk_ivf_build_started_before_erasure_cannot_publish() {
     use super::super::disk_ivf_build::{PublicationHook, PublicationPoint};
     use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch};
 
@@ -506,7 +506,18 @@ fn erasure_overtaking_a_build_refuses_its_publication() {
         let phase = snapshot.phase();
         assert_eq!(applied(phase.transaction()).unwrap(), 0);
         assert_eq!(erasure_epoch(phase.transaction()).unwrap(), 1);
-        drop((snapshot, read, published));
+        drop(snapshot);
+
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        prepared.recv_async().await.unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { seq: 1, .. }
+        ));
+        let replacement = published.vectors().disk_ivf().pin().unwrap();
+        assert_eq!(replacement.view().erasure_epoch(), 1);
+        drop((replacement, read, published));
         owner.close().await;
     });
 }

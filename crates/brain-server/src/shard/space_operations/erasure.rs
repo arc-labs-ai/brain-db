@@ -25,7 +25,6 @@ use brain_crypto::{Destroyed, GenerationBindingId, LogSigner};
 use brain_metadata::erasure_receipt::ErasureCounts;
 use brain_metadata::legal_hold::legal_holds_covering_in_write;
 use brain_metadata::tables::entity_mention::open_relation_attribution_indexes;
-use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
     GenerationRootKeys, GenerationSubjectErased, LiveStoreReport, MetadataDb, RowScope,
     SpaceSubjectErasureError, SubjectSweep, SubjectSweepLimit,
@@ -38,7 +37,6 @@ use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{SpaceSubjectErasePayload, MAX_SPACE_SUBJECT_ERASE_LIMIT};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::ReadableTable;
 
 use super::custody::{CustodyError, CustodyOpenError, NamespaceCustody};
 use super::registry::{JobClass, SlotKey};
@@ -527,9 +525,6 @@ impl<'a> SubjectErasure<'a> {
                     let swept = licence
                         .sweep_record_step(records, &txn, &root, binding, namespace, limit, lsn)
                         .map_err(SubjectEraseError::Rows)?;
-                    if matches!(swept, SubjectSweep::Done(_)) {
-                        advance_next_lsn(&txn, lsn)?;
-                    }
                     txn.commit()
                         .map_err(|error| SubjectEraseError::Store(error.into()))?;
                     Ok(swept)
@@ -551,24 +546,6 @@ fn absorb(counts: &mut ErasureCounts, live: &LiveStoreReport) {
     counts.citations_dropped += live.citations_dropped as u64;
     counts.dedup_entries_dropped += live.dedup_entries_dropped as u64;
     counts.aids_dropped += live.aids_dropped as u64;
-}
-
-/// The generation has applied every record through `lsn`.
-fn advance_next_lsn(
-    txn: &brain_metadata::StatementWriteTransaction,
-    lsn: Lsn,
-) -> Result<(), SubjectEraseError> {
-    let mut table = txn
-        .open_table(NEXT_LSN_TABLE)
-        .map_err(|error| SubjectEraseError::Store(error.into()))?;
-    let current = table
-        .get(&())
-        .map_err(|error| SubjectEraseError::Store(error.into()))?
-        .map_or(0, |value| value.value());
-    table
-        .insert(&(), &lsn.raw().saturating_add(1).max(current))
-        .map_err(|error| SubjectEraseError::Store(error.into()))?;
-    Ok(())
 }
 
 /// Why a synced erasure did not complete.

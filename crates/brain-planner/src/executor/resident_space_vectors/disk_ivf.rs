@@ -1037,9 +1037,13 @@ mod chunk_open {
         let accepted = pointer
             .accept(framed)
             .map_err(|error| corrupt(CorruptCause::Checksum(error)))?;
-        let plaintext = keys
-            .open(domain, pointer, accepted)
-            .map_err(|_| corrupt(CorruptCause::UnreadableUnderLiveKey))?;
+        let plaintext = match keys.open(domain, pointer, accepted) {
+            Ok(plaintext) => plaintext,
+            Err(ChunkOpenRefused::NoKey) if keys.state(domain) == SubjectKeyState::Erased => {
+                return Ok(ChunkOpen::Erased);
+            }
+            Err(_) => return Err(corrupt(CorruptCause::UnreadableUnderLiveKey)),
+        };
         DecodedChunk::from_plaintext(plaintext)
             .map(ChunkOpen::Codes)
             .map_err(|error| corrupt(CorruptCause::Layout(error)))
@@ -1312,6 +1316,60 @@ mod tests {
         assert_eq!(budget.used(), pin.resident_bytes());
         drop(pin);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_chunk_whose_key_is_destroyed_during_open_reads_as_erased() {
+        use std::cell::Cell;
+
+        struct ErasingKeys {
+            state: Cell<SubjectKeyState>,
+            refusal: ChunkOpenRefused,
+        }
+
+        impl ChunkKeys for ErasingKeys {
+            fn state(&self, _: KeyDomain) -> SubjectKeyState {
+                self.state.get()
+            }
+
+            fn open(
+                &self,
+                _: KeyDomain,
+                _: ChunkPointer,
+                _: SealedChunk<'_>,
+            ) -> Result<Vec<u8>, ChunkOpenRefused> {
+                self.state.set(SubjectKeyState::Erased);
+                Err(self.refusal)
+            }
+        }
+
+        let (pointer, framed) = chunks(&binding(), &[b"sealed"]).pop().unwrap();
+        let entry = l1(subject(), 0, 0);
+        let erasing_keys = |refusal| ErasingKeys {
+            state: Cell::new(SubjectKeyState::Live),
+            refusal,
+        };
+        assert!(matches!(
+            open_chunk(
+                &erasing_keys(ChunkOpenRefused::NoKey),
+                pointer,
+                &entry,
+                &framed
+            ),
+            Ok(ChunkOpen::Erased)
+        ));
+        assert!(matches!(
+            open_chunk(
+                &erasing_keys(ChunkOpenRefused::Unreadable),
+                pointer,
+                &entry,
+                &framed
+            ),
+            Err(IndexCorrupt {
+                cause: CorruptCause::UnreadableUnderLiveKey,
+                ..
+            })
+        ));
     }
 
     #[test]
