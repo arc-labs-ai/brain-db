@@ -411,7 +411,7 @@ pub struct ValidityInterval {
 /// Refusal of a stated validity window that is in force at no instant: its
 /// end does not pass its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("valid_to_unix_nanos must be greater than valid_from_unix_nanos")]
+#[error("validity interval is empty: valid_to must be greater than valid_from")]
 pub struct InvalidInterval;
 
 impl ValidityInterval {
