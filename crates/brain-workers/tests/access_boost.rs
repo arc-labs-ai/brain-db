@@ -346,6 +346,7 @@ async fn recall_fills_buffer_then_boost_worker_applies() {
 
     let first = recall(&mut client, space, "alpha").await;
     assert!(!first.memories.is_empty());
+    server.checkpoint().await;
     let before = snapshot(space);
     for hit in &first.memories {
         assert_eq!(
@@ -378,6 +379,7 @@ async fn recall_fills_buffer_then_boost_worker_applies() {
         .unwrap());
 
     let second = recall(&mut client, space, "alpha").await;
+    server.checkpoint().await;
     let after = snapshot(space);
     for hit in &first.memories {
         assert!(second
@@ -396,6 +398,7 @@ async fn recall_fills_buffer_then_boost_worker_applies() {
         .memories
         .iter()
         .any(|row| row.memory_id == untouched.memory_id));
+    server.checkpoint().await;
     let sibling_rows = snapshot(sibling);
     assert_eq!(
         recalled(&sibling_rows, sibling, untouched.memory_id),
