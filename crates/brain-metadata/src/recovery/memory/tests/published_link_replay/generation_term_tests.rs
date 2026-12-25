@@ -6,7 +6,9 @@ use crate::statement::{statement_create_resolved, statement_retract, CellEnding}
 use crate::tables::entity_class::{classes_of_entity, ClassTagWriter, CLASSES_BY_ENTITY_TABLE};
 use crate::tables::entity_type::{intern_open_class_type, OpenClassName, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
-    generation_term_frontier, lexical_key, LEXICAL_FORWARD_TABLE,
+    ensure_lexical_key, generation_term_frontier, generation_terms_cover, lexical_key,
+    stamp_analyzer, GenerationTermReader, GenerationTermRebuild, LEXICAL_FORWARD_TABLE,
+    LEXICAL_KEY_ID_TABLE, LEXICAL_KEY_TABLE,
 };
 use crate::tables::scope::DeclScope;
 use crate::tables::statement::{
@@ -24,6 +26,7 @@ use redb::{
     WriteTransaction,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 const BODY: &str = "shared shared native";
 const AT: u64 = 1_700_000_000_000_004_000;
@@ -338,7 +341,9 @@ proptest! {
             through += 1;
             (begin(&db, scope, Lsn(through)), Lsn(through))
         };
-        let finish = |write: StatementWriteTransaction, lsn| {
+        let finish = |write: StatementWriteTransaction, lsn: Lsn| {
+            write.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE).unwrap()
+                .insert((), lsn.next().raw()).unwrap();
             write.commit().unwrap();
             assert_recount(&db, scope, lsn);
         };
@@ -415,6 +420,8 @@ proptest! {
             let tags = read.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
             assert_eq!(classes_of_entity(&tags, scope, object, usize::MAX).unwrap(), [class]);
         }
+        rebuild_terms(&db, scope, &Analyzer, lsn);
+        assert_recount(&db, scope, lsn);
 
         let (write, lsn) = step();
         statement_retract(&write, old.id, TombstoneReason::Retract, AT + lsn.raw()).unwrap();
@@ -508,4 +515,220 @@ fn generation_term_recount_recovers_at_the_records_commit_boundary() {
         replay.commit().unwrap();
         assert_recount(&db, scope, lsn);
     }
+}
+
+fn rebuild_terms(db: &MetadataDb, scope: RowScope, analyzer: &dyn LexicalAnalyzer, through: Lsn) {
+    let read = db.read_txn().unwrap();
+    let keys = keys();
+    let key = match lexical_key(&read, Some(&keys), scope.namespace_id, scope.space()) {
+        Ok(key) => Some(key),
+        Err(crate::tables::lexical_postings::LexicalPostingsError::KeyAbsent) => None,
+        Err(error) => panic!("{error}"),
+    };
+    let mut rebuild = GenerationTermRebuild::begin(db, NonZeroUsize::MIN).unwrap();
+    let documents = crate::SourceDerivedTexts::recount_generation_terms(
+        &read,
+        scope,
+        &keys,
+        analyzer,
+        key.as_ref(),
+        &mut rebuild,
+    )
+    .unwrap();
+    drop(read);
+    rebuild
+        .publish(through, key.as_ref(), analyzer.fingerprint(), documents)
+        .unwrap();
+}
+
+#[test]
+fn fresh_generation_term_rebuild_matches_incremental_counts_and_replaces_the_lexical_basis() {
+    let (_root, db, scope, _) = provision();
+    let through = FIRST_COMMIT.next();
+    let write = begin(&db, scope, through);
+    let subject = register_entity(&write, scope, "source", memory(1));
+    let object = register_entity(&write, scope, "target", memory(2));
+    let relation = predicate_intern(
+        &write,
+        DeclScope::base("fixture"),
+        "shared_relation_relation",
+        Some(StatementKind::Fact),
+        1,
+        1,
+        "",
+        false,
+        AT,
+    )
+    .unwrap();
+    let fact = attribute(
+        subject,
+        object,
+        relation,
+        StatementKind::Fact,
+        TrustTier::Observed,
+        &[memory(1), memory(2)],
+    );
+    assert_eq!(
+        statement_create_resolved(&write, scope, SessionId::NONE, &fact, AT).unwrap(),
+        CellEnding::Admitted
+    );
+    write
+        .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+        .unwrap()
+        .insert((), through.next().raw())
+        .unwrap();
+    write.commit().unwrap();
+
+    assert_recount(&db, scope, through);
+    rebuild_terms(&db, scope, &Analyzer, through);
+    assert_recount(&db, scope, through);
+
+    struct Uppercase;
+    impl LexicalAnalyzer for Uppercase {
+        fn fingerprint(&self) -> AnalyzerFingerprint {
+            AnalyzerFingerprint::new([0x42; 32])
+        }
+        fn terms(&self, text: &str, out: &mut Vec<String>) {
+            out.extend(text.split_whitespace().map(str::to_uppercase));
+        }
+    }
+
+    let old = db.read_txn().unwrap();
+    let keys = keys();
+    let old_key = lexical_key(&old, Some(&keys), scope.namespace_id, scope.space()).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let keyed = MetadataDb::open(scratch.path().join("new-key.redb")).unwrap();
+    let mint = keyed.statement_write_txn().unwrap();
+    let new_key =
+        ensure_lexical_key(&mint, Some(&keys), scope.namespace_id, scope.space()).unwrap();
+    assert_ne!(old_key.id(), new_key.id());
+    let payload = mint
+        .open_table(LEXICAL_KEY_TABLE)
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .unwrap()
+        .value();
+    let write = db.statement_write_txn().unwrap();
+    write
+        .open_table(LEXICAL_KEY_TABLE)
+        .unwrap()
+        .insert(0, &payload)
+        .unwrap();
+    write
+        .open_table(LEXICAL_KEY_ID_TABLE)
+        .unwrap()
+        .insert(0, new_key.id())
+        .unwrap();
+    stamp_analyzer(&write, Uppercase.fingerprint()).unwrap();
+    write.commit().unwrap();
+
+    // A tail write can commit records while the term corpus still uses the old basis.
+    let replacement = through.next();
+    let tail = db
+        .statement_write_txn_with_generation_terms(scope, replacement, Arc::new(Uppercase), &keys)
+        .unwrap();
+    tail.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+        .unwrap()
+        .insert((), replacement.next().raw())
+        .unwrap();
+    tail.commit().unwrap();
+    let invalidated = db.read_txn().unwrap();
+    assert_eq!(generation_term_frontier(&invalidated).unwrap(), Lsn::ZERO);
+    assert!(
+        !crate::tables::lexical_postings::generation_terms_can_advance(
+            &invalidated,
+            &old_key,
+            Analyzer.fingerprint(),
+        )
+        .unwrap()
+    );
+    drop(invalidated);
+
+    rebuild_terms(&db, scope, &Uppercase, replacement);
+    let read = db.read_txn().unwrap();
+    let expected = [memory(1), memory(2)].into_iter().flat_map(|memory| {
+        ["SHARED", "NATIVE", "RELATION"]
+            .into_iter()
+            .map(move |term| (memory, term))
+    });
+    let reader = GenerationTermReader::after_recount(
+        &read,
+        scope,
+        &keys,
+        Uppercase.fingerprint(),
+        replacement,
+        expected,
+    )
+    .unwrap();
+    assert_eq!(reader.through(), replacement);
+    assert_eq!(reader.document_frequency("SHARED").unwrap(), 2);
+    assert!(reader.memory_holds(memory(1), "RELATION").unwrap());
+    assert_eq!(reader.document_frequency("relation").unwrap(), 0);
+
+    assert!(GenerationTermReader::after_recount(
+        &read,
+        scope,
+        &keys,
+        Uppercase.fingerprint(),
+        replacement,
+        [memory(1), memory(2)]
+            .into_iter()
+            .flat_map(|memory| ["SHARED", "NATIVE", "RELATION"]
+                .into_iter()
+                .map(move |term| (memory, term)))
+            .chain([(memory(1), "QUESTIONONLY")]),
+    )
+    .is_err());
+
+    let old_reader = GenerationTermReader::after_recount(
+        &old,
+        scope,
+        &keys,
+        Analyzer.fingerprint(),
+        through,
+        [memory(1), memory(2)].into_iter().flat_map(|memory| {
+            ["shared", "native", "relation"]
+                .into_iter()
+                .map(move |term| (memory, term))
+        }),
+    )
+    .unwrap();
+    assert_eq!(old_reader.document_frequency("relation").unwrap(), 2);
+}
+
+#[test]
+fn a_fresh_empty_generation_certifies_generation_terms_at_zero() {
+    let (_root, db, pin, _) = open_records(0);
+    let scope = RowScope::new(NAMESPACE, pin.identity().space());
+    let write = db.statement_write_txn().unwrap();
+    stamp_analyzer(&write, Analyzer.fingerprint()).unwrap();
+    write.commit().unwrap();
+    let keys = keys();
+    let absent = db.read_txn().unwrap();
+    assert!(GenerationTermReader::after_recount(
+        &absent,
+        scope,
+        &keys,
+        Analyzer.fingerprint(),
+        Lsn::ZERO,
+        [],
+    )
+    .is_err());
+
+    rebuild_terms(&db, scope, &Analyzer, Lsn::ZERO);
+    let certified = db.read_txn().unwrap();
+    assert!(generation_terms_cover(&certified, Analyzer.fingerprint(), Lsn::ZERO).unwrap());
+    let reader = GenerationTermReader::after_recount(
+        &certified,
+        scope,
+        &keys,
+        Analyzer.fingerprint(),
+        Lsn::ZERO,
+        [],
+    )
+    .unwrap();
+    assert_eq!(reader.through(), Lsn::ZERO);
+    assert_eq!(reader.document_frequency("unfiled").unwrap(), 0);
+    assert!(reader.memories("unfiled").unwrap().next().is_none());
 }
