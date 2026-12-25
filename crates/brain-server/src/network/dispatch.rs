@@ -1315,8 +1315,18 @@ pub struct LiveRevocation {
 
 struct LiveRevocationInner {
     key_hash: [u8; 32],
-    auth_store: Arc<AuthStore>,
+    key_activity: Arc<dyn KeyActivity>,
     status: parking_lot::Mutex<RevocationStatus>,
+}
+
+trait KeyActivity: Send + Sync {
+    fn is_key_active(&self, key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError>;
+}
+
+impl KeyActivity for AuthStore {
+    fn is_key_active(&self, key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError> {
+        AuthStore::is_key_active(self, key_hash)
+    }
 }
 
 type RevocationVerdict = Result<(), LiveRevocationError>;
@@ -1346,11 +1356,11 @@ impl LiveRevocationError {
 }
 
 impl LiveRevocation {
-    fn new(key_hash: [u8; 32], auth_store: Arc<AuthStore>) -> Self {
+    fn new(key_hash: [u8; 32], key_activity: Arc<dyn KeyActivity>) -> Self {
         Self {
             inner: Arc::new(LiveRevocationInner {
                 key_hash,
-                auth_store,
+                key_activity,
                 status: parking_lot::Mutex::new(RevocationStatus::Active(Instant::now())),
             }),
         }
@@ -1408,7 +1418,7 @@ impl LiveRevocationInner {
         let worker = Arc::clone(&self);
         let span = tracing::Span::current();
         let result = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| worker.auth_store.is_key_active(&worker.key_hash))
+            span.in_scope(|| worker.key_activity.is_key_active(&worker.key_hash))
         })
         .await;
         let decision = match result {
@@ -1837,6 +1847,19 @@ pub enum Tick {
 mod tests {
     use super::*;
     use brain_protocol::connection::handshake::{AuthCredentials, AuthMethod, HelloCapabilities};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingKeyActivity {
+        reads: AtomicUsize,
+    }
+
+    impl KeyActivity for CountingKeyActivity {
+        fn is_key_active(&self, _key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+    }
 
     #[test]
     fn oversized_response_body_becomes_an_error_frame() {
@@ -2460,7 +2483,7 @@ mod tests {
     /// connection whose store stops answering can no longer prove its key
     /// is active, so it is denied and closed.
     #[tokio::test]
-    async fn live_recheck_reports_backend_unavailable_when_key_store_is_unreadable() {
+    async fn a_key_store_error_on_a_due_recheck_denies() {
         let topo = test_topology();
         let minted = topo
             .auth_store
@@ -2490,6 +2513,22 @@ mod tests {
             ),
             _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_recheck_inside_its_window_does_not_read_the_store() {
+        let key_activity = Arc::new(CountingKeyActivity::default());
+        let gate = LiveRevocation::new([7; 32], key_activity.clone());
+        gate.set_last_check(
+            Instant::now()
+                .checked_sub(REVOCATION_RECHECK_WINDOW)
+                .expect("elapsed recheck window"),
+        );
+
+        gate.enforce_live_revocation().await.expect("due recheck");
+        assert_eq!(key_activity.reads.load(Ordering::Relaxed), 1);
+        gate.enforce_live_revocation().await.expect("fresh recheck");
+        assert_eq!(key_activity.reads.load(Ordering::Relaxed), 1);
     }
 
     /// A TXN_COMMIT or TXN_ABORT whose act_as names a namespace on another shard, on a connection with no route for its txn, dispatches to that namespace's shard.
