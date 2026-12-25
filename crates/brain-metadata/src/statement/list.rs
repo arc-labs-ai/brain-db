@@ -4,6 +4,7 @@
 //! with the claims that contest it; dispatches to the narrowest index for
 //! each query shape.
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::Statement;
 use brain_core::{EntityId, MemoryId, PredicateId, SessionId, StatementId, StatementKind};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
@@ -694,9 +695,10 @@ pub struct StatementPageExtra {
     /// `include_tombstoned = false` default).
     pub include_tombstoned: bool,
     /// Optional object-time window `(lo, hi)` inclusive. Events match on
-    /// `event_at`; other kinds on their `[valid_from, valid_to]` span
-    /// (an unset `valid_from` defaults to `extracted_at`, an unset
-    /// `valid_to` is open-ended).
+    /// `event_at`; other kinds when they are in force at some instant of it,
+    /// over their half-open `[valid_from, valid_to)` window (an unset
+    /// `valid_from` defaults to `extracted_at`, an unset `valid_to` is
+    /// open-ended, and a window whose end is its start matches no range).
     pub time_range: Option<(u64, u64)>,
 }
 
@@ -707,8 +709,8 @@ fn statement_time_admits(m: &StatementMetadata, lo: u64, hi: u64) -> bool {
             .unwrap_or(false)
     } else {
         let from = m.valid_from_unix_nanos.unwrap_or(m.extracted_at_unix_nanos);
-        let to = m.valid_to_unix_nanos.unwrap_or(u64::MAX);
-        from <= hi && to >= lo
+        ValidityInterval::stored(Some(from), m.valid_to_unix_nanos)
+            .holds_during(Some(lo), hi.checked_add(1))
     }
 }
 

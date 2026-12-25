@@ -302,10 +302,7 @@ impl MemberCurrency {
             Currency::Current => {
                 if statement.in_force(now_unix_nanos) {
                     Some(Self::Current)
-                } else if statement
-                    .valid_to_unix_nanos
-                    .is_some_and(|end| now_unix_nanos >= end)
-                {
+                } else if statement.validity().has_ended_by(now_unix_nanos) {
                     Some(Self::Ended)
                 } else {
                     None

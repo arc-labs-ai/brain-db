@@ -394,7 +394,14 @@ impl RelationQualification {
     }
 }
 
-/// Optional bounds of a relation's validity window.
+/// Optional bounds of a fact's validity window, half-open `[from, to)`.
+///
+/// A fact is in force at `t` exactly when `from <= t < to`, an open bound
+/// reaching without limit. A window whose end equals its start is in force at
+/// no instant: it is how a claim displaced before it began is recorded. Every
+/// as-of and time-range read decides through [`Self::holds_at`] and
+/// [`Self::holds_during`], so two readers never disagree about which claim
+/// holds a single-valued slot at an instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidityInterval {
     from: Option<u64>,
@@ -422,15 +429,65 @@ impl ValidityInterval {
         Self { from, to: None }
     }
 
+    /// The window a stored row records. An end before its start is in force
+    /// at no instant, so it reads as the empty window at its start.
+    #[must_use]
+    pub fn stored(from: Option<u64>, to: Option<u64>) -> Self {
+        let to = match (from, to) {
+            (Some(from), Some(to)) => Some(to.max(from)),
+            (_, to) => to,
+        };
+        Self { from, to }
+    }
+
+    /// Whether the window is in force at no instant: its end does not pass
+    /// its start, an open start being the first representable instant.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.to.is_some_and(|to| to <= self.from.unwrap_or(0))
+    }
+
+    /// Whether the fact is in force at `at`: `from <= at < to`.
+    #[must_use]
+    pub fn holds_at(self, at: u64) -> bool {
+        self.from.is_none_or(|from| from <= at) && self.to.is_none_or(|to| at < to)
+    }
+
+    /// Whether the fact is in force at some instant of the half-open query
+    /// window `[from, to)`, each query bound open when `None`. An empty query
+    /// window holds no instant, so no fact is in force during it.
+    #[must_use]
+    pub fn holds_during(self, from: Option<u64>, to: Option<u64>) -> bool {
+        let start = self.from.unwrap_or(0);
+        let query_start = from.unwrap_or(0);
+        !self.is_empty()
+            && to.is_none_or(|to| start < to && query_start < to)
+            && self.to.is_none_or(|end| from.is_none_or(|from| from < end))
+    }
+
+    /// Whether the fact is in force at no instant from `at` on: its window
+    /// is empty or ended at or before `at`.
+    #[must_use]
+    pub fn has_ended_by(self, at: u64) -> bool {
+        self.is_empty() || self.to.is_some_and(|to| to <= at)
+    }
+
+    /// Whether the fact comes into force only after `at`: its window is not
+    /// empty and starts later.
+    #[must_use]
+    pub fn starts_after(self, at: u64) -> bool {
+        !self.is_empty() && self.from.is_some_and(|from| from > at)
+    }
+
     /// This window as it stands once a successor whose window starts at
     /// `successor_start` displaces it.
     ///
     /// A window that already ends keeps its end. An open window ends at the
     /// later of `successor_start` and its own start, so a closed window never
     /// ends before it starts: a window displaced by a successor that began
-    /// earlier ends at its own start, the single instant `from` (see
-    /// [`ValidityFilter`]). A successor with no stated start starts when it
-    /// was recorded; callers pass `valid_from` or else `extracted_at`.
+    /// earlier ends at its own start and is in force at no instant. A
+    /// successor with no stated start starts when it was recorded; callers
+    /// pass `valid_from` or else `extracted_at`.
     #[must_use]
     pub fn closed_by(self, successor_start: u64) -> Self {
         let to = self.to.unwrap_or_else(|| {
@@ -458,9 +515,10 @@ impl ValidityInterval {
 
 /// Which validity windows a graph read admits.
 ///
-/// A window is half-open `[from, to)`; a window whose bounds are equal is the
-/// single instant `from`. An open bound reaches without limit, so a fact with
-/// no recorded validity holds at every time and every filter admits it.
+/// A window is half-open `[from, to)` ([`ValidityInterval`]); a window whose
+/// bounds are equal holds at no instant, so only `Any` admits it. An open
+/// bound reaches without limit, so a fact with no recorded validity holds at
+/// every time and every filter admits it.
 ///
 /// - Chat "Mia lived in Lima until 2019" (`to=2019`) → `AsOf(2020)` refuses it,
 ///   `AsOf(2018)` admits it.
@@ -503,23 +561,11 @@ impl ValidityFilter {
     /// Whether a fact valid over `[valid_from, valid_to)` passes the filter.
     #[must_use]
     pub fn admits(self, valid_from: Option<u64>, valid_to: Option<u64>) -> bool {
-        let start = valid_from.unwrap_or(0);
-        // An instant window `[t, t]` covers `t`; widen its end by one tick so
-        // the half-open comparisons below treat it as `[t, t + 1)`.
-        let end = valid_to.map(|to| {
-            if Some(to) == valid_from {
-                to.saturating_add(1)
-            } else {
-                to
-            }
-        });
+        let window = ValidityInterval::stored(valid_from, valid_to);
         match self {
             Self::Any => true,
-            Self::AsOf(at) => start <= at && end.is_none_or(|end| at < end),
-            Self::Window { from, to } => {
-                to.is_none_or(|to| start < to)
-                    && end.is_none_or(|end| from.is_none_or(|from| from < end))
-            }
+            Self::AsOf(at) => window.holds_at(at),
+            Self::Window { from, to } => window.holds_during(from, to),
         }
     }
 }
@@ -661,20 +707,10 @@ impl Relation {
     /// `[valid_from, valid_to)`. Mirrors `Statement::is_current`.
     #[must_use]
     pub fn is_current(&self, now_unix_nanos: u64) -> bool {
-        if self.tombstoned || self.superseded_by.is_some() {
-            return false;
-        }
-        if let Some(start) = self.valid_from_unix_nanos {
-            if now_unix_nanos < start {
-                return false;
-            }
-        }
-        if let Some(end) = self.valid_to_unix_nanos {
-            if now_unix_nanos >= end {
-                return false;
-            }
-        }
-        true
+        !self.tombstoned
+            && self.superseded_by.is_none()
+            && ValidityInterval::stored(self.valid_from_unix_nanos, self.valid_to_unix_nanos)
+                .holds_at(now_unix_nanos)
     }
 
     /// `true` iff this relation is the chain root (never superseded).
@@ -804,8 +840,11 @@ mod tests {
     fn closing_a_later_starting_window_ends_it_at_its_own_start() {
         let closed = ValidityInterval::open_from(Some(110)).closed_by(90);
         assert_eq!((closed.from(), closed.to()), (Some(110), Some(110)));
-        assert!(ValidityFilter::AsOf(110).admits(closed.from(), closed.to()));
-        assert!(!ValidityFilter::AsOf(111).admits(closed.from(), closed.to()));
+        assert!(closed.is_empty());
+        for at in [109, 110, 111] {
+            assert!(!ValidityFilter::AsOf(at).admits(closed.from(), closed.to()));
+        }
+        assert!(ValidityFilter::Any.admits(closed.from(), closed.to()));
     }
 
     #[test]

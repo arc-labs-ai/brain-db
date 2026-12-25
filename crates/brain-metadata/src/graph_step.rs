@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::{hash_map::Entry, HashMap};
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::statement::StatementObject;
 use brain_core::{EntityId, MemoryId, PredicateId, StatementId};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
@@ -543,9 +544,8 @@ impl<'t> StepRead<'t> {
     }
 
     fn in_force(&self, claim: &StatementMetadata) -> bool {
-        let at = self.at.unix_nanos();
-        claim.valid_from_unix_nanos.is_none_or(|from| from <= at)
-            && claim.valid_to_unix_nanos.is_none_or(|to| at < to)
+        ValidityInterval::stored(claim.valid_from_unix_nanos, claim.valid_to_unix_nanos)
+            .holds_at(self.at.unix_nanos())
     }
 
     /// Whether `source` is an active memory of this exact space the reader

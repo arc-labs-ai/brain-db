@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{
     EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, PredicateId, Relation, RelationId,
     RelationTypeId, StatementId, StatementObject,
@@ -441,8 +442,8 @@ impl ReverseLane<'_, '_, '_> {
             if row.is_tombstoned()
                 || row.flags & relation_flags::ARCHIVED != 0
                 || row.extracted_at_unix_nanos > at
-                || row.valid_from_unix_nanos.is_some_and(|from| from > at)
-                || row.valid_to_unix_nanos.is_some_and(|until| until <= at)
+                || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
+                    .holds_at(at)
                 || !row.is_current()
             {
                 self.refuse(RecallTraceRefusal::NotLive);

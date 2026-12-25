@@ -6,6 +6,7 @@
 //! The cell read for a write is narrowed to the incoming claim's kind.
 
 use crate::StatementWriteTransaction;
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{
     Cardinality, Claim, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome,
     Predicate, PredicateFacts, Refinement, Rung, Side, Statement, StatementId, StatementKind,
@@ -841,24 +842,23 @@ pub fn store_confidence(
 /// Half-open validity interval `[from, to)` for a claim. An unset
 /// `valid_from` defaults to `extracted_at` (the claim became true no later
 /// than when it was ingested); an unset `valid_to` is open-ended.
-fn fact_validity_interval(s: &Statement) -> (u64, u64) {
+fn fact_validity_interval(s: &Statement) -> ValidityInterval {
     let from = s.valid_from_unix_nanos.unwrap_or(s.extracted_at_unix_nanos);
-    let to = s.valid_to_unix_nanos.unwrap_or(u64::MAX);
-    (from, to)
+    ValidityInterval::stored(Some(from), s.valid_to_unix_nanos)
 }
 
 /// Whether two claims' validity intervals overlap. Uses half-open
 /// `[from, to)` semantics, so sequential claims (`old.valid_to ==
 /// new.valid_from`, or `old.valid_to < new.valid_from`) do not overlap, while
-/// a still-open `valid_to = None` claim overlaps any later one.
+/// a still-open `valid_to = None` claim overlaps any later one. A claim whose
+/// window is empty is in force at no instant and overlaps nothing.
 ///
 /// This decides which pairs the ladder is asked about, never the outcome of a
 /// pair: two claims over disjoint intervals are not two values of one cell at
 /// one time.
 pub fn fact_intervals_overlap(a: &Statement, b: &Statement) -> bool {
-    let (a_from, a_to) = fact_validity_interval(a);
-    let (b_from, b_to) = fact_validity_interval(b);
-    a_from < b_to && b_from < a_to
+    let b = fact_validity_interval(b);
+    !b.is_empty() && fact_validity_interval(a).holds_during(b.from(), b.to())
 }
 
 /// The claims a write actually meets: every current claim in `(subject,

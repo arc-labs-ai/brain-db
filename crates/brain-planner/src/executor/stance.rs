@@ -618,7 +618,8 @@ impl<'a> StanceRows<'a> {
 /// The substrate no longer believes `stmt` as current truth: it was
 /// superseded, or its validity window has closed.
 fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
-    stmt.superseded_by.is_some() || stmt.valid_to_unix_nanos.is_some_and(|t| t > 0 && t <= now)
+    stmt.superseded_by.is_some()
+        || (stmt.valid_to_unix_nanos.is_some_and(|t| t > 0) && stmt.validity().has_ended_by(now))
 }
 
 /// Memories evidencing a live Fact that disagrees with `stmt` on the same

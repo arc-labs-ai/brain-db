@@ -103,10 +103,11 @@ mod tests {
     #[test]
     fn an_as_of_filter_keeps_only_windows_holding_at_that_instant() {
         let as_of = RelationFilter::new::<&str>(ValidityFilter::AsOf(150), &[]);
-        // Employment ended, lease running, sensor reading at an instant, undated fact.
+        // Employment ended, lease running, a claim displaced before it began
+        // (its end is its start, so it holds at no instant), undated fact.
         assert!(!as_of.admits(&relation(None, Some(10), Some(100))));
         assert!(as_of.admits(&relation(None, Some(100), Some(200))));
-        assert!(as_of.admits(&relation(None, Some(150), Some(150))));
+        assert!(!as_of.admits(&relation(None, Some(150), Some(150))));
         assert!(!as_of.admits(&relation(None, Some(160), None)));
         assert!(as_of.admits(&relation(None, None, None)));
     }
@@ -119,7 +120,7 @@ mod tests {
         assert!(window.admits(&relation(None, None, Some(101))));
         assert!(!window.admits(&relation(None, Some(200), None)));
         assert!(!window.admits(&relation(None, Some(10), Some(100))));
-        assert!(window.admits(&relation(None, Some(199), Some(199))));
+        assert!(!window.admits(&relation(None, Some(199), Some(199))));
     }
 
     #[test]

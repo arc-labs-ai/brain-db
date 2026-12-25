@@ -15,6 +15,7 @@ use brain_protocol::ops::memory::OccurrenceQuote;
 use super::walk::WalkReport;
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::PropertyValues;
 use brain_core::{
     nodes::{
@@ -1776,8 +1777,8 @@ fn check_relationship_source(
     if row.is_tombstoned()
         || row.flags & relation_flags::ARCHIVED != 0
         || row.extracted_at_unix_nanos > at
-        || row.valid_from_unix_nanos.is_some_and(|from| from > at)
-        || row.valid_to_unix_nanos.is_some_and(|until| until <= at)
+        || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
+            .holds_at(at)
         || (!row.is_current() && row.valid_to_unix_nanos.is_none())
     {
         return Ok(Err(VoteRefusal::NotLive));

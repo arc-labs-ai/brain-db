@@ -20,6 +20,7 @@
 //! open-ended, so a kind above the predicate would make a declared cell
 //! unaddressable.
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{EntityId, PredicateId, Statement};
 use brain_index::RankedItemId;
 use brain_metadata::RowScope;
@@ -166,9 +167,10 @@ pub fn cell_page(
 /// Whether a claim falls inside an inclusive object-time window.
 ///
 /// An `Event` matches on its event time and has none to match when that is
-/// unset; every other kind matches on its `[valid_from, valid_to]` span, where
-/// an unset `valid_from` defaults to the extraction instant and an unset
-/// `valid_to` is open-ended. This is the WORLD-time filter the caller asked
+/// unset; every other kind matches when it is in force at some instant of the
+/// window, over its half-open `[valid_from, valid_to)` span, where an unset
+/// `valid_from` defaults to the extraction instant, an unset `valid_to` is
+/// open-ended, and a span whose end is its start matches no window. This is the WORLD-time filter the caller asked
 /// for and is not the currency window: a claim can be in the asked-for window
 /// and still not be in force at the read instant.
 #[must_use]
@@ -177,8 +179,8 @@ pub fn time_admits(s: &Statement, lo: u64, hi: u64) -> bool {
         return s.event_at_unix_nanos.is_some_and(|t| t >= lo && t <= hi);
     }
     let from = s.valid_from_unix_nanos.unwrap_or(s.extracted_at_unix_nanos);
-    let to = s.valid_to_unix_nanos.unwrap_or(u64::MAX);
-    from <= hi && to >= lo
+    ValidityInterval::stored(Some(from), s.valid_to_unix_nanos)
+        .holds_during(Some(lo), hi.checked_add(1))
 }
 
 /// Resolve a read that declared no cell.

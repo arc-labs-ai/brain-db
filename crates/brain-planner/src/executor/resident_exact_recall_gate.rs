@@ -1,3 +1,4 @@
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::{statement::EvidenceSpan, EventId};
 use brain_core::{RelationId, StatementObject};
 use brain_metadata::relation::types::relation_type_of_predicate;
@@ -392,8 +393,8 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         if row.is_tombstoned()
             || row.flags & relation_flags::ARCHIVED != 0
             || row.extracted_at_unix_nanos > at
-            || row.valid_from_unix_nanos.is_some_and(|from| from > at)
-            || row.valid_to_unix_nanos.is_some_and(|until| until <= at)
+            || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
+                .holds_at(at)
             || (!row.is_current() && row.valid_to_unix_nanos.is_none())
         {
             return Ok(Err(VoteRefusal::NotLive));

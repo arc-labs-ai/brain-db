@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::AssertionId;
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
@@ -1559,19 +1560,16 @@ impl RecallWeigher {
         // before that end: current and open.
         let stood = self.view.ended_later(&row);
         let held = stood || (row.tombstoned == 0 && row.currency == currency_byte::CURRENT);
+        let validity = ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos);
         let closed = !stood
             && self.read_at_unix_nanos != 0
-            && row
-                .valid_to_unix_nanos
-                .is_some_and(|to| to <= self.read_at_unix_nanos);
+            && validity.has_ended_by(self.read_at_unix_nanos);
         let standing = if row.polarity == brain_metadata::statement::resolve::polarity_byte::DENIED
         {
             succession::Standing::Denied
         } else if held
             && self.read_at_unix_nanos != 0
-            && row
-                .valid_from_unix_nanos
-                .is_some_and(|from| from > self.read_at_unix_nanos)
+            && validity.starts_after(self.read_at_unix_nanos)
         {
             succession::Standing::Planned
         } else if held && !closed {

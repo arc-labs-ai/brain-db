@@ -637,17 +637,16 @@ impl Statement {
     /// what a read already decided.
     #[must_use]
     pub fn in_force(&self, now_unix_nanos: u64) -> bool {
-        if let Some(start) = self.valid_from_unix_nanos {
-            if now_unix_nanos < start {
-                return false;
-            }
-        }
-        if let Some(end) = self.valid_to_unix_nanos {
-            if now_unix_nanos >= end {
-                return false;
-            }
-        }
-        true
+        self.validity().holds_at(now_unix_nanos)
+    }
+
+    /// The statement's half-open validity window `[valid_from, valid_to)`.
+    #[must_use]
+    pub fn validity(&self) -> crate::nodes::relation::ValidityInterval {
+        crate::nodes::relation::ValidityInterval::stored(
+            self.valid_from_unix_nanos,
+            self.valid_to_unix_nanos,
+        )
     }
 
     /// `true` iff a read may report a value from this statement: the stored

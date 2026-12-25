@@ -96,9 +96,8 @@ pub fn relation_settle_merged_slots(
         let start = row
             .valid_from_unix_nanos
             .unwrap_or(row.extracted_at_unix_nanos);
-        let in_force = row
-            .valid_from_unix_nanos
-            .is_none_or(|at| at <= at_unix_nanos);
+        let in_force = ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
+            .holds_at(at_unix_nanos);
         ranked.push(((in_force, start, row.extracted_at_unix_nanos, bytes), row));
     }
     ranked.sort_unstable_by_key(|(rank, _)| Reverse(*rank));
