@@ -1,3 +1,4 @@
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{Currency, EntityId, PredicateId, StatementId, StatementKind};
 use redb::ReadableTable;
 
@@ -18,9 +19,11 @@ pub enum Restoration {
     Current,
     Contested,
     PreviouslySuperseded,
+    /// Superseded by a current claim starting at `successor_start`; an open
+    /// end closes as a supersede closes it, never before the claim's own start.
     Superseded {
         successor: StatementId,
-        valid_to: u64,
+        successor_start: u64,
     },
 }
 
@@ -28,7 +31,7 @@ impl Restoration {
     fn superseded_by(id: [u8; 16], successor: &StatementMetadata) -> Self {
         Self::Superseded {
             successor: StatementId::from(id),
-            valid_to: successor
+            successor_start: successor
                 .valid_from_unix_nanos
                 .unwrap_or(successor.extracted_at_unix_nanos),
         }
@@ -41,11 +44,14 @@ impl Restoration {
             Self::PreviouslySuperseded => Currency::Superseded,
             Self::Superseded {
                 successor,
-                valid_to,
+                successor_start,
             } => {
                 row.superseded_by_bytes = Some(successor.to_bytes());
                 if row.valid_to_unix_nanos.is_none() && row.kind != StatementKind::Event.as_u8() {
-                    row.valid_to_unix_nanos = Some(valid_to);
+                    row.valid_to_unix_nanos =
+                        ValidityInterval::open_from(row.valid_from_unix_nanos)
+                            .closed_by(successor_start)
+                            .to();
                 }
                 Currency::Superseded
             }
