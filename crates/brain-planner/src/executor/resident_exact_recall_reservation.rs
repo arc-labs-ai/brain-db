@@ -70,6 +70,11 @@ impl PageReservation {
         &self.walk
     }
 
+    /// Every memory this reservation may place: the walk's, then the heads.
+    pub fn memories(&self) -> impl Iterator<Item = MemoryId> + '_ {
+        self.walk.iter().chain(&self.heads).copied()
+    }
+
     /// Adds each walk memory `ranks` does not hold below every candidate in
     /// it, in place order, with no lane vote. Returns how many were added.
     pub fn admit_walk(&self, ranks: &mut Vec<FusedItem>) -> usize {

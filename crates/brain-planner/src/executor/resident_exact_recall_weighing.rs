@@ -1,5 +1,7 @@
-//! Bounded weighing of one recall's fused candidates. Diversity requires
-//! fully weighed candidates because it can promote any novel hit onto the page.
+//! Bounded weighing of one recall's fused candidates. Weighing orders exactly
+//! the candidates a recall can read past its page: diversity reads the
+//! weighted order as deep as its pool, so weighing reaches that depth and
+//! leaves every candidate whose fused score cannot climb into it unread.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -119,7 +121,6 @@ pub struct BoundedWeighing {
     page: TopScores,
     summaries: ConsolidatedHits,
     weights: HashMap<MemoryId, RecallWeight>,
-    exhaustive: bool,
 }
 
 impl BoundedWeighing {
@@ -134,14 +135,41 @@ impl BoundedWeighing {
             page: TopScores::new(limit),
             summaries: ConsolidatedHits::default(),
             weights: HashMap::new(),
-            exhaustive: false,
         }
     }
 
-    /// Require weighted scores for the entire candidate pool.
-    pub fn require_complete(mut self, complete: bool) -> Self {
-        self.exhaustive = complete;
+    /// Orders the first `depth` candidates exactly as weighing every candidate
+    /// would, never fewer than the page: a candidate is read only while its
+    /// fused score, raised by the largest weight, could still reach the
+    /// `depth`-th weighted score.
+    #[must_use]
+    pub fn ordered_through(mut self, depth: usize) -> Self {
+        self.page = TopScores::new(depth.max(self.limit));
         self
+    }
+
+    /// Weighs each of `memories` the candidates hold, whatever its score:
+    /// memories a later stage places on the page by rule rather than by score.
+    pub fn weigh_held(
+        &mut self,
+        reads: &mut impl CandidateReads,
+        memories: impl IntoIterator<Item = MemoryId>,
+    ) -> RecallResult<()> {
+        let positions = self.positions();
+        for memory in memories {
+            if let Some(&at) = positions.get(&memory) {
+                self.weigh_now(reads, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn positions(&self) -> HashMap<MemoryId, usize> {
+        self.ids
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (*id, at))
+            .collect()
     }
 
     /// Weighs candidates in fused order as far as the page requires.
@@ -166,10 +194,11 @@ impl BoundedWeighing {
     /// successor ahead of the predecessors it succeeds, the history of each
     /// current claim the recall matched just behind its holder, each summary
     /// behind its sources and summaries that trail all their sources
-    /// withheld; then every hit not weighed, in fused order. A candidate in a
-    /// matched claim's history, or a source of a weighed summary, is weighed
-    /// whatever its score. Returns them
-    /// with each weighed hit's weight and every candidate weighing removed.
+    /// withheld; then every hit not weighed, in fused order. A candidate a
+    /// succession reorders (a successor, its predecessor, a matched claim's
+    /// holder or a memory in its history), or a source of a weighed summary,
+    /// is weighed whatever its score. Returns them with each weighed hit's
+    /// weight and every candidate weighing removed.
     pub fn finish(
         mut self,
         reads: &mut impl CandidateReads,
@@ -179,14 +208,21 @@ impl BoundedWeighing {
         WeighingDrops,
     )> {
         let successions = reads.successions(&self.candidates(), self.limit)?;
-        let positions: HashMap<MemoryId, usize> = self
-            .ids
+        let positions = self.positions();
+        // Every memory a succession reorders is weighed, so a reorder moves
+        // weighted scores only.
+        let reordered: Vec<MemoryId> = successions
+            .displaced()
             .iter()
-            .enumerate()
-            .map(|(at, id)| (*id, at))
+            .flat_map(|&(successor, predecessor)| [successor, predecessor])
+            .chain(
+                successions
+                    .history()
+                    .iter()
+                    .flat_map(|&(holder, earlier)| [holder, earlier]),
+            )
             .collect();
-        let earlier: Vec<MemoryId> = successions.earlier().collect();
-        for memory in earlier {
+        for memory in reordered {
             if let Some(&at) = positions.get(&memory) {
                 self.weigh_now(reads, at)?;
             }
@@ -290,11 +326,9 @@ impl BoundedWeighing {
         Ok(())
     }
 
-    /// The score a candidate must reach to enter a full page.
+    /// The score a candidate must reach to enter the ordered depth once it
+    /// is full.
     fn bar(&self) -> Option<f64> {
-        if self.exhaustive {
-            return None;
-        }
         self.page.bar()
     }
 

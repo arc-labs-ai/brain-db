@@ -153,15 +153,6 @@ impl Successions {
     pub fn history(&self) -> &[(MemoryId, MemoryId)] {
         &self.history
     }
-
-    /// The memories of [`Self::history`] behind their holders, each once.
-    pub fn earlier(&self) -> impl Iterator<Item = MemoryId> + '_ {
-        let mut seen = HashSet::new();
-        self.history
-            .iter()
-            .map(|&(_, earlier)| earlier)
-            .filter(move |earlier| seen.insert(*earlier))
-    }
 }
 
 /// Places every earlier memory in `history`, in weighted `items`, just behind

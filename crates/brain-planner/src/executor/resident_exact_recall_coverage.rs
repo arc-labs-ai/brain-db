@@ -775,6 +775,10 @@ impl CoverageSelection {
     }
 }
 
+/// The deepest weighted rank coverage selection reads: one recall's most
+/// results, however many candidates it passes over to fill its page.
+pub const COVERAGE_POOL: usize = MAX_RECALL_RESULTS as usize;
+
 pub fn select_coverage<K, F>(
     pool: CoveragePool<'_, '_, '_, K, F>,
     response_limit: usize,
@@ -794,7 +798,7 @@ where
         .min(hydration_budget.rows())
         .min(hydration_budget.candidates())
         .min(u64::from(MAX_RECALL_RESULTS)) as usize;
-    let pool_limit = ranks.len().min(MAX_RECALL_RESULTS as usize);
+    let pool_limit = ranks.len().min(COVERAGE_POOL);
     let mut candidates = Vec::with_capacity(pool_limit);
     let mut state = SelectionState::new(limit, hydration_budget.bytes());
     if let Some(trace) = trace.as_deref_mut() {

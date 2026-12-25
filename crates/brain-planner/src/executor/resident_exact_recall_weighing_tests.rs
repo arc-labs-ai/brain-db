@@ -5,10 +5,11 @@ use brain_index::RankedItemId;
 use brain_metadata::space_usage::SpaceMemoryUsage;
 
 use super::super::consolidated::ConsolidatedHits;
+use super::super::succession;
 use super::super::{order_weighted, RecallResult, RecallWeight};
 use super::{BoundedWeighing, CandidateReads};
 use crate::recall_limits::GRAPH_SEEDS;
-use crate::retrieval::fusion::FusedItem;
+use crate::retrieval::fusion::{FusedItem, DEFAULT_K};
 
 /// One memory as the fake snapshot holds it.
 #[derive(Clone)]
@@ -28,6 +29,8 @@ struct Snapshot {
     derived: Vec<(MemoryId, MemoryId)>,
     weighs: Vec<MemoryId>,
     evidence: Vec<MemoryId>,
+    /// `(successor, predecessor)` pairs the snapshot's claims hold.
+    displaced: Vec<(MemoryId, MemoryId)>,
 }
 
 impl Snapshot {
@@ -81,6 +84,17 @@ impl CandidateReads for Snapshot {
 
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
         Ok(self.sources_of(summary))
+    }
+
+    fn successions(
+        &mut self,
+        _ranked: &[MemoryId],
+        _page: usize,
+    ) -> RecallResult<succession::Successions> {
+        Ok(succession::Successions::new(
+            self.displaced.clone(),
+            Vec::new(),
+        ))
     }
 
     fn check(&mut self) -> RecallResult<()> {
@@ -153,6 +167,18 @@ fn unbounded(
     graph: Option<&[(MemoryId, usize)]>,
     limit: usize,
 ) -> (Page, Vec<MemoryId>) {
+    let (ranks, seeds) = unbounded_order(snapshot, direct, graph, limit);
+    (page(&ranks, limit), seeds)
+}
+
+/// The recall without a bound: every candidate weighed, ordered, and trailing summaries
+/// withheld. Returns the whole order and the graph seeds.
+fn unbounded_order(
+    snapshot: &Snapshot,
+    direct: &[(MemoryId, f64)],
+    graph: Option<&[(MemoryId, usize)]>,
+    limit: usize,
+) -> (Vec<FusedItem>, Vec<MemoryId>) {
     let mut summaries = ConsolidatedHits::default();
     let mut weigh_all = |ranks: Vec<FusedItem>| {
         let mut kept = Vec::new();
@@ -187,7 +213,7 @@ fn unbounded(
         ranks.extend(weigh_all(graph_ranks(graph, lowest)));
     }
     summaries.place(&mut ranks, limit, || Ok(())).unwrap();
-    (page(&ranks, limit), seeds)
+    (ranks, seeds)
 }
 
 /// The recall with the bound. Returns the page, the graph seeds and each
@@ -263,7 +289,7 @@ fn weighing_reports_every_candidate_it_removes() {
         (trailing, 0.6),
     ];
 
-    let mut weighing = BoundedWeighing::new(10).require_complete(true);
+    let mut weighing = BoundedWeighing::new(10);
     weighing
         .weigh_candidates(
             &mut snapshot,
@@ -539,4 +565,157 @@ fn bounded_pages_match_weighing_every_candidate() {
         bounded_runs > 1_000,
         "{bounded_runs} runs left a candidate unread"
     );
+}
+
+/// Weighs `direct` ordered through `depth` and returns the first `depth` of the order with
+/// each one's weight.
+fn ordered_through(
+    snapshot: &mut Snapshot,
+    direct: &[(MemoryId, f64)],
+    limit: usize,
+    depth: usize,
+) -> (Page, HashMap<MemoryId, RecallWeight>) {
+    let mut weighing = BoundedWeighing::new(limit).ordered_through(depth);
+    let ranks = direct
+        .iter()
+        .map(|(id, score)| fused(*id, *score))
+        .collect();
+    weighing.weigh_candidates(snapshot, ranks).unwrap();
+    let (ranks, weights, _) = weighing.finish(snapshot).unwrap();
+    (page(&ranks, depth), weights)
+}
+
+/// Every random space of summaries, sources, stale and faded hits orders its first `depth`
+/// candidates exactly as weighing every candidate does, for any depth at or past the page, and
+/// every one of them carries its full weight.
+#[test]
+fn weighing_through_a_depth_orders_it_as_weighing_every_candidate() {
+    let mut cases = Cases(0xD1B5_4A32_D192_ED03);
+    let mut bounded_runs = 0;
+    for _ in 0..4_000 {
+        let mut snapshot = Snapshot::default();
+        let total = 1 + cases.below(80);
+        for slot in 0..total {
+            let kind = if cases.chance(15) {
+                MemoryKind::Consolidated
+            } else {
+                MemoryKind::Episodic
+            };
+            let weight = (!cases.chance(10)).then(|| {
+                weight(
+                    cases.unit(),
+                    cases.below(4) as u32,
+                    cases.below(4) as u32,
+                    u32::from(cases.chance(10)),
+                )
+            });
+            snapshot.add(
+                id(slot),
+                Memory {
+                    weight,
+                    kind,
+                    stale: cases.chance(30),
+                    over_cap: cases.chance(5),
+                },
+            );
+            if kind == MemoryKind::Consolidated || cases.chance(5) {
+                for _ in 0..1 + cases.below(4) {
+                    snapshot.derive(id(slot), id(cases.below(total + 3)));
+                }
+            }
+        }
+        let mut scores: Vec<f64> = (0..total)
+            .map(|_| (1 + cases.below(400)) as f64 / 400.0)
+            .collect();
+        scores.sort_by(|left, right| right.total_cmp(left));
+        let direct: Vec<(MemoryId, f64)> = (0..total)
+            .map(|slot| (id(slot), scores[slot as usize]))
+            .collect();
+        let limit = 1 + cases.below(6) as usize;
+        let depth = limit + cases.below(30) as usize;
+
+        let (expected, _) = unbounded_order(&snapshot, &direct, None, limit);
+        let (order, weights) = ordered_through(&mut snapshot, &direct, limit, depth);
+        assert_eq!(
+            order,
+            page(&expected, depth),
+            "limit {limit}, depth {depth}, direct {direct:?}"
+        );
+        for (id, _) in &order {
+            assert_eq!(Some(weights[id]), snapshot.full_weight(*id));
+        }
+        if snapshot.weighs.len() < total as usize {
+            bounded_runs += 1;
+        }
+    }
+    assert!(
+        bounded_runs > 1_000,
+        "{bounded_runs} runs left a candidate unread"
+    );
+}
+
+/// A recall whose lexical lane matched a share of every memory reads the same candidates for
+/// its weighed depth however many memories match: fused scores fall with lane rank, so the
+/// candidates past the point where the largest weight can no longer reach the depth's last
+/// weighted score stay unread at any size.
+#[test]
+fn weighing_reads_a_number_of_candidates_independent_of_how_many_matched() {
+    let (limit, depth) = (10, 100);
+    let reads = |matched: u64| {
+        let mut snapshot = Snapshot::default();
+        let mut direct = Vec::new();
+        for slot in 0..matched {
+            snapshot.add(id(slot), memory(1.0, false));
+            let rank = (slot + 1) as f64;
+            direct.push((id(slot), 1.0 / (f64::from(DEFAULT_K) + rank)));
+        }
+        let (order, _) = ordered_through(&mut snapshot, &direct, limit, depth);
+        assert_eq!(order.len(), depth);
+        snapshot.weighs.len()
+    };
+    let small = reads(10 * depth as u64);
+    assert!(small < 10 * depth, "{small} of {} read", 10 * depth);
+    assert_eq!(reads(100 * depth as u64), small);
+}
+
+/// A successor far below the weighed depth still takes its predecessor's place: weighing reads
+/// every memory a succession reorders, so the reorder moves weighted scores only and the
+/// successor carries its weight onto the page.
+#[test]
+fn a_successor_below_the_weighed_depth_is_weighed_and_takes_its_predecessors_place() {
+    let mut snapshot = Snapshot::default();
+    let mut direct = Vec::new();
+    for slot in 0..200 {
+        snapshot.add(id(slot), memory(1.0, false));
+        direct.push((id(slot), 1.0 / (f64::from(DEFAULT_K) + (slot + 1) as f64)));
+    }
+    let (successor, predecessor) = (id(199), id(0));
+    snapshot.displaced.push((successor, predecessor));
+
+    let (order, weights) = ordered_through(&mut snapshot, &direct, 2, 4);
+    assert_eq!(order[0].0, successor);
+    assert!(weights.contains_key(&successor));
+    assert!(snapshot.weighs.len() < direct.len());
+}
+
+/// A memory a later stage places on the page by rule, far below the weighed depth, is weighed
+/// whatever its score, so every memory the page can hold carries its weight.
+#[test]
+fn a_memory_placed_by_rule_is_weighed_whatever_its_score() {
+    let mut snapshot = Snapshot::default();
+    let mut ranks = Vec::new();
+    for slot in 0..200 {
+        snapshot.add(id(slot), memory(1.0, false));
+        ranks.push(fused(
+            id(slot),
+            1.0 / (f64::from(DEFAULT_K) + (slot + 1) as f64),
+        ));
+    }
+    let reserved = id(150);
+    let mut weighing = BoundedWeighing::new(2).ordered_through(4);
+    weighing.weigh_candidates(&mut snapshot, ranks).unwrap();
+    assert!(!snapshot.weighs.contains(&reserved));
+    weighing.weigh_held(&mut snapshot, [reserved]).unwrap();
+    let (_, weights, _) = weighing.finish(&mut snapshot).unwrap();
+    assert_eq!(Some(weights[&reserved]), snapshot.full_weight(reserved));
 }

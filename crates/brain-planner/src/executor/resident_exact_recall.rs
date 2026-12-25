@@ -124,7 +124,7 @@ mod walk_read;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
-use coverage::{CoveragePool, CoverageRead, CoverageSelection};
+use coverage::{CoveragePool, CoverageRead, CoverageSelection, COVERAGE_POOL};
 use cue_terms::{weigh_cue, WeightedCue};
 use diversity::Diversity;
 use lexical::{
@@ -3942,8 +3942,9 @@ impl ResidentSpaceUse {
                         matched: &by_memory,
                     };
                     let candidates = ranks.len() as u64;
-                    let mut weighing = BoundedWeighing::new(limit).require_complete(true);
+                    let mut weighing = BoundedWeighing::new(limit).ordered_through(COVERAGE_POOL);
                     weighing.weigh_candidates(&mut reads, ranks)?;
+                    weighing.weigh_held(&mut reads, reservation.memories())?;
                     let fused = weighing.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
                         let slot =
@@ -4002,7 +4003,8 @@ impl ResidentSpaceUse {
                             if let Some(&slot) = score_sample.get(&item.id) {
                                 let score = &mut metrics.diagnostics.scores[slot];
                                 score.rank_before_diversity = Some(at as u32);
-                                score.after_weight = Some(item.fused_score);
+                                let weighed = matches!(item.id, RankedItemId::Memory(id) if weights.contains_key(&id));
+                                score.after_weight = weighed.then_some(item.fused_score);
                             }
                         }
                     }
