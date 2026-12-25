@@ -27,7 +27,6 @@ pub mod embed_binding;
 #[cfg(target_os = "linux")]
 mod erasure_access;
 #[cfg(target_os = "linux")]
-pub mod llm;
 pub mod machine;
 #[cfg(target_os = "linux")]
 pub mod metrics;

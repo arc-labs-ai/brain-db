@@ -36,7 +36,7 @@ Brain's background work — the periodic tasks that maintain state, decay, conso
 | Embedder cache eviction | age-prunes the embedder's cue cache. The cache seam is wired to a disabled source, so the worker ticks and prunes nothing |
 | Snapshot | hourly snapshot of the memory HNSW graph, which bounds the next restart's WAL replay. On by default |
 
-**Consolidation never fires in a default deployment.** The worker reaches its model through a `Summarizer` seam whose substrate default reports `enabled() == false`; `config/docker.toml` sets `[summarizer] backend = "disabled"`, and a backend at all requires a build with `--features summarizer-llm` or `summarizer-ollama`. A default deployment therefore never produces a `Consolidated` memory. The worker checks the seam once per cycle and returns before clustering.
+**Consolidation fires only for a namespace with an LLM credential.** The worker runs on a shard that holds generation custody and resolves LLM credentials, and summarizes each cluster through the credential of the namespace that owns it. A namespace without one never gets a `Consolidated` memory.
 
 **Write derivation.** ENCODE and SUPERSEDE list the background stages they
 queued in `pending_stages`: auto-edge (0), temporal-edge (1), extractor (2)

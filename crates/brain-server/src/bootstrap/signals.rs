@@ -19,7 +19,7 @@ use crate::connection::ShutdownSignal;
 pub enum BootPhase {
     /// Loading the models.
     Models,
-    /// Opening credentials, the summarizer, and key sources.
+    /// Opening credentials and key sources.
     Storage,
     /// Starting the shards.
     Shards,

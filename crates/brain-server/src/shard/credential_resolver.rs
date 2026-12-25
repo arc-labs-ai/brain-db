@@ -62,8 +62,8 @@ use super::llm_bridge::bridge;
 ///
 /// A namespace's credentials live in the directory of the shard that
 /// registered them, so there is no one store to ask. Each shard opens its own
-/// view here and keeps it; a caller built before the shards — the summarizer
-/// — asks every view. A shard holding the namespace in its registry is not
+/// view here and keeps it; a caller built before the shards asks every
+/// view. A shard holding the namespace in its registry is not
 /// thereby the one holding its credential: a namespace-wide read interns the
 /// namespace on every shard.
 ///

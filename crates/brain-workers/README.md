@@ -26,7 +26,6 @@ scheduler runs on Glommio with a per-worker run-now wakeup channel.
 | `scheduler` | `WorkerScheduler` + `WorkerHandle` (Glommio per-shard scheduling). |
 | `config` | `WorkerConfig`, `WorkerKind`, per-worker knobs/defaults. |
 | `context` / `metrics` / `error` | `WorkerContext`, `WorkerMetrics`, `WorkerError`. |
-| `summarizer` | `Summarizer` trait + `DisabledSummarizer`. |
 | `workers` | The concrete workers: `decay`, `consolidation`, `auto_edge`, `temporal_edge`, `causal_edge`, `statement_embed`, `extractor`, `hype`, `hnsw_maint`, `slot_reclaim`, `statement_reclaim`, `wal_retention`, `snapshot`, `idempotency_cleanup`, `ambiguity_resolver`, `confidence_sweep`, `forget_cascade`, `entity_gc`, `predicate_gc`, `backfill`, `access_boost`, `edge_scrub`, and the cache/log sweepers. |
 
 ## Where it fits

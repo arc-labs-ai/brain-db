@@ -108,7 +108,7 @@ pub type DeleteFuture<'a> = Pin<Box<dyn Future<Output = Result<(), WalRetentionS
 /// Pluggable seam for the WAL retention worker. Production
 /// deployments inject an impl backed by `brain_storage::Wal`
 /// (`WalDirRetentionSource`). Same `Pin<Box<Future>>` pattern as
-/// `Summarizer` / `RebuildSource`.
+/// `RebuildSource`.
 ///
 /// The trait is `!Send + !Sync`: the per-shard Glommio
 /// executor is single-threaded, so the trait only needs `'static`

@@ -222,7 +222,7 @@ The boost is bounded above by `MAX_SALIENCE = 1.0`, which caps how far the feedb
 
 The consolidation worker clusters related Episodic memories and encodes each cluster's summary as a Consolidated memory.
 
-**It is a no-op in the shipped image, and this section describes a worker that does not run in a default deployment.** The summarization seam's substrate default reports `enabled() == false`; `config/docker.toml` sets `[summarizer] backend = "disabled"`; and having a backend at all requires building with `--features summarizer-llm` or `summarizer-ollama`. A default deployment produces **no** `Consolidated` memory, ever. Everything below applies only once a model-backed `Summarizer` is injected.
+It summarizes only for a namespace that registered an LLM credential, billing each summary to that namespace; a namespace without one produces **no** `Consolidated` memory.
 
 ### 18. The cognitive metaphor
 
@@ -250,10 +250,9 @@ With consolidation:
 
 Every 5 minutes (`[workers] consolidation_interval_sec`):
 
-0. Check `Summarizer::enabled()`. When it is false — the default — return immediately, before any clustering. A deployment without consolidation does no scanning work rather than discovering the absence one `summarize` call in.
 1. Scan `MEMORIES_TABLE` and bucket candidates by the full `(namespace, space, session)` tuple.
 2. Within each bucket, find clusters of memories that warrant consolidation.
-3. For each cluster, ask the `Summarizer` for a summary, billing the call to that bucket's namespace.
+3. For each cluster, ask the namespace's LLM credential for a summary, billing the call to that bucket's namespace.
 4. Encode the summary as a Consolidated memory.
 5. Add `DerivedFrom` edges to the source memories and stamp each source's `consolidated_at_unix_nanos`.
 
@@ -281,37 +280,11 @@ Accelerating a bucket that has grown fast is a design goal, not a shipped featur
 
 ### 23. The summarization
 
-Generating the summary requires an LLM. Brain doesn't ship with an LLM; it integrates with an external service:
-
-```rust
-pub trait Summarizer: Send + Sync + 'static {
-    /// Whether this deployment has a summarization backend at all. The
-    /// worker checks this once per cycle and skips the whole pass when it
-    /// is false, so a deployment without consolidation does no clustering
-    /// work rather than discovering the absence one `summarize` call in.
-    fn enabled(&self) -> bool;
-
-    /// Summarize `memories`, billing the call to `namespace`. The
-    /// namespace is required rather than inferred.
-    fn summarize<'a>(
-        &'a self,
-        namespace: &'a str,
-        memories: &'a [&'a str],
-    ) -> Pin<Box<dyn Future<Output = Result<String, SummarizerError>> + 'a>>;
-}
-```
-
-The substrate default implementation reports `enabled() == false` and returns `SummarizerError::Disabled`, so consolidation is a no-op until a model-backed implementation is injected.
-
-Configuration selects a backend, not a credential: the LLM backend resolves per namespace like every other model-backed stage, so a consolidation run is paid for by the tenant whose memories it consolidates. A consumer that cannot name a namespace cannot make the call, and the worker clusters strictly within one `(namespace, space, session)` so every call has exactly one owner. Llama, GPT, or any specific model are not bundled — the integration is pluggable.
-
-For deployments without an LLM, consolidation is disabled. The system works fine without it; clients just don't get Consolidated memories.
+Generating the summary requires an LLM. Brain doesn't ship with one: it calls the provider the namespace registered through `LLM_CREDENTIAL_PUT`, through the same `LlmCredentialResolver` every model-backed stage uses, so a consolidation run is paid for by the tenant whose memories it consolidates. A namespace without a credential answers `NoCredential` and its clusters are not summarized; the worker clusters strictly within one `(namespace, space, session)` so every call has exactly one owner.
 
 ### 24. The summarization prompt
 
-The prompt belongs to the `Summarizer` implementation, not to Brain: the trait takes a namespace and a slice of memory texts and returns a string. **There is no prompt configuration key.** `[summarizer]` exposes `backend`, `request_timeout_sec`, `max_summary_chars`, `temperature`, `ollama_base` and `ollama_model` — and nothing else.
-
-An operator who wants a different prompt supplies a different `Summarizer`.
+The prompt is compiled in (`consolidation_prompt.rs`): a system message and the numbered memory texts. **There is no prompt configuration key.**
 
 ### 25. The encoded consolidated memory
 
@@ -344,7 +317,7 @@ A Consolidated memory is derived like any other memory: detection, composition, 
 
 Per cluster the work is: a similarity pass over the bucket's vectors, one provider round-trip, one embed, and one write. The provider round-trip dominates by orders of magnitude.
 
-No figure has been measured. `max_runtime` (10 s per cycle) and `batch_size` (100) are the enforced bounds, and `[summarizer] request_timeout_sec` bounds one call.
+No figure has been measured. `max_runtime` (10 s per cycle) and `batch_size` (100) are the enforced bounds.
 
 ### 28. The "skip" cases
 
@@ -383,11 +356,11 @@ The Consolidated memory's text doesn't change — it summarizes what was true at
 
 There is no draft mode and no per-session approval setting. A summary the worker produces is encoded as a memory in the same pass; nothing holds it for review.
 
-Human-in-the-loop consolidation is a design goal, not shipped. A deployment that needs it leaves the summarizer disabled — the default — and drives summarization from the client side.
+Human-in-the-loop consolidation is a design goal, not shipped. A namespace that needs it registers no LLM credential and drives summarization from the client side.
 
 ### 33. The disabled state
 
-With no summarization backend, the worker is a no-op: `Summarizer::enabled()` reports false, the cycle returns before any clustering, and the substrate default's `SummarizerError::Disabled` ends any pass that does reach a `summarize` call. A backend that is present but failing is narrower — that one cluster is skipped and the pass continues (see [`./05_failure_modes.md`](./05_failure_modes.md) §6).
+A namespace with no LLM credential gets no summary: its clusters answer `NoCredential`. A credential that is present but failing is narrower — that one cluster is skipped and the pass continues (see [`./05_failure_modes.md`](./05_failure_modes.md) §6).
 
 The system works fine either way. Just no Consolidated memories.
 

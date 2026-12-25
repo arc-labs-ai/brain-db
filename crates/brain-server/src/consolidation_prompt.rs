@@ -1,9 +1,8 @@
 //! The consolidation prompt builder.
 //!
-//! Both summarizer adapters and the space consolidation adapter use this
-//! one prompt. It is hard-coded:
-//! `[summarizer]` carries no prompt knob, so there is nothing an
-//! operator can override.
+//! The space consolidation adapter uses this one prompt. It is hard-coded:
+//! no configuration carries a prompt knob, so there is nothing an operator
+//! can override.
 
 #![cfg(target_os = "linux")]
 
@@ -12,9 +11,8 @@ const SYSTEM_PROMPT: &str =
      Summarize them into a single, concise paragraph that captures the key information.";
 
 /// Build the user-side prompt from a slice of memory texts. Returns
-/// `(system_prompt, user_prompt)` so the OpenAI adapter (which uses
-/// messages) and the Ollama adapter (which takes a single prompt
-/// string) can format as needed.
+/// `(system_prompt, user_prompt)` for a chat request's system and user
+/// messages.
 pub fn build_consolidation_prompt(memories: &[&str]) -> (&'static str, String) {
     let mut user = String::with_capacity(64 + memories.iter().map(|m| m.len() + 8).sum::<usize>());
     user.push_str("Memories:\n");
@@ -24,14 +22,6 @@ pub fn build_consolidation_prompt(memories: &[&str]) -> (&'static str, String) {
     }
     user.push_str("\nSummary:");
     (SYSTEM_PROMPT, user)
-}
-
-/// Convenience for adapters that want a single combined string
-/// (Ollama's `/api/generate` doesn't take a system/user split).
-#[cfg_attr(not(feature = "summarizer-ollama"), allow(dead_code))]
-pub fn combined_prompt(memories: &[&str]) -> String {
-    let (system, user) = build_consolidation_prompt(memories);
-    format!("{system}\n\n{user}")
 }
 
 #[cfg(test)]
@@ -52,12 +42,5 @@ mod tests {
     fn build_consolidation_prompt_trims_memory_text() {
         let (_, user) = build_consolidation_prompt(&["   hello\n"]);
         assert!(user.contains("1. hello\n"));
-    }
-
-    #[test]
-    fn combined_prompt_concatenates() {
-        let combined = combined_prompt(&["one"]);
-        assert!(combined.contains("memory consolidation system"));
-        assert!(combined.contains("1. one"));
     }
 }

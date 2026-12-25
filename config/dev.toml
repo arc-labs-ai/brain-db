@@ -413,24 +413,6 @@ sample_ratio = 0.01
 # Required operator secret for every /v1/* admin HTTP request.
 # Supply a nonblank token via BRAIN__ADMIN__TOKEN.
 
-[summarizer]
-# The consolidation worker stays a no-op until a backend is wired:
-#
-#   "llm"    (build with --features summarizer-llm) summarizes through the
-#            namespace's own registered credential, so a consolidation run is
-#            paid for by the tenant whose memories it consolidates. There is
-#            no key to configure here.
-#   "ollama" (--features summarizer-ollama) summarizes with a locally hosted
-#            model, which bills no one.
-backend = "disabled"
-request_timeout_sec = 30
-max_summary_chars = 4096
-# Sampling temperature, read by both backends.
-# temperature = 0.3
-# Ollama knobs — only used when backend = "ollama".
-# ollama_base = "http://localhost:11434"
-# ollama_model = "llama3.1:8b"
-
 [llm]
 # There is no provider key here, and no way to set one. Each namespace
 # registers its own through LLM_CREDENTIAL_PUT and Brain seals it in the

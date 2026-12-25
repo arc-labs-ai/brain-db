@@ -467,10 +467,10 @@ tree, not a roadmap summary.
   `CrossEncoderInitFailed`. Left
   disabled, every recall orders by RRF alone, nothing is refused, and
   `GET_CAPABILITIES` reports `rerank: false` so a client knows what it holds.
-- **Consolidation produces nothing by default.** The worker runs, but
-  `[summarizer] backend = "disabled"` makes it a no-op. A real backend needs
-  the `summarizer-llm` or `summarizer-ollama` build feature, and the published
-  image is built with neither.
+- **Consolidation summarizes only for a namespace with an LLM credential.**
+  Each summary is billed to the namespace whose memories it consolidates,
+  through the credential that namespace registered; a namespace without one
+  gets no consolidated memory.
 - **One embedding model per data set, bound at first boot.** Changing models requires an empty data directory and a full re-ingest.
   Retrieval quality and language coverage are properties of the endpoint you
   pointed `[embedder]` at, not of Brain.

@@ -107,7 +107,7 @@ Some features can degrade gracefully:
 - Index maintenance worker stuck → tombstones accumulate in the HNSW and recall quality drifts down. Nothing alerts on it: the detection is the tombstone ratio the stuck worker was supposed to be reading, and `brain_hnsw_recall_estimate` is never emitted.
 - Decay worker stuck → salience stops decaying. Functional; decay clamps at `SALIENCE_FLOOR = 0.05` and erases nothing either way, so a stuck decay worker loses no data.
 - Extractor / derivation workers stuck → memories are stored and recallable, but the typed graph stops growing. This is the one with user-visible consequence, because statements and relations stop appearing for new writes.
-- Consolidation worker stuck → no effect in a default deployment. `[summarizer] backend = "disabled"` in the shipped image and a backend needs a feature-gated build, so no `Consolidated` memory is ever produced regardless.
+- Consolidation worker stuck → no new `Consolidated` memories, which only namespaces with a registered LLM credential get at all. Sources stay recallable.
 
 None of these breaks a request; they stop progress on background work.
 

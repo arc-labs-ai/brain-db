@@ -71,11 +71,11 @@ A single unit of work that never returns also cannot be interrupted — `max_run
 
 ## 6. The consolidation summarizer is unavailable
 
-Consolidation reaches its model through a `Summarizer`, which reports two distinguishable conditions. There is no circuit breaker: the distinction below is what a breaker would otherwise approximate, and it is exact.
+Consolidation reaches its model through the namespace's LLM credential, which reports two distinguishable conditions. There is no circuit breaker: the distinction below is what a breaker would otherwise approximate, and it is exact.
 
-**No backend at all.** The worker checks `Summarizer::enabled()` once per cycle and returns immediately when it is false, so a deployment without consolidation does no clustering work rather than discovering the absence one `summarize` call in. The substrate default returns `SummarizerError::Disabled`, which also ends the pass.
+**No credential.** A namespace that registered no LLM credential answers `NoCredential`; its clusters are not summarized and it gets no `Consolidated` memory. The worker is registered only on a shard that holds generation custody and resolves credentials.
 
-**Backend present but failing.** `SummarizerError::Failed` is logged at `trace` and that one cluster is skipped; the pass continues with the next cluster, and the next cycle tries again. A cluster whose summary comes back empty is skipped the same way. Nothing escalates and nothing pauses — a failing summarizer costs the summaries it could not produce and nothing else.
+**Credential present but failing.** A failed provider call is logged at `trace` and that one cluster is skipped; the pass continues with the next cluster, and the next cycle tries again. A cluster whose summary comes back empty is skipped the same way. Nothing escalates and nothing pauses — a failing summarizer costs the summaries it could not produce and nothing else.
 
 Consolidation is billed to the tenant whose memories it consolidates: the namespace is passed to `summarize` rather than inferred, and clustering is strictly within one `(namespace, space, session)`, so every call has exactly one owner.
 

@@ -49,7 +49,7 @@ The same glossary is also hosted in [`../01_architecture/08_glossary.md`](../01_
 
 **Consolidated memory.** A memory of `kind = Consolidated`, produced by the background consolidation worker by clustering and summarizing related episodic memories. A default deployment produces none — see *Consolidation*.
 
-**Consolidation.** The background process that compresses similar episodic memories into semantic summaries. The "sleep" analogue from cognitive science. It needs a summarization backend, and a deployment that has none runs the worker as a no-op: the shipped configuration sets the summarizer backend to disabled, and a backend requires a build with the corresponding feature. **A stock deployment therefore never produces a `Consolidated` memory.** Detailed in [15. Background Workers](../15_background_workers/00_purpose.md).
+**Consolidation.** The background process that compresses similar episodic memories into semantic summaries. The "sleep" analogue from cognitive science. It summarizes through the LLM credential of the namespace whose memories it consolidates, so **a namespace without a registered credential never gets a `Consolidated` memory.** Detailed in [15. Background Workers](../15_background_workers/00_purpose.md).
 
 **Cue.** The input to `RECALL`, `PLAN`, or `REASON`. Typically text that Brain embeds into a query vector.
 

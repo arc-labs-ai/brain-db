@@ -454,10 +454,9 @@ the consolidation worker's kind and nothing else writes it. A client cannot ask
 for it, because `ENCODE` carries no `kind` field at all —
 `ENCODE_VECTOR_DIRECT`, which does, refuses it with an invalid-argument error.
 
-In the shipped image nothing produces it either:
-`[summarizer] backend = "disabled"`, and a backend needs a `summarizer-llm` or
-`summarizer-ollama` build. A client that wants a summary memory writes it as an
-ordinary memory and links it.
+The worker writes it only for a namespace that registered an LLM credential. A
+client that wants a summary memory writes it as an ordinary memory and links
+it.
 
 ### 15. The encode is a "single-write commit"
 
@@ -1237,8 +1236,8 @@ run on **every** write — there is no flag to disable either:
 - `FollowedBy`, from session adjacency (`TemporalEdges` obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
-worker is its only producer, and the shipped image disables the summarizer
-backend, so a default deployment writes none.
+worker is its only producer, and it writes one only for a namespace that
+registered an LLM credential.
 
 Every derived edge carries `origin: AutoDerived`; an agent's own LINK carries
 `origin: Explicit`. The origin is the only thing that distinguishes them —

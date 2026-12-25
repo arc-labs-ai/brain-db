@@ -134,12 +134,8 @@ pub struct Config {
     /// Operator admin-plane config. Boot preflight requires a nonblank token.
     #[serde(default)]
     pub admin: AdminConfig,
-    /// Section may be omitted; consolidation stays disabled until a
-    /// backend is configured.
-    #[serde(default)]
-    pub summarizer: SummarizerConfig,
     /// Default model id for every LLM consumer (the
-    /// extractor's LLM tier, the entity disambiguator, the summarizer),
+    /// extractor's LLM tier, the entity disambiguator, consolidation),
     /// plus how stored tenant credentials are sealed. It holds no
     /// provider credential: each namespace registers its own. Section
     /// may be omitted; `BRAIN__LLM__MODEL` overrides the model id.
@@ -2154,97 +2150,6 @@ impl std::fmt::Debug for AdminConfig {
 }
 
 // ----------------------------------------------------------------------------
-// Summarizer
-// ----------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SummarizerBackend {
-    /// default: consolidation worker is a no-op.
-    Disabled,
-    /// Summarize through the namespace's own registered LLM credential, so a
-    /// consolidation run is paid for by the tenant whose memories it
-    /// consolidates. Requires the `summarizer-llm` feature.
-    Llm,
-    /// Ollama's `/api/generate` over plain HTTP. Requires
-    /// `summarizer-ollama` feature.
-    Ollama,
-}
-
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SummarizerConfig {
-    /// Which backend to use. Defaults to `disabled`.
-    #[serde(default = "default_backend")]
-    pub backend: SummarizerBackend,
-    /// HTTP request timeout (seconds). Applied to every LLM round-trip.
-    #[serde(default = "default_request_timeout_sec")]
-    pub request_timeout_sec: u32,
-    /// Soft cap on summary length. Translates to roughly
-    /// `max_summary_chars / 4` tokens on the OpenAI side. Ollama
-    /// ignores it (no spec-level token cap).
-    #[serde(default = "default_max_summary_chars")]
-    pub max_summary_chars: u32,
-
-    // Sampling temperature for the summary. Read by both backends.
-    //
-    // There is no credential and no model id here: the LLM backend resolves
-    // the namespace's own registered credential, and the model is the one
-    // that credential can pay for.
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-
-    // Ollama-specific knobs.
-    #[serde(default = "default_ollama_base")]
-    pub ollama_base: String,
-    #[serde(default = "default_ollama_model")]
-    pub ollama_model: String,
-}
-
-/// Hand-written only to keep the rendering short; this section holds no
-/// secret now that the summarizer resolves a tenant's credential.
-impl std::fmt::Debug for SummarizerConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SummarizerConfig")
-            .field("backend", &self.backend)
-            .field("temperature", &self.temperature)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for SummarizerConfig {
-    fn default() -> Self {
-        Self {
-            backend: default_backend(),
-            request_timeout_sec: default_request_timeout_sec(),
-            max_summary_chars: default_max_summary_chars(),
-            temperature: default_temperature(),
-            ollama_base: default_ollama_base(),
-            ollama_model: default_ollama_model(),
-        }
-    }
-}
-
-fn default_backend() -> SummarizerBackend {
-    SummarizerBackend::Disabled
-}
-fn default_request_timeout_sec() -> u32 {
-    30
-}
-fn default_max_summary_chars() -> u32 {
-    4096
-}
-fn default_temperature() -> f32 {
-    0.3
-}
-fn default_ollama_base() -> String {
-    "http://localhost:11434".to_owned()
-}
-fn default_ollama_model() -> String {
-    "llama3.1:8b".to_owned()
-}
-
-// ----------------------------------------------------------------------------
 // Errors
 // ----------------------------------------------------------------------------
 
@@ -2715,7 +2620,6 @@ impl Config {
                 // HTTP tests present this as `Authorization: Bearer …`.
                 token: Some("test-admin-token".to_string()),
             },
-            summarizer: SummarizerConfig::default(),
             llm: LlmConfig::default(),
             egress: EgressConfig::default(),
             keystore: KeystoreConfig::default(),
@@ -2949,13 +2853,6 @@ impl Config {
         require_nonzero(
             "workers.frame_reclaim.frame_ceiling",
             w.frame_reclaim.frame_ceiling as u64,
-        )?;
-
-        // Every LLM round-trip is bounded by this; a zero timeout would fail
-        // instantly, hanging the consolidation worker on retries.
-        require_nonzero(
-            "summarizer.request_timeout_sec",
-            u64::from(self.summarizer.request_timeout_sec),
         )?;
 
         Ok(())

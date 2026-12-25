@@ -102,7 +102,7 @@ Rotation needs no coordination: the id of the key that sealed a row travels in t
 
 ### Every LLM consumer resolves the same way
 
-There is no privileged consumer of a *credential*. Write-time HyPE, the extractor's LLM tier, the entity disambiguator's second-opinion pass, and the consolidation summarizer's `llm` backend all resolve through the same `LlmCredentialResolver`, keyed by the namespace of the data they are about to act on. The summarizer's `ollama` backend is the one exception, and it is not one in substance: it calls an operator-run local endpoint that takes no key, so there is no authority to resolve and no tenant to bill.
+There is no privileged consumer of a *credential*. Write-time HyPE, the extractor's LLM tier, the entity disambiguator's second-opinion pass, and consolidation all resolve through the same `LlmCredentialResolver`, keyed by the namespace of the data they are about to act on.
 
 A consumer that cannot name a namespace cannot make an LLM call. That is the intended consequence: if a piece of work is not attributable to a tenant, there is no one whose key should pay for it.
 

@@ -383,12 +383,6 @@ query_embed_hedge_ms = 450
 # this false.
 enabled = false
 
-[summarizer]
-# Consolidation worker is a no-op until a backend is wired. Build with
-# --features summarizer-llm (bills each tenant's own registered credential)
-# or summarizer-ollama (a locally hosted model) and set this accordingly.
-backend = "disabled"
-
 # The extraction worker and model bundle ship in the image.
 [extraction.worker]
 mode = "worker"              # worker | disabled

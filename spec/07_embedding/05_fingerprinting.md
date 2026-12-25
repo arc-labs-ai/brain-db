@@ -147,7 +147,7 @@ The dimension check is against the server's own `VECTOR_DIM`, not against anythi
 
 A `Consolidated` memory the consolidation worker produces is embedded through the configured endpoint, so it carries the current fingerprint; the source memories it summarised may carry others. The worker does not read source fingerprints, does not skip a source for having a different one, and does not re-embed anything.
 
-In a default deployment the question does not arise: `[summarizer] backend = "disabled"` in the shipped image, and a backend needs a `--features summarizer-llm` or `summarizer-ollama` build, so **no `Consolidated` memory is ever produced**.
+The question arises only for a namespace with a registered LLM credential: consolidation summarizes through that credential, so a namespace without one never produces a `Consolidated` memory.
 
 ## 13. Truncation collision risk
 

@@ -435,8 +435,7 @@ start**. It is not a feature switched off; it is an invented name.
 The real sections are `[server]` (with `[server.tls]`), `[storage]`,
 `[shard]`, `[hnsw]`, `[embedder]`, `[retrieval]`, `[precision]`, `[workers]`
 and its per-worker subsections, `[extractors.*]`, `[index]`,
-`[monitoring.logging]`, `[monitoring.tracing]`, `[admin]`, `[summarizer]`,
-`[llm]` and `[rerank]` — `config/dev.toml` is the reference.
+`[monitoring.logging]`, `[monitoring.tracing]`, `[admin]`, `[llm]` and `[rerank]` — `config/dev.toml` is the reference.
 
 ## 34. What HA actually looks like today
 

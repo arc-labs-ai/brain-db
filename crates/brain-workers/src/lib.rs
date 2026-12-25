@@ -32,7 +32,6 @@ pub mod derivation_probe;
 pub mod error;
 pub mod metrics;
 pub mod scheduler;
-pub mod summarizer;
 pub mod test_support;
 pub mod worker;
 pub mod workers;
@@ -45,7 +44,6 @@ pub use metrics::{MetricsSnapshot, WorkerMetrics};
 pub use scheduler::{
     LiveWorkerIntervalPublisher, LiveWorkerIntervals, WorkerHandle, WorkerScheduler,
 };
-pub use summarizer::{DisabledSummarizer, Summarizer, SummarizerError};
 pub use worker::{drive_batch, Worker};
 
 // Each worker module is re-exported at the crate root, so a worker type

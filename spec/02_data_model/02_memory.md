@@ -559,7 +559,7 @@ Each captures a pattern Brain noticed across multiple episodic memories.
 
 **Creation.** `Consolidated` memories are created exclusively by the consolidation worker. Agents do **not** explicitly create consolidated memories — the agent encoding a summary directly should mark it as `Semantic`, not `Consolidated`. The `Consolidated` kind is reserved for Brain's automated outputs.
 
-**The default deployment produces none.** The consolidation worker needs a summarizer backend, and the shipped image sets `[summarizer] backend = "disabled"`; a backend requires a build with the `summarizer-llm` or `summarizer-ollama` feature. A default deployment therefore holds no `Consolidated` memory, and the kind's decay profile and `DERIVED_FROM` provenance describe a path nothing walks until an operator builds for it.
+**Only a namespace with an LLM credential gets one.** The consolidation worker summarizes through the namespace's registered LLM credential and bills it there, so a namespace without one holds no `Consolidated` memory.
 
 Each `Consolidated` memory has `DERIVED_FROM` edges pointing to its source episodic memories, providing provenance. It inherits the latest said-at among its sources as its own `source_context.created_at` (no other source-context field); when no source states one, it has no said-at and its reference time is its ingestion time.
 

@@ -174,7 +174,7 @@ Nine of the eleven workers have cadence keys. The registry name is also the `wor
 
 All run per-shard. No server-global or cluster worker exists (§4).
 
-In a default deployment, consolidation has no summarizer backend, embedder cache eviction uses a disabled source (§3.4), and the recall branches of HNSW maintenance lack recall estimates.
+In a default deployment, consolidation summarizes only for namespaces with a registered LLM credential, embedder cache eviction uses a disabled source (§3.4), and the recall branches of HNSW maintenance lack recall estimates.
 
 ---
 

@@ -44,11 +44,6 @@ host-independent modules compile: `config`, `bootstrap`, `machine`, and
     non-zero when a shard misses its drain budget.
 - `config/` — TOML config schema and loading.
 - `metrics/` — counters, gauges, histograms, and exposition.
-- `llm/` — summarizer factory plus the two feature-gated adapters the
-  consolidation worker can be pointed at: `ResolvedSummarizer`
-  (`summarizer-llm`, billed to the namespace it consolidates) and
-  `OllamaSummarizer` (`summarizer-ollama`), with a bridge Tokio runtime so
-  their HTTP never runs inside a shard's Glommio executor.
 - `machine` — how much memory this process may use, asked of the host rather
   than typed by an operator.
 - `storage_layout` — what a data directory was created with; `shard_count` is a

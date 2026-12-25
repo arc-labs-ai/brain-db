@@ -851,9 +851,9 @@ pub struct NeighborMemory {
   extraction time. Each neighbor's text is truncated to 200 characters in the
   prompt, and each carries a recency hint rendered from its creation time. They
   give the model anchors to reuse instead of resolving from scratch.
-- **Rolling summary.** `None` by default: the summarizer's backend ships
-  `disabled`, so a default deployment never has one and the tier logs that it
-  passed `None`. The field is where one would land if a summarizer were wired.
+- **Rolling summary.** Always `None`: nothing produces a rolling summary, and
+  the tier logs that it passed `None`. The field is where one would land if a
+  summarizer were wired.
 
 The hard cap is `LLM_INPUT_TOKEN_BUDGET = 4_000` approximate input tokens,
 counted as ASCII bytes divided by four and rounded up, plus one token per

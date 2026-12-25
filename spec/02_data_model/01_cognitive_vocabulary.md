@@ -65,7 +65,7 @@ The exponential lowering of salience over time. The term "decay" is direct from 
 
 The background process that summarizes related episodic memories into a `Consolidated` one. The term comes from [memory consolidation](https://en.wikipedia.org/wiki/Memory_consolidation) in neuroscience — the process by which experiences are integrated into long-term memory, often during sleep.
 
-The word is in the vocabulary because the kind and the worker are; a default deployment runs the worker with its summarizer backend disabled and so produces nothing ([`02_memory.md`](02_memory.md) §11.3).
+The word is in the vocabulary because the kind and the worker are; the worker summarizes only for a namespace with a registered LLM credential, so a namespace without one holds none ([`02_memory.md`](02_memory.md) §11.3).
 
 This term is the closest fit. Alternatives:
 

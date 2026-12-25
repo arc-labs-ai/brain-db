@@ -121,9 +121,8 @@ run on **every** write, as post-ack stages that announce their own completion:
 - `FollowedBy`: from session adjacency (`TemporalEdges` lifecycle obligation).
 
 `DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
-worker is its only producer, and the shipped image configures
-`[summarizer] backend = "disabled"` — a backend needs a `summarizer-llm` or
-`summarizer-ollama` build — so a default deployment produces no `Consolidated`
+worker is its only producer, and it summarizes only for a namespace that
+registered an LLM credential, so a namespace without one has no `Consolidated`
 memory and no `DerivedFrom` edge.
 
 ## 9. The "transaction" story
