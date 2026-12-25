@@ -1081,6 +1081,7 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod erasure_hold_during_run;
     use super::*;
 
     use brain_storage::wal::payload::SpaceSubjectErasePayload;
