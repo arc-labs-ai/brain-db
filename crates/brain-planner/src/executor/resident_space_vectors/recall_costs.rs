@@ -14,14 +14,15 @@ impl SpaceRecallCosts {
         self.rest.record(elapsed);
     }
 
-    /// The rest's estimate plus its deviation, and the deviation itself. The estimate is
-    /// unknown before the first sample and the deviation is unknown before the second.
+    /// The rest's estimate plus its deviation, and the deviation itself. Both are unknown
+    /// until two recalls are measured: one recall says nothing of how far the next strays,
+    /// so a deadline share reserves no rest from it and splits the time like an unmeasured
+    /// stage.
     pub fn rest(&self) -> (Option<Duration>, Option<Duration>) {
         let spread = self.rest.spread();
-        let upper = self
-            .rest
-            .mean()
-            .map(|mean| mean.saturating_add(spread.unwrap_or_default()));
+        let upper = spread
+            .zip(self.rest.mean())
+            .map(|(spread, mean)| mean.saturating_add(spread));
         (upper, spread)
     }
 }

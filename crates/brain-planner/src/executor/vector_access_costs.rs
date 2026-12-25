@@ -111,7 +111,7 @@ impl VectorAccessCosts {
     /// pinned index state, shard-wide row and probe estimates, time left, probe beam, and the
     /// index's measured rows re-scored per asked candidate.
     /// The space generation's rest estimate includes its mean absolute deviation. The
-    /// deviation is also the rest spread, which is unknown until two samples are measured.
+    /// deviation is also the rest spread; both are unknown until two samples are measured.
     #[must_use]
     pub fn access_stats(
         &self,
@@ -342,7 +342,7 @@ mod tests {
         vectors.recall_costs().record_rest(Duration::from_millis(2));
         let measured = stats(&costs, &vectors).costs();
         assert_eq!(measured.ann_probe(), Some(Duration::from_micros(300)));
-        assert_eq!(measured.rest(), Some(Duration::from_millis(2)));
+        assert_eq!(measured.rest(), None);
         assert_eq!(measured.rest_spread(), None);
 
         vectors.recall_costs().record_rest(Duration::from_millis(6));
@@ -416,5 +416,30 @@ mod tests {
         let second = plan();
         assert_eq!(second.path(), VectorPath::Exact);
         assert!(second.ann_wanted());
+    }
+
+    /// One measured recall leaves the rest unmeasured: the lane's share is half the time left,
+    /// as for any unmeasured stage, however small that one recall's rest was. From the second
+    /// recall on, the share reserves the rest's estimate plus its deviation.
+    #[test]
+    fn a_rest_measured_once_reserves_half_the_time_left() {
+        let costs = VectorAccessCosts::default();
+        let vectors = space(1);
+        let rows = 1_000;
+        costs.record_exact(Duration::from_millis(900), rows);
+        let plan = || VectorAccess::plan(rows, &stats(&costs, &vectors), NonZeroUsize::MIN);
+        let time_left = stats(&costs, &vectors).time_left();
+
+        vectors.recall_costs().record_rest(Duration::from_millis(5));
+        let once = plan();
+        assert_eq!(once.share(), Some(time_left / 2));
+        assert_eq!(once.path(), VectorPath::ExactBounded);
+
+        vectors.recall_costs().record_rest(Duration::from_millis(7));
+        let rest = vectors.recall_costs().rest().0.unwrap();
+        assert!(rest > Duration::from_millis(7) && rest < Duration::from_millis(10));
+        let twice = plan();
+        assert_eq!(twice.share(), Some(time_left - rest));
+        assert_eq!(twice.path(), VectorPath::Exact);
     }
 }

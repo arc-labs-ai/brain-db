@@ -1214,6 +1214,9 @@ fn a_small_space_recall_completes_its_semantic_lane_after_large_recalls_on_the_s
     // A complete exact lane carries no semantic degraded marker.
     assert!(lane.complete());
     assert_eq!(answer.into_parts().0.len(), limit);
+    // The recall measured one rest: one more sample makes the small space's rest known.
+    assert_eq!(small.recall_costs().rest().0, None);
+    small.recall_costs().record_rest(Duration::from_millis(1));
     assert!(small.recall_costs().rest().0.is_some());
     assert_eq!(large.recall_costs().rest(), large_rest);
 }
