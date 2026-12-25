@@ -467,7 +467,16 @@ pub struct SourceDerivedTexts {
     texts: Vec<String>,
 }
 
+#[cfg(feature = "lexical-projection-work")]
+static FACT_ROWS_VISITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl SourceDerivedTexts {
+    /// Process-wide fact row lookups attempted by the full memory projection.
+    #[cfg(feature = "lexical-projection-work")]
+    pub fn diagnostic_fact_rows_visited() -> u64 {
+        FACT_ROWS_VISITED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn texts(&self) -> &[String] {
         &self.texts
     }
@@ -523,6 +532,8 @@ pub fn source_derived_texts(
     let mut bound: Vec<EntityId> = Vec::new();
     let mut relations = Vec::new();
     for id in statements {
+        #[cfg(feature = "lexical-projection-work")]
+        FACT_ROWS_VISITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(row) = rows.get(id.to_bytes())?.map(|row| row.value()) else {
             continue;
         };

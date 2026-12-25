@@ -5132,6 +5132,7 @@ mod isolation;
 mod lexical_publisher;
 mod maintenance_on_unavailable_storage;
 mod memory_ann_build;
+mod memory_lexical_write_cost;
 mod retire;
 mod session_delete;
 mod statement_vectors;

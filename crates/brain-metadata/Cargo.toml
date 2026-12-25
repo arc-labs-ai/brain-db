@@ -8,6 +8,9 @@ repository.workspace = true
 publish.workspace = true
 description = "Metadata store (redb) and graph storage for Brain."
 
+[features]
+lexical-projection-work = []
+
 [dependencies]
 ciborium.workspace = true
 brain-crypto = { path = "../brain-crypto" }
