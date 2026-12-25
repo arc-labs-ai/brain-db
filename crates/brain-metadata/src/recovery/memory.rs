@@ -626,6 +626,15 @@ enum EncodeSourceReplay {
     Erased,
 }
 
+fn slot_version_has_advanced(
+    txn: &redb::WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<bool, MetadataSinkError> {
+    let versions = txn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
+    let version = versions.get(memory_id.slot()).map_err(transient)?;
+    Ok(version.is_some_and(|version| version.value() > memory_id.version()))
+}
+
 #[cfg(target_os = "linux")]
 fn classify_encode_source_replay(
     txn: &redb::WriteTransaction,
@@ -2052,6 +2061,11 @@ impl PublishedSpaceRecords {
                 check_encode_source_replay(txn, body.memory_id, source, replay)?;
                 return Ok(receipt);
             }
+            (SpaceEncodeReceiptInsert::ExactRepeat, None)
+                if slot_version_has_advanced(txn, body.memory_id)? =>
+            {
+                return Ok(receipt);
+            }
             (SpaceEncodeReceiptInsert::Inserted, None) => {}
             _ => {
                 return Err(MetadataSinkError::Corruption(
@@ -2210,6 +2224,11 @@ impl PublishedSpaceRecords {
                             (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
                                 let source = decode_encode_source(body, record.sealed_source())?;
                                 check_encode_source_replay(&txn, body.memory_id, source, replay)?;
+                                receipts.push(receipt);
+                            }
+                            (SpaceEncodeReceiptInsert::ExactRepeat, None)
+                                if slot_version_has_advanced(&txn, body.memory_id)? =>
+                            {
                                 receipts.push(receipt);
                             }
                             (SpaceEncodeReceiptInsert::Inserted, None) => {
@@ -2537,15 +2556,18 @@ impl PublishedSpaceRecords {
                     let body = record
                         .body_for(identity, namespace)
                         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                    let replay =
-                        classify_encode_source_replay(&txn, body.memory_id, |_, _| Ok(()))?
-                            .ok_or_else(|| {
-                                MetadataSinkError::Corruption(
-                                    "space transaction receipt and memory row disagree".into(),
-                                )
-                            })?;
-                    let source = decode_encode_source(body, record.sealed_source())?;
-                    check_encode_source_replay(&txn, body.memory_id, source, replay)?;
+                    match classify_encode_source_replay(&txn, body.memory_id, |_, _| Ok(()))? {
+                        Some(replay) => {
+                            let source = decode_encode_source(body, record.sealed_source())?;
+                            check_encode_source_replay(&txn, body.memory_id, source, replay)?;
+                        }
+                        None if slot_version_has_advanced(&txn, body.memory_id)? => {}
+                        None => {
+                            return Err(MetadataSinkError::Corruption(
+                                "space transaction receipt and memory row disagree".into(),
+                            ));
+                        }
+                    }
                     let expected = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
                         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                     receipts.push(expected);
@@ -2940,17 +2962,10 @@ impl MetadataDb {
         let memory_id = p.memory_id;
         let slot_id = memory_id.slot();
         let slot_version = memory_id.version();
-        {
-            let versions = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
-            if versions
-                .get(slot_id)
-                .map_err(transient)?
-                .is_some_and(|version| version.value() > slot_version)
-            {
-                return Err(MetadataSinkError::Corruption(
-                    "ENCODE source revision predates the recorded slot version".into(),
-                ));
-            }
+        if slot_version_has_advanced(wtxn, memory_id)? {
+            return Err(MetadataSinkError::Corruption(
+                "ENCODE source revision predates the recorded slot version".into(),
+            ));
         }
 
         // Stamp the dedup back-reference on the memory row when the
@@ -4112,6 +4127,140 @@ mod tests {
     };
     use brain_storage::wal::{payload::ForgetReason, Lsn};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+    #[cfg(target_os = "linux")]
+    fn assert_replayed_encode_with_missing_row(reclaimed: bool) {
+        use crate::space_txn_receipt::MAX_SPACE_TXN_RECEIPTS;
+        use brain_storage::wal::payload::ReclaimPayload;
+
+        let namespace = NamespaceId(7);
+        let (_root, db, pin, active) = published_link_replay::open_records(0);
+        let identity = pin.identity();
+        let scope = RowScope::new(namespace, identity.space());
+        let keys = InMemoryEntityKeys::new([9; 32]);
+        let [standalone_id, member_id] =
+            [1, 2].map(|slot| MemoryId::pack(namespace.raw(), slot, 1));
+        let encode = |id, request| {
+            let sealed = seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
+            let mut body = fingerprint_test_body(id, namespace, identity.space(), request, [0; 32]);
+            body.deduplicate = false;
+            body.content_hash = None;
+            body.sealed_text = sealed.sealed_text;
+            body.text_len = sealed.text_len;
+            SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+        };
+        let record = encode(standalone_id, 14);
+        let group = SpaceTransactionPayload::new(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([17; 16])),
+            vec![encode(member_id, 15)],
+        )
+        .unwrap();
+        let apply_record =
+            || pin.commit_space_encode_with_keys(&db, namespace, active, Lsn(42), &record, &keys);
+        let apply_group = || {
+            pin.commit_space_transaction_with_keys(&db, namespace, active, Lsn(43), &group, &keys)
+        };
+        let committed_record = apply_record().unwrap();
+        let committed_group = apply_group().unwrap();
+
+        for (lsn, id) in [(44, standalone_id), (45, member_id)] {
+            if reclaimed {
+                db.apply_reclaim(
+                    lsn,
+                    &ReclaimPayload {
+                        slot_id: id.slot(),
+                        old_version: id.version(),
+                        new_version: id.version() + 1,
+                        memory_id: id,
+                        at_unix_nanos: 100,
+                    },
+                )
+                .unwrap();
+            } else {
+                let write = db.write_txn().unwrap();
+                assert!(write
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .remove(id.to_be_bytes())
+                    .unwrap()
+                    .is_some());
+                write.commit().unwrap();
+            }
+        }
+
+        let standalone = apply_record();
+        let transaction = apply_group();
+        if reclaimed {
+            assert_eq!(standalone.unwrap(), committed_record);
+            assert_eq!(transaction.unwrap(), committed_group);
+        } else {
+            assert!(
+                matches!(standalone, Err(MetadataSinkError::Corruption(message))
+                if message == "scoped ENCODE memory row and committed receipt disagree")
+            );
+            assert!(
+                matches!(transaction, Err(MetadataSinkError::Corruption(message))
+                if message == "space transaction receipt and memory row disagree")
+            );
+        }
+        let assert_rows_absent = || {
+            let read = db.read_txn().unwrap();
+            let rows = read.open_table(MEMORIES_TABLE).unwrap();
+            for id in [standalone_id, member_id] {
+                assert!(rows.get(id.to_be_bytes()).unwrap().is_none());
+            }
+        };
+        assert_rows_absent();
+
+        let write = db.write_txn().unwrap();
+        for index in 0..MAX_SPACE_TXN_RECEIPTS {
+            let newer = SpaceTxnReceipt::new(
+                identity,
+                TxnId(uuid::Uuid::from_u128(index as u128 + 1)),
+                [0xB2; 32],
+                Lsn(46 + index as u64),
+                100,
+                0,
+            )
+            .unwrap();
+            insert_space_txn_receipt(&write, newer).unwrap();
+        }
+        write.commit().unwrap();
+        assert!(
+            read_space_txn_receipt_for_repair(
+                &db.read_txn().unwrap(),
+                identity,
+                group.transaction_id()
+            )
+            .unwrap()
+            .is_none(),
+            "the original transaction receipt must be evicted before replay"
+        );
+
+        let evicted_transaction = apply_group();
+        if reclaimed {
+            assert_eq!(evicted_transaction.unwrap(), committed_group);
+        } else {
+            assert!(
+                matches!(evicted_transaction, Err(MetadataSinkError::Corruption(message))
+                if message == "space transaction receipt and memory row disagree")
+            );
+        }
+        assert_rows_absent();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replayed_encode_of_a_reclaimed_memory_is_already_applied() {
+        assert_replayed_encode_with_missing_row(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replayed_encode_with_a_missing_row_and_no_reclaim_is_corruption() {
+        assert_replayed_encode_with_missing_row(false);
+    }
 
     fn seed_forget(db: &MetadataDb, lsn: u64, at: u64, payload: &ForgetPayload) {
         let txn = db.write_txn().unwrap();
