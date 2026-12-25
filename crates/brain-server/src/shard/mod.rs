@@ -1959,6 +1959,17 @@ pub enum ShardOpError {
 // Public handle types
 // ---------------------------------------------------------------------------
 
+/// An event or a count of events missed by the shard's live feed.
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The shard feed stores events inline"
+)]
+pub enum ShardFeedItem {
+    Event(EventEnvelope),
+    Missed(u64),
+}
+
 /// Cloneable, `Send + Sync` handle the connection layer (Tokio) holds.
 /// Each clone holds a `flume::Sender`. When every clone drops, the
 /// shard's request channel closes and the executor's main loop exits.
@@ -1975,14 +1986,8 @@ pub struct ShardHandle {
     #[cfg(feature = "telemetry")]
     span_ready: Receiver<std::time::Instant>,
     dispatch_permits: Receiver<()>,
-    /// Cross-shard event-feed. The shard's
-    /// `fanout_task` drains `OpsContext::events` (brain-ops's
-    /// in-process broadcast bus) and publishes each envelope through
-    /// this channel. The connection layer's `SubscriptionRegistry`
-    /// owns the single Receiver clone; per-subscription tasks
-    /// observe events via a connection-side `tokio::sync::broadcast`
-    /// bridge fed from this Receiver.
-    events: Receiver<EventEnvelope>,
+    /// Events and missed-event counts for the connection layer's shard bridge.
+    events: Receiver<ShardFeedItem>,
     /// Absolute path to this shard's WAL directory. Surfaced so the
     /// connection layer's subscribe-replay path (`run_subscription_task`'s
     /// replay prologue) can open a [`brain_storage::wal::reader::WalReader`]
@@ -2051,7 +2056,7 @@ impl ShardHandle {
     /// receiver to count / reply to requests.
     #[cfg(test)]
     fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
-        let (_events_tx, events_rx) = flume::bounded::<EventEnvelope>(1);
+        let (_events_tx, events_rx) = flume::bounded::<ShardFeedItem>(1);
         Self {
             namespace_stores: None,
             derivation_backlog: space_operations::SpaceDerivationBacklog::default(),
@@ -2207,11 +2212,9 @@ impl ShardHandle {
         self.writer_metrics.clone()
     }
 
-    /// Per-shard event feed. Cloning the Receiver shares the underlying
-    /// queue (flume Receivers are SPMC-safe); the connection layer
-    /// typically clones once and bridges into a tokio `broadcast`.
+    /// Share the shard feed queue with the connection layer's broadcast bridge.
     #[must_use]
-    pub fn events(&self) -> Receiver<EventEnvelope> {
+    pub fn events(&self) -> Receiver<ShardFeedItem> {
         self.events.clone()
     }
 
@@ -4470,24 +4473,35 @@ fn register_phase8_workers(
 // Fanout lag observability
 // ---------------------------------------------------------------------------
 
-/// Process-global count of shard-fanout events skipped because a broadcast
-/// subscriber lagged behind. A non-zero value means at least one live
-/// subscriber missed an LSN and must resync: the per-shard broadcast can no
-/// longer honour the "every event or an explicit resync signal" contract for
-/// that subscriber. Kept observable (never silently swallowed) so the gap is
-/// detectable; PromQL `rate()` over this surfaces sustained overload.
+/// Process-global count of events skipped by shard fan-out.
 static FANOUT_LAGGED_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Record `skipped` fanout events lost to a lagging broadcast subscriber:
-/// bump the process-global counter and emit a warning. Called from the
-/// per-shard fanout task's `Lagged` arm instead of silently continuing, so a
-/// dropped event is always at least logged and counted.
+/// Count skipped shard events and warn about the lag.
 fn record_fanout_lag(skipped: u64) {
     FANOUT_LAGGED_EVENTS.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
-    warn!(
-        skipped,
-        "shard fanout lagged: broadcast subscriber dropped events; live subscribers see an LSN gap and must resync"
-    );
+    warn!(skipped, "shard fan-out lagged and missed events");
+}
+
+/// Relay live events and report upstream gaps to the shard feed.
+pub async fn fanout_task(
+    mut rx: tokio::sync::broadcast::Receiver<EventEnvelope>,
+    events_tx: Sender<ShardFeedItem>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        let item = match rx.recv().await {
+            Ok(event) => ShardFeedItem::Event(event),
+            Err(RecvError::Lagged(skipped)) => {
+                record_fanout_lag(skipped);
+                ShardFeedItem::Missed(skipped)
+            }
+            Err(RecvError::Closed) => break,
+        };
+        if events_tx.send_async(item).await.is_err() {
+            break;
+        }
+    }
 }
 
 /// Read the process-global fanout-lag counter. Test/introspection hook.
@@ -5858,10 +5872,8 @@ fn spawn_shard_with_bounds(
 
     // ---- 5. Spawn the Glommio executor + build the rest of the stack -----
     let (tx, rx) = flume::bounded::<ShardRequest>(cfg.channel_capacity);
-    // Cross-shard event feed. The Glommio closure spawns a
-    // fanout_task that drains `ops.events` into this channel; the
-    // connection layer reads the Receiver via `ShardHandle::events()`.
-    let (events_tx, events_rx) = flume::bounded::<EventEnvelope>(1024);
+    // The connection bridge receives live events and missed-event counts.
+    let (events_tx, events_rx) = flume::bounded::<ShardFeedItem>(1024);
     // A shard's executor is schedulable on any core. The alternative,
     // `Placement::Fixed`, was reachable only through a spawn-config field that
     // defaulted to none, that `spawn_shards` never set, and that no
@@ -6593,45 +6605,11 @@ fn spawn_shard_with_bounds(
                 .with_shard_count(total_shards_for_ops),
             );
 
-            // Spawn the per-shard fanout task: drains the in-process
-            // broadcast EventBus (`ops.events`) into the cross-shard
-            // flume Sender we set up before entering the closure. The
-            // connection layer reads the matching Receiver via
-            // `ShardHandle::events()`.
-            //
-            // `tokio::sync::broadcast::Receiver` is runtime-agnostic
-            // (atomics + Waker, no tokio I/O); polling its `recv()`
-            // future inside Glommio is sound. `Lagged` means this
-            // fanout receiver fell behind and the broadcast buffer
-            // overwrote events before we forwarded them: we can't
-            // recover the dropped envelopes, but we must not swallow
-            // the gap — `record_fanout_lag` counts + warns so a live
-            // subscriber's missing LSN is observable (resync required).
-            let mut __fanout_task: Option<glommio::Task<()>> = None;
-            {
-                let event_bus = ops.events.clone();
-                let events_tx = events_tx.clone();
-                let fanout = async move {
-                    let mut rx = event_bus.receiver();
-                    loop {
-                        match rx.recv().await {
-                            Ok(env) => {
-                                if events_tx.send_async(env).await.is_err() {
-                                    // Connection layer dropped the Receiver
-                                    // (e.g. server shutting down).
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                record_fanout_lag(skipped);
-                                continue;
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                };
-                __fanout_task = Some(glommio::spawn_local(fanout.in_current_span()));
-            }
+            // Fan-out forwards missed-event counts so live subscriptions are
+            // told how many events they missed when the shard feed falls behind.
+            let __fanout_task = Some(glommio::spawn_local(
+                fanout_task(ops.events.receiver(), events_tx.clone()).in_current_span(),
+            ));
 
             // The shard must open its WAL before accepting requests.
             let wal_open_result = if segments_present {
@@ -11391,19 +11369,12 @@ mod tests {
 
     #[test]
     fn fanout_lag_is_counted_not_silently_swallowed() {
-        // The fanout task's `Lagged` arm routes through `record_fanout_lag`
-        // instead of a bare `continue`; a dropped event must always leave an
-        // observable trace (counter + warn). Assert on a delta because the
-        // counter is process-global and other tests may touch it in parallel.
         let before = fanout_lagged_events();
         record_fanout_lag(3);
         record_fanout_lag(5);
         let after = fanout_lagged_events();
-        assert_eq!(
-            after - before,
-            8,
-            "fanout lag must accumulate skipped-event counts, not be swallowed"
-        );
+        // Other shards may record lag in the same process.
+        assert!(after - before >= 8, "fan-out must count skipped events");
     }
 
     /// Regression: a delivered-but-unacked quiesce must not strand one

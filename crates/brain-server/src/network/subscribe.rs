@@ -91,7 +91,7 @@ use tracing::{debug, warn, Instrument as _};
 
 use super::dispatch::{LiveRevocation, LiveRevocationError};
 use crate::connection::{JournalMemory, OutgoingFrame, SubscriptionOwnerLease};
-use crate::shard::ShardHandle;
+use crate::shard::{ShardFeedItem, ShardHandle};
 
 /// Capacity of the separate, live business change feed.
 pub const DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY: usize = 1024;
@@ -103,7 +103,7 @@ const OUTPUT_RETRY: Duration = Duration::from_millis(2);
 /// One bridge per shard for live business events and coalescible journal hints.
 #[derive(Clone)]
 pub struct ShardEventHub {
-    per_shard_bus: Arc<Vec<broadcast::Sender<EventEnvelope>>>,
+    per_shard_bus: Arc<Vec<broadcast::Sender<ShardFeedItem>>>,
     journal_hints: Arc<Vec<watch::Sender<()>>>,
     broadcast_capacity: usize,
 }
@@ -143,7 +143,7 @@ impl ShardEventHub {
         self.broadcast_capacity
     }
 
-    fn subscribe_shard(&self, shard_id: ShardId) -> Option<broadcast::Receiver<EventEnvelope>> {
+    fn subscribe_shard(&self, shard_id: ShardId) -> Option<broadcast::Receiver<ShardFeedItem>> {
         self.per_shard_bus
             .get(usize::from(shard_id))
             .map(|tx| tx.subscribe())
@@ -156,13 +156,13 @@ impl ShardEventHub {
 
 async fn bridge_task(
     shard_id: ShardId,
-    events_rx: flume::Receiver<EventEnvelope>,
-    bcast_tx: broadcast::Sender<EventEnvelope>,
+    events_rx: flume::Receiver<ShardFeedItem>,
+    bcast_tx: broadcast::Sender<ShardFeedItem>,
     hint: watch::Sender<()>,
 ) {
-    while let Ok(env) = events_rx.recv_async().await {
+    while let Ok(item) = events_rx.recv_async().await {
         hint.send_replace(());
-        if bcast_tx.receiver_count() != 0 && bcast_tx.send(env).is_err() {
+        if bcast_tx.receiver_count() != 0 && bcast_tx.send(item).is_err() {
             debug!(
                 shard_id,
                 "business feed receivers disconnected during publication"
@@ -433,9 +433,9 @@ impl OpError {
 }
 
 /// Owns the shard's live receiver and translates broadcast gaps into missed-event counts.
-struct LiveFeed(broadcast::Receiver<EventEnvelope>);
+struct LiveFeed(broadcast::Receiver<ShardFeedItem>);
 
-/// A live event, the exact number dropped, or closure of the shard's feed.
+/// A live event, a missed-item count, or closure of the shard's feed.
 #[expect(
     clippy::large_enum_variant,
     reason = "The received live event is stored inline"
@@ -450,8 +450,9 @@ impl LiveFeed {
     /// Reports a gap before yielding the oldest retained event.
     async fn next(&mut self) -> LiveItem {
         match self.0.recv().await {
-            Ok(event) => LiveItem::Event(event),
-            Err(broadcast::error::RecvError::Lagged(missed)) => LiveItem::Missed(missed),
+            Ok(ShardFeedItem::Event(event)) => LiveItem::Event(event),
+            Ok(ShardFeedItem::Missed(missed))
+            | Err(broadcast::error::RecvError::Lagged(missed)) => LiveItem::Missed(missed),
             Err(broadcast::error::RecvError::Closed) => LiveItem::Closed,
         }
     }
@@ -953,8 +954,8 @@ mod slot_reclaim_tests {
     /// A hub with one broadcast bus and no real shard behind it. The
     /// caller keeps the returned `Sender` to publish synthetic events
     /// onto the single shard's channel.
-    pub fn test_hub() -> (ShardEventHub, broadcast::Sender<EventEnvelope>) {
-        let (tx, _keep) = broadcast::channel::<EventEnvelope>(16);
+    pub fn test_hub() -> (ShardEventHub, broadcast::Sender<ShardFeedItem>) {
+        let (tx, _keep) = broadcast::channel::<ShardFeedItem>(16);
         let hub = ShardEventHub {
             per_shard_bus: Arc::new(vec![tx.clone()]),
             journal_hints: Arc::new(vec![watch::channel(()).0]),
@@ -1324,13 +1325,16 @@ mod slot_reclaim_tests {
         let slot = registry
             .reserve(stream_id, SpaceId::NIL)
             .expect("reserve stream");
-        let mut business = registry.hub.subscribe_shard(0).expect("test feed");
+        let mut business = LiveFeed(registry.hub.subscribe_shard(0).expect("test feed"));
         let mut cancel = slot.cancellation();
         tokio::spawn(
             async move {
                 let event = tokio::select! {
                     _ = cancel.wait_for(|cancelled| *cancelled) => return,
-                    event = business.recv() => event.expect("event"),
+                    item = business.next() => item,
+                };
+                let LiveItem::Event(event) = event else {
+                    panic!("expected a live event");
                 };
                 let frame = event_frame(stream_id, event.to_wire()).expect("event frame");
                 assert!(!slot.enqueue(&frame_tx, frame, None, false).await);
@@ -1409,7 +1413,9 @@ mod slot_reclaim_tests {
         // Publish an event; the task wakes, tries to forward it, the
         // send fails (receiver gone), the task returns, and the guard
         // reclaims the slot.
-        event_tx.send(synthetic_event(1)).expect("broadcast send");
+        event_tx
+            .send(ShardFeedItem::Event(synthetic_event(1)))
+            .expect("broadcast send");
 
         wait_for_count(&registry, 0).await;
         assert_eq!(registry.active_count(), 0);
@@ -1427,7 +1433,9 @@ mod slot_reclaim_tests {
         let (frame_tx, frame_rx) = flume::bounded(16);
         drop(frame_rx);
         start_test_feed(&registry, 7, frame_tx);
-        event_tx.send(synthetic_event(1)).expect("broadcast send");
+        event_tx
+            .send(ShardFeedItem::Event(synthetic_event(1)))
+            .expect("broadcast send");
         wait_for_count(&registry, 0).await;
 
         // Same stream_id, fresh live receiver — must not be
@@ -1454,7 +1462,9 @@ mod slot_reclaim_tests {
             let (frame_tx, frame_rx) = flume::bounded(16);
             drop(frame_rx);
             start_test_feed(&registry, id, frame_tx);
-            event_tx.send(synthetic_event(1)).expect("broadcast send");
+            event_tx
+                .send(ShardFeedItem::Event(synthetic_event(1)))
+                .expect("broadcast send");
             wait_for_count(&registry, 0).await;
         }
 
@@ -1476,7 +1486,8 @@ mod live_feed_tests {
         let (hub, tx) = test_hub();
         let mut feed = LiveFeed(hub.subscribe_shard(0).expect("shard zero"));
         for lsn in 1..=40 {
-            tx.send(synthetic_event(lsn)).expect("broadcast send");
+            tx.send(ShardFeedItem::Event(synthetic_event(lsn)))
+                .expect("broadcast send");
         }
         drop(tx);
         drop(hub);
@@ -1486,6 +1497,36 @@ mod live_feed_tests {
             assert!(matches!(feed.next().await, LiveItem::Event(event) if event.lsn == lsn));
         }
         assert!(matches!(feed.next().await, LiveItem::Closed));
+    }
+
+    #[tokio::test]
+    async fn fanout_lag_reaches_every_live_subscription_as_live_lagged() {
+        const RETAINED: u64 = 4;
+        const MISSED: u64 = 6;
+        let (bus_tx, bus_rx) = broadcast::channel::<EventEnvelope>(RETAINED as usize);
+        for lsn in 1..=MISSED + RETAINED {
+            bus_tx.send(synthetic_event(lsn)).expect("shard bus send");
+        }
+        drop(bus_tx);
+
+        let (hub, tx) = test_hub();
+        let mut feeds = std::array::from_fn::<_, 2, _>(|_| {
+            LiveFeed(hub.subscribe_shard(0).expect("shard zero"))
+        });
+        let hint = hub.journal_hints[0].clone();
+        drop(hub);
+
+        let (events_tx, events_rx) = flume::bounded(16);
+        crate::shard::fanout_task(bus_rx, events_tx).await;
+        bridge_task(0, events_rx, tx, hint).await;
+
+        for feed in &mut feeds {
+            assert!(matches!(feed.next().await, LiveItem::Missed(MISSED)));
+            for lsn in MISSED + 1..=MISSED + RETAINED {
+                assert!(matches!(feed.next().await, LiveItem::Event(event) if event.lsn == lsn));
+            }
+            assert!(matches!(feed.next().await, LiveItem::Closed));
+        }
     }
 
     #[test]
