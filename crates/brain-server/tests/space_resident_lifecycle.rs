@@ -7728,6 +7728,7 @@ mod stats_crash {
 
     const NAMESPACE: &str = "tenant_stats_crash";
     const SPACE: Space = Space::new(NAMESPACE, "stats");
+    const SUBJECT: &str = "stats-subject";
     const REQUEST: [u8; 16] = [0x73; 16];
     const CHILD_DATA: &str = "BRAIN_STATS_CRASH_DATA";
     const CHILD_WINDOW: &str = "BRAIN_STATS_CRASH_WINDOW";
@@ -7741,15 +7742,17 @@ mod stats_crash {
     enum Window {
         /// The WAL record is synced; the records store has not committed it.
         Synced,
-        /// The records store committed the write; no response was delivered.
-        Committed,
+        /// The write was acknowledged: its WAL record is durable and the
+        /// records store committed it non-durably, so the crash image holds
+        /// the commit only if a shard checkpoint made it durable first.
+        Acknowledged,
     }
 
     impl Window {
         fn name(self) -> &'static str {
             match self {
                 Self::Synced => "synced",
-                Self::Committed => "committed",
+                Self::Acknowledged => "acknowledged",
             }
         }
     }
@@ -7828,7 +7831,7 @@ mod stats_crash {
                     } => std::process::exit(CRASH_EXIT),
                 }
             }
-            "committed" => {
+            "acknowledged" => {
                 let server = start_with_real_keystore_drain_disabled(&data).await;
                 let response = encode(&server).await;
                 assert!(response.lsn > 0);
@@ -7885,6 +7888,17 @@ mod stats_crash {
         write
     }
 
+    /// The memories of the store that hold a vector.
+    fn recount_vectors(read: &redb::ReadTransaction) -> u64 {
+        use brain_metadata::tables::vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
+
+        match read.open_table(MEMORY_VECTOR_POINTERS_TABLE) {
+            Ok(table) => table.iter().expect("scan vector pointers").count() as u64,
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(error) => panic!("open vector pointer table: {error}"),
+        }
+    }
+
     /// Every memory row of the space, each checked live and episodic.
     fn recount(read: &redb::ReadTransaction, scope: RowScope) -> Vec<MemoryId> {
         match read.open_table(MEMORIES_TABLE) {
@@ -7936,7 +7950,7 @@ mod stats_crash {
                     }
                 );
                 assert!(matches!(state.stored_bytes, Known::Exact { value }
-                        if value.vectors == rows.len() as u64 * brain_storage::frames::VECTOR_BYTES as u64));
+                        if value.vectors == recount_vectors(read) * brain_storage::frames::VECTOR_BYTES as u64));
                 assert_eq!(count, rows.len() as u64, "cardinality equals the recount");
                 assert!(
                     members.iter().eq(rows.iter().map(|id| id.slot())),
@@ -8010,7 +8024,7 @@ mod stats_crash {
         let data = TempDir::new().expect("isolated deployment");
         let server = start_with_real_keystore_drain_disabled(data.path()).await;
         let mut client = Client::connect(&server, &[NAMESPACE]).await;
-        client.create_space(SPACE, "stats-subject").await;
+        client.create_space(SPACE, SUBJECT).await;
         drop(client);
         let scratch = TempDir::new().expect("isolated control store");
         let (identity, records) = active_records(data.path(), SPACE, Some(scratch.path()));
@@ -8032,10 +8046,13 @@ mod stats_crash {
                     assert!(receipt.is_none(), "no receipt before the records commit");
                     Vec::new()
                 }
-                Window::Committed => {
-                    assert_eq!(receipt.expect("committed receipt").lsn(), lsn);
-                    vec![memory]
-                }
+                Window::Acknowledged => match receipt {
+                    Some(receipt) => {
+                        assert_eq!(receipt.lsn(), lsn, "{what}: the checkpointed receipt");
+                        vec![memory]
+                    }
+                    None => Vec::new(),
+                },
             };
             assert_eq!(
                 indexed_rows(&read, scope),
@@ -8058,26 +8075,49 @@ mod stats_crash {
             .expect("retry completes after restart");
         assert_eq!(retry.memory_id, memory.raw(), "{what}");
         assert_eq!(retry.lsn, lsn.raw(), "{what}");
-        let rebuilding = matches!(image, Image::StatsLost);
-        let recovered = wait_exact(
-            &records,
-            &[memory],
-            rebuilding,
-            &format!("{what}: applied once"),
-        )
-        .await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        client.wait_embedded(SPACE, SUBJECT).await;
+        wait_served_exact(&mut client, &what).await;
+        drop(client);
         server.stop().await;
+        let recovered =
+            wait_exact(&records, &[memory], false, &format!("{what}: applied once")).await;
         assert_eq!(encode_record(data.path(), identity), (lsn, memory));
         recovered
     }
 
+    /// Waits until the running server answers SPACE_STATE with exact stats.
+    async fn wait_served_exact(client: &mut Client, what: &str) {
+        let request = || {
+            RequestBody::SpaceState(brain_protocol::SpaceStateRequest {
+                act_as: SPACE.act_as(SUBJECT),
+            })
+        };
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                match client.call(request()).await {
+                    (_, ResponseBody::SpaceState(state))
+                        if matches!(state.counts, Known::Exact { .. }) =>
+                    {
+                        return;
+                    }
+                    (_, ResponseBody::SpaceState(_)) => {}
+                    (opcode, other) => panic!("{what}: SPACE_STATE failed: {opcode} {other:?}"),
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: served stats never became exact"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_recover_identically_after_crash() {
-        let baseline = recover(Window::Committed, Image::AsCrashed).await;
+        let baseline = recover(Window::Acknowledged, Image::AsCrashed).await;
         for (window, image) in [
             (Window::Synced, Image::AsCrashed),
             (Window::Synced, Image::StatsLost),
-            (Window::Committed, Image::StatsLost),
+            (Window::Acknowledged, Image::StatsLost),
         ] {
             let replayed = recover(window, image).await;
             assert_eq!(replayed.counts, baseline.counts, "{window:?}/{image:?}");
