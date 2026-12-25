@@ -493,9 +493,14 @@ impl EntityHnswIndex {
         self.params
     }
 
-    /// Discard the current index and re-insert each searchable `(EntityId,
-    /// vector)` from `entities`. Tombstones are cleared; the
-    /// underlying `hnsw_rs::Hnsw` is replaced with a fresh instance.
+    /// Replace the index with one holding each searchable `(EntityId,
+    /// vector)` from `entities`. Tombstones are cleared; the underlying
+    /// `hnsw_rs::Hnsw` is a fresh instance.
+    ///
+    /// The replacement is built apart and installed only once every entity
+    /// is in it, so a rebuild that does not finish (a panic in the input or
+    /// in an insert) leaves the index exactly as it was: it is never
+    /// published half-built.
     ///
     /// Duplicate EntityIds in the input are skipped (counted in the
     /// returned report). Callers should pre-filter tombstoned
@@ -505,35 +510,26 @@ impl EntityHnswIndex {
     where
         I: IntoIterator<Item = (EntityId, [f32; VECTOR_DIM])>,
     {
-        // Fresh HNSW + fresh mappings.
-        self.inner = Hnsw::<f32, DistCosine>::new(
-            self.params.m,
-            self.params.capacity_hint,
-            MAX_LAYER,
-            self.params.ef_construction,
-            DistCosine,
-        );
-        self.forward.clear();
-        self.reverse.clear();
-        self.tombstones.clear();
-
+        let mut fresh = Self::new(self.params)?;
         let mut report = RebuildReport::default();
         for (id, vector) in entities {
-            if self.reverse.contains_key(&id) {
+            if fresh.reverse.contains_key(&id) {
                 report.duplicates_skipped += 1;
                 continue;
             }
             let Some(direction) = UnitDirection::new(&vector) else {
                 continue;
             };
-            let internal_id = u32::try_from(self.forward.len())
+            let internal_id = u32::try_from(fresh.forward.len())
                 .expect("invariant: rebuilt entity count never reaches u32::MAX");
-            self.forward.push(Some(id));
-            self.reverse.insert(id, internal_id);
-            self.inner
+            fresh.forward.push(Some(id));
+            fresh.reverse.insert(id, internal_id);
+            fresh
+                .inner
                 .insert_slice((direction.as_slice(), internal_id as usize));
             report.inserted += 1;
         }
+        *self = fresh;
         Ok(report)
     }
 }
