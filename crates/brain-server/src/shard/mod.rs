@@ -9047,11 +9047,14 @@ fn recover_memory_index(
         let reconciled = vectors.iter().all(|(id, vector)| {
             if index.contains(*id) {
                 !index.is_tombstoned(*id)
-            } else if index.insert(*id, vector).is_ok() {
-                inserted += 1;
-                true
             } else {
-                false
+                match index.insert(*id, vector) {
+                    Ok(added) => {
+                        inserted += u64::from(added);
+                        true
+                    }
+                    Err(_) => false,
+                }
             }
         });
         if reconciled {
@@ -12378,6 +12381,37 @@ mod tests {
             assert_eq!(dir, older);
             assert_eq!(manifest.checkpoint_id, 1);
         }
+    }
+
+    #[test]
+    fn memory_index_recovery_from_snapshot_counts_only_searchable_vectors() {
+        let params = IndexParams::default();
+        let existing = MemoryId::pack(0, 1, 1);
+        let searchable = MemoryId::pack(0, 2, 1);
+        let directionless = MemoryId::pack(0, 3, 1);
+        let mut existing_vector = [0.0; VECTOR_DIM];
+        existing_vector[0] = 1.0;
+        let mut new_vector = [0.0; VECTOR_DIM];
+        new_vector[1] = 1.0;
+
+        let mut snapshot = HnswIndex::new(params).unwrap();
+        assert!(snapshot.insert(existing, &existing_vector).unwrap());
+        let scan = brain_workers::hnsw_maint::RebuildScan::new(vec![
+            (existing, existing_vector),
+            (directionless, [0.0; VECTOR_DIM]),
+            (searchable, new_vector),
+        ]);
+
+        let (index, summary) = recover_memory_index(params, Some(snapshot), scan).unwrap();
+
+        assert_eq!(summary.source, RecoverySource::Snapshot);
+        assert_eq!(summary.inserted, 1);
+        assert_eq!(index.len(), 2);
+        assert_eq!(
+            index.search(&new_vector, 1, None, |_| true)[0].0,
+            searchable
+        );
+        assert!(!index.contains(directionless));
     }
 
     #[test]
