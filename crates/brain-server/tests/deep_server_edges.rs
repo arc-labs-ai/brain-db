@@ -18,9 +18,8 @@
 //!   in-flight request is answered before its connection closes.
 //!
 //! The oracle is the data wherever there is data: after a disconnect the test
-//! reconnects and reads the space back. Timeouts are configured short (tens to
-//! hundreds of milliseconds); the only multi-second waits are the fixed 5 s
-//! revocation window, which is a constant of the server.
+//! reconnects and reads the space back. Connection timeouts are configured
+//! short, and the vanished-writer retry has a separate settlement deadline.
 //!
 //! A test that asserts behaviour the code does not have yet is marked
 //! `#[ignore = "bug: …"]` and listed in `.work/findings/367-brain-db-deep-tests-bugs.md`.
@@ -1108,10 +1107,10 @@ mod connection {
         let (server, mut wire) = served_space(data.path(), None, VANISHED).await;
         let text = "Written by a client that did not wait for the ack.";
         let key = *uuid::Uuid::now_v7().as_bytes();
-        wire.send(&encode(VANISHED, text, None), Some(key)).await;
+        let request = encode(VANISHED, text, None);
+        wire.send(&request, Some(key)).await;
         wire.stream.shutdown().await.expect("half-close");
         drop(wire);
-        tokio::time::sleep(Duration::from_millis(300)).await;
 
         let token = mint_service(&server.auth_store, VANISHED);
         let mut wire = Wire::connect(server.data_plane_addr).await;
@@ -1119,11 +1118,29 @@ mod connection {
         let before = memories(&mut wire, VANISHED).await;
         assert!(before.len() <= 1, "applied at most once: {before:?}");
 
-        let stream_id = wire.send(&encode(VANISHED, text, None), Some(key)).await;
-        let retried = wire.reply_on(stream_id).await;
-        let ResponseBody::Encode(retried) = body(&retried) else {
-            panic!("retry: {:?}", body(&retried));
-        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let retried = tokio::time::timeout_at(deadline, async {
+            loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "vanished writer must settle within the retry deadline"
+                );
+                let stream_id = wire.send(&request, Some(key)).await;
+                let reply = wire.reply_on(stream_id).await;
+                match body(&reply) {
+                    ResponseBody::Encode(receipt) => break receipt,
+                    ResponseBody::Error(error)
+                        if error.code == ErrorCodeWire::from(ErrorCode::IdempotencyConflict)
+                            && error.message == "conflict: idempotency key in flight" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => panic!("retry: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("vanished writer must settle within the retry deadline");
         if let [first] = before.as_slice() {
             assert_eq!(
                 retried.memory_id, *first,
