@@ -190,7 +190,8 @@ impl MemoryLexicalRanking {
 
 struct CoveredHits {
     frontier: CheckedLexicalFrontier,
-    ids: HashSet<MemoryId>,
+    /// The hits whose rows the frontier covers in the recall's snapshot.
+    covered: HashSet<MemoryId>,
     eligible: Vec<RankedItem>,
 }
 
@@ -284,7 +285,7 @@ where
     let mut merge_dropped = 0;
     let ranking = match covered {
         Ok(mut covered) => {
-            let coverage = LexicalCoverage::new(covered.frontier, &covered.ids);
+            let coverage = LexicalCoverage::new(covered.frontier, &covered.covered);
             let mut uncovered = native(Some(&coverage))?;
             if coverage.missed_match() {
                 Err(MemoryLexicalFallback::MissingCoveredMatch)
@@ -391,6 +392,7 @@ fn covered_memory_hits(
     let at_pinned_tip = frontier.frontier().through_lsn() == pinned_lsn;
     let mut ids = HashSet::with_capacity(hits.len());
     let mut eligible = Vec::with_capacity(hits.len());
+    let mut covered = HashSet::with_capacity(hits.len());
     for hit in hits {
         read.context.check()?;
         let RankedItemId::Memory(id) = hit.id else {
@@ -412,13 +414,16 @@ fn covered_memory_hits(
             }
             continue;
         };
-        if frontier.covers(&row) && accepts(&row) {
-            eligible.push(hit);
+        if frontier.covers(&row) {
+            covered.insert(id);
+            if accepts(&row) {
+                eligible.push(hit);
+            }
         }
     }
     Ok(Ok(CoveredHits {
         frontier,
-        ids,
+        covered,
         eligible,
     }))
 }

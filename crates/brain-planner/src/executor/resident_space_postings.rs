@@ -182,15 +182,17 @@ impl CheckedLexicalFrontier {
 
 pub struct LexicalCoverage<'a> {
     frontier: CheckedLexicalFrontier,
-    search_hits: &'a HashSet<MemoryId>,
+    covered_hits: &'a HashSet<MemoryId>,
     missing_match: Cell<bool>,
 }
 
 impl<'a> LexicalCoverage<'a> {
-    pub fn new(frontier: CheckedLexicalFrontier, search_hits: &'a HashSet<MemoryId>) -> Self {
+    /// `covered_hits` are the search's hits whose rows `frontier` covers in
+    /// the recall's snapshot.
+    pub fn new(frontier: CheckedLexicalFrontier, covered_hits: &'a HashSet<MemoryId>) -> Self {
         Self {
             frontier,
-            search_hits,
+            covered_hits,
             missing_match: Cell::new(false),
         }
     }
@@ -199,10 +201,17 @@ impl<'a> LexicalCoverage<'a> {
         self.missing_match.get()
     }
 
+    /// Whether the search already answered for `id`: it returned `id` and the
+    /// frontier covers its row, so the postings traversal neither ranks it nor
+    /// reads its row again.
+    fn answered(&self, id: MemoryId) -> bool {
+        self.covered_hits.contains(&id)
+    }
+
     fn excludes(&self, row: &MemoryMetadata) -> bool {
         if self.frontier.covers(row) {
             // A covered current match must be present in the complete shortlist.
-            if !self.search_hits.contains(&row.memory_id()) {
+            if !self.answered(row.memory_id()) {
                 self.missing_match.set(true);
             }
             return true;
@@ -457,7 +466,9 @@ impl ResidentSpaceUse {
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
                 }
-                if overlay.is_some_and(|overlay| overlay.shadows(id)) {
+                if overlay.is_some_and(|overlay| overlay.shadows(id))
+                    || coverage.is_some_and(|coverage| coverage.answered(id))
+                {
                     continue;
                 }
                 let Some(row) = self.read_memory_from(memories, id)? else {
