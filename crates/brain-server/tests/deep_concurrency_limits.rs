@@ -581,10 +581,10 @@ mod same_space_writes {
                 .supersedes()
                 .is_some_and(|of| originals.contains(&of.raw())));
         }
-        // A replacement is written with duplicates allowed, so it is never
-        // dedup-indexed, and every original's fingerprint left with its
-        // forget: the space holds no fingerprint at all.
-        census.assert_fingerprints_name(&BTreeSet::new());
+        // Every replacement stores its fingerprint, and every original's
+        // fingerprint left with its forget: the fingerprints name exactly
+        // the surviving replacements.
+        census.assert_fingerprints_name(&replacements);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
