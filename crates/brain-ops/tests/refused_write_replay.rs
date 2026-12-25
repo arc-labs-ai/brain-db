@@ -371,7 +371,6 @@ fn encode_member(
         edges: Vec::new(),
         request_hash: [3; 32],
         response_payload: Vec::new(),
-        deduplicate: false,
         content_hash: None,
         created_at_unix_nanos: at,
         subject: None,

@@ -1,8 +1,8 @@
-//! `fingerprints` table: the per-shard opt-in content-dedup index, and the
-//! per-partition MAC key its digests are computed under.
+//! `fingerprints` table: the per-shard content index and the per-partition
+//! MAC key used to compute its digests.
 //!
-//! When an `EncodeRequest` arrives with `deduplicate = true`, the substrate
-//! consults this table; on a hit, the existing `MemoryId` is returned
+//! Every newly allocated memory enters the index. Only an ENCODE without
+//! `allow_duplicates` consults it. A hit returns the existing `MemoryId`
 //! without allocating a new slot.
 //!
 //! ## The digest is keyed, and the key is erasable

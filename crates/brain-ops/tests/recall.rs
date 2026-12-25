@@ -706,7 +706,6 @@ fn memories_recall_neighbour_filters() {
                     edges: Vec::new(),
                     request_hash: [slot as u8; 32],
                     response_payload: Vec::new(),
-                    deduplicate: false,
                     content_hash: None,
                     created_at_unix_nanos: fix.ingested_at + slot,
                     subject: None,

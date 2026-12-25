@@ -373,16 +373,17 @@ pub fn space_encode_to_wal_payload(
     keys: &dyn SubjectDataKeys,
 ) -> Result<SpaceEncodePayload, SpaceEncodeWalError> {
     let write = intent.write();
-    let [phase @ Phase::UpsertMemory {
-        deduplicate,
-        content_hash,
-        subject,
-        ..
-    }] = write.phases.as_slice()
-    else {
+    let [phase @ Phase::UpsertMemory { subject, .. }] = write.phases.as_slice() else {
         return Err(SpaceEncodeWalError::ExpectedMemoryUpsert);
     };
-    if *deduplicate && content_hash.is_none() {
+    if matches!(
+        phase,
+        Phase::UpsertMemory {
+            deduplicate: true,
+            content_hash: None,
+            ..
+        }
+    ) {
         return Err(SpaceEncodeWalError::MissingContentDigest);
     }
     let sealed_source = intent
@@ -428,7 +429,6 @@ fn encode_memory_body(
         tier,
         embedding_model_fp,
         content_hash,
-        deduplicate,
         ingested_at,
         ..
     } = phase
@@ -475,7 +475,6 @@ fn encode_memory_body(
                 edges: Vec::new(),
                 request_hash,
                 response_payload: Vec::new(),
-                deduplicate: *deduplicate,
                 created_at_unix_nanos: *ingested_at,
                 // Pinned, not re-derived at replay: which end user contributed
                 // this memory and at what tier it was written exist nowhere but
@@ -2007,7 +2006,7 @@ mod tests {
             ep.edges.is_empty(),
             "unified path puts edges in their own phases"
         );
-        assert!(ep.deduplicate);
+        assert!(ep.content_hash.is_some());
         assert!(ep.sealed_source_context.is_empty());
     }
 

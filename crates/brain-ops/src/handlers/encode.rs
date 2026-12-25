@@ -598,7 +598,6 @@ mod tests {
             edges: vec![],
             request_hash: [4; 32],
             response_payload: vec![],
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: 1_000,
             subject: None,
