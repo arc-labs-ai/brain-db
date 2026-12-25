@@ -28,6 +28,8 @@
 mod erase;
 pub mod memory;
 pub mod merge_policy;
+#[cfg(target_os = "linux")]
+mod purge;
 pub mod rebuild;
 pub mod statement;
 mod updates;

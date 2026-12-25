@@ -23,7 +23,6 @@ use brain_metadata::tables::memory::MemoryMetadata;
 use brain_metadata::{source_derived_texts, RowScope, TextReader};
 use brain_storage::SpaceIdentity;
 use flume::{bounded, Receiver, Sender};
-use tantivy::index::SegmentId;
 use tantivy::schema::Field;
 use tantivy::{Index, IndexWriter, TantivyDocument, TantivyError, Term};
 use thiserror::Error;
@@ -31,6 +30,8 @@ use thiserror::Error;
 use tracing::Instrument as _;
 use tracing::{error, warn};
 
+#[cfg(target_os = "linux")]
+use super::purge::purge_deletes;
 #[cfg(target_os = "linux")]
 use super::rebuild::{MemoryRepairAck, MemoryRepairRequest};
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
@@ -1690,7 +1691,14 @@ fn flush_documents(
         commit_with_retry(&mut open.writer, &open.fields.handle, coverage)?;
     }
     if purge {
-        purge_merged_deletes(&mut open.writer);
+        if let Err(error) = purge_deletes(&mut open.writer) {
+            warn!(
+                target: "brain_ops::text_indexer",
+                stage = error.stage(),
+                %error,
+                "hard forget: text index purge failed",
+            );
+        }
     }
     Ok(deferred)
 }
@@ -1703,50 +1711,6 @@ fn fail_coverage(coverage: &mut MemoryTextCoverage, error: &TantivyError) {
         %error,
         "memory text indexer write failed; coverage unavailable",
     );
-}
-
-/// Rewrite segments carrying hard-forgotten documents after committing their deletions.
-#[cfg(target_os = "linux")]
-fn purge_merged_deletes(writer: &mut IndexWriter) {
-    let with_deletes: Vec<SegmentId> = match writer.index().searchable_segment_metas() {
-        Ok(metas) => metas
-            .iter()
-            .filter(|m| m.num_deleted_docs() > 0)
-            .map(tantivy::index::SegmentMeta::id)
-            .collect(),
-        Err(err) => {
-            warn!(
-                target: "brain_ops::text_indexer",
-                error = %err,
-                "hard forget: could not read segment metas for purge; bytes evicted on next merge",
-            );
-            return;
-        }
-    };
-
-    if with_deletes.is_empty() {
-        // No segment retained the deleted doc (e.g. it was added and
-        // deleted before ever being committed to a segment) — nothing to
-        // compact.
-        return;
-    }
-
-    if let Err(err) = writer.merge(&with_deletes).wait() {
-        warn!(
-            target: "brain_ops::text_indexer",
-            error = %err,
-            "hard forget: force-merge failed; bytes evicted on next merge",
-        );
-        return;
-    }
-
-    if let Err(err) = writer.garbage_collect_files().wait() {
-        warn!(
-            target: "brain_ops::text_indexer",
-            error = %err,
-            "hard forget: garbage collect failed; superseded segment files linger until next GC",
-        );
-    }
 }
 
 /// Convenience: hold both the dispatcher and the receiver until
