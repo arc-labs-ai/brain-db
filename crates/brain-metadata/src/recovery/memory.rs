@@ -4479,6 +4479,8 @@ mod tests {
             MemoryId::pack(NAMESPACE.raw(), slot, 1)
         }
 
+        mod reclaim_member_namespace_tests;
+
         fn reclaim_group(
             identity: SpaceIdentity,
             tombstones: &[(MemoryId, u64)],
