@@ -342,3 +342,38 @@ fn fixture_from_parts(parts: ShardParts, embedder: Arc<dyn Dispatcher>) -> Shard
         tenant,
     }
 }
+
+/// A worker clock whose every monotonic reading is `step` later than the one before, at one
+/// fixed Unix instant.
+#[cfg(test)]
+pub struct SteppingClock {
+    start: std::time::Instant,
+    step: std::time::Duration,
+    readings: std::cell::Cell<u32>,
+    unix_nanos: u64,
+}
+
+#[cfg(test)]
+impl SteppingClock {
+    pub fn new(step: std::time::Duration, unix_nanos: u64) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            start: std::time::Instant::now(),
+            step,
+            readings: std::cell::Cell::new(0),
+            unix_nanos,
+        })
+    }
+}
+
+#[cfg(test)]
+impl crate::WorkerClock for SteppingClock {
+    fn unix_nanos(&self) -> u64 {
+        self.unix_nanos
+    }
+
+    fn monotonic_now(&self) -> std::time::Instant {
+        let reading = self.readings.get();
+        self.readings.set(reading + 1);
+        self.start + self.step * reading
+    }
+}

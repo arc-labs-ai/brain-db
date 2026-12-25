@@ -6904,6 +6904,7 @@ fn spawn_shard_with_bounds(
                 real_writer.clone(),
                 Rc::new(ShardHistoryExpiryOwner(space_operations.clone())),
                 HISTORY_EXPIRY_ROW_BUDGET,
+                Rc::new(brain_workers::SystemWorkerClock),
             );
             scheduler
                 .register(Rc::new(history_expiry), ops.clone())

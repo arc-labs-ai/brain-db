@@ -312,6 +312,7 @@ fn reclaim_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::SteppingClock;
     use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use brain_metadata::tables::text::TEXTS_TABLE;
 
@@ -443,38 +444,6 @@ mod tests {
         assert!(ctx.is_shutdown());
         assert_eq!(owner.calls.borrow().len(), 1);
         assert_eq!(owner.calls.borrow()[0].0, SpaceId::from([1; 16]));
-    }
-
-    /// A clock whose every monotonic reading is `step` later than the one before, at one
-    /// fixed Unix instant.
-    struct SteppingClock {
-        start: std::time::Instant,
-        step: Duration,
-        readings: Cell<u32>,
-        unix_nanos: u64,
-    }
-
-    impl SteppingClock {
-        fn new(step: Duration, unix_nanos: u64) -> Rc<Self> {
-            Rc::new(Self {
-                start: std::time::Instant::now(),
-                step,
-                readings: Cell::new(0),
-                unix_nanos,
-            })
-        }
-    }
-
-    impl WorkerClock for SteppingClock {
-        fn unix_nanos(&self) -> u64 {
-            self.unix_nanos
-        }
-
-        fn monotonic_now(&self) -> std::time::Instant {
-            let reading = self.readings.get();
-            self.readings.set(reading + 1);
-            self.start + self.step * reading
-        }
     }
 
     /// The space sweep runs only in the time the tombstone scan left of the cycle's limit:

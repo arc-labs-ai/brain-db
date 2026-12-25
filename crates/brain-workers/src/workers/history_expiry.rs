@@ -10,7 +10,7 @@ use brain_core::{NamespaceId, SpaceId};
 use brain_ops::RealWriterHandle;
 
 use super::placements::PlacementPass;
-use crate::{SystemWorkerClock, Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
+use crate::{Worker, WorkerClock, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
 /// Expires at most `budget` rows through the exact-space records owner.
 pub trait HistoryExpiryOwner {
@@ -23,7 +23,9 @@ pub trait HistoryExpiryOwner {
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + '_>>;
 }
 
-/// Schedules physical history expiry independently of frame reclamation.
+/// Schedules physical history expiry independently of frame reclamation. Each cycle expires
+/// as of one decision instant and stops at its time limit, both read from the clock the
+/// worker is constructed with.
 pub struct HistoryExpiryWorker {
     pass: PlacementPass,
     owner: Rc<dyn HistoryExpiryOwner>,
@@ -35,14 +37,10 @@ impl HistoryExpiryWorker {
         writer: Arc<RealWriterHandle>,
         owner: Rc<dyn HistoryExpiryOwner>,
         row_budget: NonZeroUsize,
+        clock: Rc<dyn WorkerClock>,
     ) -> Self {
         Self {
-            pass: PlacementPass::new(
-                writer,
-                row_budget,
-                "history expiry",
-                Rc::new(SystemWorkerClock),
-            ),
+            pass: PlacementPass::new(writer, row_budget, "history expiry", clock),
             owner,
             config: WorkerConfig::defaults_for(WorkerKind::HistoryExpiry),
         }
@@ -74,6 +72,9 @@ impl Worker for HistoryExpiryWorker {
         )
     }
 }
+
+#[cfg(test)]
+mod clock_tests;
 
 #[cfg(test)]
 mod tests {
@@ -167,7 +168,12 @@ mod tests {
             refuse_once: Cell::new(true),
             exceed_budget_once: Cell::new(false),
         });
-        let worker = HistoryExpiryWorker::new(writer, owner.clone(), NonZeroUsize::new(2).unwrap());
+        let worker = HistoryExpiryWorker::new(
+            writer,
+            owner.clone(),
+            NonZeroUsize::new(2).unwrap(),
+            Rc::new(crate::SystemWorkerClock),
+        );
         assert_eq!(worker.kind(), WorkerKind::HistoryExpiry);
         assert_eq!(worker.name(), "history_expiry");
         assert!(worker.config().enabled);
@@ -218,7 +224,12 @@ mod tests {
             refuse_once: Cell::new(false),
             exceed_budget_once: Cell::new(true),
         });
-        let worker = HistoryExpiryWorker::new(writer, owner.clone(), NonZeroUsize::new(2).unwrap());
+        let worker = HistoryExpiryWorker::new(
+            writer,
+            owner.clone(),
+            NonZeroUsize::new(2).unwrap(),
+            Rc::new(crate::SystemWorkerClock),
+        );
 
         assert!(matches!(
             worker.run_cycle(&ctx).await,
