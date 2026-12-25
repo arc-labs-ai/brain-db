@@ -501,6 +501,8 @@ impl SpaceOperations {
                 lexical: Arc::clone(&lexical_publisher),
             }),
         )?;
+        let vector_budget =
+            VectorBudget::new(brain_core::bounds::active().space_graph_cache_bytes_per_store);
         Ok(Self {
             stores,
             registry: Arc::new(registry),
@@ -528,10 +530,8 @@ impl SpaceOperations {
                 crate::config::MemoryConfig::default().list_visit_budget(),
             ),
             recall_stages: recall_stages::RecallStageCosts::default(),
-            vector_costs: Arc::default(),
-            vector_budget: VectorBudget::new(
-                brain_core::bounds::active().space_graph_cache_bytes_per_store,
-            ),
+            vector_costs: Arc::new(VectorAccessCosts::with_budget(Arc::clone(&vector_budget))),
+            vector_budget,
             ann_build_workers: NonZeroUsize::new(
                 brain_core::bounds::active().blocking_lanes().min(),
             )
@@ -578,6 +578,9 @@ impl SpaceOperations {
     /// Grants the machine's per-shard index-memory share to the vector budget.
     pub fn with_vector_budget(mut self, bytes: u64) -> Self {
         self.vector_budget = VectorBudget::new(bytes);
+        self.vector_costs = Arc::new(VectorAccessCosts::with_budget(Arc::clone(
+            &self.vector_budget,
+        )));
         self
     }
 

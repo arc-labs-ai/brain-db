@@ -451,7 +451,7 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_share_and_index_refus
         (
             refused,
             format!(
-                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={} regime=unfiltered index=refused(rows={rows} bytes_per_node=648 needed_bytes=6480000 available_bytes=648000)",
+                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={} regime=unfiltered index=disk(rows={rows} bytes_per_node=648 needed_bytes=6480000 available_bytes=648000)",
                 micros(refused.estimate()),
                 micros(refused.share()),
             ),

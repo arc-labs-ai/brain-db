@@ -22,9 +22,10 @@ pub use stats::{
     LexicalState, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError, VectorResidency,
 };
 pub use vector_access::{
-    lists_for_target, AdmittedRows, AnnRefusal, AnnState, ByteCost, CacheTemperature, IndexRequest,
-    IvfAccess, IvfCosts, IvfReady, PredicateMatches, RecallTarget, RescoreDepth, VectorAccess,
-    VectorAccessStats, VectorCosts, VectorPath, VectorRegime, VECTOR_CANDIDATES,
+    lists_for_target, AdmittedRows, AnnRefusal, AnnRoom, AnnState, ByteCost, CacheTemperature,
+    IndexRequest, IvfAccess, IvfCosts, IvfReady, PredicateMatches, RecallTarget, RescoreDepth,
+    VectorAccess, VectorAccessStats, VectorCosts, VectorPath, VectorRegime, VectorTier,
+    VECTOR_CANDIDATES,
 };
 
 #[cfg(test)]

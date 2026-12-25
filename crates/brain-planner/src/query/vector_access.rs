@@ -143,6 +143,56 @@ impl AnnRefusal {
     }
 }
 
+/// The bytes the shard's vector budget can give an in-memory index now: the capacity less
+/// what other structures hold pinned, and what one node of the index keeps resident.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnnRoom {
+    bytes_per_node: u64,
+    available: u64,
+}
+
+impl AnnRoom {
+    #[must_use]
+    pub const fn new(bytes_per_node: u64, available: u64) -> Self {
+        Self {
+            bytes_per_node,
+            available,
+        }
+    }
+
+    /// Admit an index over `rows` nodes, or the refusal saying why they cannot fit.
+    ///
+    /// # Errors
+    /// The nodes need more than the available bytes.
+    pub const fn admit(self, rows: u64) -> Result<(), AnnRefusal> {
+        AnnRefusal::check(rows, self.bytes_per_node, self.available)
+    }
+}
+
+/// Where a space's memory vectors are served from, chosen from bytes against the shard's
+/// budget: a scan while it is cheap enough, an in-memory index while its nodes fit the
+/// budget's room, and the disk index otherwise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorTier {
+    /// The exact scan: no index would save material time.
+    Small,
+    /// The in-memory approximate index.
+    Medium,
+    /// The disk IVF index: an in-memory index over the space's rows cannot fit the budget.
+    Large,
+}
+
+impl VectorTier {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
 /// The recall fraction a disk IVF probe is calibrated to reach.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecallTarget(f32);
@@ -521,6 +571,9 @@ pub struct VectorAccessStats {
     /// The ready index's measured rows re-scored per asked candidate.
     rescore: RescoreDepth,
     admitted: AdmittedRows,
+    /// The budget's room for an in-memory index now; `None` when the caller supplies no
+    /// budget, and only a refusal from an earlier build then sends the space to disk.
+    ann_room: Option<AnnRoom>,
 }
 
 impl VectorAccessStats {
@@ -540,7 +593,22 @@ impl VectorAccessStats {
             max_beam: None,
             rescore: RescoreDepth::measured(0, 0),
             admitted: AdmittedRows::Current,
+            ann_room: None,
         }
+    }
+
+    /// The same statistics with the budget's room for an in-memory index now.
+    #[must_use]
+    pub const fn with_ann_room(self, room: AnnRoom) -> Self {
+        Self {
+            ann_room: Some(room),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn ann_room(&self) -> Option<AnnRoom> {
+        self.ann_room
     }
 
     /// The same statistics for an index whose probes re-score `rescore` rows per candidate.
@@ -687,9 +755,9 @@ pub enum IndexRequest {
     Unneeded,
     /// Build the index: a probe would save material time over the scan.
     Wanted,
-    /// The budget refused the index and the space's rows still cannot fit it, so the lane
-    /// stays exact for that reason.
-    Refused(AnnRefusal),
+    /// An in-memory index over the space's rows cannot fit the budget: the space is served
+    /// from the disk index, and the lane stays exact until that index is published.
+    Disk(AnnRefusal),
 }
 
 /// The memory-vector lane's planned access: its path, the rows it plans over, its estimated
@@ -829,14 +897,21 @@ impl VectorAccess {
             || costs
                 .rest_spread
                 .is_some_and(|spread| exact.saturating_sub(probe) > spread);
+        let wanted = material && probe < exact;
         let index = match stats.ann {
-            AnnState::Refused(refusal) if !refusal.fits(rows) => IndexRequest::Refused(refusal),
-            AnnState::Absent | AnnState::OverBudget | AnnState::Refused(_)
-                if material && probe < exact =>
-            {
-                IndexRequest::Wanted
+            AnnState::Absent | AnnState::OverBudget | AnnState::Refused(_) => {
+                match (stats.ann_room, stats.ann) {
+                    (Some(room), _) if wanted => room
+                        .admit(rows)
+                        .map_or_else(IndexRequest::Disk, |()| IndexRequest::Wanted),
+                    (_, AnnState::Refused(refusal)) if !refusal.fits(rows) => {
+                        IndexRequest::Disk(refusal)
+                    }
+                    _ if wanted => IndexRequest::Wanted,
+                    _ => IndexRequest::Unneeded,
+                }
             }
-            _ => IndexRequest::Unneeded,
+            AnnState::Building | AnnState::Ready { .. } => IndexRequest::Unneeded,
         };
         Self { index, ..scan }
     }
@@ -1004,6 +1079,18 @@ impl VectorAccess {
     #[must_use]
     pub const fn index_request(&self) -> IndexRequest {
         self.index
+    }
+
+    /// The tier this plan serves the space from: the disk index when it probes that index or
+    /// an in-memory index cannot fit, the in-memory index when it probes or asks for one, and
+    /// the scan otherwise.
+    #[must_use]
+    pub const fn tier(&self) -> VectorTier {
+        match (self.path, self.index) {
+            (VectorPath::Ivf { .. }, _) | (_, IndexRequest::Disk(_)) => VectorTier::Large,
+            (VectorPath::Ann { .. }, _) | (_, IndexRequest::Wanted) => VectorTier::Medium,
+            _ => VectorTier::Small,
+        }
     }
 
     /// Whether the share cut the IVF probe below its target depth for this read.
@@ -2197,12 +2284,72 @@ mod tests {
         let refused = VectorAccess::plan(10_000, &stats, NonZeroUsize::MIN);
         assert_eq!(refused.path(), VectorPath::Exact);
         assert!(!refused.ann_wanted());
-        assert_eq!(refused.index_request(), IndexRequest::Refused(refusal));
+        assert_eq!(refused.index_request(), IndexRequest::Disk(refusal));
 
         // Half the rows fit the bytes the refusal found, and the scan still costs a
         // material share: the index is requested again.
         let shrunk = VectorAccess::plan(5_000, &stats, NonZeroUsize::MIN);
         assert!(shrunk.ann_wanted());
         assert_eq!(shrunk.index_request(), IndexRequest::Wanted);
+    }
+
+    #[test]
+    fn a_space_moves_between_memory_and_disk_tiers_as_the_budget_room_changes() {
+        let costs = VectorCosts::new(
+            Some(Duration::from_micros(5)),
+            None,
+            Some(Duration::from_millis(100)),
+        )
+        .with_rest_spread(Duration::from_millis(2));
+        let stats = VectorAccessStats::new(
+            AnnState::Absent,
+            costs,
+            Duration::from_secs(30),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        let rows = 10_000;
+        let bytes_per_node = 100;
+        let needed = rows * bytes_per_node;
+        let tier = |available: u64| {
+            VectorAccess::plan(
+                rows,
+                &stats.with_ann_room(AnnRoom::new(bytes_per_node, available)),
+                NonZeroUsize::MIN,
+            )
+        };
+
+        let fits = tier(needed);
+        assert_eq!(fits.tier(), VectorTier::Medium);
+        assert_eq!(fits.index_request(), IndexRequest::Wanted);
+
+        let short = tier(needed - 1);
+        assert_eq!(short.tier(), VectorTier::Large);
+        assert_eq!(
+            short.index_request(),
+            IndexRequest::Disk(AnnRefusal::check(rows, bytes_per_node, needed - 1).unwrap_err())
+        );
+        assert!(!short.ann_wanted());
+
+        // Room freed again returns the space to memory, even after a build refusal.
+        let refused = VectorAccessStats::new(
+            AnnState::Refused(AnnRefusal::check(rows, bytes_per_node, needed - 1).unwrap_err()),
+            costs,
+            stats.time_left(),
+            stats.ef_search(),
+        )
+        .with_ann_room(AnnRoom::new(bytes_per_node, needed));
+        let freed = VectorAccess::plan(rows, &refused, NonZeroUsize::MIN);
+        assert_eq!(freed.tier(), VectorTier::Medium);
+
+        // A space a scan answers cheaply stays on the scan whatever the room.
+        assert_eq!(
+            VectorAccess::plan(
+                100,
+                &stats.with_ann_room(AnnRoom::new(bytes_per_node, 0)),
+                NonZeroUsize::MIN
+            )
+            .tier(),
+            VectorTier::Small
+        );
     }
 }

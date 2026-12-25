@@ -272,9 +272,9 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
         | VectorRegime::Deepened { extra_round: false } => Ok(()),
     }?;
     match access.index_request() {
-        IndexRequest::Refused(refusal) => write!(
+        IndexRequest::Disk(refusal) => write!(
             output,
-            " index=refused(rows={} bytes_per_node={} needed_bytes={} available_bytes={})",
+            " index=disk(rows={} bytes_per_node={} needed_bytes={} available_bytes={})",
             refusal.rows(),
             refusal.bytes_per_node(),
             refusal.needed(),

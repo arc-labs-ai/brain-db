@@ -1012,7 +1012,7 @@ mod tests {
             NonZeroUsize::MIN,
         );
         assert!(!plan.ann_wanted());
-        assert_eq!(plan.index_request(), IndexRequest::Refused(refusal));
+        assert_eq!(plan.index_request(), IndexRequest::Disk(refusal));
     }
 
     #[test]

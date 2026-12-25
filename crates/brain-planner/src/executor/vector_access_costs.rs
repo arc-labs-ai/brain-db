@@ -1,14 +1,16 @@
 //! The shard's measured costs of slot binding and the memory-vector lane.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use brain_core::deadline::StageShare;
 
 use super::adaptive_cost::AdaptiveCost;
 use super::ivf_probe::ProbeSamples;
-use crate::executor::ResidentSpaceVectors;
-use crate::query::{AnnState, ByteCost, IvfCosts, VectorAccessStats, VectorCosts};
+use super::vector_cache::VectorBudget;
+use crate::executor::{ann_bytes_per_node, ResidentSpaceVectors};
+use crate::query::{AnnRoom, AnnState, ByteCost, IvfCosts, VectorAccessStats, VectorCosts};
 
 /// The shard's adaptive estimate of one slot binding, recorded after every bind stage.
 #[derive(Debug, Default)]
@@ -38,6 +40,9 @@ pub struct VectorAccessCosts {
     ann_probe: AdaptiveCost,
     binding: BindingCost,
     ivf: AdaptiveIvfCosts,
+    /// The shard's vector budget an in-memory index draws on; without one, only a build's
+    /// refusal sends a space to the disk tier.
+    budget: Option<Arc<VectorBudget>>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +87,15 @@ impl AdaptiveByteCost {
 }
 
 impl VectorAccessCosts {
+    /// Costs that plan each space's tier against `budget`'s room for an in-memory index.
+    #[must_use]
+    pub fn with_budget(budget: Arc<VectorBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::default()
+        }
+    }
+
     /// One slot binding that took `elapsed`.
     pub fn record_bind(&self, elapsed: Duration) {
         self.binding.record(elapsed);
@@ -134,6 +148,12 @@ impl VectorAccessCosts {
         };
         let stats = VectorAccessStats::new(ann, costs, time_left, ef_search)
             .with_rescore_depth(vectors.memory_ann().rescore_depth());
+        let stats = match &self.budget {
+            Some(budget) => {
+                stats.with_ann_room(AnnRoom::new(ann_bytes_per_node(params), budget.unpinned()))
+            }
+            None => stats,
+        };
         match NonZeroUsize::new(params.ef_search_max) {
             Some(max_beam) => stats.with_max_beam(max_beam),
             None => stats,
@@ -504,5 +524,38 @@ mod tests {
         let twice = plan();
         assert_eq!(twice.share(), Some(time_left - rest));
         assert_eq!(twice.path(), VectorPath::Exact);
+    }
+
+    /// The tier follows the shard budget's room at each plan: bytes another structure pins
+    /// move a space whose in-memory index no longer fits to the disk tier, and releasing them
+    /// moves it back.
+    #[test]
+    fn pinned_budget_bytes_move_a_space_between_memory_and_disk_tiers() {
+        use crate::executor::resident_space_vectors::ViewBudget;
+        use crate::query::{IndexRequest, VectorTier};
+
+        let vectors = space(1);
+        let rows = 10_000;
+        let needed = rows * ann_bytes_per_node(vectors.memory_ann().params());
+        let budget = VectorBudget::new(needed);
+        let costs = VectorAccessCosts::with_budget(Arc::clone(&budget));
+        let scan = Duration::from_millis(100);
+        costs.record_exact(scan, rows);
+        costs.record_ann(scan / 10);
+        for rest in [Duration::from_millis(2), Duration::from_millis(4)] {
+            vectors.recall_costs().record_rest(rest);
+        }
+        let plan = || VectorAccess::plan(rows, &stats(&costs, &vectors), NonZeroUsize::MIN);
+
+        assert_eq!(plan().tier(), VectorTier::Medium);
+        assert_eq!(plan().index_request(), IndexRequest::Wanted);
+
+        let other = budget.pin(1).expect("an empty budget pins one byte");
+        assert_eq!(plan().tier(), VectorTier::Large);
+        assert!(matches!(plan().index_request(), IndexRequest::Disk(refusal)
+            if refusal.needed() == needed && refusal.available() == needed - 1));
+
+        drop(other);
+        assert_eq!(plan().tier(), VectorTier::Medium);
     }
 }
