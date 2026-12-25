@@ -994,6 +994,8 @@ mod tests {
                 Lsn(lsn),
             )
             .unwrap()
+            .into_parts()
+            .0
         }
 
         fn receipt(&self, request: RequestId) -> Option<SpaceEditReceipt> {

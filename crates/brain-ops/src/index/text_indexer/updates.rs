@@ -59,6 +59,13 @@ pub enum LexicalChange {
         id: StatementId,
     },
     FactIndexed(CanonicalFactDocument),
+    /// An edit added, superseded or withdrew facts that `sources` evidence.
+    /// It changes no statement document: a withdrawn statement keeps its
+    /// postings for historical recall.
+    FactSourcesChanged {
+        space: SpaceAddress,
+        sources: Vec<MemoryId>,
+    },
     DerivedDocumentIndexed(ScopedDerivedDocument),
     DerivedSourceInvalidated {
         space: SpaceAddress,
@@ -143,6 +150,25 @@ impl LexicalChange {
         Self::MemoryForgotten { id, space, hard }
     }
 
+    /// The memories whose documents the change rebuilds from the records. A
+    /// memory's document carries the relation words and entity classes of
+    /// the live facts it evidences, so a committed fact rebuilds the
+    /// documents of the memories it cites, and an edit that adds,
+    /// supersedes or withdraws facts rebuilds those of the memories whose
+    /// evidenced facts it changed. Every other change rebuilds none.
+    #[must_use]
+    pub fn rebuilt_memory_documents(&self) -> &[MemoryId] {
+        match self {
+            Self::FactIndexed(document) => document.sources(),
+            Self::FactSourcesChanged { sources, .. } => sources,
+            Self::MemoryWritten { .. }
+            | Self::MemoryForgotten { .. }
+            | Self::StatementWritten { .. }
+            | Self::DerivedDocumentIndexed(_)
+            | Self::DerivedSourceInvalidated { .. } => &[],
+        }
+    }
+
     /// Whether the change alters an exact space's statement documents: a
     /// forgotten or restored source, or a fact or derived document
     /// a claim, an edit or a graph write wrote. The write that made it left
@@ -165,7 +191,8 @@ impl LexicalChange {
             Self::MemoryWritten { space, .. } | Self::MemoryForgotten { space, .. } => Some(*space),
             Self::FactIndexed(document) => Some(document.address().space()),
             Self::DerivedDocumentIndexed(document) => Some(document.address().space()),
-            Self::DerivedSourceInvalidated { space, .. } => Some(space.space()),
+            Self::DerivedSourceInvalidated { space, .. }
+            | Self::FactSourcesChanged { space, .. } => Some(space.space()),
             Self::StatementWritten { .. } => None,
         }
     }
@@ -176,6 +203,7 @@ impl LexicalChange {
             Self::MemoryForgotten { .. } => "memory_forgotten",
             Self::StatementWritten { .. } => "statement_written",
             Self::FactIndexed(_) => "fact_indexed",
+            Self::FactSourcesChanged { .. } => "fact_sources_changed",
             Self::DerivedDocumentIndexed(_) => "derived_document_indexed",
             Self::DerivedSourceInvalidated { .. } => "derived_source_invalidated",
         }
@@ -245,7 +273,8 @@ impl LexicalUpdates {
             LexicalChange::StatementWritten { namespace, .. } => *namespace,
             LexicalChange::FactIndexed(document) => document.address().namespace(),
             LexicalChange::DerivedDocumentIndexed(document) => document.address().namespace(),
-            LexicalChange::DerivedSourceInvalidated { space, .. } => space.namespace(),
+            LexicalChange::DerivedSourceInvalidated { space, .. }
+            | LexicalChange::FactSourcesChanged { space, .. } => space.namespace(),
         };
         if let Err(error) = self.apply(change, records, identity).await {
             tracing::warn!(
@@ -419,6 +448,7 @@ impl LexicalUpdates {
             LexicalChange::FactIndexed(document) => {
                 statement_op(StatementTextOp::UpsertFact(document)).await
             }
+            LexicalChange::FactSourcesChanged { .. } => Ok(()),
             LexicalChange::DerivedDocumentIndexed(document) => {
                 statement_op(StatementTextOp::UpsertDerived(document)).await
             }

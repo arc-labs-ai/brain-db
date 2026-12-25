@@ -6,7 +6,9 @@ use brain_core::{
 };
 use brain_metadata::entity::ops::entity_put_named;
 use brain_metadata::schema::predicate::predicate_intern_or_get;
-use brain_metadata::space_edit::{read_space_edit_receipt, SpaceEditOp, SpaceEditOrigin};
+use brain_metadata::space_edit::{
+    read_space_edit_receipt, SpaceEditOp, SpaceEditOrigin, SpaceEditOutcome,
+};
 use brain_metadata::space_schema::{
     read_space_schema, read_space_schema_receipt, SpaceSchemaDecls, SpaceSchemaMode,
     SpaceSchemaOrigin,
@@ -197,14 +199,18 @@ mod edit {
 
         let txn = db.statement_write_txn().unwrap();
         let outcome = commit_edit_in(txn, owner(), NAMESPACE, &edit, &keys(), Lsn(9)).unwrap();
-        assert_eq!(outcome, SpaceEditOutcome::Applied(answer));
+        assert_eq!(*outcome.outcome(), SpaceEditOutcome::Applied(answer));
         assert!(receipt(&db, request_id));
         assert_eq!(next_lsn(&db), 10);
 
         let txn = db.statement_write_txn().unwrap();
         let repeat = commit_edit_in(txn, owner(), NAMESPACE, &edit, &keys(), Lsn(10)).unwrap();
+        assert!(
+            repeat.fact_sources().is_empty(),
+            "an exact repeat changes no memory's facts"
+        );
         assert_eq!(
-            repeat,
+            *repeat.outcome(),
             SpaceEditOutcome::ExactRepeat {
                 answer,
                 at_unix_nanos: edit.origin().at_unix_nanos

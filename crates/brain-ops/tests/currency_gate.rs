@@ -228,7 +228,9 @@ fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<Respo
         &keys,
         Lsn(100),
     )
-    .map_err(edit_refusal)?;
+    .map_err(edit_refusal)?
+    .into_parts()
+    .0;
     let snapshot = fix.records.begin_read().unwrap();
     request.response(
         &edit,

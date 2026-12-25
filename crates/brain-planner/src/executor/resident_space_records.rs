@@ -48,7 +48,7 @@ use brain_core::{
 };
 use brain_metadata::space_edit::{
     check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
-    SpaceEditError, SpaceEditOutcome,
+    SpaceEditCommit, SpaceEditError,
 };
 use brain_metadata::space_schema::{
     apply_schema_activation, prepare_schema_activation, SchemaSnapshotLimits,
@@ -1759,7 +1759,7 @@ impl ResidentSpaceUse {
         lsn: Lsn,
         edit: &SpaceEdit,
         keys: &dyn EntityKeys,
-    ) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+    ) -> Result<SpaceEditCommit, ResidentSpaceRecordsError> {
         self.committed(|| {
             let txn = self.owned_write_txn(active)?;
             commit_edit_in(
@@ -3227,7 +3227,7 @@ fn commit_edit_in(
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
     lsn: Lsn,
-) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+) -> Result<SpaceEditCommit, ResidentSpaceRecordsError> {
     require_edit_owner(identity, namespace, edit)?;
     Ok(commit_space_edit(txn, edit, keys, lsn)?)
 }

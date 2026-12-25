@@ -176,6 +176,7 @@ impl Fixture {
             &self.keys,
             Lsn(lsn),
         )
+        .map(|commit| commit.into_parts().0)
     }
 
     /// Checks in a transaction that is dropped, never committed.

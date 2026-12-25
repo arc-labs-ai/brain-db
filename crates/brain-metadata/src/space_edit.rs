@@ -588,6 +588,34 @@ impl SpaceEditOutcome {
     }
 }
 
+/// A committed edit: how it ended, and the memories whose evidenced facts
+/// it added, superseded or withdrew. A memory's lexical document carries the
+/// derived texts of the facts it evidences, so each of these memories'
+/// documents changes with the edit. An exact repeat changed no memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceEditCommit {
+    outcome: SpaceEditOutcome,
+    fact_sources: Vec<MemoryId>,
+}
+
+impl SpaceEditCommit {
+    #[must_use]
+    pub fn outcome(&self) -> &SpaceEditOutcome {
+        &self.outcome
+    }
+
+    /// The memories whose evidenced facts the edit changed, in id order.
+    #[must_use]
+    pub fn fact_sources(&self) -> &[MemoryId] {
+        &self.fact_sources
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (SpaceEditOutcome, Vec<MemoryId>) {
+        (self.outcome, self.fact_sources)
+    }
+}
+
 /// Runs `edit` in `txn` and answers what committing it would answer. The
 /// caller rolls `txn` back. A request id already on record answers its stored
 /// answer; under a different digest or operation it is corruption.
@@ -610,10 +638,11 @@ pub fn commit_space_edit(
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
     lsn: Lsn,
-) -> Result<SpaceEditOutcome, SpaceEditError> {
+) -> Result<SpaceEditCommit, SpaceEditError> {
     if lsn.raw() == 0 {
         return Err(SpaceEditError::MissingLsn);
     }
+    let mut fact_sources = Vec::new();
     let outcome = match receipt::repeat_of(&txn, edit)? {
         Some(receipt) => SpaceEditOutcome::ExactRepeat {
             answer: receipt.answer(),
@@ -622,6 +651,7 @@ pub fn commit_space_edit(
         None => {
             let mut history = EditHistory::new(edit);
             let answer = apply_op(&txn, edit, keys, &mut history)?;
+            fact_sources = history.memories();
             history.append(&txn, lsn)?;
             receipt::write(&txn, edit, lsn, &answer)?;
             if let SpaceEditAnswer::Superseded { new, .. } = answer {
@@ -639,7 +669,10 @@ pub fn commit_space_edit(
         table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
     }
     txn.commit()?;
-    Ok(outcome)
+    Ok(SpaceEditCommit {
+        outcome,
+        fact_sources,
+    })
 }
 
 struct EditHistory {
@@ -733,6 +766,14 @@ impl EditHistory {
                 .map(|entry| entry.memory_id.to_be_bytes()),
             HistoryChange::FactRetracted(Arc::clone(&image)),
         )
+    }
+
+    /// Every memory of the edit's space that the edit recorded a fact or
+    /// evidence change for, in id order.
+    fn memories(&self) -> Vec<MemoryId> {
+        let mut memories: Vec<MemoryId> = self.events.keys().copied().collect();
+        memories.sort_unstable();
+        memories
     }
 
     fn append(self, txn: &StatementWriteTransaction, lsn: Lsn) -> Result<(), SpaceEditError> {
@@ -1172,6 +1213,7 @@ fn memories_history_fact_retract_image() {
             &fixture_entity_keys(),
             Lsn(lsn),
         )
+        .map(|commit| commit.into_parts().0)
     };
     assert!(matches!(
         retract(id, 1).unwrap(),

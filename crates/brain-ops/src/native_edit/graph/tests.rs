@@ -160,7 +160,9 @@ impl Generation {
             &self.keys,
             Lsn(lsn),
         )
-        .map_err(edit_refusal)?;
+        .map_err(edit_refusal)?
+        .into_parts()
+        .0;
         assert!(
             matches!(outcome, SpaceEditOutcome::Applied(_)),
             "{outcome:?}"

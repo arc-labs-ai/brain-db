@@ -252,6 +252,15 @@ impl MemoryLexicalBatch {
         })
     }
 
+    /// Each memory the batch changes, in commit order, with the document it
+    /// leaves; a removed memory leaves none.
+    pub fn changed(&self) -> impl Iterator<Item = (MemoryId, Option<&MemoryDocument>)> {
+        self.deltas.iter().map(|delta| match &delta.change {
+            MemoryLexicalChange::Upsert(document) => (document.id, Some(document)),
+            MemoryLexicalChange::Delete { id, .. } => (*id, None),
+        })
+    }
+
     #[cfg(target_os = "linux")]
     fn has_hard_delete(&self) -> bool {
         self.deltas
@@ -386,7 +395,7 @@ pub fn memory_candidate_query(
 }
 
 /// One memory's lexical document, read from its namespace's records.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryDocument {
     id: MemoryId,
     text: String,
@@ -407,6 +416,17 @@ pub struct MemoryDocument {
 }
 
 impl MemoryDocument {
+    #[must_use]
+    pub fn id(&self) -> MemoryId {
+        self.id
+    }
+
+    /// What the memory's derivation states about it beyond its own words.
+    #[must_use]
+    pub fn derived(&self) -> &[String] {
+        &self.derived
+    }
+
     fn address(&self) -> SpaceAddress {
         SpaceAddress::new(self.id.namespace(), self.space)
     }

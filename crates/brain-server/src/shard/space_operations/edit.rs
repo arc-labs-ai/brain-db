@@ -25,6 +25,7 @@ use brain_metadata::space_edit::{
     read_space_edit_receipt, SpaceEdit, SpaceEditAnswer, SpaceEditOp, SpaceEditOutcome,
 };
 use brain_ops::handlers::entity::entity_get_in;
+use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{edit_refusal, EditTarget, EditView, NativeSpaceEdit, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRecordsError;
@@ -172,6 +173,7 @@ impl PendingEdit {
             .commit_edit(ctx.placement(), lsn, &edit, ctx.keys())
         {
             Ok(committed) => {
+                let (committed, fact_sources) = committed.into_parts();
                 let answer = ctx
                     .records()
                     .with_scoped_snapshot(unavailable, |txn, scope| {
@@ -185,12 +187,21 @@ impl PendingEdit {
                 if let (SpaceEditOutcome::Applied(applied), Ok(response)) = (&committed, &answer) {
                     events.publish(applied, response, committed.at_unix_nanos(&edit));
                 }
-                let lexical = match committed {
+                let mut lexical = match committed {
                     SpaceEditOutcome::Applied(SpaceEditAnswer::Superseded { new, .. }) => {
                         statement_lexical_effect(ctx, new)
                     }
                     _ => Vec::new(),
                 };
+                if !fact_sources.is_empty() {
+                    lexical.push(LexicalChange::FactSourcesChanged {
+                        space: brain_index::SpaceAddress::new(
+                            ctx.namespace(),
+                            ctx.identity().space(),
+                        ),
+                        sources: fact_sources,
+                    });
+                }
                 (Effect::Applied { lsn, lexical }, answer)
             }
             Err(error) => {
