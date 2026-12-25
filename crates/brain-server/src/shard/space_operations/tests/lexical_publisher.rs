@@ -458,6 +458,41 @@ impl LexicalOwner {
         self.finished_since(finished).await;
     }
 
+    /// Run `write`, whose changes are the next publication `link` receives,
+    /// and wait until the publication run carrying them has ended. The run is
+    /// held at `link` with that publication while the finished count is read;
+    /// a generation runs one publication run at a time, so the next run to
+    /// finish is that one.
+    async fn published_through<F: std::future::Future<Output = ()>>(
+        &self,
+        link: &IndexerLink,
+        write: F,
+    ) {
+        let publication = link.publications() + 1;
+        let release = link.hold_next();
+        write.await;
+        link.wait_until_holding(publication).await;
+        let finished = self.owner.lexical_publisher.finished();
+        drop(release);
+        self.finished_since(finished).await;
+    }
+
+    /// Wait until the space's lane has no job admitted and no driver running:
+    /// every lane job already started has then been counted as served. The
+    /// deadline is a failure bound for a lane that never drains, not an
+    /// assumption about how long a job runs.
+    async fn lane_idle(&self, fixture: &Fixture) {
+        let slot = self.owner.registry.slot(Self::key(fixture)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !slot.lane().is_idle() {
+            assert!(
+                Instant::now() < deadline,
+                "the space's lane never went idle"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Open the space and wait for the admission's publication run to end.
     async fn reopen_space(&self, fixture: &Fixture) {
         let finished = self.owner.lexical_publisher.finished();
@@ -525,7 +560,7 @@ impl LexicalOwner {
             .published(Self::key(fixture), JobClass::Foreground, None)
             .await
             .unwrap();
-        let writer = published.records().try_write(published.identity()).unwrap();
+        let writer = generation_writer(published.records(), published.identity()).await;
         writer
             .resident()
             .commit_with_records(published.placement(), unavailable, |_, txn| {
@@ -612,6 +647,33 @@ fn committed_statement(outcome: DerivationMemberOutcome) -> brain_core::Statemen
         .try_into()
         .expect("one statement document");
     document.id
+}
+
+/// Take the generation's single writer from outside its lane. Each lane job
+/// (a publication step, a planning build) holds the writer while it runs and
+/// a second writer is refused with `WriterHeld`, so this takes it once the
+/// lane is between jobs. The deadline is a failure bound for a writer that is
+/// never released, not an assumption about when the lane is free.
+async fn generation_writer(
+    records: &brain_planner::executor::ResidentSpaceRecords,
+    identity: SpaceIdentity,
+) -> brain_planner::executor::ResidentSpaceWrite {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match records.try_write(identity) {
+            Ok(writer) => return writer,
+            Err(brain_planner::executor::ResidentSpaceRecordsError::Access(
+                brain_planner::executor::SpaceAccessError::WriterHeld,
+            )) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the space's writer was never released"
+                );
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            Err(error) => panic!("the space's writer could not be taken: {error}"),
+        }
+    }
 }
 
 /// The reply completes with the tracked publication still held at the indexer.
@@ -867,7 +929,7 @@ proptest! {
                 assert_each_hit_once(&hits, &committed);
 
                 // An occupied writer leaves the searchable page pending until retry.
-                let writer = published.records().try_write(published.identity()).unwrap();
+                let writer = generation_writer(published.records(), published.identity()).await;
                 drop(release);
                 while !lexical.statement_hits(&fixture).contains(&committed[settled_count]) {
                     glommio::timer::sleep(Duration::from_millis(1)).await;
@@ -928,7 +990,7 @@ fn publication_whose_completion_could_not_be_recorded_completes_on_the_indexers_
             .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
             .await
             .unwrap();
-        let other_writer = published.records().try_write(published.identity()).unwrap();
+        let other_writer = generation_writer(published.records(), published.identity()).await;
         drop(release);
         lexical.finished_since(finished).await;
         assert_hits(&lexical, &fixture, &[RankedItemId::Statement(statement)]);
@@ -1323,10 +1385,12 @@ fn forgotten_fact_leaves_search_and_returns_when_its_memory_is_restored() {
         let statement = committed_statement(lexical.commit(&fixture, 1, 3).await);
         lexical.published_everything(&fixture).await;
 
-        lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
+        lexical.forget(&fixture, 1, 4).await;
+        lexical.published_everything(&fixture).await;
         assert!(lexical.statement_hits(&fixture).is_empty());
 
-        lexical.settled_after(lexical.restore(&fixture, 1, 5)).await;
+        lexical.restore(&fixture, 1, 5).await;
+        lexical.published_everything(&fixture).await;
         assert_eq!(
             lexical.statement_hits(&fixture),
             vec![RankedItemId::Statement(statement)]
@@ -1349,7 +1413,11 @@ fn publisher_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
         encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
         lexical.commit(&fixture, 1, 3).await;
         lexical.published_everything(&fixture).await;
-        lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
+        lexical
+            .published_through(&link, lexical.forget(&fixture, 1, 4))
+            .await;
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        lexical.lane_idle(&fixture).await;
         let publications = link.publications();
         let before = format!("{:?}", lexical.owner.registry_sample());
 
@@ -2107,6 +2175,7 @@ fn triggers_arriving_during_publication_coalesce_into_one_run() {
             glommio::timer::sleep(Duration::from_millis(1)).await;
         }
         planning_builds_settled(&lexical.owner, LexicalOwner::key(&fixture)).await;
+        lexical.lane_idle(&fixture).await;
         let jobs = lexical.owner.registry_sample().write_jobs();
 
         let key = LexicalOwner::key(&fixture);
@@ -2119,6 +2188,7 @@ fn triggers_arriving_during_publication_coalesce_into_one_run() {
         drop(release);
         lexical.finished_since(finished).await;
         glommio::timer::sleep(Duration::from_millis(50)).await;
+        lexical.lane_idle(&fixture).await;
 
         assert_eq!(
             lexical.owner.lexical_publisher.finished(),
