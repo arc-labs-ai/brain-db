@@ -215,7 +215,7 @@ async fn build_memory_ann(
 /// A reader of `vectors`' generation for one step, while the shard runs and
 /// its slot still publishes that generation; the step holds the reader, and
 /// the build holds nothing between steps.
-fn next_step_read(
+pub fn next_step_read(
     owner: &Weak<SpaceOperations>,
     key: SlotKey,
     vectors: &Weak<ResidentSpaceVectors>,

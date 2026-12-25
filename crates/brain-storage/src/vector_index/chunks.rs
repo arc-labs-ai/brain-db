@@ -288,6 +288,13 @@ impl ChunkSegmentWriter {
         self.sequence
     }
 
+    /// The bytes written so far: the offset the next appended chunk's
+    /// pointer records.
+    #[must_use]
+    pub const fn next_offset(&self) -> u64 {
+        self.bytes
+    }
+
     /// Append one sealed chunk and return the pointer a manifest records.
     pub fn append(
         &mut self,

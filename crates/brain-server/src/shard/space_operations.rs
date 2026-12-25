@@ -79,6 +79,7 @@ mod derivation_timing;
 mod derived_index;
 mod derived_reads;
 mod derived_statement_index;
+mod disk_ivf_build;
 mod edit;
 mod encode;
 mod erasure;

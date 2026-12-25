@@ -531,13 +531,6 @@ impl Reader<'_> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the builder encodes payloads when disk IVF is wired"
-    )
-)]
 mod encode {
     use super::*;
 

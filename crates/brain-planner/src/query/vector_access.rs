@@ -203,6 +203,12 @@ impl RecallTarget {
         // Recall is a positive fraction of the exact matches, up to all of them.
         (fraction > 0.0 && fraction <= 1.0).then_some(Self(fraction))
     }
+
+    /// The recall fraction, in (0, 1].
+    #[must_use]
+    pub const fn fraction(self) -> f32 {
+        self.0
+    }
 }
 
 /// First depth in the ordered calibration curve that reaches the target. With a calibrated

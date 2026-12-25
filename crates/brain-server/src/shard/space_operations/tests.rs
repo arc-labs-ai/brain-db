@@ -5125,6 +5125,7 @@ mod derivation_corrections;
 mod derivation_events;
 mod derivation_member_refusals;
 mod derived_reads;
+mod disk_ivf_build;
 mod fact_memory_documents;
 mod isolation;
 mod lexical_publisher;

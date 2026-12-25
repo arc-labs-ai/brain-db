@@ -22,7 +22,7 @@ pub use payload::{
 };
 
 /// Opens the payload under the space payload key, authenticating the manifest's associated bytes.
-pub trait ManifestOpener: Send + Sync {
+pub trait ManifestOpener {
     fn open(&self, manifest: &Manifest) -> Result<Vec<u8>, ManifestOpenRefused>;
 }
 
@@ -745,7 +745,7 @@ pub use chunk_open::{
 mod chunk_open {
     use brain_index::ivf::chunk::{ChunkError as LayoutError, DecodedChunk};
     use brain_metadata::SubjectKeyState;
-    use brain_storage::vector_index::{ChunkError, ChunkPointer};
+    use brain_storage::vector_index::{ChunkError, ChunkPointer, SealedChunk};
 
     use super::{ChunkEntry, KeyDomain};
 
@@ -754,11 +754,12 @@ mod chunk_open {
         /// A space domain is live while its payload key is held, otherwise unknown.
         fn state(&self, domain: KeyDomain) -> SubjectKeyState;
 
+        /// Open the chunk `pointer` names, whose framing was accepted as `chunk`.
         fn open(
             &self,
             domain: KeyDomain,
             pointer: ChunkPointer,
-            sealed: &[u8],
+            chunk: SealedChunk<'_>,
         ) -> Result<Vec<u8>, ChunkOpenRefused>;
     }
 
@@ -818,7 +819,7 @@ mod chunk_open {
             .accept(framed)
             .map_err(|error| corrupt(CorruptCause::Checksum(error)))?;
         let plaintext = keys
-            .open(domain, pointer, accepted.sealed())
+            .open(domain, pointer, accepted)
             .map_err(|_| corrupt(CorruptCause::UnreadableUnderLiveKey))?;
         DecodedChunk::from_plaintext(plaintext)
             .map(ChunkOpen::Codes)
@@ -838,7 +839,7 @@ mod tests {
     use brain_storage::frames::FRAME_NONCE_BYTES;
     use brain_storage::layout::SpacePaths;
     use brain_storage::namespace_catalog::NamespaceUuid;
-    use brain_storage::vector_index::{ChunkSegmentWriter, ManifestDraft};
+    use brain_storage::vector_index::{ChunkSegmentWriter, ManifestDraft, SealedChunk};
     use brain_storage::{GenerationFileIdentity, SpaceIdentity};
     use proptest::prelude::*;
 
@@ -933,12 +934,12 @@ mod tests {
             &self,
             _: KeyDomain,
             _: ChunkPointer,
-            sealed: &[u8],
+            chunk: SealedChunk<'_>,
         ) -> Result<Vec<u8>, ChunkOpenRefused> {
             self.opens.fetch_add(1, Ordering::Relaxed);
             match self.refusal {
                 Some(refusal) => Err(refusal),
-                None => Ok(sealed.to_vec()),
+                None => Ok(chunk.sealed().to_vec()),
             }
         }
     }

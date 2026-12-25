@@ -2687,6 +2687,37 @@ impl ResidentSpaceRead {
         self.resident.frame_paths()
     }
 
+    /// The identity of the generation's records file, which a disk vector
+    /// index binds to.
+    #[must_use]
+    pub fn records_file_identity(&self) -> GenerationFileIdentity {
+        self.resident.records.pin.file_identity()
+    }
+
+    /// Publish a disk IVF manifest, then commit its placements and applied
+    /// sequence to the generation's records in one transaction.
+    ///
+    /// # Errors
+    /// See [`brain_metadata::memory_ivf::publish_with_membership`]: after a
+    /// published manifest whose membership commit failed, the next load
+    /// reconciles.
+    pub fn publish_disk_ivf(
+        &self,
+        store: &mut brain_storage::vector_index::VectorIndexStore,
+        manifest: brain_storage::vector_index::Manifest,
+        commit: &brain_metadata::tables::memory_ivf_list::PlacementCommit,
+    ) -> Result<
+        brain_metadata::tables::memory_ivf_list::CommittedPlacements,
+        brain_metadata::memory_ivf::MemoryIvfError,
+    > {
+        brain_metadata::memory_ivf::publish_with_membership(
+            store,
+            manifest,
+            &self.resident.records.db,
+            commit,
+        )
+    }
+
     pub fn with_memory_snapshot<T, E>(
         &self,
         anchor: MemoryId,

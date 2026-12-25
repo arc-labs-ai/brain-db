@@ -80,7 +80,10 @@ pub use resident_space_vectors::{
     WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use resident_space_vectors::{
-    ChunkKeys, ChunkOpenRefused, CorruptCause, DiskIvfView, IndexCorrupt, KeyDomain,
+    base_lists, build_base, open_chunk, BaseRows, BaseSummary, BuildError, BuiltBase, ChunkEntry,
+    ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused, CorruptCause, DiskIvfState, DiskIvfView,
+    FramedSeal, IndexCorrupt, IvfCalibration, KeyDomain, SealRefused, SpaceIvfKeys, ViewLoadError,
+    DISK_IVF_CODE_BITS,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

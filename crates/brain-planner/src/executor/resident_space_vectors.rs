@@ -46,8 +46,10 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod disk_ivf;
+mod disk_ivf_build;
 #[cfg(test)]
 pub mod disk_ivf_fixture;
+mod disk_ivf_keys;
 mod disk_ivf_pending;
 mod disk_ivf_tail;
 mod hype;
@@ -56,16 +58,24 @@ mod recall_costs;
 mod statements;
 mod warm_readiness;
 
+pub use disk_ivf::{
+    open_chunk, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused, CorruptCause,
+    DiskIvf, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain, PinnedBytes, ViewBudget,
+    ViewLoadError,
+};
 #[expect(
     unused_imports,
     reason = "the executor facade exposes these when disk IVF is wired"
 )]
 pub use disk_ivf::{
-    open_chunk, Calibration, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused,
-    CorruptCause, DiskIvf, DiskIvfList, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain,
-    L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused, ManifestOpener, ManifestPayload,
-    PayloadError, PayloadRefusal, PinnedBytes, ViewBudget, ViewLoadError,
+    Calibration, DiskIvfList, L0Range, ListRow, ListUpdate, LoadTicket, ManifestOpenRefused,
+    ManifestOpener, ManifestPayload, PayloadError, PayloadRefusal,
 };
+pub use disk_ivf_build::{
+    base_lists, build_base, BaseRows, BaseSummary, BuildError, BuiltBase, IvfCalibration,
+    DISK_IVF_CODE_BITS,
+};
+pub use disk_ivf_keys::{FramedSeal, SealRefused, SpaceIvfKeys};
 
 #[expect(
     unused_imports,

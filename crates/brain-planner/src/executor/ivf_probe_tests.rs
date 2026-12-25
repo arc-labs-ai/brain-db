@@ -9,7 +9,7 @@ use brain_metadata::SealedUnder;
 use brain_storage::frames::FRAME_NONCE_BYTES;
 use brain_storage::layout::SpacePaths;
 use brain_storage::namespace_catalog::NamespaceUuid;
-use brain_storage::vector_index::{ChunkSegmentWriter, IndexBinding, ManifestDraft};
+use brain_storage::vector_index::{ChunkSegmentWriter, IndexBinding, ManifestDraft, SealedChunk};
 use brain_storage::{GenerationFileIdentity, SpaceIdentity};
 use uuid::Uuid;
 
@@ -45,13 +45,13 @@ impl ChunkKeys for Keys {
         &self,
         _: KeyDomain,
         _: ChunkPointer,
-        sealed: &[u8],
+        chunk: SealedChunk<'_>,
     ) -> Result<Vec<u8>, ChunkOpenRefused> {
         self.opens.set(self.opens.get() + 1);
         if self.refused {
             Err(ChunkOpenRefused::Unreadable)
         } else {
-            Ok(sealed.to_vec())
+            Ok(chunk.sealed().to_vec())
         }
     }
 }
