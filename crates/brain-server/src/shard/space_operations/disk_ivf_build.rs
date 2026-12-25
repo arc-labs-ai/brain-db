@@ -5,6 +5,7 @@
 //! pool when one is needed. The generation's write lane publishes or repairs
 //! membership before the view is offered under the shard's vector budget.
 
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,15 +13,19 @@ use brain_core::MemoryId;
 use brain_index::ivf::chunk::{ChunkError, DecodedChunk};
 use brain_metadata::memory_ivf::MemoryIvfError;
 use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch};
+use brain_metadata::tables::memory_ivf_pending::{PendingIndexError, PendingReader};
 use brain_metadata::tables::vector_pointer::PlacementReader;
 use brain_metadata::SubjectKeyState;
-use brain_ops::OpError;
+use brain_ops::handlers::recall::DEFAULT_RECALL_RESULTS;
+use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
-    build_base, with_vector_snapshot_on, BaseRows, BaseSummary, BuildError, BuiltBase, ChunkKeys,
-    ChunkLevel, ChunkOpenRefused, DiskIvfState, DiskIvfView, IvfCalibration, KeyDomain,
-    ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors, SpaceIvfKeys, VectorBudget,
-    ViewLoadError,
+    build_base, with_vector_snapshot_on, BacklogBound, BaseRows, BaseSummary, BuildError,
+    BuiltBase, ChunkKeys, ChunkLevel, ChunkOpenRefused, DiskIvfState, DiskIvfTails, DiskIvfView,
+    IvfCalibration, IvfOffer, KeyDomain, PinnedIvf, ResidentSpaceRead, ResidentSpaceRecordsError,
+    ResidentSpaceVectors, SnapshotPendingError, SpaceIvfKeys, SpaceVectorsError, TailError,
+    VectorAccessCosts, VectorBudget, ViewLoadError,
 };
+use brain_planner::query::{AnnState, VectorAccess, VectorPath};
 use brain_storage::layout::SpacePaths;
 use brain_storage::vector_index::{
     ChunkPointer, IndexBinding, SealedChunk, VectorIndexError, VectorIndexStore,
@@ -249,9 +254,287 @@ async fn run_build(
     let Some(ticket) = disk.begin_load() else {
         return BuildOutcome::Withdrawn;
     };
-    BuildOutcome::Offered {
-        state: disk.finish_load(ticket, Ok(view), budget.as_ref()),
-        built,
+    let state = disk.finish_load(ticket, Ok(view), budget.as_ref());
+    if matches!(state, DiskIvfState::Ready { .. }) {
+        owner.start_disk_ivf_tail_refresh(key, &generation);
+    }
+    BuildOutcome::Offered { state, built }
+}
+
+impl SpaceOperations {
+    /// Wake one worker for the resident generation. The records transaction
+    /// and every frame read belong to the blocking refresh step.
+    pub fn start_disk_ivf_tail_refresh(
+        self: &Arc<Self>,
+        key: SlotKey,
+        vectors: &Arc<ResidentSpaceVectors>,
+    ) {
+        if vectors.disk_ivf().request_tail_refresh() {
+            #[cfg(test)]
+            tail_refresh_fixture::scheduled();
+            glommio::spawn_local(refresh_tails(
+                Arc::downgrade(self),
+                key,
+                Arc::downgrade(vectors),
+            ))
+            .detach();
+        }
+    }
+
+    /// A loaded IVF view adds its exact suffix to ENCODE's processing-lag
+    /// admission. Only work beyond the reference recall's share delays admission.
+    pub async fn await_disk_ivf_lag(&self, key: SlotKey, deadline: Instant) -> Result<(), OpError> {
+        loop {
+            let Some(drained) = self
+                .registry
+                .resident(key)
+                .and_then(|published| published.vectors().disk_ivf().wait_for_tail_lag())
+            else {
+                return Ok(());
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(OpError::SpaceWriteBackpressure {
+                    cause: BackpressureCause::ProcessingLag,
+                    retry_after_ms: NonZeroU32::new(
+                        super::flow::DEFAULT_WRITE_FLOW_WAIT.as_millis() as u32,
+                    )
+                    .expect("the flow wait is a positive millisecond interval"),
+                });
+            }
+            futures_lite::future::or(
+                async {
+                    let _ = drained.recv_async().await;
+                },
+                glommio::timer::sleep(deadline - now),
+            )
+            .await;
+        }
+    }
+}
+
+async fn refresh_tails(
+    owner: Weak<SpaceOperations>,
+    key: SlotKey,
+    vectors: Weak<ResidentSpaceVectors>,
+) {
+    loop {
+        let Some(operations) = owner.upgrade() else {
+            return;
+        };
+        let seat = Arc::clone(&operations.disk_ivf_build_seat);
+        let deadline = operations.registry.bounds().service_deadline();
+        let service = operations
+            .registry
+            .slot(key)
+            .map_or(0, |slot| slot.lane().load().service_ewma_us);
+        drop(operations);
+
+        // Give one recall page's worth of foreground writes a chance to
+        // join the refresh before reserving the shard seat.
+        let coalescing_window = Duration::from_micros(service)
+            .saturating_mul(DEFAULT_RECALL_RESULTS)
+            .min(deadline);
+        if !coalescing_window.is_zero() {
+            glommio::timer::sleep(coalescing_window).await;
+        }
+        let Ok(_seat) = seat.acquire().await else {
+            return;
+        };
+        let Some((generation, read)) = next_step_read(&owner, key, &vectors) else {
+            if let Some(generation) = vectors.upgrade() {
+                generation.disk_ivf().finish_tail_refresh();
+            }
+            return;
+        };
+        let Some(operations) = owner.upgrade() else {
+            return;
+        };
+        let disk = generation.disk_ivf();
+        let Some(source) = disk.begin_tail_refresh() else {
+            disk.finish_tail_refresh();
+            return;
+        };
+        let cost = Arc::clone(&operations.vector_costs);
+        let budget = Arc::clone(&operations.vector_budget);
+
+        let worker = Arc::clone(&generation);
+        let prepared = brain_blocking::spawn(move || {
+            let bound = refresh_bound(&source, &worker, &cost, deadline);
+            let prepared = prepare_tails(&source, &read, &budget, bound);
+            (source, prepared)
+        })
+        .await;
+        #[cfg(test)]
+        tail_refresh_fixture::prepared().await;
+        let (source, prepared) = prepared;
+        match prepared {
+            Ok(PreparedTails {
+                tails,
+                suffix,
+                bound,
+            }) => {
+                // The last reference to a retired tail may free a batch of codes.
+                let worker = Arc::clone(&generation);
+                brain_blocking::spawn(move || {
+                    worker
+                        .disk_ivf()
+                        .publish_tail_refresh(&source, tails, suffix, bound);
+                })
+                .await;
+            }
+            Err(error) => {
+                tracing::warn!(space = %key.space().0, %error, "disk ivf tail refresh failed")
+            }
+        }
+        let again = disk.finish_tail_refresh();
+        #[cfg(test)]
+        tail_refresh_fixture::completed();
+        if !again {
+            return;
+        }
+    }
+}
+
+/// Price the indexed work of a reference unfiltered recall with an empty
+/// suffix. The remainder can pay for exact pending reads.
+fn refresh_bound(
+    pin: &PinnedIvf,
+    vectors: &ResidentSpaceVectors,
+    costs: &VectorAccessCosts,
+    deadline: Duration,
+) -> Option<BacklogBound> {
+    let offer = IvfOffer::new(pin.clone(), 0);
+    let stats = costs.access_stats(vectors, AnnState::Absent, deadline, Some(&offer));
+    let page =
+        NonZeroUsize::new(DEFAULT_RECALL_RESULTS as usize).expect("a recall page is nonempty");
+    let access = VectorAccess::plan(pin.codes(), &stats, page);
+    match access.path() {
+        VectorPath::Ivf { .. } => costs.backlog_bound(&access),
+        _ => None,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum TailRefreshError {
+    #[error(transparent)]
+    Records(#[from] ResidentSpaceRecordsError),
+    #[error(transparent)]
+    Index(#[from] PendingIndexError),
+    #[error(transparent)]
+    Frames(#[from] SpaceVectorsError),
+    #[error(transparent)]
+    Tail(#[from] TailError<SnapshotPendingError>),
+}
+
+struct PreparedTails {
+    tails: Option<DiskIvfTails>,
+    suffix: u64,
+    bound: Option<BacklogBound>,
+}
+
+fn prepare_tails(
+    pin: &PinnedIvf,
+    read: &SlotRead,
+    budget: &VectorBudget,
+    bound: Option<BacklogBound>,
+) -> Result<PreparedTails, TailRefreshError> {
+    let snapshot = read.records().pin_snapshot()?;
+    let phase = snapshot.phase();
+    let txn = phase.transaction();
+    let count = PendingReader::open(txn)?.count(pin.sequence())?;
+    let tails = if count == 0 || bound.is_some_and(|limit| limit.rows() != 0) {
+        match pin.rebuild_tails(read.records(), &phase, read.keys(), budget, bound, count) {
+            Ok(tails) => Some(tails),
+            Err(TailRefreshError::Tail(
+                TailError::WorkspaceUnavailable { .. } | TailError::OverBudget { .. },
+            )) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let suffix = match &tails {
+        Some(tails) => count.saturating_sub(tails.len() as u64),
+        None => pin.backlog_rows(txn)?,
+    };
+    Ok(PreparedTails {
+        tails,
+        suffix,
+        bound,
+    })
+}
+
+#[cfg(test)]
+pub mod tail_refresh_fixture {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub struct Observation {
+        pub prepared: flume::Receiver<()>,
+        pub resume: flume::Sender<()>,
+        pub completed: flume::Receiver<()>,
+    }
+
+    struct Hook {
+        scheduled: usize,
+        prepared: flume::Sender<()>,
+        resume: flume::Receiver<()>,
+        completed: flume::Sender<()>,
+    }
+
+    pub fn observe() -> Observation {
+        let (prepared, rebuilding) = flume::bounded(1);
+        let (resume, wait) = flume::bounded(1);
+        let (completed, completions) = flume::unbounded();
+        HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Hook {
+                scheduled: 0,
+                prepared,
+                resume: wait,
+                completed,
+            })
+        });
+        Observation {
+            prepared: rebuilding,
+            resume,
+            completed: completions,
+        }
+    }
+
+    pub fn scheduled() {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook.scheduled += 1;
+            }
+        });
+    }
+
+    pub fn scheduled_count() -> usize {
+        HOOK.with_borrow(|hook| hook.as_ref().unwrap().scheduled)
+    }
+
+    pub async fn prepared() {
+        let channels = HOOK.with_borrow(|hook| {
+            hook.as_ref()
+                .map(|hook| (hook.prepared.clone(), hook.resume.clone()))
+        });
+        if let Some((prepared, resume)) = channels {
+            if prepared.send_async(()).await.is_ok() {
+                let _ = resume.recv_async().await;
+            }
+        }
+    }
+
+    pub fn completed() {
+        HOOK.with_borrow(|hook| {
+            if let Some(hook) = hook {
+                let _ = hook.completed.try_send(());
+            }
+        });
     }
 }
 

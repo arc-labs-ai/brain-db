@@ -15,6 +15,7 @@ use brain_index::rabitq::{
 use brain_metadata::tables::vector_pointer::VectorPointer;
 
 use super::disk_ivf::{DiskIvfView, KeyDomain, PinnedBytes, ViewBudget};
+use crate::executor::VectorBudget;
 
 /// A vector pointer's position in append order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -41,7 +42,7 @@ pub enum EncodeWatermark {
 }
 
 impl EncodeWatermark {
-    fn position(self) -> Option<PointerPosition> {
+    pub fn position(self) -> Option<PointerPosition> {
         match self {
             Self::NothingEncoded => None,
             Self::After(position) => Some(position),
@@ -203,6 +204,14 @@ impl BacklogBound {
     pub fn rows(self) -> usize {
         self.0
     }
+
+    /// Work already included in a probe's cost also fits in its share.
+    pub fn including_estimated(self, rows: u64) -> Self {
+        Self(
+            self.0
+                .saturating_add(usize::try_from(rows).unwrap_or(usize::MAX)),
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +230,8 @@ pub enum TailError<E: Error + 'static> {
     NonFiniteDistance { memory: MemoryId },
     #[error("cannot encode a pending vector: {0}")]
     Code(#[from] RabitqError),
+    #[error("IVF tails cannot pin {bytes} workspace bytes")]
+    WorkspaceUnavailable { bytes: u64 },
     #[error("tail code bytes exceed the budget counter's range")]
     ByteCountOverflow,
     #[error("IVF tails cannot pin {bytes} bytes for {domain:?}")]
@@ -339,6 +350,40 @@ pub struct DiskIvfTails {
 }
 
 impl DiskIvfTails {
+    pub fn bits(&self) -> CodeBits {
+        self.bits
+    }
+
+    /// Limit the prefix by the shard's room for a new code and its workspace.
+    pub fn reserve_rebuild<E: Error + 'static>(
+        budget: &VectorBudget,
+        bound: Option<BacklogBound>,
+        pending_count: u64,
+        bits: CodeBits,
+    ) -> Result<Option<(BacklogBound, PinnedBytes)>, TailError<E>> {
+        let wanted = pending_count.min(bound.map_or(0, |bound| bound.rows() as u64));
+        if wanted == 0 {
+            return Ok(None);
+        }
+        // One input vector, at most one rotated centroid and a row descriptor.
+        let workspace_row = (2 * size_of::<[f32; VECTOR_DIM]>()
+            + size_of::<PendingVectorRow>()
+            + size_of::<RotatedCentroid>()) as u64;
+        // The rotation owns three sign vectors (H D3 H D2 H D1).
+        let rotation = (3 * size_of::<[f32; VECTOR_DIM]>()) as u64;
+        let room =
+            budget.unpinned().saturating_sub(rotation) / (workspace_row + TailEntry::bytes(bits));
+        let rows = wanted.min(room);
+        let bytes = rotation + rows.max(1) * workspace_row;
+        if rows == 0 {
+            return Err(TailError::WorkspaceUnavailable { bytes });
+        }
+        let pin = budget
+            .pin(bytes)
+            .ok_or(TailError::WorkspaceUnavailable { bytes })?;
+        Ok(Some((BacklogBound(rows as usize), pin)))
+    }
+
     /// Rebuild the bounded pending prefix in one vector batch. The snapshot
     /// belongs to the view's generation and has reconciled published placements
     /// through its sequence. A missing bound admits zero tail rows.
@@ -349,65 +394,34 @@ impl DiskIvfTails {
         bound: Option<BacklogBound>,
         bits: CodeBits,
     ) -> Result<Self, TailError<P::Error>> {
+        Self::read_rebuild(view, pending, budget, bound, bits)?.encode()
+    }
+
+    pub fn read_rebuild<'v, P: PendingRows>(
+        view: &'v DiskIvfView,
+        pending: &P,
+        budget: &dyn ViewBudget,
+        bound: Option<BacklogBound>,
+        bits: CodeBits,
+    ) -> Result<TailEncoding<'v>, TailError<P::Error>> {
         let mut tails = Self::empty(view, bits);
         let limit = bound.map_or(0, BacklogBound::rows);
-        if limit == 0 {
-            return Ok(tails);
-        }
-
-        let batch = pending_batch(pending, tails.sequence, tails.watermark, limit)?;
-        if batch.rows().is_empty() {
-            return Ok(tails);
-        }
-        if view.lists() == 0 {
+        let batch = if limit == 0 {
+            PendingBatch::new(Vec::new(), 0)
+        } else {
+            pending_batch(pending, tails.sequence, tails.watermark, limit)?
+        };
+        if !batch.rows().is_empty() && view.lists() == 0 {
             return Err(TailError::NoLiveCentroid);
         }
-
         tails.reservations = pin_domains::<P::Error>(budget, bits, &batch.rows)?;
         let vectors = read_vectors(pending, &batch.rows)?;
-        let encoder = RabitqEncoder::new(Rotation::from_seed(view.rotation_seed()), bits);
-        let mut rotated = HashMap::new();
-        let mut lists: ListTails<Vec<TailEntry>> = HashMap::new();
-        for (row, vector) in batch.rows.iter().zip(&vectors) {
-            let (list, centroid, distance) =
-                nearest_live_list(view, vector).ok_or(TailError::NoLiveCentroid)?;
-            if !distance.is_finite() {
-                return Err(TailError::NonFiniteDistance {
-                    memory: row.memory(),
-                });
-            }
-            let rotated = match rotated.entry(list) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(RotatedCentroid::new(encoder.rotation(), centroid)?)
-                }
-            };
-            let code = encoder.encode(vector, rotated)?;
-            lists
-                .entry(list)
-                .or_default()
-                .entry(row.domain())
-                .or_default()
-                .push(TailEntry {
-                    id: row.memory().to_be_bytes(),
-                    code,
-                });
-        }
-        tails.lists = lists
-            .into_iter()
-            .map(|(list, domains)| {
-                (
-                    list,
-                    domains
-                        .into_iter()
-                        .map(|(domain, rows)| (domain, rows.into_boxed_slice()))
-                        .collect(),
-                )
-            })
-            .collect();
-        tails.watermark = batch.watermark(tails.watermark);
-        tails.len = batch.rows.len();
-        Ok(tails)
+        Ok(TailEncoding {
+            view,
+            tails,
+            batch,
+            vectors,
+        })
     }
 
     /// Tails holding no code: every pending row of `view`'s sequence is backlog.
@@ -551,6 +565,71 @@ impl DiskIvfTails {
             candidates,
             outcome,
         })
+    }
+}
+
+/// Workspace loaded from the pinned snapshot. Encoding does not hold the frame reader.
+pub struct TailEncoding<'v> {
+    view: &'v DiskIvfView,
+    tails: DiskIvfTails,
+    batch: PendingBatch,
+    vectors: Vec<[f32; VECTOR_DIM]>,
+}
+
+impl TailEncoding<'_> {
+    pub fn encode<E: Error + 'static>(self) -> Result<DiskIvfTails, TailError<E>> {
+        let Self {
+            view,
+            mut tails,
+            batch,
+            vectors,
+        } = self;
+        if vectors.is_empty() {
+            return Ok(tails);
+        }
+        let encoder = RabitqEncoder::new(Rotation::from_seed(view.rotation_seed()), tails.bits);
+        let mut rotated = HashMap::new();
+        let mut lists: ListTails<Vec<TailEntry>> = HashMap::new();
+        for (row, vector) in batch.rows.iter().zip(&vectors) {
+            let (list, centroid, distance) =
+                nearest_live_list(view, vector).ok_or(TailError::NoLiveCentroid)?;
+            if !distance.is_finite() {
+                return Err(TailError::NonFiniteDistance {
+                    memory: row.memory(),
+                });
+            }
+            let rotated = match rotated.entry(list) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(RotatedCentroid::new(encoder.rotation(), centroid)?)
+                }
+            };
+            let code = encoder.encode(vector, rotated)?;
+            lists
+                .entry(list)
+                .or_default()
+                .entry(row.domain())
+                .or_default()
+                .push(TailEntry {
+                    id: row.memory().to_be_bytes(),
+                    code,
+                });
+        }
+        tails.lists = lists
+            .into_iter()
+            .map(|(list, domains)| {
+                (
+                    list,
+                    domains
+                        .into_iter()
+                        .map(|(domain, rows)| (domain, rows.into_boxed_slice()))
+                        .collect(),
+                )
+            })
+            .collect();
+        tails.watermark = batch.watermark(tails.watermark);
+        tails.len = batch.rows.len();
+        Ok(tails)
     }
 }
 

@@ -1350,7 +1350,12 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<J::Output, OpError> {
         let (reply, answer) = LaneReply::channel();
-        let write = WriteGroup::of(job.into_write(reply));
+        let write = job.into_write(reply);
+        if matches!(class, JobClass::Foreground) && matches!(write, SlotWrite::Encode(..)) {
+            self.await_disk_ivf_lag(key, deadline.unwrap_or_else(|| self.flow.deadline()))
+                .await?;
+        }
+        let write = WriteGroup::of(write);
         self.enqueue(key, LaneJob::Write(write), class, deadline)
             .await?
             .answer(answer)
@@ -1611,6 +1616,7 @@ impl SpaceOperations {
                 committed_at,
                 notifications,
                 derivation_record,
+                memory_vectors_changed: true,
                 memory_commit: memory_commit.clone().map(|after| {
                     after.map(|after| MemoryCommit {
                         before: None,
@@ -1650,6 +1656,13 @@ impl SpaceOperations {
             .lexical
             .memory_enabled()
             .then(|| Arc::new(Mutex::new(Vec::new())));
+        let memory_vectors_changed = matches!(
+            &pending,
+            PendingWrite::Encode(..)
+                | PendingWrite::MemoryVectors(..)
+                | PendingWrite::SubjectErase(..)
+                | PendingWrite::Reclaim(..)
+        );
         let erasure_records = matches!(&pending, PendingWrite::SubjectErase(..))
             .then(|| held.write.subject_erasure_records());
         let records = erasure_records
@@ -1715,6 +1728,7 @@ impl SpaceOperations {
             notifications,
             derivation_record,
             memory_commit,
+            memory_vectors_changed,
         });
         faulted
     }
@@ -1722,7 +1736,7 @@ impl SpaceOperations {
     /// Publish one applied write's effect against `published`, the space as
     /// it stood before the write, then answer it.
     async fn publish_applied(
-        &self,
+        self: &Arc<Self>,
         key: SlotKey,
         slot: &Arc<Slot<LaneJob>>,
         published: Arc<PublishedRead>,
@@ -1737,12 +1751,22 @@ impl SpaceOperations {
             notifications,
             derivation_record,
             memory_commit,
+            memory_vectors_changed,
         } = applied;
         let identity = published.identity();
         self.derivation_timing.measured(key, &observations);
         let applied = matches!(&effect, Effect::Applied { .. });
+        let mut refresh_tails = false;
         match effect {
             Effect::Applied { lsn, lexical } => {
+                refresh_tails = memory_vectors_changed
+                    || lexical.iter().any(|change| {
+                        matches!(
+                            change,
+                            LexicalChange::MemoryWritten { .. }
+                                | LexicalChange::MemoryForgotten { hard: true, .. }
+                        )
+                    });
                 self.derivation_timing
                     .settled(key, identity, &observations, committed_at);
                 self.watermark.commit(lsn.raw(), lsn.raw());
@@ -1842,6 +1866,9 @@ impl SpaceOperations {
                 }
                 reply.send(result);
             }
+        }
+        if refresh_tails {
+            self.start_disk_ivf_tail_refresh(key, published.vectors());
         }
     }
 
@@ -2655,6 +2682,7 @@ struct AppliedWrite {
     notifications: writes::LaneNotifications,
     derivation_record: Option<DerivationRecord>,
     memory_commit: Result<Option<MemoryCommit>, String>,
+    memory_vectors_changed: bool,
 }
 
 /// `writes`' records, in staging order, and each write as it waits for its

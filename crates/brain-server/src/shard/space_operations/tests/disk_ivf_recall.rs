@@ -448,3 +448,245 @@ fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
         owner.close().await;
     });
 }
+
+async fn observe<T>(event: &flume::Receiver<T>) -> T {
+    futures_lite::future::or(
+        async {
+            event
+                .recv_async()
+                .await
+                .expect("the observation is connected")
+        },
+        async {
+            glommio::timer::sleep(ANSWER_WITHIN).await;
+            panic!("the queued disk IVF step did not reach its observation")
+        },
+    )
+    .await
+}
+
+async fn finish_refresh(refresh: &super::super::disk_ivf_build::tail_refresh_fixture::Observation) {
+    observe(&refresh.prepared).await;
+    refresh.resume.send(()).unwrap();
+    observe(&refresh.completed).await;
+}
+
+async fn settle_deferred_vector(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    slot: u64,
+    refresh: &super::super::disk_ivf_build::tail_refresh_fixture::Observation,
+) {
+    use brain_workers::workers::space_memory_vectors::EmbeddedMemory;
+    use brain_workers::workers::SpaceDerivationTarget;
+
+    let caller = fixture.caller(fixture.first, None);
+    let mut phase = fixture.memory_phase(fixture.first, &caller, slot, TEXT, None);
+    let Phase::UpsertMemory { vector, .. } = &mut phase else {
+        unreachable!("the fixture writes a memory");
+    };
+    *vector = None;
+    let intent = fixture.intent_for_phase(fixture.first, RequestId::new(), 11, phase);
+    let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+    deliver(drain.recv_async().await.unwrap(), owner, Lsn(slot));
+    write.await.unwrap();
+    finish_refresh(refresh).await;
+
+    let target = SpaceDerivationTarget::new(fixture.namespace, fixture.first.space());
+    let model = brain_embed::Dispatcher::fingerprint(&NativeFixtureEmbedder::default());
+    let stored = glommio::spawn_local(owner.clone().store_memory_vectors(
+        target,
+        model,
+        vec![EmbeddedMemory::new(
+            fixture.memory(slot),
+            None,
+            Box::new(cue_unit()),
+        )],
+        Vec::new(),
+        Instant::now() + ANSWER_WITHIN,
+    ));
+    deliver(drain.recv_async().await.unwrap(), owner, Lsn(slot + 1));
+    assert_eq!(stored.await.unwrap(), 1);
+}
+
+#[test]
+fn a_committed_vector_remains_recallable_across_the_tail_handoff() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+
+        let direct = MEMORIES + 1;
+        encode_vector(&fixture, &owner, &drain, (direct, None), cue_unit()).await;
+        finish_refresh(&refresh).await;
+        assert_eq!(vectors.disk_ivf().pin().unwrap().tails().len(), 1);
+
+        let deferred = direct + 1;
+        settle_deferred_vector(&fixture, &owner, &drain, deferred, &refresh).await;
+        finish_refresh(&refresh).await;
+        assert_eq!(vectors.disk_ivf().pin().unwrap().tails().len(), 2);
+
+        let frame = recall(&owner, &fixture, &ctx, traced_request()).await;
+        assert_eq!(planned(&frame).path, RecallTraceVectorPath::Ivf);
+        for slot in [direct, deferred] {
+            assert!(ranked(&frame)
+                .iter()
+                .any(|(id, _)| *id == fixture.memory(slot).raw()));
+        }
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_burst_of_committed_vectors_shares_one_follow_up_tail_rebuild() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+        let scheduled = tail_refresh_fixture::scheduled_count();
+
+        let first = MEMORIES + 1;
+        encode_vector(&fixture, &owner, &drain, (first, None), cue_unit()).await;
+        observe(&refresh.prepared).await;
+        // Every ack completes while the first rebuilt snapshot is paused.
+        for slot in first + 1..=first + PAGE {
+            encode_vector(&fixture, &owner, &drain, (slot, None), embedding(slot)).await;
+        }
+        assert_eq!(tail_refresh_fixture::scheduled_count() - scheduled, 1);
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+        assert_eq!(vectors.disk_ivf().pin().unwrap().tails().len(), 1);
+
+        finish_refresh(&refresh).await;
+        assert_eq!(
+            vectors.disk_ivf().pin().unwrap().tails().len(),
+            1 + PAGE as usize
+        );
+        drop(vectors);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_reopened_disk_base_recovers_vectors_committed_while_it_was_offline() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let bytes = budget_short_of_the_memory_index();
+        let (owner, drain) = owner_with(&fixture, bytes, false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = recall_context(&fixture);
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        drop(vectors);
+        owner.close().await;
+
+        // The writer opens the records and never loads their derived disk index.
+        let pending = MEMORIES + 1;
+        let (writer, drain) = owner_with(&fixture, bytes, false);
+        encode_vector(&fixture, &writer, &drain, (pending, None), cue_unit()).await;
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = writer
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        assert_eq!(published.vectors().disk_ivf().state(), DiskIvfState::Absent);
+        drop(published);
+        writer.close().await;
+
+        let (reopened, _) = owner_with(&fixture, bytes, false);
+        let published = reopened
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let vectors = Arc::clone(published.vectors());
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&reopened, &fixture, &ctx, &vectors).await;
+        observe(&refresh.prepared).await;
+        let empty = vectors.disk_ivf().pin().unwrap();
+        let read = published.read().unwrap();
+        let backlog = brain_blocking::spawn(move || {
+            let snapshot = read.records().pin_snapshot().unwrap();
+            assert!(empty.tails().is_empty());
+            empty.backlog_rows(snapshot.phase().transaction()).unwrap()
+        })
+        .await;
+        assert_eq!(backlog, 1);
+        let before = recall(&reopened, &fixture, &ctx, traced_request()).await;
+        assert_eq!(planned(&before).path, RecallTraceVectorPath::Ivf);
+        assert_eq!(ranked(&before)[0].0, fixture.memory(pending).raw());
+
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+        let pin = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(pin.sequence(), 1);
+        assert_eq!(pin.tails().len(), 1);
+        let after = recall(&reopened, &fixture, &ctx, traced_request()).await;
+        assert_eq!(planned(&after).path, RecallTraceVectorPath::Ivf);
+        assert_eq!(ranked(&after)[0].0, fixture.memory(pending).raw());
+
+        drop((pin, published, vectors));
+        reopened.close().await;
+    });
+}
+
+#[test]
+fn a_recall_in_flight_keeps_the_tails_and_watermark_it_planned() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+    use super::super::ivf_files::probe_fixture;
+
+    let fixture = Arc::new(Fixture::new());
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = std::rc::Rc::new(recall_context(&fixture));
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+
+        let slot = MEMORIES + 1;
+        encode_vector(&fixture, &owner, &drain, (slot, None), cue_unit()).await;
+        observe(&refresh.prepared).await;
+        let probe = probe_fixture::observe();
+        let in_flight = glommio::spawn_local({
+            let (owner, fixture, ctx) = (
+                Arc::clone(&owner),
+                Arc::clone(&fixture),
+                std::rc::Rc::clone(&ctx),
+            );
+            async move { recall(&owner, &fixture, &ctx, traced_request()).await }
+        });
+        observe(&probe.planned).await;
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+        assert_eq!(vectors.disk_ivf().pin().unwrap().tails().len(), 1);
+
+        probe.resume.send(()).unwrap();
+        let older = in_flight.await;
+        assert_eq!(planned(&older).path, RecallTraceVectorPath::Ivf);
+        assert_eq!(observe(&probe.scanned).await, 1);
+        assert_eq!(ranked(&older)[0].0, fixture.memory(slot).raw());
+
+        let newer = recall(&owner, &fixture, &ctx, traced_request()).await;
+        assert_eq!(planned(&newer).path, RecallTraceVectorPath::Ivf);
+        assert_eq!(observe(&probe.scanned).await, 0);
+        assert_eq!(ranked(&newer)[0].0, fixture.memory(slot).raw());
+
+        drop(vectors);
+        owner.close().await;
+    });
+}

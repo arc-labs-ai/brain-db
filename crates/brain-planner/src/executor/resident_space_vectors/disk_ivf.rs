@@ -12,10 +12,15 @@ use brain_storage::vector_index::{
 use parking_lot::Mutex;
 
 use brain_index::rabitq::CodeBits;
-use brain_metadata::tables::memory_ivf_pending::{PendingIndexError, PendingReader};
+use brain_metadata::tables::memory_ivf_pending::{
+    PendingIndexError, PendingPosition, PendingReader,
+};
+use brain_metadata::SubjectDataKeys;
 
 use super::disk_ivf_build::DISK_IVF_CODE_BITS;
-use super::disk_ivf_tail::DiskIvfTails;
+use super::disk_ivf_tail::{BacklogBound, DiskIvfTails, TailError};
+use super::{with_vector_snapshot_on, SnapshotPendingError, SpaceVectorsError};
+use crate::executor::{RecordsPhaseSnapshot, ResidentSpaceRead, VectorBudget};
 use crate::query::{lists_for_target, IvfAccess, IvfReady, RecallTarget};
 
 /// The code width the base build encodes, which tails share with their view.
@@ -528,14 +533,57 @@ impl PinnedIvf {
     }
 
     /// Pending rows of this view's generation past its tails, counted on
-    /// `txn` without reading a row: the rows not placed through the view's
-    /// sequence, less the tail prefix.
+    /// `txn` without opening vector frames. Pending rows removed since the
+    /// tails were built no longer count toward the prefix.
     ///
     /// # Errors
     /// The pending index cannot be read.
     pub fn backlog_rows(&self, txn: &redb::ReadTransaction) -> Result<u64, PendingIndexError> {
-        let pending = PendingReader::open(txn)?.count(self.view.sequence())?;
-        Ok(pending.saturating_sub(self.tails.len() as u64))
+        let after = self
+            .tails
+            .watermark()
+            .position()
+            .map(|position| PendingPosition::from(position.components()));
+        let pending = PendingReader::open(txn)?;
+        match after {
+            Some(after) => Ok(pending
+                .pending(self.sequence(), Some(after), 0)?
+                .rows_left()),
+            None => pending.count(self.sequence()),
+        }
+    }
+
+    pub fn rebuild_tails<E>(
+        &self,
+        read: &ResidentSpaceRead,
+        phase: &RecordsPhaseSnapshot<'_>,
+        keys: &dyn SubjectDataKeys,
+        budget: &VectorBudget,
+        bound: Option<BacklogBound>,
+        pending_count: u64,
+    ) -> Result<DiskIvfTails, E>
+    where
+        E: From<SpaceVectorsError> + From<TailError<SnapshotPendingError>>,
+    {
+        let bits = self.tails.bits();
+        let Some((bound, _workspace)) = DiskIvfTails::reserve_rebuild::<SnapshotPendingError>(
+            budget,
+            bound,
+            pending_count,
+            bits,
+        )?
+        else {
+            return Ok(DiskIvfTails::empty(&self.view, bits));
+        };
+        let encoding = with_vector_snapshot_on(read, phase, keys, |rows| {
+            DiskIvfTails::read_rebuild(&self.view, &rows.pending_rows(), budget, Some(bound), bits)
+                .map_err(E::from)
+        })?;
+        Ok(encoding.encode::<SnapshotPendingError>()?)
+    }
+
+    fn same_pin(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.view, &other.view) && Arc::ptr_eq(&self.tails, &other.tails)
     }
 }
 
@@ -582,9 +630,32 @@ struct Attempt {
     token: Weak<()>,
 }
 
+#[derive(Clone, Copy)]
+enum TailRefresh {
+    Idle,
+    Queued,
+    Running,
+    Changed,
+}
+
+struct TailLagSignal {
+    sender: flume::Sender<()>,
+    receiver: flume::Receiver<()>,
+}
+
+impl TailLagSignal {
+    fn new() -> Self {
+        let (sender, receiver) = flume::bounded(0);
+        Self { sender, receiver }
+    }
+}
+
 struct Slot {
     state: State,
     attempt: Option<Attempt>,
+    refresh: TailRefresh,
+    tail_lag: u64,
+    lag_drained: Option<TailLagSignal>,
 }
 
 impl Slot {
@@ -601,11 +672,17 @@ impl Slot {
             && loaded_seq >= seq
     }
 
-    fn reset(&mut self) -> State {
+    fn reset(&mut self) -> (State, Option<flume::Sender<()>>) {
         if let Some(attempt) = &mut self.attempt {
             attempt.target = None;
         }
-        std::mem::replace(&mut self.state, State::Absent)
+        self.withdraw_view(State::Absent)
+    }
+
+    fn withdraw_view(&mut self, next: State) -> (State, Option<flume::Sender<()>>) {
+        self.tail_lag = 0;
+        let drained = self.lag_drained.take().map(|signal| signal.sender);
+        (std::mem::replace(&mut self.state, next), drained)
     }
 }
 
@@ -626,6 +703,9 @@ impl DiskIvf {
             slot: Mutex::new(Slot {
                 state: State::Absent,
                 attempt: None,
+                refresh: TailRefresh::Idle,
+                tail_lag: 0,
+                lag_drained: None,
             }),
         }
     }
@@ -657,7 +737,7 @@ impl DiskIvf {
                 }
                 _ => seq,
             };
-            std::mem::replace(&mut slot.state, State::Loading { seq })
+            slot.withdraw_view(State::Loading { seq })
         };
         drop(previous);
     }
@@ -741,6 +821,91 @@ impl DiskIvf {
         }
     }
 
+    /// Record an applied change. Only the caller transitioning from idle
+    /// schedules a worker. Writes before it takes its snapshot share one job.
+    pub fn request_tail_refresh(&self) -> bool {
+        let mut slot = self.slot.lock();
+        if !matches!(slot.state, State::Ready(_)) {
+            return false;
+        }
+        match slot.refresh {
+            TailRefresh::Idle => {
+                slot.refresh = TailRefresh::Queued;
+                true
+            }
+            TailRefresh::Running => {
+                slot.refresh = TailRefresh::Changed;
+                false
+            }
+            TailRefresh::Queued | TailRefresh::Changed => false,
+        }
+    }
+
+    pub fn begin_tail_refresh(&self) -> Option<PinnedIvf> {
+        let mut slot = self.slot.lock();
+        slot.refresh = TailRefresh::Running;
+        match &slot.state {
+            State::Ready(pin) => Some(pin.clone()),
+            _ => None,
+        }
+    }
+
+    /// Only the current source pin can publish. Old readers retain the
+    /// complete old pair until they finish.
+    pub fn publish_tail_refresh(
+        &self,
+        source: &PinnedIvf,
+        rebuilt: Option<DiskIvfTails>,
+        pending: u64,
+        bound: Option<BacklogBound>,
+    ) {
+        let mut slot = self.slot.lock();
+        let State::Ready(pin) = &mut slot.state else {
+            return;
+        };
+        if !pin.same_pin(source) {
+            return;
+        }
+        let retired = rebuilt.map(|tails| std::mem::replace(&mut pin.tails, Arc::new(tails)));
+        slot.tail_lag = bound.map_or(0, |limit| pending.saturating_sub(limit.rows() as u64));
+        let drained = if slot.tail_lag == 0 {
+            slot.lag_drained.take()
+        } else {
+            None
+        };
+        drop(slot);
+        drop((retired, drained));
+    }
+
+    /// Close this attempt and retain a single queued follow-up if writes
+    /// arrived while the records snapshot was being rebuilt.
+    pub fn finish_tail_refresh(&self) -> bool {
+        let mut slot = self.slot.lock();
+        let again =
+            matches!(slot.refresh, TailRefresh::Changed) && matches!(slot.state, State::Ready(_));
+        slot.refresh = if again {
+            TailRefresh::Queued
+        } else {
+            TailRefresh::Idle
+        };
+        again
+    }
+
+    /// Subscribe to this generation's drain or withdrawal while its exact
+    /// suffix exceeds the measured recall bound.
+    pub fn wait_for_tail_lag(&self) -> Option<flume::Receiver<()>> {
+        let mut slot = self.slot.lock();
+        if slot.tail_lag == 0 {
+            return None;
+        }
+        Some(
+            slot.lag_drained
+                .get_or_insert_with(TailLagSignal::new)
+                .receiver
+                .clone(),
+        )
+    }
+
     /// The planning offer from one residency snapshot. The view stays pinned while its
     /// calibration determines the depth for this target. The backlog count covers
     /// the pending suffix after this view's tail watermark on the planning snapshot.
@@ -766,7 +931,7 @@ impl DiskIvf {
                 return false;
             }
             let seq = view.sequence();
-            std::mem::replace(&mut slot.state, State::Loading { seq })
+            slot.withdraw_view(State::Loading { seq })
         };
         drop(previous);
         true
