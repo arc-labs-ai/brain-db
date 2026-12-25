@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use super::memory_payload::MemoryPayload;
 use crate::row_aad::{push_hex, SPACE_KEYED};
+use crate::AnalyzerFingerprint;
 
 type PostingValue = ([u8; 16], u32);
 type ForwardValue = ([u8; 32], u32);
@@ -152,6 +153,98 @@ pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], Forw
     MultimapTableDefinition::new("lexical_forward");
 
 // One length per indexed memory and one totals row per generation.
+const ANALYZER: TableDefinition<(), [u8; 32]> = TableDefinition::new("lexical_analyzer");
+
+pub fn analyzer_fingerprint(
+    txn: &redb::ReadTransaction,
+) -> Result<Option<AnalyzerFingerprint>, LexicalPostingsError> {
+    match txn.open_table(ANALYZER) {
+        Ok(table) => Ok(table
+            .get(())
+            .map_err(storage)?
+            .map(|row| AnalyzerFingerprint::new(row.value()))),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+/// Stamp an empty corpus on its first filing. Mixed filings leave the corpus
+/// unstamped until all live and archived terms have been rebuilt.
+pub fn record_analyzer(
+    txn: &redb::WriteTransaction,
+    fingerprint: AnalyzerFingerprint,
+) -> Result<(), LexicalPostingsError> {
+    let mut table = txn.open_table(ANALYZER).map_err(storage)?;
+    let current = table.get(()).map_err(storage)?.map(|row| row.value());
+    match current {
+        Some(bytes) if &bytes != fingerprint.as_bytes() => {
+            table.remove(()).map_err(storage)?;
+        }
+        None if txn
+            .open_table(LENGTHS)
+            .map_err(storage)?
+            .is_empty()
+            .map_err(storage)?
+            && txn
+                .open_table(SOFT_FORGOTTEN_LENGTHS)
+                .map_err(storage)?
+                .is_empty()
+                .map_err(storage)? =>
+        {
+            table.insert((), fingerprint.as_bytes()).map_err(storage)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn stamp_analyzer(
+    txn: &redb::WriteTransaction,
+    fingerprint: AnalyzerFingerprint,
+) -> Result<(), LexicalPostingsError> {
+    txn.open_table(ANALYZER)
+        .map_err(storage)?
+        .insert((), fingerprint.as_bytes())
+        .map_err(storage)?;
+    Ok(())
+}
+
+pub fn archived_memory(
+    txn: &redb::ReadTransaction,
+    id: MemoryId,
+) -> Result<bool, LexicalPostingsError> {
+    match txn.open_table(SOFT_FORGOTTEN_LENGTHS) {
+        Ok(table) => Ok(table.get(id.to_be_bytes()).map_err(storage)?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+pub fn clear_corpus(txn: &redb::WriteTransaction) -> Result<(), LexicalPostingsError> {
+    txn.delete_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .map_err(storage)?;
+    txn.delete_multimap_table(LEXICAL_FORWARD_TABLE)
+        .map_err(storage)?;
+    txn.delete_multimap_table(SOFT_FORGOTTEN_FORWARD)
+        .map_err(storage)?;
+    txn.delete_table(SOFT_FORGOTTEN_LENGTHS).map_err(storage)?;
+    txn.delete_table(LENGTHS).map_err(storage)?;
+    txn.delete_table(SPEAKER_NAMES).map_err(storage)?;
+    txn.delete_table(SPEAKER_TOTAL).map_err(storage)?;
+    drop(
+        txn.open_multimap_table(LEXICAL_POSTINGS_TABLE)
+            .map_err(storage)?,
+    );
+    drop(
+        txn.open_multimap_table(LEXICAL_FORWARD_TABLE)
+            .map_err(storage)?,
+    );
+    update_totals(txn, |mut totals| {
+        totals.tokens = 0;
+        Some(totals)
+    })
+}
+
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
 const POSTINGS_TOTALS: TableDefinition<u8, (u64, u64, u64)> =
     TableDefinition::new("lexical_postings_totals");

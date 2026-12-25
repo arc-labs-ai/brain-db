@@ -72,10 +72,10 @@ use brain_metadata::{
         next_lsn::NEXT_LSN_TABLE, statement::OpenStatementRows,
     },
     DerivationOrigin, DerivedVectorRecord, EntityOpError, ExtractionQueueError, GenerationKeyState,
-    GenerationReadKeys, GenerationRootKeys, HistoryRetention, LexicalIndexing, MentionKeyError,
-    MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError,
-    RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
+    GenerationReadKeys, GenerationRootKeys, HistoryRetention, LexicalAnalyzer, LexicalIndexing,
+    MentionKeyError, MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords,
+    RelationOpError, RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError,
+    SpaceDerivation, SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
     SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
     SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
     SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
@@ -167,7 +167,7 @@ impl ReconciledSpaceWal {
                 let mut sinks = ShardRecoverySinks::new(stores.clone())
                     .with_receipts(Arc::clone(receipts))
                     .with_holds(Arc::clone(quarantine))
-                    .with_space_custody(custody, pending, repair_capacity)?;
+                    .with_space_custody(custody.clone(), pending, repair_capacity)?;
                 if let Some(space) = &mut sinks.space {
                     space.derivation_log = Some(DerivationReplayLog::Wal {
                         directory: wal_dir.clone(),
@@ -225,9 +225,12 @@ impl ReconciledSpaceWal {
     pub fn startup_records<'a>(
         &self,
         stores: &'a NamespaceStores,
+        custody: &'a CustodyCache,
     ) -> Result<StartupRecordsRecovery<'a>, SpaceRepairJournalError> {
         Ok(StartupRecordsRecovery {
             journal: self.journal(stores)?,
+            catalog: stores.catalog(),
+            custody,
             checkpoint: stores.shared().checkpoint_durability(),
             through: self.through,
             forget_grace: stores.shared().forget_grace(),
@@ -279,10 +282,16 @@ pub fn replay_held_namespace(
         held.entry(record.lsn.raw()).or_insert(record);
     }
     let records: Arc<[WalRecord]> = held.into_values().collect();
+    let view = stores.admitting(namespace);
     if records.is_empty() {
+        refile_held_spaces(
+            &view,
+            namespace,
+            &ns_paths,
+            &CustodyCache::new(Some(custody)),
+        )?;
         return Ok(HeldReplay::default());
     }
-    let view = stores.admitting(namespace);
     let pending = SpaceRepairJournal::new(view.shared(), paths, shard_uuid, resident)?
         .pending_all()?
         .into_iter()
@@ -300,6 +309,7 @@ pub fn replay_held_namespace(
     let (records_repairs, marked_work) = match sinks.space {
         Some(space) => {
             space.finish(&view)?;
+            refile_held_spaces(&view, namespace, &ns_paths, &space.custody)?;
             let marked = space.take_marked_work();
             (space.records_repairs.into_inner(), marked)
         }
@@ -311,6 +321,76 @@ pub fn replay_held_namespace(
         records_repairs,
         marked_work,
     })
+}
+
+fn refile_held_spaces(
+    stores: &NamespaceStores,
+    namespace: NamespaceId,
+    paths: &brain_storage::NamespacePaths,
+    cache: &CustodyCache,
+) -> Result<(), ShardError> {
+    use super::tantivy_recovery::{namespace_placements, RecoveryError};
+
+    let recover = || {
+        let control = stores
+            .get(namespace)
+            .map_err(|error| RecoveryError::Stores(error.to_string()))?;
+        let placements = namespace_placements(namespace, &control, paths)?;
+        for placement in placements {
+            let identity = placement.intent().identity();
+            let space = brain_index::SpaceAddress::new(namespace, identity.space());
+            let custody =
+                cache
+                    .existing(namespace, paths)
+                    .map_err(|source| RecoveryError::CustodyOpen {
+                        space,
+                        source: Box::new(source),
+                    })?;
+            let placement_error = |source| RecoveryError::Placement { space, source };
+            let selected = custody
+                .write(|keystore, ring| {
+                    Ok(select_active_space(
+                        &control,
+                        stores.catalog(),
+                        namespace,
+                        identity.space(),
+                        keystore,
+                        ring,
+                        NonZeroU64::MIN,
+                    ))
+                })
+                .map_err(|error| placement_error(Box::new(error)))?
+                .map_err(|error| placement_error(Box::new(error)))?;
+            if selected.placement() != placement {
+                return Err(placement_error("active placement changed".into()));
+            }
+            let pin = selected
+                .pin()
+                .map_err(|error| placement_error(Box::new(error)))?;
+            let records_error = |source| RecoveryError::Records {
+                space,
+                generation: identity,
+                source: Box::new(source),
+            };
+            let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+            let cache_bytes = bounds.page_cache_bytes();
+            let analyzer = ProcessLexicalAnalyzer;
+            if pin
+                .probe_lexical_analyzer(cache_bytes)
+                .map_err(|error| records_error(error.into()))?
+                != Some(analyzer.fingerprint())
+            {
+                let (db, _pin) = pin
+                    .with_checkpoint_durability(stores.shared().checkpoint_durability().clone())
+                    .open_clean_pinned(cache_bytes)
+                    .map_err(|error| records_error(error.into()))?;
+                StartupRecordsRecovery::refile(&db, namespace, placement, &custody, &analyzer)
+                    .map_err(records_error)?;
+            }
+        }
+        Ok(())
+    };
+    recover().map_err(|source| ShardError::TantivyRecoveryFailed { source })
 }
 
 /// The spaces a replay marked as holding post-ack work, by kind.
@@ -358,6 +438,14 @@ pub enum StartupRecordsError {
     Records(#[from] brain_metadata::SpaceRecordsError),
     #[error(transparent)]
     Journal(#[from] SpaceRepairJournalError),
+    #[error("records namespace differs from the catalog address")]
+    Namespace,
+    #[error(transparent)]
+    Custody(#[from] Box<CustodyOpenError>),
+    #[error(transparent)]
+    Binding(#[from] brain_crypto::GenerationInputError),
+    #[error(transparent)]
+    Key(#[from] brain_metadata::GenerationKeyError),
 }
 
 pub enum StartupRecords {
@@ -368,6 +456,8 @@ pub enum StartupRecords {
 
 pub struct StartupRecordsRecovery<'a> {
     journal: SpaceRepairJournal<'a>,
+    catalog: &'a NamespaceCatalog,
+    custody: &'a CustodyCache,
     checkpoint: &'a Arc<brain_metadata::CheckpointDurability>,
     through: Lsn,
     forget_grace: brain_metadata::cascade::ForgetGrace,
@@ -389,9 +479,22 @@ impl StartupRecordsRecovery<'_> {
         if pending.is_some_and(|intent| intent.target() != target) {
             return Err(SpaceRepairJournalError::Occupied.into());
         }
-        match pin.probe_clean(cache_bytes) {
-            Ok(_) if pending.is_some() => Ok(StartupRecords::PendingRepair),
-            Ok(_) => Ok(StartupRecords::Clean),
+        let analyzer = ProcessLexicalAnalyzer;
+        match pin.probe_lexical_analyzer(cache_bytes) {
+            Ok(stamp) => {
+                if stamp != Some(analyzer.fingerprint()) {
+                    let (db, _pin) = pin
+                        .with_checkpoint_durability(self.checkpoint.clone())
+                        .open_clean_pinned(cache_bytes)?;
+                    self.refile_pinned(&db, namespace, placement, &analyzer)?;
+                    drop(db);
+                }
+                Ok(if pending.is_some() {
+                    StartupRecords::PendingRepair
+                } else {
+                    StartupRecords::Clean
+                })
+            }
             Err(brain_metadata::SpaceRecordsError::RepairRequired) => {
                 self.journal.begin(target, self.through)?;
                 let pin = pin
@@ -399,6 +502,7 @@ impl StartupRecordsRecovery<'_> {
                     .with_history_retention(self.history_retention);
                 let (db, pin, repaired) =
                     open_replay_records(pin, namespace, cache_bytes, self.checkpoint.clone())?;
+                self.refile_pinned(&db, namespace, placement, &analyzer)?;
                 drop(db);
                 pin.probe_clean(cache_bytes)?;
                 Ok(if repaired {
@@ -409,6 +513,65 @@ impl StartupRecordsRecovery<'_> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn refile_pinned(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+        analyzer: &ProcessLexicalAnalyzer,
+    ) -> Result<(), StartupRecordsError> {
+        let identity = placement.intent().identity();
+        let paths = self
+            .catalog
+            .lookup(namespace)
+            .filter(|paths| paths.uuid() == identity.namespace())
+            .ok_or(StartupRecordsError::Namespace)?;
+        let custody = self.custody.existing(namespace, &paths).map_err(Box::new)?;
+        Self::refile(db, namespace, placement, &custody, analyzer)
+    }
+
+    fn refile(
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+        custody: &NamespaceCustody,
+        analyzer: &ProcessLexicalAnalyzer,
+    ) -> Result<(), StartupRecordsError> {
+        let identity = placement.intent().identity();
+        let PlacementState::Active(active) = placement.state() else {
+            return Err(brain_metadata::SpaceRecordsError::InactivePlacement.into());
+        };
+        let binding = GenerationBindingId::from_bytes(active.key_binding())?;
+        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+        let keys = custody.read_keys(identity, binding, bounds.read_keys())?;
+        if let Some(summary) =
+            LexicalIndexing::new(analyzer, &keys).refile_on_open(db, namespace, identity.space())?
+        {
+            let previous = summary.previous();
+            let documents = summary.documents();
+            let fingerprint = analyzer.fingerprint();
+            if previous.is_some() || documents > 0 {
+                info!(
+                    namespace = namespace.raw(),
+                    space = %identity.space().0,
+                    documents,
+                    previous_analyzer = previous.as_ref().map(tracing::field::display),
+                    analyzer = %fingerprint,
+                    "space lexical postings refiled"
+                );
+            } else {
+                debug!(
+                    namespace = namespace.raw(),
+                    space = %identity.space().0,
+                    documents,
+                    analyzer = %fingerprint,
+                    "space lexical postings refiled"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -7764,6 +7927,145 @@ define predicate met {
     fn stores_of(fixture: &Fixture) -> NamespaceStores {
         let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
         NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap()
+    }
+
+    mod lexical_refile {
+        use super::*;
+        use brain_metadata::{tables::lexical_postings as postings, AnalyzerFingerprint};
+
+        fn boot(fixture: &Fixture) {
+            let (handle, joiner) =
+                spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+            drop(handle);
+            joiner.join().unwrap();
+        }
+
+        fn seeded_with_foreign_postings() -> Fixture {
+            let fixture = Fixture::new();
+            let payload = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            fixture.write_wal(vec![payload.wal_record()]);
+            boot(&fixture);
+            with_target(&fixture, |_, db, _, _| {
+                let txn = db.statement_write_txn().unwrap();
+                postings::clear_corpus(&txn).unwrap();
+                postings::stamp_analyzer(&txn, AnalyzerFingerprint::new([0xab; 32])).unwrap();
+                txn.commit_durable().unwrap();
+            });
+            fixture
+        }
+
+        fn assert_refiled(fixture: &Fixture) {
+            with_target(fixture, |identity, db, _, keys| {
+                let txn = db.read_txn().unwrap();
+                let analyzer = ProcessLexicalAnalyzer;
+                assert_eq!(
+                    postings::analyzer_fingerprint(&txn).unwrap(),
+                    Some(analyzer.fingerprint())
+                );
+                let key = postings::lexical_key(
+                    &txn,
+                    Some(keys),
+                    fixture.namespace.raw(),
+                    identity.space(),
+                )
+                .unwrap();
+                let mut terms = Vec::new();
+                analyzer.terms(DIRTY_TEXT, &mut terms);
+                let reader = postings::PostingsReader::open(&txn).unwrap();
+                let matches = reader
+                    .memories(&key.digest(&terms[0]))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(matches, vec![fixture.memory()]);
+            });
+        }
+
+        #[test]
+        fn a_boot_refiles_postings_stamped_by_another_analyzer_before_the_space_serves() {
+            let fixture = seeded_with_foreign_postings();
+            boot(&fixture);
+            assert_refiled(&fixture);
+        }
+
+        #[tokio::test]
+        async fn a_boot_of_a_created_space_with_no_memory_opens_clean_and_stamps_it() {
+            let fixture = Fixture::new();
+            let (identity, _) = fixture.provisioned(DIRTY_TARGET);
+            with_target(&fixture, |_, db, _, _| {
+                assert_eq!(
+                    postings::analyzer_fingerprint(&db.read_txn().unwrap()).unwrap(),
+                    None
+                );
+            });
+            let mut boot = None;
+            let events = crate::logging::capture_json(|| {
+                boot = Some(spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap());
+            });
+            let (handle, joiner) = boot.unwrap();
+            let result = handle
+                .dispatch_op(
+                    RequestBody::Recall(cue("empty")),
+                    fixture_caller(DIRTY_TARGET),
+                    tracing::Span::none(),
+                )
+                .await;
+            drop(handle);
+            tokio::task::spawn_blocking(move || joiner.join())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event["fields"]["message"].as_str(),
+                    Some(
+                        "namespace generation custody recovery failed"
+                            | "generation lexical custody unavailable"
+                            | "space records recovery failed"
+                    )
+                )),
+                "empty generation produced a custody or records fault: {events:?}"
+            );
+            assert!(
+                matches!(result.unwrap(), DispatchOutcome::Single(ResponseBody::Recall(frame)) if frame.memories.is_empty())
+            );
+            with_target(&fixture, |_, db, _, _| {
+                assert_eq!(
+                    postings::analyzer_fingerprint(&db.read_txn().unwrap()).unwrap(),
+                    Some(ProcessLexicalAnalyzer.fingerprint())
+                );
+            });
+            let paths = brain_storage::SpaceGenerationPaths::new(
+                fixture.catalog.shard_root(),
+                &fixture.paths,
+                identity,
+            )
+            .unwrap();
+            use brain_storage::layout::{MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR};
+            for index in [MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR] {
+                assert!(!paths.derived().join(index).try_exists().unwrap());
+            }
+        }
+
+        #[test]
+        fn a_lifted_namespace_refiles_postings_stamped_by_another_analyzer() {
+            let fixture = seeded_with_foreign_postings();
+            let stores = stores_of(&fixture);
+            let replay = replay_held_namespace(
+                &stores,
+                fixture.custody.clone(),
+                &fixture.layout,
+                SHARD,
+                fixture.namespace,
+                fixture.paths.uuid(),
+                REPAIR_CAPACITY,
+                Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(replay.replayed, 0);
+            drop(stores);
+            assert_refiled(&fixture);
+        }
     }
 
     mod links {

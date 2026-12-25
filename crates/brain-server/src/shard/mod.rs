@@ -5836,7 +5836,7 @@ fn spawn_shard_with_bounds(
             source: tantivy_recovery::RecoveryError::Stores(reason),
         }
     })?;
-    let startup_records = reconciled_wal.startup_records(&stores)?;
+    let startup_records = reconciled_wal.startup_records(&stores, &generation_custody)?;
     let mut recovery = tantivy_recovery::LexicalRecovery::for_startup(
         &lexical_indexes,
         lexical_dirs.as_ref(),

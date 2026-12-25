@@ -32,9 +32,11 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
-    ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
+    self as postings, ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError,
+    TermDigest,
 };
 use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
+use crate::tables::memory_payload::{MemoryPayloadError, TextReader};
 use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
 use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
 use crate::tables::scope::{RowScope, SPACE_BASE};
@@ -169,6 +171,14 @@ pub enum SpaceRecordsError {
     History(#[from] crate::HistoryStoreError),
     #[error("space history expiry commit: {0}")]
     HistoryCommit(#[source] redb::CommitError),
+    #[error(transparent)]
+    LexicalPostings(#[from] LexicalPostingsError),
+    #[error(transparent)]
+    LexicalPayload(#[from] MemoryPayloadError),
+    #[error("missing text for lexical document {0:?}")]
+    MissingLexicalText(MemoryId),
+    #[error("lexical document {0:?} does not belong to the generation")]
+    LexicalDocumentScope(MemoryId),
 }
 
 /// The identity of the analyzer used to build lexical postings.
@@ -182,6 +192,15 @@ impl AnalyzerFingerprint {
 
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl std::fmt::Display for AnalyzerFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
@@ -251,6 +270,7 @@ impl<'a> LexicalIndexing<'a> {
         {
             return Err(LexicalPostingsError::KeyIdentityMismatch);
         }
+        postings::record_analyzer(wtxn, self.analyzer.fingerprint())?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
         for description in source
@@ -279,6 +299,87 @@ impl<'a> LexicalIndexing<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Refile the generation's live documents and retained forget archives
+    /// before admitting readers. Publish the complete corpus and stamp together.
+    pub fn refile_on_open(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        space: SpaceId,
+    ) -> Result<Option<LexicalRefile>, SpaceRecordsError> {
+        let fingerprint = self.analyzer.fingerprint();
+        let read = db.read_txn().map_err(MetadataDbError::from)?;
+        if postings::analyzer_fingerprint(&read)? == Some(fingerprint) {
+            return Ok(None);
+        }
+        let write = db.statement_write_txn().map_err(MetadataDbError::from)?;
+        let read = db.read_txn().map_err(MetadataDbError::from)?;
+        let previous = postings::analyzer_fingerprint(&read)?;
+        if previous == Some(fingerprint) {
+            return Ok(None);
+        }
+        postings::clear_corpus(&write)?;
+        let indexer = Self::new(self.analyzer, self.keys);
+        let scope = RowScope::new(namespace, space);
+        let mut documents = 0;
+        let memories = match read.open_table(crate::tables::memory::MEMORIES_TABLE) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(MetadataDbError::from(error).into()),
+        };
+        if let Some(memories) = memories {
+            let texts = TextReader::open(&read, Some(self.keys), scope)?;
+            for row in memories.iter().map_err(MetadataDbError::from)? {
+                let (key, row) = row.map_err(MetadataDbError::from)?;
+                let memory = row.value();
+                let id = memory.memory_id();
+                if key.value() != id.to_be_bytes()
+                    || !scope.owns(memory.namespace_id, memory.space_id_bytes)
+                {
+                    return Err(SpaceRecordsError::LexicalDocumentScope(id));
+                }
+                if memory.is_hard_forgotten()
+                    || (!memory.is_active() && !postings::archived_memory(&read, id)?)
+                {
+                    continue;
+                }
+                let bytes = texts
+                    .get_of_row(&memory)?
+                    .ok_or(SpaceRecordsError::MissingLexicalText(id))?;
+                let text =
+                    std::str::from_utf8(&bytes).map_err(|_| MemoryPayloadError::Unreadable)?;
+                let source = memory.open_source_context(Some(self.keys), text)?;
+                indexer.file(&write, namespace.raw(), space, id, text, source.as_ref())?;
+                if !memory.is_active() {
+                    postings::soft_forget_memory(&write, id, memory.encoded_at_lsn)?;
+                }
+                documents += 1;
+            }
+        }
+        postings::stamp_analyzer(&write, fingerprint)?;
+        write.commit_durable().map_err(MetadataDbError::from)?;
+        Ok(Some(LexicalRefile {
+            previous,
+            documents,
+        }))
+    }
+}
+
+/// The corpus published by an analyzer reconciliation.
+pub struct LexicalRefile {
+    previous: Option<AnalyzerFingerprint>,
+    documents: u64,
+}
+
+impl LexicalRefile {
+    pub fn previous(&self) -> Option<AnalyzerFingerprint> {
+        self.previous
+    }
+
+    pub fn documents(&self) -> u64 {
+        self.documents
     }
 }
 
@@ -754,15 +855,33 @@ impl PublishedSpaceRecords {
         Ok((self.configure_store(db), self))
     }
 
+    /// Read the analyzer stamp from the clean attested records.
+    pub fn probe_lexical_analyzer(
+        &self,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<Option<AnalyzerFingerprint>, SpaceRecordsError> {
+        let reader = self.clean_reader(cache_bytes)?;
+        load_durable_lsn(&reader)?;
+        let txn = reader.begin_read().map_err(MetadataDbError::from)?;
+        Ok(postings::analyzer_fingerprint(&txn)?)
+    }
+
     /// Check the attested records without opening a writable engine.
     pub fn probe_clean(&self, cache_bytes: NonZeroUsize) -> Result<u64, SpaceRecordsError> {
+        Ok(load_durable_lsn(&self.clean_reader(cache_bytes)?)?)
+    }
+
+    fn clean_reader(
+        &self,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<redb::ReadOnlyDatabase, SpaceRecordsError> {
         let reader = Database::builder()
             .set_cache_size(cache_bytes.get())
             .set_repair_callback(|repair| repair.abort())
             .open_read_only(self.generation.records_path())
             .map_err(engine_error)?;
         validate_space_owner(&reader, &self.owner)?;
-        Ok(load_durable_lsn(&reader)?)
+        Ok(reader)
     }
 
     /// Open the attested Active inode during exclusive replay. redb may
@@ -3074,7 +3193,7 @@ mod space_encode_commit {
             &self,
             lsn: Lsn,
             transaction: &SpaceTransactionPayload,
-            analyzer: &WordAnalyzer,
+            analyzer: &dyn LexicalAnalyzer,
         ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
             let keys = self.db.subject_keys().unwrap();
             let lexical = LexicalIndexing::new(analyzer, keys);
@@ -3205,6 +3324,92 @@ mod space_encode_commit {
         assert_eq!(forward.len(), 4);
         let txn = fixture.db.read_txn().unwrap();
         crate::tables::lexical_postings::require_lexical_key(&txn).unwrap();
+    }
+
+    struct WholeTextAnalyzer(AtomicU64);
+
+    impl LexicalAnalyzer for WholeTextAnalyzer {
+        fn fingerprint(&self) -> AnalyzerFingerprint {
+            AnalyzerFingerprint::new([0x22; 32])
+        }
+
+        fn terms(&self, text: &str, out: &mut Vec<String>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            out.push(
+                text.split_once(':')
+                    .map_or(text, |(body, _)| body)
+                    .to_lowercase(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_filing_under_another_analyzer_leaves_the_corpus_unstamped() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(0, 81, "Alpha Beta");
+        let second = fixture.body_at(1, 82, "Alpha Gamma");
+        let stamp = || postings::analyzer_fingerprint(&fixture.db.read_txn().unwrap()).unwrap();
+        fixture
+            .commit_indexed_transaction(LSN, &fixture.encode_group(90, &[first]), &WordAnalyzer)
+            .unwrap();
+        assert_eq!(stamp(), Some(WordAnalyzer.fingerprint()));
+
+        let analyzer = WholeTextAnalyzer(AtomicU64::new(0));
+        fixture
+            .commit_indexed_transaction(LSN.next(), &fixture.encode_group(91, &[second]), &analyzer)
+            .unwrap();
+        assert_eq!(stamp(), None);
+
+        let summary = LexicalIndexing::new(&WordAnalyzer, fixture.db.subject_keys().unwrap())
+            .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.previous(), None);
+        assert_eq!(summary.documents(), 2);
+        assert_eq!(stamp(), Some(WordAnalyzer.fingerprint()));
+        assert_eq!(fixture.memories_for("alpha").len(), 2);
+    }
+
+    #[test]
+    fn postings_filed_under_another_analyzer_are_refiled_on_open() {
+        for documents in [1, 3] {
+            let fixture = Fixture::new();
+            let bodies: Vec<_> = (0..documents)
+                .map(|slot| fixture.body_at(slot, 81 + slot as u8, &format!("Alpha Beta:{slot}")))
+                .collect();
+            let ids: Vec<_> = bodies.iter().map(|body| body.memory_id).collect();
+            let group = fixture.encode_group(90, &bodies);
+            fixture
+                .commit_indexed_transaction(LSN, &group, &WordAnalyzer)
+                .unwrap();
+            let fixture = fixture.reopen();
+            let stamp = |fixture: &Fixture| {
+                postings::analyzer_fingerprint(&fixture.db.read_txn().unwrap()).unwrap()
+            };
+            assert_eq!(stamp(&fixture), Some(WordAnalyzer.fingerprint()));
+            assert_eq!(fixture.memories_for("alpha"), ids);
+
+            let analyzer = WholeTextAnalyzer(AtomicU64::new(0));
+            let reconcile = |fixture: &Fixture| {
+                LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap())
+                    .refile_on_open(&fixture.db, NAMESPACE, fixture.pin.identity().space())
+                    .unwrap();
+            };
+            reconcile(&fixture);
+            assert_eq!(analyzer.0.load(Ordering::Relaxed), documents);
+            assert_eq!(stamp(&fixture), Some(analyzer.fingerprint()));
+            let mut query = Vec::new();
+            analyzer.terms("ALPHA BETA", &mut query);
+            assert_eq!(fixture.memories_for(&query[0]), ids);
+            assert!(fixture.memories_for("alpha").is_empty());
+
+            let fixture = fixture.reopen();
+            let before = fixture.postings_snapshot();
+            analyzer.0.store(0, Ordering::Relaxed);
+            reconcile(&fixture);
+            assert_eq!(analyzer.0.load(Ordering::Relaxed), 0);
+            assert_eq!(fixture.postings_snapshot(), before);
+        }
     }
 
     #[test]
