@@ -1480,3 +1480,147 @@ fn a_transient_checkout_failure_requires_a_rebuild_once_the_retry_window_passes(
     spent.failed(space, None, withdrawn(), schedule);
     assert!(matches!(spent, PendingCheckout::RebuildRequired(_)));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn successive_permit_deferrals_back_off_without_starting_the_rebuild_window() {
+    use super::{CheckoutSchedule, PendingCheckout};
+    use std::time::Instant;
+
+    let pool = brain_index::WriterPermits::new(1, Duration::from_millis(250));
+    let _permit = pool.try_acquire().expect("hold the only writer permit");
+    let schedule = CheckoutSchedule::for_pool(&pool);
+    let mut checkout = PendingCheckout::Ready;
+
+    for (attempt, delay_ms) in (1..).zip([1, 2, 4, 8, 16, 32, 64, 128, 250, 250, 250]) {
+        let before = Instant::now();
+        checkout.defer_for_permit(schedule);
+        let after = Instant::now();
+        let PendingCheckout::Retry {
+            attempts,
+            at,
+            failing_since,
+        } = checkout
+        else {
+            panic!("expected a retry on attempt {attempt}");
+        };
+        assert_eq!(attempts, attempt);
+        assert_eq!(failing_since, None);
+        let delay = Duration::from_millis(delay_ms);
+        assert!(
+            (before + delay..=after + delay).contains(&at),
+            "attempt {attempt} must schedule a retry {delay:?} from the deferral",
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shutdown_warns_once_and_identifies_the_space_when_the_writer_pool_stays_full() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::Field;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Instrument as _, Level, Metadata, Subscriber};
+
+    type CapturedEvent = (Level, BTreeMap<String, String>);
+
+    #[derive(Clone, Default)]
+    struct ShutdownEvents(Arc<Mutex<Vec<CapturedEvent>>>);
+
+    impl Subscriber for ShutdownEvents {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event()
+                && metadata.target() == "brain_ops::text_indexer"
+                && matches!(*metadata.level(), Level::WARN | Level::DEBUG)
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                fields.insert(field.name().to_owned(), format!("{value:?}"));
+            });
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields));
+        }
+    }
+
+    run_in_glommio(|| async {
+        let (_dir, dirs) = fresh_shard_dir(&[(NS.raw(), "brain".into())]);
+        let policy = CommitPolicy::new(usize::MAX, Duration::from_millis(50));
+        let indexes = crate::index::text_indexer::lexical_indexes_sized(dirs, 1, policy);
+        let _permit = indexes
+            .writers()
+            .try_acquire()
+            .expect("hold the only writer permit through shutdown");
+
+        let captured = ShutdownEvents::default();
+        let _subscriber = tracing::subscriber::set_default(captured.clone());
+        let (dispatcher, rx) = MemoryTextDispatcher::default_channel();
+        let (stop_tx, stop_rx) = flume::bounded(1);
+        let (_control_tx, control_rx) = flume::bounded(1);
+        let task = glommio::spawn_local(
+            run_memory_text_indexer(indexes, rx, policy, stop_rx, control_rx).in_current_span(),
+        );
+
+        dispatcher
+            .dispatch(MemoryTextOp::Upsert {
+                id: MemoryId::pack(NS.raw(), 1, 1),
+                text: "shutdownpayload".into(),
+                speaker: None,
+                described: Vec::new(),
+                space: home_space(),
+                kind: MemoryKind::Episodic,
+                ingested_at: 0,
+                session: 0,
+            })
+            .await
+            .expect("memory indexer accepts publication");
+        stop_tx.send(()).expect("signal memory shutdown");
+        glommio::timer::timeout(Duration::from_secs(5), async move {
+            task.await;
+            Ok(())
+        })
+        .await
+        .expect("memory indexer finishes with the writer permit held");
+
+        let events = captured.0.lock().unwrap();
+        let mut warnings = events.iter().filter(|(level, _)| *level == Level::WARN);
+        let (_, summary) = warnings.next().expect("one shutdown WARN");
+        assert!(warnings.next().is_none(), "only one shutdown WARN");
+        assert_eq!(
+            summary["message"],
+            "memory text publications remain uncommitted at shutdown",
+        );
+        assert_eq!(summary["pending"], "1");
+        assert_eq!(summary.get("spaces").map(String::as_str), Some("1"));
+        assert_eq!(summary["awaiting_rebuild"], "0");
+
+        let mut space_details = events.iter().filter(|(level, fields)| {
+            *level == Level::DEBUG
+                && fields.get("message").map(String::as_str)
+                    == Some("memory text space has uncommitted publications at shutdown")
+        });
+        let (_, details) = space_details
+            .next()
+            .expect("one shutdown DEBUG for the space");
+        assert!(
+            space_details.next().is_none(),
+            "only one shutdown DEBUG for the space"
+        );
+        assert_eq!(details["namespace"], NS.raw().to_string());
+        assert_eq!(details["space"], home_space().0.to_string());
+        assert_eq!(details["pending"], "1");
+    });
+}

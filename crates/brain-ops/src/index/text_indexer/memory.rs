@@ -1097,7 +1097,14 @@ async fn run_loop(
                 }
                 let mut awaiting_rebuild = 0;
                 let mut publications = pending_total;
-                for batch in pending.values() {
+                for (space, batch) in &pending {
+                    tracing::debug!(
+                        target: "brain_ops::text_indexer",
+                        namespace = space.namespace().raw(),
+                        space = %space.space().0,
+                        pending = batch.ops.len(),
+                        "memory text space has uncommitted publications at shutdown",
+                    );
                     if matches!(
                         batch.checkout,
                         PendingCheckout::RebuildRequired(_) | PendingCheckout::Repairing
@@ -1110,6 +1117,7 @@ async fn run_loop(
                     warn!(
                         target: "brain_ops::text_indexer",
                         pending = publications,
+                        spaces = pending.len(),
                         awaiting_rebuild,
                         "memory text publications remain uncommitted at shutdown",
                     );
