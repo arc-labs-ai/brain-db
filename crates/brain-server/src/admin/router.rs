@@ -16,9 +16,9 @@
 use std::sync::Arc;
 
 use brain_http::body::ResponseBody;
-use brain_http::problem::problem;
+use brain_http::problem::RequestProblem;
 use brain_http::router::Router;
-use http::{Method, Request, Response, StatusCode};
+use http::{header, HeaderValue, Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
@@ -55,49 +55,59 @@ fn attach_health_probes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<I
     with_state(r, Method::HEAD, "/readyz", state, readyz::handle)
 }
 
-/// True iff `req` presents the operator admin secret as
-/// `Authorization: Bearer <token>`. Fail-closed: if no admin token is
-/// configured, or the header is missing / malformed / wrong, returns
-/// `false`. The token comparison is constant-time.
-fn admin_authorized(req: &Request<Incoming>, state: &AdminState) -> bool {
-    let Some(expected) = state.config.admin.token.as_deref() else {
-        return false;
+/// Require the operator bearer token and compare its bytes in constant time.
+fn authenticate(
+    req: &Request<Incoming>,
+    state: &AdminState,
+) -> Result<(), RequestProblem<'static>> {
+    const INVALID_KEY: RequestProblem<'static> = RequestProblem::InvalidKey {
+        detail: "invalid admin credentials",
     };
-    let Some(value) = req.headers().get(http::header::AUTHORIZATION) else {
-        return false;
-    };
-    let Ok(value) = value.to_str() else {
-        return false;
-    };
-    let Some((scheme, presented)) = value.split_once(' ') else {
-        return false;
-    };
+    let value = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .ok_or(RequestProblem::MissingKey {
+            detail: "admin requests require Authorization: Bearer <admin token>",
+        })?;
+    let expected = state.config.admin.token.as_deref().ok_or(INVALID_KEY)?;
+    let value = value.to_str().map_err(|_| INVALID_KEY)?;
+    let (scheme, presented) = value.split_once(' ').ok_or(INVALID_KEY)?;
     let presented = presented.trim_start_matches(' ');
     // protocol-token: HTTP Authorization scheme (RFC 6750), case-insensitive (RFC 9110 §11.1)
-    if !scheme.eq_ignore_ascii_case("Bearer") || presented.is_empty() {
-        return false;
+    if !scheme.eq_ignore_ascii_case("Bearer")
+        || presented.is_empty()
+        || !crate::admin::util::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+    {
+        return Err(INVALID_KEY);
     }
-    crate::admin::util::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+    Ok(())
 }
 
 /// Authenticate the operator before dispatching requests in the `/v1` namespace.
 fn with_admin_gate(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
     let routes = Arc::new(attach_v1_routes(Router::new(), state.clone()));
     r.fallback(move |req| {
+        let request_id = uuid::Uuid::new_v4().to_string();
         let path = req.uri().path();
         let refusal = if path != "/v1" && !path.starts_with("/v1/") {
-            Some(problem(StatusCode::NOT_FOUND, "no such route"))
-        } else if !admin_authorized(&req, &state) {
-            Some(crate::admin::util::unauthorized())
+            Some(RequestProblem::NotFound.response(path, &request_id))
         } else {
-            None
+            match authenticate(&req, &state) {
+                Ok(()) => None,
+                Err(problem) => Some(problem.response(path, &request_id)),
+            }
         };
         let routes = routes.clone();
         async move {
-            match refusal {
-                Some(response) => Ok(response),
-                None => Ok(routes.dispatch(req).await),
-            }
+            let mut response = match refusal {
+                Some(response) => response,
+                None => routes.dispatch_correlated(req, &request_id).await,
+            };
+            response.headers_mut().insert(
+                "x-request-id",
+                HeaderValue::from_str(&request_id).expect("UUID is a valid header value"),
+            );
+            Ok(response)
         }
     })
 }

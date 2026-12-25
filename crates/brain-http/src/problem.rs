@@ -3,9 +3,8 @@
 //!
 //! A problem is `{"type":"about:blank","title":<status phrase>,
 //! "status":<code>,"detail":<text>}` served as `application/problem+json`.
-//! `type` is always `about:blank`, so `title` is the status phrase and
-//! `detail` is the only free text. Extension members, when a caller needs
-//! one, are string-valued.
+//! Registered request refusals also identify the problem type, request path
+//! and trace ID. Extension members are string-valued.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc9457.html>
 
@@ -29,8 +28,17 @@ pub fn problem_with(
     detail: &str,
     extensions: &[(&str, &str)],
 ) -> Response<ResponseBody> {
+    render("about:blank", status, detail, extensions)
+}
+
+fn render(
+    kind: &str,
+    status: StatusCode,
+    detail: &str,
+    extensions: &[(&str, &str)],
+) -> Response<ResponseBody> {
     let mut body = format!(
-        "{{\"type\":\"about:blank\",\"title\":\"{}\",\"status\":{},\"detail\":\"{}\"",
+        "{{\"type\":\"{kind}\",\"title\":\"{}\",\"status\":{},\"detail\":\"{}\"",
         json_escape(status.canonical_reason().unwrap_or("Error")),
         status.as_u16(),
         json_escape(detail),
@@ -50,16 +58,78 @@ pub fn problem_with(
         .expect("status and static header always build")
 }
 
+/// Registered refusals generated before an HTTP handler is called.
+pub enum RequestProblem<'a> {
+    /// The request has no Authorization header.
+    MissingKey {
+        /// Caller-safe explanation of the missing credentials.
+        detail: &'a str,
+    },
+    /// The request's credentials cannot authenticate it.
+    InvalidKey {
+        /// Caller-safe explanation of the rejected credentials.
+        detail: &'a str,
+    },
+    /// The requested path has no registered route.
+    NotFound,
+    /// The route does not support the requested method.
+    MethodNotAllowed {
+        /// Methods supported by the route, as an Allow header value.
+        allow: &'a str,
+    },
+}
+
+impl RequestProblem<'_> {
+    /// Render the refusal for the request path and its correlation value.
+    #[must_use]
+    pub fn response(self, path: &str, request_id: &str) -> Response<ResponseBody> {
+        let (status, code, detail) = match self {
+            Self::MissingKey { detail } => (StatusCode::UNAUTHORIZED, "auth.missing_key", detail),
+            Self::InvalidKey { detail } => (StatusCode::UNAUTHORIZED, "auth.invalid_key", detail),
+            Self::NotFound => (StatusCode::NOT_FOUND, "resource.not_found", "no such route"),
+            Self::MethodNotAllowed { .. } => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "request.method_not_allowed",
+                "method not allowed",
+            ),
+        };
+        let kind = format!(
+            "https://errors.arc-labs.ai/{}",
+            code.replace('.', "/").replace('_', "-")
+        );
+        let mut response = render(
+            &kind,
+            status,
+            detail,
+            &[("code", code), ("instance", path), ("trace_id", request_id)],
+        );
+        match self {
+            Self::MissingKey { .. } | Self::InvalidKey { .. } => {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            }
+            Self::MethodNotAllowed { allow } => set_allow(&mut response, allow),
+            Self::NotFound => {}
+        }
+        response
+    }
+}
+
 /// `405 Method Not Allowed`. `allow` lists the methods the resource
 /// supports (`"GET, POST"`); a 405 always names them.
 #[must_use]
 pub fn method_not_allowed(allow: &str) -> Response<ResponseBody> {
     let mut resp = problem(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    set_allow(&mut resp, allow);
+    resp
+}
+
+fn set_allow(resp: &mut Response<ResponseBody>, allow: &str) {
     resp.headers_mut().insert(
         header::ALLOW,
         HeaderValue::from_str(allow).expect("method tokens are valid header values"),
     );
-    resp
 }
 
 /// Escape `s` for a JSON string literal: the two structural characters

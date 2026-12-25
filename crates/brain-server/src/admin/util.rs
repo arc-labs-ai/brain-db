@@ -1,6 +1,6 @@
 //! Brain-flavoured response helpers for the admin handlers.
 //!
-//! [`json_response`], [`error_response`], [`unauthorized`] and
+//! [`json_response`], [`error_response`] and
 //! [`not_implemented`] all return [`Response<ResponseBody>`], suitable
 //! for direct use from a handler that satisfies brain-http's `Service`
 //! shape. They centralise the `Response::builder()` + content-type
@@ -10,7 +10,7 @@
 use brain_http::body::{full, ResponseBody};
 use brain_http::problem::{problem, problem_with};
 use bytes::Bytes;
-use http::{header, HeaderValue, Response, StatusCode};
+use http::{Response, StatusCode};
 
 const HDR_JSON: &str = "application/json; charset=utf-8";
 
@@ -27,18 +27,6 @@ pub fn json_response(status: StatusCode, body: String) -> Response<ResponseBody>
 /// as its `detail`. Trailing newlines on `message` are dropped.
 pub fn error_response(status: StatusCode, message: &str) -> Response<ResponseBody> {
     problem(status, message.trim_end())
-}
-
-/// Uniform `401 Unauthorized` response for admin requests that fail the
-/// operator admin-secret check. Carries the `Bearer` challenge.
-pub fn unauthorized() -> Response<ResponseBody> {
-    let mut resp = problem(
-        StatusCode::UNAUTHORIZED,
-        "admin requests require Authorization: Bearer <admin token>",
-    );
-    resp.headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    resp
 }
 
 /// Constant-time byte-slice equality. Returns `false` immediately on a

@@ -13,7 +13,7 @@ use http::{Method, Request, Response, StatusCode};
 
 use crate::body::ResponseBody;
 use crate::error::status_for_error;
-use crate::problem::{method_not_allowed, problem};
+use crate::problem::{method_not_allowed, problem, RequestProblem};
 
 mod matcher;
 
@@ -164,6 +164,23 @@ where
         &'a self,
         req: Request<B>,
     ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + 'a>> {
+        self.dispatch_with(req, None)
+    }
+
+    /// Dispatch with request correlation on route lookup refusals.
+    pub fn dispatch_correlated<'a>(
+        &'a self,
+        req: Request<B>,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + 'a>> {
+        self.dispatch_with(req, Some(request_id))
+    }
+
+    fn dispatch_with<'a>(
+        &'a self,
+        req: Request<B>,
+        request_id: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send + 'a>> {
         Box::pin(async move {
             let method = req.method().clone();
             let path = req.uri().path().to_owned();
@@ -173,15 +190,22 @@ where
                 MatchOutcome::Exact(i) => (self.exact_handlers[i])(req).await,
                 MatchOutcome::Prefix(i) => (self.prefix_handlers[i])(req).await,
                 MatchOutcome::MethodMismatch => {
-                    return method_not_allowed(&allowed_methods(
-                        &self.exact_specs,
-                        &self.prefix_specs,
-                        &path,
-                    ));
+                    let allow = allowed_methods(&self.exact_specs, &self.prefix_specs, &path);
+                    return match request_id {
+                        Some(id) => {
+                            RequestProblem::MethodNotAllowed { allow: &allow }.response(&path, id)
+                        }
+                        None => method_not_allowed(&allow),
+                    };
                 }
                 MatchOutcome::None => match &self.fallback {
                     Some(h) => h(req).await,
-                    None => return problem(StatusCode::NOT_FOUND, "no such route"),
+                    None => {
+                        return match request_id {
+                            Some(id) => RequestProblem::NotFound.response(&path, id),
+                            None => problem(StatusCode::NOT_FOUND, "no such route"),
+                        };
+                    }
                 },
             };
 

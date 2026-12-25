@@ -971,11 +971,21 @@ async fn errors_are_rfc9457_problems_with_required_headers() {
         not_found.contains("content-type: application/problem+json"),
         "{not_found}"
     );
-    assert!(
-        not_found.contains("\"type\":\"about:blank\""),
-        "{not_found}"
+    let (headers, body) = not_found.split_once("\r\n\r\n").expect("HTTP response");
+    let request_id = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("x-request-id: "))
+        .expect("404 request ID");
+    assert!(!request_id.is_empty());
+    let problem: serde_json::Value = serde_json::from_str(body).expect("404 Problem");
+    assert_eq!(problem["status"], 404);
+    assert_eq!(problem["code"], "resource.not_found");
+    assert_eq!(
+        problem["type"],
+        "https://errors.arc-labs.ai/resource/not-found"
     );
-    assert!(not_found.contains("\"status\":404"), "{not_found}");
+    assert_eq!(problem["instance"], "/unknown");
+    assert_eq!(problem["trace_id"], request_id);
 
     // RFC 9110 §15.5.6: a 405 names the allowed methods.
     let wrong_method = http_raw(server.admin_addr, "POST", "/healthz").await;
@@ -993,6 +1003,15 @@ async fn errors_are_rfc9457_problems_with_required_headers() {
         unauthorized.contains("application/problem+json"),
         "{unauthorized}"
     );
+
+    let (headers, body) = unauthorized.split_once("\r\n\r\n").expect("HTTP response");
+    let request_id = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("x-request-id: "))
+        .expect("401 request ID");
+    assert!(!request_id.is_empty());
+    let problem: serde_json::Value = serde_json::from_str(body).expect("401 Problem");
+    assert_eq!(problem["trace_id"], request_id);
 
     server.stop().await;
 }

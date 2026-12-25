@@ -403,6 +403,135 @@ mod gate {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operator_dispatch_correlates_success_and_registered_refusals() {
+        let server = Listener::admin().await;
+        let credential = format!("BeArEr {ADMIN_TOKEN}");
+        let bounds_path = "/v1/bounds";
+        let unknown_path = "/v1/unregistered";
+        let success = exchange(
+            server.addr,
+            &request("GET", bounds_path, Some(&credential), ""),
+        )
+        .await;
+        assert_eq!(success.status, 200);
+        assert_eq!(
+            success.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&success.body).unwrap(),
+            serde_json::to_value(brain_core::bounds::active()).unwrap()
+        );
+        let mut request_ids = std::collections::HashSet::new();
+        request_ids.insert(
+            success
+                .header("x-request-id")
+                .filter(|id| !id.is_empty())
+                .expect("GET request ID")
+                .to_owned(),
+        );
+
+        let missing = (
+            401,
+            "auth.missing_key",
+            "auth/missing-key",
+            "Unauthorized",
+            "admin requests require Authorization: Bearer <admin token>",
+        );
+        let invalid = (
+            401,
+            "auth.invalid_key",
+            "auth/invalid-key",
+            "Unauthorized",
+            "invalid admin credentials",
+        );
+        let not_found = (
+            404,
+            "resource.not_found",
+            "resource/not-found",
+            "Not Found",
+            "no such route",
+        );
+        let wrong_method = (
+            405,
+            "request.method_not_allowed",
+            "request/method-not-allowed",
+            "Method Not Allowed",
+            "method not allowed",
+        );
+        for (method, path, auth, expected, allow) in [
+            ("GET", bounds_path, None, missing, None),
+            ("POST", bounds_path, None, missing, None),
+            (
+                "POST",
+                bounds_path,
+                Some("Bearer wrong-admin-token"),
+                invalid,
+                None,
+            ),
+            ("GET", unknown_path, None, missing, None),
+            (
+                "GET",
+                unknown_path,
+                Some("Bearer wrong-admin-token"),
+                invalid,
+                None,
+            ),
+            (
+                "GET",
+                unknown_path,
+                Some(credential.as_str()),
+                not_found,
+                None,
+            ),
+            (
+                "GET",
+                "/unregistered",
+                Some(credential.as_str()),
+                not_found,
+                None,
+            ),
+            (
+                "POST",
+                bounds_path,
+                Some(credential.as_str()),
+                wrong_method,
+                Some("GET"),
+            ),
+        ] {
+            let (status, code, kind, title, detail) = expected;
+            let target = format!("{path}?probe=gate");
+            let reply = exchange(server.addr, &request(method, &target, auth, "")).await;
+            assert_eq!(reply.status, status, "{method} {path}");
+            assert_eq!(reply.header("allow"), allow, "{method} {path}");
+            assert_eq!(
+                reply.header("www-authenticate"),
+                (status == 401).then_some("Bearer"),
+                "{method} {path}"
+            );
+            assert_eq!(
+                reply.header("content-type"),
+                Some("application/problem+json")
+            );
+            let id = reply
+                .header("x-request-id")
+                .filter(|id| !id.is_empty())
+                .expect("refusal request ID");
+            assert!(request_ids.insert(id.to_owned()), "duplicate request ID");
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["code"], code);
+            assert_eq!(body["type"], format!("https://errors.arc-labs.ai/{kind}"));
+            assert_eq!(body["title"], title);
+            assert_eq!(body["status"], status);
+            assert_eq!(body["detail"], detail);
+            assert_eq!(body["instance"], path);
+            assert_eq!(body["trace_id"], id);
+            assert!(body.get("errors").is_none());
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_v1_route_refuses_a_missing_or_wrong_operator_token() {
         let server = Listener::admin().await;
         let authed = format!("Bearer {ADMIN_TOKEN}");

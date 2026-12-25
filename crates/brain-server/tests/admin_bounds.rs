@@ -129,13 +129,21 @@ async fn bounds_get_serves_every_resolved_sizing_value() {
 async fn bounds_get_requires_operator() {
     let (status, headers, body) = get_bounds(None).await;
     assert_eq!(status, 401);
+    let request_id = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("x-request-id: "))
+        .expect("401 request ID");
+    assert!(!request_id.is_empty());
     assert!(headers
         .lines()
         .any(|header| header.eq_ignore_ascii_case("www-authenticate: Bearer")));
     assert_eq!(
         body,
         json!({
-            "type": "about:blank",
+            "type": "https://errors.arc-labs.ai/auth/missing-key",
+            "code": "auth.missing_key",
+            "instance": "/v1/bounds",
+            "trace_id": request_id,
             "title": "Unauthorized",
             "status": 401,
             "detail": "admin requests require Authorization: Bearer <admin token>",

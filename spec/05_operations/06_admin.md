@@ -77,7 +77,7 @@ Specified in this section and **not built**:
 | `ADMIN_FLUSH_CACHES` | No route; caches are dropped by restarting |
 | `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route or opcode |
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
-| Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
+| Per-space statistics and space routes | Authenticated `GET` and `DELETE` requests to `/v1/spaces` receive a 404 `resource.not_found` Problem (§19). Spaces are managed on the data plane (§9) |
 | Moving and reclassifying memories | No operator routes. Use `MEMORY_LIST` with `state: forgotten` to page the forgotten lifecycle timeline |
 | Token inspection | No operator route |
 
@@ -244,8 +244,8 @@ SPACE_CREATE / SPACE_LIST / SPACE_DELETE          (wire)
 SESSION_CREATE / SESSION_LIST / SESSION_DELETE    (wire)
 ```
 
-The admin plane registers no `/v1/spaces` route: `GET` and `DELETE` on it answer
-404.
+The admin plane registers no `/v1/spaces` route. Authenticated `GET` and
+`DELETE` requests receive a 404 `resource.not_found` Problem (§19).
 
 **Deleting a space is the data-plane op `SPACE_DELETE` (opcode `0x0072`).** It
 takes no space name: it erases the caller's own space, resolved from the API
@@ -336,9 +336,12 @@ five that reaches a probe, through `/readyz`.
 ### 13.1 Startup sizing — `GET /v1/bounds`
 
 Supply the operator bearer token. A successful request returns HTTP 200 and a
-JSON object with the sizing values resolved at startup. Missing operator
-authorization returns HTTP 401 with a Bearer challenge and an authorization
-problem body.
+JSON object with the sizing values resolved at startup. The operator gate
+applies the Problem contract in §19. Missing or invalid credentials receive
+HTTP 401 with `WWW-Authenticate: Bearer` before method matching. An
+authenticated request to this path with an unsupported method receives
+HTTP 405 with `Allow: GET`. Every gated response carries `x-request-id`,
+which matches `trace_id` in the refusal body.
 
 The limits below are JSON numbers. These fields describe fixed limits for the
 life of the process.
@@ -424,7 +427,7 @@ Minting a key:
 - **Binds its agent** within that namespace, and **binds its permissions** (including whether the key is admin).
 - Returns the opaque key material once, out-of-band, for the operator to hand to the application.
 
-The admin HTTP surface is itself gated by an **operator admin secret**, presented as a request header (the bearer admin token). Without that secret, the provisioning routes reject the request — so the ability to create identity is held by the operator, not by any agent. Keys are revoked the same way; a revoked key fails AUTH (`Unauthenticated`).
+The admin HTTP surface is itself gated by an **operator admin secret**, presented as a request header (the bearer admin token). The operator gate rejects missing or invalid credentials before dispatching provisioning requests (§19). Keys are revoked the same way; a revoked key fails AUTH (`Unauthenticated`).
 
 The data plane never creates identity: no opcode mints, names, or elevates a key, a namespace, or an agent. The full provisioning flow and the header-based admin-secret gate are specified in [`../17_observability/04_admin_ops.md`](../17_observability/04_admin_ops.md).
 
@@ -481,6 +484,22 @@ The split that does exist is by listener. `/healthz`, `/readyz` and
 under `/v1` lives on the token-gated admin listener, and a `/v1` path on the
 public listener 404s. Restricting admin in production is therefore a matter of
 who can reach that port, not of which routes are compiled in.
+
+The operator gate checks credentials on `/v1` and `/v1/*` before matching
+methods or routes.
+
+| Condition | HTTP status | Problem code | Additional header |
+| --- | --- | --- | --- |
+| Authorization header is missing | 401 | `auth.missing_key` | `WWW-Authenticate: Bearer` |
+| Operator credentials are invalid | 401 | `auth.invalid_key` | `WWW-Authenticate: Bearer` |
+| Authenticated request names an unknown route | 404 | `resource.not_found` | |
+| Authenticated request uses an unsupported method on a known route | 405 | `request.method_not_allowed` | `Allow` lists the supported methods |
+
+Each gate or routing refusal uses `application/problem+json` with `type`,
+`title`, numeric `status`, caller-safe `detail`, registry `code`, request-path
+`instance`, and `trace_id`. Every gated response carries `x-request-id`.
+For these Problems, `trace_id` equals that header. The Bearer challenge is
+exclusive to 401. The gate sends `Allow` only on an authenticated 405.
 
 ## 20. The future-extension question
 
