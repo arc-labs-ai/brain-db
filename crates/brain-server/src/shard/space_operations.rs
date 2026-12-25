@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::machine::{SchemaResourceLimits, SchemaShardBudget, StatsScanExecutor};
 use crate::network::auth::AuthStore;
 use brain_core::derivation_timing::{Outcome as TimingOutcome, Sample as StageSample};
-use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, StatementId, TrustTier};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::settlement_observations::capture;
 use brain_metadata::space_schema::SystemSchemaBaseline;
@@ -39,7 +39,7 @@ use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 #[cfg(test)]
 use brain_planner::executor::context::StoreGate;
-use brain_planner::executor::ResidentSpaceRead;
+use brain_planner::executor::{PinnedRecordsSnapshot, ResidentSpaceRead};
 use brain_planner::executor::{VectorAccessCosts, VectorBudget};
 use brain_planner::query::RecallTarget;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
@@ -51,11 +51,12 @@ use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload}
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::DerivationMemberOutcome;
+use parking_lot::Mutex;
 use redb::ReadableTable;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(test)]
 use {
-    brain_core::{EntityId, ExtractorId, StatementId, StatementKind, SubjectId},
+    brain_core::{EntityId, ExtractorId, StatementKind, SubjectId},
     brain_metadata::GenerationRootKeys,
     brain_ops::write::{Phase, SpaceEncodeIntent},
     brain_protocol::envelope::response::ResponseBody,
@@ -1580,6 +1581,15 @@ impl SpaceOperations {
             })
             .collect();
         let (finished, observations) = capture(|| writes::finish_encodes(&ctx, encodes));
+        let memory_commit = if self.lexical.memory_enabled() {
+            ctx.records()
+                .pin_snapshot()
+                .map(Arc::new)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(None)
+        };
         let committed_at = Instant::now();
         let mut observations = Some(observations);
         let mut faulted = false;
@@ -1593,6 +1603,13 @@ impl SpaceOperations {
                 committed_at,
                 notifications,
                 derivation_record,
+                memory_commit: memory_commit.clone().map(|after| {
+                    after.map(|after| MemoryCommit {
+                        before: None,
+                        after,
+                        touched: Vec::new(),
+                    })
+                }),
             });
         }
         faulted
@@ -1621,18 +1638,63 @@ impl SpaceOperations {
         } else {
             outcome
         };
-        let ((effect, answer), observations) = capture(|| match pending {
-            PendingWrite::Derivations(pending, reply) => {
-                let ctx = held.ctx(key, self.write_env());
-                let (effect, result, clock) = pending.finish(&ctx, outcome);
-                (effect, AppliedReply::Derivations(reply, result, clock))
-            }
-            pending => {
-                let (effect, answer) = self.finish_write(key, held, pending, outcome);
-                (effect, AppliedReply::Ordinary(answer))
+        let changes = self
+            .lexical
+            .memory_enabled()
+            .then(|| Arc::new(Mutex::new(Vec::new())));
+        let records = held.write.resident();
+        let before = changes
+            .as_ref()
+            .map(|_| records.pin_snapshot().map_err(|error| error.to_string()))
+            .transpose();
+        let ((effect, answer), observations) = capture(|| {
+            let projecting = changes
+                .as_ref()
+                .map(|changes| records.projecting_statement_changes(Arc::clone(changes)));
+            let ctx = LaneCtx::new(
+                key,
+                projecting.as_ref().unwrap_or(records),
+                &held.read,
+                &held.custody,
+                &held.published,
+                self.write_env(),
+            );
+            match pending {
+                PendingWrite::Derivations(pending, reply) => {
+                    let (effect, result, clock) = pending.finish(&ctx, outcome);
+                    (effect, AppliedReply::Derivations(reply, result, clock))
+                }
+                pending => {
+                    let (effect, answer) = self.finish_write(key, &ctx, pending, outcome);
+                    (effect, AppliedReply::Ordinary(answer))
+                }
             }
         });
         let faulted = matches!(&effect, Effect::Faulted { .. });
+        let memory_commit = match (&effect, changes) {
+            (Effect::Applied { lexical, .. }, Some(changes)) => {
+                let touched = std::mem::take(&mut *changes.lock());
+                let changes_memories = lexical.iter().any(|change| {
+                    matches!(
+                        change,
+                        LexicalChange::MemoryWritten { .. } | LexicalChange::MemoryForgotten { .. }
+                    )
+                });
+                if touched.is_empty() && !changes_memories && derivation_record.is_none() {
+                    Ok(None)
+                } else {
+                    before.and_then(|before| {
+                        let after = records.pin_snapshot().map_err(|error| error.to_string())?;
+                        Ok(Some(MemoryCommit {
+                            before,
+                            after: Arc::new(after),
+                            touched,
+                        }))
+                    })
+                }
+            }
+            _ => Ok(None),
+        };
         applied.push(AppliedWrite {
             effect,
             answer,
@@ -1640,6 +1702,7 @@ impl SpaceOperations {
             committed_at: Instant::now(),
             notifications,
             derivation_record,
+            memory_commit,
         });
         faulted
     }
@@ -1661,6 +1724,7 @@ impl SpaceOperations {
             committed_at,
             notifications,
             derivation_record,
+            memory_commit,
         } = applied;
         let identity = published.identity();
         self.derivation_timing.measured(key, &observations);
@@ -1687,7 +1751,7 @@ impl SpaceOperations {
                 let mut leaves_lexical_changes =
                     lexical.iter().any(LexicalChange::changes_statements);
                 let lexically_filed = if self.lexical.memory_enabled() {
-                    self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
+                    self.publish_memory_lexical(&published, lsn, &lexical, derived_sources, memory_commit).await
                         .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))
                         .is_ok()
                 } else {
@@ -1775,6 +1839,7 @@ impl SpaceOperations {
         lsn: Lsn,
         lexical: &[LexicalChange],
         derived_sources: Vec<MemoryId>,
+        commit: Result<Option<MemoryCommit>, String>,
     ) -> Result<(), String> {
         let previous = published.applied_lsn().raw();
         if lsn.raw() <= previous {
@@ -1784,8 +1849,7 @@ impl SpaceOperations {
         let space = brain_index::SpaceAddress::new(published.namespace(), identity.space());
         let physical = super::tantivy_recovery::lexical_identity(identity)
             .map_err(|error| error.to_string())?;
-        let mut changes: BTreeMap<_, _> =
-            derived_sources.into_iter().map(|id| (id, None)).collect();
+        let mut changes = BTreeMap::new();
         for change in lexical {
             match *change {
                 LexicalChange::MemoryWritten { id, .. } => {
@@ -1794,17 +1858,15 @@ impl SpaceOperations {
                 LexicalChange::MemoryForgotten { id, hard, .. } => {
                     changes.insert(id, Some(hard));
                 }
-                ref other => {
-                    for &source in other.rebuilt_memory_documents() {
-                        changes.entry(source).or_insert(None);
-                    }
-                }
+                _ => {}
             }
         }
-        let deltas = if changes.is_empty() {
-            Vec::new()
-        } else {
-            Self::project_memory_lexical(published, lsn, changes).await?
+        let deltas = match commit? {
+            Some(commit) => {
+                Self::project_memory_lexical(published, lsn, changes, derived_sources, commit)
+                    .await?
+            }
+            None => Vec::new(),
         };
         let batch = MemoryLexicalBatch::new(space, physical, previous, lsn.raw(), deltas)
             .map_err(|error| error.to_string())?;
@@ -1817,52 +1879,78 @@ impl SpaceOperations {
     async fn project_memory_lexical(
         published: &PublishedRead,
         lsn: Lsn,
-        changes: BTreeMap<MemoryId, Option<bool>>,
+        mut changes: BTreeMap<MemoryId, Option<bool>>,
+        derived_sources: Vec<MemoryId>,
+        commit: MemoryCommit,
     ) -> Result<Vec<MemoryLexicalDelta>, String> {
-        let read = published.read().map_err(|error| error.to_string())?;
+        let identity = published.identity();
+        let keys = Arc::clone(published.keys());
         let span = tracing::Span::current();
         brain_blocking::spawn(move || {
             span.in_scope(|| {
-                read.records().with_scoped_snapshot(
-                    |error| error.to_string(),
-                    |txn, scope| {
-                        let keys = read.keys();
-                        let texts = brain_metadata::TextReader::open(txn, Some(keys), scope)
-                            .map_err(|error| error.to_string())?;
-                        let memories = txn
-                            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-                            .map_err(|error| error.to_string())?;
-                        changes
-                            .into_iter()
-                            .map(|(id, hard)| {
-                                if let Some(hard) = hard {
-                                    return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, hard));
-                                }
-                                let row = memories
-                                    .get(id.to_be_bytes())
-                                    .map_err(|error| error.to_string())?
-                                    .map(|row| row.value());
-                                let Some(row) = row.filter(|row| {
-                                    row.is_active()
-                                        && scope.owns(row.namespace_id, row.space_id_bytes)
-                                }) else {
-                                    return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, false));
-                                };
-                                let document = MemoryDocument::from_records(
-                                    read.records().identity(),
-                                    txn,
-                                    &texts,
-                                    Some(keys),
-                                    Some(keys),
-                                    &row,
-                                )
-                                .map_err(|error| error.to_string())?
-                                .ok_or_else(|| "active lexical source has no text".to_owned())?;
-                                Ok(MemoryLexicalDelta::upsert(lsn.raw(), document))
-                            })
-                            .collect::<Result<Vec<_>, String>>()
-                    },
-                )
+                let after = commit.after.phase();
+                let scope = after.scope();
+                let txn = after.transaction();
+                if let Some(before) = commit.before.as_ref() {
+                    let before = before.phase();
+                    let before = before.transaction();
+                    for contribution in LexicalChange::fact_contributions(
+                        before,
+                        txn,
+                        scope,
+                        commit.touched,
+                        changes.keys().copied(),
+                    )
+                    .map_err(|error| error.to_string())?
+                    {
+                        changes.entry(contribution.memory()).or_insert(None);
+                    }
+                    for source in derived_sources {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            changes.entry(source)
+                        {
+                            if derived_words_changed(before, txn, identity, scope, &keys, source)? {
+                                entry.insert(None);
+                            }
+                        }
+                    }
+                }
+                if changes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let texts = brain_metadata::TextReader::open(txn, Some(&*keys), scope)
+                    .map_err(|error| error.to_string())?;
+                let memories = txn
+                    .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                    .map_err(|error| error.to_string())?;
+                changes
+                    .into_iter()
+                    .map(|(id, hard)| {
+                        if let Some(hard) = hard {
+                            return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, hard));
+                        }
+                        let row = memories
+                            .get(id.to_be_bytes())
+                            .map_err(|error| error.to_string())?
+                            .map(|row| row.value());
+                        let Some(row) = row.filter(|row| {
+                            row.is_active() && scope.owns(row.namespace_id, row.space_id_bytes)
+                        }) else {
+                            return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, false));
+                        };
+                        let document = MemoryDocument::from_records(
+                            identity,
+                            txn,
+                            &texts,
+                            Some(&*keys),
+                            Some(&*keys),
+                            &row,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "active lexical source has no text".to_owned())?;
+                        Ok(MemoryLexicalDelta::upsert(lsn.raw(), document))
+                    })
+                    .collect()
             })
         })
         .await
@@ -2335,12 +2423,11 @@ impl SpaceOperations {
     fn finish_write(
         &self,
         key: SlotKey,
-        held: &LaneHold,
+        ctx: &LaneCtx<'_>,
         pending: PendingWrite,
         outcome: Result<Lsn, WalSinkError>,
     ) -> (Effect, writes::Answer) {
-        let ctx = held.ctx(key, self.write_env());
-        let (effect, answer) = writes::finish(&ctx, pending, outcome).into_parts();
+        let (effect, answer) = writes::finish(ctx, pending, outcome).into_parts();
         if let Effect::Applied { lexical, .. } = &effect {
             if lexical.iter().any(LexicalChange::changes_statements) {
                 writes::measure_processing_backlog(&self.flow, key, ctx.records());
@@ -2517,6 +2604,28 @@ impl TryFrom<LoggedWrite> for SyncedEncode {
 type DerivationRecord =
     Result<SpaceDerivationPayload, brain_storage::wal::payload::SpaceDerivationPayloadError>;
 
+/// The records on either side of one commit whose memory documents will publish.
+struct MemoryCommit {
+    before: Option<PinnedRecordsSnapshot>,
+    after: Arc<PinnedRecordsSnapshot>,
+    touched: Vec<StatementId>,
+}
+
+fn derived_words_changed(
+    before: &redb::ReadTransaction,
+    after: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: brain_metadata::RowScope,
+    keys: &brain_metadata::GenerationReadKeys,
+    memory: MemoryId,
+) -> Result<bool, String> {
+    let texts = |txn| {
+        brain_metadata::source_derived_texts(txn, identity, scope, keys, memory)
+            .map_err(|error| error.to_string())
+    };
+    Ok(texts(before)? != texts(after)?)
+}
+
 /// A write applied, or answered faulted, waiting to be published.
 struct AppliedWrite {
     effect: Effect,
@@ -2525,6 +2634,7 @@ struct AppliedWrite {
     committed_at: Instant,
     notifications: writes::LaneNotifications,
     derivation_record: Option<DerivationRecord>,
+    memory_commit: Result<Option<MemoryCommit>, String>,
 }
 
 /// `writes`' records, in staging order, and each write as it waits for its

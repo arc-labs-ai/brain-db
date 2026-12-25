@@ -14,13 +14,24 @@
 //! cannot take is logged at WARN with the space it belongs to, and that
 //! space's index lags its rows until a rebuild reconstructs it from them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use brain_core::nodes::SourceContext;
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId};
+use brain_core::{
+    EntityId, MemoryId, MemoryKind, NamespaceId, PredicateId, SessionId, SpaceId, StatementId,
+    StatementObject, SubjectRef,
+};
 use brain_index::{LexicalGenerationIdentity, SpaceAddress};
-use brain_metadata::MetadataDb;
-use redb::ReadableTable;
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::statement::{
+    statement_evidence_key, statement_from_metadata, OpenStatementRows,
+    STATEMENTS_BY_EVIDENCE_TABLE,
+};
+use brain_metadata::{
+    memory_evidenced_statements, read_evidence_ids, MetadataDb, RowScope, SpaceDerivationError,
+};
+use redb::{ReadTransaction, ReadableTable};
 
 use super::memory::{MemoryTextDispatcher, MemoryTextOp};
 use super::statement::{
@@ -59,18 +70,98 @@ pub enum LexicalChange {
         id: StatementId,
     },
     FactIndexed(CanonicalFactDocument),
-    /// An edit added, superseded or withdrew facts that `sources` evidence.
-    /// It changes no statement document: a withdrawn statement keeps its
-    /// postings for historical recall.
-    FactSourcesChanged {
-        space: SpaceAddress,
-        sources: Vec<MemoryId>,
-    },
     DerivedDocumentIndexed(ScopedDerivedDocument),
     DerivedSourceInvalidated {
         space: SpaceAddress,
         source: MemoryId,
     },
+}
+
+/// The terms a live fact can give to one memory that evidences it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryFact {
+    pub memory: MemoryId,
+    pub fact: StatementId,
+    pub predicate: PredicateId,
+    pub subject: Option<EntityId>,
+    pub object: Option<EntityId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FactContribution {
+    Removed(MemoryFact),
+    Added(MemoryFact),
+}
+
+impl FactContribution {
+    #[must_use]
+    pub fn memory(self) -> MemoryId {
+        match self {
+            Self::Removed(fact) | Self::Added(fact) => fact.memory,
+        }
+    }
+}
+
+fn memory_facts(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    touched: &BTreeSet<StatementId>,
+) -> Result<BTreeMap<(StatementId, MemoryId), MemoryFact>, SpaceDerivationError> {
+    let mut facts = BTreeMap::new();
+    if touched.is_empty() {
+        return Ok(facts);
+    }
+    let evidence = match txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(facts),
+        Err(error) => return Err(error.into()),
+    };
+    let rows = txn.open_statement_rows()?;
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    for &fact in touched {
+        let Some(row) = rows.get(fact.to_bytes())?.map(|row| row.value()) else {
+            continue;
+        };
+        if row.scope() != scope || !row.contributes_to_memory_document() {
+            continue;
+        }
+        let Some(statement) = statement_from_metadata(&row) else {
+            continue;
+        };
+        let subject = match statement.subject {
+            SubjectRef::Entity(entity) => Some(entity),
+            _ => None,
+        };
+        let object = match statement.object {
+            StatementObject::Entity(entity) => Some(entity),
+            _ => None,
+        };
+        for memory in read_evidence_ids(txn, scope, &statement.evidence)? {
+            let active = memories.get(memory.to_be_bytes())?.is_some_and(|source| {
+                let source = source.value();
+                source.memory_id_bytes == memory.to_be_bytes()
+                    && scope.owns(source.namespace_id, source.space_id_bytes)
+                    && source.is_active()
+            });
+            if active
+                && evidence
+                    .get(statement_evidence_key(&row, memory.to_be_bytes()))?
+                    .is_some()
+            {
+                facts.insert(
+                    (fact, memory),
+                    MemoryFact {
+                        memory,
+                        fact,
+                        predicate: statement.predicate,
+                        subject,
+                        object,
+                    },
+                );
+            }
+        }
+    }
+    Ok(facts)
 }
 
 impl LexicalChange {
@@ -150,23 +241,41 @@ impl LexicalChange {
         Self::MemoryForgotten { id, space, hard }
     }
 
-    /// The memories whose documents the change rebuilds from the records. A
-    /// memory's document carries the relation words and entity classes of
-    /// the live facts it evidences, so a committed fact rebuilds the
-    /// documents of the memories it cites, and an edit that adds,
-    /// supersedes or withdraws facts rebuilds those of the memories whose
-    /// evidenced facts it changed. Every other change rebuilds none.
-    #[must_use]
-    pub fn rebuilt_memory_documents(&self) -> &[MemoryId] {
-        match self {
-            Self::FactIndexed(document) => document.sources(),
-            Self::FactSourcesChanged { sources, .. } => sources,
-            Self::MemoryWritten { .. }
-            | Self::MemoryForgotten { .. }
-            | Self::StatementWritten { .. }
-            | Self::DerivedDocumentIndexed(_)
-            | Self::DerivedSourceInvalidated { .. } => &[],
+    /// The signed changes to the facts each memory evidences, from the
+    /// snapshots on either side of one commit. A withdrawn, voided or
+    /// superseded fact supplies no words to any memory. Its replacement
+    /// supplies words to the memories it cites, and a fact revived by a void
+    /// supplies words to its own cited memories again. Unchanged evidence
+    /// supplies the same contribution, including on an exact repeat.
+    pub fn fact_contributions(
+        before: &ReadTransaction,
+        after: &ReadTransaction,
+        scope: RowScope,
+        touched: Vec<StatementId>,
+        lifecycle: impl IntoIterator<Item = MemoryId>,
+    ) -> Result<Vec<FactContribution>, SpaceDerivationError> {
+        let mut touched: BTreeSet<_> = touched.into_iter().collect();
+        for id in lifecycle {
+            for txn in [before, after] {
+                touched.extend(
+                    memory_evidenced_statements(txn, scope, id)
+                        .map_err(SpaceDerivationError::Settlement)?,
+                );
+            }
         }
+        let before = memory_facts(before, scope, &touched)?;
+        let after = memory_facts(after, scope, &touched)?;
+        Ok(before
+            .iter()
+            .filter(|(key, fact)| after.get(key) != Some(*fact))
+            .map(|(_, fact)| FactContribution::Removed(*fact))
+            .chain(
+                after
+                    .iter()
+                    .filter(|(key, fact)| before.get(key) != Some(*fact))
+                    .map(|(_, fact)| FactContribution::Added(*fact)),
+            )
+            .collect())
     }
 
     /// Whether the change alters an exact space's statement documents: a
@@ -191,8 +300,7 @@ impl LexicalChange {
             Self::MemoryWritten { space, .. } | Self::MemoryForgotten { space, .. } => Some(*space),
             Self::FactIndexed(document) => Some(document.address().space()),
             Self::DerivedDocumentIndexed(document) => Some(document.address().space()),
-            Self::DerivedSourceInvalidated { space, .. }
-            | Self::FactSourcesChanged { space, .. } => Some(space.space()),
+            Self::DerivedSourceInvalidated { space, .. } => Some(space.space()),
             Self::StatementWritten { .. } => None,
         }
     }
@@ -203,7 +311,6 @@ impl LexicalChange {
             Self::MemoryForgotten { .. } => "memory_forgotten",
             Self::StatementWritten { .. } => "statement_written",
             Self::FactIndexed(_) => "fact_indexed",
-            Self::FactSourcesChanged { .. } => "fact_sources_changed",
             Self::DerivedDocumentIndexed(_) => "derived_document_indexed",
             Self::DerivedSourceInvalidated { .. } => "derived_source_invalidated",
         }
@@ -273,8 +380,7 @@ impl LexicalUpdates {
             LexicalChange::StatementWritten { namespace, .. } => *namespace,
             LexicalChange::FactIndexed(document) => document.address().namespace(),
             LexicalChange::DerivedDocumentIndexed(document) => document.address().namespace(),
-            LexicalChange::DerivedSourceInvalidated { space, .. }
-            | LexicalChange::FactSourcesChanged { space, .. } => space.namespace(),
+            LexicalChange::DerivedSourceInvalidated { space, .. } => space.namespace(),
         };
         if let Err(error) = self.apply(change, records, identity).await {
             tracing::warn!(
@@ -448,7 +554,6 @@ impl LexicalUpdates {
             LexicalChange::FactIndexed(document) => {
                 statement_op(StatementTextOp::UpsertFact(document)).await
             }
-            LexicalChange::FactSourcesChanged { .. } => Ok(()),
             LexicalChange::DerivedDocumentIndexed(document) => {
                 statement_op(StatementTextOp::UpsertDerived(document)).await
             }

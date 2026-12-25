@@ -168,7 +168,8 @@ impl DocumentOwner {
             NAMESPACE.into(),
             brain_metadata::api_keys::bits::ENCODE
                 | brain_metadata::api_keys::bits::RECALL
-                | brain_metadata::api_keys::bits::RESOLVE,
+                | brain_metadata::api_keys::bits::RESOLVE
+                | brain_metadata::api_keys::bits::FORGET,
         )
         .delegated(Some(SubjectId::from_bytes([9; 16])))
         .with_operation_key(u128::from(*self.lsn.borrow() + 1).to_be_bytes())
@@ -482,13 +483,10 @@ fn a_superseding_fact_puts_its_relation_word_in_the_memory_documents_it_newly_ci
                 &[fixture.memory(2), fixture.memory(4)],
             )
             .await;
-        // The superseded fact still states its relation about the memory
-        // that evidenced it; the new fact states it about the memories it
-        // cites.
         owner
             .assert_matches_rebuild(
                 &fixture,
-                &BTreeMap::from([("observe".to_owned(), memories_of(&fixture, 0b1011))]),
+                &BTreeMap::from([("observe".to_owned(), memories_of(&fixture, 0b1010))]),
                 "a supersede citing memories 2 and 4",
             )
             .await;
@@ -603,9 +601,7 @@ enum FactState {
     Retracted,
 }
 
-/// Each relation word and the memories the model's facts give it: every
-/// memory evidencing a fact that was not withdrawn. A superseded fact still
-/// states its relation about the memories that evidenced it.
+/// Each relation word and the memories evidencing a current fact that supplies it.
 fn expected_holders(fixture: &Fixture, facts: &[Fact]) -> BTreeMap<String, Vec<MemoryId>> {
     PREDICATES
         .iter()
@@ -613,7 +609,7 @@ fn expected_holders(fixture: &Fixture, facts: &[Fact]) -> BTreeMap<String, Vec<M
         .map(|(predicate, word)| {
             let mask = facts
                 .iter()
-                .filter(|fact| fact.predicate == predicate && fact.state != FactState::Retracted)
+                .filter(|fact| fact.predicate == predicate && fact.state == FactState::Current)
                 .fold(0, |mask, fact| mask | fact.evidence);
             ((*word).to_owned(), memories_of(fixture, mask))
         })
@@ -690,3 +686,5 @@ proptest! {
 }
 
 mod edges;
+
+mod live_fact_withdrawal;

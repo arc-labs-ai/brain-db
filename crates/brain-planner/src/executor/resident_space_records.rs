@@ -44,7 +44,7 @@ use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::nodes::SourceContext;
 use brain_core::{
     CacheGrant, EdgeKind, EdgeKindRef, EntityId, MemoryId, NamespaceId, NodeRef, RelationId,
-    RequestId, SessionId, SlotIndex, SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
+    RequestId, SessionId, SlotIndex, SpaceId, StatementId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::space_edit::{
     check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCommit,
@@ -606,6 +606,7 @@ impl ResidentSpaceRecords {
             resident: ResidentSpaceUse {
                 records: Arc::clone(&self.records),
                 permit: Arc::new(UseCharge::Read(permit)),
+                statement_changes: None,
             },
         })
     }
@@ -621,6 +622,7 @@ impl ResidentSpaceRecords {
             resident: ResidentSpaceUse {
                 records: Arc::clone(&self.records),
                 permit: Arc::new(UseCharge::Write(permit)),
+                statement_changes: None,
             },
         })
     }
@@ -655,6 +657,7 @@ impl ResidentSpaceRecords {
 pub struct ResidentSpaceUse {
     records: Arc<Records>,
     permit: Arc<UseCharge>,
+    statement_changes: Option<Arc<Mutex<Vec<StatementId>>>>,
 }
 
 /// The counted permit a resident use holds: one reader or the single writer.
@@ -1431,7 +1434,29 @@ impl ResidentSpaceUse {
         Self {
             records: Arc::clone(&self.records),
             permit: Arc::clone(&self.permit),
+            statement_changes: self.statement_changes.clone(),
         }
+    }
+
+    /// Share this write permit with a job that projects the statements it commits.
+    #[must_use]
+    pub fn projecting_statement_changes(&self, changes: Arc<Mutex<Vec<StatementId>>>) -> Self {
+        Self {
+            statement_changes: Some(changes),
+            ..self.share_for_blocking()
+        }
+    }
+
+    fn statement_write_txn(&self) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
+        let txn = self
+            .records
+            .db
+            .statement_write_txn()
+            .map_err(MetadataDbError::from)?;
+        Ok(match &self.statement_changes {
+            Some(changes) => txn.record_statement_changes(Arc::clone(changes)),
+            None => txn,
+        })
     }
 
     /// Statistics of the admitted generation, read in one snapshot.
@@ -1654,11 +1679,7 @@ impl ResidentSpaceUse {
         keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
         self.committed(|| {
-            let txn = self
-                .records
-                .db
-                .statement_write_txn()
-                .map_err(MetadataDbError::from)?;
+            let txn = self.statement_write_txn()?;
             self.records.pin.require_encode_owner(
                 &self.records.db,
                 &txn,
@@ -1837,11 +1858,7 @@ impl ResidentSpaceUse {
         &self,
         active: SpacePlacement,
     ) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
-        let txn = self
-            .records
-            .db
-            .statement_write_txn()
-            .map_err(MetadataDbError::from)?;
+        let txn = self.statement_write_txn()?;
         self.records.pin.require_encode_owner(
             &self.records.db,
             &txn,
@@ -1910,10 +1927,7 @@ impl ResidentSpaceUse {
             let records = &self.records;
             commit_derivations_in(
                 || {
-                    let txn = records
-                        .db
-                        .statement_write_txn()
-                        .map_err(MetadataDbError::from)?;
+                    let txn = self.statement_write_txn()?;
                     records.pin.require_encode_owner(
                         &records.db,
                         &txn,
@@ -2163,24 +2177,17 @@ impl ResidentSpaceUse {
         self.committed_with_lexical_credit(serving.as_ref(), || {
             let analyzer = postings::ProcessLexicalAnalyzer;
             let lexical = keys.map(|keys| indexing(&analyzer, keys, serving.as_deref()));
-            let receipts = match keys {
-                Some(keys) => self.records.pin.commit_space_transaction_indexed(
-                    &self.records.db,
-                    self.records.namespace,
-                    active,
-                    lsn,
-                    transaction,
-                    keys,
-                    lexical.as_ref(),
-                )?,
-                None => self.records.pin.commit_space_transaction_without_keys(
-                    &self.records.db,
-                    self.records.namespace,
-                    active,
-                    lsn,
-                    transaction,
-                )?,
-            };
+            let txn = self.statement_write_txn()?;
+            let receipts = self.records.pin.commit_space_transaction_in(
+                &self.records.db,
+                txn,
+                self.records.namespace,
+                active,
+                lsn,
+                transaction,
+                keys,
+                lexical.as_ref(),
+            )?;
             let filed = lexical.as_ref().map_or(0, LexicalIndexing::filed);
             Ok((receipts, filed))
         })

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use redb::{
     AccessGuard, CommitError, Database, ReadOnlyTable, ReadTransaction, ReadableTable,
     StorageError, Table, TableDefinition, TableError, TransactionError, WriteTransaction,
@@ -10,7 +11,7 @@ use redb::{
 
 use super::{maintain_put, maintain_remove, records_identity};
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, StatementId};
 use brain_storage::SpaceIdentity;
 
 use crate::checkpoint_durability::CommitMode;
@@ -123,6 +124,11 @@ impl UndecodableObject {
     }
 }
 
+struct StatementTouches {
+    committed: Arc<Mutex<Vec<StatementId>>>,
+    touched: RefCell<BTreeSet<StatementId>>,
+}
+
 pub struct StatementWriteTransaction {
     txn: WriteTransaction,
     commit_mode: CommitMode,
@@ -130,6 +136,7 @@ pub struct StatementWriteTransaction {
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
     failed: Cell<bool>,
+    changed_statements: Option<StatementTouches>,
 }
 
 impl StatementWriteTransaction {
@@ -158,7 +165,27 @@ impl StatementWriteTransaction {
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
             failed: Cell::new(false),
+            changed_statements: None,
         })
+    }
+
+    /// Deliver the identities of touched statements when this transaction commits.
+    #[must_use]
+    pub fn record_statement_changes(mut self, committed: Arc<Mutex<Vec<StatementId>>>) -> Self {
+        self.changed_statements = Some(StatementTouches {
+            committed,
+            touched: RefCell::new(BTreeSet::new()),
+        });
+        self
+    }
+
+    fn record_statement_change(&self, row: &StatementMetadata) {
+        if let Some(changes) = &self.changed_statements {
+            changes
+                .touched
+                .borrow_mut()
+                .insert(StatementId::from_bytes(row.statement_id_bytes));
+        }
     }
 
     #[must_use]
@@ -184,6 +211,12 @@ impl StatementWriteTransaction {
             return Err(CommitError::TransactionPoisoned);
         }
         commit(&self.commit_mode, self.txn)?;
+        if let Some(changes) = self.changed_statements {
+            changes
+                .committed
+                .lock()
+                .extend(changes.touched.into_inner());
+        }
         if let (Some(maintainers), Some(changes)) = (self.maintainers, self.resident.into_inner()) {
             for maintainer in &maintainers.resident {
                 maintainer.committed(&changes);
@@ -231,6 +264,7 @@ impl StatementWriteTransaction {
             } else {
                 index.remove(key)?;
             }
+            self.record_statement_change(row);
             Ok(())
         })();
         result.inspect_err(|_| self.failed.set(true))
@@ -462,6 +496,7 @@ impl StatementRowWriter<'_> {
                 return Err(UndecodableObject::storage_error(row.statement_id_bytes));
             }
             let before = self.rows.insert(key, row)?.map(|previous| previous.value());
+            self.txn.record_statement_change(row);
             self.txn.maintain_evidence(before.as_ref(), Some(row))?;
             crate::set_members::refile_statement(self.txn, before.as_ref(), Some(row))?;
             maintain_put(self.txn, before.as_ref(), row)?;
@@ -476,6 +511,7 @@ impl StatementRowWriter<'_> {
             if let Some(before) = before {
                 self.txn.maintain_evidence(Some(&before), None)?;
                 self.rows.remove(key)?;
+                self.txn.record_statement_change(&before);
                 crate::set_members::refile_statement(self.txn, Some(&before), None)?;
                 maintain_remove(self.txn, Some(&before))?;
                 self.txn.maintain(Some(before), None)?;

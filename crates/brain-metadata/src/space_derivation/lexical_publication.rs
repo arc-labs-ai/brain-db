@@ -48,7 +48,7 @@ use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    statement_from_metadata, OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE,
+    statement_from_metadata, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 /// `(lsn, subject kind, subject id)`.
@@ -450,6 +450,14 @@ pub fn memory_evidenced_statements(
     Ok(statements)
 }
 
+impl StatementMetadata {
+    /// Whether this fact can supply words to the memories it evidences.
+    #[must_use]
+    pub fn contributes_to_memory_document(&self) -> bool {
+        self.is_current() && self.is_readable()
+    }
+}
+
 /// What a source's derivation states about it beyond its own words, in the
 /// order it is read: the text of each answered question, then the class of
 /// each entity its live facts bind and the words of each of their relations,
@@ -518,7 +526,7 @@ pub fn source_derived_texts(
         let Some(row) = rows.get(id.to_bytes())?.map(|row| row.value()) else {
             continue;
         };
-        if row.scope() != scope || row.is_tombstoned() {
+        if row.scope() != scope || !row.contributes_to_memory_document() {
             continue;
         }
         let Some(statement) = statement_from_metadata(&row) else {

@@ -2136,13 +2136,38 @@ impl PublishedSpaceRecords {
         keys: Option<&dyn SubjectDataKeys>,
         lexical: Option<&LexicalIndexing<'_>>,
     ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
+        let txn = db.statement_write_txn().map_err(transient)?;
+        self.commit_space_transaction_in(
+            db,
+            txn,
+            namespace,
+            active,
+            lsn,
+            transaction,
+            keys,
+            lexical,
+        )
+    }
+
+    /// Commit a generation transaction using the caller's statement write transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_space_transaction_in(
+        &self,
+        db: &MetadataDb,
+        txn: StatementWriteTransaction,
+        namespace: NamespaceId,
+        active: SpacePlacement,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+        keys: Option<&dyn SubjectDataKeys>,
+        lexical: Option<&LexicalIndexing<'_>>,
+    ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
         let identity = self.identity();
         if transaction.identity() != identity || transaction.local_namespace() != namespace {
             return Err(MetadataSinkError::ScopeMismatch(
                 "space transaction belongs to another exact generation or namespace".into(),
             ));
         }
-        let txn = db.statement_write_txn().map_err(transient)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let commit_receipt = SpaceTxnReceipt::from_transaction(identity, lsn, transaction)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;

@@ -45,7 +45,7 @@ pub use statement::{
     project_lexical_subject, read_statement_tail, StatementIndexerReady, StatementTailError,
     StatementTextDispatcher, StatementTextOp,
 };
-pub use updates::{LexicalChange, LexicalUpdates};
+pub use updates::{FactContribution, LexicalChange, LexicalUpdates, MemoryFact};
 #[cfg(target_os = "linux")]
 use writers::{Checkout, OpenWriter, SpaceWriters};
 
