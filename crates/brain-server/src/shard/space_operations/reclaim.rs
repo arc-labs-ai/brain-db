@@ -219,6 +219,9 @@ impl PendingReclaim {
 }
 
 #[cfg(test)]
+mod batch_cap_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
