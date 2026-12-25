@@ -1412,151 +1412,141 @@ fn a_read_withdrawn_on_every_open_answers_withdrawn_after_bounded_opens() {
     assert!(!indexes.is_resident(SpaceAddress::new(NS, home())));
 }
 
-/// Index one derived document (an answered question, occurrence or
-/// relationship) of `source` the way the statement indexer files it.
-fn write_derived(shard: &SpaceLexical, source: MemoryId, ordinal: u8, text: &str) {
-    let schema = shard.statements.index.schema();
-    let field = |name: &str| schema.get_field(name).unwrap();
-    let mut id = [0u8; 33];
-    id[0] = 3;
-    id[1..17].copy_from_slice(&source.to_be_bytes());
-    id[32] = ordinal;
-    let mut doc = TantivyDocument::default();
-    doc.add_u64(field("document_kind"), 3);
-    doc.add_bytes(field("derived_document_id"), &id);
-    doc.add_bytes(field("derived_source"), &source.to_be_bytes());
-    doc.add_text(field("derived_text"), text);
-    doc.add_u64(field("derived_session"), 0);
-    let mut writer = shard
-        .statements
+/// Index memory documents `(id, body)` in one commit, with no merge, the way
+/// the memory indexer files a batch: one document per memory.
+fn commit_memory_bodies(shard: &SpaceLexical, deletes: &[MemoryId], bodies: &[(MemoryId, String)]) {
+    let schema = shard.memory_text.index.schema();
+    let id_field = schema.get_field("memory_id").unwrap();
+    let text_field = schema.get_field("text").unwrap();
+    let session_field = schema.get_field("session").unwrap();
+    let mut writer: tantivy::IndexWriter<TantivyDocument> = shard
+        .memory_text
         .index
         .writer_with_num_threads(1, 50_000_000)
         .expect("writer");
-    writer.add_document(doc).expect("add doc");
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for id in deletes {
+        writer.delete_term(Term::from_field_bytes(id_field, &id.raw().to_be_bytes()));
+    }
+    for (id, body) in bodies {
+        let mut doc = TantivyDocument::default();
+        doc.add_bytes(id_field, &id.raw().to_be_bytes());
+        doc.add_text(text_field, body);
+        doc.add_u64(session_field, 0);
+        writer.add_document(doc).expect("add doc");
+    }
     writer.commit().expect("commit");
-    shard.statements.bump_commit_generation();
+    shard.memory_text.bump_commit_generation();
 }
 
-fn holders(
+fn memory_holders(
     retriever: &TantivyLexicalRetriever,
     shard: &SpaceLexical,
     terms: &[&str],
-    cap: u64,
 ) -> Vec<u64> {
     let terms: Vec<String> = terms.iter().map(|term| (*term).to_owned()).collect();
     retriever
-        .derived_term_holders(
+        .memory_term_holders(
             SpaceAddress::new(NS, home()),
-            shard.statements.identity(),
+            shard.memory_text.identity(),
             &terms,
-            std::num::NonZeroU64::new(cap).unwrap(),
         )
-        .expect("derived term holders")
+        .expect("memory term holders")
 }
 
-/// A term's holders are the distinct memories whose derived documents hold
-/// it: three questions of one clinical note count once, while one question
-/// each of a clinical and a logistics note count twice, and a German lab
-/// note's words count for it alone. Counting stops at the cap.
+/// Clinical, logistics and lab notes: a memory holds a word its text or one
+/// of its answered questions holds, once however often its document repeats
+/// it, so "which" asked three times by the clinical note counts once; a word
+/// no memory document holds has no holder.
 #[test]
-fn a_derived_term_is_counted_once_per_memory_that_holds_it() {
+fn a_term_is_held_once_by_each_memory_whose_document_holds_it() {
     let (_dir, shard, retriever) = fresh();
     let clinical = MemoryId::pack(0, 1, 0);
     let logistics = MemoryId::pack(0, 2, 0);
     let lab = MemoryId::pack(0, 3, 0);
-    write_derived(&shard, clinical, 0, "which dose was started");
-    write_derived(&shard, clinical, 1, "which symptom was reported");
-    write_derived(&shard, clinical, 2, "which reading was taken");
-    write_derived(&shard, logistics, 0, "which warehouse holds sensor");
-    write_derived(&shard, lab, 0, "wer leitet das labor");
-    write_derived(&shard, lab, 1, "wo wohnt anna gern");
-
+    commit_memory_bodies(
+        &shard,
+        &[],
+        &[
+            (
+                clinical,
+                "Started amlodipine.\nwhich dose was started\nwhich symptom was reported\nwhich reading was taken".into(),
+            ),
+            (logistics, "Sensor T-12 reads 37 degrees.\nwhich warehouse holds sensor".into()),
+            (lab, "Anna leitet das Labor.\nwer leitet das labor".into()),
+        ],
+    );
     assert_eq!(
-        holders(&retriever, &shard, &["was", "which", "labor", "absent"], 8),
+        memory_holders(&retriever, &shard, &["was", "which", "labor", "absent"]),
         [1, 2, 1, 0],
     );
-    assert_eq!(holders(&retriever, &shard, &["which", "was"], 1), [1, 1]);
 }
 
-/// Index one canonical fact citing `sources` the way the statement indexer
-/// files it: its subject, predicate label and object are words of the fact.
-fn write_fact(shard: &SpaceLexical, id: u8, sources: &[MemoryId], words: [&str; 3]) {
-    let schema = shard.statements.index.schema();
-    let field = |name: &str| schema.get_field(name).unwrap();
-    let mut doc = TantivyDocument::default();
-    doc.add_u64(field("document_kind"), 0);
-    doc.add_bytes(field("statement_id"), &[id; 16]);
-    doc.add_text(field("subject_name"), words[0]);
-    doc.add_text(field("predicate_label"), words[1]);
-    doc.add_text(field("object_text"), words[2]);
-    for source in sources {
-        doc.add_bytes(field("fact_source"), &source.to_be_bytes());
-    }
-    let mut writer = shard
-        .statements
-        .index
-        .writer_with_num_threads(1, 50_000_000)
-        .expect("writer");
-    writer.add_document(doc).expect("add doc");
-    writer.commit().expect("commit");
-    shard.statements.bump_commit_generation();
-}
-
-/// Freight routing: a memory holds a word its facts name in their subject,
-/// predicate or object, once however many of its facts name it, and a memory
-/// holding it through a fact and an answered question counts once. A word no
-/// fact or question holds has no holder.
+/// Freight routing: a memory whose document was replaced or removed holds
+/// only the words of its live document.
 #[test]
-fn a_word_a_fact_names_is_held_by_every_memory_the_fact_cites() {
-    let (_dir, shard, retriever) = fresh();
-    let manifest = MemoryId::pack(0, 1, 0);
-    let ledger = MemoryId::pack(0, 2, 0);
-    let note = MemoryId::pack(0, 3, 0);
-    write_fact(
-        &shard,
-        1,
-        &[manifest, ledger],
-        ["Orchid", "routes", "Beacon Station"],
-    );
-    write_fact(&shard, 2, &[manifest], ["Orchid", "routes", "parcel"]);
-    write_fact(&shard, 3, &[note], ["Anna", "archives", "parcel"]);
-    write_derived(&shard, note, 0, "which parcel was routed");
-
-    assert_eq!(
-        holders(
-            &retriever,
-            &shard,
-            &["rout", "beacon", "parcel", "anna", "capital"],
-            8
-        ),
-        [3, 2, 2, 1, 0],
-    );
-}
-
-/// A memory whose derived documents were removed no longer holds their terms.
-#[test]
-fn removed_derived_documents_hold_no_term() {
+fn a_replaced_or_removed_memory_document_holds_no_term_of_its_old_text() {
     let (_dir, shard, retriever) = fresh();
     let kept = MemoryId::pack(0, 1, 0);
-    let removed = MemoryId::pack(0, 2, 0);
-    write_derived(&shard, kept, 0, "who rolled back the deploy");
-    write_derived(&shard, removed, 0, "who signed the lease");
-    assert_eq!(holders(&retriever, &shard, &["who"], 8), [2]);
+    let rewritten = MemoryId::pack(0, 2, 0);
+    let removed = MemoryId::pack(0, 3, 0);
+    commit_memory_bodies(
+        &shard,
+        &[],
+        &[
+            (kept, "who rolled back the deploy".into()),
+            (rewritten, "who routed the parcel".into()),
+            (removed, "who signed the lease".into()),
+        ],
+    );
+    assert_eq!(
+        memory_holders(&retriever, &shard, &["who", "parcel"]),
+        [3, 1]
+    );
+    commit_memory_bodies(
+        &shard,
+        &[rewritten, removed],
+        &[(rewritten, "the manifest names the dock".into())],
+    );
+    assert_eq!(
+        memory_holders(&retriever, &shard, &["who", "parcel", "dock"]),
+        [1, 0, 1],
+    );
+}
 
-    let schema = shard.statements.index.schema();
-    let mut writer: tantivy::IndexWriter<TantivyDocument> = shard
-        .statements
-        .index
-        .writer_with_num_threads(1, 50_000_000)
-        .expect("writer");
-    writer.delete_term(tantivy::Term::from_field_bytes(
-        schema.get_field("derived_source").unwrap(),
-        &removed.to_be_bytes(),
-    ));
-    writer.commit().expect("commit");
-    shard.statements.bump_commit_generation();
+/// Sensor logs: counting the memories that hold a word reads each segment's
+/// document frequency and no postings while no document was deleted, so the
+/// work is the same for ten times as many holding memories; a segment
+/// holding a deleted document is the only one whose postings are read.
+#[test]
+fn counting_holders_reads_no_live_documents_postings_as_memories_grow_tenfold() {
+    let (_dir, shard, _retriever) = fresh();
+    let schema = shard.memory_text.index.schema();
+    let term = Term::from_field_text(schema.get_field("text").unwrap(), "sensor");
+    let note = |slot: u64| {
+        (
+            MemoryId::pack(0, slot, 0),
+            format!("sensor {slot} read high"),
+        )
+    };
+    let count = |shard: &SpaceLexical| {
+        let searcher = shard.memory_text.index.reader().unwrap().searcher();
+        super::live_holders(&searcher, &term).unwrap()
+    };
 
-    assert_eq!(holders(&retriever, &shard, &["who"], 8), [1]);
+    let first: Vec<_> = (1..=40).map(note).collect();
+    commit_memory_bodies(&shard, &[], &first);
+    let small = count(&shard);
+    assert_eq!((small.held, small.postings_read), (40, 0));
+
+    let more: Vec<_> = (41..=400).map(note).collect();
+    commit_memory_bodies(&shard, &[], &more);
+    let large = count(&shard);
+    assert_eq!((large.held, large.postings_read), (400, 0));
+
+    commit_memory_bodies(&shard, &[MemoryId::pack(0, 1, 0)], &[]);
+    let deleted = count(&shard);
+    assert_eq!((deleted.held, deleted.postings_read), (399, 40));
 }
 
 // ---------------------------------------------------------------------------

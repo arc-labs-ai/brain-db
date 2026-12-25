@@ -1,12 +1,13 @@
 //! The cue terms that carry weight in one recall's lexical matching.
 //!
-//! A memory holds a term when its text holds it or when one of the documents
-//! the recall's lanes search for it does: the facts it cites (subject,
-//! predicate and object), the questions it answers, its occurrences and its
-//! relationships. A term no document of any kind holds is the most specific
-//! thing a cue asks about. A term held by half the space's memories or more tells no
-//! memories apart (its Robertson–Spärck Jones relevance weight is not
-//! positive; see [`Spread`]). Whenever the cue holds a term that tells them
+//! A memory holds a term when its text holds it or when its memory document
+//! does: the document the memory lexical lane searches, which carries the
+//! memory's text, the descriptions of what is attached to it and its derived
+//! texts (the questions it answers, the classes of the entities its live
+//! facts bind and those facts' relation words). A term no memory holds is
+//! the most specific thing a cue asks about. A term held by half the space's
+//! memories or more tells no memories apart (its Robertson–Spärck Jones
+//! relevance weight is not positive; see [`Spread`]). Whenever the cue holds a term that tells them
 //! apart or that no memory holds, the terms held by half the memories or more
 //! carry no weight in any lexical match of the recall: memory text,
 //! statements, derived documents and the relevance gate. A cue made only of
@@ -26,9 +27,9 @@ use super::{GenerationKeyError, RecallResult, SubjectDataKeys, SubjectId};
 
 /// Weighs `cue` against the space's memories as the recall's transaction
 /// sees them: their text postings in `source` with `overlay`'s pending writes
-/// applied and, through `retriever`, the derived documents of `generation`.
+/// applied and, through `retriever`, the memory documents of `generation`.
 /// A space whose term key does not open keeps every term; the lexical lane
-/// reports that refusal itself. A derived index that cannot be read leaves
+/// reports that refusal itself. A memory index that cannot be read leaves
 /// the text postings to weigh the cue.
 pub fn weigh_cue<K: SubjectDataKeys>(
     source: &redb::ReadTransaction,
@@ -61,16 +62,11 @@ pub fn weigh_cue<K: SubjectDataKeys>(
     let held = term_holders(&terms, &text, cap, |asked| {
         retriever
             .map(|retriever| {
-                retriever.derived_term_holders(
-                    SpaceAddress::new(namespace, space),
-                    generation,
-                    asked,
-                    cap,
-                )
+                retriever.memory_term_holders(SpaceAddress::new(namespace, space), generation, asked)
             })
             .transpose()
             .unwrap_or_else(|error| {
-                tracing::warn!(%error, "derived term holders unreadable; cue weighed by memory text");
+                tracing::warn!(%error, "memory term holders unreadable; cue weighed by memory text");
                 None
             })
             .unwrap_or_default()
@@ -82,12 +78,11 @@ pub fn weigh_cue<K: SubjectDataKeys>(
 }
 
 /// How many memories hold each of `terms`, in order: the larger of its text
-/// count in `text` and the number of distinct memories whose derived documents
-/// hold it, as `derived` counts them up to `cap`. A term the text of `cap`
-/// memories (half the space) or more holds is [`Spread::Common`] with a zero
-/// relevance weight however many derived documents hold it, so `derived` is
-/// asked only for the terms under `cap`: the derived postings a cue reads are
-/// those of its terms that can still tell memories apart.
+/// count in `text` and the number of memories whose memory document holds it,
+/// as `derived` counts them. A term the text of `cap` memories (half the
+/// space) or more holds is [`Spread::Common`] with a zero relevance weight
+/// however many memory documents hold it, so `derived` is asked only for the
+/// terms under `cap`: the terms that can still tell memories apart.
 fn term_holders(
     terms: &[String],
     text: &[u64],
@@ -143,7 +138,7 @@ impl WeightedCue {
 
     /// Weighs `cue` against a space of `memories` memories. `holders` gives,
     /// for an analyzed term, how many of those memories hold it: at least as
-    /// many as its text postings or its derived documents show.
+    /// many as its text postings or its memory documents show.
     pub fn weigh(cue: &str, memories: u64, holders: impl Fn(&str) -> u64) -> Self {
         let mut cue_terms = Self::unweighed(cue);
         let mut weights: Vec<(String, f64)> = cue_terms
@@ -399,11 +394,11 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// Weighing a cue counts derived documents only for the terms the text
+        /// Weighing a cue counts memory documents only for the terms the text
         /// of fewer than half the memories holds, and weighs every term exactly
-        /// as a count of every term's derived documents would.
+        /// as a count of every term's memory documents would.
         #[test]
-        fn derived_documents_are_read_only_for_terms_that_can_tell_memories_apart(
+        fn memory_documents_are_read_only_for_terms_that_can_tell_memories_apart(
             memories in 1_u64..100_000,
             shares in proptest::collection::vec((0.0_f64..=1.5, 0.0_f64..=1.5), 1..16),
         ) {

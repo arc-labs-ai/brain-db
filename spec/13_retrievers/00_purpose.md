@@ -42,7 +42,7 @@ below are under `crates/brain-planner/src/executor/` unless they start with
 
 | Lane | Ranks by | Source |
 |---|---|---|
-| Lexical | Generation postings over memory text and the derived documents a memory owns: the facts it cites, the questions it answers, its occurrences and relationships. Cue terms held by half the space or more carry no weight when the cue holds a rarer term. | `resident_exact_recall_lexical.rs`, `resident_exact_recall_cue_terms.rs`, `resident_space_postings.rs` |
+| Lexical | Generation postings over memory text and the derived documents a memory owns: the facts it cites, the questions it answers, its occurrences and relationships. Cue terms held by half the space or more carry no weight when the cue holds a rarer term; a memory holds a term its text postings or its memory lexical document (text, attachment descriptions, answered questions, entity classes and relation words) hold, counted from each segment's document frequency. | `resident_exact_recall_lexical.rs`, `resident_exact_recall_cue_terms.rs`, `resident_space_postings.rs` |
 | Semantic | Exact cosine scan of the resident memory vectors against the cue vector. | `resident_exact_recall.rs` (`scan_recall_vectors`) |
 | Statement vector | Cosine of the cue to resident statement vectors, attributed to the memories that evidence each statement. | `crates/brain-ops/src/handlers/recall.rs` (`with_statement_vectors`), `resident_exact_recall_statements.rs` |
 | Answered questions (`hype`) | Cosine of the cue to the questions a memory was written to answer. | `crates/brain-ops/src/handlers/recall.rs` (`with_hype_vectors`) |

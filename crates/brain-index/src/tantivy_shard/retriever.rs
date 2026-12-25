@@ -6,7 +6,6 @@
 //! `brain-server::shard::spawn`).
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 use std::ops::{Bound, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -151,17 +150,18 @@ pub trait LexicalRetriever: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// For each analyzed index term, the number of distinct memories whose
-    /// facts (subject, predicate label, object) or derived documents
-    /// (answered questions, occurrences, relationships) in one admitted
-    /// statement generation hold it, counted up to `cap`. A generation with
-    /// no statement index holds no term.
-    fn derived_term_holders(
+    /// For each analyzed index term, the number of live memory documents of
+    /// one admitted generation that hold it. A memory's document holds its
+    /// text, the descriptions of what is attached to it and its derived
+    /// texts (the questions it answers, its facts' classes and relation
+    /// words), one document per memory, so the count is the number of
+    /// memories whose document holds the term. A generation with no memory
+    /// index holds no term.
+    fn memory_term_holders(
         &self,
         _space: SpaceAddress,
         _identity: LexicalGenerationIdentity,
         terms: &[String],
-        _cap: NonZeroU64,
     ) -> Result<Vec<u64>, LexicalError> {
         Ok(vec![0; terms.len()])
     }
@@ -895,12 +895,11 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         }
     }
 
-    fn derived_term_holders(
+    fn memory_term_holders(
         &self,
         space: SpaceAddress,
         identity: LexicalGenerationIdentity,
         terms: &[String],
-        cap: NonZeroU64,
     ) -> Result<Vec<u64>, LexicalError> {
         let mut held = vec![0; terms.len()];
         if terms.is_empty() {
@@ -909,16 +908,13 @@ impl LexicalRetriever for TantivyLexicalRetriever {
         let Some(readers) = self.readers_for(space, Some(identity))? else {
             return Ok(held);
         };
-        let handle = &readers.lexical.statements;
-        if handle.identity() != identity {
+        if readers.lexical.memory_text.identity() != identity {
             return Ok(held);
         }
-        let Some(fields) = DerivedSearchFields::resolve(&handle.index.schema()) else {
-            return Ok(held);
-        };
-        let searcher = readers.statements_searcher()?;
+        let (searcher, _) = readers.memory_reader.searcher()?;
+        let text = field(searcher.schema(), "text")?;
         for (term, held) in terms.iter().zip(&mut held) {
-            *held = fields.holders(&searcher, term, cap)?;
+            *held = live_holders(&searcher, &Term::from_field_text(text, term))?.held;
         }
         Ok(held)
     }
@@ -1198,14 +1194,57 @@ fn filter_clause(query: Box<dyn Query>) -> (Occur, Box<dyn Query>) {
     (Occur::Must, Box::new(ConstScoreQuery::new(query, 0.0)))
 }
 
+/// How many live documents of a searcher hold one term, and how many
+/// postings entries counting them read.
+struct LiveHolders {
+    held: u64,
+    postings_read: u64,
+}
+
+/// Counts the live documents of `searcher` that hold `term`. A segment with
+/// no deleted document answers from its term dictionary's document
+/// frequency and reads no postings; a segment holding deleted documents
+/// reads the term's postings in that segment alone and counts the live
+/// ones. The postings read are therefore those of segments with deleted
+/// documents, which leave a segment when its tier merges, and never those
+/// of the live documents of the other segments.
+fn live_holders(searcher: &Searcher, term: &Term) -> Result<LiveHolders, LexicalError> {
+    let internal =
+        |error: &dyn std::fmt::Display| LexicalError::Internal(format!("term holders: {error}"));
+    let mut holders = LiveHolders {
+        held: 0,
+        postings_read: 0,
+    };
+    for segment in searcher.segment_readers() {
+        let index = segment
+            .inverted_index(term.field())
+            .map_err(|e| internal(&e))?;
+        let Some(alive) = segment.alive_bitset() else {
+            holders.held += u64::from(index.doc_freq(term).map_err(|e| internal(&e))?);
+            continue;
+        };
+        let Some(mut postings) = index
+            .read_postings(term, IndexRecordOption::Basic)
+            .map_err(|e| internal(&e))?
+        else {
+            continue;
+        };
+        let mut doc = postings.doc();
+        while doc != TERMINATED {
+            holders.postings_read += 1;
+            holders.held += u64::from(alive.is_alive(doc));
+            doc = postings.advance();
+        }
+    }
+    Ok(holders)
+}
+
 struct DerivedSearchFields {
     kind: Field,
     id: Field,
     source: Field,
     text: Field,
     session: Field,
-    /// The fact fields that name a term: subject, predicate label and object.
-    fact_text: [Field; 3],
 }
 
 impl DerivedSearchFields {
@@ -1216,11 +1255,6 @@ impl DerivedSearchFields {
             source: schema.get_field("derived_source").ok()?,
             text: schema.get_field("derived_text").ok()?,
             session: schema.get_field("derived_session").ok()?,
-            fact_text: [
-                schema.get_field("subject_name").ok()?,
-                schema.get_field("predicate_label").ok()?,
-                schema.get_field("object_text").ok()?,
-            ],
         })
     }
 
@@ -1268,69 +1302,6 @@ impl DerivedSearchFields {
         } else {
             Some((Occur::MustNot, any_term(terms(&others))))
         }
-    }
-
-    /// The number of distinct source memories whose live facts or derived
-    /// documents hold the analyzed `term`, counted up to `cap`. A fact holds a
-    /// term in its subject, predicate label or object, and every memory it
-    /// cites holds it. Each segment's sources are gathered as dictionary
-    /// ordinals and decoded once each, in one ordered pass over the source
-    /// dictionary, however many of the term's documents cite them.
-    fn holders(
-        &self,
-        searcher: &Searcher,
-        term: &str,
-        cap: NonZeroU64,
-    ) -> Result<u64, LexicalError> {
-        let internal = |error: &dyn std::fmt::Display| {
-            LexicalError::Internal(format!("derived term holders: {error}"))
-        };
-        let mut sources: HashSet<[u8; 16]> = HashSet::new();
-        let mut ords = Vec::new();
-        let readings = std::iter::once((self.text, "derived_source"))
-            .chain(self.fact_text.iter().map(|&field| (field, "fact_source")));
-        for (field, source_column) in readings {
-            let term = Term::from_field_text(field, term);
-            for segment in searcher.segment_readers() {
-                let Some(column) = segment
-                    .fast_fields()
-                    .bytes(source_column)
-                    .map_err(|e| internal(&e))?
-                else {
-                    continue;
-                };
-                let Some(mut postings) = segment
-                    .inverted_index(field)
-                    .map_err(|e| internal(&e))?
-                    .read_postings(&term, IndexRecordOption::Basic)
-                    .map_err(|e| internal(&e))?
-                else {
-                    continue;
-                };
-                ords.clear();
-                let mut doc = postings.doc();
-                while doc != TERMINATED {
-                    if !segment.is_deleted(doc) {
-                        ords.extend(column.term_ords(doc));
-                    }
-                    doc = postings.advance();
-                }
-                ords.sort_unstable();
-                ords.dedup();
-                column
-                    .dictionary()
-                    .sorted_ords_to_term_cb(&ords, |source| {
-                        if let Ok(id) = <[u8; 16]>::try_from(source) {
-                            sources.insert(id);
-                        }
-                    })
-                    .map_err(|e| internal(&e))?;
-                if sources.len() as u64 >= cap.get() {
-                    return Ok(cap.get());
-                }
-            }
-        }
-        Ok(sources.len() as u64)
     }
 
     fn project_hits<'a>(
