@@ -199,9 +199,9 @@ Step 4 is this worker's job.
 
 Every 10 minutes (configurable):
 
-1. Determine the cutoff: now - grace period.
-2. Find tombstoned memories with `tombstoned_at < cutoff`.
-3. For each, reclaim the slot.
+1. Fix one decision instant for the cycle; a tombstone is due once the instant reaches its restore deadline (tombstone instant + grace).
+2. Sweep each namespace store: find due tombstoned memories and reclaim each one (§20).
+3. Sweep the created spaces: visit each active space placement and ask the space's owner to reclaim its due memories (§20, "Created spaces"), with the time left of the cycle's runtime cap.
 
 ### 20. Reclamation procedure
 
@@ -228,6 +228,38 @@ No transaction or mutex guard is held across a WAL await.
 
 Nothing is pushed to an arena free list. Recovery applies the recorded arena
 retirement unless a newer slot version already exists.
+
+#### Created spaces
+
+A memory of a created space lives in that space's generation records, not in
+the namespace store, so the namespace sweep never sees it. After the namespace
+sweep, each cycle walks the active space placements and calls the space's
+owner (a required `SpaceReclaimOwner`) with the cycle's decision instant and
+the remaining row budget. The owner runs a background job on the space's
+write lane:
+
+1. It reads up to the budget (at most 1 000) due tombstones from the space's
+   `reclaim_due` index, in ascending tombstone order. A closed generation whose
+   summary holds nothing reclaimable is not opened.
+2. It stages them as **one logged space transaction**, one `Reclaim` member per
+   memory, and appends it to the WAL before anything is removed.
+3. Once the record is durable, the shared live/replay apply removes each
+   memory exactly as the namespace path does and records its slot retirement.
+
+A space `Reclaim` member (space-transaction operation tag 11) carries the space
+id, the full memory id, the tombstone instant the decision saw and the slot's
+next version; the decision instant is the transaction's own timestamp, and a
+tombstone newer than the decision is refused when the member is built. The
+apply removes the row **only** when it belongs to the transaction's namespace
+and space and its tombstone instant still equals the recorded one; a row that
+was restored, re-forgotten or belongs to another space is left as it is. So a
+replay applies the same decision and nothing else.
+
+A space that is busy, overloaded or still closing is deferred to the next
+cycle (the same rule as backfill, [`06_typed_graph_workers.md`](06_typed_graph_workers.md)
+§"Maintenance deferral"). A space that is gone, retiring or failed its repair
+check reclaims nothing. Any other failure ends the cycle with that error, and
+the next cycle resumes at the following placement.
 
 ### 21. The slot_version increment
 
@@ -284,12 +316,13 @@ Nothing a search returns depends on reclamation having run. Bytes come back late
 
 ### 25. Batch reclamation
 
-Per cycle the worker reclaims up to `batch_size` (1 000) memories, bounded also by `max_runtime` (5 s). Both are code defaults; the only operator knob is `[workers] slot_reclamation_interval_sec`. Multiple cycles cover a larger eligible set.
+Per cycle the worker reclaims up to `batch_size` (1 000) memories from each namespace store and up to `batch_size` across the created spaces, bounded also by `max_runtime` (5 s), which the space sweep shares with the namespace sweep. Both are code defaults; the only operator knob is `[workers] slot_reclamation_interval_sec`. Multiple cycles cover a larger eligible set.
 
-Each accepted reclaim appends one WAL record and awaits durability, then
+Each accepted namespace reclaim appends one WAL record and awaits durability, then
 commits one primary redb transaction and, when a cache is attached, one aid
 cache transaction. The runtime cap is checked between candidates; it does
-not cancel an accepted reclaim midway through its durability wait.
+not cancel an accepted reclaim midway through its durability wait. A space
+logs one transaction per space visit, holding every memory it reclaims.
 
 ### 26. The cost
 
@@ -373,7 +406,7 @@ These are independent operations; each transaction is atomic. They don't conflic
 
 **The reclaim worker writes no audit row.** There is no `slot_reclaimed` audit record on any plane, and no structured log event carrying the memory id, the slot id and the two timestamps. What exists is the worker's trace output and `brain_worker_processed_total{worker="slot_reclamation"}`, which counts memories reclaimed without naming them.
 
-The WAL records the FORGET; nothing records the reclamation. A per-reclamation audit row is a design goal, not shipped — and a deployment with an audit obligation over deletions cannot meet it from Brain's own records today.
+The WAL records the reclamation decision (a `Reclaim` record, or a space transaction's `Reclaim` members), which is what replay applies; no audit table records it. A per-reclamation audit row is a design goal, not shipped — and a deployment with an audit obligation over deletions cannot meet it from Brain's own records today.
 
 ## WAL Retention Worker
 

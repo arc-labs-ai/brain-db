@@ -299,7 +299,7 @@ the record. Source context and text are bound to the exact
 space and subject. Replay restores the recorded bytes and preserves absence.
 
 `ingested_at` is a separate `u64` little-endian Unix-nanosecond acceptance
-stamp in the ENCODE body, after the dedup flag and before the subject field.
+stamp in the ENCODE body, after the response blob and before the subject field.
 A standalone ENCODE repeats the stamp in the WAL header timestamp. A
 transactional ENCODE matches the member timestamp to the nested ENCODE
 stamp and records the transaction commit stamp in the outer record.
@@ -311,8 +311,9 @@ The plaintext text length and vector dimensions are carried explicitly. The
 embedding is a little-endian `f32` run before sealing. An absent vector has zero
 dimensions, and a present vector must match `brain_core::VECTOR_DIM` (1024).
 The arena holds slot metadata only. The request digest and encoded reply
-restore idempotency, and the dedup decision and optional content hash restore
-the fingerprint index under the recorded scope.
+restore idempotency. The record carries no dedup decision: a record whose
+optional content hash is present restores its fingerprint index entry under
+the recorded scope, and every native ENCODE record carries one.
 
 After the ENCODE body, `SpaceEncodePayload` carries `sealed_source`: the
 caller attribution (client request ID and API key ID) sealed under the

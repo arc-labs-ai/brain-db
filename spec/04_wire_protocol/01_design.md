@@ -463,6 +463,7 @@ The protocol uses TCP-level flow control for backpressure:
 
 - When the server can't keep up, its receive buffer fills. The TCP window narrows. The client's writes block.
 - When the client can't read fast enough, its receive buffer fills. The server's writes block.
+- A blocked server write is bounded by the native write deadline, `ConnectionLimits::write_timeout` (30 s): a socket write or flush that accepts no byte for 30 s closes the connection. Any accepted byte restarts the window, so a reader that drains slowly is never cut off (the same rule as nginx's `send_timeout`). On expiry the reader is woken, the close is counted once as `timeout` on `brain_connections_closed_total{reason=}`, and the connection's open transactions are swept as on any disconnect ([`06_streaming.md`](06_streaming.md) §6).
 
 There is no application-level flow control beyond this. Stream-level cancellation exists (see [`06_streaming.md`](06_streaming.md) §6) but doesn't slow the producer; it just stops the stream.
 
@@ -511,6 +512,10 @@ A `BYE` indicates "I'm done; finish what's in flight, then close". In-flight str
 A side that needs to close immediately just closes the TCP connection. No `ERROR` frame precedes it, and there is no wire error code for a dropped connection: the responses to in-flight operations have nowhere to go, so they are discarded with the connection. The server records the close as `eof` on `brain_connections_closed_total{reason=}` (or `fatal` when the read failed with an I/O error rather than a clean end-of-stream), and the peer observes a transport-level failure, not a Brain error code. Any transaction the connection had opened is auto-aborted at once by the per-connection orphan sweep rather than left to its own timeout.
 
 This is the only path on emergency shutdown or panic conditions; otherwise, the graceful BYE flow is preferred.
+
+### 7.3 Server shutdown
+
+On a shutdown signal each connection stops reading new frames and drains its in-flight requests for up to `shutdown_drain` (30 s): a request that finishes keeps its own reply, a cancellable read still running at the deadline is answered `ERROR Cancelled`, and a non-cancellable request is never aborted but its reply is suppressed. The writer then gets one `write_timeout` (30 s) to flush what is queued, and the connection sweeps its open transactions within that same deadline. The server waits for every connection to finish for at most `shutdown_budget` = drain + write = 60 s, then logs one `connections drained` (or `connection drain budget exhausted`) line and continues shutting down the shards.
 
 ## 8. Reconnection
 

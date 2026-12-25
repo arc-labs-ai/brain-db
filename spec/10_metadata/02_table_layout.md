@@ -33,8 +33,9 @@ The tables in the metadata store. Each table is a typed B-tree maintained by red
 | `hype_neighborhood_hash` | `MemoryId` | hash | Guards redundant HyPE regeneration |
 | `extractor_pipeline_audit` | `MemoryId` (16 B, BE) | `ExtractorPipelineAuditEntry` | Per-memory extraction outcome; the idempotency probe and the durable retry counters ([`05_failure_and_audit.md`](05_failure_and_audit.md) §3) |
 | `llm_spend` | `(namespace, stage)` | `u64` micro-USD | Running spend for model-backed stages that write no audit row ([`05_failure_and_audit.md`](05_failure_and_audit.md) §3a) |
-| `merge_log` | `(timestamp_unix_nanos, MergeId)` (24 B) | `MergeRecord` | Entity-merge history; the per-row diff unmerge replays ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5) |
-| `entity_merge_audit_overflow` | `(MergeId, chunk)` (20 B) | `MergeAuditOverflow` | Re-routed id lists for merges too large to carry inline ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5.1) |
+| `merge_log` | `(namespace_id, space_id, timestamp_unix_nanos, MergeId)` (44 B) | `MergeRecord` | Entity-merge history; the per-row diff unmerge replays ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5) |
+| `active_merge_by_entity` | `(namespace_id, space_id, merged_entity)` (36 B) | `(timestamp_unix_nanos, MergeId)` | The live merge audit of each entity with an active redirect; a merge writes it, an unmerge or space erase removes it ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5) |
+| `entity_merge_audit_overflow` | `(namespace_id, space_id, MergeId, chunk)` (40 B) | `MergeAuditOverflow` | Declared overflow for re-routed id lists; no merge writes it, because a merge carries its bounded reroute lists inline ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5.1) |
 | `merge_review_queue` | `(namespace_id, space_id, proposal_id)` (36 B) | `MergeReviewProposal` | Merge proposals in the `[0.7, 0.95)` band, awaiting re-check ([`05_failure_and_audit.md`](05_failure_and_audit.md) §5a) |
 | `merge_review_by_status` | `(status_byte, namespace_id, space_id, proposal_id)` (37 B) | `()` | Scan-by-status index over the review queue; each status holds one space's proposals contiguously, so an operator listing by status scans only rows it owns |
 
@@ -394,7 +395,7 @@ Indexes memory text. Fields:
 - `created_at` (DATE, indexed for range queries)
 - `memory_id` (STORED only, not indexed)
 
-Tokenizer: lowercase + Porter stemmer + URL/code-identifier preservation (custom token filter).
+Tokenizer: Brain's analyzer, registered as `default` for both lexical schemas. It applies Unicode NFKC normalisation and removes zero-width joiners; keeps URLs, ticket-style code IDs and dot/underscore-joined identifiers as whole tokens (dotted identifiers also emit their parts); cuts the residue at Unicode word boundaries, applies full Unicode case folding and stems each word in the configured `[retrieval] lexical_language` (`"none"` keeps the folded surface form); turns runs in unsegmented scripts into unstemmed character bigrams; case-folds protected terms and bigrams; and splits any term longer than tantivy's `MAX_TOKEN_LEN` into chunks at UTF-8 boundaries, so no term is dropped for length. There is no stop-word removal.
 
 #### `statements.tantivy/`
 
@@ -596,60 +597,19 @@ proceeds (coexisting Facts are allowed).
 ### 18.7 `merge_log`
 
 ```
-key:   (timestamp_unix_nanos: u64, merge_id: [u8; 16])
+key:   (namespace_id: u32, space_id: [u8; 16], timestamp_unix_nanos: u64, merge_id: [u8; 16])
 value: MergeRecord
 ```
 
-`MergeRecord` carries the **complete diff** between pre-merge and post-merge state. Unmerge replays this diff in reverse:
+`MergeRecord` carries the exact diff a merge applied, which unmerge replays in reverse: every statement chain key the merge moved with its pre-merge version, the relation endpoint reroutes and slot settlements, the contest and currency changes in the survivor's cells, and the class tags moved onto the survivor. Its layout and bounds are in [`05_failure_and_audit.md`](05_failure_and_audit.md) §5.
 
-```rust
-pub struct MergeRecord {
-    pub merge_id_bytes: [u8; 16],
-    pub survivor_bytes: [u8; 16],
-    pub merged_bytes: [u8; 16],
+`active_merge_by_entity` maps `(namespace_id, space_id, merged_entity)` to the `(timestamp_unix_nanos, merge_id)` of that entity's live merge audit, so an unmerge finds the record to reverse without scanning the log. A merge inserts the entry in the same write transaction as its `merge_log` row; an unmerge or a space erase removes it.
 
-    // Pre-merge / post-merge identity.
-    pub merged_at_unix_nanos: u64,
-    pub grace_period_until_unix_nanos: u64,
-    pub confidence: f32,
-    pub reason: String,                                // ≤ 4 KiB; operator-supplied
-    pub actor_kind: u8,                                // 0 = System, 1 = Agent
-    pub actor_agent_bytes: [u8; 16],                   // [0;16] when actor_kind=System
-
-    // Diffs against the survivor (replayed in reverse by unmerge).
-    pub aliases_added: Vec<String>,                    // aliases merged contributed to survivor
-    pub trigrams_added: Vec<[u8; 3]>,                  // trigrams contributed (derived from
-                                                       // aliases_added + merged.canonical_name)
-    pub attribute_conflicts: Vec<AttributeConflictRecord>,
-
-    // Re-routing counts (lists deferred to overflow rows when large).
-    pub statements_rerouted: u32,
-    pub relations_rerouted: u32,
-    pub mention_count_added: u32,                      // survivor.mention_count += this on merge
-
-    // Status.
-    pub finalized: u8,                                 // 0 = reversible, 1 = grace expired / unmerge invalid
-    pub unmerged_at_unix_nanos: u64,                   // 0 = still merged
-    pub unmerged_by_actor_kind: u8,                    // 0 if !unmerged
-    pub unmerged_by_agent_bytes: [u8; 16],             // [0;16] if !unmerged or actor=System
-}
-
-pub struct AttributeConflictRecord {
-    pub attribute_key: String,
-    pub survivor_value_blob: Vec<u8>,                  // rkyv-encoded original survivor value
-    pub merged_value_blob: Vec<u8>,                    // rkyv-encoded original merged value
-    pub policy: u8,                                    // 1=survivor_wins, 2=merged_wins,
-                                                       // 3=newest_wins, 4=concat_text, 5=reject_merge
-    pub outcome: u8,                                   // 1=KeptSurvivor, 2=ReplacedWithMerged,
-                                                       // 3=Concatenated
-}
-```
-
-The per-statement / per-relation rerouted-id lists live in a sibling overflow table:
+The sibling overflow table is keyed per scope. No merge writes it, because a merge carries its reroute lists inline; a space erase removes its scope's rows:
 
 ```
 ENTITY_MERGE_AUDIT_OVERFLOW
-key:   ([u8; 16] merge_id, u32 chunk_index)
+key:   (namespace_id: u32, space_id: [u8; 16], merge_id: [u8; 16], chunk_index: u32)
 value: MergeAuditOverflow { rerouted_statement_ids: Vec<[u8; 16]>, rerouted_relation_ids: Vec<[u8; 16]> }
 ```
 

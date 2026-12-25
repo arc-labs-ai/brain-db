@@ -69,7 +69,7 @@ What *is* checked is redb's own page checksums (§6), which catch the corruption
 
 **Detection.** The metadata store (redb) checksums its own pages, and page-level corruption is detected there. A specific memory's text being corrupted while the page checksum stays intact would require both the data and the checksum to be corrupted consistently — extremely rare, and **undetected**: there is no per-memory text checksum and no `text_hash` field on the memory row.
 
-Brain does hash text with [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), but for a different job: the `fingerprints` table keys opt-in content deduplication on `BLAKE3(canonical_utf8(text))` under `(space_id, session_id)`, so an `ENCODE` with `deduplicate = true` can return an existing memory instead of allocating a slot. A fingerprint row is evicted when its memory is forgotten. It is a dedup index, not an integrity check, and nothing compares it back against the stored text.
+Brain does hash text with [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), but for a different job: every native `ENCODE` stores a content fingerprint — BLAKE3 over the text, or over the normalized creator and the text when the source context names a creator — and the `fingerprints` table indexes a keyed digest of it under `(space, subject)`, so an `ENCODE` without `allow_duplicates` can return an existing memory instead of allocating a slot. A fingerprint row is evicted when its memory is forgotten. It is a dedup index, not an integrity check, and nothing compares it back against the stored text.
 
 **Response.** Restore from snapshot. There is no corrupted-text flag and no repair path.
 

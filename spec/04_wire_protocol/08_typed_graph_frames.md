@@ -78,7 +78,7 @@ pub struct EntityCreateRequest {
 
 Semantics:
 
-1. The server normalizes `canonical_name` (lowercase + whitespace collapse) and uses it for the exact-name index.
+1. The server folds `canonical_name` and uses the folded form for the exact-name index. The fold drops every Unicode Default_Ignorable code point (zero-width joiners and spaces, variation selectors, soft hyphens and the like), then applies NFC, trims, lowercases and collapses each run of whitespace to one space. A name that folds to empty, such as one made only of zero-width characters, is refused.
 2. A fresh `EntityId` (UUIDv7) is allocated by the server. Clients **must not** supply one.
 3. `attributes_blob` is stored verbatim and not interpreted by the wire layer. The schema DSL validates contents before commit.
 4. Aliases are stored verbatim; normalized forms feed the alias index.

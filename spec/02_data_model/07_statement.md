@@ -972,7 +972,7 @@ Three knobs, and only three. **There is no per-predicate decay override** — th
 | `statement_create` | yes — sets initial confidence based on evidence + 0 age |
 | `statement_supersede` | yes — new statement gets fresh confidence; old's stays frozen at supersession time |
 | Evidence added (post-creation) | Evidence is set at creation or supersession |
-| Memory forget cascading evidence removal | yes — confidence recomputed without the removed entry |
+| Memory forget cascading evidence removal | yes — confidence recomputed at the forget instant without the removed entry; when no surviving entry carries confidence, the pre-removal aggregate aged to the forget instant is frozen |
 | **Time-only** (age increases) | **no** — confidence is **not** lazily recomputed at read time |
 
 The last point is significant. The stored `confidence` field is a **snapshot at last touch**. Read queries return that snapshot. Confidence "decay" therefore manifests via:
@@ -1038,6 +1038,8 @@ pub struct EvidenceEntry {
 Pure function — no I/O, no state, no async.
 
 **It runs only when the evidence carries per-entry metadata.** `statement_create` (and the supersede path) aggregate iff inline evidence reports `confidence_milli > 0`. A wire caller that supplies no per-evidence metadata keeps its **caller-supplied statement-level confidence** untouched; nothing recomputes it down to `0.0` from an evidence list of zeroes. The `ConfidenceSweepWorker` and the FORGET cascade apply the same `confidence_milli > 0` guard, so neither re-derives a wire-written statement's confidence either.
+
+**Forgetting the last confidence-carrying entry freezes the aged aggregate.** When a FORGET (or a reclaim or a source withdrawal) removes an entry and no surviving entry carries `confidence_milli > 0`, the statement stores `aggregate_confidence` over the **pre-removal** evidence, aged to the forget instant, with the standard confidence config — the same function the sweep uses. The value depends only on that evidence and the forget instant, never on whether a sweep ran first. When the pre-removal evidence carried no confidence either, the caller-supplied confidence stays. Empty evidence stores `0.0` and tombstones the statement. Later sweeps skip the row, so the frozen value stays.
 
 #### Edge cases
 

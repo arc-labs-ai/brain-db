@@ -146,7 +146,9 @@ pub struct BackfillProgress {
     pub request_id: Option<BackfillId>,
     /// Items marked `Completed` during this run (including dry-run).
     pub completed: u64,
-    /// Items that exhausted `MAX_ATTEMPTS_PER_ITEM` failures.
+    /// Memory and extractor pairs whose checkpoint failed
+    /// `MAX_ATTEMPTS_PER_ITEM` times, plus one when the run ended because
+    /// more than `MAX_ATTEMPTS_PER_ITEM` consecutive steps faulted.
     pub failed: u64,
     /// Items whose checkpoint was already `Completed` from a prior
     /// run (resume path).

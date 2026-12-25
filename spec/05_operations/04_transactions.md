@@ -185,19 +185,29 @@ held in memory for the whole window.
 
 ## 10. Transaction size limits
 
-One limit, and it is a count: **`MAX_TXN_OPS` = 1000** buffered operations
-(ENCODE + FORGET + LINK + UNLINK) per transaction
-(`crates/brain-ops/src/handlers/txn.rs:42`). The op that would breach it is
-refused as it buffers, and a commit that somehow carried more is refused too —
-both as `TransactionTooLarge` (0x0077), whose message carries the domain-specific
-recovery hint ("split into multiple transactions").
+Two limits bound a transaction, both answered on the wire as
+`TransactionTooLarge` (0x0077):
 
-There is **no per-transaction byte cap**. What bounds payload is the wire's own
-16 MiB frame limit, applied per operation as it arrives, plus the 1 MiB
-`MAX_TEXT_BYTES` on each memory's text.
+- **A count: `MAX_TXN_OPS` = 1000** buffered operations (ENCODE + FORGET +
+  LINK + UNLINK) per transaction. The op that would breach it is refused as it
+  buffers; that refusal touches only the one op, and the transaction stays
+  `Active` with the 1000 it already holds. A commit whose buffer or folded members
+  exceed the count is refused too (`TransactionTooLarge { ops, cap }`).
+- **A byte cap: the WAL payload limit, 16 MiB** (`MAX_PAYLOAD` of one WAL
+  record). A commit writes the whole transaction as one WAL record, so a
+  commit whose encoded group would exceed 16 MiB is refused before anything
+  is appended (`TransactionWalPayloadTooLarge { bytes, limit }`). This is
+  checked only at commit: each buffered operation is bounded on its own by the
+  wire's 16 MiB frame limit and the 1 MiB `MAX_TEXT_BYTES` on each memory's
+  text, so a buffer can grow past what one record holds.
 
-The count is a compile-time constant, not an operational knob: the value is a
-protocol commitment, and keeping it static avoids a config key nobody tunes.
+**A size refusal at commit is terminal.** The transaction moves to `Aborted`,
+its buffer is dropped, and the refusal is retained for replay for 30 seconds
+(§11). Nothing was written. The client splits the work into smaller
+transactions under new ids.
+
+Both limits are compile-time constants, not operational knobs: the values are
+protocol commitments, and keeping them static avoids config keys nobody tunes.
 
 ## 11. Failure modes
 
@@ -212,20 +222,43 @@ connection. These cases share the same error to conceal whether the
 transaction exists in another scope. `TransactionTimeout` reports expiry
 for a transaction the caller can address.
 
+A finished transaction (committed, aborted, expired or size-refused) keeps
+its final state for 30 seconds, or until it is evicted to admit a new
+transaction at capacity. Within that window the rules below apply; after it,
+every request on the id answers `TxnNotFound`, except a COMMIT that finds the
+durable receipt (§18), and TXN_BEGIN on the id admits a new transaction
+unless the space holds a receipt for it.
+
 ### `TransactionTimeout` (0x0062)
 
-The transaction was real but is no longer `Active` — it timed out, or it has
-already committed or aborted. The buffer is gone.
+The transaction was real but is no longer `Active`: it expired, it was
+aborted, or it has committed. The buffer is gone. A read or write into it
+and a COMMIT of an aborted or expired transaction answer `TransactionTimeout`.
+A retried COMMIT of a committed transaction does not: it answers the stored
+receipt (§18). A transaction refused for size answers `TransactionTooLarge`,
+not this code.
+
+TXN_ABORT replays: a repeated ABORT of an aborted transaction, and an ABORT
+of a size-refused one, answer the stored `TxnAbortResponse` with its
+`operations_discarded`. ABORT of a committed or expired transaction answers
+`TransactionTimeout`. TXN_BEGIN on an id the space holds a durable receipt
+for answers `InvalidArgument` ("transaction ID has already committed in this
+space"); TXN_BEGIN on the id of any other finished transaction still
+retained answers `InvalidArgument` ("transaction already finished").
 
 ### `TransactionTooLarge` (0x0077)
 
-The transaction holds more than 1000 operations (§10).
+A buffered op would take the transaction past 1000 operations, or a commit's
+buffer exceeds 1000 operations or its WAL record would exceed 16 MiB (§10).
+The commit refusal is terminal: a retried COMMIT, and any read or write into
+the transaction, answer the same refusal (`TransactionTooLarge` with its
+`ops`/`cap` or `TransactionWalPayloadTooLarge` with its `bytes`/`limit` in the
+message) until the 30-second retention ends.
 
 ### `TransactionLimitExceeded` (0x0076)
 
 `TXN_BEGIN` was refused because the connection already holds
-`ACTIVE_TXN_ROUTE_CAP` = 1024 open transaction routes
-(`crates/brain-server/src/network/dispatch.rs:174-183`). A live route is never
+`ACTIVE_TXN_ROUTE_CAP` = 1024 open transaction routes. A live route is never
 evicted — dropping one would misroute the later commit and lose its buffered
 writes — so the begin is rejected instead. A resource-exhaustion code about the
 connection, not about any one transaction.

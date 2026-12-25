@@ -45,7 +45,7 @@ struct MemoryMetadata {
     edges_in_count: u32,                  // 4 bytes
 
     // Dedup index back-reference
-    content_hash: Option<[u8; 32]>,       // Some(BLAKE3(text)) iff the write deduplicated
+    content_hash: Option<[u8; 32]>,       // keyed dedup digest; Some for every native ENCODE
 
     // Provenance
     encoded_at_lsn: u64,                  // WAL position of the ENCODE that wrote this row; 0 = unknown
@@ -55,7 +55,7 @@ struct MemoryMetadata {
 Timestamp and write tracking fields:
 
 - **`ingested_at`** is Brain's acceptance time in Unix nanoseconds. Source creation time is carried in the sealed source context. Each assertion can carry its own event or state time.
-- **`content_hash`** is `Some` only when the write took the dedup path. It exists so a FORGET or a slot reclamation can evict the matching `fingerprints` row **in the same write transaction as the tombstone**, rather than leaving a dedup entry pointing at a memory that no longer exists. It is `None` on the dedup-off path so that path does not pay 32 bytes per row.
+- **`content_hash`** is the row's fingerprint index digest — a keyed BLAKE3 under the `(space, subject)` partition's MAC key, never a bare content hash — and is `Some` whenever the ENCODE that wrote the row carried a content hash, which every native ENCODE does. It exists so a FORGET, a RESTORE or a slot reclamation can address the matching `fingerprints` row **in the same write transaction as the tombstone**, rather than leaving a dedup entry pointing at a memory that no longer exists. It is `None` only for a write that carried no content hash.
 - **`encoded_at_lsn`** is the WAL position of the ENCODE that created the row, surfaced to clients as `MemoryResult.lsn`. It is what lets a caller chain `recall → subscribe --from-lsn lsn+1` and follow one memory's downstream events from the moment it was written. `0` means unknown — a deployment with no WAL sink.
 
 Total: ~180 bytes per row. With redb's per-row overhead, ~190 bytes effective.
@@ -851,38 +851,33 @@ Invalid UTF-8 is rejected at validation.
 
 ### 6. Text deduplication
 
-Brain supports **opt-in fingerprint deduplication** at ENCODE time. When the caller passes `EncodeRequest.deduplicate = true`, Brain consults a fingerprint index before allocating a new slot; on a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created.
+Every native ENCODE stores a content fingerprint, and an ENCODE without `allow_duplicates` consults the fingerprint index before allocating a new slot; on a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created. `allow_duplicates = true` skips only that lookup: the write still allocates, and its fingerprint still enters the index.
 
 #### 6.1. Scope
 
-Fingerprint dedup is scoped per `(shard, space_id, session_id)`. The same text encoded by:
+Fingerprint dedup is scoped per `(space, subject)`. The index key is `space_id(16) + subject(16) + digest(32)`, where the all-zero subject is the partition of a memory that names no subject. The same text encoded:
 
-- the same agent in the same session → **dedup hit** (returns existing `MemoryId`).
-- the same agent in a *different* session → **no hit** (different memory, allocated fresh). This preserves the spec's original observation that the same utterance in different episodic sessions is semantically different.
-- a different space → **no hit**. The fingerprint table is partitioned by `space_id` for both privacy (one space's encoded text never matches against another's index) and ownership clarity (each agent owns its own dedup index).
+- in the same space for the same subject, by the same creator → **dedup hit** (returns the existing `MemoryId`).
+- for a different subject, or by a different named creator → **no hit**. Two subjects saying the same thing are two facts, and an unscoped index would make the returned id a cross-subject membership oracle.
+- in a different space → **no hit**. One space's encoded text never matches against another's index.
 
 Cross-shard dedup is not supported. The fingerprint table is per-shard, and routing already hashes the space to a single shard, so all of that space's memories live in one shard's table.
 
 #### 6.2. Hash
 
-The fingerprint is `BLAKE3(canonical_utf8(text))[..32]` — the first 32 bytes of BLAKE3 over the UTF-8 byte representation of the text. Canonicalisation is a no-op (the bytes go in as-is); future spec revisions may add NFC normalisation if cross-platform consistency becomes a real concern.
+The fingerprint preimage is `BLAKE3(text)` over the UTF-8 bytes as sent, or, when the source context names a creator, a BLAKE3 derive-key hash (context `"brain encode speaker content"`) over the normalized creator's length, the creator and the text. The index stores a keyed BLAKE3 digest of the preimage under a random 256-bit MAC key held per `(space, subject)` and sealed under that subject's data key, so computing a probe needs key material that subject erasure destroys.
 
-#### 6.3. Tombstone semantics
+#### 6.3. Newest memory wins
 
-Dedup only hits **Active** memories. If the matching memory has been tombstoned (soft FORGET, hard FORGET, or worker-reclaimed), the dedup lookup misses and a fresh memory is allocated. Implementations are free to either:
+Every native ENCODE — an `allow_duplicates` write and an ENCODE inside a transaction included — inserts its fingerprint, replacing any entry for the same text and creator. A dedup lookup therefore finds the newest memory written for that text and creator.
 
-(a) check the memory's state on every lookup (simpler), or
-(b) evict the fingerprint entry on every FORGET / reclamation (faster lookup, more write paths to maintain).
+#### 6.4. Tombstone semantics
 
-Brain uses **(b)** — eviction on FORGET / reclamation — because the read path is the hot path. `do_forget` removes the matching `(space_id, session_id, content_hash)` entry in the same write transaction as the tombstone.
-
-#### 6.4. Default
-
-Dedup is **off by default**. Callers that want it must opt in explicitly. The default-off reflects Brain's primitive: "one ENCODE call → one memory" is the simpler, more predictable model, and avoids silently merging memories whose distinct identity might matter to a downstream cognitive operation.
+Dedup only hits **Active** memories. FORGET and slot reclamation evict the memory's fingerprint entry in the same write transaction as the tombstone, addressing it through the row's `content_hash` digest; an entry that already names another memory is left in place. RESTORE re-inserts the entry. A lookup whose entry names a row that is missing, inactive or of different content is refused (`InvalidDedupEvidence`) rather than answered.
 
 #### 6.5. Storage cost
 
-The fingerprint table adds, per Active memory under dedup, one row of `space_id(16) + session_id(8) + content_hash(32) + memory_id(16) = 72 bytes`. At 1M Active memories per shard with 100% dedup-on, this is ~72 MiB of additional redb storage — comfortably within the spec's metadata-budget envelope.
+The fingerprint table adds one row per Active memory: a 64-byte key (`space_id(16) + subject(16) + digest(32)`) and a 24-byte value (`memory_id(16) + inserted_at(8)`). At 1M Active memories per shard this is ~88 MiB of additional redb storage before per-row overhead.
 
 #### 6.6. Refcount?
 

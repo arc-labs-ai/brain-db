@@ -221,13 +221,15 @@ impl HnswIndex {
 }
 ```
 
-The filter is a closure over `MemoryId`, not a filter struct, and `ef` is optional: `None` takes `params.ef_search`, `Some` is clamped to `[k, params.ef_search_max]`.
+The filter is a closure over `MemoryId`, not a filter struct, and `ef` is optional: `None` takes `max(params.ef_search, k · params.ef_factor)`, `Some` is used as given; either is clamped to `[k, params.ef_search_max]`. `k` itself is capped at the live node count and at `ef_search_max`.
 
-The body is an escalating loop, not a single pass. It asks the graph for `OVER_FACTOR · k` neighbours (`OVER_FACTOR = 2`), drops the tombstoned ones and the ones the closure refuses, and keeps the first `k` survivors. If fewer than `k` survive it doubles the over-fetch multiplier and doubles `ef` — each clamped, the fetch at the node count and `ef` at `ef_search_max` — and tries again. When both saturate it logs a bailout and returns a short list.
+The body is a widening loop, not a single pass. Its first window is `max(ef, OVER_FACTOR · k)` (`OVER_FACTOR = 2`), capped at that same ceiling; the graph is asked for `window` neighbours with a beam of `window`. Each pass drops tombstoned and hidden nodes, then offers the remaining candidates to the closure in nearest-first order. The closure is asked about each candidate once and about at most `ceiling` candidates per search; results sort by descending score, ties by ascending id.
 
-The beam is sized to the fetch, not to `k`: `ef_eff = max(ef, fetch_k)` capped at `ef_search_max`, because asking the graph for more neighbours than the beam is wide is a request it cannot honestly answer.
+**A window covering the index is exact.** When the window reaches the node count, the pass does not walk the graph: it scores every stored point against the query by exact cosine and offers them in descending score, ties by ascending id. Small indexes and wide windows therefore return the true top `k`, with a deterministic order among equal scores.
 
-`search_all` is the convenience form, passing `|_| true`. Scores are exact cosine (`1.0 - distance`); no re-rank pass follows.
+The loop stops when it holds `k` hits whose `k`th score differs from the score of the window's last neighbour. When the `k`th score ties with that boundary, a tied neighbour may lie just outside the window, so the loop widens: first to the ceiling, then doubling, up to the node count plus the tombstoned and hidden nodes it skipped (and never past the node count). It also stops when the window reaches that limit or the closure has been asked about `ceiling` candidates, and then returns a short list if fewer than `k` survived.
+
+`search_all` is the convenience form, passing `|_| true`. Scores are cosine (`1.0 - distance` on a graph pass, computed from the stored direction on a covering pass); no re-rank pass follows.
 
 ### 16. The HNSW search algorithm
 
@@ -239,6 +241,8 @@ Internally, hnsw_rs implements:
 4. Return the K closest from the candidate set.
 
 The greedy walk through upper layers is fast (O(log N) hops); the beam search at layer 0 is the expensive part (O(ef × M) distance computations).
+
+A pass whose window covers the index skips this walk and scores every stored point exactly (§15), so its order among equal scores is ascending id rather than whatever the beam visited first.
 
 ### 17. Distance computation
 

@@ -112,10 +112,14 @@ otherwise unsuccessful.
 
 Compiled defaults have the lowest priority, followed by the selected TOML
 and then nonblank `BRAIN__` overrides. The TOML path comes from `--config`,
-then `BRAIN_CONFIG`, then `config/dev.toml`. Empty and whitespace-only
-`BRAIN__` values count as unset. Unknown `BRAIN__` keys cause an error
-naming the variable. Launchers pass `.env` values into the process
-environment. The server never reads `.env` directly.
+then `BRAIN_CONFIG`, then `config/dev.toml`. Every `BRAIN__` value is
+trimmed of surrounding whitespace before it applies, and empty or
+whitespace-only values count as unset. Unknown `BRAIN__` keys, and values
+that do not parse as their field's type, cause an error naming the variable.
+The TOML `[admin] token`, `[llm.credentials] kek` and `[keystore] signing_seed`
+are trimmed when the file loads, and a blank one counts as unset.
+Launchers pass `.env` values into the process environment. The server
+never reads `.env` directly.
 
 The embedding endpoint itself is declared in `[embedder]` — the vendor, a proxy
 or gateway, or a local vLLM or Ollama. Whatever answers there must answer the

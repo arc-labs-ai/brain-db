@@ -108,7 +108,7 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 | `ContextNotFound` (0x0051) | A referenced session has no registry row in the caller's space. The code name predates the session → session rename and is kept because the wire value is what clients branch on; the condition it reports is a missing **session**. |
 | `SubscriptionNotFound` | Stream isn't an active subscription |
 | `SnapshotNotFound` | Snapshot name doesn't exist |
-| `TxnNotFound` | Transaction id not active |
+| `TxnNotFound` | Transaction id unknown to the caller's scope and connection, or its finished state is no longer retained |
 
 #### 3.6 Conflict (Category: `Conflict`)
 
@@ -116,7 +116,7 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 |---|---|
 | `IdempotencyConflict` | Idempotency key conflicts with an existing operation |
 | `TransactionConflict` | Transaction commit failed due to a conflict (e.g., a referenced memory was forgotten between operations) |
-| `TransactionTimeout` | Transaction timed out before commit |
+| `TransactionTimeout` | The transaction exists but is no longer active: it expired, was aborted or has committed (a retried COMMIT of a committed transaction answers its receipt instead) |
 | `StreamIdInUse` | Tried to open a stream with an already-active stream_id |
 | `SubscriptionLsnTooOld` | Subscription resumption LSN is past WAL retention |
 | `CardinalityViolation` (0x0065) | RELATION_CREATE would violate the declared cardinality (`one_to_one` / `many_to_one` / `one_to_many`). The existing edge must be explicitly `RELATION_SUPERSEDE`d first. |
@@ -150,8 +150,8 @@ no retry hint.
 | `OutOfMemory` | Process memory exhausted |
 | `RateLimited` | Per-connection or per-space rate limit exceeded |
 | `StreamLimitExceeded` | Per-connection concurrent stream limit |
-| `TransactionLimitExceeded` (0x0076) | Per-space active-transaction limit |
-| `TransactionTooLarge` (0x0077) | A transaction exceeded the per-transaction operation cap |
+| `TransactionLimitExceeded` (0x0076) | Per-connection open-transaction limit (1024 routes) |
+| `TransactionTooLarge` (0x0077) | A transaction exceeded the 1000-operation cap, or its commit's WAL record would exceed the 16 MiB WAL payload limit (`TransactionWalPayloadTooLarge`); a commit refused for size ends the transaction |
 
 The connection caps in §10 are enforced at accept, before TLS and before the handshake, so an over-cap connection is dropped rather than answered. There is no negotiated session and no stream on which an error frame could be sent, which is the point: shedding a connection flood must cost less than serving it.
 
@@ -543,9 +543,13 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 
 - `timeout_seconds` is clamped into `[1, 300]`; `0` means the 30 s default.
 - `TXN_BEGIN` for an already-active `txn_id` is a **replay**, not an error: the cached begin response is returned, so a client that retries a lost begin gets the original transaction rather than a second one.
-- `TXN_COMMIT` and `TXN_ABORT` for an unknown, expired or already-terminated `txn_id` return `TxnNotFound`.
+- `TXN_BEGIN` on an id its space holds a durable commit receipt for returns `InvalidArgument` ("transaction ID has already committed in this space"); on the id of any other finished transaction still retained, `InvalidArgument` ("transaction already finished").
+- A finished transaction keeps its final state for 30 s (or until evicted to admit a new one at capacity). In that window a retried `TXN_COMMIT` of a committed transaction replays its receipt, a repeated `TXN_ABORT` of an aborted or size-refused one replays its `operations_discarded`, and a read, write or `TXN_COMMIT` into an aborted or expired one returns `TransactionTimeout`, as does `TXN_ABORT` of a committed or expired one.
+- `TXN_COMMIT` and `TXN_ABORT` for an unknown `txn_id`, or one whose retention has ended, return `TxnNotFound`; a `TXN_COMMIT` that resolves the space still answers the durable receipt of a committed transaction.
 - A `txn_id` that exists but was begun on another connection also returns `TxnNotFound` — the same answer as a never-created id, so a connection that guesses another's `txn_id` learns nothing about whether it exists.
-- A buffer that reaches `MAX_TXN_OPS` (1000) rejects the next append with `TransactionTooLarge`, and the commit re-checks the same bound before touching the writer.
+- A buffer that reaches `MAX_TXN_OPS` (1000) rejects the next append with `TransactionTooLarge` and stays active; the commit re-checks the same bound before touching the writer.
+- A commit whose transaction WAL record would exceed the 16 MiB WAL payload limit is refused with `TransactionTooLarge` (`TransactionWalPayloadTooLarge`, message carrying `bytes` and `limit`) before anything is appended.
+- A commit refused for size ends the transaction: its buffer is dropped, a retried `TXN_COMMIT` and any read or write into it return the same refusal (`TransactionTooLarge`, not `TransactionTimeout`), and `TXN_ABORT` returns its `operations_discarded`.
 
 #### 16.8 ADMIN_*
 
@@ -775,6 +779,7 @@ Validation also enforces resource limits. Every number below is a **build consta
 | Max concurrent streams per connection | 1024 | `StreamLimitExceeded` (0x0074) |
 | Max open transactions per connection | 1024 | `TransactionLimitExceeded` (0x0076) |
 | Max operations per transaction | 1000 | `TransactionTooLarge` (0x0077) |
+| Max WAL record bytes per transaction commit | 16 MiB | `TransactionTooLarge` (0x0077), `TransactionWalPayloadTooLarge` |
 | Transaction timeout | 30 s, clamped into [1 s, 300 s] | `TransactionTimeout` (0x0062) |
 | Max results per RECALL | 1000 (and 50 when the request says `0`) | none — clamped, not refused (§16.3) |
 | Max predicate / kind filter entries per QUERY | 256 each | `InvalidArgument` (0x0040) |

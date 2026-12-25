@@ -236,16 +236,21 @@ Only `ENCODE` uses the window. `RECALL` / `PLAN` / `REASON` cues, entity canonic
 
 - `ProviderAuth` — the credential was rejected, or none was presented. Terminal: the same credential is presented on every later call, so no retry reaches a vector.
 - `ProviderRateLimit { retry_after_ms }` — throttled. Carries what the provider asked for, or zero when it asked for nothing.
-- `ProviderError { status, message }` — a status that is neither success nor one of the above, with the provider's own body. A text past the endpoint's input limit arrives here as a 400 (§3).
+- `ProviderError { status, message }` — a status that is neither success nor one of the above, with the bounded, redacted provider message: the decoded message field, else a fixed diagnostic, never the raw body ([`07_failure_modes.md`](07_failure_modes.md) §7). A provider spend cap arrives here as a 402. A text past the endpoint's input limit arrives here as a 400 (§3).
 - `ProviderTimeout` — the round trip did not complete within §12's budget.
 - `ProviderTransport { detail }` — the request never reached the provider: DNS, TLS, connect, or a mid-body failure.
 - `ProviderDecode { detail }` — a 2xx body did not parse as the documented response shape, or a row's magnitude is one no embedding has (§13).
 - `ProviderRowCountMismatch { expected, got }` — the row count disagrees with the input count (§5).
 - `ProviderRuntimeUnavailable` — the HTTP runtime the requests run on could not be built. Terminal for the process: the outcome is settled once, so no later call reaches a provider.
 
+**The embedder gate refused** ([`07_failure_modes.md`](07_failure_modes.md) §0):
+
+- `VectorSpaceMismatch { bound, measured }` — the operator endpoint answers in another vector space than the deployment's. Nothing is sent; the work stays queued.
+- `EmbedderUnavailable { cause }` — the endpoint has not confirmed the vector space and is being probed again. Nothing is sent; the work stays queued and is retried.
+
 **The batch was wrong:**
 
-- `BatchFailed` — this text shared a pass with others and that pass failed. One pass is one fate: the underlying error cannot be handed to more than one requester, so every request in the batch receives this variant carrying the original message.
+- `BatchFailed` — this text shared a pass with others and that pass failed. One pass is one fate: every request in the batch receives this variant carrying the original typed error (`BatchFailure::Pass`), shared by every requester, so each answers on the wire as the unbatched error would. Batching faults with no pass result are `BatchFailure::Coordinator`.
 
 No variant carries credential material. Embedding errors travel to the client, and a provider key reaches a log only if something puts it there.
 

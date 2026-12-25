@@ -83,9 +83,17 @@ vector index.
 ### Index schema and analyzer identity
 
 The reader compares the actual Tantivy schema with the configured schema and
-strictly decodes the `meta.json` commit payload as an object containing only
-`lexical_language` (`crates/brain-index/src/tantivy_shard/mod.rs:344`). A mismatch or malformed
-payload triggers a rebuild from authoritative data (§5).
+strictly decodes the `meta.json` commit payload (unknown fields refused). The
+payload carries `lexical_language`, the process-wide `[retrieval]
+lexical_language`, and `analyzer_fingerprint`, a 32-byte BLAKE3 digest of the
+tokens the analyzer emits for a fixed multilingual probe text — so an analyzer
+change under the same tokenizer name and language changes the fingerprint. A
+schema mismatch, a missing or malformed payload, a different `lexical_language`
+or a different `analyzer_fingerprint` reports `NeedsRebuild` and the scope is
+rebuilt from authoritative data (§5). A committed source-coverage stamp is
+honoured only when both identities match the running process.
+
+The same `analyzer_fingerprint` stamps the redb lexical postings (§9).
 
 ## 3. Commit cadence, and what it means for visibility
 
@@ -170,6 +178,12 @@ is a fresh index, created in place and reported ready.
 
 Algorithm:
 
+0. Take a writer permit from the shard's lexical writer pool. When none is
+   free the rebuild asks holders of idle writers to give one back and blocks
+   for at most the pool's release bound — one commit interval. Past it every
+   writer is busy, and the rebuild returns `WriterUnavailable` (with how long
+   it waited) and leaves the live index untouched. The permit is held for as
+   long as the rebuild's writer lives.
 1. Compute target directory: `<live>.rebuild/` (e.g.
    `memory_text.tantivy.rebuild/`). Truncate if it exists from
    a previous aborted rebuild.
@@ -230,7 +244,7 @@ point — the `<live>.rebuild/` directory is truncated on entry.
 On shard spawn:
 
 1. Open each Tantivy index.
-2. Check its schema, committed payload and stemming language.
+2. Check its schema and its committed payload: `lexical_language` and `analyzer_fingerprint` must match the running process.
 3. Report `NeedsRebuild` for an index that fails admission, and rebuild that
    scope from authoritative data. The two scopes are admitted independently.
 
@@ -267,3 +281,29 @@ is the cheaper path.
 Occurrence search records use the memory-subject statement projection. Their
 object text contains bounded occurrence evidence and its question keys. The
 source turn owns their lexical and statement-vector lifecycle.
+
+## 9. Analyzer stamp on the redb lexical postings
+
+A space's lexical postings in redb (`lexical_postings` and its sibling tables)
+hold digests of analyzer-derived terms, so they are bound to the analyzer that
+filed them. The singleton `lexical_analyzer` table stores that analyzer's
+`analyzer_fingerprint` — the same 32-byte value the tantivy commit payload
+carries. An empty corpus is stamped on its first filing; a filing under a
+different analyzer removes the stamp, so a corpus of mixed filings is never
+marked current.
+
+Opening a space — at boot reconciliation, after a records repair, and when a
+held namespace is lifted — compares the stamp with the running analyzer's
+fingerprint before any read is admitted:
+
+- **Match:** nothing is done.
+- **Missing or different:** the corpus is cleared and every live memory, and
+  every soft-forgotten memory whose lexical archive is retained, is refiled
+  from its stored text under the current analyzer; soft-forgotten memories go
+  back to the archive. The new stamp is written in the same durable write
+  transaction as the refiled corpus, so a crash leaves either the old corpus
+  and stamp or the complete new one. Hard-forgotten memories are not refiled.
+
+A refile that replaced a stamp or filed documents logs one INFO
+`space lexical postings refiled` line with the document count and the previous
+and current fingerprints; a refile of an empty, unstamped space logs at DEBUG.

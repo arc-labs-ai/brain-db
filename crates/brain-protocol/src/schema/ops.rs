@@ -122,8 +122,8 @@ pub struct SchemaValidateRequest {
 
 /// `SCHEMA_REPLACE` (`0x0127`). Destructive counterpart to
 /// `SCHEMA_UPLOAD`'s associative merge: drops every schema-declared
-/// row in the namespace (predicates, relation_types, extractors) and
-/// re-runs the apply path against the supplied DSL. Existing
+/// row the named [`SchemaScope`] made (predicates, relation_types,
+/// extractors) and re-runs the apply path against the supplied DSL. Existing
 /// statements / relations / entities whose predicate or relation_type
 /// disappears stay as orphans — readable as plain memories, no longer
 /// enriched from the typed-graph tables.
@@ -132,20 +132,14 @@ pub struct SchemaValidateRequest {
 /// `false` value with `InvalidRequest`. The explicit flag is a
 /// confirmation step for an irreversible operation.
 ///
-/// There is deliberately no [`SchemaScope`] here, unlike
-/// [`SchemaUploadRequest`]. The drop half of a replace is keyed by
-/// namespace alone — predicates, relation types and extractors have no
-/// space in their key — so a "space-scoped" replace would delete the
-/// whole namespace's declared vocabulary (every sibling space included)
-/// and then re-declare only inside one space. An op whose destructive
-/// reach is wider than the scope it names has no safe meaning, so it
-/// isn't offered: REPLACE always acts on the namespace base.
+/// The request has a required `scope` and no namespace field: it acts
+/// in the caller's effective namespace, and `scope` names the base or
+/// the caller's space overlay.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaReplaceRequest {
-    /// Schema DSL source text. Must declare the same namespace as
-    /// the wire `namespace` field, or the handler rejects with
-    /// `InvalidRequest`.
+    /// Schema DSL source text. Must declare the caller's effective
+    /// namespace, or the handler refuses with `Unauthorized`.
     pub schema_document: String,
     /// Confirmation flag — MUST be `true`. Reserved name to keep the
     /// client ergonomics symmetric with the destructive intent.

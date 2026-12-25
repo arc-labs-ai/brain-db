@@ -108,7 +108,7 @@ optional `title`) and passes the id it gets back.
 
 #### allow_duplicates
 
-Default `false`. Opt **out** of content dedup — see §4a.
+Default `false`. When `true` the write skips the content-dedup lookup and always allocates a new memory; its fingerprint is still stored — see §4a.
 
 #### act_as
 
@@ -140,7 +140,7 @@ consolidation worker writes that kind.
 
 #### Content deduplication (text ENCODE)
 
-Text `ENCODE` deduplicates by default. Before allocating a slot, Brain consults the scoped session fingerprint index. The fingerprint covers the text and the normalized speaker when supplied. On a hit the existing `MemoryId` is returned and no new slot or WAL record is created.
+Text `ENCODE` deduplicates by default. Before allocating a slot, Brain consults the fingerprint index of the write's `(space, subject)`. The fingerprint covers the text and the normalized creator when the source context names one. On a hit the existing `MemoryId` is returned and no new slot or WAL record is created.
 
 This is distinct from `request_id` idempotency (§4), which dedupes exact *replays* by request identity; content dedup dedupes by *content identity*. Genuine near-duplicates that are **not** byte-identical (paraphrases, the same fact re-stated) are not collapsed here.
 
@@ -148,6 +148,10 @@ Two fields, opposite polarity, because the two paths have opposite defaults.
 Text `ENCODE` carries `allow_duplicates: bool` (default `false`, so dedup is
 **on**): set it when the same text is a genuinely distinct observation that must
 coexist, such as identical utterances with different source times.
+`allow_duplicates` only skips the lookup: every native `ENCODE`, including an
+`allow_duplicates` write and an `ENCODE` inside a transaction, stores its
+fingerprint, so a later `ENCODE` of the same text finds the newest memory for
+that text and creator.
 `ENCODE_VECTOR_DIRECT` carries `deduplicate: bool` (default `false`, so dedup is
 **off**), because a caller supplying raw vectors owns the "is this a duplicate"
 decision.
@@ -183,7 +187,7 @@ zero statements — no schema declares a matching
 predicate (a deployment story) versus a schema is declared and this text had
 nothing matching (a per-memory story).
 
-`was_deduplicated` is `true` when Brain found a matching content fingerprint — always-on for text `ENCODE`, opt-in (`deduplicate = true`) for `ENCODE_VECTOR_DIRECT` (see §4a and [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication"). Idempotency-replay does not set this flag — replay is transparent to the caller and returns whatever the original response carried.
+`was_deduplicated` is `true` when Brain found a matching content fingerprint — for text `ENCODE` unless it sets `allow_duplicates`, and for `ENCODE_VECTOR_DIRECT` only when it sets `deduplicate = true` (see §4a and [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §6 "Text deduplication"). Idempotency-replay does not set this flag — replay is transparent to the caller and returns whatever the original response carried.
 
 ### 3a. Embedding after the acknowledgement
 
@@ -253,7 +257,7 @@ This is Brain's commitment: at-most-once execution per RequestId, with replay-sa
 
 ### 4a. Fingerprint deduplication
 
-A distinct mechanism from §4 idempotency. Idempotency dedupes by *request identity* (same `RequestId`); fingerprint dedup dedupes by *content identity* (same `BLAKE3(text)` under the same `space_id` + `session_id`).
+A distinct mechanism from §4 idempotency. Idempotency dedupes by *request identity* (same `RequestId`); fingerprint dedup dedupes by *content identity* (the same text, and the same normalized creator when one is named, under the same `(space, subject)`).
 
 On for every text `ENCODE` unless the request sets `allow_duplicates = true`. On a hit:
 
@@ -261,11 +265,11 @@ On for every text `ENCODE` unless the request sets `allow_duplicates = true`. On
 - No new slot is allocated, no WAL record is written, and no embedding or vector write is queued.
 - `EncodeResponse.was_deduplicated = true`.
 
-On a miss (or with `allow_duplicates = true`): the normal allocation path runs, the new memory's fingerprint is inserted into the per-`(shard, space_id, session_id)` index, and `was_deduplicated = false`.
+On a miss, or with `allow_duplicates = true` (which skips the lookup): the normal allocation path runs, the new memory's fingerprint is inserted into the `(space, subject)` index, replacing any entry for the same text and creator, and `was_deduplicated = false`. Every native `ENCODE` stores its fingerprint, transaction writes included, so the index names the newest memory for a text and creator.
 
 Only **Active** memories can dedup. Tombstoned and reclaimed memories are evicted from the fingerprint index in the same write transaction as the FORGET / reclamation, so a dedup lookup never returns a memory that RECALL would not find.
 
-Full design: [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication".
+Full design: [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §6 "Text deduplication".
 
 ### 5. The "what gets stored" question
 

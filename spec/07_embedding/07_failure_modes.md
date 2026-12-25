@@ -47,7 +47,7 @@ There is **no retry** inside the dispatcher ([`02_inference_pipeline.md`](02_inf
 | body is not the documented shape, or a row is neither base64 nor a decimal array | `ProviderDecode` |
 | row count disagrees with input count | `ProviderRowCountMismatch` |
 
-**Response.** The embed fails and the bad vector is never stored. Through the batch window the variant a requester actually receives is `BatchFailed`, carrying this message ([`02_inference_pipeline.md`](02_inference_pipeline.md) §20). The operation fails; the text itself is not logged.
+**Response.** The embed fails and the bad vector is never stored. Through the batch window a requester receives `BatchFailed` carrying this typed cause ([`02_inference_pipeline.md`](02_inference_pipeline.md) §20), and answers on the wire as the cause does (§7): `InternalError` with no retry hint. The operation fails; the text itself is not logged.
 
 The magnitude band is the one check whose purpose is easy to misread. It is not an audit of the provider's arithmetic — an endpoint serving rows at another scale is serving the same vector space, and is fine. It catches a row that decoded into the wrong *numbers*: a four-byte float read in the wrong byte order lands in the denormal range or around 1e38, never near one, and without the band such rows normalize to unit length like any other and are stored as plausible nonsense.
 
@@ -58,6 +58,8 @@ The magnitude band is the one check whose purpose is easy to misread. It is not 
 **Failure mode.** The round trip runs far past what the deployment usually measures — a throttled or loaded endpoint, a degraded network path, or a very long input.
 
 **Response.** It runs to the 30 s timeout and then fails with `ProviderTimeout` ([`02_inference_pipeline.md`](02_inference_pipeline.md) §12). There is **no operator knob** for that budget: an embed is what a client waits on before being told its write failed, so the figure is a client-facing one and a deployment that raised it would be choosing to make every failing write wait longer.
+
+An operation that fails on `ProviderTimeout`, directly or as the typed cause of a failed shared pass, answers on the wire with `Overloaded` and `retry_after_ms` = 1000 (§7).
 
 Until the timeout, the shard is not blocked. A hosted pass is a request parked on a socket, so the shard's reactor keeps turning and its other requests, reads and worker ticks proceed ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
 
@@ -73,7 +75,7 @@ The delay is **not** confined to one operation. On the `ENCODE` path a request c
 
 **Detection.** `EmbedError::ProviderRateLimit { retry_after_ms }`, carrying what the provider asked for or zero when it asked for nothing.
 
-**Response.** The embed fails. **Nothing in the engine backs off, paces itself to a published limit, or sheds load to stay under one** ([`04_batching_gpu.md`](04_batching_gpu.md) §8). The `retry_after_ms` is carried to the caller and acted on by nobody: the only bound the engine applies is `max_concurrent_passes`, sized against the machine rather than negotiated with the provider.
+**Response.** The embed fails. **Nothing in the engine backs off, paces itself to a published limit, or sheds load to stay under one** ([`04_batching_gpu.md`](04_batching_gpu.md) §8). The operation answers on the wire with `Overloaded` and `retry_after_ms` set to the provider's wait, or 1000 when the provider asked for none (§7). The engine itself acts on that wait nowhere: the only bound the engine applies is `max_concurrent_passes`, sized against the machine rather than negotiated with the provider.
 
 **Client action.** Back off and retry, honouring `retry_after_ms`.
 
@@ -95,7 +97,7 @@ No variant of `EmbedError` carries credential material, here or anywhere. Embedd
 
 **Failure mode.** A memory's text exceeds the endpoint's own input limit — 8192 tokens on the shipped model.
 
-**Detection.** The endpoint's 400, arriving as `ProviderError { status, message }` carrying the endpoint's own body.
+**Detection.** The endpoint's 400, arriving as `ProviderError { status, message }`. The message is the provider's decoded message field, bounded and redacted (§7), never the raw body. A 4xx other than 408, 425 and 429 is permanent and answers `InternalError` with no retry hint.
 
 **Response.** The write fails. **Nothing truncates** ([`02_inference_pipeline.md`](02_inference_pipeline.md) §3): how a text divides into tokens is the endpoint's business, a cap applied on this side would be a guess at another tokenizer's arithmetic, and a text trimmed to fit that guess would be embedded as a different text with nothing on the wire to say so.
 
@@ -109,7 +111,19 @@ Through the batch window the refusal takes the batch with it (§7). One over-lon
 
 **Detection.** The request's own error.
 
-**Response.** **One batch is one fate.** Every requester receives `EmbedError::BatchFailed` carrying the original error's message; the specific variant is lost for every request after the first, because the error cannot be cloned, and the message reaches the client either way. A row-count disagreement fails the whole batch deliberately — pairing rows to requesters by position when the counts disagree is the silent corruption this path must never produce ([`04_batching_gpu.md`](04_batching_gpu.md) §3.3).
+**Response.** **One batch is one fate.** Every requester receives `EmbedError::BatchFailed` carrying the pass's typed cause, shared by every requester (`BatchFailure::Pass`), so each answers on the wire exactly as the unbatched error would. A batching fault with no pass result — a requester stopped waiting, the collector went away, zero passes permitted — is `BatchFailure::Coordinator`. A row-count disagreement fails the whole batch deliberately — pairing rows to requesters by position when the counts disagree is the silent corruption this path must never produce ([`04_batching_gpu.md`](04_batching_gpu.md) §3.3).
+
+**One mapping decides the wire answer** for every embedding failure, batched or not. A failed shared pass is unwrapped to its cause first, then:
+
+| Cause | Wire code | `retry_after_ms` |
+|---|---|---|
+| `ProviderRateLimit` (429) | `Overloaded` | the provider's wait, or 1000 when it asked for none |
+| `ProviderError` with a transient status: 408, 425, 429 or a 5xx other than 501 and 505 | `Overloaded` | 1000 |
+| `ProviderTimeout`, `ProviderTransport`, `EmbedderUnavailable` | `Overloaded` | 1000 |
+| `VectorSpaceMismatch` | `VectorSpaceMismatch` | none |
+| anything else: auth, a permanent 4xx (the 402 spend cap included), 501, 505, decode, row count, numeric, a coordinator fault | `InternalError` | none |
+
+**The relayed provider message is bounded and redacted.** A provider error relays only the decoded string message: `error.message`, else `message`, else a string `error`. A JSON body with none of these relays the fixed text "provider returned a JSON error without a message", and a body that is not JSON but holds a backslash within the relay cap relays "provider returned a malformed JSON error", so an escaped tenant input is never relayed. Other plain text is relayed as text. The message is cut to the wire's free-form text cap, and every occurrence of the API key and of each input text is replaced with `[redacted]`; when the cap cut the message, a trailing fragment of either is dropped. The raw response body never reaches the caller.
 
 **What this costs** is that a batch couples writes that have nothing to do with each other. It is the price of one round trip for *n* texts, and the 32-row cap is what bounds it.
 

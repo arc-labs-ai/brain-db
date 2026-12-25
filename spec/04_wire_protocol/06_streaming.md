@@ -227,9 +227,9 @@ The protocol uses TCP-level flow control for backpressure. There's no applicatio
 
 For operation responses, this means:
 
-- If the client reads slowly, the server's writes block.
-- The server's emit-results loop yields to the runtime when the write blocks.
-- Other streams on the connection are unaffected (each is in its own runtime task).
+- One writer task per connection writes every stream's frames, in queue order, from a bounded outgoing queue (256 frames).
+- If the client reads slowly, the writer's socket writes wait; once the queue is full, the operation tasks producing frames wait to enqueue. Each operation still runs in its own task, but its frames reach the socket behind the frames already queued, whatever their stream.
+- The native write deadline (`ConnectionLimits::write_timeout`, 30 s) bounds the wait: each socket write or flush that accepts no byte within 30 s ends the connection. Any accepted byte restarts the window, so a slow reader that keeps draining is never cut off, the same rule as nginx's `send_timeout`. On expiry the writer ends and wakes the reader, the connection records one close reason (`timeout`), and the connection's open transactions are swept (aborted) as on any disconnect.
 
 For `SUBSCRIBE`, `max_inflight` is a positive request bound on the journal
 read page size. The server also clamps each page to its internal page limit.
@@ -261,7 +261,7 @@ A stream is closed when EOS has been observed. After closure, the stream_id may 
 
 - **Per-operation budget** — for operations that carry one (`PLAN`, `REASON`, the query-introspection ops), the request's own budget governs, and exhausting it is an answer rather than a timeout on the stream.
 - **Mid-frame read timeout (30 s)** — once the first byte of a frame has arrived, the rest of that frame must follow within 30 s or the whole **connection** closes. It bounds a stalled sender, not a slow operation.
-- **Write stall timeout (30 s, the mid-frame read timeout)** — a server write that makes no progress for that window, because the peer stopped reading, closes the whole **connection**. A stalled receiver is held to the window a stalled sender gets.
+- **Write deadline (`write_timeout`, 30 s, the same window as the mid-frame read timeout)** — a socket write or flush that accepts no byte for that window, because the peer stopped reading, closes the whole **connection**, counted once as a `timeout` close, and sweeps its open transactions (§6). Any accepted byte restarts it. A stalled receiver is held to the window a stalled sender gets.
 - **Connection idle timeout (300 s)** — with no frames in either direction, the server sends `SERVER_PING` and closes the **connection** if no `CLIENT_PONG` arrives within 30 s.
 
 A stream that makes no progress is therefore held open until its operation finishes, the client cancels it, or the connection closes. A client that wants a deadline imposes its own and cancels the stream when it expires.

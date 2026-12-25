@@ -287,6 +287,13 @@ The low byte's high bit selects direction within this namespace, mirroring the s
 | 0x0125 | `SCHEMA_DROP` | target_kind (0 = predicate, 1 = relation_type) + target_name + `force` | namespace, schema_version, target_kind, target_name, dropped, live_rows, validation_errors |
 | 0x0127 | `SCHEMA_REPLACE` | schema document + `force_drop_existing: true` | namespace, schema_version, dropped_count, validation_errors |
 
+A schema write whose activation rebuilds the space's schema checks the stored rows before its WAL record is sealed. Two refusals from that check answer `Conflict` (category `Conflict`, wire code `IdempotencyConflict` 0x0060, the refusal named in the message) and change nothing:
+
+- `AdoptionViolated` — `SCHEMA_UPLOAD` declares a predicate that existing undeclared statements already use, and one of those statements does not conform to the declaration. The message names the predicate and the statement.
+- `VocabularyInUse` — the write would retire a declared predicate or relation type that live statement or relation rows still reference.
+
+A `SCHEMA_UPLOAD` that changes an existing declaration is refused as a schema conflict (`InvalidArgument`), not merged.
+
 `SCHEMA_REPLACE` (request `0x0127`, response `0x01A7`) is the destructive counterpart to the additive-merge `SCHEMA_UPLOAD`. It tombstones every schema-declared predicate, relation_type, and extractor row in the target namespace and re-runs the apply path against a clean slate inside a single redb wtxn. Entity types are **not** dropped (they have no drop path; see [`../03_schema/05_versioning.md`](../03_schema/05_versioning.md) §1c). Admin-only; the handler rejects the call unless `force_drop_existing` is exactly `true`. See [`../03_schema/05_versioning.md`](../03_schema/05_versioning.md) §9.
 
 `SCHEMA_DROP` (request `0x0125`, response `0x01A5`) is the *targeted* narrowing: it removes one declared predicate or relation_type from a namespace and re-versions the narrowed document, versus `SCHEMA_REPLACE`, which wipes the whole namespace. Entity types have no drop path and are never removed. An in-use safety gate rejects the drop (`Conflict`) when live (non-tombstoned) rows are still keyed on the target unless `force` is set. Re-dropping an already-absent target is a lenient no-op success (`dropped = false`, version unchanged), matching FORGET's idempotency. Admin-only. Like `SCHEMA_UPLOAD` / `SCHEMA_REPLACE`, it flows through the unified `submit(Write)` path so the mutation is WAL-durable and replayed on recovery (see [`../08_storage/02_wal.md`](../08_storage/02_wal.md) §21). See [`../03_schema/05_versioning.md`](../03_schema/05_versioning.md) §9a.

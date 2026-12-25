@@ -128,12 +128,14 @@ The wrapper is written last, so its presence is the marker for "snapshot complet
 At startup, the shard takes the most recent snapshot directory and, if its triple loads and verifies:
 
 1. Verify the wrapper magic, exact payload length, shard UUID, header CRC, footer checksum, and both sibling hashes. Check that the header parameters are in range and that its vector dimension matches the build’s `VECTOR_DIM`.
-2. Check that the graph file’s M and dimension match the header. Deserialize the graph, ID map, and tombstone bitmap, then publish the index with the parameters stored in the header.
-3. Tail-replay: scan the arena and push every memory the loaded graph doesn't hold into the pending buffer. Those are the writes that landed after `taken_at_lsn`.
-4. Reconcile deletes: for every id the snapshot holds, re-tombstone the ones redb now marks inactive. The arena tail carries only active memories, so a FORGET that landed after `taken_at_lsn` is invisible to step 3 and would otherwise leave a ghost node — a live top-k slot diverging from redb indefinitely.
-5. The HNSW active set now matches redb's.
+2. Parse the wrapper body, refusing it when it is truncated or carries trailing bytes. Check that the header's `graph_node_count` equals the ID map's entry count.
+3. Rebuild the ID map and tombstone bitmap, refusing an ID map whose entry count differs from `next_internal_id`, that holds an internal id at or above `next_internal_id`, or that repeats a memory id or an internal id, and a tombstone bitmap with a bit set at or above `next_internal_id` or whose set count differs from its population.
+4. Check that the graph file's M and dimension match the header, and that the graph's point count (`nb_point`) equals `next_internal_id`. Deserialize the graph. At server boot the index then takes the configured parameters: a graph whose M or ef_construction differs from the configuration is refused and the shard rebuilds; otherwise the configured `ef_search`, `ef_search_max` and `ef_factor` replace the header's.
+5. Tail-replay: scan the arena and push every memory the loaded graph doesn't hold into the pending buffer. Those are the writes that landed after `taken_at_lsn`.
+6. Reconcile deletes: for every id the snapshot holds, re-tombstone the ones redb now marks inactive. The arena tail carries only active memories, so a FORGET that landed after `taken_at_lsn` is invisible to step 5 and would otherwise leave a ghost node — a live top-k slot diverging from redb indefinitely.
+7. The HNSW active set now matches redb's.
 
-Any failure along the way — no snapshot, wrong magic, malformed payload length, wrong shard_uuid, failed CRC or hash, out-of-range header parameters, a dimension mismatch with the build, a graph M or dimension mismatch with the header, hnsw_rs deserialization error — logs and falls through to the full rebuild. The rebuild is correct on its own; the snapshot only makes it faster.
+Any failure along the way — no snapshot, wrong magic, malformed payload length, wrong shard_uuid, failed CRC or hash, out-of-range header parameters, a dimension mismatch with the build, a truncated or over-long wrapper body, a node count that disagrees between the header, the ID map and the graph, an invalid ID map or tombstone bitmap, a graph M or dimension mismatch with the header, construction parameters that differ from the configuration, hnsw_rs deserialization error — logs and falls through to the full rebuild. The rebuild is correct on its own; the snapshot only makes it faster.
 
 For a snapshot covering 1M memories plus 1000 post-snapshot WAL records:
 - Snapshot deserialize: ~1-2 seconds.

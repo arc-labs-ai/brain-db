@@ -256,7 +256,7 @@ The error message MAY include detail about why auth failed (token expired, no ma
 
 ### 6.3 Timeout
 
-If the client doesn't send AUTH within a reasonable time after WELCOME (default: 30 seconds), the server times out and closes the connection.
+The server runs one handshake deadline per connection, `auth_timeout` (default 30 seconds), started when it accepts the TCP connection. It covers the TLS handshake (when TLS is enabled), HELLO/WELCOME and AUTH together; there is no separate per-phase timer. The deadline ends when the connection is established (AUTH_OK). If it expires during the TLS handshake the server drops the connection without a frame; if it expires after that, before AUTH_OK, the server sends a closing ERROR `Unauthenticated` ("handshake timeout (no AUTH within auth_timeout)") and closes the connection.
 
 If the server doesn't send WELCOME or AUTH_OK within a reasonable time (default: 30 seconds for each), the client times out and closes.
 

@@ -30,12 +30,14 @@ Write-bearing request executors (ENCODE, FORGET, LINK) call the writer handle di
 ## 3. Admission and backpressure
 
 ```rust
-// Shard receive loop, per dispatch:
-let _ = permit_rx.recv_async().await;   // admit, or wait for a permit
-glommio::spawn_local(async move {
+// Shard receive loop, per dispatch (admit_and_spawn):
+permit_rx.recv_async().await?;          // admit, or wait for a permit
+let permit = DispatchPermit(permit_tx); // Drop returns the permit
+let work = Box::pin(async move {
+    let _permit = permit;               // owned by the request
     future_factory().await;             // the whole dispatch
-    let _ = permit_tx.send_async(()).await;
-}).detach();
+});
+glommio::spawn_local_into(RequestBoundary::run(work), current_queue).detach();
 ```
 
 A shard admits a bounded number of in-flight dispatches,
@@ -46,6 +48,8 @@ ENCODE, rounded up) per request, never below `requests_per_shard`. Memory that
 could not be sensed lands on that floor. The WAL folds whatever these requests
 enqueue during one sync into the next, so concurrency is bounded by memory, not
 by a batch size.
+
+The request owns its `DispatchPermit`, and dropping it returns the permit with a non-blocking `try_send`, so the permit comes back when the dispatch completes, panics (the request boundary contains the panic) or is dropped, and returning it never blocks the executor. A full permit channel on return means a permit was returned twice and is logged at ERROR.
 
 A permit is held until the dispatch has completely finished, so a saturated
 shard parks its receive loop and stops reading the request channel, which is

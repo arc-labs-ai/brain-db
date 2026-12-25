@@ -86,27 +86,33 @@ On the lexical side, session **is** an indexed field: `memory_text.tantivy/`'s s
 
 ## 5. Escalation and bailout
 
-When fewer than `k` candidates survive, the loop widens rather than giving up:
+When fewer than `k` candidates survive, or the `k`th hit's score ties with the score of the last neighbour in the window, the loop widens rather than giving up:
 
 ```
+ceiling = min(live_nodes, ef_search_max)
+window  = min(max(ef_eff, 2 * k), ceiling)
+limit   = min(ceiling + tombstoned + hidden, total_nodes)
 loop {
-    fetch_k = min(k * fetch_multiplier, total_nodes)
-    ef_eff  = min(max(ef, fetch_k), ef_search_max)
-    results = graph.search(query, fetch_k, ef_eff)
-                   .filter(not tombstoned)
-                   .filter(caller's closure)
-                   .take(k)
-    if results.len() >= k { break }
-    if fetch_k >= total_nodes && ef_eff >= ef_search_max {
-        // log bailout; return a short list
-        break
+    if window >= total_nodes {
+        candidates = every stored point, exact cosine,
+                     descending score, ties by ascending id
+    } else {
+        candidates = graph.search(query, window, window)
     }
-    if fetch_k < total_nodes   { fetch_multiplier *= 2 }
-    if ef_eff  < ef_search_max { ef = min(ef * 2, ef_search_max) }
+    results = candidates
+                .filter(not tombstoned, not hidden)
+                .filter(caller's closure)   // each candidate asked once, at most `ceiling` asked
+                .sort(descending score, ties by ascending id)
+    if results.len() >= k && results[k-1].score != boundary_score { break }
+    if window == limit || closure_calls == ceiling { break }   // short list
+    window = if window < ceiling { ceiling } else { min(window * 2, limit) }
 }
+return results.take(k)
 ```
 
-`ef_search_max` is **500 and fixed in the binary** — deliberately not a config key, because letting a deployment raise it would let a large `k` turn one read into an unbounded scan. When both the fetch and the beam saturate, the search logs a bailout at DEBUG and returns whatever it found, even if fewer than K.
+`boundary_score` is the score of the last neighbour of a full graph window and is absent for a covering pass, so a window covering the index scores every point exactly and stops as soon as it holds `k` hits.
+
+`ef_search_max` is **500 and fixed in the binary** — deliberately not a config key, because letting a deployment raise it would let a large `k` turn one read into an unbounded scan. When the window reaches its limit or the closure has been asked about `ceiling` candidates, the search returns whatever it found, even if fewer than K, and logs its admission checks and traversals at DEBUG.
 
 ## 6. The space_id filter
 

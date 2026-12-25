@@ -82,6 +82,7 @@ A merge is the resolver's (or operator's) declaration that two entities refer to
 - The **survivor** is the canonical entity. Queries by id or name return it.
 - The **merged** entity becomes a redirect — `merged.merged_into = Some(survivor.id)`. A resolved `entity_get` through the merged id follows the redirect (§"Multi-hop merge").
 - All statements / relations that referenced the merged entity get re-routed to the survivor.
+- Every single-valued relation slot holds at most one current relation. A merge that leaves a slot with two settles it in the same transaction (§"Settling doubled relation slots").
 
 ### Inputs
 
@@ -195,13 +196,16 @@ Single redb write transaction. All steps below are atomic — either every table
            confidence,
            reason,                      // capped at 4 KiB
            actor_kind, actor_space_bytes,
-           aliases_added, trigrams_added,
-           attribute_conflicts: Vec<AttributeConflictRecord>,
-           statements_rerouted, relations_rerouted, mention_count_added,
-           rerouted_statements, rerouted_relations,
-           survivor_attributes_before,  // verbatim pre-merge blob
+           statements_rerouted, relations_rerouted,
+           rerouted_statements,         // row reroutes and moved chain keys
+           rerouted_relations,          // per-row endpoint diff
+           settled_relations,           // relations moved off a doubled slot
+           rerouted_contests,           // contest re-key diff
+           resettled_cells,             // statement cells the merge re-resolved
+           moved_classes,
            finalized: 0,                // 0 = reversible within grace
            unmerged_at_unix_nanos: 0,   // 0 = still merged
+           unmerged_by_actor_kind, unmerged_by_space_bytes,
        }
 5. Merge aliases: survivor.aliases |= merged.aliases (deduplicated on normalize_name).
    Add merged.canonical_name to survivor.aliases (deduplicated).
@@ -219,6 +223,8 @@ Single redb write transaction. All steps below are atomic — either every table
        UPDATE: to = survivor.id, and rewrite the edge-table key.
        (Both endpoints are in the edge key, so a re-route moves the row
         rather than patching it in place.)
+   Then settle doubled single-valued slots (see "Settling doubled relation
+   slots") and record each settlement in audit.settled_relations.
 10. Update survivor row in `entities`.
 11. Mark merged: merged.merged_into = Some(survivor.id); merged.updated_at = now.
     Write back to `entities`.
@@ -241,6 +247,19 @@ The merged entity is no longer a discoverable target. Its row stays for unmerge 
 The survivor's embedding is **not** automatically recomputed. The embedding worker re-checks `embedding_version` and re-embeds asynchronously if needed.
 
 The merged entity's HNSW entry is tombstoned during step 12 (knowledge HNSW tombstone is implemented via the standard HNSW deletion path; rebuild reclaims).
+
+#### Settling doubled relation slots
+
+A slot is (anchor endpoint, relation type, polarity, modality, open label), the same slot the write path's cardinality check probes; a OneToOne relation occupies two slots. A merge can leave a single-valued slot holding a current relation of each entity. The merge settles every slot that holds a current single-valued relation it rerouted, ranking the slot's current members:
+
+1. a relation in force at the merge instant (no `valid_from`, or `valid_from <= now`) outranks a dated plan;
+2. then the later start (`valid_from`, else `extracted_at`);
+3. then the later `extracted_at`;
+4. then the greater relation id bytes.
+
+Members are taken in rank order, and a member is kept when no kept member shares one of its slots. Every other member is taken off the slot and stays on record: it stops being current, its `superseded_by` names the highest-ranked kept member sharing its slot, and an open `valid_to` closes at that holder's start, never before its own start. When the two name the same target the merge folds them and leaves `valid_to` as it was. Neither confidence nor which entity survives decides the order. The ranking reads only the rows and the merge instant, so a replayed merge settles the same way.
+
+Each settlement is recorded in the audit's `settled_relations` with the row's prior `superseded_by` and `valid_to`. After the merge, a later write to the slot supersedes the holder as on any other write, instead of being refused for cardinality.
 
 ### Attribute conflict resolution
 
@@ -351,11 +370,14 @@ The unmerge is keyed by the **merged** entity's id because that's the one the op
 | Check | Failure mode | Wire error |
 |---|---|---|
 | `merged_entity` exists | unknown id | `ENTITY_NOT_FOUND` |
-| `merged_entity.merged_into.is_some()` | never merged | `ENTITY_NOT_FOUND` (interpretable as "nothing to unmerge") |
-| corresponding merge audit row exists | audit gone (shouldn't happen) | `ENTITY_MERGE_CONFLICT` |
-| `now <= audit.grace_period_expires_at` | grace expired | `ENTITY_MERGE_CONFLICT` |
-| `audit.unmerged_at.is_none()` | already unmerged | `ENTITY_MERGE_CONFLICT` |
-| `survivor` still exists and is itself active | survivor merged further | `ENTITY_MERGE_CONFLICT` (see "Multi-hop unmerge" below for multi-hop handling) |
+| `merged_entity` is not tombstoned | merged entity tombstoned | `ENTITY_MERGE_CONFLICT` |
+| `merged_entity.merged_into.is_some()` | never merged | `ENTITY_MERGE_CONFLICT` |
+| the current holder — the end of the survivor's redirect chain — is not tombstoned | holder tombstoned | `ENTITY_MERGE_CONFLICT` |
+| the active merge audit row for `merged_entity` exists | audit gone | `ENTITY_MERGE_CONFLICT` |
+| the audit is neither finalized nor unmerged | already unmerged or finalized | `ENTITY_MERGE_CONFLICT` |
+| `now <= audit.grace_period_until_unix_nanos` | grace expired | `ENTITY_MERGE_CONFLICT` |
+
+The tombstone checks run before any audit replay, so a refused unmerge changes nothing. A survivor that was itself merged further is not a refusal: see "Multi-hop unmerge".
 
 ### Mechanics
 
@@ -378,11 +400,20 @@ Single redb write transaction.
        - survivor.aliases -= aliases_added (preserving any aliases survivor had pre-merge)
        - survivor.attributes: revert attributes per attribute_deltas
        - survivor.mention_count -= merged.mention_count
-6. Re-route statements back:
-       For each (statement_id, original_subject) in audit.statements_rerouted:
-           IF statement.subject == survivor.id THEN statement.subject = original_subject
-       Same for object.
-7. Re-route relations back: symmetric to step 6.
+6. Re-route statements back, against the current holder (the end of the
+   survivor's redirect chain, which is the survivor itself unless it was
+   merged further):
+       For each (statement_id, original_subject) in audit.rerouted_statements:
+           IF statement.subject == holder.id THEN statement.subject = original_subject
+       Same for object. Every chain key the merge moved, including a kept
+       entry whose row was reclaimed, returns to its pre-merge key.
+   Then split each affected supersession chain into subject-local chains:
+   a link whose two rows now name different subjects is cut, and a claim of
+   the restored entity that was superseded only by a claim of the holder is
+   current again.
+7. Re-route relations back against the current holder, symmetric to step 6.
+   Then restore each settlement in audit.settled_relations, in reverse order
+   (see "Settled relations on unmerge").
 8. Re-add merged to its secondary indexes:
        - entity_by_canonical_name.insert((entity_type, normalize(canonical_name)) -> merged.id)
        - entity_aliases.insert each alias
@@ -402,7 +433,7 @@ Single redb write transaction.
 
 The audit row carries the **complete diff** between pre-merge and post-merge state — every alias added, every attribute changed, every statement / relation re-routed. Without it, an unmerge would have to infer the diff from current state, which is impossible when concurrent edits have touched the entities since the merge.
 
-The audit row's `statements_rerouted` / `relations_rerouted` lists store id + original-pointer pairs. The merge transaction builds this list and the unmerge path reads it.
+The audit row's `rerouted_statements` / `rerouted_relations` lists store id + original-pointer pairs, `rerouted_statements` also every moved chain key with its pre-merge key, and `settled_relations` every relation the merge took off a doubled slot with its prior `superseded_by` and `valid_to`. The merge transaction builds these lists and the unmerge path reads them.
 
 #### Audit growth
 
@@ -420,14 +451,19 @@ This means after unmerge:
 - The survivor has its original + survivor's own + anything authored since the merge.
 - Statements / relations authored during the merge window referencing the merged id implicitly are not affected (no such references exist — the merged id was redirected during the window).
 
+#### Settled relations on unmerge
+
+A relation the merge took off a doubled slot is restored only when it is exactly as the merge left it — not current, not tombstoned, still superseded by the same holder with the same `valid_to` — and its slot is free once the rerouted relations have moved back. It then becomes current again with its prior `superseded_by` and `valid_to`. Otherwise it stays superseded. So a merge then unmerge gives each entity its own current relation back, and a later write that took the survivor's slot during the merge window keeps it: the slot holds exactly that write, and the settled relation stays superseded.
+
 ### Multi-hop unmerge
 
 If `merged → survivor → other`:
 
-- Unmerging `merged` is safe **only if** `survivor` is still active (not itself merged into `other`).
-- If `survivor` has been merged into `other` since, the unmerge of `merged` is rejected with `ENTITY_MERGE_CONFLICT`.
+- The links can be unmerged in either order. Unmerging `merged` while `survivor` is still merged into `other` resolves the current holder by following the redirect chain from `survivor` (to `other`) and reverses the audit's diff against that holder: the rows the audit moved, which now sit under `other`, return to `merged`.
+- The holder must not be tombstoned; a tombstoned holder is refused with `ENTITY_MERGE_CONFLICT`.
+- When the unmerge restores a symmetric relation endpoint, each merge on the chain from `survivor` up to the holder drops that endpoint from its own audit, so a later unmerge of an outer link does not move it again.
 
-Operators in this case must unmerge `other → survivor` first (if still in grace), then `survivor → merged`. Brain enforces that order.
+Unmerging the outer link first leaves `merged` still redirected to `survivor`, with its rows under `survivor`; unmerging `merged` afterwards restores the never-merged graph. Either order ends in the same state.
 
 ### Re-merging after unmerge
 
@@ -438,7 +474,7 @@ The same `(survivor, merged)` pair can be re-merged after an unmerge. Each merge
 - Every pre-condition is enforced.
 - The round trip is exact: merge then unmerge restores the pre-merge state.
 - Statements and relations authored during the merge window stay with the survivor rather than following the restored entity.
-- A multi-hop unmerge is refused while an upstream merge is still in force, and the refusal names the order the operator must follow.
+- A multi-hop unmerge reverses against the current holder of the chain, and every unmerge order of a merge chain restores the never-merged graph.
 - The grace boundary is exact, as for merge.
 - A re-merge after an unmerge is permitted, and writes a fresh audit row.
 - A crash mid-transaction leaves either the whole unmerge applied or none of it.

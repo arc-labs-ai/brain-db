@@ -17,7 +17,7 @@ You can't trust failure-handling code without testing it. What Brain has is a se
 | Undefined behaviour in the unsafe byte logic | **covered** — miri over `brain-storage --lib`, its own CI job |
 | Shutdown with work in flight | **covered** — `crates/brain-server/tests/recall_chaos.rs` |
 | Write-path atomicity under concurrency | **covered** — `schema_apply_chaos.rs`, `random_kill.rs` |
-| Network failures (loss, latency, disconnection) | **not covered** |
+| Network failures (loss, latency, disconnection) | **not covered** at the network layer; an unread peer and a vanished client are covered in `deep_server_edges.rs` (§7) |
 | Resource exhaustion (OOM, CPU starvation, disk-full) | **not covered** |
 | Time anomalies (clock skew, backward jumps) | **not covered** |
 | Concurrency model checking | **not covered** |
@@ -69,9 +69,15 @@ The properties the uncovered half would check remain the right ones: a failed I/
 
 ## 7. Network fault injection
 
-**Not covered.** No `tc` setup, no packet loss or latency injection, no forced disconnection test.
+**Not covered at the network layer.** No `tc` setup and no packet loss or latency injection. Two peer faults are driven over a real socket in `crates/brain-server/tests/deep_server_edges.rs`: a peer that stops reading (`an_unread_peer_is_closed_at_the_write_deadline_and_its_transactions_are_swept`, `a_stalled_writer_wakes_a_reader_waiting_for_the_next_request`) and a client that vanishes mid-write (`a_write_whose_client_vanished_is_applied_once_or_not_at_all`).
 
-The timeouts that would be under test do exist and are worth naming, because they are what a network-fault suite would be verifying: `read_timeout` (30 s, mid-frame), `auth_timeout` (30 s after WELCOME), `idle_timeout` (300 s before the server emits a ping) and `ping_timeout` (30 s for the pong). All are `ConnectionLimits` defaults in the binary (`crates/brain-server/src/network/connection.rs:140-172`), not config keys.
+The timeouts a network-fault suite would be verifying are `ConnectionLimits` defaults in the binary, not config keys:
+
+- `read_timeout` (30 s) — the rest of a frame must follow its first byte within it.
+- `write_timeout` (30 s, the same window) — a socket write or flush that accepts no byte within it closes the connection; any accepted byte restarts it, like nginx's `send_timeout`. On expiry the writer wakes the reader, one `timeout` close is counted, and the connection's open transactions are swept.
+- `auth_timeout` (30 s from TCP accept) — covers TLS, HELLO/WELCOME and AUTH together.
+- `idle_timeout` (300 s before the server emits a ping) and `ping_timeout` (30 s for the pong).
+- `shutdown_drain` (30 s) — in-flight requests drain on shutdown, after which the writer gets one `write_timeout` to flush, so a connection's shutdown budget is drain + write = 60 s.
 
 ## 8. Resource exhaustion
 

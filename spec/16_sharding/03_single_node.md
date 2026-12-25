@@ -276,7 +276,7 @@ overridable from the environment. There is no environment-selector variable and
 no file-layering scheme.
 
 ```
-brain-server --config config/dev.toml     # default: config/dev.toml
+brain-server --config config/dev.toml     # else BRAIN_CONFIG, else config/dev.toml
 ```
 
 The repository ships two reference files — `config/dev.toml` (loopback, one
@@ -285,8 +285,7 @@ shard) and `config/docker.toml`, which is baked into the image at
 over that path.
 
 Any single field is overridden by `BRAIN__SECTION__FIELD`, double underscore
-separating nesting, each component lowercased to match the TOML key
-(`crates/brain-server/src/config/mod.rs:1613-1636`):
+separating nesting, each component lowercased to match the TOML key:
 
 ```
 BRAIN__SERVER__LISTEN_ADDR=0.0.0.0:8080
@@ -297,16 +296,22 @@ BRAIN__SHARD__ARENA_CAPACITY_BYTES=2GiB
 The override is applied to the parsed TOML tree before deserialization, and the
 leaf is re-typed against a fully-typed reference tree so that a string-valued
 field keeps a value that merely looks numeric — an admin token of `48291057`
-stays the string `"48291057"`
-(`crates/brain-server/src/config/mod.rs:1638-1676`).
+stays the string `"48291057"`.
 
-Two env vars sit outside that scheme because they are consulted before or
-independently of the config tree:
+Every `BRAIN__` value is trimmed of surrounding whitespace before it is applied,
+so `BRAIN__STORAGE__SHARD_COUNT=" 8"` sets `8`. A value that is empty or only
+whitespace counts as unset and leaves the TOML value in place. A key naming no
+scalar field is refused at startup, naming the variable, and a value that does
+not parse as its field's type is refused naming the variable it came from.
 
-| Variable | Effect |
-|---|---|
-| `BRAIN_LOG` | tracing filter, overriding `[monitoring.logging] level`. `RUST_LOG` is deliberately ignored, so there is exactly one way to set the level (`crates/brain-server/src/bootstrap/logging.rs:94-105`) |
-| `BRAIN_EMBED_MODEL_DIR` | absolute path to the embedder, the first branch of the model-path cascade and therefore wins over `[embedder] model` (`crates/brain-server/src/config/mod.rs:357-392`) |
+The three secrets read from TOML — `[admin] token`, `[llm.credentials] kek` and
+`[keystore] signing_seed` — are trimmed when the file is loaded, before env
+overrides apply; a blank one counts as unset. The admin gate and the startup
+preflight therefore compare the same trimmed token.
+
+`BRAIN_CONFIG` sits outside that scheme: it names the TOML file when
+`--config` is absent. The log level is `[monitoring.logging] level`, overridable
+like any field by `BRAIN__MONITORING__LOGGING__LEVEL`; `RUST_LOG` is ignored.
 
 Every config struct is `#[serde(deny_unknown_fields)]`, so a key that does not
 exist is a startup parse error. A stale field in a hand-written config is a

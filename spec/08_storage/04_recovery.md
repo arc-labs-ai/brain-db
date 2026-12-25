@@ -72,7 +72,7 @@ For each valid record, recovery applies its effect:
 
 | Record type | Recovery action |
 |---|---|
-| ENCODE | Grow the arena if the record's slot index is beyond capacity, write slot metadata at that index, insert the memory row, and restore the idempotency and (if opted in) dedup rows |
+| ENCODE | Grow the arena if the record's slot index is beyond capacity, write slot metadata at that index, insert the memory row, and restore the idempotency row and, when the record carries a content hash, the fingerprint row |
 | LINK | Insert edge into metadata's edge table |
 | UNLINK | Delete edge from metadata |
 | UPDATE_SALIENCE | Update memory's salience in metadata |

@@ -136,12 +136,13 @@ All four are validated non-zero at startup. Zero is a configuration error, not a
 
 #### Ladder 1 — apply and gate infra failures
 
-The apply transaction rolled back, or the idempotency gate errored before any tier ran. This ladder lives in a per-shard in-memory map of `{ attempts, last_attempt_unix_nanos, next_due_unix_nanos }`.
+The apply transaction rolled back, or the idempotency gate errored before any tier ran. For a namespace-store memory the ladder lives in a per-shard in-memory map of `{ attempts, last_attempt_unix_nanos, next_due_unix_nanos }`. For a member of a created space the attempt count is stored (see "Space-member attempts are stored" below) and only the pacing is in memory.
 
 - **Backoff** is `min(60 s, 5 s << (attempts − 1))`. The cycle interval is one second, so without a ladder a rolled-back apply re-runs at 1 Hz; the 5 s base sits well above the interval so a busy shard or a contended write transaction gets room to clear before the budget is spent on it.
 - **A deterministic failure spends the whole budget at once.** A redb failure that reproduces byte-for-byte on every retry — the store reporting the file damaged, a value over redb's 3 GiB per-value ceiling, or engine misuse such as a wrong-typed table open, a table opened twice in one write transaction, or an invalid savepoint — would only delay the same verdict while re-running the pipeline each time. Everything else, including every failure nobody has classified, is treated as transient and retryable: a misclassification then costs retries rather than grounding.
 - **The map is bounded by construction**, not by the assumption that few memories fail: at most 4 096 tracked memories, entries older than one hour expired first, then the least-recently-failed entry evicted, so a memory still actively walking its ladder is the last thing dropped.
-- **It is deliberately in-memory.** A restart clears the ladder, and that is the behaviour worth having — a process restart is exactly the kind of event that clears the conditions this ladder exists for. The worst case it allows is `max_apply_attempts_per_memory` further attempts per restart, never the unbounded 1 Hz replay an absent ladder gives.
+- **The namespace-store map does not survive a restart.** A restart clears it, so the worst case is `max_apply_attempts_per_memory` further attempts per restart, never the unbounded 1 Hz replay an absent ladder gives.
+- **Space-member attempts are stored.** Each failed apply of a created space's member is written to the `extractor_apply_attempts` table, one row per `(namespace, space, memory)`, committed with immediate durability before the retry is paced. The row is fenced by the attempt's generation, source revision and schema generation: a failure under the same fence adds one to the stored count, and a failure under a changed fence starts again at one. When the count reaches `max_apply_attempts_per_memory`, or the space commit refused the member outright, the row records the failed derivation receipt as an abandonment. After a restart the first attempt reads the row: a stored abandonment under the current fence is settled without re-running the pipeline, and a stored count is carried on, with the next attempt due at once because the backoff pacing is not stored. The row is removed when the member settles.
 - **A committed apply clears the entry**, so attempts count *consecutive* failures. A memory that fails twice, succeeds, and fails again starts from zero rather than inheriting a nearly spent budget from an unrelated earlier incident.
 
 #### Ladder 2 — transient LLM-tier failures
@@ -651,7 +652,7 @@ for entry in STATEMENTS_TABLE from cursor:
 at end of table: cursor wraps to the start
 ```
 
-**The write-path guard applies here too.** Aggregation runs only where inline evidence carries `confidence_milli > 0`. A statement written over the wire with no per-evidence metadata keeps its caller-supplied statement-level confidence; the sweep does **not** recompute it to `0.0`. The FORGET cascade applies the same guard.
+**The write-path guard applies here too.** Aggregation runs only where inline evidence carries `confidence_milli > 0`. A statement written over the wire with no per-evidence metadata keeps its caller-supplied statement-level confidence; the sweep does **not** recompute it to `0.0`. The FORGET cascade applies the same guard: when a FORGET leaves no surviving entry with `confidence_milli > 0`, the cascade freezes the pre-removal aggregate aged to the forget instant by this same `aggregate_confidence`, so the stored value does not depend on whether a sweep ran before the forget, and later sweeps skip the row.
 
 **The decay inside the aggregate is not a half-life.** `aggregate_confidence` is noisy-OR over the evidence set, `1 − Π(1 − cᵢ · decay(ageᵢ, kind))`, where `exp_decay(age, τ) = exp(−age / τ)`. τ is a **characteristic time**: the factor is `1/e ≈ 0.368` at `age = τ`, not `0.5`. The config fields are nonetheless named `fact_half_life_seconds` (default 365 d) and `pref_half_life_seconds` (default 60 d) — read the keys as written and the parameter as a characteristic time.
 
@@ -863,11 +864,19 @@ pub enum BackfillRange {
 
 #### Per-item failure accounting
 
-Resilience is per item, not per run: **one bad item never aborts the whole backfill.** There is no aggregate failure-rate abort, no `BackfillAborted` event and no `HighFailureRate` reason — a plan runs to the end of its items or until it is cancelled.
+Resilience is per item: **one bad item never aborts the whole backfill.** There is no aggregate failure-rate abort, no `BackfillAborted` event and no `HighFailureRate` reason. A plan runs to the end of its items, until it is cancelled, or until its steps keep faulting (see "Run-level fault limit").
 
 An item is retried on later cycles up to `MAX_ATTEMPTS_PER_ITEM` (3). Once its checkpoint reads `Failed` with the cap reached, it is permanently failed: counted as `failed` in the run's progress — deliberately not as `skipped_already_completed`, so a resume cannot mask a bad item as a skip — and never retried again, while the rest of the run continues.
 
 The operator-facing signal is therefore the run's own `failed` count, not an abort. The extractor worker's apply ladder shares this cap by default, so a memory that cannot be applied gives up at the same point on both paths (see §"Bounded extraction retries").
+
+#### Run-level fault limit
+
+A step fault is a step that returns an error rather than an answer: the space owner refusing a visit, or placement discovery failing. The run counts consecutive step faults, and any answered step — a visit, a finished space, a deferral, or a discovered placement — resets the count to zero. After more than `MAX_ATTEMPTS_PER_ITEM` consecutive faults the run ends: it adds one to its `failed` count, publishes its final progress with `running = false`, and the next queued request starts on the next cycle. A run whose owner refuses forever therefore ends, and never holds the queue.
+
+#### Maintenance deferral
+
+The space owner answers a step with one of three outcomes: a visit, the space is finished (no memory remains in range, the space is gone, or its placement is missing or retiring), or the space is deferred. A step is **deferred** when the owner refuses it with `Overloaded`, or with `SpaceWriteBackpressure` whose cause is `Busy` or `ResidencyFull` (a busy or draining lane, or residency still held by an earlier draining generation). A deferred step ends the current batch, keeps the space active with the same cursor, and counts no fault, so the space is retried from where it stopped on the next cycle. History expiry uses the same rule: a space it cannot admit is skipped and retried on the next sweep. Every other refusal is a step fault.
 
 #### Backfill concurrency
 

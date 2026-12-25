@@ -62,7 +62,7 @@ Neither bound is configurable: the row cap is compiled in, and the in-flight bou
 
 A request either produces one row per text or the batch fails as a whole:
 
-- **The request fails.** Every requester receives `EmbedError::BatchFailed` carrying the original error's message. The specific variant is lost for every request after the first, because the error cannot be cloned; the message reaches the client either way.
+- **The request fails.** Every requester receives `EmbedError::BatchFailed` carrying the pass's typed cause, shared by every requester (`BatchFailure::Pass`), so each answers on the wire exactly as the unbatched error would ([`07_failure_modes.md`](07_failure_modes.md) §7).
 - **The row count disagrees with the text count.** No row can be matched to a requester with any confidence, so the whole batch fails rather than pairing them up by position. That pairing is precisely the silent corruption this path must never produce ([`02_inference_pipeline.md`](02_inference_pipeline.md) §5).
 - **A requester went away.** Its row is dropped and the rest of the batch is unaffected.
 - **A collector is dropped mid-request.** A `Drop` guard returns its in-flight slot, so a dropped collector cannot wedge every later write on a count nobody will lower. Texts still queued behind it are picked up by the next request to arrive. Production request tasks are detached and run to completion, so this is a safety net rather than a path.
