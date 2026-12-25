@@ -88,10 +88,6 @@ fn gen_record(slot: u64) -> WalRecord {
         edges: vec![],
         request_hash: [0; 32],
         response_payload: vec![],
-        deduplicate: false,
-        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
-        // record only for a write that asked to deduplicate, because replay
-        // can no longer compute one from a sealed text.
         content_hash: None,
         created_at_unix_nanos: 1_700_000_000_000_000_000,
         subject: None,

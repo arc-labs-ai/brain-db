@@ -119,7 +119,6 @@ fn encode(slot: u64) -> WalRecord {
         edges: vec![],
         request_hash: [0; 32],
         response_payload: vec![],
-        deduplicate: false,
         content_hash: None,
         created_at_unix_nanos: TS,
         subject: None,

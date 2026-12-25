@@ -135,17 +135,10 @@ pub struct EncodePayload {
     /// Recovery replays this verbatim on idempotency hit so the client
     /// sees a byte-identical reply across restarts.
     pub response_payload: Vec<u8>,
-    /// True if the originating ENCODE opted into content-hash
-    /// deduplication. Recovery uses this to know whether to insert a
-    /// FINGERPRINTS row (and stamp the memory's back-reference). False
-    /// for ordinary ENCODE writes — the dedup index stays untouched.
-    pub deduplicate: bool,
-    /// BLAKE3 of the canonical text, which the dedup index keys its own MAC
-    /// over. `Some` only for a write that opted into deduplication.
-    ///
-    /// Pinned because replay can no longer compute it: the text in this
-    /// record is sealed. A record that opted in and carries none rebuilds
-    /// its memory row with no dedup entry.
+    /// Fingerprint preimage: BLAKE3 of the text alone, or a domain-separated
+    /// BLAKE3 digest over the speaker length, speaker, and text when a speaker
+    /// is named. `Some` inserts an index entry and stamps the memory's back-reference.
+    /// `None` leaves the memory without a fingerprint entry.
     pub content_hash: Option<[u8; 32]>,
     /// Server write time: when the memory came into being. Carried in the
     /// WAL because the row and its timeline-index key are both stamped from
@@ -1336,7 +1329,6 @@ fn encode_encode(p: &EncodePayload, out: &mut Vec<u8>) {
     }
     out.extend_from_slice(&p.request_hash);
     put_blob(out, &p.response_payload);
-    out.push(u8::from(p.deduplicate));
     put_u64_le(out, p.created_at_unix_nanos);
     put_option_array16(out, p.subject);
     out.push(p.tier);
@@ -1351,7 +1343,7 @@ fn space_encode_len(body: &EncodePayload) -> Result<usize, SpaceEncodePayloadErr
     // Fixed fields include every length prefix and option tag.
     const ROW: usize = 16 + 16 + 16 + 4 + 8 + 1 + 4 + 16;
     const SEALED: usize = 4 + 4 + 4 + 2 + 2 + 4 + 4;
-    const REQUEST_AND_METADATA: usize = 32 + 4 + 1 + 8 + 1 + 1 + 1;
+    const REQUEST_AND_METADATA: usize = 32 + 4 + 8 + 1 + 1 + 1;
     const EDGE_FIXED_BYTES: usize = 2 * NodeRef::BYTES + 4 + 1;
     let edge_bytes: usize = body
         .edges
@@ -1423,8 +1415,8 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
     // Edge size is variable now (40..56); the conservative lower bound
     // is 40 bytes. We only reject when there is no possible way the
     // remaining bytes can fit `edge_count` edges plus the fixed-size
-    // tail (32 request_hash + 4 blob_len + 1 dedup = 37 bytes).
-    if (edge_count as usize).saturating_mul(40).saturating_add(37) > r.remaining() {
+    // request hash and response length prefix (32 + 4 bytes).
+    if (edge_count as usize).saturating_mul(40).saturating_add(36) > r.remaining() {
         return Err(WalPayloadError::BadEdgeCount(edge_count));
     }
     let mut edges = Vec::with_capacity(edge_count as usize);
@@ -1449,7 +1441,6 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         arr
     };
     let response_payload = read_blob(r)?;
-    let deduplicate = r.u8()? != 0;
     let created_at_unix_nanos = r.u64_le()?;
     // The subject and the tier are read, never defaulted. A record that
     // does not carry them is short here and fails — which is the point: a
@@ -1483,7 +1474,6 @@ fn decode_encode(r: &mut Reader<'_>) -> Result<EncodePayload, WalPayloadError> {
         edges,
         request_hash,
         response_payload,
-        deduplicate,
         created_at_unix_nanos,
         subject,
         tier,
@@ -1992,7 +1982,6 @@ mod tests {
                 }],
                 request_hash: [0x11; 32],
                 response_payload: b"response-bytes".to_vec(),
-                deduplicate: true,
                 created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
@@ -2280,7 +2269,6 @@ mod tests {
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2313,7 +2301,6 @@ mod tests {
             edges: vec![],
             request_hash: hash,
             response_payload: vec![],
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2348,7 +2335,6 @@ mod tests {
             edges: vec![],
             request_hash: [0; 32],
             response_payload: body.clone(),
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2380,7 +2366,6 @@ mod tests {
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2584,7 +2569,6 @@ mod tests {
             edges,
             request_hash: [0; 32],
             response_payload: vec![],
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2616,7 +2600,6 @@ mod tests {
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,
@@ -2738,7 +2721,6 @@ mod tests {
                 edges,
                 request_hash: [0; 32],
                 response_payload: vec![],
-                deduplicate: false,
                 created_at_unix_nanos: 0,
                 subject: None,
                 tier: brain_core::TrustTier::Observed as u8,
@@ -2995,7 +2977,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [0u8; 32],
             response_payload: Vec::new(),
-            deduplicate: false,
             created_at_unix_nanos: 0,
             subject: None,
             tier: 1,
@@ -3154,7 +3135,6 @@ mod tests {
         use super::super::record::{DecodeOutcome, Lsn, WalRecord};
 
         let (identity, mut body) = space_encode_fixture();
-        body.deduplicate = true;
         body.content_hash = Some([0xAB; 32]);
         body.sealed_source_context = vec![0xAA; 64];
         body.subject = Some([0xCD; 16]);
@@ -3178,6 +3158,7 @@ mod tests {
         let mut record = payload.wal_record();
         record.lsn = Lsn(1);
         let framed = record.encode();
+        assert_eq!(framed.len(), 4_677);
         let DecodeOutcome::Record { record, consumed } = WalRecord::decode_one(&framed).unwrap()
         else {
             panic!("expected a complete ENCODE frame");
@@ -3444,7 +3425,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [1u8; 32],
             response_payload: Vec::new(),
-            deduplicate: true,
             created_at_unix_nanos: 1_700_000_000_123_456_789,
             subject: Some([5u8; 16]),
             tier: 2,
