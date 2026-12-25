@@ -239,14 +239,14 @@ mod tests {
     #[test]
     fn a_fact_time_states_its_rule_at_its_time_of_day() {
         use crate::nodes::Zone;
-        use crate::time::{RecurrenceRule, TimePrecision};
-        let time = |value: Option<&str>, rule: &str| {
+        use crate::time::{RecurrenceRule, TimePrecision, ZoneOffset};
+        let time = |value: Option<&str>, zone: Zone, rule: &str| {
             AssertionTime::new(
                 None,
                 None,
                 value.map(Into::into),
                 TimePrecision::Minute,
-                Zone::Floating,
+                zone,
                 false,
                 None,
             )
@@ -254,26 +254,53 @@ mod tests {
             .with_rule(RecurrenceRule::parse(rule).unwrap())
             .unwrap()
         };
-        for (value, rule, stated) in [
-            (None, "FREQ=MONTHLY;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=1MO"),
+        let utc = || Zone::Offset(ZoneOffset::UTC);
+        for (value, zone, rule, stated) in [
+            (
+                None,
+                Zone::Floating,
+                "FREQ=MONTHLY;BYDAY=1MO",
+                "FREQ=MONTHLY;BYDAY=1MO",
+            ),
             (
                 Some("T09:30"),
+                Zone::Floating,
                 "FREQ=WEEKLY;BYDAY=MO",
                 "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30",
             ),
-            (Some("T02:00Z"), "FREQ=DAILY", "FREQ=DAILY"),
+            (Some("T02:00Z"), utc(), "FREQ=DAILY", "FREQ=DAILY"),
             (
                 Some("2026-12-01/.."),
+                Zone::Floating,
                 "FREQ=DAILY;INTERVAL=3",
                 "FREQ=DAILY;INTERVAL=3",
             ),
         ] {
             assert_eq!(
-                StatedTime::of(&time(value, rule)).unwrap().as_str(),
+                StatedTime::of(&time(value, zone, rule)).unwrap().as_str(),
                 stated,
                 "{value:?} {rule}"
             );
         }
+    }
+
+    #[test]
+    fn a_zoned_time_of_day_needs_zone_evidence_that_agrees() {
+        use crate::nodes::{AssertionTimeError, Zone};
+        use crate::time::{TimePrecision, ZoneOffset};
+        let time = |zone: Zone| {
+            AssertionTime::new(
+                None,
+                None,
+                Some("T02:00Z".into()),
+                TimePrecision::Minute,
+                zone,
+                false,
+                None,
+            )
+        };
+        assert_eq!(time(Zone::Floating).err(), Some(AssertionTimeError::Zone));
+        assert!(time(Zone::Offset(ZoneOffset::UTC)).is_ok());
     }
 
     #[test]

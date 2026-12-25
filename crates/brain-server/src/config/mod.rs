@@ -2169,10 +2169,11 @@ pub enum ConfigError {
         message: String,
     },
 
-    #[error("config validation error at {path}: {}", validation_detail(.override_key.as_deref(), .source))]
+    #[error("config validation error at {path}: {detail}")]
     Validate {
         path: PathBuf,
-        override_key: Option<String>,
+        /// Why the value was refused; an override's value never appears in it.
+        detail: String,
         #[source]
         source: Box<toml::de::Error>,
     },
@@ -2198,12 +2199,45 @@ pub enum ConfigError {
     Invariant(String),
 }
 
-fn validation_detail(key: Option<&str>, source: &toml::de::Error) -> String {
-    match key {
-        // Report the override key without exposing its value.
-        Some(key) => format!("invalid value for override {key}"),
+/// Why a value was refused. A refused override is named by its key, with the field's reason
+/// and every occurrence of the override's value redacted.
+fn validation_detail(override_value: Option<(&str, &str)>, source: &toml::de::Error) -> String {
+    match override_value {
+        Some((key, value)) => format!(
+            "invalid value for override {key}: {}",
+            redact_value(&source.to_string(), value)
+        ),
         None => source.to_string(),
     }
+}
+
+/// `message` with each occurrence of `value`, as written or as Rust escapes it when quoting
+/// it, replaced by `<redacted>`. An occurrence that continues a longer word or number on an
+/// alphanumeric edge of `value` is other text (`3` inside `u32`), not the value.
+fn redact_value(message: &str, value: &str) -> String {
+    let escaped = value.escape_debug().to_string();
+    let mut redacted = message.to_owned();
+    for form in [value, escaped.as_str()] {
+        if form.is_empty() {
+            continue;
+        }
+        let joins = |edge: Option<char>, neighbour: Option<char>| {
+            edge.is_some_and(char::is_alphanumeric) && neighbour.is_some_and(char::is_alphanumeric)
+        };
+        let mut out = String::with_capacity(redacted.len());
+        let mut rest = redacted.as_str();
+        while let Some(at) = rest.find(form) {
+            out.push_str(&rest[..at]);
+            let next = rest[at + form.len()..].chars().next();
+            let standalone = !joins(form.chars().next(), out.chars().next_back())
+                && !joins(form.chars().next_back(), next);
+            out.push_str(if standalone { "<redacted>" } else { form });
+            rest = &rest[at + form.len()..];
+        }
+        out.push_str(rest);
+        redacted = out;
+    }
+    redacted
 }
 
 // ----------------------------------------------------------------------------
@@ -2510,9 +2544,12 @@ impl Config {
         }
         let cfg: Config = value.try_into().map_err(|source| ConfigError::Validate {
             path: path.to_owned(),
-            override_key: overrides
-                .key_for_validation_error(&source)
-                .map(str::to_owned),
+            detail: validation_detail(
+                overrides
+                    .key_for_validation_error(&source)
+                    .map(|key| (key, env.get(key).map_or("", |value| value.trim()))),
+                &source,
+            ),
             source: Box::new(source),
         })?;
         cfg.validate_post()?;
@@ -2867,6 +2904,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redacted_value_is_removed_where_it_stands_alone_and_kept_inside_other_text() {
+        assert_eq!(
+            redact_value("invalid value: integer `3`, expected u32", "3"),
+            "invalid value: integer `<redacted>`, expected u32"
+        );
+        assert_eq!(
+            redact_value(r#"invalid type: string "a\"b", expected u32"#, "a\"b"),
+            r#"invalid type: string "<redacted>", expected u32"#
+        );
+        assert_eq!(redact_value("x 33 3", "3"), "x 33 <redacted>");
+        assert_eq!(redact_value("-key- in `k`", "-key-"), "<redacted> in `k`");
+    }
 
     #[test]
     fn preparation_ceiling_accepts_toml_and_environment_overrides() {

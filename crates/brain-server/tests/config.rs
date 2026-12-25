@@ -760,6 +760,48 @@ fn env_numeric_field_still_accepts_numeric_override() {
     assert_eq!(cfg.storage.shard_count, Some(8));
 }
 
+/// A refused override names its variable and the field's reason, and its value appears
+/// nowhere in the message, as written or as quoted with escapes.
+#[test]
+fn a_refused_override_states_its_reason_and_never_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let refusal = |key: &str, value: &str| {
+        let env = HashMap::from([(key.to_owned(), value.to_owned())]);
+        let err = Config::load_with_env(&path, &env).expect_err("the override is refused");
+        assert!(matches!(err, ConfigError::Validate { .. }), "got: {err:?}");
+        err.to_string()
+    };
+
+    let message = refusal("BRAIN__MEMORY__LIST_VISIT_BUDGET", "0");
+    assert!(
+        message.contains("BRAIN__MEMORY__LIST_VISIT_BUDGET"),
+        "{message}"
+    );
+    assert!(
+        message.contains("memory.list_visit_budget must be a positive integer"),
+        "{message}"
+    );
+
+    let message = refusal("BRAIN__MEMORY__FORGET_GRACE", "18446744074");
+    assert!(
+        message.contains("memory.forget_grace exceeds the Unix timestamp nanosecond range"),
+        "{message}"
+    );
+    assert!(!message.contains("18446744074"), "{message}");
+
+    for value in ["notanumber", "not\"a\\number", "zw\u{200b}sp"] {
+        let message = refusal("BRAIN__STORAGE__SHARD_COUNT", value);
+        assert!(message.contains("BRAIN__STORAGE__SHARD_COUNT"), "{message}");
+        assert!(message.contains("storage.shard_count"), "{message}");
+        assert!(!message.contains(value), "{message}");
+        assert!(
+            !message.contains(&value.escape_debug().to_string()),
+            "{message}"
+        );
+    }
+}
+
 #[test]
 fn env_wrong_typed_numeric_field_still_errors() {
     // Refuse a non-numeric value for a numeric field and name the variable.
