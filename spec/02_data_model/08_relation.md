@@ -443,6 +443,10 @@ If either lookup finds a current relation, that's the one to supersede. The quer
 
 Tombstoning a relation sets its sidecar's `tombstoned` flag, which makes the derived `is_current` byte 0. The slot it was "occupying" for cardinality purposes becomes free: a subsequent `RELATION_CREATE` of the same `(from, type)` finds no current relation and no longer triggers auto-supersede. The edge rows themselves stay — the cardinality gate reads liveness from the sidecar, not from the edge key.
 
+### Entity merge and cardinality
+
+An entity merge re-routes the merged entity's relations onto the survivor, which can leave a single-valued slot holding a current relation of each entity. The merge settles every such slot in its own transaction: it keeps one current member per slot and takes every other member off the slot, superseded by the kept one, so no slot is left holding two. The ranking, and how an unmerge restores a settled relation, are in [`06_entity_lifecycle.md`](06_entity_lifecycle.md#settling-doubled-relation-slots) §"Settling doubled relation slots".
+
 ### Cardinality tests
 
 Unit tests cover:

@@ -43,18 +43,20 @@ The typed-graph tables (entities, statements, relations, predicates, entity type
 
 `api_keys` and `api_keys_by_space` appear above for completeness, but they are **not in `metadata.redb`** — they have their own `api_keys.redb` at the data-directory root, because a credential's answer is the same for every shard. `ApiKeyDb::open` materializes both on a fresh file.
 
-Counting, exactly:
+**Counting the tables.** A table is one name passed to `TableDefinition::new` or `MultimapTableDefinition::new`. Count the names the definitions in `crates/brain-metadata/src/tables/` pass, leaving out each file's `#[cfg(test)]` module:
 
-| | Count |
-|---|---|
-| `TableDefinition`s in `crates/brain-metadata/src/tables/` | **77** |
-| of those, in their own files: `api_keys`, `api_keys_by_space` (`api_keys.redb`), `llm_credentials` (`llm_credentials.redb`) | 3 |
-| ⇒ in `metadata.redb` from that set | 74 |
-| **⇒ `metadata.redb` holds** | **74** |
-| plus `llm_responses` + `llm_response_ttl` in the per-shard `llm_cache.redb` | 2 |
-| **⇒ `TableDefinition`s in the crate, all files** | **80** |
+```bash
+perl -0777 -ne 's/#\[cfg\((?:all\()?test\b[^\]]*\]\s*mod\s+\w+\s*\{.*//s;
+  print "$1\n" while /(?:Multimap)?TableDefinition::new\(\s*"([^"]+)"/g' \
+  crates/brain-metadata/src/tables/*.rs | sort | uniq -c
+```
 
-The crate also declares tables for the credential stores and extraction cache.
+Each output line is one table; a count above 1 is one table with several definitions. What the count means:
+
+- **Three tables have two definitions.** `memories`, `checkpoints` and `idempotency` each have a typed definition and a raw-archive definition for readers that report a corrupt row, so the module holds three more definitions than tables.
+- **Test modules add no table.** The definitions inside `#[cfg(test)]` modules name tables declared outside them.
+- **Three tables live in their own files.** `ApiKeyDb` opens `api_keys` and `api_keys_by_space` in `api_keys.redb`, and `LlmCredentialDb` opens `provider_credentials` in `llm_credentials.redb`.
+- **`tables/` is not every table in the crate.** Feature modules declare their own tables beside the code that owns them: the per-space `__space_*` tables, the duplicate-entity merge proposals in `entity/duplicates.rs`, the LLM response cache's `llm_responses_sealed` and `llm_response_sealed_ttl` in `llm_cache/scoped.rs`, and others. The same extraction over every `.rs` file under `crates/brain-metadata/src/` counts them too, together with the test-only definitions in test files that a `#[cfg(test)] mod name;` declaration pulls in.
 
 Artifact section reads tolerate a missing section table. Question vectors are stored in the namespace aid cache.
 

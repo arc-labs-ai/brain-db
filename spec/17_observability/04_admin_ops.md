@@ -491,13 +491,33 @@ For deep debugging, paired with `perf` from outside the process.
 ### List spaces / space stats — not routed
 
 ```bash
-$ curl -s http://127.0.0.1:9092/v1/spaces               # → 404
-$ curl -s http://127.0.0.1:9092/v1/spaces/<space-id>    # → 404
+$ curl -s -H "Authorization: Bearer $BRAIN__ADMIN__TOKEN" \
+    http://127.0.0.1:9092/v1/spaces                      # → 404
+$ curl -s -H "Authorization: Bearer $BRAIN__ADMIN__TOKEN" \
+    http://127.0.0.1:9092/v1/spaces/<space-id>           # → 404
 ```
 
-The admin plane registers no `/v1/spaces` route: `GET` and `DELETE` on both
-paths answer `404` (test `admin_space_routes_are_absent`,
-`crates/brain-server/tests/admin.rs`). Per-space numbers come from the tenant's
+The admin plane registers no `/v1/spaces` route: an authenticated `GET` or
+`DELETE` on either path answers `404` (test `admin_space_routes_are_absent`,
+`crates/brain-server/tests/admin.rs`) with the router's `no such route`
+Problem:
+
+```json
+{"type":"https://errors.arc-labs.ai/resource/not-found","title":"Not Found","status":404,"detail":"no such route","code":"resource.not_found","instance":"/v1/spaces","trace_id":"<request id>"}
+```
+
+`trace_id` repeats the response's `x-request-id` header. The operator gate runs
+before routing, so the same requests without the header answer `401` with
+`WWW-Authenticate: Bearer`, as every `/v1` path does:
+
+```json
+{"type":"https://errors.arc-labs.ai/auth/missing-key","title":"Unauthorized","status":401,"detail":"admin requests require Authorization: Bearer <admin token>","code":"auth.missing_key","instance":"/v1/spaces","trace_id":"<request id>"}
+```
+
+A header with the wrong token answers `401` with code `auth.invalid_key` and
+detail `invalid admin credentials`.
+
+Per-space numbers come from the tenant's
 own wire reads (`SPACE_LIST`, `MEMORY_LIST`) rather than from the admin plane.
 
 A space's own identity is still one-way: `space_id` is the `UUIDv5` derived
@@ -621,7 +641,7 @@ export BRAIN__ADMIN__TOKEN="..."
 curl -s -H "Authorization: Bearer $BRAIN__ADMIN__TOKEN" http://127.0.0.1:9092/v1/shards
 ```
 
-**One secret, compared whole.** `[admin] token` (or `BRAIN__ADMIN__TOKEN`) is a single string; every `/v1/*` route is gated on a constant-time comparison against it (`crates/brain-server/src/admin/router.rs:64-79`). There is no per-operator token list and no scoping: a request either presents that one secret and may do everything on the admin plane, or it is refused. Fail-closed — with no token configured the listener does not start.
+**One secret, compared whole.** `[admin] token` (or `BRAIN__ADMIN__TOKEN`) is a single string; every `/v1/*` route is gated on a constant-time comparison against it (`authenticate` in `crates/brain-server/src/admin/router.rs`). There is no per-operator token list and no scoping: a request either presents that one secret and may do everything on the admin plane, or it is refused. Fail-closed — with no token configured the listener does not start.
 
 Mint and revoke data-plane keys through the API-key routes, which need the same secret:
 

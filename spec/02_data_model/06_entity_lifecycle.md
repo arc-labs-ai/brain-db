@@ -73,7 +73,7 @@ This file specifies the **value-type / storage-level** mechanics. The wire shape
 
 ### Mechanics scope
 
-The merge / unmerge code covers all 15 mechanics steps in §"Mechanics" below: aliases / attributes / mention_count fold; survivor / merged row updates; statements / relations re-routing; secondary-index teardown for merged; audit row write; event emission. A merge is **complete and unmerge-able** the moment its transaction commits.
+The merge / unmerge code covers every step in §"Mechanics" below: statement, relation and contest re-routing; settlement of doubled relation slots; the class-tag move; the redirect on the merged row; the audit row; event emission. A merge is a redirect, not a fold: the survivor row is left untouched, and nothing is copied from one entity to the other (§"What a merge leaves in place"). A merge is **complete and unmerge-able** the moment its transaction commits.
 
 ### Purpose
 
@@ -87,32 +87,37 @@ A merge is the resolver's (or operator's) declaration that two entities refer to
 ### Inputs
 
 ```rust
-pub struct MergeInputs {
-    pub survivor: EntityId,
-    pub merged: EntityId,
-    pub confidence: f32,              // [0.0, 1.0]
-    pub actor: Actor,                 // Agent or System
-    pub reason: String,               // for audit
-    pub now_unix_nanos: u64,          // server clock at op start
-}
+pub fn merge_entity(
+    wtxn: &StatementWriteTransaction,
+    survivor: EntityId,
+    merged: EntityId,
+    confidence: f32,                  // [0.7, 1.0], finite
+    reason: String,                   // for audit
+    actor: MergeActor,                // Space or System
+    grace_seconds: u64,               // the unmerge window
+    now_unix_nanos: u64,              // server clock at op start
+) -> Result<MergeOutcome, EntityMergeOpError>;
 ```
 
-`Actor::Agent(SpaceId)` for caller-initiated merges (via the `ENTITY_MERGE` opcode). `Actor::System` for merges a worker applies — see §"Confidence-banded behavior". The stored row keeps the pair as an `actor_kind` byte plus the actor's space bytes, all-zero for `System`.
+`MergeActor::Space(space_bytes)` for caller-initiated merges (via the `ENTITY_MERGE` opcode). `MergeActor::System` for merges a worker applies — see §"Confidence-banded behavior". The stored row keeps the actor as an `actor_kind` byte plus the actor's space bytes, all-zero for `System`. An `ENTITY_MERGE` request's grace is the 7-day maximum and its reason is at most 512 bytes.
 
 ### Pre-conditions
 
-The merge is rejected (returning a structured error) if any pre-condition fails:
+The merge is rejected (returning a structured error) if any pre-condition fails. The `ENTITY_MERGE` request is checked before any transaction opens; the merge itself checks everything again inside its write transaction.
 
 | Check | Failure mode | Wire error |
 |---|---|---|
-| `survivor != merged` | self-merge | `ENTITY_MERGE_CONFLICT` |
-| both entities exist (active rows) | one missing | `ENTITY_NOT_FOUND` |
+| `survivor != merged` | self-merge | `INVALID_ARGUMENT` on the request; `ENTITY_MERGE_CONFLICT` inside the merge |
+| `confidence` is finite and in `[0.7, 1.0]` | low confidence | `INVALID_ARGUMENT` on the request; `ENTITY_MERGE_CONFLICT` inside the merge |
+| `reason` is at most 512 bytes | oversized reason | `INVALID_ARGUMENT` on the request |
+| both entities exist in the caller's `(namespace, space)` | one missing, or owned by another scope | `ENTITY_NOT_FOUND` |
 | both `entity_type` are equal | cross-type merge | `ENTITY_TYPE_MISMATCH` |
 | neither is already `merged_into = Some(_)` | double-merge | `ENTITY_MERGE_CONFLICT` |
 | neither is tombstoned | merge of tombstoned | `ENTITY_MERGE_CONFLICT` |
-| `confidence` ∈ `[0.7, 1.0]` | low-confidence | `INVALID_ARGUMENT` |
+| the survivor's merged-from set stays within 64 entities and 16 redirect levels | fan-in or depth bound | `ENTITY_MERGE_CONFLICT` |
+| the merge reroutes at most 4096 statement records | reroute bound | `ENTITY_MERGE_CONFLICT` |
 
-Cross-type merges are forbidden.
+Cross-type merges are forbidden. A merge refused on a bound writes nothing. An `ENTITY_MERGE` request never reaches the in-transaction self-merge and confidence checks, because the request check refuses those first; a merge started elsewhere does reach them — an approved review proposal is applied at the proposal's last re-check confidence (its proposal-time confidence when no re-check has run), and one below 0.7 is refused as `ENTITY_MERGE_CONFLICT`.
 
 ### Confidence-banded behavior
 
@@ -120,13 +125,13 @@ The bands distinguish **system-initiated** merges (from the resolver's LLM tier)
 
 #### Operator-initiated
 
-When `actor = Actor::Agent(_)` — the merge came from `ENTITY_MERGE` over the wire — the merge **applies immediately** at any confidence `>= 0.7`. The operator is making an explicit decision; there is no review queue (the operator IS the reviewer). Audit row written, `MERGED` event emitted.
+When `actor = MergeActor::Space(_)` — the merge came from `ENTITY_MERGE` over the wire — the merge **applies immediately** at any confidence `>= 0.7`. The operator is making an explicit decision; there is no review queue (the operator IS the reviewer). Audit row written, `EntityMerged` event published.
 
-`confidence < 0.7` is rejected as `INVALID_ARGUMENT` regardless of actor — extremely low confidence merges are caller bugs, not policy decisions.
+An `ENTITY_MERGE` request with `confidence < 0.7` is refused as `INVALID_ARGUMENT`. A merge applied by any other path is refused below 0.7 as `ENTITY_MERGE_CONFLICT` (§"Pre-conditions").
 
 #### System-initiated (resolver's LLM tier suggests merges)
 
-When `actor = Actor::System` — the merge came from an internal worker (the LLM-tier resolver):
+When `actor = MergeActor::System` — the merge came from an internal worker (the LLM-tier resolver):
 
 - `confidence >= 0.95`: **autonomous merge.** Audit row written; `MERGED` event emitted. Operators see the merge after the fact through the audit query on the admin listener.
 - Below that, in the resolver's **partial-match band** `[0.7, 0.78)`: **review required.** No merge is applied. The resolver writes the surface form as a fresh entity *and* enqueues a proposal in `merge_review_queue` linking it to the close candidate, with status `Pending`. The queue is read and decided over the wire by three `ADMIN`-gated verbs: `ADMIN_LIST_MERGE_PROPOSALS` (`0x0170`) returns the caller's Pending proposals, `ADMIN_APPROVE_MERGE` (`0x0171`) applies one — the entity merge and the proposal's terminal stamp land in a single transaction, so a proposal is never marked decided without its merge — and `ADMIN_REJECT_MERGE` (`0x0172`) stamps it `Rejected` and leaves both entities separate. All three are scoped to the caller's `(namespace, space)`: a proposal is listable and decidable only inside the scope the resolver parked it under, and approve and reject each refuse a proposal unknown to that scope and one that is already terminal. **A reader who remembers this section calling the three review handlers unreachable — no wire op, no admin route, the audit log a proposal's only caller-visible trace — should stop treating the operator-facing half as unbuilt.** Body schemas are in [`../04_wire_protocol/09_typed_graph_admin.md`](../04_wire_protocol/09_typed_graph_admin.md) §"Admin frames".
@@ -176,25 +181,51 @@ This worker is what lets a borderline pair resolve without an operator in the lo
 
 #### Operator-initiated implementation
 
-The operator-initiated path is wired. The handler sets `actor_kind = Agent` from the connection's authenticated scope and applies the merge if the pre-conditions pass.
+The operator-initiated path is wired. The handler sets the actor to `MergeActor::Space` from the connection's authenticated scope and applies the merge if the pre-conditions pass. In the same transaction it removes every duplicate-entity merge proposal (the space's `__space_merge_proposals` rows) that names the merged entity on either side.
 
-### Mechanics (autonomous path)
+### Mechanics
 
 Single redb write transaction. All steps below are atomic — either every table sees the change or none do.
 
 ```text
 1. Load survivor and merged rows.
-2. Re-check pre-conditions inside the txn (TOCTOU defense).
-3. Allocate AuditId (UUIDv7) for the merge audit.
-4. Write merge audit row to `merge_log`:
+2. Re-check pre-conditions inside the txn (TOCTOU defense), including the
+   fan-in and depth bounds of the survivor's merged-from set.
+3. Re-route statements:
+       Every statement whose subject is merged: subject = survivor; bump
+       version; each chain entry, including a retained entry whose row was
+       reclaimed, moves to a key after the chain's current last version.
+       Every statement whose object is StatementObject::Entity(merged):
+       object = StatementObject::Entity(survivor); no version bump.
+       (More than 4096 reroute records refuses the merge before any write.)
+   Then re-resolve every re-keyed cell: a single-valued cell that now holds
+   a claim of each entity keeps one current value or opens a contest, and
+   an open contest of the merged entity's cell moves onto the survivor's.
+4. Re-route relations:
+       Every relation whose from or to is merged: that endpoint = survivor,
+       and the edge-table keys are rewritten. (Both endpoints are in the
+       edge key, so a re-route moves the row rather than patching it in
+       place.)
+   Then settle doubled single-valued slots (see "Settling doubled relation
+   slots").
+5. Adjust the per-memory entity and person counts of every memory that cites
+   the merged entity, so a memory citing both sides counts one entity.
+6. Move every class tag of merged onto survivor; the survivor ends with the
+   union, merged with none.
+7. Set the redirect: merged.merged_into = Some(survivor.id) and the MERGED
+   flag. Write both rows back; the survivor row is unchanged.
+8. Record merged in the survivor's `entity_merged_from` set.
+9. Write the merge audit row to `merge_log`, keyed by an id derived from
+   (scope, survivor, merged, instant), and point `active_merge_by_entity`
+   at it:
        MergeRecord {
            merge_id_bytes,
            survivor_bytes,
            merged_bytes,
            merged_at_unix_nanos: now,
-           grace_period_until_unix_nanos: now + DEFAULT_MERGE_GRACE_NANOS,
+           grace_period_until_unix_nanos: now + grace_seconds,
            confidence,
-           reason,                      // capped at 4 KiB
+           reason,                      // at most 512 bytes on an ENTITY_MERGE request
            actor_kind, actor_space_bytes,
            statements_rerouted, relations_rerouted,
            rerouted_statements,         // row reroutes and moved chain keys
@@ -207,46 +238,19 @@ Single redb write transaction. All steps below are atomic — either every table
            unmerged_at_unix_nanos: 0,   // 0 = still merged
            unmerged_by_actor_kind, unmerged_by_space_bytes,
        }
-5. Merge aliases: survivor.aliases |= merged.aliases (deduplicated on normalize_name).
-   Add merged.canonical_name to survivor.aliases (deduplicated).
-6. Merge attributes (see "Attribute conflict resolution" for conflict policy).
-7. Merge mention_count: survivor.mention_count += merged.mention_count.
-8. Re-route statements:
-       SELECT * FROM statements WHERE subject = merged.id;
-       UPDATE: subject = survivor.id; bump version; chain_root unchanged.
-       SELECT * FROM statements WHERE object = StatementObject::Entity(merged.id);
-       UPDATE: object = StatementObject::Entity(survivor.id).
-9. Re-route relations:
-       SELECT * FROM relation_metadata WHERE from = merged.id;
-       UPDATE: from = survivor.id, and rewrite the edge-table key.
-       SELECT * FROM relation_metadata WHERE to = merged.id;
-       UPDATE: to = survivor.id, and rewrite the edge-table key.
-       (Both endpoints are in the edge key, so a re-route moves the row
-        rather than patching it in place.)
-   Then settle doubled single-valued slots (see "Settling doubled relation
-   slots") and record each settlement in audit.settled_relations.
-10. Update survivor row in `entities`.
-11. Mark merged: merged.merged_into = Some(survivor.id); merged.updated_at = now.
-    Write back to `entities`.
-12. Tear down merged's secondary indexes:
-        - Remove from entity_by_canonical_name.
-        - Remove from entity_aliases.
-        - Remove from entity_trigrams.
-    (Merged entity is no longer resolution-reachable except via id-based lookups.)
-13. Update survivor's secondary indexes for the newly-added aliases / trigrams.
-14. Commit redb txn.
-15. Post-commit: emit ENTITY_MERGED event on the SUBSCRIBE channel.
+10. Commit redb txn.
+11. After an ENTITY_MERGE edit applies: publish an EntityMerged event,
+    carrying the merge's confidence and audit id, on the space's
+    subscriptions.
 ```
 
-#### Why secondary indexes torn down for merged
+#### What a merge leaves in place
 
-The merged entity is no longer a discoverable target. Its row stays for unmerge and audit purposes, but resolver queries (`entity_by_canonical_name`, `entity_aliases`, `entity_trigrams`) MUST NOT return it. Steps 12+13 maintain this invariant.
+An entity's names and attributes live on its mentions, each sealed under the writing subject's data key, not on the entity row. So the merge folds nothing:
 
-#### Embedding handling
-
-The survivor's embedding is **not** automatically recomputed. The embedding worker re-checks `embedding_version` and re-embeds asynchronously if needed.
-
-The merged entity's HNSW entry is tombstoned during step 12 (knowledge HNSW tombstone is implemented via the standard HNSW deletion path; rebuild reclaims).
+- **The survivor row is untouched.** It gains no alias, no attribute and no counter. A resolved read of the survivor renders it from its own mentions **and** from those of every entity in its merged-from set: the canonical name stays the survivor's own, every other distinct spelling becomes an alias, the latest readable attribute write across all of those mentions supplies the attributes, and the mention count is the number of distinct memories citing any of them.
+- **The merged entity's resolver index rows stay.** Its name still resolves — to its own id, which redirects to the survivor. Removing them would make the old name unresolvable, which is a different operation from merging.
+- **No vector is touched.** The merge recomputes, removes and moves no entity embedding.
 
 #### Settling doubled relation slots
 
@@ -263,42 +267,18 @@ Each settlement is recorded in the audit's `settled_relations` with the row's pr
 
 ### Attribute conflict resolution
 
-When both entities have a value for the same attribute key, conflict policy decides:
-
-**`survivor_wins` is the only policy, and it is not configurable.** The merge keeps the survivor's value for every conflicting key and records the conflict in the audit row; the survivor's whole pre-merge attribute blob is stored verbatim so the unmerge can restore it. The schema DSL has no conflict-policy syntax — there is no per-entity-type or per-attribute override to declare, and a reader should not look for one.
-
-The policies a future version could add, and what each would mean:
-
-| Policy | Behavior |
-|---|---|
-| `survivor_wins` | **The shipped behaviour.** Keep the survivor's value; log the conflict. |
-| `merged_wins` | Replace with the merged entity's value; log the conflict. |
-| `newest_wins` | Whichever side has the more recent per-attribute `updated_at` wins — which would require tracking that, and nothing does. |
-| `concat_text` | For text attributes, join with `"; "`. |
-| `reject_merge` | Fail the pre-condition and return `ENTITY_MERGE_CONFLICT`. |
-
-`AttributeConflictRecord` rows record the conflicts in the merge audit. Every row a shipped merge writes carries `policy = survivor_wins` and `outcome = KeptSurvivor`:
-
-```rust
-pub struct AttributeConflictRecord {
-    pub attribute_key: String,
-    pub survivor_value: SerializedValue,
-    pub merged_value: SerializedValue,
-    pub policy: ConflictPolicy,
-    pub outcome: ConflictOutcome,    // KeptSurvivor / ReplacedWithMerged / Concatenated
-}
-```
+A merge has no attribute conflict to resolve. Attributes ride the mention that supplied them, so the merge copies none, keeps no conflict policy and records no conflict; the audit row carries no attribute snapshot. A resolved read of the survivor takes the latest readable attribute write across its own mentions and those of every entity merged into it (§"What a merge leaves in place"), and an unmerge, by removing the merged entity from the survivor's merged-from set, returns each entity's reads to its own mentions' attributes.
 
 ### Grace period
 
 The merge is **reversible** during a grace period of 7 days (`DEFAULT_MERGE_GRACE_NANOS`). During the window:
 
 - `ENTITY_UNMERGE` can reverse the merge (see §"Entity unmerge" below).
-- The merged entity's row is preserved with full pre-merge attribute snapshot in the audit.
+- The merged entity's row is preserved as it was, apart from the redirect, and the audit row holds every re-route the unmerge reverses.
 
 After the grace period:
 
-- Unmerge is **permanently disallowed**. The merge is canonical, and the audit row's `finalized` byte says so.
+- Unmerge is **permanently disallowed**: it is refused with `ENTITY_MERGE_CONFLICT`. Nothing stamps the audit row when the window passes; the refusal reads the grace instant. The audit row's `finalized` byte is set by an unmerge, together with `unmerged_at_unix_nanos`.
 - The merged entity's row may be reclaimed once tombstoned, by the standard tombstone-grace-then-reclaim flow.
 
 ### Multi-hop merge
@@ -333,9 +313,9 @@ The requirements an implementation of the mechanics above is bound to:
 
 - Every pre-condition holds both as checked by the caller and as re-checked inside the redb transaction. A pre-condition enforced only outside the transaction is not enforced.
 - Each confidence band behaves as its band specifies — autonomous, review, or reject — with no band leaking into another at its boundary.
-- Attribute conflict resolves per the declared policy, for every policy.
+- The survivor row is unchanged by a merge, and a resolved read of the survivor renders from the union of its own and its merged entities' mentions.
 - Re-routing covers all four shapes: a statement whose `subject` is the merged entity, one whose `object` is, one where both are, and a relation whose `from` or `to` is.
-- A multi-hop merge (A→B, then B→C) collapses the chain rather than leaving a two-step indirection.
+- A resolved read through a multi-hop merge (A→B, then B→C) reaches the end of the chain.
 - Concurrent merges on different shards do not interfere.
 - A crash mid-transaction leaves either the whole merge applied or none of it.
 - The grace boundary is exact: an unmerge succeeds up to `grace_period_until_unix_nanos` and fails after it.
@@ -348,19 +328,21 @@ Mechanics for `unmerge_entity(merged_entity, actor)` — the operation that reve
 
 Merges are wrong sometimes. The resolver can over-merge ("Priya Patel" and "Priya P." were different people); operators may discover the mistake within days. Unmerge undoes a recent merge by:
 
-- Clearing `merged.merged_into = None`.
-- Restoring `merged` to a discoverable entity (re-adding to secondary indexes).
-- Splitting back the contributed aliases / attributes.
-- Re-routing statements / relations whose audit trail attributes them to the original merged entity.
+- Clearing `merged.merged_into = None` and the MERGED flag.
+- Removing `merged` from the survivor's merged-from set, so each entity renders, and counts mentions, from its own mentions again. Nothing is split back: the merge copied no alias, attribute or count, and it removed no resolver index row.
+- Returning every claim the merge's cell re-resolution moved to the currency it had.
+- Re-routing statements / relations / contests whose audit trail attributes them to the original merged entity, and restoring the relations the merge settled off a doubled slot.
+- Returning the merged entity's class tags and the per-memory entity counts.
 
 ### Inputs
 
 ```rust
-pub struct UnmergeInputs {
-    pub merged_entity: EntityId,      // the entity that was merged (NOT the survivor)
-    pub actor: Actor,
-    pub now_unix_nanos: u64,
-}
+pub fn unmerge_entity(
+    wtxn: &StatementWriteTransaction,
+    merged: EntityId,                 // the entity that was merged (NOT the survivor)
+    actor: MergeActor,
+    now_unix_nanos: u64,
+) -> Result<EntityId, EntityMergeOpError>;   // the survivor
 ```
 
 The unmerge is keyed by the **merged** entity's id because that's the one the operator wants restored. The survivor is inferred from `merged.merged_into`.
@@ -369,7 +351,7 @@ The unmerge is keyed by the **merged** entity's id because that's the one the op
 
 | Check | Failure mode | Wire error |
 |---|---|---|
-| `merged_entity` exists | unknown id | `ENTITY_NOT_FOUND` |
+| `merged_entity` exists in the caller's `(namespace, space)` | unknown id, or owned by another scope | `ENTITY_NOT_FOUND` |
 | `merged_entity` is not tombstoned | merged entity tombstoned | `ENTITY_MERGE_CONFLICT` |
 | `merged_entity.merged_into.is_some()` | never merged | `ENTITY_MERGE_CONFLICT` |
 | the current holder — the end of the survivor's redirect chain — is not tombstoned | holder tombstoned | `ENTITY_MERGE_CONFLICT` |
@@ -384,25 +366,13 @@ The tombstone checks run before any audit replay, so a refused unmerge changes n
 Single redb write transaction.
 
 ```text
-1. Load merged entity, audit row, survivor entity.
-2. Re-check pre-conditions.
-3. Identify contributed pieces (from audit):
-       - aliases_added: aliases the merged entity contributed to survivor.
-       - attribute_deltas: attributes the merged entity contributed (or replaced).
-       - statements_rerouted: list of (statement_id, original_subject_or_object).
-       - relations_rerouted: list of (relation_id, original_from_or_to).
-4. Restore the merged entity:
-       - merged.merged_into = None
-       - merged.updated_at = now
-   Note: aliases / attributes / mention_count on merged are NOT re-incremented from the audit — they remain frozen from pre-merge.
-   Operators who want to "freshly resurrect" the merged with new attributes use ENTITY_UPDATE afterward.
-5. Strip survivor of what merged contributed:
-       - survivor.aliases -= aliases_added (preserving any aliases survivor had pre-merge)
-       - survivor.attributes: revert attributes per attribute_deltas
-       - survivor.mention_count -= merged.mention_count
-6. Re-route statements back, against the current holder (the end of the
+1. Load the merged row, resolve the current holder (the end of the
    survivor's redirect chain, which is the survivor itself unless it was
-   merged further):
+   merged further), and load the audit row `active_merge_by_entity` points at.
+2. Re-check pre-conditions.
+3. Revert each cell re-resolution in audit.resettled_cells, newest first,
+   while the claims still sit in the holder's cells.
+4. Re-route statements back, against the current holder:
        For each (statement_id, original_subject) in audit.rerouted_statements:
            IF statement.subject == holder.id THEN statement.subject = original_subject
        Same for object. Every chain key the merge moved, including a kept
@@ -411,27 +381,29 @@ Single redb write transaction.
    a link whose two rows now name different subjects is cut, and a claim of
    the restored entity that was superseded only by a claim of the holder is
    current again.
-7. Re-route relations back against the current holder, symmetric to step 6.
+5. Re-route relations back against the current holder, symmetric to step 4.
    Then restore each settlement in audit.settled_relations, in reverse order
    (see "Settled relations on unmerge").
-8. Re-add merged to its secondary indexes:
-       - entity_by_canonical_name.insert((entity_type, normalize(canonical_name)) -> merged.id)
-       - entity_aliases.insert each alias
-       - entity_trigrams.insert each trigram
-       - HNSW: re-insert merged's embedding (or queue re-embed)
-9. Update survivor's secondary indexes:
-       - Remove aliases that were merged's contribution
-       - Remove trigrams that came only from merged
-10. Mark audit as unmerged:
-        audit.unmerged_at = Some(now)
-        audit.unmerged_by = actor
-11. Write back rows + commit redb txn.
-12. Post-commit: emit ENTITY_UNMERGED event.
+6. Return each contest in audit.rerouted_contests to the cell it came from.
+7. Clear the redirect: merged.merged_into = None and the MERGED flag.
+   Write the merged row back, and remove merged from the survivor's
+   `entity_merged_from` set.
+8. Restore the per-memory entity and person counts, and return the class
+   tags: merged gets back every class it held, and the survivor loses each
+   class it held only through the merge.
+9. Mark the audit as unmerged:
+       audit.unmerged_at_unix_nanos = now
+       audit.unmerged_by_actor_kind, audit.unmerged_by_space_bytes = actor
+       audit.finalized = 1
+   and remove the `active_merge_by_entity` entry.
+10. Commit redb txn.
+11. After an ENTITY_UNMERGE edit applies: publish an EntityUnmerged event,
+    whose audit id is nil, on the space's subscriptions.
 ```
 
 #### Why the audit row drives unmerge
 
-The audit row carries the **complete diff** between pre-merge and post-merge state — every alias added, every attribute changed, every statement / relation re-routed. Without it, an unmerge would have to infer the diff from current state, which is impossible when concurrent edits have touched the entities since the merge.
+The audit row carries the **complete diff** between pre-merge and post-merge state — every statement, relation and contest re-routed, every relation settled off a doubled slot, every cell re-resolved and every class tag moved. A merge changes nothing else, so there is no alias, attribute or count diff to record. Without the audit row, an unmerge would have to infer the diff from current state, which is impossible when concurrent edits have touched the entities since the merge.
 
 The audit row's `rerouted_statements` / `rerouted_relations` lists store id + original-pointer pairs, `rerouted_statements` also every moved chain key with its pre-merge key, and `settled_relations` every relation the merge took off a doubled slot with its prior `superseded_by` and `valid_to`. The merge transaction builds these lists and the unmerge path reads them.
 
