@@ -2208,6 +2208,31 @@ fn erasing_one_contributor_loses_exactly_the_edges_that_subject_asserted() {
     );
 
     let rtxn = db.read_txn().unwrap();
+    let reverse = rtxn
+        .open_table(brain_metadata::tables::entity_mention::SUBJECTS_BY_RELATION_TABLE)
+        .unwrap();
+    for (relation, subject, survives) in [
+        (shared_id, alice(), false),
+        (shared_id, bob(), true),
+        (alices_only_id, alice(), false),
+    ] {
+        assert_eq!(
+            reverse
+                .get((
+                    scope().namespace_id,
+                    scope().space_id_bytes,
+                    relation.to_bytes(),
+                    subject.to_bytes()
+                ))
+                .unwrap()
+                .is_some(),
+            survives,
+        );
+    }
+    assert_eq!(
+        brain_metadata::relations_asserted_by(&db.write_txn().unwrap(), scope(), bob()).unwrap(),
+        vec![shared_id],
+    );
     assert!(
         brain_metadata::relation_get(&rtxn, alices_only_id)
             .unwrap()

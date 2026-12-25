@@ -66,9 +66,10 @@ use crate::tables::entity::{
     ENTITY_MERGED_FROM_TABLE,
 };
 use crate::tables::entity_mention::{
-    citations_for_mention_bounds, relations_of_subject_bounds, EntityKeys, SubjectId,
-    SubjectKeyState, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
-    RELATIONS_BY_SUBJECT_TABLE,
+    citations_for_mention_bounds, open_relation_attribution_indexes, relations_of_subject_bounds,
+    subjects_of_relation_bounds, EntityKeys, SubjectId, SubjectKeyState,
+    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
+    SUBJECTS_BY_RELATION_TABLE,
 };
 use crate::tables::relation::{
     relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
@@ -101,16 +102,13 @@ pub fn relation_attribute_to_subject(
     relation_id: RelationId,
     subject: SubjectId,
 ) -> Result<(), EntityOpError> {
-    let mut t = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
-    t.insert(
-        &(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            subject.to_bytes(),
-            relation_id.to_bytes(),
-        ),
-        &(),
-    )?;
+    let (mut subjects, mut relations) = open_relation_attribution_indexes(wtxn)?;
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let subject = subject.to_bytes();
+    let relation = relation_id.to_bytes();
+    subjects.insert((ns, space, subject, relation), ())?;
+    relations.insert((ns, space, relation, subject), ())?;
     Ok(())
 }
 
@@ -199,26 +197,10 @@ fn relation_has_any_contributor(
     scope: RowScope,
     relation_id: RelationId,
 ) -> Result<bool, EntityOpError> {
-    let t = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        [0u8; 16],
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        [0xFFu8; 16],
-        [0xFFu8; 16],
-    );
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        if k.value().3 == relation_id.to_bytes() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let t = wtxn.open_table(SUBJECTS_BY_RELATION_TABLE)?;
+    let (lo, hi) = subjects_of_relation_bounds(scope, relation_id);
+    let first = t.range(lo..=hi)?.next().transpose()?;
+    Ok(first.is_some())
 }
 
 fn forget_subject_attribution(
@@ -227,13 +209,14 @@ fn forget_subject_attribution(
     subject: SubjectId,
     relation_id: RelationId,
 ) -> Result<(), EntityOpError> {
-    let mut t = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
-    t.remove(&(
-        scope.namespace_id,
-        scope.space_id_bytes,
-        subject.to_bytes(),
-        relation_id.to_bytes(),
-    ))?;
+    let mut subjects = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+    let mut relations = wtxn.open_table(SUBJECTS_BY_RELATION_TABLE)?;
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let subject = subject.to_bytes();
+    let relation = relation_id.to_bytes();
+    subjects.remove((ns, space, subject, relation))?;
+    relations.remove((ns, space, relation, subject))?;
     Ok(())
 }
 
@@ -614,6 +597,7 @@ pub fn entity_erase_subject_step(
             ))
         }
     }
+    open_relation_attribution_indexes(wtxn)?;
     let limit = limit.get();
     let identity = mention_records_identity(wtxn, scope)?;
     let mut step = SubjectGraphStep::default();

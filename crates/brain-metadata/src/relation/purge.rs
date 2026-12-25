@@ -4,7 +4,9 @@ use redb::{ReadableTable, TableHandle, WriteTransaction};
 use crate::entity::ops::EntityOpError;
 use crate::space_stats::GraphRowTable;
 use crate::tables::edge::{self, EDGES_REVERSE_TABLE, EDGES_TABLE};
-use crate::tables::entity_mention::RELATIONS_BY_SUBJECT_TABLE;
+use crate::tables::entity_mention::{
+    open_relation_attribution_indexes, subjects_of_relation_bounds,
+};
 use crate::tables::relation::{
     RelationMetadata, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
     RELATION_METADATA_TABLE,
@@ -37,6 +39,16 @@ pub fn purge_relation(
 
     if m.namespace_id != scope.namespace_id || m.space_id_bytes != scope.space_id_bytes {
         return Ok(false);
+    }
+
+    {
+        let (mut subjects, mut relations) = open_relation_attribution_indexes(wtxn)?;
+        let (lo, hi) = subjects_of_relation_bounds(scope, relation_id);
+        for entry in relations.extract_if(lo..=hi, |_, _| true)? {
+            let (key, _) = entry?;
+            let (ns, space, relation, subject) = key.value();
+            subjects.remove((ns, space, subject, relation))?;
+        }
     }
 
     // Typed entity edges have no memory link count contribution.
@@ -86,19 +98,6 @@ pub fn purge_relation(
         ))?;
     }
     {
-        let mut subjects = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
-        let first = (scope.namespace_id, scope.space_id_bytes, [0; 16], [0; 16]);
-        let last = (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            [u8::MAX; 16],
-            [u8::MAX; 16],
-        );
-        for entry in subjects.extract_if(first..=last, |key, _| key.3 == relation_id.to_bytes())? {
-            entry?;
-        }
-    }
-    {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
         t.remove_graph_row(wtxn, &relation_id.to_bytes())?;
     }
@@ -108,6 +107,7 @@ pub fn purge_relation(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::tables::entity_mention::{RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE};
     use brain_core::{
         EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, Relation, SessionId, TrustTier,
     };
@@ -216,18 +216,13 @@ mod tests {
             )
             .unwrap();
         for subject in [[7; 16], [8; 16]] {
-            txn.open_table(RELATIONS_BY_SUBJECT_TABLE)
-                .unwrap()
-                .insert(
-                    (
-                        SCOPE.namespace_id,
-                        SCOPE.space_id_bytes,
-                        subject,
-                        id.to_bytes(),
-                    ),
-                    (),
-                )
-                .unwrap();
+            crate::relation_attribute_to_subject(
+                &txn,
+                SCOPE,
+                id,
+                crate::SubjectId::from_bytes(subject),
+            )
+            .unwrap();
         }
         {
             let mut edges = txn.open_table(EDGES_TABLE).unwrap();
@@ -248,6 +243,188 @@ mod tests {
         }
         txn.commit().unwrap();
         (dir, db, id)
+    }
+
+    #[test]
+    fn purge_refuses_a_populated_forward_only_index() {
+        for existing_empty_reverse in [false, true] {
+            let (_dir, db, id) = relation_fixture();
+            let txn = db.begin_write().unwrap();
+            assert!(txn.delete_table(SUBJECTS_BY_RELATION_TABLE).unwrap());
+            if existing_empty_reverse {
+                txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+            }
+            txn.commit().unwrap();
+
+            let txn = db.begin_write().unwrap();
+            for result in [
+                purge_relation(&txn, SCOPE, id).map(|_| ()),
+                crate::relation_attribute_to_subject(
+                    &txn,
+                    SCOPE,
+                    id,
+                    crate::SubjectId::from_bytes([3; 16]),
+                ),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(EntityOpError::Table(redb::TableError::TableDoesNotExist(name)))
+                        if name == SUBJECTS_BY_RELATION_TABLE.name()
+                ));
+            }
+            assert_relation_intact(&txn, id);
+            txn.abort().unwrap();
+
+            let read = db.begin_read().unwrap();
+            match read.open_table(SUBJECTS_BY_RELATION_TABLE) {
+                Ok(reverse) => {
+                    assert!(existing_empty_reverse);
+                    assert!(reverse.is_empty().unwrap());
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => assert!(!existing_empty_reverse),
+                Err(error) => panic!("opening reverse attribution index: {error}"),
+            }
+            let forward = read.open_table(RELATIONS_BY_SUBJECT_TABLE).unwrap();
+            for subject in [[7; 16], [8; 16]] {
+                assert!(forward
+                    .get((
+                        SCOPE.namespace_id,
+                        SCOPE.space_id_bytes,
+                        subject,
+                        id.to_bytes()
+                    ))
+                    .unwrap()
+                    .is_some());
+            }
+            assert!(read
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(id.to_bytes())
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn purge_failure_aborts_attribution_changes() {
+        let (_dir, db, id) = relation_fixture();
+        let txn = db.begin_write().unwrap();
+        let reverse = txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+        let subject = crate::SubjectId::from_bytes([3; 16]);
+        assert!(matches!(
+            crate::relation_attribute_to_subject(&txn, SCOPE, id, subject),
+            Err(EntityOpError::Table(redb::TableError::TableAlreadyOpen(..)))
+        ));
+        drop(reverse);
+        assert_relation_intact(&txn, id);
+        txn.abort().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        let edges = txn.open_table(EDGES_TABLE).unwrap();
+        assert!(matches!(
+            purge_relation(&txn, SCOPE, id),
+            Err(EntityOpError::Table(redb::TableError::TableAlreadyOpen(..)))
+        ));
+        drop(edges);
+        assert!(txn
+            .open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+        assert!(txn
+            .open_table(SUBJECTS_BY_RELATION_TABLE)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+        txn.abort().unwrap();
+
+        let txn = db.begin_write().unwrap();
+        assert_relation_intact(&txn, id);
+        assert_eq!(
+            txn.open_table(SUBJECTS_BY_RELATION_TABLE)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
+        txn.abort().unwrap();
+    }
+
+    fn assert_relation_intact(txn: &WriteTransaction, id: RelationId) {
+        assert!(txn
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(id.to_bytes())
+            .unwrap()
+            .is_some());
+        assert_eq!(txn.open_table(EDGES_TABLE).unwrap().len().unwrap(), 2);
+        assert_eq!(
+            txn.open_table(EDGES_REVERSE_TABLE).unwrap().len().unwrap(),
+            2
+        );
+        assert_eq!(
+            txn.open_table(RELATIONS_BY_SUBJECT_TABLE)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn purge_attribution_range_is_independent_of_unrelated_rows() {
+        for size in [0u128, 1000] {
+            let (_dir, db, id) = relation_fixture();
+            let txn = db.begin_write().unwrap();
+            let sibling = RowScope {
+                space_id_bytes: [2; 16],
+                ..SCOPE
+            };
+            let subject = crate::SubjectId::from_bytes([7; 16]);
+            crate::relation_attribute_to_subject(&txn, sibling, id, subject).unwrap();
+            for slot in 0..size {
+                crate::relation_attribute_to_subject(
+                    &txn,
+                    SCOPE,
+                    RelationId::from([3; 16]),
+                    crate::SubjectId::from_bytes(slot.to_be_bytes()),
+                )
+                .unwrap();
+            }
+            let (lo, hi) = subjects_of_relation_bounds(SCOPE, id);
+            {
+                let reverse = txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+                let entries = reverse
+                    .range(lo..=hi)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(entries.len(), 2);
+            }
+            assert!(purge_relation(&txn, SCOPE, id).unwrap());
+            let forward = txn.open_table(RELATIONS_BY_SUBJECT_TABLE).unwrap();
+            let reverse = txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+            assert_eq!(forward.len().unwrap(), size as u64 + 1);
+            assert_eq!(reverse.len().unwrap(), size as u64 + 1);
+            assert!(forward
+                .get((
+                    sibling.namespace_id,
+                    sibling.space_id_bytes,
+                    subject.to_bytes(),
+                    id.to_bytes()
+                ))
+                .unwrap()
+                .is_some());
+            assert!(reverse
+                .get((
+                    sibling.namespace_id,
+                    sibling.space_id_bytes,
+                    id.to_bytes(),
+                    subject.to_bytes()
+                ))
+                .unwrap()
+                .is_some());
+        }
     }
 
     #[test]
@@ -281,6 +458,11 @@ mod tests {
             .unwrap());
         assert!(read
             .open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .is_empty()
+            .unwrap());
+        assert!(read
+            .open_table(SUBJECTS_BY_RELATION_TABLE)
             .unwrap()
             .is_empty()
             .unwrap());

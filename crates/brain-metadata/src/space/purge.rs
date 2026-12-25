@@ -70,7 +70,7 @@ use crate::tables::entity_class::{CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TAB
 use crate::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
     ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
-    RELATIONS_BY_SUBJECT_TABLE,
+    RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -275,6 +275,8 @@ pub fn space_purge(
             crate::tables::edge::ScopedEdgeError::WrongSpace,
         ));
     }
+
+    crate::tables::entity_mention::open_relation_attribution_indexes(wtxn)?;
 
     // First, before anything is released.
     {
@@ -941,6 +943,7 @@ fn purge_scoped_indexes(
     namespace_id: u32,
     space_id: [u8; 16],
 ) -> Result<(), SpacePurgeError> {
+    crate::tables::entity_mention::open_relation_attribution_indexes(wtxn)?;
     let ns = namespace_id;
     let sp = space_id;
     let scope = crate::tables::scope::RowScope::from_bytes(ns, sp);
@@ -1168,6 +1171,12 @@ fn purge_scoped_indexes(
     purge_range!(
         wtxn,
         RELATIONS_BY_SUBJECT_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        SUBJECTS_BY_RELATION_TABLE,
         (ns, sp, [0u8; 16], [0u8; 16]),
         (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
     );
@@ -1592,7 +1601,7 @@ mod tests {
     use brain_storage::wal::payload::{
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, ReclaimPayload, WalPayload,
     };
-    use redb::ReadableTableMetadata;
+    use redb::{ReadableTableMetadata, TableHandle};
 
     const T0: u64 = 1_700_000_000_000_000_000;
 
@@ -1634,7 +1643,10 @@ mod tests {
         let overflow =
             EvidenceOverflow::from_entries(EvidenceOverflowId::from(dependent), &entries, T0);
         let wtxn = db.write_txn().unwrap();
+        let relation = brain_core::RelationId::from([0xfe; 16]);
+        let subject = crate::SubjectId::from_bytes(memory);
         for scope in scopes {
+            crate::relation_attribute_to_subject(&wtxn, scope, relation, subject).unwrap();
             wtxn.open_table(FORGET_UNDO_LOG_TABLE)
                 .unwrap()
                 .insert(&forget_undo_key(scope, memory, dependent), &undo)
@@ -1651,6 +1663,22 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let undo_rows = rtxn.open_table(FORGET_UNDO_LOG_TABLE).unwrap();
         let overflow_rows = rtxn.open_table(EVIDENCE_OVERFLOW_TABLE).unwrap();
+        for (definition, first, second) in [
+            (RELATIONS_BY_SUBJECT_TABLE, memory, relation.to_bytes()),
+            (SUBJECTS_BY_RELATION_TABLE, relation.to_bytes(), memory),
+        ] {
+            let table = rtxn.open_table(definition).unwrap();
+            assert_eq!(table.len().unwrap(), 2);
+            for scope in scopes {
+                assert_eq!(
+                    table
+                        .get((scope.namespace_id, scope.space_id_bytes, first, second))
+                        .unwrap()
+                        .is_some(),
+                    scope == sibling || scope == stranger,
+                );
+            }
+        }
         assert_eq!(undo_rows.len().unwrap(), 2);
         assert_eq!(overflow_rows.len().unwrap(), 2);
         for scope in [doomed, boundary] {
@@ -1681,6 +1709,62 @@ mod tests {
                 overflow
             );
         }
+    }
+
+    #[test]
+    fn scoped_satellites_are_purged_without_their_primary_rows_refuses_forward_only_store() {
+        let (_dir, db) = open_db();
+        let txn = db.write_txn().unwrap();
+        let sibling = RowScope::from_bytes(7, [9; 16]);
+        let key = (
+            sibling.namespace_id,
+            sibling.space_id_bytes,
+            [1; 16],
+            [2; 16],
+        );
+        txn.open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .insert(key, ())
+            .unwrap();
+
+        let graph_key = (sibling.namespace_id, [8; 16], [3; 16], [2; 16]);
+        txn.open_table(RELATION_BY_EVIDENCE_TABLE)
+            .unwrap()
+            .insert(graph_key, ())
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.write_txn().unwrap();
+        assert!(matches!(
+            purge_scoped_indexes(&txn, sibling.namespace_id, [8; 16]),
+            Err(SpacePurgeError::Table(redb::TableError::TableDoesNotExist(name)))
+                if name == SUBJECTS_BY_RELATION_TABLE.name()
+        ));
+        assert!(txn
+            .open_table(RELATION_BY_EVIDENCE_TABLE)
+            .unwrap()
+            .get(graph_key)
+            .unwrap()
+            .is_some());
+        txn.abort().unwrap();
+
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            read.open_table(SUBJECTS_BY_RELATION_TABLE),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        assert!(read
+            .open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .is_some());
+        assert!(read
+            .open_table(RELATION_BY_EVIDENCE_TABLE)
+            .unwrap()
+            .get(graph_key)
+            .unwrap()
+            .is_some());
     }
 
     /// Everything one seeded space owns, so a test can name the rows it

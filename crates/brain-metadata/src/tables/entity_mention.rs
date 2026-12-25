@@ -76,7 +76,10 @@ use brain_core::derivation_order::ClaimOrigin;
 use brain_core::{EntityId, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
 use brain_storage::SpaceIdentity;
-use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadableTable, ReadableTableMetadata, Table, TableDefinition, TableError, TableHandle,
+    WriteTransaction,
+};
 use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
@@ -1629,6 +1632,41 @@ pub type RelationBySubjectKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
 
 pub const RELATIONS_BY_SUBJECT_TABLE: TableDefinition<'static, RelationBySubjectKey, ()> =
     TableDefinition::new("relations_by_subject");
+
+/// `(namespace_id, space_id_bytes, relation_id, subject)` → `()`.
+pub const SUBJECTS_BY_RELATION_TABLE: TableDefinition<'static, RelationBySubjectKey, ()> =
+    TableDefinition::new("subjects_by_relation");
+
+type RelationAttributionTable<'txn> = Table<'txn, RelationBySubjectKey, ()>;
+
+/// Open the paired attribution indexes. Abort the transaction on refusal.
+pub fn open_relation_attribution_indexes(
+    txn: &WriteTransaction,
+) -> Result<(RelationAttributionTable<'_>, RelationAttributionTable<'_>), TableError> {
+    let forward = txn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+    let reverse = txn.open_table(SUBJECTS_BY_RELATION_TABLE)?;
+    if reverse.is_empty()? && !forward.is_empty()? {
+        return Err(TableError::TableDoesNotExist(
+            SUBJECTS_BY_RELATION_TABLE.name().to_owned(),
+        ));
+    }
+    Ok((forward, reverse))
+}
+
+pub fn subjects_of_relation_bounds(
+    scope: RowScope,
+    relation: brain_core::RelationId,
+) -> (RelationBySubjectKey, RelationBySubjectKey) {
+    let key = |subject| {
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            relation.to_bytes(),
+            subject,
+        )
+    };
+    (key([0; 16]), key([u8::MAX; 16]))
+}
 
 // ---------------------------------------------------------------------------
 // Status flags.
