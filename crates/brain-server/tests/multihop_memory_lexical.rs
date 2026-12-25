@@ -638,6 +638,12 @@ async fn assert_committed_id_collision_refused(
     )
     .unwrap();
     store.begin_scoped(TXN, 30, authority.clone()).unwrap();
+    let creator = brain_index::tantivy_shard::normalize_speaker_name(SPEAKER);
+    let mut fingerprint = blake3::Hasher::new_derive_key("brain encode speaker content");
+    fingerprint.update(&(creator.len() as u64).to_be_bytes());
+    fingerprint.update(creator.as_bytes());
+    fingerprint.update(REPLACEMENT.as_bytes());
+    let content_hash = *fingerprint.finalize().as_bytes();
     store
         .with_scoped_buffer(TXN, &authority, |buffer| {
             buffer.push_encode(BufferedEncode {
@@ -653,6 +659,7 @@ async fn assert_committed_id_collision_refused(
                 fingerprint: row.embedding_model_fp,
                 request_id: [4; 16],
                 request_hash: [5; 32],
+                content_hash,
                 space_id: generation.address.space(),
                 subject: row.subject().map(|subject| {
                     brain_metadata::tables::memory::MemorySubject::new(subject).unwrap()

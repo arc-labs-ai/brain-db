@@ -2177,6 +2177,7 @@ fn native_txn_encode_admission() {
             fingerprint: [0xD5; 16],
             request_id,
             request_hash,
+            content_hash: *blake3::hash(b"scoped native encode").as_bytes(),
             space_id: fixture.first.space(),
             subject,
             tier: caller.trust_tier(),
@@ -2367,6 +2368,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                 fingerprint: [0xE7; 16],
                 request_id,
                 request_hash,
+                content_hash: *blake3::hash(TEXT.as_bytes()).as_bytes(),
                 space_id: fixture.first.space(),
                 subject,
                 tier: caller.trust_tier(),
@@ -3881,6 +3883,113 @@ async fn space_delete_removes_sessions() {
         .unwrap()
         .unwrap();
     assert!(!records.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn txn_committed_encode_is_found_by_a_later_plain_encode() {
+    use super::super::ShardSpawnConfig;
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody, TxnBeginRequest, TxnCommitRequest};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+
+    let fixture = Fixture::new();
+    let caller = fixture
+        .first_party_caller(fixture.first)
+        .with_session_id([0xA0; 16]);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        paths,
+        first,
+        ..
+    } = fixture;
+    drop(stores);
+
+    let mut config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
+    let dispatch = |request, key| {
+        handle.dispatch_op(
+            request,
+            caller.clone().with_operation_key(key),
+            tracing::Span::none(),
+        )
+    };
+
+    let txn_id = [0xA1; 16];
+    dispatch(
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+        [0xA2; 16],
+    )
+    .await
+    .unwrap();
+
+    let mut source_context = source_context_at(81);
+    source_context.creator = Some(SourceIdentity::new("Mira Cole".into()).unwrap());
+    let mut request = EncodeRequest {
+        source_context: Some(source_context),
+        text: TEXT.into(),
+        session_id: 9,
+        txn_id: Some(txn_id),
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    };
+    let DispatchOutcome::Single(ResponseBody::Encode(buffered)) =
+        dispatch(RequestBody::Encode(request.clone()), [0xA3; 16])
+            .await
+            .unwrap()
+    else {
+        panic!("expected the buffered ENCODE receipt");
+    };
+
+    let committed = dispatch(
+        RequestBody::TxnCommit(TxnCommitRequest {
+            txn_id,
+            act_as: None,
+        }),
+        [0xA4; 16],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        committed,
+        DispatchOutcome::Single(ResponseBody::TxnCommit(response))
+            if response.operations_applied == 1
+    ));
+
+    request.txn_id = None;
+    let DispatchOutcome::Single(ResponseBody::Encode(duplicate)) =
+        dispatch(RequestBody::Encode(request), [0xA5; 16])
+            .await
+            .unwrap()
+    else {
+        panic!("expected the plain ENCODE receipt");
+    };
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+    let records = SpaceGenerationPaths::new(&root.path().join("0"), &paths, first).unwrap();
+    let db = redb::Database::open(records.records()).unwrap();
+    let txn = db.begin_read().unwrap();
+    let memories = txn
+        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+        .unwrap();
+    assert!(duplicate.was_deduplicated, "expected a content dedup hit");
+    assert_eq!(duplicate.memory_id, buffered.memory_id);
+    assert_eq!(memories.len().unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6660,6 +6769,7 @@ impl TxnForgetHarness {
             fingerprint: [tag; 16],
             request_id: [tag; 16],
             request_hash: [tag; 32],
+            content_hash: *blake3::hash(TEXT.as_bytes()).as_bytes(),
             space_id: self.fixture.first.space(),
             subject,
             tier: self.caller.trust_tier(),

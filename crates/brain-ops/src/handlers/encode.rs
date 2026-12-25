@@ -412,6 +412,7 @@ impl PreparedNativeEncode {
             fingerprint: self.embedding_model_fp,
             request_id: self.request_id,
             request_hash: self.request_digest,
+            content_hash: self.fingerprint_preimage,
             space_id,
             subject: self.subject,
             tier: self.tier,

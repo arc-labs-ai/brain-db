@@ -700,7 +700,7 @@ fn space_transaction_member(
                     ingested_at: encode.ingested_at(),
                     arena_slot: encode.memory_id.slot(),
                     embedding_model_fp: encode.fingerprint,
-                    content_hash: None,
+                    content_hash: Some(encode.content_hash),
                     deduplicate: false,
                 },
             )

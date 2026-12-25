@@ -1093,6 +1093,7 @@ fn txn_forget_counts_buffered_inline_edges() {
                 txn,
                 &authority,
                 BufferedEncode {
+                    content_hash: buffered.content_hash,
                     edges: vec![BufferedEdgeSpec {
                         target: target.into(),
                         kind: brain_core::EdgeKind::Caused,

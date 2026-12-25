@@ -284,6 +284,11 @@ pub struct BufferedEncode {
     pub fingerprint: [u8; 16],
     pub request_id: [u8; 16],
     pub request_hash: [u8; 32],
+    /// The creator-keyed fingerprint preimage computed by `PreparedNativeEncode`
+    /// and also stored by its `into_write` path.
+    /// Commit stores it with `deduplicate: false` to preserve the memory ID
+    /// already issued in the transaction receipt without a commit-time lookup.
+    pub content_hash: [u8; 32],
     pub space_id: brain_core::SpaceId,
     /// The subject this buffered memory is filed under (§3c), resolved from
     /// the credential at buffer time. Carried explicitly rather than decoded
@@ -1572,6 +1577,7 @@ mod tests {
             fingerprint: [0xA3; 16],
             request_id,
             request_hash,
+            content_hash: *blake3::hash(b"test").as_bytes(),
             space_id: authority.space(),
             subject,
             tier: authority.tier(),
