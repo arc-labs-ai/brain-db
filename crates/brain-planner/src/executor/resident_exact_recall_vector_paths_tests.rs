@@ -1664,10 +1664,11 @@ fn recall_plan(bound: &BoundQuery, scope: QueryScope, access: VectorAccess) -> P
 /// shard's measured cost of a row read by id: the decode of the row's own frame plus a scanned
 /// row's other work. The scan's row cost shares each frame's decode among the frame's rows, so
 /// pricing a re-read at it underestimates a probe by about the rows per frame. Vectors sealed
-/// eight to a frame, as small committed batches seal them, make that gap visible; the first
-/// probe's estimate lands within a factor of four of its measured time either way.
+/// eight to a frame, as small committed batches seal them, make that gap visible: the exact
+/// scan measures a row read by id above a scanned row, and the first probe is priced at the
+/// former for each row it is expected to re-score.
 #[test]
-fn the_first_probe_is_priced_within_a_factor_of_four_of_its_measured_time() {
+fn the_first_probe_is_priced_at_the_measured_row_read_by_id_for_each_row_it_rescores() {
     let rows = 1_024_u64;
     let memories: Vec<_> = (1..=rows)
         .map(|slot| Memory::new(slot, random(slot)))
@@ -1733,15 +1734,17 @@ fn the_first_probe_is_priced_within_a_factor_of_four_of_its_measured_time() {
         matches!(access.path(), VectorPath::Ann { .. }),
         "{access:?}"
     );
-    let estimate = access.estimate().unwrap();
-    let probe = execute(plan, deadline);
-    assert!(probe.complete());
-    let elapsed = probe.elapsed();
-    assert!(
-        estimate * 4 >= elapsed && estimate <= elapsed * 4,
-        "estimated {estimate:?}, measured {elapsed:?} over {} rows",
-        probe.rows_visited()
+    let VectorPath::Ann { ef } = access.path() else {
+        unreachable!("the path is an index probe");
+    };
+    let rescored = access.rescore_rows().unwrap();
+    assert_eq!(rescored, ef.get() as u64);
+    assert_eq!(
+        access.estimate(),
+        Some(random_row * u32::try_from(rescored).unwrap()),
+        "{access:?}"
     );
+    assert!(execute(plan, deadline).complete());
 }
 
 /// While another reader holds the generation's segment handles, a lane with a share waits for

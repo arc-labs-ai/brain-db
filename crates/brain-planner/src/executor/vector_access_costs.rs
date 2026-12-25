@@ -320,6 +320,50 @@ mod tests {
         assert_eq!(share.of(remaining), remaining / 3);
     }
 
+    /// A row read by id costs one frame's decode plus a scanned row's other work, so an untimed
+    /// probe of a ready index is priced at that cost for every row it is expected to re-score,
+    /// never at the scan's per-row cost, which shares each frame's decode among its rows.
+    #[test]
+    fn an_untimed_probe_is_priced_at_a_row_read_by_id_for_each_row_it_rescores() {
+        let costs = VectorAccessCosts::default();
+        let vectors = space(1);
+        let random_row = || stats(&costs, &vectors).costs().random_row();
+        costs.record_random_row(Duration::from_micros(4), 0, 1, Duration::from_micros(1));
+        costs.record_random_row(Duration::from_micros(4), 8, 0, Duration::from_micros(1));
+        assert_eq!(random_row(), None);
+
+        // 1,024 rows sealed eight to a frame: 512 µs decoding 128 frames, 512 µs of other work.
+        let rows = 1_024;
+        let elapsed = Duration::from_micros(1_024);
+        costs.record_exact(elapsed, rows);
+        costs.record_random_row(elapsed, rows, 128, Duration::from_micros(512));
+        let per_row_read = Duration::from_micros(4) + Duration::from_nanos(500);
+        assert_eq!(
+            stats(&costs, &vectors).costs().exact_row(),
+            Some(Duration::from_micros(1))
+        );
+        assert_eq!(random_row(), Some(per_row_read));
+
+        let ready = costs.access_stats(
+            &vectors,
+            AnnState::Ready {
+                nodes: rows,
+                tombstoned: 0,
+            },
+            Duration::from_secs(1),
+        );
+        let access = VectorAccess::plan(rows, &ready, std::num::NonZeroUsize::new(8).unwrap());
+        let VectorPath::Ann { ef } = access.path() else {
+            panic!("an index probe is cheaper than the scan: {access:?}");
+        };
+        let rescored = access.rescore_rows().unwrap();
+        assert_eq!(rescored, ef.get() as u64);
+        assert_eq!(
+            access.estimate(),
+            Some(per_row_read * u32::try_from(rescored).unwrap())
+        );
+    }
+
     #[test]
     fn an_exact_scan_records_its_cost_per_visited_row() {
         let costs = VectorAccessCosts::default();
