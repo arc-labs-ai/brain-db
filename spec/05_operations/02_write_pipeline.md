@@ -853,8 +853,10 @@ restored by undoing the soft-forget cascade. A successful transition
 returns `restored` and publishes a restored notice. An active memory returns
 `already_active`. A retained tombstone returns `hard_forgotten` after a
 hard forget or `restore_window_closed` when its soft deadline has been
-reached, even if reclaim has yet to run. An absent or foreign row returns
-`MemoryNotFound`.
+reached, even if reclaim has yet to run. A memory the space has reclaimed
+also returns `restore_window_closed`: its row is gone, but the space's slot
+records that it retired the memory, and reclaim runs only past grace. A
+memory the space never held, or another space's, returns `MemoryNotFound`.
 
 See [keyed RESTORE and REEXTRACT retries](#keyed-restore-and-reextract-retries)
 for replay. See the [restore handler](../../crates/brain-server/src/shard/space_operations/admin.rs#L135)
@@ -867,6 +869,8 @@ and [native restore coverage](../../crates/brain-server/tests/memories_restore.r
 The MemoryId doesn't exist on this shard — it never did, it belongs to another
 tenant, or it was reclaimed past grace. The three are deliberately
 indistinguishable, so an id cannot be used to probe for another tenant's data.
+RESTORE in the memory's own space is the one exception: it answers
+`restore_window_closed` for a memory that space reclaimed.
 
 #### `IdempotencyConflict` (0x0060)
 

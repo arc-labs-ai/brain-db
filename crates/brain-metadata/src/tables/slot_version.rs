@@ -31,6 +31,8 @@
 //!   `u32::MAX` returns [`SlotVersionError::Exhausted`] and does not write.
 //! - [`version_for_next_occupant`] — the one read the id minter makes. It
 //!   refuses a slot that still holds a memory rather than minting onto it.
+//! - [`has_retired`] — whether a memory this store held was reclaimed: the
+//!   evidence replay and RESTORE read once the memory's row is gone.
 //!
 //! ## What does NOT live here
 //!
@@ -129,6 +131,21 @@ pub fn retire_slot(
         .ok_or(SlotVersionError::Exhausted { slot_id })?;
     table.insert(&slot_id, &next)?;
     Ok(next)
+}
+
+/// Whether this store's slot has retired `memory`: the slot's recorded
+/// version is above the memory's, which only a retirement writes. While the
+/// memory's row exists the slot records the memory's own version, and a slot
+/// with no row never named a memory in this store, so both answer `false`.
+/// A retired memory's row is gone for good: slots are retired, never
+/// recycled, so no later memory can bring the version back down.
+pub fn has_retired(
+    table: &impl ReadableTable<u64, u32>,
+    memory: MemoryId,
+) -> Result<bool, redb::StorageError> {
+    Ok(table
+        .get(&memory.slot())?
+        .is_some_and(|version| version.value() > memory.version()))
 }
 
 /// The version the next memory minted at `slot` under `namespace` must carry.
@@ -255,6 +272,37 @@ mod tests {
             retire_slot(&mut t, id.slot(), id.version()).unwrap();
         }
         wtxn.commit().unwrap();
+    }
+
+    /// Only a retirement above the memory's own version proves the store
+    /// reclaimed it: a slot with no row, or one still recording the memory's
+    /// version (its row is held), has not retired it, and a later memory at
+    /// another version of the slot is not retired by the earlier one's reclaim.
+    #[test]
+    fn a_slot_has_retired_exactly_the_memories_it_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let held = MemoryId::pack(NS.raw(), 5, 1);
+        let reclaimed = MemoryId::pack(NS.raw(), 6, 1);
+        let never = MemoryId::pack(NS.raw(), 7, 1);
+        occupy(&db, held);
+        occupy(&db, reclaimed);
+        {
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                t.insert(&held.slot(), &held.version()).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+        reclaim(&db, reclaimed);
+
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(SLOT_VERSIONS_TABLE).unwrap();
+        assert!(has_retired(&t, reclaimed).unwrap());
+        assert!(!has_retired(&t, held).unwrap());
+        assert!(!has_retired(&t, never).unwrap());
+        assert!(!has_retired(&t, MemoryId::pack(NS.raw(), 6, 2)).unwrap());
     }
 
     /// A slot whose occupant was minted from a missing row held version 1,

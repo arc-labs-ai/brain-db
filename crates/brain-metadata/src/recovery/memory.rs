@@ -631,8 +631,7 @@ fn slot_version_has_advanced(
     memory_id: MemoryId,
 ) -> Result<bool, MetadataSinkError> {
     let versions = txn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
-    let version = versions.get(memory_id.slot()).map_err(transient)?;
-    Ok(version.is_some_and(|version| version.value() > memory_id.version()))
+    crate::tables::slot_version::has_retired(&versions, memory_id).map_err(transient)
 }
 
 #[cfg(target_os = "linux")]

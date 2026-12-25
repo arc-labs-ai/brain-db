@@ -18,6 +18,7 @@ use brain_metadata::recovery::memory::{
 };
 use brain_metadata::space_schema::{SchemaRebuildError, SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::slot_version::{has_retired, SLOT_VERSIONS_TABLE};
 use brain_metadata::{
     preview_space_derivation_requeue, BackfillVisit, DerivationRequeueOutcome, MetadataDb,
     PlacementState, RowScope, SpacePlacements,
@@ -403,8 +404,8 @@ impl RestoreWrite {
         if memory_id.namespace() != namespace {
             return Ok(Stage::Answer(Ok(AdminRestoreOutcome::NotFound)));
         }
-        let row = space_memory_row(ctx.records(), memory_id)?;
-        if let (Some(caller), Some(row)) = (&self.caller, &row) {
+        let target = space_restore_target(ctx.records(), memory_id)?;
+        if let (Some(caller), RestoreTarget::Row(row)) = (&self.caller, &target) {
             if row.subject() != Some(caller.subject) {
                 return Err(
                     OpError::Unauthorized("restore requires the original subject".into()).into(),
@@ -412,7 +413,7 @@ impl RestoreWrite {
             }
         }
         let now = (self.clock)()?;
-        let outcome = restore_outcome(row.as_ref(), now, self.forget_grace);
+        let outcome = restore_outcome(&target, now, self.forget_grace);
         let changes_memory = outcome == AdminRestoreOutcome::Restored;
         if !changes_memory && !(keyed.is_some() && outcome == AdminRestoreOutcome::AlreadyActive) {
             return Ok(Stage::Answer(Ok(outcome)));
@@ -985,33 +986,59 @@ fn restored_document(
     )))
 }
 
-/// What restoring `row` answers at `now` under a FORGET grace of `grace`
+/// What a space holds under the memory id a restore names.
+enum RestoreTarget {
+    /// The space's row for the memory, whatever its lifecycle.
+    Row(Box<MemoryMetadata>),
+    /// The space reclaimed the memory: its row is gone and its slot has
+    /// retired it. Reclaim removes only a tombstone past its grace, so the
+    /// restore window of a reclaimed memory has closed.
+    Reclaimed,
+    /// The space never held the memory.
+    Absent,
+}
+
+/// What restoring `target` answers at `now` under a FORGET grace of `grace`
 /// nanoseconds. A forgotten memory with no tombstone time cannot prove it is
-/// inside the grace period, so it stays forgotten as past grace.
-fn restore_outcome(
-    row: Option<&MemoryMetadata>,
-    now: u64,
-    grace: ForgetGrace,
-) -> AdminRestoreOutcome {
-    match row {
-        None => AdminRestoreOutcome::NotFound,
-        Some(row) if row.flags & flags::HARD_FORGOTTEN != 0 => AdminRestoreOutcome::HardForgotten,
-        Some(row) if row.is_active() => AdminRestoreOutcome::AlreadyActive,
-        Some(row) if committed_restore_until(row, grace).is_none_or(|deadline| now >= deadline) => {
-            AdminRestoreOutcome::PastGrace
-        }
-        Some(_) => AdminRestoreOutcome::Restored,
+/// inside the grace period, so it stays forgotten as past grace, and a
+/// reclaimed memory answers past grace whether or not its row is still held.
+fn restore_outcome(target: &RestoreTarget, now: u64, grace: ForgetGrace) -> AdminRestoreOutcome {
+    let row = match target {
+        RestoreTarget::Absent => return AdminRestoreOutcome::NotFound,
+        RestoreTarget::Reclaimed => return AdminRestoreOutcome::PastGrace,
+        RestoreTarget::Row(row) => row,
+    };
+    if row.flags & flags::HARD_FORGOTTEN != 0 {
+        AdminRestoreOutcome::HardForgotten
+    } else if row.is_active() {
+        AdminRestoreOutcome::AlreadyActive
+    } else if committed_restore_until(row, grace).is_none_or(|deadline| now >= deadline) {
+        AdminRestoreOutcome::PastGrace
+    } else {
+        AdminRestoreOutcome::Restored
     }
 }
 
-/// The memory's row in this generation, whatever its lifecycle, or `None`
-/// when the space does not hold it.
-fn space_memory_row(
+/// What this generation holds under `memory_id`: its row, the evidence that
+/// the space reclaimed it, or nothing. Both are read from one snapshot.
+fn space_restore_target(
     operation: &ResidentSpaceUse,
     memory_id: MemoryId,
-) -> Result<Option<MemoryMetadata>, OpError> {
+) -> Result<RestoreTarget, OpError> {
     operation.with_scoped_snapshot(unavailable, |txn, scope| {
-        scoped_memory_row(txn, scope, memory_id)
+        if let Some(row) = scoped_memory_row(txn, scope, memory_id)? {
+            return Ok(RestoreTarget::Row(Box::new(row)));
+        }
+        let versions = match txn.open_table(SLOT_VERSIONS_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(RestoreTarget::Absent),
+            Err(error) => return Err(unavailable(error)),
+        };
+        Ok(if has_retired(&versions, memory_id).map_err(unavailable)? {
+            RestoreTarget::Reclaimed
+        } else {
+            RestoreTarget::Absent
+        })
     })
 }
 
@@ -1078,7 +1105,9 @@ mod tests {
     use redb::{ReadableDatabase, ReadableTableMetadata};
 
     use super::super::published_encode_fixture;
-    use super::{restore_outcome, BackfillNext, ForgetGrace, ReadableTable, MEMORIES_TABLE};
+    use super::{
+        restore_outcome, BackfillNext, ForgetGrace, ReadableTable, RestoreTarget, MEMORIES_TABLE,
+    };
     use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
     const NOW: u64 = 1_000_000;
@@ -1122,15 +1151,15 @@ mod tests {
         let row = forgotten(Some(NOW - 100));
         assert_eq!(super::committed_restore_until(&row, grace), Some(NOW));
         assert_eq!(
-            restore_outcome(Some(&row), NOW - 1, grace),
+            restore_outcome(&RestoreTarget::Row(Box::new(row.clone())), NOW - 1, grace),
             AdminRestoreOutcome::Restored
         );
         assert_eq!(
-            restore_outcome(Some(&row), NOW, grace),
+            restore_outcome(&RestoreTarget::Row(Box::new(row.clone())), NOW, grace),
             AdminRestoreOutcome::PastGrace
         );
         assert_eq!(
-            restore_outcome(Some(&forgotten(None)), NOW, grace),
+            restore_outcome(&RestoreTarget::Row(Box::new(forgotten(None))), NOW, grace),
             AdminRestoreOutcome::PastGrace
         );
         let mut hard = row;
