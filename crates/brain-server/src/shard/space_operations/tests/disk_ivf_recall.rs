@@ -35,6 +35,15 @@ const MEASURED_SAMPLES: u32 = 10_000;
 /// index: the spread needs two samples, so the third recall asks.
 const RECALLS_BEFORE_INDEX: usize = 6;
 
+/// Join the shard after the test's recall and shutdown have completed.
+fn run_until_complete<F: Future<Output = ()> + 'static>(body: impl FnOnce() -> F + Send + 'static) {
+    glommio::LocalExecutorBuilder::default()
+        .spawn(body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// The cue's direction: the fixture embedder answers every cue with `VECTOR`.
 fn cue_unit() -> [f32; brain_core::VECTOR_DIM] {
     let norm = VECTOR.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
@@ -231,7 +240,7 @@ async fn forget(
 #[test]
 fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_index() {
     let fixture = Fixture::new();
-    run_on_shard(move || async move {
+    run_until_complete(move || async move {
         let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
@@ -277,7 +286,7 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
 #[test]
 fn filtered_reads_scan_and_a_forgotten_row_never_returns_from_the_disk_index() {
     let fixture = Fixture::new();
-    run_on_shard(move || async move {
+    run_until_complete(move || async move {
         let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
@@ -333,7 +342,7 @@ fn filtered_reads_scan_and_a_forgotten_row_never_returns_from_the_disk_index() {
 #[test]
 fn a_probe_whose_share_ends_after_its_list_read_answers_partially() {
     let fixture = Fixture::new();
-    run_on_shard(move || async move {
+    run_until_complete(move || async move {
         let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), true);
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
@@ -361,7 +370,7 @@ fn a_probe_whose_share_ends_after_its_list_read_answers_partially() {
 #[test]
 fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
     let fixture = Fixture::new();
-    run_on_shard(move || async move {
+    run_until_complete(move || async move {
         let (owner, drain) = owner_with(&fixture, u64::MAX, false);
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
