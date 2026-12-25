@@ -26,7 +26,11 @@
 //! beside the rows, so destroying the ring closes the oracle together with
 //! the text.
 
-use std::{collections::HashMap, fmt, ops::Bound};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    ops::Bound,
+};
 
 use brain_core::{MemoryId, SpaceId};
 use redb::{
@@ -157,6 +161,21 @@ pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], Pos
 /// Memory to its term digests and their frequencies.
 pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], ForwardValue> =
     MultimapTableDefinition::new("lexical_forward");
+
+/// The native body memberships of one memory in the supplied forward snapshot.
+pub fn native_body_terms(
+    forward: &impl ReadableMultimapTable<[u8; 16], ForwardValue>,
+    memory: MemoryId,
+) -> Result<BTreeSet<TermDigest>, LexicalPostingsError> {
+    let mut terms = BTreeSet::new();
+    for row in forward.get(memory.to_be_bytes()).map_err(storage)? {
+        let (digest, frequency) = row.map_err(storage)?.value();
+        if frequency != SPEAKER_MEMBERSHIP {
+            terms.insert(TermDigest(digest));
+        }
+    }
+    Ok(terms)
+}
 
 // One length per indexed memory and one totals row per generation.
 const ANALYZER: TableDefinition<(), [u8; 32]> = TableDefinition::new("lexical_analyzer");
@@ -1540,6 +1559,46 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn native_body_terms_exclude_speakers_in_pending_and_committed_snapshots() {
+        let (_dir, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let body = key.digest("observer");
+        let id = memory(1);
+        let speaker_only = memory(2);
+        let creator = creator("observer");
+        let speaker = key.speaker(&creator);
+
+        let write = db.begin_write().unwrap();
+        insert_terms(&write, id, &[body, body]).unwrap();
+        for memory in [id, speaker_only] {
+            insert_speaker(&write, &keys, NS, space(1), memory, &speaker).unwrap();
+        }
+        {
+            let forward = write.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
+            assert_eq!(
+                native_body_terms(&forward, id).unwrap(),
+                BTreeSet::from([body])
+            );
+            assert!(native_body_terms(&forward, speaker_only)
+                .unwrap()
+                .is_empty());
+        }
+        write.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let forward = read.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
+        assert_eq!(
+            native_body_terms(&forward, id).unwrap(),
+            BTreeSet::from([body])
+        );
+        assert!(native_body_terms(&forward, speaker_only)
+            .unwrap()
+            .is_empty());
+        assert!(native_body_terms(&forward, memory(3)).unwrap().is_empty());
     }
 
     #[test]
