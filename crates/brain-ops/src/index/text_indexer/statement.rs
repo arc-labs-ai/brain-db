@@ -103,6 +103,12 @@ impl CanonicalFactDocument {
     pub fn address(&self) -> SpaceAddress {
         SpaceAddress::new(self.scope.namespace(), self.scope.space())
     }
+
+    /// The memories the fact cites as evidence. Each one's memory document
+    /// carries the fact's relation words and its entities' classes.
+    pub fn sources(&self) -> &[MemoryId] {
+        &self.sources
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

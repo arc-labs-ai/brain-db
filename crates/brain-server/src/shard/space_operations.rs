@@ -1764,6 +1764,14 @@ impl SpaceOperations {
                 LexicalChange::MemoryForgotten { id, hard, .. } => {
                     changes.insert(id, Some(hard));
                 }
+                // A source's memory document carries the derived texts of
+                // its live facts, so every committed fact re-projects the
+                // documents of the memories it cites.
+                LexicalChange::FactIndexed(ref document) => {
+                    for &source in document.sources() {
+                        changes.entry(source).or_insert(None);
+                    }
+                }
                 _ => {}
             }
         }
