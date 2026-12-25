@@ -3747,4 +3747,6 @@ mod space_encode_commit {
             fixture.assert_session_index(script.expected.last().unwrap());
         }
     }
+
+    mod refile_archive_tests;
 }
