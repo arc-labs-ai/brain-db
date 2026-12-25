@@ -36,7 +36,10 @@ use brain_metadata::SubjectId;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
-use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde::{
+    de::{value::StrDeserializer, IgnoredAny},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::Value;
 use tracing::warn;
 
@@ -182,6 +185,11 @@ struct EraseBody {
     endpoints: Option<Vec<EndpointBody>>,
 }
 impl EraseBody {
+    const NAMESPACE_FIELD: &str = "namespace";
+    const SUBJECT_FIELD: &str = "subject";
+    const DEADLINE_FIELD: &str = "phase2_deadline_hours";
+    const ENDPOINTS_FIELD: &str = "endpoints";
+
     fn parse(body: &[u8]) -> Result<Self, RequestProblem<'static>> {
         if let Some(b'{') = body
             .iter()
@@ -193,74 +201,122 @@ impl EraseBody {
             }
         }
 
-        // Diagnose rejected bodies without converting any accepted numbers through JSON values.
-        let fields = match serde_json::from_slice::<Value>(body) {
-            Ok(Value::Object(fields)) => fields,
-            Ok(_) => return Err(invalid_field("body", "must be a JSON object")),
+        Err(EraseBodyDiagnosis::refusal(body))
+    }
+}
+
+#[derive(Deserialize)]
+struct EraseBodyDiagnosis {
+    #[serde(default, deserialize_with = "present_value")]
+    namespace: Option<Value>,
+    subject: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    phase2_deadline_hours: Option<Value>,
+    endpoints: Option<Value>,
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum UnknownEraseField {
+    SubjectHex,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct EraseSubjectDiagnosis {
+    #[serde(default, deserialize_with = "present_value")]
+    name: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    hex: Option<Value>,
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, Value>,
+}
+
+fn present_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl EraseBodyDiagnosis {
+    fn refusal(body: &[u8]) -> RequestProblem<'static> {
+        let object = match serde_json::from_slice::<Value>(body) {
+            Ok(object @ Value::Object(_)) => object,
+            Ok(_) => return invalid_field("body", "must be a JSON object"),
             Err(_)
                 if std::str::from_utf8(body).is_ok()
                     && serde_json::from_slice::<IgnoredAny>(body).is_ok() =>
             {
-                return Err(invalid_field("body", "contains an unsupported JSON value"));
+                return invalid_field("body", "contains an unsupported JSON value");
             }
-            Err(_) => return Err(RequestProblem::Malformed),
+            Err(_) => return RequestProblem::Malformed,
         };
+        match Self::deserialize(object) {
+            Ok(fields) => fields.problem(),
+            Err(_) => invalid_field("body", "contains an unsupported JSON value"),
+        }
+    }
 
-        if let Some(field) = fields.keys().find(|field| {
-            !matches!(
-                field.as_str(),
-                "namespace" | "subject" | "phase2_deadline_hours" | "endpoints"
-            )
-        }) {
-            let message = if field == "subject_hex" {
+    fn problem(self) -> RequestProblem<'static> {
+        if let Some((field, _)) = self.unknown.into_iter().next() {
+            let identifier = StrDeserializer::<serde::de::value::Error>::new(&field);
+            let message = if let Ok(UnknownEraseField::SubjectHex) =
+                UnknownEraseField::deserialize(identifier)
+            {
                 "use subject.hex instead"
             } else {
                 "is not a field of this request"
             };
-            let field = field.clone();
-            return Err(RequestProblem::ValidationFailed {
+            return RequestProblem::ValidationFailed {
                 field: field.into(),
                 code: "unknown",
                 message,
-            });
+            };
         }
-        match fields.get("namespace") {
-            None => return Err(required_field("namespace")),
+        match self.namespace {
+            None => return required_field(EraseBody::NAMESPACE_FIELD),
             Some(value) if !value.is_string() => {
-                return Err(invalid_field("namespace", "must be a string"));
+                return invalid_field(EraseBody::NAMESPACE_FIELD, "must be a string");
             }
             Some(_) => {}
         }
-        match fields.get("phase2_deadline_hours") {
-            None => return Err(required_field("phase2_deadline_hours")),
+        match self.phase2_deadline_hours {
+            None => return required_field(EraseBody::DEADLINE_FIELD),
             Some(value) if value.as_u64().is_some_and(|hours| hours > 0) => {}
-            Some(_) => return Err(invalid_deadline()),
+            Some(_) => return invalid_deadline(),
         }
-        match fields.get("subject").and_then(Value::as_object) {
-            Some(subject) if subject.len() == 1 => match subject.iter().next() {
-                Some((key, name)) if key == "name" => {
-                    if !name.is_string() {
-                        return Err(invalid_field("subject.name", "must be a string"));
-                    }
-                }
-                Some((key, hex)) if key == "hex" => {
-                    if !hex.is_string() {
-                        return Err(invalid_field("subject.hex", "must be a string"));
-                    }
-                }
-                _ => return Err(invalid_selector()),
-            },
+        if let Err(problem) = EraseSubjectDiagnosis::validate(self.subject) {
+            return problem;
+        }
+        if self
+            .endpoints
+            .is_some_and(|endpoints| Vec::<EndpointBody>::deserialize(endpoints).is_err())
+        {
+            return invalid_field(
+                EraseBody::ENDPOINTS_FIELD,
+                "must be an array of endpoint objects or null",
+            );
+        }
+        invalid_field("body", "contains duplicate fields")
+    }
+}
+
+impl EraseSubjectDiagnosis {
+    fn validate(subject: Option<Value>) -> Result<(), RequestProblem<'static>> {
+        let Some(object @ Value::Object(_)) = subject else {
+            return Err(invalid_selector());
+        };
+        let subject = Self::deserialize(object).map_err(|_| invalid_selector())?;
+        let (field, value) = match (subject.name, subject.hex) {
+            (Some(name), None) if subject.unknown.is_empty() => (EraseSubject::NAME_FIELD, name),
+            (None, Some(hex)) if subject.unknown.is_empty() => (EraseSubject::HEX_FIELD, hex),
             _ => return Err(invalid_selector()),
+        };
+        if !value.is_string() {
+            return Err(invalid_field(field, "must be a string"));
         }
-        if let Some(endpoints) = fields.get("endpoints") {
-            if !endpoints.is_null() && Vec::<EndpointBody>::deserialize(endpoints).is_err() {
-                return Err(invalid_field(
-                    "endpoints",
-                    "must be an array of endpoint objects or null",
-                ));
-            }
-        }
-        Err(invalid_field("body", "contains duplicate fields"))
+        Ok(())
     }
 }
 
@@ -281,12 +337,15 @@ fn required_field(field: &'static str) -> RequestProblem<'static> {
 }
 
 fn invalid_selector() -> RequestProblem<'static> {
-    invalid_field("subject", "must contain exactly one of name or hex")
+    invalid_field(
+        EraseBody::SUBJECT_FIELD,
+        "must contain exactly one of name or hex",
+    )
 }
 
 fn invalid_deadline() -> RequestProblem<'static> {
     invalid_field(
-        "phase2_deadline_hours",
+        EraseBody::DEADLINE_FIELD,
         "must be a positive unsigned 64-bit integer",
     )
 }
@@ -304,12 +363,15 @@ enum SubjectSelector {
 }
 
 impl EraseSubject {
+    const NAME_FIELD: &str = "subject.name";
+    const HEX_FIELD: &str = "subject.hex";
+
     fn validate(self) -> Result<SubjectSelector, RequestProblem<'static>> {
         match self {
             Self::Name(name) => {
                 SubjectId::validate_name(&name).map_err(|_| {
                     invalid_field(
-                        "subject.name",
+                        Self::NAME_FIELD,
                         "must contain 1 to 256 printable ASCII bytes with no spaces",
                     )
                 })?;
@@ -318,13 +380,13 @@ impl EraseSubject {
             Self::Hex(hex) => {
                 let bytes = parse_16(&hex).map_err(|_| {
                     invalid_field(
-                        "subject.hex",
+                        Self::HEX_FIELD,
                         "must contain exactly 32 hexadecimal characters",
                     )
                 })?;
                 if bytes == [0; 16] {
                     return Err(invalid_field(
-                        "subject.hex",
+                        Self::HEX_FIELD,
                         "must identify a nonzero subject",
                     ));
                 }
