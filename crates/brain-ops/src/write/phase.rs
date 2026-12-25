@@ -85,13 +85,18 @@ pub enum Phase {
         /// handler pulls this from the dispatcher that produced the
         /// vector.
         embedding_model_fp: [u8; 16],
-        /// BLAKE3 of the canonical UTF-8 text. `Some` only when
-        /// `deduplicate=true` — controls whether a row gets stamped
-        /// into FINGERPRINTS_TABLE for content-hash dedup.
+        /// The memory's content fingerprint: BLAKE3 of the canonical UTF-8
+        /// text, or the speaker-keyed hash when the write names a speaker.
+        /// Every native ENCODE carries one, `allow_duplicates` and
+        /// transaction-buffered writes included. A row with `Some` enters
+        /// FINGERPRINTS_TABLE, and the newest memory for a text and creator
+        /// is the one a later lookup finds.
         content_hash: Option<[u8; 32]>,
-        /// `true` ⇒ consult FINGERPRINTS_TABLE before write and
-        /// re-use any matching MemoryId. `false`
-        /// skips the dedup index entirely.
+        /// The write-time lookup decision: `true` when the write consulted
+        /// FINGERPRINTS_TABLE before it was assembled, `false` for an
+        /// `allow_duplicates` write or a transaction commit, which keeps the
+        /// memory id its receipt named. It never decides whether the
+        /// fingerprint is stored.
         deduplicate: bool,
     },
 

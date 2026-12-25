@@ -3169,12 +3169,12 @@ mod tests {
         assert!(shared.contains(id));
     }
 
-    /// A fresh-DB encode with `deduplicate=true` reaches a read-side
+    /// A fresh-DB ENCODE without `allow_duplicates` runs the fingerprint
     /// lookup before anything has written the table, and redb doesn't
     /// create a table until something writes it — the lookup panics with
     /// `Table 'fingerprints' does not exist`. Constructing
     /// `RealWriterHandle` must materialise every table that any
-    /// read-side path touches; otherwise the first opt-in dedup
+    /// read-side path touches; otherwise the first such
     /// encode 500s.
     #[test]
     fn writer_construction_bootstraps_fingerprint_table_for_reads() {

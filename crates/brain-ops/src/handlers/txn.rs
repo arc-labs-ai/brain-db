@@ -286,8 +286,9 @@ pub struct BufferedEncode {
     pub request_hash: [u8; 32],
     /// The creator-keyed fingerprint preimage computed by `PreparedNativeEncode`
     /// and also stored by its `into_write` path.
-    /// Commit stores it with `deduplicate: false` to preserve the memory ID
-    /// already issued in the transaction receipt without a commit-time lookup.
+    /// Commit stores it, so the committed memory enters the fingerprint
+    /// index, and runs no lookup: the memory keeps the id its transaction
+    /// receipt named.
     pub content_hash: [u8; 32],
     pub space_id: brain_core::SpaceId,
     /// The subject this buffered memory is filed under (§3c), resolved from

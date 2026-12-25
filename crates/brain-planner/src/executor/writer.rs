@@ -91,14 +91,16 @@ pub struct EncodeOp {
     /// `Dispatcher::fingerprint()` through.
     pub fingerprint: [u8; 16],
     pub edges: Vec<EncodeOpEdge>,
-    /// When `true`, the writer consults the per-shard `fingerprints`
-    /// table keyed by `(space_id, session_id, content_hash)` and, on a
-    /// hit, returns the existing `MemoryId` without allocating a new
-    /// slot.
+    /// The write-time lookup decision, `false` for an `allow_duplicates`
+    /// write. When `true`, the writer consults the per-shard
+    /// `fingerprints` index within the caller's space and creator and, on
+    /// a hit, returns the newest existing `MemoryId` for that text without
+    /// allocating a new slot. It never decides whether the fingerprint is
+    /// stored.
     pub deduplicate: bool,
-    /// BLAKE3 over the canonical UTF-8 text. Always computed by
-    /// the executor (cheap); the writer only reads it when
-    /// `deduplicate` is set.
+    /// BLAKE3 over the canonical UTF-8 text, computed by the executor for
+    /// every encode. The stored memory enters the fingerprint index under
+    /// it whether or not the lookup ran.
     pub content_hash: [u8; 32],
     /// **The caller's authenticated space.** Stamped by the
     /// dispatcher from `ConnPhase::Established.space` — not from
