@@ -198,18 +198,17 @@ impl ValidatedNativeEncode {
             subject,
             self.tier,
         );
-        let content_hash = (!self.request.allow_duplicates).then(|| {
-            self.dedup_creator.as_deref().map_or_else(
-                || *blake3::hash(self.request.text.as_bytes()).as_bytes(),
-                |creator| {
-                    let mut hash = blake3::Hasher::new_derive_key("brain encode speaker content");
-                    hash.update(&(creator.len() as u64).to_be_bytes());
-                    hash.update(creator.as_bytes());
-                    hash.update(self.request.text.as_bytes());
-                    *hash.finalize().as_bytes()
-                },
-            )
-        });
+        let deduplicate = !self.request.allow_duplicates;
+        let fingerprint_preimage = self.dedup_creator.as_deref().map_or_else(
+            || *blake3::hash(self.request.text.as_bytes()).as_bytes(),
+            |creator| {
+                let mut hash = blake3::Hasher::new_derive_key("brain encode speaker content");
+                hash.update(&(creator.len() as u64).to_be_bytes());
+                hash.update(creator.as_bytes());
+                hash.update(self.request.text.as_bytes());
+                *hash.finalize().as_bytes()
+            },
+        );
         Ok(PreparedNativeEncode {
             request_id: self.request_id,
             request: self.request,
@@ -222,7 +221,8 @@ impl ValidatedNativeEncode {
             dispatcher,
             embedding_model_fp,
             request_digest,
-            content_hash,
+            fingerprint_preimage,
+            deduplicate,
         })
     }
 }
@@ -240,7 +240,8 @@ pub struct PreparedNativeEncode {
     dispatcher: Arc<dyn Dispatcher>,
     embedding_model_fp: [u8; 16],
     request_digest: [u8; 32],
-    content_hash: Option<[u8; 32]>,
+    fingerprint_preimage: [u8; 32],
+    deduplicate: bool,
 }
 
 impl PreparedNativeEncode {
@@ -272,12 +273,12 @@ impl PreparedNativeEncode {
         SessionId::from(self.request.session_id)
     }
 
-    pub fn content_hash(&self) -> Option<[u8; 32]> {
-        self.content_hash
+    pub fn fingerprint_preimage(&self) -> [u8; 32] {
+        self.fingerprint_preimage
     }
 
     pub fn deduplicate(&self) -> bool {
-        self.content_hash.is_some()
+        self.deduplicate
     }
 
     pub fn wait(&self) -> WaitMode {
@@ -295,19 +296,19 @@ impl PreparedNativeEncode {
     pub fn content_hit_request(
         &self,
     ) -> Result<Option<ContentHitRequest>, SpaceEncodeReceiptError> {
-        self.content_hash
-            .map(|content_hash| {
-                ContentHitRequest::new(
-                    self.identity,
-                    self.namespace,
-                    self.request_id(),
-                    self.request_digest,
-                    content_hash,
-                    SessionId::from(self.request.session_id),
-                    self.subject,
-                )
-            })
-            .transpose()
+        if !self.deduplicate() {
+            return Ok(None);
+        }
+        ContentHitRequest::new(
+            self.identity,
+            self.namespace,
+            self.request_id(),
+            self.request_digest,
+            self.fingerprint_preimage(),
+            SessionId::from(self.request.session_id),
+            self.subject,
+        )
+        .map(Some)
     }
 
     /// Embed this write's meaning through the shard's window, whose pass
@@ -351,7 +352,7 @@ impl PreparedNativeEncode {
             ingested_at,
             arena_slot: memory_id.slot(),
             embedding_model_fp: self.embedding_model_fp,
-            content_hash: self.content_hash,
+            content_hash: Some(self.fingerprint_preimage),
             deduplicate,
         };
         Ok(Write::single(write_id, space, phase)
@@ -902,7 +903,7 @@ mod tests {
                 [Phase::UpsertMemory {
                     subject,
                     tier: TrustTier::Observed,
-                    content_hash: None,
+                    content_hash: Some(_),
                     deduplicate: false,
                     ..
                 }] if subject.map(MemorySubject::subject) == effective_subject

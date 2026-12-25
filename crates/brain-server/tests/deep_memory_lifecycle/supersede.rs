@@ -104,7 +104,6 @@ async fn the_superseded_text_encodes_again_as_a_new_memory() {
 /// or not, enters the fingerprint index, so the replacement's own text under
 /// its own creator and session answers the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: a supersede replacement is written with allow_duplicates and gets no fingerprint, so its own text and creator encode as a second memory"]
 async fn the_replacement_text_under_its_creator_answers_the_replacement() {
     let mut run = Run::start(Knobs::default()).await;
     run.steps(&[encode(OPENING), supersede(0, REVISED)]).await;

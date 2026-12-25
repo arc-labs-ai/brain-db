@@ -1079,9 +1079,9 @@ enum EncodeFingerprint {
 impl EncodeFingerprint {
     fn select(body: &EncodePayload) -> Self {
         match (body.deduplicate, body.content_hash) {
-            (false, _) => Self::Disabled,
+            (false, None) => Self::Disabled,
             (true, None) => Self::MissingPreimage,
-            (true, Some(preimage)) => Self::Keyed(preimage),
+            (_, Some(preimage)) => Self::Keyed(preimage),
         }
     }
 }
@@ -1232,7 +1232,7 @@ impl FingerprintLedger {
                         EncodeFingerprint::Disabled => {
                             if row.content_hash.is_some() {
                                 return Err(MetadataSinkError::Corruption(
-                                    "non-deduplicated ENCODE has a fingerprint back-reference"
+                                    "an ENCODE with no content hash has a fingerprint back-reference"
                                         .into(),
                                 ));
                             }
@@ -2932,7 +2932,7 @@ impl MetadataDb {
         }
 
         // Stamp the dedup back-reference on the memory row when the
-        // originating ENCODE opted in. Forget reads it to evict the
+        // originating ENCODE carries a preimage. Forget reads it to evict the
         // matching FINGERPRINTS entry in the same write txn.
         // The owning namespace rides the WAL Encode payload, so recovery
         // rebuilds the row under its real tenant — never the SYSTEM
@@ -3092,9 +3092,8 @@ impl MetadataDb {
                 .map_err(transient)?;
         }
 
-        // fingerprints — restore the dedup index for opt-in ENCODEs so a
-        // later ENCODE+dedup of the same text by the same subject in the
-        // same space collapses onto the existing memory.
+        // Publish the carried fingerprint so a later matching content lookup
+        // can resolve this memory.
         if let Some(change) = fingerprint {
             change.apply(wtxn)?;
         }
@@ -4262,7 +4261,7 @@ mod tests {
         const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
         const KIND: EdgeKindRef = EdgeKindRef::Builtin(EdgeKind::SimilarTo);
 
-        fn open_records(
+        pub fn open_records(
             seeded: u64,
         ) -> (
             tempfile::TempDir,
@@ -7415,6 +7414,79 @@ mod tests {
         );
 
         verify_fingerprint_test(&db, namespace, identity, &transaction, None).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_allow_duplicates_encode_enters_the_fingerprint_index() {
+        use crate::registry::keys::InMemorySpaceKeys;
+        use crate::tables::fingerprint::dedup_mac;
+        use std::sync::Arc;
+
+        let (root, db, pin, _) = published_link_replay::open_records(0);
+        let identity = pin.identity();
+        let namespace = NamespaceId(7);
+        let space = identity.space();
+        let scope = RowScope::new(namespace, space);
+        let keys = Arc::new(InMemoryEntityKeys::new([39; 32]));
+        let preimage = [41; 32];
+        let record = |slot, request| {
+            let id = MemoryId::pack(namespace.raw(), slot, 1);
+            let mut body = fingerprint_test_body(id, namespace, space, request, preimage);
+            body.deduplicate = false;
+            let sealed =
+                seal_encode_payloads(Some(keys.as_ref()), scope, id, None, "text", &[]).unwrap();
+            body.sealed_text = sealed.sealed_text;
+            body.text_len = sealed.text_len;
+            SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+        };
+        let apply = |db: &MetadataDb, lsn, record: &SpaceEncodePayload| {
+            let write = db.statement_write_txn().unwrap();
+            pin.write_space_encode(db, &write, namespace, Lsn(lsn), record, keys.as_ref(), None)
+                .unwrap();
+            write.commit().unwrap();
+        };
+        let assert_index = |db: &MetadataDb, record: &SpaceEncodePayload| {
+            let body = record.body_for(identity, namespace).unwrap();
+            let read = db.read_txn().unwrap();
+            let row = read
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .get(body.memory_id.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            assert!(row.content_hash.is_some(), "ENCODE row needs a fingerprint");
+            let digest = dedup_mac(&read, Some(keys.as_ref()), namespace.raw(), space, None)
+                .unwrap()
+                .unwrap()
+                .digest(&preimage);
+            assert_eq!(row.content_hash, Some(digest));
+            let key = fingerprint_key(space, None, &digest);
+            let table = read.open_table(FINGERPRINTS_TABLE).unwrap();
+            assert_eq!(
+                table.get(&key).unwrap().unwrap().value(),
+                FingerprintEntry::new(body.memory_id, body.created_at_unix_nanos),
+            );
+        };
+
+        let first = record(1, 40);
+        apply(&db, 42, &first);
+        assert_index(&db, &first);
+        let second = record(2, 42);
+        apply(&db, 43, &second);
+        assert_index(&db, &second);
+
+        let fresh = MetadataDb::open(root.path().join("replay.redb"))
+            .unwrap()
+            .with_entity_keys(keys.clone())
+            .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
+        let replay = SpaceEncodePayload::decode(&first.encode_to_bytes()).unwrap();
+        let body = replay.body_for(identity, namespace).unwrap();
+        fresh
+            .apply_encode(42, body.created_at_unix_nanos, body)
+            .unwrap();
+        assert_index(&fresh, &first);
     }
 
     #[test]

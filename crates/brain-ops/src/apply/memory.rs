@@ -40,7 +40,7 @@ pub fn apply_upsert_memory(
         arena_slot,
         embedding_model_fp,
         content_hash,
-        deduplicate,
+        ..
     } = phase
     else {
         return Err(ApplyError::PhaseMisShape("expected UpsertMemory"));
@@ -80,8 +80,8 @@ pub fn apply_upsert_memory(
     // test whether that exact text was ever written, and the digest would
     // outlive the key erasure destroys. A partition whose key cannot be
     // reached refuses the write rather than filing a bare digest.
-    let dedup_digest = match (*deduplicate, content_hash) {
-        (true, Some(ch)) => {
+    let dedup_digest = match content_hash {
+        Some(ch) => {
             let mac = brain_metadata::tables::fingerprint::ensure_dedup_mac(
                 wtxn,
                 Some(subject_keys),
@@ -92,7 +92,7 @@ pub fn apply_upsert_memory(
             .map_err(|e| ApplyError::Metadata(format!("dedup key: {e}")))?;
             Some(mac.digest(ch))
         }
-        _ => None,
+        None => None,
     };
     if let Some(digest) = dedup_digest {
         row = row.with_content_hash(digest);
@@ -211,7 +211,7 @@ pub fn apply_upsert_memory(
         .map_err(|e| ApplyError::storage("artifact sync write", &e))?;
     }
 
-    // FINGERPRINTS_TABLE entry when the encode opted into dedup. The row
+    // FINGERPRINTS_TABLE entry when the encode carries a preimage. The row
     // keys (space_id, subject, keyed digest) → this memory id, so a later
     // ENCODE of the same text by the same subject in the same space folds
     // onto it without minting a fresh row. Two subjects saying the same

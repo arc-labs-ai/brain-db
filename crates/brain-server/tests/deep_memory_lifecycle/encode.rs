@@ -58,6 +58,48 @@ async fn identical_text_collapses_into_the_memory_that_holds_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_duplicates_encode_stores_a_new_memory_that_the_next_plain_encode_answers() {
+    let mut run = Run::start(Knobs::default()).await;
+    let text = "The archive keeps a copy of every survey.";
+    assert_eq!(run.step(encode(text)).await, Outcome::Stored(0));
+
+    let first = run.id(0);
+    let client = run.client();
+    let mut encode_raw = async |allow_duplicates| {
+        let (_, response) = client
+            .call_admitted(RequestBody::Encode(EncodeRequest {
+                text: text.into(),
+                session_id: 0,
+                txn_id: None,
+                source_context: None,
+                act_as: SPACE.act_as(SUBJECT),
+                wait: WaitMode::Ack,
+                allow_duplicates,
+            }))
+            .await;
+        let ResponseBody::Encode(encoded) = response else {
+            panic!("ENCODE: {response:?}");
+        };
+        encoded
+    };
+
+    let second = encode_raw(true).await;
+    assert!(!second.was_deduplicated, "the first opt-out must allocate");
+    assert_ne!(second.memory_id, first);
+
+    let third = encode_raw(true).await;
+    assert!(!third.was_deduplicated, "the second opt-out must allocate");
+    assert_ne!(third.memory_id, first);
+    assert_ne!(third.memory_id, second.memory_id);
+
+    let hit = encode_raw(false).await;
+    assert!(hit.was_deduplicated);
+    assert_eq!(hit.memory_id, third.memory_id, "the newest allocation wins");
+    assert_eq!(memory_count(run.client()).await, 3);
+    run.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_text_still_collapses_after_every_stop() {
     let text = "The courier arrives every Tuesday.";
     crate::fixture::survives_every_stop(

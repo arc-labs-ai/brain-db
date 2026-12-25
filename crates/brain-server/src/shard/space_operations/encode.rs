@@ -304,12 +304,15 @@ impl ContentHitQuery {
     }
 
     fn from_prepared(prepared: &PreparedNativeEncode) -> Option<Self> {
+        if !prepared.deduplicate() {
+            return None;
+        }
         Some(Self {
             identity: prepared.identity(),
             namespace: prepared.namespace(),
             request_id: prepared.request_id(),
             request_digest: *prepared.request_digest(),
-            content_hash: prepared.content_hash()?,
+            content_hash: prepared.fingerprint_preimage(),
             session_id: prepared.session_id(),
             subject: prepared.subject(),
             tier: prepared.tier(),
@@ -772,7 +775,7 @@ impl EncodeWrite {
                 ..
             } => Some(TurnFacts::insert(
                 prepared.request_id(),
-                prepared.content_hash(),
+                Some(prepared.fingerprint_preimage()),
             )),
             Self::Native { .. } => None,
             #[cfg(test)]
