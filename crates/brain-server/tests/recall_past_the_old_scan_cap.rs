@@ -386,13 +386,27 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
         "the built index's bytes show in the shard's footprint"
     );
     let within = NonZeroU32::new(timeout_ms).expect("positive timeout");
+    // Slot binding that overruns its share of the deadline marks the answer
+    // SlotsPartial, which outranks SemanticApproximate on the wire's single
+    // marker (`SemanticPartial` > `SlotsPartial` > `SemanticApproximate`), so
+    // such an answer cannot show the lane's own marker: the recall is asked
+    // again, like one that timed out.
+    let mut slots_partial_answers = 0_u32;
     let frame = loop {
-        assert!(Instant::now() < until, "no recall was served by the index");
+        assert!(
+            Instant::now() < until,
+            "no recall was served by the index ({slots_partial_answers} answers marked SlotsPartial)"
+        );
         let (_, body) = client.call_within(recall(CUE), within).await;
         if timed_out(&body) {
             continue;
         }
-        break answered(body);
+        let frame = answered(body);
+        if frame.degraded == Some(RecallDegradedWire::SlotsPartial) {
+            slots_partial_answers += 1;
+            continue;
+        }
+        break frame;
     };
     assert!(probed(&frame), "the semantic lane probed the index");
     assert!(
