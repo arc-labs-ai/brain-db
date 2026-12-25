@@ -4455,9 +4455,12 @@ fn register_phase8_workers(
     register_tuned!(hnsw_worker);
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
-    register_tuned!(
-        SlotReclamationWorker::new(writer, space_reclaim_owner).with_forget_grace(forget_grace)
-    );
+    register_tuned!(SlotReclamationWorker::new(
+        writer,
+        space_reclaim_owner,
+        Rc::new(brain_workers::SystemWorkerClock),
+    )
+    .with_forget_grace(forget_grace));
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));

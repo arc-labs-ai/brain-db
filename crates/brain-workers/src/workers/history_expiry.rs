@@ -10,7 +10,7 @@ use brain_core::{NamespaceId, SpaceId};
 use brain_ops::RealWriterHandle;
 
 use super::placements::PlacementPass;
-use crate::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
+use crate::{SystemWorkerClock, Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
 /// Expires at most `budget` rows through the exact-space records owner.
 pub trait HistoryExpiryOwner {
@@ -37,7 +37,12 @@ impl HistoryExpiryWorker {
         row_budget: NonZeroUsize,
     ) -> Self {
         Self {
-            pass: PlacementPass::new(writer, row_budget, "history expiry"),
+            pass: PlacementPass::new(
+                writer,
+                row_budget,
+                "history expiry",
+                Rc::new(SystemWorkerClock),
+            ),
             owner,
             config: WorkerConfig::defaults_for(WorkerKind::HistoryExpiry),
         }

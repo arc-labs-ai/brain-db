@@ -99,7 +99,11 @@ struct Fixture {
 
 impl Fixture {
     fn worker(&self) -> SlotReclamationWorker {
-        SlotReclamationWorker::new(self.writer.clone(), Rc::new(NoSpaceReclaims))
+        SlotReclamationWorker::new(
+            self.writer.clone(),
+            Rc::new(NoSpaceReclaims),
+            Rc::new(brain_workers::SystemWorkerClock),
+        )
     }
 }
 

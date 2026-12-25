@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod classifier_offload;
+pub mod clock;
 pub mod config;
 pub mod context;
 pub mod derivation_probe;
@@ -37,6 +38,7 @@ pub mod worker;
 pub mod workers;
 
 pub use classifier_offload::{grouped_queue_depth, GlommioClassifierOffload};
+pub use clock::{SystemWorkerClock, WorkerClock};
 pub use config::{WorkerConfig, WorkerKind};
 pub use context::WorkerContext;
 pub use error::WorkerError;

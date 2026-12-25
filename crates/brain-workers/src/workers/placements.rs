@@ -4,15 +4,15 @@ use std::cell::Cell;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::{PlacementState, SpacePlacements};
 use brain_ops::RealWriterHandle;
 use brain_planner::executor::context::NamespaceStores;
 
-use crate::{WorkerConfig, WorkerContext, WorkerError};
+use crate::{WorkerClock, WorkerConfig, WorkerContext, WorkerError};
 
 #[derive(Clone, Copy)]
 pub struct Cursor {
@@ -95,6 +95,7 @@ pub struct PlacementPass {
     cursor: Cell<Option<Cursor>>,
     row_budget: NonZeroUsize,
     label: &'static str,
+    clock: Rc<dyn WorkerClock>,
 }
 
 impl PlacementPass {
@@ -102,16 +103,19 @@ impl PlacementPass {
         writer: Arc<RealWriterHandle>,
         row_budget: NonZeroUsize,
         label: &'static str,
+        clock: Rc<dyn WorkerClock>,
     ) -> Self {
         Self {
             writer,
             cursor: Cell::new(None),
             row_budget,
             label,
+            clock,
         }
     }
 
-    /// Visit at most `config.batch_size` placement steps. The owner handles
+    /// Visit at most `config.batch_size` placement steps within `config.max_runtime` of the
+    /// pass's clock, all at one decision instant read from it. The owner handles
     /// each active space and reports the rows processed within its budget.
     /// The owner callback must acquire the exact generation's writer and hold
     /// it until its blocking transaction ends.
@@ -128,14 +132,15 @@ impl PlacementPass {
         if !config.enabled {
             return Ok(0);
         }
-        let start = Instant::now();
-        let now = brain_ops::clock::now_unix_nanos();
+        let start = self.clock.monotonic_now();
+        let now = self.clock.unix_nanos();
         let mut remaining = self.row_budget.get();
         for _ in 0..config.batch_size {
             let Some(budget) = NonZeroUsize::new(remaining) else {
                 break;
             };
-            if ctx.is_shutdown() || start.elapsed() >= config.max_runtime {
+            let elapsed = self.clock.monotonic_now().saturating_duration_since(start);
+            if ctx.is_shutdown() || elapsed >= config.max_runtime {
                 break;
             }
             let stores = ctx.ops.executor.stores.clone();

@@ -59,7 +59,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_metadata::cascade::ForgetGrace;
@@ -69,6 +69,7 @@ use redb::ReadableTable;
 use tracing::trace;
 
 use super::placements::PlacementPass;
+use crate::clock::WorkerClock;
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
@@ -91,14 +92,21 @@ pub struct SlotReclamationWorker {
     pass: OnceCell<PlacementPass>,
     config: WorkerConfig,
     grace_period: ForgetGrace,
+    clock: Rc<dyn WorkerClock>,
 }
 
 impl SlotReclamationWorker {
+    /// A cycle reads its decision instant and its time limit from `clock`.
     #[must_use]
-    pub fn new(writer: Arc<RealWriterHandle>, owner: Rc<dyn SpaceReclaimOwner>) -> Self {
+    pub fn new(
+        writer: Arc<RealWriterHandle>,
+        owner: Rc<dyn SpaceReclaimOwner>,
+        clock: Rc<dyn WorkerClock>,
+    ) -> Self {
         Self {
             writer,
             owner,
+            clock,
             pass: OnceCell::new(),
             config: WorkerConfig::defaults_for(WorkerKind::SlotReclamation),
             grace_period: ForgetGrace::DEFAULT,
@@ -155,7 +163,7 @@ impl Worker for SlotReclamationWorker {
         &'a self,
         ctx: &'a WorkerContext,
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
-        Box::pin(async move { self.run_cycle_at(ctx, now_unix_nanos()).await })
+        Box::pin(async move { self.run_cycle_at(ctx, self.clock.unix_nanos()).await })
     }
 }
 
@@ -169,7 +177,9 @@ async fn do_reclaim_cycle(
         return Ok(0);
     };
     let grace_nanos = worker.grace_nanos();
-    let started = Instant::now();
+    let clock = &worker.clock;
+    let started = clock.monotonic_now();
+    let elapsed = || clock.monotonic_now().saturating_duration_since(started);
     let mut total_reclaimed = 0usize;
     for metadata in ctx.ops.executor.stores.sweep_targets() {
         // Scan tombstones that have reached their restore deadline.
@@ -208,7 +218,7 @@ async fn do_reclaim_cycle(
         // ── Reclaim phase: one wtxn per memory. ────────────
         let mut reclaimed = 0usize;
         for id in candidates {
-            if started.elapsed() >= cfg.max_runtime {
+            if elapsed() >= cfg.max_runtime {
                 break;
             }
             if ctx.is_shutdown() {
@@ -228,15 +238,23 @@ async fn do_reclaim_cycle(
 
         trace!(
             reclaimed,
-            cycle_ms = started.elapsed().as_millis() as u64,
+            cycle_ms = elapsed().as_millis() as u64,
             "slot reclamation cycle"
         );
         total_reclaimed = total_reclaimed.saturating_add(reclaimed);
     }
-    cfg.max_runtime = cfg.max_runtime.saturating_sub(started.elapsed());
+    // The space sweep runs only in the time the tombstone scan left.
+    cfg.max_runtime = cfg.max_runtime.saturating_sub(elapsed());
     let space_reclaimed = worker
         .pass
-        .get_or_init(|| PlacementPass::new(worker.writer.clone(), row_budget, "slot reclaim"))
+        .get_or_init(|| {
+            PlacementPass::new(
+                worker.writer.clone(),
+                row_budget,
+                "slot reclaim",
+                worker.clock.clone(),
+            )
+        })
         .run_cycle(ctx, &cfg, |namespace, space, _, budget| {
             worker
                 .owner
@@ -289,13 +307,6 @@ fn reclaim_one(
         )
         .map_err(|e| WorkerError::Ops(e.to_string()))?;
     Ok(true)
-}
-
-fn now_unix_nanos() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -401,7 +412,9 @@ mod tests {
         owner.fail_next.set(true);
         let mut config = WorkerConfig::defaults_for(WorkerKind::SlotReclamation);
         config.batch_size = 2;
-        let worker = SlotReclamationWorker::new(writer, owner.clone()).with_config(config);
+        let worker =
+            SlotReclamationWorker::new(writer, owner.clone(), Rc::new(crate::SystemWorkerClock))
+                .with_config(config);
 
         assert!(matches!(
             worker.run_cycle_at(&ctx, 123).await,
@@ -423,12 +436,79 @@ mod tests {
     async fn placement_reclaim_stops_before_next_space_on_shutdown() {
         let (_root, writer, ctx, mut owner) = placement_fixture();
         Rc::get_mut(&mut owner).unwrap().shutdown_after_visit = Some(ctx.shutdown.clone());
-        let worker = SlotReclamationWorker::new(writer, owner.clone());
+        let worker =
+            SlotReclamationWorker::new(writer, owner.clone(), Rc::new(crate::SystemWorkerClock));
 
         assert_eq!(worker.run_cycle_at(&ctx, 123).await.unwrap(), 1);
         assert!(ctx.is_shutdown());
         assert_eq!(owner.calls.borrow().len(), 1);
         assert_eq!(owner.calls.borrow()[0].0, SpaceId::from([1; 16]));
+    }
+
+    /// A clock whose every monotonic reading is `step` later than the one before, at one
+    /// fixed Unix instant.
+    struct SteppingClock {
+        start: std::time::Instant,
+        step: Duration,
+        readings: Cell<u32>,
+        unix_nanos: u64,
+    }
+
+    impl SteppingClock {
+        fn new(step: Duration, unix_nanos: u64) -> Rc<Self> {
+            Rc::new(Self {
+                start: std::time::Instant::now(),
+                step,
+                readings: Cell::new(0),
+                unix_nanos,
+            })
+        }
+    }
+
+    impl WorkerClock for SteppingClock {
+        fn unix_nanos(&self) -> u64 {
+            self.unix_nanos
+        }
+
+        fn monotonic_now(&self) -> std::time::Instant {
+            let reading = self.readings.get();
+            self.readings.set(reading + 1);
+            self.start + self.step * reading
+        }
+    }
+
+    /// The space sweep runs only in the time the tombstone scan left of the cycle's limit:
+    /// once the scan has used more than half the limit, a sweep step that takes as long again
+    /// is already past the rest, so the sweep visits no space.
+    #[tokio::test]
+    async fn the_space_sweep_runs_only_in_the_time_the_tombstone_scan_left() {
+        let mut config = WorkerConfig::defaults_for(WorkerKind::SlotReclamation);
+        config.max_runtime = Duration::from_secs(10);
+
+        let (_root, writer, ctx, owner) = placement_fixture();
+        let clock = SteppingClock::new(Duration::from_secs(6), 7);
+        let worker =
+            SlotReclamationWorker::new(writer, owner.clone(), clock).with_config(config.clone());
+        assert_eq!(worker.run_cycle_at(&ctx, 123).await.unwrap(), 0);
+        assert!(owner.calls.borrow().is_empty());
+
+        let (_root, writer, ctx, owner) = placement_fixture();
+        let clock = SteppingClock::new(Duration::from_secs(1), 7);
+        let worker = SlotReclamationWorker::new(writer, owner.clone(), clock).with_config(config);
+        assert_eq!(worker.run_cycle_at(&ctx, 123).await.unwrap(), 3);
+        assert_eq!(owner.calls.borrow().len(), 3);
+    }
+
+    /// A scheduled cycle decides at the instant its clock reads, and every space it sweeps
+    /// is reclaimed as of that one instant.
+    #[tokio::test]
+    async fn a_scheduled_cycle_reclaims_as_of_its_clocks_instant() {
+        let (_root, writer, ctx, owner) = placement_fixture();
+        let clock = SteppingClock::new(Duration::ZERO, 1_700_000_000_000_000_000);
+        let worker = SlotReclamationWorker::new(writer, owner.clone(), clock);
+        assert_eq!(Worker::run_cycle(&worker, &ctx).await.unwrap(), 3);
+        let instants: Vec<_> = owner.calls.borrow().iter().map(|call| call.1).collect();
+        assert_eq!(instants, [1_700_000_000_000_000_000; 3]);
     }
 
     /// A fixture store with key material attached.
@@ -741,7 +821,8 @@ mod tests {
     fn memories_forget_grace_reaches_workers() {
         let configured_grace = ForgetGrace::new(Duration::from_secs(2)).unwrap();
         let (_root, writer, _ctx, owner) = placement_fixture();
-        let reclaim = SlotReclamationWorker::new(writer, owner).with_forget_grace(configured_grace);
+        let reclaim = SlotReclamationWorker::new(writer, owner, Rc::new(crate::SystemWorkerClock))
+            .with_forget_grace(configured_grace);
         let collect = crate::EntityCollectWorker::new().with_forget_grace(configured_grace);
         assert_eq!(collect.grace_period(), configured_grace.duration());
 
