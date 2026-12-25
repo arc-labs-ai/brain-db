@@ -81,13 +81,14 @@ async fn forget(
     forgotten
 }
 
-fn restored_events(data_dir: &Path, space: Space) -> Vec<u128> {
+/// A stopped space's committed journal: its tail position and every retained event.
+fn journal(data_dir: &Path, space: Space) -> (u64, Vec<WriteEvent>) {
     let (_, records) = support_derived::active_records(data_dir, space, None);
     let db = MetadataDb::open(records).expect("open stopped space records");
     let txn = db.read_txn().expect("read committed journal");
     let tail = read_status(&txn).expect("journal status").event_tail();
     let mut position = 0;
-    let mut restored = Vec::new();
+    let mut journaled = Vec::new();
     while position < tail {
         let (missed, events) = read_events(&txn, position, 64)
             .expect("read journal page")
@@ -96,12 +97,21 @@ fn restored_events(data_dir: &Path, space: Space) -> Vec<u128> {
         assert!(!events.is_empty(), "journal page must advance to its tail");
         for item in events {
             position = item.position();
-            if let WriteEvent::Restored { memory_id, .. } = item.event() {
-                restored.push(u128::from_be_bytes(memory_id));
-            }
+            journaled.push(item.event());
         }
     }
-    restored
+    (tail, journaled)
+}
+
+fn restored_events(data_dir: &Path, space: Space) -> Vec<u128> {
+    journal(data_dir, space)
+        .1
+        .into_iter()
+        .filter_map(|event| match event {
+            WriteEvent::Restored { memory_id, .. } => Some(u128::from_be_bytes(memory_id)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -186,6 +196,7 @@ async fn memories_restore_requires_grant_and_original_subject_in_exact_space() {
     assert_restored(&mut client, request.clone(), RestoreOutcome::AlreadyActive).await;
     drop(client);
     server.stop().await;
+    assert_eq!(restored_events(data.path(), home), vec![memory_id]);
 
     let server = support_harness::start_with_real_keystore_drain_disabled(data.path()).await;
     let mut client = Client::connect(&server, &[home.namespace]).await;
@@ -211,6 +222,19 @@ async fn memories_restore_requires_grant_and_original_subject_in_exact_space() {
     let forgotten = forget(&mut client, home, memory_id, ForgetMode::Hard).await;
     assert!(!forgotten.was_already_forgotten);
     assert_eq!(forgotten.restore_until, None);
+    drop(client);
+    server.stop().await;
+    let (erased_tail, erased_journal) = journal(data.path(), home);
+    assert!(
+        erased_journal.iter().all(|event| !matches!(
+            event,
+            WriteEvent::Restored { memory_id: named, .. } if u128::from_be_bytes(*named) == memory_id
+        )),
+        "a hard forget leaves no Restored notice naming the erased memory: {erased_journal:?}"
+    );
+
+    let server = support_harness::start_with_real_keystore_drain_disabled(data.path()).await;
+    let mut client = Client::connect(&server, &[home.namespace]).await;
     for _ in 0..2 {
         assert_lifecycle_refusal(
             &mut client,
@@ -229,7 +253,7 @@ async fn memories_restore_requires_grant_and_original_subject_in_exact_space() {
     }
     drop(client);
     server.stop().await;
-    assert_eq!(restored_events(data.path(), home), vec![memory_id]);
+    assert_eq!(journal(data.path(), home), (erased_tail, erased_journal));
     assert!(restored_events(data.path(), sibling).is_empty());
 }
 
