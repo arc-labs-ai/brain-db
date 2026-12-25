@@ -65,6 +65,7 @@ operation is per-shard; most listings fan out across shards.
 | `GET /v1/schema/review` | Predicate review queue — names the corpus coined that no schema declared |
 | `POST /v1/api-keys` / `GET /v1/api-keys` / `DELETE /v1/api-keys/{id}` | Mint, list and revoke scope-bound API keys |
 | `POST /v1/memories/{id}/restore?namespace=…` | Undo a soft FORGET within grace |
+| `POST /v1/erasure` | Erase one subject from every active space of a namespace and record a receipt (§11.1) |
 | `GET /v1/shards` / `POST /v1/shards` / `DELETE /v1/shards/{id}` | List, create and delete shards |
 
 Specified in this section and **not built**:
@@ -302,6 +303,68 @@ Fails if:
 - The current time is at or after the forget time plus the configured `[memory] forget_grace`, including when reclamation has yet to run.
 
 This is admin-only because it can resurrect data the agent expected to be gone. Compliance-sensitive.
+
+### 11.1 Erase a subject — `POST /v1/erasure`
+
+```
+POST /v1/erasure
+{"namespace": "<name>", "subject": {"name": "<subject string>"} | {"hex": "<32 hex>"},
+ "phase2_deadline_hours": <u64 > 0>, "endpoints": [{"endpoint", "retention", "trains_on_prompts"}] | null}
+```
+
+Irreversibly erases one subject from every active space of the namespace. The
+order is the guarantee: legal holds are consulted in every active space first,
+so a hold anywhere refuses the request with nothing applied; then each space's
+generation destroys the subject's key and removes its memories and attributable
+state; then one receipt is recorded. A hold that arrives after the first space
+was erased preserves the space it covers.
+
+**The subject is named exactly one way.**
+
+- `{"name": …}` is the string the application writes with: 1 to 256 bytes of
+  printable ASCII (`0x21`–`0x7E`), matched byte for byte. The engine derives the
+  space-scoped subject id in each active space and erases each space under its
+  own id. The name is never logged, written to the WAL, stored in the receipt or
+  echoed in a reply or refusal; only the derived ids travel past intake.
+- `{"hex": …}` is one nonzero 16-byte subject id, applied unchanged in every
+  active space, so a hold in any active space refuses it.
+
+`phase2_deadline_hours` is required and never defaulted. `endpoints` states the
+provider retention declarations; absent or `null` leaves them unstated, and an
+empty list states there are none.
+
+**Success.** `200` with `namespace`, `subjects` — one `{space, subject_id}` pair
+in hex per erased space — `spaces` (the same spaces, in the same order),
+`receipt_seq`, the erasure counts, `not_reached_count` and `receipt`, the
+rendered receipt with one `space [..]: subject [..]` line per pair and the full
+not-reached register. The receipt stores the same pairs and nothing erasable.
+`207` reports a space that failed or a hold placed mid-run: that space is
+listed in `errors` or `holds_arrived_mid_run` and left out of `subjects`,
+`spaces` and the receipt.
+
+**Refusals.** A request refusal is an `application/problem+json` Problem with
+`type`, `title`, `status`, `code`, `detail`, `instance` (the path, without its
+query) and `trace_id` (equal to `x-request-id`), and it writes nothing:
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `request.malformed` | The body is not parseable JSON |
+| 422 | `validation.failed` | One field error: `required` for a missing `namespace` or `phase2_deadline_hours`; `unknown` for any other key, the retired `subject_hex` included, named without its value; `invalid` for a non-object body, both or neither selector forms, a null or unrecognised selector, an invalid name, a malformed or all-zero hex id, a zero or non-integer deadline, or malformed `endpoints` |
+
+Other outcomes: `401` from the operator gate (§19); `503` when no erasure
+driver is configured, answered before the body is read; `413` for a body over
+the admin limit; `409` with `error: "legal_hold"` naming every covering hold,
+before any change; `404` for an unknown namespace, no active space, or every
+space deleted during the run; `500` when no space could be erased, or when
+keys were destroyed and the receipt could not be recorded.
+
+**Store prerequisite.** Erasure reads only stores written by the current build.
+Receipt chains and settlement data recorded by earlier builds are not read and
+are not migrated, so this contract holds on stores this build created.
+
+The handler is `crates/brain-server/src/admin/handlers/erasure.rs`, the shard
+side `crates/brain-server/src/admin/subject_eraser.rs`, and the receipt
+`crates/brain-metadata/src/erasure_receipt.rs`.
 
 ## 12. Plan inspection — `QUERY_EXPLAIN` and `QUERY_TRACE`
 
