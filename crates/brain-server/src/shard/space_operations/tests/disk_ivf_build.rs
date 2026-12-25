@@ -85,22 +85,27 @@ pub async fn encode_vector(
     write.await.unwrap();
 }
 
-/// The index's state once its build and load ended.
-pub async fn settled(vectors: &ResidentSpaceVectors) -> DiskIvfState {
-    for _ in 0..5_000 {
-        let state = vectors.disk_ivf().state();
-        if !matches!(state, DiskIvfState::Building | DiskIvfState::Loading) {
-            return state;
-        }
-        glommio::timer::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("the build never ended");
+/// Join the shard after the test body and its shutdown finish.
+pub fn run_until_complete<F: Future<Output = ()> + 'static>(
+    body: impl FnOnce() -> F + Send + 'static,
+) {
+    glommio::LocalExecutorBuilder::default()
+        .spawn(body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The index's state once the background build releases the shard seat.
+pub async fn settled(owner: &SpaceOperations, vectors: &ResidentSpaceVectors) -> DiskIvfState {
+    let _seat = owner.disk_ivf_build_seat.acquire().await.unwrap();
+    vectors.disk_ivf().state()
 }
 
 #[test]
 fn a_base_build_places_every_active_vector_once_in_a_chunk_its_keys_reopen() {
     let fixture = Fixture::new();
-    run_on_shard(move || async move {
+    run_until_complete(move || async move {
         let (wal, drain) = channel_wal_sink();
         let owner = Arc::new(
             SpaceOperations::new(
@@ -137,7 +142,7 @@ fn a_base_build_places_every_active_vector_once_in_a_chunk_its_keys_reopen() {
             lists
         );
         assert_eq!(
-            settled(&vectors).await,
+            settled(&owner, &vectors).await,
             DiskIvfState::Ready {
                 lists,
                 codes: MEMORIES,

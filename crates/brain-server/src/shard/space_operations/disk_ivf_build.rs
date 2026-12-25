@@ -1,8 +1,8 @@
 //! The background base build and view load of a resident generation's disk
 //! IVF index.
 //!
-//! A recall whose plan asked for the disk tier starts at most one build per
-//! generation (`DiskIvf::begin_build` admits one caller). On the blocking
+//! A recall whose plan asked for the disk tier can take its shard’s build seat.
+//! On the blocking
 //! pool the build opens the generation's vector index store, writes and
 //! publishes a base manifest with its placements when the store holds none,
 //! then loads the published view under the shard's vector budget. A build
@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use brain_metadata::memory_ivf::MemoryIvfError;
 use brain_planner::executor::{
-    build_base, with_vector_snapshot, BaseRows, BaseSummary, BuildError, DiskIvfState, DiskIvfView,
-    IvfCalibration, ResidentSpaceRecordsError, ResidentSpaceVectors, SpaceIvfKeys, VectorBudget,
+    build_base, with_vector_snapshot_on, BaseRows, BaseSummary, BuildError, DiskIvfState,
+    DiskIvfView, IvfCalibration, ResidentSpaceRecordsError, ResidentSpaceVectors, SpaceIvfKeys,
+    VectorBudget,
 };
 use brain_storage::vector_index::{IndexBinding, VectorIndexError, VectorIndexStore};
 use tracing::Instrument;
@@ -47,6 +48,7 @@ enum BuildOutcome {
     },
     /// The generation left residency or another caller owns its load.
     Withdrawn,
+    BudgetUnavailable,
     /// A step failed before the view reached the budget.
     Failed(BuildFailure),
 }
@@ -67,6 +69,7 @@ impl BuildOutcome {
                 ..
             } => "load_failed",
             Self::Offered { .. } | Self::Withdrawn => "withdrawn",
+            Self::BudgetUnavailable => "build_over_budget",
             Self::Failed(_) => "failed",
         }
     }
@@ -100,6 +103,8 @@ impl BuildOutcome {
                     chunks = built.map_or(0, |summary| summary.chunks()),
                     chunk_bytes = built.map_or(0, |summary| summary.chunk_bytes()),
                     calibration_queries = built.map_or(0, |summary| summary.calibration_queries()),
+                    sample_vectors = built.map_or(0, |summary| summary.sample_vectors()),
+                    sample_bytes = built.map_or(0, |summary| summary.sample_bytes()),
                     calibrated_depth = built
                         .and_then(|summary| summary.calibrated_depth())
                         .map_or(0, |depth| depth.get()),
@@ -107,7 +112,7 @@ impl BuildOutcome {
                     "disk ivf index loaded"
                 );
             }
-            Self::Offered { .. } | Self::Withdrawn => {
+            Self::Offered { .. } | Self::Withdrawn | Self::BudgetUnavailable => {
                 tracing::debug!(outcome, build_ms, "disk ivf index build ended");
             }
             Self::Failed(error) => tracing::warn!(
@@ -130,6 +135,9 @@ impl SpaceOperations {
         vectors: &Arc<ResidentSpaceVectors>,
         calibration: IvfCalibration,
     ) {
+        let Ok(seat) = Arc::clone(&self.disk_ivf_build_seat).try_acquire_owned() else {
+            return;
+        };
         if !vectors.disk_ivf().begin_build() {
             return;
         }
@@ -138,16 +146,17 @@ impl SpaceOperations {
             namespace_id = key.namespace().raw(),
             space_id = %key.space().0,
         );
-        glommio::spawn_local(
-            build_disk_ivf(
-                Arc::downgrade(self),
-                key,
-                Arc::downgrade(vectors),
-                Arc::clone(&self.vector_budget),
-                calibration,
-            )
-            .instrument(span),
-        )
+        let build = build_disk_ivf(
+            Arc::downgrade(self),
+            key,
+            Arc::downgrade(vectors),
+            Arc::clone(&self.vector_budget),
+            calibration,
+        );
+        glommio::spawn_local(async move {
+            let _seat = seat;
+            build.instrument(span).await;
+        })
         .detach();
     }
 }
@@ -191,8 +200,12 @@ fn build_and_load(
     let disk = vectors.disk_ivf();
     let records = read.records();
     let keys = SpaceIvfKeys::new(read.keys(), records.identity());
-    let (store, binding, built) = match publish_base(read, &keys, calibration) {
+    let (store, binding, built) = match publish_base(read, &keys, budget, calibration) {
         Ok(published) => published,
+        Err(BuildFailure::Build(BuildError::OverBudget)) => {
+            disk.build_abandoned();
+            return BuildOutcome::BudgetUnavailable;
+        }
         Err(error) => {
             disk.build_abandoned();
             return BuildOutcome::Failed(error);
@@ -231,12 +244,16 @@ fn build_and_load(
 fn publish_base(
     read: &SlotRead,
     keys: &SpaceIvfKeys<'_>,
+    budget: &VectorBudget,
     calibration: IvfCalibration,
 ) -> Result<(VectorIndexStore, IndexBinding, Option<BaseSummary>), BuildFailure> {
     let records = read.records();
-    let rows = with_vector_snapshot::<_, BuildError>(records, read.keys(), |snapshot| {
-        BaseRows::read(snapshot)
-    })?;
+    let pinned = records.pin_snapshot()?;
+    let phase = pinned.phase();
+    let rows =
+        with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
+            BaseRows::read(snapshot, budget, calibration)
+        })?;
     let binding = IndexBinding::new(
         records.identity(),
         records.records_file_identity(),
@@ -246,10 +263,14 @@ fn publish_base(
     if store.chain().is_some() {
         return Ok((store, binding, None));
     }
-    // The first manifest of an index is its first base.
-    let sequence = 1;
-    let (manifest, commit, summary) =
-        build_base(rows, &mut store, keys, sequence, calibration)?.into_parts();
+    let trained = rows.train()?;
+    let (manifest, commit, summary, _workspace) =
+        with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
+            // The first manifest of an index is its first base.
+            build_base(trained, snapshot, &mut store, keys, 1, calibration)
+        })?
+        .into_parts();
+    drop(pinned);
     records.publish_disk_ivf(&mut store, manifest, &commit)?;
     Ok((store, binding, Some(summary)))
 }

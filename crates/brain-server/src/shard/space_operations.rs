@@ -210,6 +210,7 @@ pub struct SpaceOperations {
     vector_costs: Arc<VectorAccessCosts>,
     /// The shard's shared bytes for resident vector indexes and decoded chunks.
     vector_budget: Arc<VectorBudget>,
+    disk_ivf_build_seat: Arc<Semaphore>,
     /// The recall fraction disk IVF probes are planned and their builds calibrated to reach.
     ivf_recall_target: RecallTarget,
     /// Threads one memory ANN build step codes and links its rows on: the shard's share of
@@ -545,6 +546,7 @@ impl SpaceOperations {
                 ivf_recall_target,
             )),
             vector_budget,
+            disk_ivf_build_seat: Arc::new(Semaphore::new(1)),
             ivf_recall_target,
             ann_build_workers: NonZeroUsize::new(
                 brain_core::bounds::active().blocking_lanes().min(),

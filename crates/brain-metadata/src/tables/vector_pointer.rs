@@ -452,6 +452,33 @@ impl<'txn> PlacementReader<'txn> {
         })
     }
 
+    /// Visit this space's vector-bearing rows in segment and frame order.
+    pub fn visit_rows<E: From<VectorPointerOpError>>(
+        &self,
+        mut visit: impl FnMut(MemoryMetadata) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let start = placement_key(self.scope, 0, 0, [0; 16]);
+        let end = placement_key(self.scope, u64::MAX, u64::MAX, [u8::MAX; 16]);
+        for entry in self
+            .placements
+            .range(start..=end)
+            .map_err(VectorPointerOpError::from)?
+        {
+            let (key, _) = entry.map_err(VectorPointerOpError::from)?;
+            let key = key.value();
+            self.require_pointer(key)?;
+            let row = owning_row(&self.memories, key.4)?;
+            if !self.scope.owns(row.namespace_id, row.space_id_bytes) {
+                return Err(VectorPointerOpError::from(redb::StorageError::Corrupted(
+                    "vector placement index has a foreign memory row".into(),
+                ))
+                .into());
+            }
+            visit(row)?;
+        }
+        Ok(())
+    }
+
     pub fn first_segment(
         &self,
         from: u64,

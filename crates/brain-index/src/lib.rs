@@ -42,6 +42,7 @@ pub mod persistence;
 pub mod rabitq;
 pub mod rebuild;
 mod seeded;
+pub use seeded::SeededStream;
 pub mod semantic_retriever;
 pub mod shared;
 pub mod space_vector_source;

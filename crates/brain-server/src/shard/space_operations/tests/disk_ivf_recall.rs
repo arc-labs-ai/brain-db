@@ -13,7 +13,7 @@ use brain_protocol::{
     ForgetMode, ForgetRequest, RecallRequest, RecallResponseFrame, RequestBody, ResponseBody,
 };
 
-use super::disk_ivf_build::{distinct_vector, encode_vector, settled};
+use super::disk_ivf_build::{distinct_vector, encode_vector, run_until_complete, settled};
 use super::isolation::{recall_context, recall_request};
 use super::*;
 
@@ -34,15 +34,6 @@ const MEASURED_SAMPLES: u32 = 10_000;
 /// Recalls that may pass before the plan's rest spread is measured and it asks for an
 /// index: the spread needs two samples, so the third recall asks.
 const RECALLS_BEFORE_INDEX: usize = 6;
-
-/// Join the shard after the test's recall and shutdown have completed.
-fn run_until_complete<F: Future<Output = ()> + 'static>(body: impl FnOnce() -> F + Send + 'static) {
-    glommio::LocalExecutorBuilder::default()
-        .spawn(body)
-        .unwrap()
-        .join()
-        .unwrap();
-}
 
 /// The cue's direction: the fixture embedder answers every cue with `VECTOR`.
 fn cue_unit() -> [f32; brain_core::VECTOR_DIM] {
@@ -181,7 +172,7 @@ async fn recall_until_disk_ready(
             break;
         }
     }
-    let state = settled(vectors).await;
+    let state = settled(owner, vectors).await;
     assert!(
         matches!(
             state,
@@ -369,8 +360,31 @@ fn a_probe_whose_share_ends_after_its_list_read_answers_partially() {
 
 #[test]
 fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
+    use tracing_subscriber::prelude::*;
+
+    struct AnnFinished(flume::Sender<()>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AnnFinished {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target().ends_with("::memory_ann_build")
+                && metadata.fields().field("steps").is_some()
+            {
+                let _ = self.0.try_send(());
+            }
+        }
+    }
+
     let fixture = Fixture::new();
     run_until_complete(move || async move {
+        let (finished, completion) = flume::bounded(1);
+        let subscriber = tracing_subscriber::registry().with(AnnFinished(finished));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _capture = tracing::dispatcher::set_default(&dispatch);
         let (owner, drain) = owner_with(&fixture, u64::MAX, false);
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
@@ -386,12 +400,11 @@ fn the_vector_budget_alone_moves_a_space_between_the_memory_and_disk_tiers() {
             wanted,
             "a space whose index fits asks for the in-memory index"
         );
-        for _ in 0..5_000 {
-            if matches!(vectors.memory_ann().pin().state(), AnnState::Ready { .. }) {
-                break;
-            }
-            glommio::timer::sleep(Duration::from_millis(1)).await;
-        }
+        completion.recv_async().await.unwrap();
+        assert!(matches!(
+            vectors.memory_ann().pin().state(),
+            AnnState::Ready { .. }
+        ));
         let frame = recall(&owner, &fixture, &ctx, traced_request()).await;
         assert!(
             matches!(planned(&frame).path, RecallTraceVectorPath::Ann),
