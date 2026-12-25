@@ -983,7 +983,8 @@ impl SpaceRecovery {
     }
 
     /// Replays one `SpaceSubjectErase` record into the generation that owns
-    /// it, as the live lane ran it: the subject's keys destroyed first, then
+    /// it. The generation's attribution indexes must be compatible before
+    /// the subject's keys are destroyed, then
     /// its rows swept step by step, the last step advancing the generation
     /// past the record. A rerun finds the keys destroyed and nothing left to
     /// sweep. A record of a retired generation is skipped. A record inside a
@@ -1002,6 +1003,14 @@ impl SpaceRecovery {
         };
         if owner.verify_through.is_some() {
             return Err(scope("WAL erases a subject inside a pending space repair"));
+        }
+        {
+            let txn = owner.db.statement_write_txn().map_err(unavailable)?;
+            owner
+                .pin
+                .require_encode_owner(&owner.db, &txn, owner.namespace, owner.placement)?;
+            brain_metadata::tables::entity_mention::open_relation_attribution_indexes(&txn)
+                .map_err(unavailable)?;
         }
         let signer = self
             .custody
@@ -9623,8 +9632,17 @@ define predicate met {
     }
 
     mod subject_erase {
+        use brain_core::{EntityId, ExtractorId, Relation, RelationId, RelationTypeId};
+        use brain_metadata::space_stats::GraphRowTable;
+        use brain_metadata::tables::entity_mention::{
+            RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
+        };
+        use brain_metadata::tables::relation::{
+            metadata_from_relation, RelationAttribution, RELATION_METADATA_TABLE,
+        };
         use brain_metadata::GenerationKeyError;
         use brain_storage::wal::payload::MAX_SPACE_SUBJECT_ERASE_LIMIT;
+        use redb::TableHandle;
 
         use super::*;
 
@@ -9766,6 +9784,106 @@ define predicate met {
                 Erased::read(&fixture, identity, binding),
                 Erased::complete(2)
             );
+        }
+
+        #[test]
+        fn subject_erase_replay_refuses_forward_only_attribution_before_destroying_key() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            {
+                let stores = stores_of(&fixture);
+                let recovery = recovery(&fixture);
+                recovery.apply(&stores, Lsn(1), &encode).unwrap();
+                recovery.finish(&stores).unwrap();
+            }
+            let scope = RowScope::new(fixture.namespace, identity.space());
+            let id = RelationId::from([9; 16]);
+            let attribution = (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                subject().to_bytes(),
+                id.to_bytes(),
+            );
+            let relation = Relation::new_root(
+                id,
+                RelationTypeId::from(1),
+                EntityId::from_bytes([5; 16]),
+                EntityId::from_bytes([6; 16]),
+                1.0,
+                vec![fixture.memory()],
+                ExtractorId::from(0),
+                1,
+                true,
+            );
+            let row = metadata_from_relation(&relation, scope, &RelationAttribution::Unattributed)
+                .unwrap();
+
+            {
+                let (pin, _, _) =
+                    select_fixture_generation(fixture.root.path(), fixture.namespace, TARGET);
+                let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+                let txn = db.write_txn().unwrap();
+                txn.open_table(RELATION_METADATA_TABLE)
+                    .unwrap()
+                    .put_graph_row(&txn, &id.to_bytes(), &row)
+                    .unwrap();
+                txn.open_table(RELATIONS_BY_SUBJECT_TABLE)
+                    .unwrap()
+                    .insert(attribution, ())
+                    .unwrap();
+                txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+                assert!(txn.delete_table(SUBJECTS_BY_RELATION_TABLE).unwrap());
+
+                txn.commit().unwrap();
+            }
+            let before = Erased::read(&fixture, identity, binding);
+            assert_eq!(before.key, SubjectKeyState::Live);
+            assert!(before.active);
+            assert_eq!(before.subject, Some(subject()));
+            fixture.write_wal(vec![
+                encode.wal_record(),
+                erase_record(&fixture, identity).wal_record(),
+            ]);
+
+            match spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))) {
+                Err(ShardError::Recovery(RecoveryError::SinkError {
+                    lsn: 2,
+                    source: MetadataSinkError::Transient(detail),
+                })) => assert!(
+                    detail.contains(SUBJECTS_BY_RELATION_TABLE.name()),
+                    "{detail}"
+                ),
+                Err(error) => panic!("unexpected startup refusal: {error}"),
+                Ok((handle, joiner)) => {
+                    drop(handle);
+                    joiner.join().unwrap();
+                    panic!("replay accepted incompatible relation attribution");
+                }
+            }
+
+            assert_eq!(Erased::read(&fixture, identity, binding), before);
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, TARGET);
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.read_txn().unwrap();
+            assert!(txn
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(id.to_bytes())
+                .unwrap()
+                .is_some());
+            assert!(txn
+                .open_table(RELATIONS_BY_SUBJECT_TABLE)
+                .unwrap()
+                .get(attribution)
+                .unwrap()
+                .is_some());
+
+            assert!(matches!(
+                txn.open_table(SUBJECTS_BY_RELATION_TABLE),
+                Err(redb::TableError::TableDoesNotExist(name))
+                    if name == SUBJECTS_BY_RELATION_TABLE.name()
+            ));
         }
 
         /// A crash after the subject's keys were destroyed and before the

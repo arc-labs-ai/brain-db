@@ -2,7 +2,8 @@
 //! space's lane.
 //!
 //! The erasure is refused whole while any legal hold covers the subject in
-//! the space. Otherwise one `SpaceSubjectErase` record is synced, and once it
+//! the space or the generation has incompatible relation attribution indexes.
+//! Once admitted, one `SpaceSubjectErase` record is synced, and once it
 //! is synced the erasure completes: the subject's payload key in the
 //! generation and every row-key wrapping beneath it are destroyed with signed
 //! records first, then the subject's memories are hard-forgotten and its
@@ -23,6 +24,7 @@ use brain_core::{EntityId, NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::{Destroyed, GenerationBindingId, LogSigner};
 use brain_metadata::erasure_receipt::ErasureCounts;
 use brain_metadata::legal_hold::legal_holds_covering_in_write;
+use brain_metadata::tables::entity_mention::open_relation_attribution_indexes;
 use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
     GenerationRootKeys, GenerationSubjectErased, LiveStoreReport, MetadataDb, RowScope,
@@ -254,7 +256,7 @@ impl SpaceOperations {
 }
 
 impl SubjectEraseWrite {
-    /// Refuse a held subject, then yield the erasure's record.
+    /// Check legal holds and generation attribution before yielding the erasure record.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceSubjectErasure, PendingSubjectErase> {
         self.try_stage(ctx).into()
     }
@@ -275,6 +277,11 @@ impl SubjectEraseWrite {
                 OpError::Conflict("the subject is under legal hold in this space".into()).into(),
             );
         }
+        ctx.records()
+            .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+                open_relation_attribution_indexes(&txn).map_err(unavailable)?;
+                Ok::<(), OpError>(())
+            })?;
         let payload = SpaceSubjectErasePayload::new(
             identity,
             ctx.namespace(),

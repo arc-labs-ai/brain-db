@@ -4,8 +4,16 @@
 //! erasure whole, and no other subject, space or generation changes.
 
 use brain_core::VECTOR_DIM;
+use brain_core::{EntityId, ExtractorId, Relation, RelationId, RelationTypeId};
 use brain_metadata::legal_hold::{legal_hold_set, HoldScope};
+use brain_metadata::space_stats::GraphRowTable;
 use brain_metadata::tables::entity_mention::{SubjectDataKeys, SubjectKeyState};
+use brain_metadata::tables::entity_mention::{
+    RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
+};
+use brain_metadata::tables::relation::{
+    metadata_from_relation, RelationAttribution, RELATION_METADATA_TABLE,
+};
 use brain_metadata::{
     work_pending_list, AutoEdgePolicy, LinkStageOutcome, ReportedStage, RowScope, SpaceLinkPolicy,
     SpaceSettlement, SpaceWork,
@@ -18,6 +26,8 @@ use brain_workers::workers::space_entity_index::EntityVector;
 use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationPortError;
 use brain_workers::SpaceLinkProposal;
+use redb::ReadableTable;
+use redb::{ReadableTableMetadata, TableHandle};
 use tracing::Instrument;
 
 use super::super::erasure::{SpaceSubjectEraseOutcome, SpaceSubjectErasure};
@@ -257,6 +267,123 @@ fn subject_erase_under_legal_hold_is_refused_whole() {
         let erasure = erase(&fixture, &owner, &drain, first, ALICE, 2).await;
         assert_eq!(erasure.memories(), 0);
         owner.close().await;
+    });
+}
+
+#[test]
+fn subject_erase_refuses_missing_reverse_attribution_before_append() {
+    assert_forward_only_refused(false);
+}
+
+#[test]
+fn subject_erase_refuses_empty_reverse_attribution_before_append() {
+    assert_forward_only_refused(true);
+}
+
+fn assert_forward_only_refused(empty_reverse: bool) {
+    let fixture = Fixture::new();
+    let identity = fixture.first;
+    let path = fixture.frame_paths(identity).records().to_path_buf();
+    let scope = RowScope::new(fixture.namespace, identity.space());
+    let id = RelationId::from([9; 16]);
+    let attribution = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        BOB.to_bytes(),
+        id.to_bytes(),
+    );
+    let relation = Relation::new_root(
+        id,
+        RelationTypeId::from(1),
+        EntityId::from_bytes([5; 16]),
+        EntityId::from_bytes([6; 16]),
+        1.0,
+        vec![fixture.memory(1)],
+        ExtractorId::from(0),
+        1,
+        true,
+    );
+    let row = metadata_from_relation(&relation, scope, &RelationAttribution::Unattributed).unwrap();
+    {
+        let db = MetadataDb::open(&path).unwrap();
+        let txn = db.write_txn().unwrap();
+        txn.open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .put_graph_row(&txn, &id.to_bytes(), &row)
+            .unwrap();
+        txn.open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .insert(attribution, ())
+            .unwrap();
+        txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+        assert!(txn.delete_table(SUBJECTS_BY_RELATION_TABLE).unwrap());
+        if empty_reverse {
+            txn.open_table(SUBJECTS_BY_RELATION_TABLE).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let caller = encode_as(&fixture, &owner, &drain, identity, Some(BOB), 1, 1).await;
+        let refusal = futures_lite::future::race(
+            owner.clone().erase_space_subject(
+                fixture.namespace,
+                identity.space(),
+                BOB,
+                RequestId::from([0xB0; 16]),
+            ),
+            async {
+                let message = drain.recv_async().await.unwrap();
+                panic!(
+                    "incompatible attribution staged {} WAL records",
+                    message.records.len()
+                );
+            },
+        )
+        .await;
+        assert!(
+            matches!(&refusal,
+                Err(OpError::NamespaceStorageUnavailable { detail })
+                    if detail.contains(SUBJECTS_BY_RELATION_TABLE.name())
+            ),
+            "{refusal:?}"
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        assert!(!entity_vectors_marked(&fixture, identity));
+        assert_eq!(
+            inspect(&owner, &caller, fixture.memory(1)).await.unwrap(),
+            TEXT
+        );
+        let keys = published_keys(&fixture, &owner, identity).await;
+        assert_eq!(keys.keys().subject_key_state(BOB), SubjectKeyState::Live);
+        drop(keys);
+        owner.close().await;
+        let db = MetadataDb::open(&path).unwrap();
+        let txn = db.read_txn().unwrap();
+        assert!(txn
+            .open_table(RELATION_METADATA_TABLE)
+            .unwrap()
+            .get(id.to_bytes())
+            .unwrap()
+            .is_some());
+        assert!(txn
+            .open_table(RELATIONS_BY_SUBJECT_TABLE)
+            .unwrap()
+            .get(attribution)
+            .unwrap()
+            .is_some());
+
+        match txn.open_table(SUBJECTS_BY_RELATION_TABLE) {
+            Ok(reverse) => {
+                assert!(empty_reverse);
+                assert!(reverse.is_empty().unwrap());
+            }
+            Err(redb::TableError::TableDoesNotExist(name)) => {
+                assert!(!empty_reverse);
+                assert_eq!(name, SUBJECTS_BY_RELATION_TABLE.name());
+            }
+            Err(error) => panic!("opening reverse attribution: {error}"),
+        }
     });
 }
 
