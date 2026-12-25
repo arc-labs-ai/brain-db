@@ -674,8 +674,9 @@ impl Relation {
     /// Whether a walk judged at `at` follows a relation by default: an
     /// affirmed actual or habitual relation always, and an affirmed planned or
     /// scheduled one once its stated start (`valid_from`) has come by `at`.
-    /// A plan with no stated start never comes to pass on its own; it is
-    /// walked only when the caller asks for qualified relations.
+    /// A plan with no stated start (`None`) never comes to pass on its own;
+    /// it is walked only when the caller asks for qualified relations. Every
+    /// stated start is an instant, the first representable one included.
     #[must_use]
     pub fn is_walkable_at(
         polarity: Polarity,
@@ -686,7 +687,7 @@ impl Relation {
         Self::is_default_traversable(polarity, modality)
             || (polarity == Polarity::Affirmed
                 && matches!(modality, Modality::Planned | Modality::Scheduled)
-                && valid_from.is_some_and(|start| start > 0 && start <= at))
+                && valid_from.is_some_and(|start| start <= at))
     }
 
     /// Set the validated interval and properties on a relation.
@@ -973,12 +974,16 @@ mod hierarchy_tier_tests {
                 None,
                 u64::MAX
             ));
-            assert!(!Relation::is_walkable_at(
-                Polarity::Affirmed,
-                modality,
-                Some(0),
-                u64::MAX
-            ));
+            // A plan stated to start at the first representable instant is
+            // dated: it has come to pass at that instant and every later one.
+            for at in [0, 1, u64::MAX] {
+                assert!(Relation::is_walkable_at(
+                    Polarity::Affirmed,
+                    modality,
+                    Some(0),
+                    at
+                ));
+            }
             assert!(!Relation::is_walkable_at(
                 Polarity::Denied,
                 modality,

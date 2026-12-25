@@ -616,10 +616,11 @@ impl<'a> StanceRows<'a> {
 }
 
 /// The substrate no longer believes `stmt` as current truth: it was
-/// superseded, or its validity window has closed.
+/// superseded, or its validity window has closed by `now`. An open end
+/// (`None`) never closes; every stated end is an instant, the first
+/// representable one included.
 fn statement_is_closed(stmt: &Statement, now: u64) -> bool {
-    stmt.superseded_by.is_some()
-        || (stmt.valid_to_unix_nanos.is_some_and(|t| t > 0) && stmt.validity().has_ended_by(now))
+    stmt.superseded_by.is_some() || stmt.validity().has_ended_by(now)
 }
 
 /// Memories evidencing a live Fact that disagrees with `stmt` on the same
@@ -1117,6 +1118,47 @@ mod tests {
     const OBS: &str = "linear-sandbox is blocked by the OAuth login flow";
     const CONTEXT: &str = "Actually, switch linear-sandbox over to Playwright instead of \
                            Gymnasium; the browser-native actions matter more than we thought.";
+
+    fn fact_valid(from: Option<u64>, to: Option<u64>) -> Statement {
+        Statement {
+            valid_from_unix_nanos: from,
+            valid_to_unix_nanos: to,
+            ..Statement::new_root(
+                StatementId::new(),
+                brain_core::StatementKind::Fact,
+                SubjectRef::Entity(brain_core::EntityId::new()),
+                brain_core::PredicateId::from(1),
+                StatementObject::Value(brain_core::StatementValue::Text("open".into())),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Asserted,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                brain_core::EvidenceRef::default(),
+                brain_core::ExtractorId::from(0),
+                1,
+                1,
+            )
+        }
+    }
+
+    /// A stated end closes the statement from that instant on, the first
+    /// representable instant included; an open end never closes it.
+    #[test]
+    fn a_statement_closes_at_every_stated_end_and_never_at_an_open_one() {
+        for now in [0, 1, u64::MAX] {
+            assert!(
+                statement_is_closed(&fact_valid(None, Some(0)), now),
+                "now {now}"
+            );
+            assert!(
+                !statement_is_closed(&fact_valid(None, None), now),
+                "now {now}"
+            );
+        }
+        let window = fact_valid(Some(10), Some(20));
+        assert!(!statement_is_closed(&window, 19));
+        assert!(statement_is_closed(&window, 20));
+    }
 
     #[test]
     fn classify_separates_qualified_stance_and_context() {
