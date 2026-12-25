@@ -1743,3 +1743,95 @@ fn the_first_probe_is_priced_within_a_factor_of_four_of_its_measured_time() {
         probe.rows_visited()
     );
 }
+
+/// While another reader holds the generation's segment handles, a lane with a share waits for
+/// them only until its share ends: it reads no row, answers partially, and the recall answers
+/// within its deadline instead of waiting for the holder.
+#[test]
+fn a_lane_waits_for_held_segment_handles_only_until_its_share_ends() {
+    let rows = 100;
+    let cue = "fixture";
+    let query = axis(1);
+    let memories: Vec<_> = (1..=rows).map(|slot| Memory::new(slot, query)).collect();
+    let (records, _dir) = Generation::resident(&memories, cue);
+    let identity = records.identity();
+    let read = records.try_read(identity).unwrap();
+    let vectors = ResidentSpaceVectors::new(identity, SlotStoreBounds::default());
+    let costs = VectorAccessCosts::default();
+    // A scan far longer than the request, and a measured rest of execution that leaves the
+    // lane about a tenth of the deadline.
+    costs.record_exact(Duration::from_secs(3600), 1);
+    for _ in 0..2 {
+        vectors
+            .recall_costs()
+            .record_rest(Duration::from_millis(900));
+    }
+
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let lane = std::thread::scope(|scope| {
+        let holder = &read;
+        scope.spawn(move || {
+            holder
+                .with_scoped_snapshot(
+                    |error| error,
+                    |txn, _| {
+                        let (held_for, _) = holder.with_frame_reader(txn, 0, |_| {
+                            held.send(()).unwrap();
+                            let _ = released.recv_timeout(Duration::from_secs(5));
+                            Ok::<(), ResidentSpaceRecordsError>(())
+                        });
+                        held_for
+                    },
+                )
+                .unwrap();
+        });
+        holding.recv().unwrap();
+
+        let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(1), Arc::default());
+        let scope = QueryScope::from_authorized(identity);
+        let limit = NonZeroUsize::MIN.get();
+        let bound = BoundQuery::new(
+            scope,
+            Some(cue),
+            Some(VECTOR_DIM),
+            RowPredicateSummary::Unfiltered,
+            limit,
+            deadline.expires_at(),
+        )
+        .unwrap();
+        let semantic = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, limit).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(semantic, limit).unwrap());
+        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+        let inputs = ExactRecallInputs::new(cue, Some((MODEL, &query)), 0.0)
+            .with_memory_access(&vectors, &costs);
+        let config = PlannerConfig::default();
+        let answer = read
+            .plan_and_execute_recall(
+                deadline,
+                inputs,
+                |_| true,
+                |_| Ok(keys()),
+                false,
+                (
+                    |stats| {
+                        let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+                        Ok(PhysicalPlan::lower_exact_recall_planned(
+                            &bound, &logical, None, &context,
+                        )
+                        .unwrap())
+                    },
+                    |error| error,
+                ),
+            )
+            .unwrap();
+        release.send(()).unwrap();
+        answer
+            .vector_outcome()
+            .expect("the recall ran its semantic lane")
+    });
+    assert_eq!(lane.path(), VectorPath::ExactBounded);
+    assert!(!lane.complete());
+    assert_eq!(lane.rows_visited(), 0);
+    assert_eq!(lane.rows_scored(), 0);
+}

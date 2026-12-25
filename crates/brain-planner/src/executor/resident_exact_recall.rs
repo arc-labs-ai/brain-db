@@ -4359,10 +4359,18 @@ impl ResidentSpaceUse {
         let threshold = lane.threshold;
         context.check()?;
         let keep = usize::try_from(lane.budget.candidates()).unwrap_or(usize::MAX);
-        let (lane_read, reads) = self.with_frame_reader(
-            snapshot.txn,
-            RECALL_FRAME_CACHE_BYTES,
-            |reader| -> RecallResult<VectorPathRun> {
+        let started = Instant::now();
+        // A lane with a share waits for the generation's segment handles only until its
+        // share ends; past it the lane answers partially, unread, like a scan stopped there.
+        let share_end = match rows {
+            VectorRows::Prepared(_) => None,
+            _ => lane
+                .access
+                .share()
+                .and_then(|share| share_from.unwrap_or(started).checked_add(share)),
+        };
+        let read_lane =
+            |reader: &mut GenerationFrameReader<'_, '_>| -> RecallResult<VectorPathRun> {
                 run_vector_path(
                     VectorPathPlan {
                         access: lane.access,
@@ -4406,8 +4414,36 @@ impl ResidentSpaceUse {
                         Ok(Some(score))
                     },
                 )
+            };
+        let (lane_read, reads) = match share_end {
+            Some(until) => match self.with_frame_reader_until(
+                snapshot.txn,
+                RECALL_FRAME_CACHE_BYTES,
+                until,
+                read_lane,
+            ) {
+                Some(read) => read,
+                None => {
+                    let outcome = VectorLaneOutcome {
+                        path: lane.access.path(),
+                        regime: match (rows, lane.access.regime()) {
+                            (VectorRows::Scan, VectorRegime::OverMatches { .. }) => {
+                                VectorRegime::ScanFiltered
+                            }
+                            (_, regime) => regime,
+                        },
+                        rows_visited: 0,
+                        rows_scored: 0,
+                        elapsed: started.elapsed(),
+                        complete: false,
+                        frame_decodes: 0,
+                        frame_decode_time: Duration::ZERO,
+                    };
+                    return Ok((Vec::new(), outcome));
+                }
             },
-        );
+            None => self.with_frame_reader(snapshot.txn, RECALL_FRAME_CACHE_BYTES, read_lane),
+        };
         let VectorPathRun {
             candidates,
             mut outcome,

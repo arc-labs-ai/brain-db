@@ -103,7 +103,7 @@ use brain_storage::wal::{
 use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
@@ -331,7 +331,36 @@ impl FrameHandles {
         cache_budget_bytes: usize,
         read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
     ) -> (Result<T, E>, FrameReadWork) {
-        let mut handles = self.0.lock();
+        Self::read_held(self.0.lock(), rtxn, scope, cache_budget_bytes, read)
+    }
+
+    /// [`Self::with_reader`], waiting for the held segments only until `until`: `None`
+    /// when another reader still holds them then, and `read` never runs.
+    fn with_reader_until<T, E>(
+        &self,
+        until: Instant,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> Option<(Result<T, E>, FrameReadWork)> {
+        let handles = self.0.try_lock_until(until)?;
+        Some(Self::read_held(
+            handles,
+            rtxn,
+            scope,
+            cache_budget_bytes,
+            read,
+        ))
+    }
+
+    fn read_held<T, E>(
+        mut handles: MutexGuard<'_, SegmentHandles>,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
         let opens_before = handles.opens();
         let (result, decodes, decode_time, hits) = {
             let mut scan = handles.scan();
@@ -1478,6 +1507,22 @@ impl ResidentSpaceUse {
             .with_reader(rtxn, scope, cache_budget_bytes, read)
     }
 
+    /// [`Self::with_frame_reader`] for a read that must end by `until`: it waits for the
+    /// held segment handles only until then, and answers `None` without running `read`
+    /// when another reader still holds them.
+    pub fn with_frame_reader_until<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        cache_budget_bytes: usize,
+        until: Instant,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> Option<(Result<T, E>, FrameReadWork)> {
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        self.records
+            .frames
+            .with_reader_until(until, rtxn, scope, cache_budget_bytes, read)
+    }
+
     /// The generation's memory-embedding appender, held while the
     /// generation is resident.
     pub fn memory_frames(&self) -> &MemoryFrameSink {
@@ -2622,6 +2667,19 @@ impl ResidentSpaceRead {
     ) -> (Result<T, E>, FrameReadWork) {
         self.resident
             .with_frame_reader(rtxn, cache_budget_bytes, read)
+    }
+
+    /// Run `read` over the generation's held segment handles if they are free by `until`;
+    /// see [`ResidentSpaceRead::with_frame_reader_until`].
+    pub fn with_frame_reader_until<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        cache_budget_bytes: usize,
+        until: Instant,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> Option<(Result<T, E>, FrameReadWork)> {
+        self.resident
+            .with_frame_reader_until(rtxn, cache_budget_bytes, until, read)
     }
 
     /// The generation's vector frame directory.
