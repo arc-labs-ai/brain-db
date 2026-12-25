@@ -1223,9 +1223,11 @@ impl DerivedSearchFields {
     }
 
     /// The number of distinct source memories whose live facts or derived
-    /// documents hold the analyzed `term`, counted up to `cap`: reading stops
-    /// at `cap`. A fact holds a term in its subject, predicate label or
-    /// object, and every memory it cites holds it.
+    /// documents hold the analyzed `term`, counted up to `cap`. A fact holds a
+    /// term in its subject, predicate label or object, and every memory it
+    /// cites holds it. Each segment's sources are gathered as dictionary
+    /// ordinals and decoded once each, in one ordered pass over the source
+    /// dictionary, however many of the term's documents cite them.
     fn holders(
         &self,
         searcher: &Searcher,
@@ -1236,7 +1238,7 @@ impl DerivedSearchFields {
             LexicalError::Internal(format!("derived term holders: {error}"))
         };
         let mut sources: HashSet<[u8; 16]> = HashSet::new();
-        let mut source = Vec::with_capacity(16);
+        let mut ords = Vec::new();
         let readings = std::iter::once((self.text, "derived_source"))
             .chain(self.fact_text.iter().map(|&field| (field, "fact_source")));
         for (field, source_column) in readings {
@@ -1257,25 +1259,26 @@ impl DerivedSearchFields {
                 else {
                     continue;
                 };
+                ords.clear();
                 let mut doc = postings.doc();
                 while doc != TERMINATED {
                     if !segment.is_deleted(doc) {
-                        for ord in column.term_ords(doc) {
-                            source.clear();
-                            if column
-                                .ord_to_bytes(ord, &mut source)
-                                .map_err(|e| internal(&e))?
-                            {
-                                if let Ok(id) = <[u8; 16]>::try_from(source.as_slice()) {
-                                    sources.insert(id);
-                                }
-                            }
-                        }
-                        if sources.len() as u64 >= cap.get() {
-                            return Ok(cap.get());
-                        }
+                        ords.extend(column.term_ords(doc));
                     }
                     doc = postings.advance();
+                }
+                ords.sort_unstable();
+                ords.dedup();
+                column
+                    .dictionary()
+                    .sorted_ords_to_term_cb(&ords, |source| {
+                        if let Ok(id) = <[u8; 16]>::try_from(source) {
+                            sources.insert(id);
+                        }
+                    })
+                    .map_err(|e| internal(&e))?;
+                if sources.len() as u64 >= cap.get() {
+                    return Ok(cap.get());
                 }
             }
         }
