@@ -530,6 +530,8 @@ async fn auth_timeout_closes_unauthenticated_connection() {
 const FLAG_EOS: u8 = 1 << 7;
 const WRITE_TEXT: &str = "The fixture memory survives cancellation of its write.";
 const READ_CUE: &str = "Find the fixture memory.";
+#[cfg(feature = "wal-crash-test-hooks")]
+const UNGATED_CUE: &str = "Is the fixture memory recallable?";
 
 struct EmbedGate {
     entered: Notify,
@@ -656,7 +658,9 @@ impl<S: Subscriber> Layer<S> for ShardCancellationLayer {
         let metadata = event.metadata();
         let shard_event = metadata.target() == "brain_server::shard";
         #[cfg(feature = "wal-crash-test-hooks")]
-        let worker_event = metadata.target() == "brain_server::shard::space_operations"
+        let worker_event = metadata
+            .target()
+            .starts_with("brain_server::shard::space_operations")
             && *metadata.level() == Level::DEBUG
             && self.0.worker.armed.load(Ordering::Acquire);
         #[cfg(not(feature = "wal-crash-test-hooks"))]
@@ -936,6 +940,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         .await;
         cancellation_reply(&mut client, 0, Opcode::AuthOk).await;
 
+        wait_recallable(&mut client).await;
         let worker = &events.worker;
         let timeout = Duration::from_secs(5);
         worker.armed.store(true, Ordering::Release);
@@ -978,38 +983,67 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     assert_eq!(events.warnings.load(Ordering::Relaxed), 0);
 }
 
+/// Waits until an ungated RECALL finds the acknowledged write, which it does
+/// once the write's embedding has landed.
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn wait_recallable(client: &mut TcpStream) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            send_request(client, 3, RequestBody::Recall(recall_request(UNGATED_CUE))).await;
+            let frame = cancellation_reply(client, 3, Opcode::RecallResp).await;
+            let ResponseBody::Recall(recalled) = ResponseBody::decode(
+                Opcode::RecallResp,
+                support_harness::operation_response(&frame.payload),
+            )
+            .expect("decode recall") else {
+                panic!("expected recall response");
+            };
+            if !recalled.memories.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged write became recallable");
+}
+
 async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
     send_request(
         client,
         stream_id,
-        RequestBody::Recall(RecallRequest {
-            scope: RecallScopeWire::Space,
-            trace: false,
-            cue_text: READ_CUE.into(),
-            subject_name: String::new(),
-            max_results: 5,
-            confidence_threshold: 0.0,
-            session_filter: None,
-            age_bound_unix_nanos: None,
-            as_of_record_time_unix_nanos: None,
-            kinds: Vec::new(),
-            speaker: None,
-            entity: None,
-            state: brain_protocol::ops::memory::MemoryListStateWire::Current,
-            salience_floor: 0.0,
-            include_edges: false,
-            include_graph: false,
-            include_text: false,
-            txn_id: None,
-            act_as: None,
-            want: None,
-            resolved_cell: None,
-            claims_cursor: Vec::new(),
-            event_operator: None,
-            time_window: None,
-        }),
+        RequestBody::Recall(recall_request(READ_CUE)),
     )
     .await;
+}
+
+fn recall_request(cue: &str) -> RecallRequest {
+    RecallRequest {
+        scope: RecallScopeWire::Space,
+        trace: false,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results: 5,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: true,
+        txn_id: None,
+        act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+        time_window: None,
+    }
 }
 
 async fn send_request(client: &mut TcpStream, stream_id: u32, request: RequestBody) {
