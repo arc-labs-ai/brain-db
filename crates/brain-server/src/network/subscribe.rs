@@ -1505,6 +1505,9 @@ mod slot_reclaim_tests {
 mod live_lag_cursor_tests;
 
 #[cfg(test)]
+mod live_lag_stall_tests;
+
+#[cfg(test)]
 mod live_feed_tests {
     use super::slot_reclaim_tests::{synthetic_event, test_hub};
     use super::*;

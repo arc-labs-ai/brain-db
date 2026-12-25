@@ -17,15 +17,15 @@ use super::*;
 const GENERATION: [u8; 16] = [9; 16];
 const STREAM: u32 = 7;
 
-fn space() -> SpaceId {
+pub fn space() -> SpaceId {
     SpaceId::from([5; 16])
 }
 
 /// A settlement journal of `writes` accepted writes, each owing one extraction.
-struct InMemoryJournal(redb::Database);
+pub struct InMemoryJournal(redb::Database);
 
 impl InMemoryJournal {
-    fn with_writes(writes: u64) -> Self {
+    pub fn with_writes(writes: u64) -> Self {
         let db = redb::Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .unwrap();
