@@ -1458,6 +1458,30 @@ impl LiveRevocation {
         }
     }
 
+    /// A gate over a key that stays active, checked just now, for subscription tests.
+    #[cfg(test)]
+    pub fn for_active_key() -> Self {
+        struct ActiveKey;
+
+        impl KeyActivity for ActiveKey {
+            fn resolve_handshake(
+                self: Arc<Self>,
+                _auth: &AuthPayload,
+            ) -> Result<RequestScope, AuthError> {
+                unreachable!("the gate starts with an established key")
+            }
+
+            fn is_key_active(
+                &self,
+                _key_hash: &[u8; 32],
+            ) -> Result<bool, brain_metadata::ApiKeyError> {
+                Ok(true)
+            }
+        }
+
+        Self::new([0; 32], Arc::new(ActiveKey))
+    }
+
     #[cfg(test)]
     fn set_last_check(&self, instant: Instant) {
         *self.inner.status.lock() = RevocationStatus::Active(instant);

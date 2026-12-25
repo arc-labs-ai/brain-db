@@ -903,6 +903,12 @@ impl OutgoingFrame {
         }
     }
 
+    /// The encoded frame.
+    #[cfg(test)]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn with_publication(mut self, terminal: TerminalClaim, is_last: bool) -> Self {
         self.publication = Some((terminal, is_last));
         self
@@ -1525,6 +1531,16 @@ impl SubscriptionJournalPage {
             events,
             memories: HashMap::new(),
         })
+    }
+
+    /// The journal entries after `after`, at most `limit`, read in `txn`, with no memory
+    /// fields resolved.
+    pub fn read_journal(
+        txn: &redb::ReadTransaction,
+        after: u64,
+        limit: usize,
+    ) -> Result<Self, brain_ops::OpError> {
+        Self::read(txn, after, limit).map_err(JournalPageError::into_op_error)
     }
 
     fn resolve_memories(

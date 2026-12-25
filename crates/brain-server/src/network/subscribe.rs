@@ -90,7 +90,9 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn, Instrument as _};
 
 use super::dispatch::{LiveRevocation, LiveRevocationError};
-use crate::connection::{JournalMemory, OutgoingFrame, SubscriptionOwnerLease};
+use crate::connection::{
+    JournalMemory, OutgoingFrame, SubscriptionJournalPage, SubscriptionOwnerLease,
+};
 use crate::shard::{ShardFeedItem, ShardHandle};
 
 /// Capacity of the separate, live business change feed.
@@ -458,9 +460,40 @@ impl LiveFeed {
     }
 }
 
-struct Delivery {
+/// The journal a subscription delivers: its space and pages of entries after a position.
+pub trait SubscriptionJournal: Send + Sync + 'static {
+    fn space(&self) -> SpaceId;
+
+    fn read_events(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: &ParsedFilter,
+    ) -> impl std::future::Future<Output = Result<SubscriptionJournalPage, brain_ops::OpError>> + Send;
+}
+
+impl SubscriptionJournal for SubscriptionOwnerLease {
+    fn space(&self) -> SpaceId {
+        self.identity().space()
+    }
+
+    fn read_events(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: &ParsedFilter,
+    ) -> impl std::future::Future<Output = Result<SubscriptionJournalPage, brain_ops::OpError>> + Send
+    {
+        Self::read_events(self, after, limit, filter)
+    }
+}
+
+/// Delivers one subscription. Every frame it pushes, a live-lag notice included, carries
+/// the journal position the subscription has consumed through, the position a client
+/// resumes from.
+struct Delivery<J> {
     live_revocation: LiveRevocation,
-    owner: SubscriptionOwnerLease,
+    owner: J,
     slot: SubscriptionSlot,
     frame_tx: flume::Sender<OutgoingFrame>,
     filter: ParsedFilter,
@@ -472,7 +505,7 @@ struct Delivery {
     metrics: SubscriptionMetrics,
 }
 
-impl Delivery {
+impl<J: SubscriptionJournal> Delivery<J> {
     async fn run(mut self, opening: Option<Frame>) {
         let mut cancel = self.slot.cancellation();
         let result = tokio::select! {
@@ -507,7 +540,7 @@ impl Delivery {
             }
         }
 
-        let space = self.owner.identity().space();
+        let space = self.owner.space();
         // Journal commits can occur without a business-feed notification.
         let mut refresh = tokio::time::interval_at(
             tokio::time::Instant::now() + JOURNAL_REFRESH,
@@ -1467,6 +1500,9 @@ mod slot_reclaim_tests {
         assert_eq!(registry.active_count(), 1);
     }
 }
+
+#[cfg(test)]
+mod live_lag_cursor_tests;
 
 #[cfg(test)]
 mod live_feed_tests {
