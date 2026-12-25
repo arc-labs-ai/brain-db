@@ -83,10 +83,20 @@ fn authenticate(
     Ok(())
 }
 
+/// The operator gate inserts the same ID it returns in the response `x-request-id` header.
+#[derive(Clone)]
+pub struct OperatorRequestId(String);
+
+impl OperatorRequestId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Authenticate the operator before dispatching requests in the `/v1` namespace.
 fn with_admin_gate(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
     let routes = Arc::new(attach_v1_routes(Router::new(), state.clone()));
-    r.fallback(move |req| {
+    r.fallback(move |mut req| {
         let request_id = uuid::Uuid::new_v4().to_string();
         let path = req.uri().path();
         let refusal = if path != "/v1" && !path.starts_with("/v1/") {
@@ -101,7 +111,11 @@ fn with_admin_gate(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incomi
         async move {
             let mut response = match refusal {
                 Some(response) => response,
-                None => routes.dispatch_correlated(req, &request_id).await,
+                None => {
+                    req.extensions_mut()
+                        .insert(OperatorRequestId(request_id.clone()));
+                    routes.dispatch_correlated(req, &request_id).await
+                }
             };
             response.headers_mut().insert(
                 "x-request-id",

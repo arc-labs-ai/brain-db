@@ -4,7 +4,7 @@
 //! A problem is `{"type":"about:blank","title":<status phrase>,
 //! "status":<code>,"detail":<text>}` served as `application/problem+json`.
 //! Registered request refusals also identify the problem type, request path
-//! and trace ID. Extension members are string-valued.
+//! and trace ID. Validation failures carry field errors.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc9457.html>
 
@@ -28,7 +28,7 @@ pub fn problem_with(
     detail: &str,
     extensions: &[(&str, &str)],
 ) -> Response<ResponseBody> {
-    render("about:blank", status, detail, extensions)
+    render("about:blank", status, detail, extensions, None)
 }
 
 fn render(
@@ -36,6 +36,7 @@ fn render(
     status: StatusCode,
     detail: &str,
     extensions: &[(&str, &str)],
+    field_error: Option<(&str, &str, &str)>,
 ) -> Response<ResponseBody> {
     let mut body = format!(
         "{{\"type\":\"{kind}\",\"title\":\"{}\",\"status\":{},\"detail\":\"{}\"",
@@ -50,6 +51,14 @@ fn render(
             json_escape(value)
         ));
     }
+    if let Some((field, code, message)) = field_error {
+        body.push_str(&format!(
+            ",\"errors\":[{{\"field\":\"{}\",\"code\":\"{}\",\"message\":\"{}\"}}]",
+            json_escape(field),
+            json_escape(code),
+            json_escape(message),
+        ));
+    }
     body.push_str("}\n");
     Response::builder()
         .status(status)
@@ -58,8 +67,20 @@ fn render(
         .expect("status and static header always build")
 }
 
-/// Registered refusals generated before an HTTP handler is called.
+/// Registered refusals at the HTTP request boundary.
+#[derive(Debug)]
 pub enum RequestProblem<'a> {
+    /// The request body could not be parsed as JSON.
+    Malformed,
+    /// A parsed request failed field validation.
+    ValidationFailed {
+        /// Path to the invalid field.
+        field: std::borrow::Cow<'a, str>,
+        /// Machine-readable field error code.
+        code: &'a str,
+        /// Caller-safe explanation of the field requirement.
+        message: &'a str,
+    },
     /// The request has no Authorization header.
     MissingKey {
         /// Caller-safe explanation of the missing credentials.
@@ -86,6 +107,16 @@ impl RequestProblem<'_> {
         let (status, code, detail) = match self {
             Self::MissingKey { detail } => (StatusCode::UNAUTHORIZED, "auth.missing_key", detail),
             Self::InvalidKey { detail } => (StatusCode::UNAUTHORIZED, "auth.invalid_key", detail),
+            Self::Malformed => (
+                StatusCode::BAD_REQUEST,
+                "request.malformed",
+                "invalid JSON body",
+            ),
+            Self::ValidationFailed { .. } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                "request validation failed",
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "resource.not_found", "no such route"),
             Self::MethodNotAllowed { .. } => (
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -97,11 +128,20 @@ impl RequestProblem<'_> {
             "https://errors.arc-labs.ai/{}",
             code.replace('.', "/").replace('_', "-")
         );
+        let field_error = match &self {
+            Self::ValidationFailed {
+                field,
+                code,
+                message,
+            } => Some((field.as_ref(), *code, *message)),
+            _ => None,
+        };
         let mut response = render(
             &kind,
             status,
             detail,
             &[("code", code), ("instance", path), ("trace_id", request_id)],
+            field_error,
         );
         match self {
             Self::MissingKey { .. } | Self::InvalidKey { .. } => {
@@ -110,7 +150,7 @@ impl RequestProblem<'_> {
                     .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
             Self::MethodNotAllowed { allow } => set_allow(&mut response, allow),
-            Self::NotFound => {}
+            Self::NotFound | Self::Malformed | Self::ValidationFailed { .. } => {}
         }
         response
     }

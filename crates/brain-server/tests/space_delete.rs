@@ -591,6 +591,16 @@ async fn contents(client: &mut Client, space: Space, seeded: &Seeded) -> Content
 
 /// One authenticated admin request; answers the status and the body.
 async fn admin(server: &Server, method: &str, path: &str, body: &str) -> (u16, String) {
+    let (status, _, body) = admin_response(server, method, path, body).await;
+    (status, body)
+}
+
+async fn admin_response(
+    server: &Server,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(server.admin_addr)
         .await
         .expect("connect admin listener");
@@ -611,7 +621,7 @@ async fn admin(server: &Server, method: &str, path: &str, body: &str) -> (u16, S
         .and_then(|line| line.split(' ').nth(1))
         .and_then(|code| code.parse().ok())
         .expect("HTTP status");
-    (status, body.to_owned())
+    (status, head.to_owned(), body.to_owned())
 }
 
 /// Place a hold on `space`, space-wide or on one subject.
@@ -974,6 +984,116 @@ async fn admin_subject_erasure_reaches_the_generation_of_each_active_space() {
     let subject = subject_id(TARGET, SUBJECT);
     let mut both = vec![hex(TARGET.id()), hex(SIBLING.id())];
     both.sort_unstable();
+
+    let private_name = "erasure-private-http-canary@example.test";
+    let valid_subject = format!(r#"{{"hex":"{}"}}"#, hex(subject.to_bytes()));
+    let request = |selector: &str, deadline: &str| {
+        format!(
+            r#"{{"namespace":"{NAMESPACE}","subject":{selector},"phase2_deadline_hours":{deadline}}}"#
+        )
+    };
+    let both_forms = format!(
+        r#"{{"hex":"{}","name":"{private_name}"}}"#,
+        hex(subject.to_bytes())
+    );
+    let invalid_name = format!(r#"{{"name":"{private_name} with spaces"}}"#);
+    let invalid_hex = format!(r#"{{"hex":"{private_name}"}}"#);
+    let retired = format!(
+        r#"{{"namespace":"{NAMESPACE}","subject":{valid_subject},"subject_hex":"{private_name}","phase2_deadline_hours":24}}"#
+    );
+    for (body, field) in [
+        (format!(r#"{{"subject":"{private_name}""#), None),
+        (request(&both_forms, "24"), Some(("subject", "invalid"))),
+        (request("{}", "24"), Some(("subject", "invalid"))),
+        (request("null", "24"), Some(("subject", "invalid"))),
+        (
+            request(&invalid_name, "24"),
+            Some(("subject.name", "invalid")),
+        ),
+        (
+            request(&invalid_hex, "24"),
+            Some(("subject.hex", "invalid")),
+        ),
+        (retired, Some(("subject_hex", "unknown"))),
+        (
+            request(&valid_subject, "0"),
+            Some(("phase2_deadline_hours", "invalid")),
+        ),
+        (
+            request(&valid_subject, "18446744073709551616"),
+            Some(("phase2_deadline_hours", "invalid")),
+        ),
+        (
+            format!(
+                r#"{{"namespace":"{NAMESPACE}","subject":{valid_subject},"phase2_deadline_hours":24,"extra":"{private_name}"}}"#
+            ),
+            Some(("extra", "unknown")),
+        ),
+        (
+            format!(r#"{{"namespace":"{NAMESPACE}","subject":{valid_subject}}}"#),
+            Some(("phase2_deadline_hours", "required")),
+        ),
+    ] {
+        let (status, head, reply) =
+            admin_response(&server, "POST", "/v1/erasure?probe=validation", &body).await;
+        let header = |name: &str| {
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+                .expect("problem response header")
+        };
+        assert_eq!(header("content-type"), "application/problem+json");
+        let request_id = header("x-request-id");
+        assert!(!request_id.is_empty());
+        assert!(!reply.contains(private_name), "{reply}");
+
+        let problem: serde_json::Value = serde_json::from_str(&reply).expect("problem JSON");
+        let (expected_status, code, kind, title, detail) = if field.is_some() {
+            (
+                422,
+                "validation.failed",
+                "validation/failed",
+                "Unprocessable Entity",
+                "request validation failed",
+            )
+        } else {
+            (
+                400,
+                "request.malformed",
+                "request/malformed",
+                "Bad Request",
+                "invalid JSON body",
+            )
+        };
+        assert_eq!(status, expected_status, "{reply}");
+        assert_eq!(problem["status"], expected_status);
+        assert_eq!(
+            problem["type"],
+            format!("https://errors.arc-labs.ai/{kind}")
+        );
+        assert_eq!(problem["code"], code);
+        assert_eq!(problem["title"], title);
+        assert_eq!(problem["detail"], detail);
+        assert_eq!(problem["instance"], "/v1/erasure");
+        assert_eq!(problem["trace_id"], request_id);
+        if let Some((field, field_code)) = field {
+            let errors = problem["errors"].as_array().expect("field errors");
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0]["field"], field);
+            assert_eq!(errors[0]["code"], field_code);
+            assert!(errors[0]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()));
+        } else {
+            assert!(problem.get("errors").is_none());
+        }
+    }
+    assert_eq!(
+        ids(memories(&mut client, TARGET).await),
+        [erased, bystander]
+    );
+    assert_eq!(ids(memories(&mut client, SIBLING).await), [elsewhere]);
 
     hold(&server, TARGET, Some(subject)).await;
     let (status, refused) = erase(&server, subject).await;

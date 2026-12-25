@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
+use brain_http::problem::RequestProblem;
 use brain_metadata::erasure_receipt::{
     EndpointRetention, ErasureCounts, ReceiptDraft, ReceiptKind, ReceiptSubject, SignedReceipt,
 };
@@ -35,9 +36,11 @@ use brain_metadata::SubjectId;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::Value;
 use tracing::warn;
 
+use crate::admin::router::OperatorRequestId;
 use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::SpaceSubjectEraseOutcome;
@@ -178,6 +181,116 @@ struct EraseBody {
     #[serde(default)]
     endpoints: Option<Vec<EndpointBody>>,
 }
+impl EraseBody {
+    fn parse(body: &[u8]) -> Result<Self, RequestProblem<'static>> {
+        if let Some(b'{') = body
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+        {
+            if let Ok(parsed) = serde_json::from_slice(body) {
+                return Ok(parsed);
+            }
+        }
+
+        // Diagnose rejected bodies without converting any accepted numbers through JSON values.
+        let fields = match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Object(fields)) => fields,
+            Ok(_) => return Err(invalid_field("body", "must be a JSON object")),
+            Err(_)
+                if std::str::from_utf8(body).is_ok()
+                    && serde_json::from_slice::<IgnoredAny>(body).is_ok() =>
+            {
+                return Err(invalid_field("body", "contains an unsupported JSON value"));
+            }
+            Err(_) => return Err(RequestProblem::Malformed),
+        };
+
+        if let Some(field) = fields.keys().find(|field| {
+            !matches!(
+                field.as_str(),
+                "namespace" | "subject" | "phase2_deadline_hours" | "endpoints"
+            )
+        }) {
+            let message = if field == "subject_hex" {
+                "use subject.hex instead"
+            } else {
+                "is not a field of this request"
+            };
+            let field = field.clone();
+            return Err(RequestProblem::ValidationFailed {
+                field: field.into(),
+                code: "unknown",
+                message,
+            });
+        }
+        match fields.get("namespace") {
+            None => return Err(required_field("namespace")),
+            Some(value) if !value.is_string() => {
+                return Err(invalid_field("namespace", "must be a string"));
+            }
+            Some(_) => {}
+        }
+        match fields.get("phase2_deadline_hours") {
+            None => return Err(required_field("phase2_deadline_hours")),
+            Some(value) if value.as_u64().is_some_and(|hours| hours > 0) => {}
+            Some(_) => return Err(invalid_deadline()),
+        }
+        match fields.get("subject").and_then(Value::as_object) {
+            Some(subject) if subject.len() == 1 => match subject.iter().next() {
+                Some((key, name)) if key == "name" => {
+                    if !name.is_string() {
+                        return Err(invalid_field("subject.name", "must be a string"));
+                    }
+                }
+                Some((key, hex)) if key == "hex" => {
+                    if !hex.is_string() {
+                        return Err(invalid_field("subject.hex", "must be a string"));
+                    }
+                }
+                _ => return Err(invalid_selector()),
+            },
+            _ => return Err(invalid_selector()),
+        }
+        if let Some(endpoints) = fields.get("endpoints") {
+            if !endpoints.is_null() && Vec::<EndpointBody>::deserialize(endpoints).is_err() {
+                return Err(invalid_field(
+                    "endpoints",
+                    "must be an array of endpoint objects or null",
+                ));
+            }
+        }
+        Err(invalid_field("body", "contains duplicate fields"))
+    }
+}
+
+fn invalid_field(field: &'static str, message: &'static str) -> RequestProblem<'static> {
+    RequestProblem::ValidationFailed {
+        field: field.into(),
+        code: "invalid",
+        message,
+    }
+}
+
+fn required_field(field: &'static str) -> RequestProblem<'static> {
+    RequestProblem::ValidationFailed {
+        field: field.into(),
+        code: "required",
+        message: "is required",
+    }
+}
+
+fn invalid_selector() -> RequestProblem<'static> {
+    invalid_field("subject", "must contain exactly one of name or hex")
+}
+
+fn invalid_deadline() -> RequestProblem<'static> {
+    invalid_field(
+        "phase2_deadline_hours",
+        "must be a positive unsigned 64-bit integer",
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum EraseSubject {
@@ -191,16 +304,29 @@ enum SubjectSelector {
 }
 
 impl EraseSubject {
-    fn validate(self) -> Result<SubjectSelector, String> {
+    fn validate(self) -> Result<SubjectSelector, RequestProblem<'static>> {
         match self {
             Self::Name(name) => {
-                SubjectId::validate_name(&name).map_err(|error| error.to_string())?;
+                SubjectId::validate_name(&name).map_err(|_| {
+                    invalid_field(
+                        "subject.name",
+                        "must contain 1 to 256 printable ASCII bytes with no spaces",
+                    )
+                })?;
                 Ok(SubjectSelector::Name(name))
             }
             Self::Hex(hex) => {
-                let bytes = parse_16(&hex)?;
+                let bytes = parse_16(&hex).map_err(|_| {
+                    invalid_field(
+                        "subject.hex",
+                        "must contain exactly 32 hexadecimal characters",
+                    )
+                })?;
                 if bytes == [0; 16] {
-                    return Err("the all-zero subject names the knowledge base, which has no contributing end user and which no erasure reaches".into());
+                    return Err(invalid_field(
+                        "subject.hex",
+                        "must identify a nonzero subject",
+                    ));
                 }
                 Ok(SubjectSelector::Id(SubjectId::from_bytes(bytes)))
             }
@@ -406,7 +532,7 @@ impl HoldView {
 /// - `subject: {"hex": ...}` is one raw 16-byte id, applied unchanged in every
 ///   active space. The all-zero id is refused.
 ///
-/// Both forms, neither form, or any other key is refused with `400`. The
+/// Both forms, neither form, or any other key is refused with `422`. The
 /// reply's `subjects` lists the `{space, subject_id}` pairs that were erased.
 ///
 /// The hold is consulted across **every** active space of the namespace
@@ -428,31 +554,38 @@ pub async fn erase(
     let Some(eraser) = state.subject_eraser.as_deref() else {
         return Ok(unavailable());
     };
-    let body = match read_bounded_body(req.into_body()).await {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    let request_id = parts
+        .extensions
+        .get::<OperatorRequestId>()
+        .expect("the operator gate correlates erasure requests")
+        .as_str();
+    let body = match read_bounded_body(body).await {
         Ok(b) => b,
-        Err(e) => return Ok(map_body_error(e)),
+        Err(e @ brain_http::Error::BodyTooLarge { .. }) => return Ok(map_body_error(e)),
+        Err(_) => return Ok(RequestProblem::Malformed.response(path, request_id)),
     };
-    Ok(erase_body(body, eraser).await)
+    Ok(erase_body(body, eraser, path, request_id).await)
 }
 
-async fn erase_body(body: Bytes, eraser: &dyn SubjectEraser) -> Response<ResponseBody> {
-    let parsed = match serde_json::from_slice::<EraseBody>(&body) {
+async fn erase_body(
+    body: Bytes,
+    eraser: &dyn SubjectEraser,
+    path: &str,
+    request_id: &str,
+) -> Response<ResponseBody> {
+    let parsed = match EraseBody::parse(&body) {
         Ok(parsed) => parsed,
-        Err(_) => return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid JSON body: expected namespace, subject with exactly one name or hex, phase2_deadline_hours and optional endpoints\n",
-        ),
+        Err(problem) => return problem.response(path, request_id),
     };
     drop(body);
     let selector = match parsed.subject.validate() {
         Ok(selector) => selector,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        Err(problem) => return problem.response(path, request_id),
     };
     if parsed.phase2_deadline_hours == 0 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "phase2_deadline_hours of zero is a deadline that cannot be met\n",
-        );
+        return invalid_deadline().response(path, request_id);
     }
     let subjects = match selector.resolve(eraser, &parsed.namespace) {
         Ok(v) => v,
@@ -889,7 +1022,7 @@ mod tests {
     use super::*;
 
     use brain_storage::wal::payload::SpaceSubjectErasePayload;
-    use serde_json::{json, Value};
+    use serde_json::json;
     use tracing::instrument::WithSubscriber;
 
     use crate::admin::subject_eraser::tests::{Fixture, NAMESPACE};
@@ -910,7 +1043,7 @@ mod tests {
         }
     }
 
-    async fn erasure_with_trace(fixture: &Fixture, fields: Value) -> (StatusCode, Bytes, Vec<u8>) {
+    fn erasure_test_body(fields: Value) -> Value {
         let mut body = json!({
             "namespace": NAMESPACE,
             "phase2_deadline_hours": 24,
@@ -918,6 +1051,10 @@ mod tests {
         body.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
+        body
+    }
+
+    async fn erasure_with_trace(fixture: &Fixture, body: Value) -> (StatusCode, Bytes, Vec<u8>) {
         let input = Bytes::from(serde_json::to_vec(&body).unwrap());
         let capture = TraceCapture::default();
         let writer = capture.clone();
@@ -928,7 +1065,7 @@ mod tests {
             .finish();
         let response = async {
             tracing::trace!("erasure test capture active");
-            erase_body(input, fixture.eraser()).await
+            erase_body(input, fixture.eraser(), "/v1/erasure", "test-request").await
         }
         .with_subscriber(subscriber)
         .await;
@@ -958,8 +1095,11 @@ mod tests {
         fixture.seed("first", first_id).await;
         fixture.seed("second", second_id).await;
 
-        let (status, body, _) =
-            erasure_with_trace(&fixture, json!({"subject": {"name": NAME}})).await;
+        let (status, body, _) = erasure_with_trace(
+            &fixture,
+            erasure_test_body(json!({"subject": {"name": NAME}})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let reply: Value = serde_json::from_slice(&body).unwrap();
         let mut actual = fixture.first_receipt().receipt.subjects;
@@ -997,8 +1137,11 @@ mod tests {
         let id = SubjectId::derive_from_string(NAMESPACE, space.into(), NAME).unwrap();
         fixture.seed("privacy", id).await;
 
-        let (status, body, log) =
-            erasure_with_trace(&fixture, json!({"subject": {"name": NAME}})).await;
+        let (status, body, log) = erasure_with_trace(
+            &fixture,
+            erasure_test_body(json!({"subject": {"name": NAME}})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_absent(&body, NAME);
         assert_absent(&log, NAME);
@@ -1024,8 +1167,11 @@ mod tests {
         let id = SubjectId::from_bytes([0x42; 16]);
         fixture.seed("hex", id).await;
 
-        let (status, body, _) =
-            erasure_with_trace(&fixture, json!({"subject": {"hex": hex32(&id.to_bytes())}})).await;
+        let (status, body, _) = erasure_with_trace(
+            &fixture,
+            erasure_test_body(json!({"subject": {"hex": hex32(&id.to_bytes())}})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(
             fixture.first_receipt().receipt.subjects,
@@ -1038,30 +1184,113 @@ mod tests {
     #[tokio::test]
     async fn erasure_refuses_invalid_subject() {
         let fixture = Fixture::spawn();
-        fixture.create("validation").await;
-        let too_long = NAME.repeat(SubjectId::MAX_NAME_BYTES / NAME.len() + 1);
-        for fields in [
-            json!({"subject": {"name": ""}}),
-            json!({"subject": {"name": too_long}}),
-            json!({"subject": {"name": format!("{NAME} é")}}),
-            json!({"subject": {"hex": "invalid"}}),
-            json!({"subject": {"hex": "z".repeat(32)}}),
-            json!({"subject": {"hex": "0".repeat(32)}}),
-            json!({"subject": {"name": NAME, "hex": "1".repeat(32)}}),
-            json!({"subject": {}}),
-            json!({"subject_hex": "1".repeat(32)}),
-            json!({"subject": {"name": NAME}, "subject_hex": "1".repeat(32)}),
-            json!({}),
-        ] {
-            let (status, body, log) = erasure_with_trace(&fixture, fields).await;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{}",
-                String::from_utf8_lossy(&body)
+        let space = fixture.create("validation").await;
+        let subject = SubjectId::derive_from_string(NAMESPACE, space.into(), NAME).unwrap();
+        fixture.seed("validation", subject).await;
+        for hours in [9_007_199_254_740_993, u64::MAX] {
+            let body = format!(
+                r#"{{"namespace":"{NAMESPACE}","subject":{{"name":"{NAME}"}},"phase2_deadline_hours":{hours}}}"#
             );
+            assert_eq!(
+                EraseBody::parse(body.as_bytes())
+                    .map(|body| body.phase2_deadline_hours)
+                    .expect("valid wide deadline"),
+                hours
+            );
+        }
+        let too_long = NAME.repeat(SubjectId::MAX_NAME_BYTES / NAME.len() + 1);
+        for (fields, field, code) in [
+            (json!({"subject": {"name": ""}}), "subject.name", "invalid"),
+            (
+                json!({"subject": {"name": too_long}}),
+                "subject.name",
+                "invalid",
+            ),
+            (
+                json!({"subject": {"name": format!("{NAME} é")}}),
+                "subject.name",
+                "invalid",
+            ),
+            (
+                json!({"subject": {"hex": "invalid"}}),
+                "subject.hex",
+                "invalid",
+            ),
+            (
+                json!({"subject": {"hex": "z".repeat(32)}}),
+                "subject.hex",
+                "invalid",
+            ),
+            (
+                json!({"subject": {"hex": "0".repeat(32)}}),
+                "subject.hex",
+                "invalid",
+            ),
+            (
+                json!({"subject": {"name": NAME, "hex": "1".repeat(32)}}),
+                "subject",
+                "invalid",
+            ),
+            (json!({"subject": {}}), "subject", "invalid"),
+            (json!({"subject": null}), "subject", "invalid"),
+            (
+                json!({"subject": {"name": null}}),
+                "subject.name",
+                "invalid",
+            ),
+            (
+                json!({"subject_hex": "1".repeat(32)}),
+                "subject_hex",
+                "unknown",
+            ),
+            (
+                json!({"subject": {"name": NAME}, "subject_hex": "1".repeat(32)}),
+                "subject_hex",
+                "unknown",
+            ),
+            (json!({}), "subject", "invalid"),
+            (
+                json!({"subject": {"name": NAME}, "phase2_deadline_hours": 0}),
+                "phase2_deadline_hours",
+                "invalid",
+            ),
+            (json!({"subject": {"name": NAME}}), "namespace", "required"),
+            (
+                json!({"subject": {"name": NAME}}),
+                "phase2_deadline_hours",
+                "required",
+            ),
+            (
+                json!({"subject": {"name": NAME}, "extra\"\\\n": NAME, "later": 1}),
+                "extra\"\\\n",
+                "unknown",
+            ),
+        ] {
+            let mut body = erasure_test_body(fields);
+            if code == "required" {
+                assert!(body.as_object_mut().unwrap().remove(field).is_some());
+            }
+            let (status, body, log) = erasure_with_trace(&fixture, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             let problem: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(problem["status"], 400);
+            assert_eq!(problem["status"], 422);
+            assert_eq!(problem["code"], "validation.failed");
+            assert_eq!(problem["instance"], "/v1/erasure");
+            assert_eq!(problem["trace_id"], "test-request");
+            let errors = problem["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0]["field"], field);
+            assert_eq!(errors[0]["code"], code);
+            match (code, field) {
+                ("required", _) => assert_eq!(errors[0]["message"], "is required"),
+                ("unknown", "subject_hex") => {
+                    assert_eq!(errors[0]["message"], "use subject.hex instead");
+                }
+                ("unknown", _) => {
+                    assert_eq!(errors[0]["message"], "is not a field of this request");
+                }
+                _ => {}
+            }
             assert_absent(&body, NAME);
             assert_absent(&log, NAME);
         }
