@@ -4,10 +4,10 @@
 //!
 //! The file proves:
 //!
-//! - **reuse**: a BEGIN that answers success always leaves an Active
-//!   transaction behind it, so the next ENCODE in that id is admitted. This
-//!   holds for an id that was aborted or idled out and is still inside the
-//!   retention window, and for one whose retention has ended.
+//! - **reuse**: BEGIN refuses an aborted or observed-expired transaction ID
+//!   within the retention window with
+//!   `OpError::InvalidRequest("transaction already finished")`. After the
+//!   retention window, BEGIN admits a fresh, empty transaction for the ID.
 //!
 //! Run alone: `cargo test -p brain-ops --test deep_txn_sessions_events`.
 
@@ -181,20 +181,16 @@ impl Store {
 mod reuse {
     use super::*;
 
-    /// A BEGIN that answers success must leave `txn` Active: an ENCODE in it
-    /// is admitted.
-    async fn assert_begin_opens(store: &Store, txn: [u8; 16], slot: u64) {
-        if store.begin(txn, 60).is_ok() {
-            let admitted = store.encode(txn, slot, "written after the re-begin").await;
-            assert!(
-                admitted.is_ok(),
-                "a BEGIN that succeeded must leave an open transaction: {admitted:?}"
-            );
-        }
+    fn assert_begin_refused(store: &Store, txn: [u8; 16]) {
+        let result = store.begin(txn, 60);
+        assert!(
+            matches!(&result, Err(OpError::InvalidRequest(reason)) if reason == "transaction already finished"),
+            "retained terminal BEGIN must report an already-finished transaction: {result:?}"
+        );
     }
 
     #[test]
-    fn a_begin_on_an_aborted_id_inside_the_retention_opens_a_live_transaction() {
+    fn a_begin_on_an_aborted_id_inside_the_retention_is_refused() {
         run_in_glommio(|| async {
             let store = Store::new();
             let txn = [0x31; 16];
@@ -209,12 +205,12 @@ mod reuse {
                 .expect("ABORT");
             assert_eq!(aborted.operations_discarded, 1);
             store.clock.advance(Duration::from_secs(1));
-            assert_begin_opens(&store, txn, 2).await;
+            assert_begin_refused(&store, txn);
         })
     }
 
     #[test]
-    fn a_begin_on_an_expired_id_inside_the_retention_opens_a_live_transaction() {
+    fn a_begin_on_an_expired_id_inside_the_retention_is_refused() {
         run_in_glommio(|| async {
             let store = Store::new();
             let txn = [0x32; 16];
@@ -229,7 +225,7 @@ mod reuse {
                 matches!(expired, Err(OpError::TxnExpired)),
                 "the idle window closed the transaction: {expired:?}"
             );
-            assert_begin_opens(&store, txn, 3).await;
+            assert_begin_refused(&store, txn);
         })
     }
 

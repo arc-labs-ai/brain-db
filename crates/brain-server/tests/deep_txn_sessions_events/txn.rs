@@ -7,7 +7,7 @@ use brain_protocol::*;
 
 use crate::fixture::{
     abort, assert_absent, begin, commit, encode, forget, get, journal, link, memory_count, naming,
-    recall_req, refusal, txn_id, write, Marker, Node, SPACE,
+    recall_req, refusal, txn_id, write, Marker, Node, SPACE, SUBJECT,
 };
 use crate::support_derived::Client;
 use crate::support_harness::Server;
@@ -346,7 +346,7 @@ mod receipts {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_begin_that_succeeds_on_an_aborted_id_opens_a_live_transaction() {
+    async fn a_begin_on_a_retained_aborted_id_is_refused() {
         let node = Node::start().await;
         let mut client = node.client().await;
         let txn = txn_id();
@@ -356,17 +356,45 @@ mod receipts {
             .expect("buffered ENCODE")
             .memory_id;
         abort(&mut client, txn).await.expect("TXN_ABORT");
-        if begin(&mut client, txn).await.is_ok() {
-            let fresh = encode(&mut client, SPACE, 0, "The kiln fires at one.", Some(txn))
-                .await
-                .expect("a BEGIN that succeeded leaves an open transaction");
-            let committed = commit(&mut client, txn).await.expect("TXN_COMMIT");
-            assert_eq!(committed.operations_applied, 1, "only the fresh member");
-            get(&mut client, SPACE, fresh.memory_id)
-                .await
-                .expect("the fresh member reads back");
-        }
+        let error = begin(&mut client, txn)
+            .await
+            .expect_err("BEGIN must refuse a retained aborted ID");
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
         assert_absent(&mut client, SPACE, discarded).await;
+        node.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_begin_on_a_retained_expired_id_is_refused() {
+        let node = Node::start().await;
+        let mut client = node.client().await;
+        let txn = txn_id();
+        let (_, response) = client
+            .call_admitted(RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id: txn,
+                timeout_seconds: 1,
+                act_as: SPACE.act_as(SUBJECT),
+            }))
+            .await;
+        assert!(
+            matches!(response, ResponseBody::TxnBegin(_)),
+            "{response:?}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let expired = encode(&mut client, SPACE, 0, "The kiln fires at noon.", Some(txn))
+            .await
+            .expect_err("ENCODE must observe expiration");
+        assert_eq!(
+            expired.code,
+            ErrorCodeWire::TransactionTimeout,
+            "{expired:?}"
+        );
+
+        let error = begin(&mut client, txn)
+            .await
+            .expect_err("BEGIN must refuse a retained expired ID");
+        assert_eq!(error.code, ErrorCodeWire::InvalidArgument, "{error:?}");
         node.finish().await;
     }
 }
