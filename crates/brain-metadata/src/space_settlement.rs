@@ -2086,6 +2086,7 @@ pub fn apply_transition(
 
 #[cfg(test)]
 mod tests {
+    mod erased_write_isolation;
     use redb::{Database, ReadableDatabase, ReadableTableMetadata};
 
     use crate::tables::memory::MEMORIES_TABLE;
