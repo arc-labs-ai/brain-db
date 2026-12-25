@@ -1903,7 +1903,12 @@ pub enum Tick {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod revocation_verdict_tests;
+
+#[cfg(test)]
 mod tests {
+    mod auth_refusal_tests;
+
     use super::*;
     use brain_protocol::connection::handshake::{AuthCredentials, AuthMethod, HelloCapabilities};
     use std::sync::atomic::{AtomicUsize, Ordering};
