@@ -634,6 +634,14 @@ impl<'a> AssertionFixture<'a> {
     }
 
     fn member(self, input: &SpaceDerivationInput) -> brain_workers::workers::SpaceDerivationMember {
+        self.classified_member(input, None)
+    }
+
+    fn classified_member(
+        self,
+        input: &SpaceDerivationInput,
+        class: Option<&str>,
+    ) -> brain_workers::workers::SpaceDerivationMember {
         use brain_core::nodes::assertion_derivation::{
             AssertionCandidate, CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot,
             CitationRef, ComposeLimits, ComposedCandidate, DetectedMatch, SpanId,
@@ -697,7 +705,7 @@ impl<'a> AssertionFixture<'a> {
         .unwrap();
         let object = CitationRef::Text(quote(self.object));
         let surface = quote(self.predicate);
-        let candidate = AssertionCandidate::new(AssertionCandidateParts {
+        let mut candidate = AssertionCandidate::new(AssertionCandidateParts {
             id: 1,
             text: text.as_ref().into(),
             span: CitationRef::Text(Span::new(0, text.len() as u32).unwrap()),
@@ -743,6 +751,14 @@ impl<'a> AssertionFixture<'a> {
             schema_generation: schema.schema_generation_id(),
         })
         .unwrap();
+        if let Some(class) = class {
+            candidate
+                .classify(
+                    quote(self.referent),
+                    brain_core::nodes::assertion_derivation::EntityClass::new(class).unwrap(),
+                )
+                .unwrap();
+        }
         let composed = ComposeInput::new(
             text,
             brain_extractors::framework::assertion_stages::MemoryOrigin::of_attempt(attempt),

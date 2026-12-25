@@ -766,11 +766,13 @@ impl crate::PublishedSpaceRecords {
     /// proven to still own `active`. The step's memory is written under
     /// `keys`, its text filed under `lexical`; `keys` is `None` only when the
     /// memory's subject is erased from the generation, and the memory is then
-    /// left out while its sources still leave the queue.
+    /// left out while its sources still leave the queue. The caller enrolls
+    /// the generation term advance in `txn` before a summary can be written.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_space_consolidation(
         &self,
         db: &crate::MetadataDb,
+        txn: StatementWriteTransaction,
         namespace: NamespaceId,
         active: crate::SpacePlacement,
         lsn: Lsn,
@@ -783,9 +785,6 @@ impl crate::PublishedSpaceRecords {
                 "consolidation belongs to another exact generation or namespace".into(),
             ));
         }
-        let txn = db
-            .statement_write_txn()
-            .map_err(|error| MetadataSinkError::Transient(error.to_string()))?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let committed = commit_space_consolidation(txn, step, lsn, |txn, memory| match keys {
             Some(keys) => {

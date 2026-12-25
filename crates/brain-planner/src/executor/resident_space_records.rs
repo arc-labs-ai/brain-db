@@ -36,7 +36,7 @@ use brain_metadata::db::StoreRead;
 use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use brain_core::bounds::SlotStoreBounds;
@@ -1459,6 +1459,23 @@ impl ResidentSpaceUse {
         })
     }
 
+    fn generation_write_txn(
+        &self,
+        lsn: Lsn,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
+        let txn = ProcessLexicalAnalyzer::begin_records_write(
+            &self.records.db,
+            RowScope::new(self.records.namespace, self.identity().space()),
+            lsn,
+            keys,
+        )?;
+        Ok(match &self.statement_changes {
+            Some(changes) => txn.record_statement_changes(Arc::clone(changes)),
+            None => txn,
+        })
+    }
+
     /// Statistics of the admitted generation, read in one snapshot.
     pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         RecordsPhaseSnapshot::read(self, std::convert::identity, |snapshot| snapshot.stats())
@@ -1679,13 +1696,7 @@ impl ResidentSpaceUse {
         keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
         self.committed(|| {
-            let txn = self.statement_write_txn()?;
-            self.records.pin.require_encode_owner(
-                &self.records.db,
-                &txn,
-                self.records.namespace,
-                active,
-            )?;
+            let txn = self.owned_generation_write_txn(active, lsn, keys)?;
             let outcome = commit_space_claim(txn, claim, lsn, keys)?;
             Ok(outcome.into_receipt())
         })
@@ -1782,7 +1793,7 @@ impl ResidentSpaceUse {
         keys: &dyn EntityKeys,
     ) -> Result<SpaceEditCommit, ResidentSpaceRecordsError> {
         self.committed(|| {
-            let txn = self.owned_write_txn(active)?;
+            let txn = self.owned_generation_write_txn(active, lsn, keys)?;
             commit_edit_in(
                 txn,
                 self.identity(),
@@ -1868,6 +1879,22 @@ impl ResidentSpaceUse {
         Ok(txn)
     }
 
+    fn owned_generation_write_txn(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
+        let txn = self.generation_write_txn(lsn, keys)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        Ok(txn)
+    }
+
     /// Refuses a derivation its generation would refuse at commit, and writes
     /// nothing; the returned rows describe what the commit would write.
     pub fn check_derivation(
@@ -1924,18 +1951,8 @@ impl ResidentSpaceUse {
         keys: &dyn EntityKeys,
     ) -> Result<Vec<MemberCommit>, ResidentSpaceRecordsError> {
         self.committed(|| {
-            let records = &self.records;
             commit_derivations_in(
-                || {
-                    let txn = self.statement_write_txn()?;
-                    records.pin.require_encode_owner(
-                        &records.db,
-                        &txn,
-                        records.namespace,
-                        active,
-                    )?;
-                    Ok(txn)
-                },
+                || self.owned_generation_write_txn(active, lsn, keys),
                 self.identity(),
                 self.records.namespace,
                 derivations,
@@ -2041,17 +2058,19 @@ impl ResidentSpaceUse {
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
         let serving = self.records.planning.serving();
         self.committed_with_lexical_credit(serving.as_ref(), || {
-            let analyzer = postings::ProcessLexicalAnalyzer;
-            let lexical = indexing(&analyzer, keys, serving.as_deref());
-            let receipt = self.records.pin.commit_space_encode_indexed(
+            let analyzer = ProcessLexicalAnalyzer::shared();
+            let lexical = indexing(analyzer.as_ref(), keys, serving.as_deref());
+            let txn = self.owned_generation_write_txn(active, lsn, keys)?;
+            let receipt = self.records.pin.write_space_encode_stored(
                 &self.records.db,
+                &txn,
                 self.records.namespace,
-                active,
                 lsn,
                 payload,
                 keys,
                 Some(&lexical),
             )?;
+            txn.commit().map_err(MetadataDbError::from)?;
             let filed = lexical.filed();
             Ok((receipt, filed))
         })
@@ -2069,7 +2088,7 @@ impl ResidentSpaceUse {
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
         let serving = self.records.planning.serving();
         self.committed_with_lexical_credit(serving.as_ref(), || {
-            let txn = self.owned_write_txn(active)?;
+            let txn = self.owned_generation_write_txn(active, lsn, keys)?;
             {
                 let generations = txn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?;
                 let current = generations.get(())?.map(|row| row.value().1);
@@ -2077,8 +2096,8 @@ impl ResidentSpaceUse {
                     return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
                 }
             }
-            let analyzer = postings::ProcessLexicalAnalyzer;
-            let lexical = indexing(&analyzer, keys, serving.as_deref());
+            let analyzer = ProcessLexicalAnalyzer::shared();
+            let lexical = indexing(analyzer.as_ref(), keys, serving.as_deref());
             let receipt = self.records.pin.write_space_encode_stored(
                 &self.records.db,
                 &txn,
@@ -2102,21 +2121,24 @@ impl ResidentSpaceUse {
         active: SpacePlacement,
         run: &[StampedEncode<'_>],
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let Some(last) = run.last() else {
+            return Ok(Vec::new());
+        };
         let serving = self.records.planning.serving();
         self.committed_with_lexical_credit(serving.as_ref(), || {
-            let txn = self.owned_write_txn(active)?;
+            let txn = self.owned_generation_write_txn(active, last.lsn, last.keys)?;
             let current = txn
                 .open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)?
                 .get(())?
                 .map(|row| row.value().1);
-            let analyzer = postings::ProcessLexicalAnalyzer;
+            let analyzer = ProcessLexicalAnalyzer::shared();
             let mut receipts = Vec::with_capacity(run.len());
             let mut filed = 0u64;
             for encode in run {
                 if current != Some(*encode.generation.as_bytes()) {
                     return Err(SpaceRecordsError::SchemaGenerationMismatch.into());
                 }
-                let lexical = indexing(&analyzer, encode.keys, serving.as_deref());
+                let lexical = indexing(analyzer.as_ref(), encode.keys, serving.as_deref());
                 receipts.push(self.records.pin.write_space_encode_stored(
                     &self.records.db,
                     &txn,
@@ -2148,10 +2170,15 @@ impl ResidentSpaceUse {
     ) -> Result<ConsolidationCommitted, ResidentSpaceRecordsError> {
         let serving = self.records.planning.serving();
         self.committed_with_lexical_credit(serving.as_ref(), || {
-            let analyzer = postings::ProcessLexicalAnalyzer;
-            let lexical = keys.map(|keys| indexing(&analyzer, keys, serving.as_deref()));
+            let analyzer = ProcessLexicalAnalyzer::shared();
+            let txn = match keys {
+                Some(keys) => self.generation_write_txn(lsn, keys)?,
+                None => self.statement_write_txn()?,
+            };
+            let lexical = keys.map(|keys| indexing(analyzer.as_ref(), keys, serving.as_deref()));
             let outcome = self.records.pin.commit_space_consolidation(
                 &self.records.db,
+                txn,
                 self.records.namespace,
                 active,
                 lsn,
@@ -2173,11 +2200,14 @@ impl ResidentSpaceUse {
         transaction: &SpaceTransactionPayload,
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        let keys = keys.ok_or_else(|| {
+            MetadataSinkError::ScopeMismatch("space transaction requires generation keys".into())
+        })?;
         let serving = self.records.planning.serving();
         self.committed_with_lexical_credit(serving.as_ref(), || {
-            let analyzer = postings::ProcessLexicalAnalyzer;
-            let lexical = keys.map(|keys| indexing(&analyzer, keys, serving.as_deref()));
-            let txn = self.statement_write_txn()?;
+            let analyzer = ProcessLexicalAnalyzer::shared();
+            let lexical = indexing(analyzer.as_ref(), keys, serving.as_deref());
+            let txn = self.generation_write_txn(lsn, keys)?;
             let receipts = self.records.pin.commit_space_transaction_in(
                 &self.records.db,
                 txn,
@@ -2185,10 +2215,10 @@ impl ResidentSpaceUse {
                 active,
                 lsn,
                 transaction,
-                keys,
-                lexical.as_ref(),
+                Some(keys),
+                Some(&lexical),
             )?;
-            let filed = lexical.as_ref().map_or(0, LexicalIndexing::filed);
+            let filed = lexical.filed();
             Ok((receipts, filed))
         })
     }
@@ -2969,6 +2999,33 @@ impl ResidentSpaceWrite {
     #[must_use]
     pub fn resident(&self) -> &ResidentSpaceUse {
         &self.resident
+    }
+}
+
+impl ProcessLexicalAnalyzer {
+    /// The process analyzer shared by native filings and generation term advances.
+    pub fn shared() -> Arc<dyn LexicalAnalyzer> {
+        static ANALYZER: OnceLock<Arc<dyn LexicalAnalyzer>> = OnceLock::new();
+        Arc::clone(ANALYZER.get_or_init(|| Arc::new(Self)))
+    }
+
+    /// Start a live or replay records commit. A generation without a space
+    /// payload ring has no lexical corpus until the first indexed ENCODE.
+    pub fn begin_records_write(
+        db: &MetadataDb,
+        scope: RowScope,
+        lsn: Lsn,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<StatementWriteTransaction, ResidentSpaceRecordsError> {
+        if !keys.holds_space_payload_key()
+            && brain_metadata::tables::lexical_postings::lexical_key_id(
+                &*db.read_txn().map_err(MetadataDbError::from)?,
+            )?
+            .is_none()
+        {
+            return Ok(db.statement_write_txn().map_err(MetadataDbError::from)?);
+        }
+        Ok(db.statement_write_txn_with_generation_terms(scope, lsn, Self::shared(), keys)?)
     }
 }
 

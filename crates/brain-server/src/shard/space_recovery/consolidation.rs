@@ -90,12 +90,17 @@ impl ReplayGeneration {
             }
             None => (None, 0),
         };
-        let analyzer = ProcessLexicalAnalyzer;
+        let txn = match &keys {
+            Some(keys) => self.generation_write_txn(lsn, keys)?,
+            None => self.db.statement_write_txn().map_err(unavailable)?,
+        };
+        let analyzer = ProcessLexicalAnalyzer::shared();
         let lexical = keys
             .as_ref()
-            .map(|keys| LexicalIndexing::new(&analyzer, keys));
+            .map(|keys| LexicalIndexing::new(analyzer.as_ref(), keys));
         self.pin.commit_space_consolidation(
             &self.db,
+            txn,
             self.namespace,
             self.placement,
             lsn,

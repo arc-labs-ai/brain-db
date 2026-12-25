@@ -53,6 +53,7 @@ struct DocumentOwner {
     memory_ops: flume::Receiver<MemoryTextOp>,
     live: RefCell<BTreeMap<MemoryId, MemoryDocument>>,
     lsn: RefCell<u64>,
+    wal: Option<std::rc::Rc<brain_storage::wal::Wal>>,
     shutdown: flume::Sender<()>,
     _control: flume::Sender<brain_ops::index::text_indexer::IndexerControl>,
     indexer: glommio::Task<()>,
@@ -94,6 +95,7 @@ impl DocumentOwner {
             memory_ops,
             live: RefCell::new(BTreeMap::new()),
             lsn: RefCell::new(1),
+            wal: None,
             shutdown,
             _control: control,
             indexer,
@@ -128,8 +130,16 @@ impl DocumentOwner {
     }
 
     async fn encode(&self, fixture: &Fixture, slot: u64) {
-        encode(fixture, &self.owner, &self.drain, slot, self.next_lsn()).await;
-        self.take_published();
+        if self.wal.is_some() {
+            let caller = self.caller(fixture);
+            let request = RequestId::from([slot as u8; 16]);
+            let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
+            self.written(self.owner.clone().persist_encode(caller, intent))
+                .await;
+        } else {
+            encode(fixture, &self.owner, &self.drain, slot, self.next_lsn()).await;
+            self.take_published();
+        }
     }
 
     /// Run `write`, committing the record it appends at the next LSN. A
@@ -152,9 +162,21 @@ impl DocumentOwner {
             Next::Appended(message) => message,
             Next::Answered(answer) => panic!("the write answered before it appended: {answer:?}"),
         };
-        deliver(message, &self.owner, Lsn(self.next_lsn()));
+        let lsn = Lsn(self.next_lsn());
+        if let Some(wal) = &self.wal {
+            assert_eq!(
+                wal.append_many(message.records.clone()).await.unwrap(),
+                [lsn]
+            );
+        }
+        deliver(message, &self.owner, lsn);
         let answer = task.await.unwrap();
-        self.take_published();
+        if self.wal.is_some() {
+            // The recovery fixture only samples the records store.
+            self.memory_ops.drain().for_each(drop);
+        } else {
+            self.take_published();
+        }
         answer
     }
 
@@ -688,3 +710,5 @@ proptest! {
 mod edges;
 
 mod live_fact_withdrawal;
+
+mod generation_terms;

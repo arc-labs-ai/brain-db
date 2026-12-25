@@ -567,7 +567,12 @@ fn commit_at_next_lsn(
         .next_lsn()
         .max(1);
     operation
-        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
+        .commit_transaction(
+            published.active,
+            Lsn(write_lsn),
+            &transaction,
+            Some(&recall_keys(None).unwrap()),
+        )
         .unwrap();
     write_lsn
 }
@@ -1342,7 +1347,15 @@ fn seed_authored_claims(
     commit_space_schema(schema_txn, &request, Lsn(schema_lsn)).unwrap();
 
     let keys = recall_keys(None).unwrap();
-    let txn = db.statement_write_txn().unwrap();
+    let through = Lsn(schema_lsn + evidence.len() as u64);
+    let txn = db
+        .statement_write_txn_with_generation_terms(
+            scope,
+            through,
+            ProcessLexicalAnalyzer::shared(),
+            &keys,
+        )
+        .unwrap();
     let type_scope = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
     let entity_type = entity_type_lookup(&txn, type_scope, kind.local_name())
         .unwrap()
@@ -1397,6 +1410,10 @@ fn seed_authored_claims(
                 .into_receipt(),
         );
     }
+    txn.open_table(NEXT_LSN_TABLE)
+        .unwrap()
+        .insert((), through.raw() + 1)
+        .unwrap();
     txn.commit().unwrap();
     receipts
 }
@@ -4403,7 +4420,12 @@ fn exact_recall_postings_forget_removes_entries() {
         )
         .unwrap();
         operation
-            .commit_transaction(published.active, Lsn(100), &transaction, None)
+            .commit_transaction(
+                published.active,
+                Lsn(100),
+                &transaction,
+                Some(&postings_fixture_keys(None).unwrap()),
+            )
             .unwrap();
         let (ids, rows) = recall_ids_and_rows(operation, query);
         assert_eq!(ids, vec![recall_id(1), recall_id(3)]);

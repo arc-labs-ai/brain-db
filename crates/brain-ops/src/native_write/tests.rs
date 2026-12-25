@@ -273,11 +273,12 @@ fn memories_forget_repeat_and_replay_keep_deadline() {
     let payload =
         SpaceTransactionPayload::new_group(scope, transaction_id, committed_at, vec![wal_member])
             .unwrap();
+    let keys = brain_metadata::tables::entity_mention::InMemoryEntityKeys::new([8; 32]);
     resident
         .try_write(scope)
         .unwrap()
         .resident()
-        .commit_transaction(active, Lsn(2), &payload, None)
+        .commit_transaction(active, Lsn(2), &payload, Some(&keys))
         .unwrap();
 
     let repeat = NativeSingleOperation::prepare(

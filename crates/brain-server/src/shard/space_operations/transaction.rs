@@ -433,15 +433,13 @@ impl PendingTransaction {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space transaction", request_id, error),
         };
-        let apply_keys: Option<&dyn brain_metadata::SubjectDataKeys> = match &settlement {
-            TransactionSettlement::Restore => Some(ctx.keys()),
-            _ => keys
-                .as_ref()
-                .map(|key| key as &dyn brain_metadata::SubjectDataKeys),
+        let apply_keys: &dyn brain_metadata::SubjectDataKeys = match (&settlement, &keys) {
+            (TransactionSettlement::Restore, _) | (_, None) => ctx.keys(),
+            (_, Some(keys)) => keys,
         };
-        let apply = ctx
-            .records()
-            .commit_transaction(ctx.placement(), lsn, &payload, apply_keys);
+        let apply =
+            ctx.records()
+                .commit_transaction(ctx.placement(), lsn, &payload, Some(apply_keys));
         if let Err(error) = apply {
             tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space transaction needs replay reconciliation");
             return apply_failed(request_id, lsn);

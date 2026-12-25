@@ -1466,6 +1466,31 @@ impl ReplayGeneration {
         drop(self);
     }
 
+    fn ensure_read_keys(&mut self) -> Result<(), brain_metadata::GenerationKeyError> {
+        if self.entity_keys.is_none() {
+            self.entity_keys = Some(self.custody.read_keys(
+                self.pin.identity(),
+                self.binding,
+                self.read_keys,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn generation_write_txn(
+        &self,
+        lsn: Lsn,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<brain_metadata::StatementWriteTransaction, MetadataSinkError> {
+        ProcessLexicalAnalyzer::begin_records_write(
+            &self.db,
+            brain_metadata::RowScope::new(self.namespace, self.pin.identity().space()),
+            lsn,
+            keys,
+        )
+        .map_err(unavailable)
+    }
+
     /// Applies one ENCODE; answers 1 when it is left out because its
     /// subject's key is erased, else 0.
     fn apply(&mut self, lsn: Lsn, record: &SpaceEncodePayload) -> Result<u64, MetadataSinkError> {
@@ -1480,17 +1505,21 @@ impl ReplayGeneration {
         let Some(keys) = self.payload_keys(lsn, body.subject.map(SubjectId::from_bytes))? else {
             return Ok(1);
         };
-        let analyzer = ProcessLexicalAnalyzer;
-        let lexical = LexicalIndexing::new(&analyzer, &keys);
-        self.pin.commit_space_encode_indexed(
+        let analyzer = ProcessLexicalAnalyzer::shared();
+        let lexical = LexicalIndexing::new(analyzer.as_ref(), &keys);
+        let txn = self.generation_write_txn(lsn, &keys)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        self.pin.write_space_encode_stored(
             &self.db,
+            &txn,
             self.namespace,
-            self.placement,
             lsn,
             record,
             &keys,
             Some(&lexical),
         )?;
+        txn.commit().map_err(unavailable)?;
         Ok(0)
     }
 
@@ -1509,17 +1538,11 @@ impl ReplayGeneration {
         if self.verify_through.is_some() {
             return self.verify_claim(lsn, record);
         }
-        let txn = self.db.statement_write_txn().map_err(unavailable)?;
+        self.ensure_read_keys().map_err(unavailable)?;
+        let keys = self.entity_keys.as_ref().expect("generation read keys");
+        let txn = self.generation_write_txn(lsn, keys)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        let keys = match &self.entity_keys {
-            Some(keys) => keys,
-            None => self.entity_keys.insert(
-                self.custody
-                    .read_keys(self.pin.identity(), self.binding, self.read_keys)
-                    .map_err(unavailable)?,
-            ),
-        };
         commit_space_claim(txn, &claim, lsn, keys)
             .map_err(|error| self.claim_refusal(lsn, error))?;
         Ok(())
@@ -1614,21 +1637,18 @@ impl ReplayGeneration {
         }
         let identity = self.pin.identity();
         let refused = |error| derivation_refusal(identity, lsn, error);
-        let keys = match self.entity_keys.take() {
-            Some(keys) => keys,
-            None => self
-                .custody
-                .read_keys(identity, self.binding, self.read_keys)
-                .map_err(scope)?,
-        };
-        let keys = &*self.entity_keys.insert(keys);
+        self.ensure_read_keys().map_err(scope)?;
+        let keys = self.entity_keys.as_ref().expect("generation read keys");
         if withdrawn.is_none() {
-            let (db, pin, namespace, placement) =
-                (&self.db, &self.pin, self.namespace, self.placement);
             let applied = commit_space_derivations_settling(
                 || -> Result<_, ReplayFault> {
-                    let txn = db.statement_write_txn().map_err(unavailable)?;
-                    pin.require_encode_owner(db, &txn, namespace, placement)?;
+                    let txn = self.generation_write_txn(lsn, keys)?;
+                    self.pin.require_encode_owner(
+                        &self.db,
+                        &txn,
+                        self.namespace,
+                        self.placement,
+                    )?;
                     Ok(txn)
                 },
                 record,
@@ -1945,14 +1965,8 @@ impl ReplayGeneration {
                 .verify_edit(lsn, record.request_id(), header)
                 .map(|()| 0);
         }
-        let keys = match self.entity_keys.take() {
-            Some(keys) => keys,
-            None => self
-                .custody
-                .read_keys(identity, self.binding, self.read_keys)
-                .map_err(scope)?,
-        };
-        let keys = &*self.entity_keys.insert(keys);
+        self.ensure_read_keys().map_err(scope)?;
+        let keys = self.entity_keys.as_ref().expect("generation read keys");
         let edit = match edit_of_record(record, keys) {
             Ok(edit) => edit,
             Err(EditRecordError::Seal(MentionKeyError::NoSubjectKey))
@@ -1967,7 +1981,7 @@ impl ReplayGeneration {
             }
             Err(error) => return Err(unreadable(error)),
         };
-        let txn = self.db.statement_write_txn().map_err(unavailable)?;
+        let txn = self.generation_write_txn(lsn, keys)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
         match commit_space_edit(txn, &edit, keys, lsn) {
@@ -2255,8 +2269,7 @@ impl ReplayGeneration {
     }
 
     /// Applies one transaction; answers 1 when it is left out because its
-    /// ENCODE subject's key is erased, else 0. Schema pages apply through the
-    /// exact owner without opening payload keys.
+    /// ENCODE subject's key is erased, else 0.
     fn apply_transaction(
         &mut self,
         lsn: Lsn,
@@ -2275,47 +2288,32 @@ impl ReplayGeneration {
         } else {
             None
         };
-        let keys: Option<&dyn SubjectDataKeys> = if transaction.members().iter().any(|member| {
+        let restores = transaction.members().iter().any(|member| {
             matches!(
                 member.payload(),
                 SpaceTransactionOperationPayload::Restore(_)
             )
-        }) {
-            if self.entity_keys.is_none() {
-                let keys = self
-                    .custody
-                    .read_keys(self.pin.identity(), self.binding, self.read_keys)
-                    .map_err(scope)?;
-                self.entity_keys = Some(keys);
+        });
+        let keys: &dyn SubjectDataKeys = match keys.as_ref() {
+            Some(keys) if !restores => keys,
+            _ => {
+                self.ensure_read_keys().map_err(scope)?;
+                self.entity_keys.as_ref().expect("generation read keys")
             }
-            self.entity_keys
-                .as_ref()
-                .map(|keys| keys as &dyn SubjectDataKeys)
-        } else {
-            keys.as_ref().map(|keys| keys as &dyn SubjectDataKeys)
         };
-        match keys {
-            Some(keys) => {
-                let analyzer = ProcessLexicalAnalyzer;
-                let lexical = LexicalIndexing::new(&analyzer, keys);
-                self.pin.commit_space_transaction_indexed(
-                    &self.db,
-                    self.namespace,
-                    self.placement,
-                    lsn,
-                    transaction,
-                    keys,
-                    Some(&lexical),
-                )?
-            }
-            None => self.pin.commit_space_transaction_without_keys(
-                &self.db,
-                self.namespace,
-                self.placement,
-                lsn,
-                transaction,
-            )?,
-        };
+        let analyzer = ProcessLexicalAnalyzer::shared();
+        let lexical = LexicalIndexing::new(analyzer.as_ref(), keys);
+        let txn = self.generation_write_txn(lsn, keys)?;
+        self.pin.commit_space_transaction_in(
+            &self.db,
+            txn,
+            self.namespace,
+            self.placement,
+            lsn,
+            transaction,
+            Some(keys),
+            Some(&lexical),
+        )?;
         Ok(0)
     }
 
