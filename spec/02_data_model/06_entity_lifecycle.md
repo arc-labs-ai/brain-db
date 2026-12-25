@@ -223,7 +223,8 @@ Single redb write transaction. All steps below are atomic — either every table
            survivor_bytes,
            merged_bytes,
            merged_at_unix_nanos: now,
-           grace_period_until_unix_nanos: now + grace_seconds,
+           grace_period_until_unix_nanos:  // grace converted to nanoseconds, saturating
+               now.saturating_add(grace_seconds.saturating_mul(1_000_000_000)),
            confidence,
            reason,                      // at most 512 bytes on an ENTITY_MERGE request
            actor_kind, actor_space_bytes,
@@ -375,8 +376,14 @@ Single redb write transaction.
 4. Re-route statements back, against the current holder:
        For each (statement_id, original_subject) in audit.rerouted_statements:
            IF statement.subject == holder.id THEN statement.subject = original_subject
-       Same for object. Every chain key the merge moved, including a kept
-       entry whose row was reclaimed, returns to its pre-merge key.
+       Same for object. A chain key the merge moved returns to its pre-merge
+       key only while the key at the statement's current version still holds
+       that statement id. The current version is the row's version when the
+       live row still names the holder; a live row that names another subject
+       keeps its key. For a kept entry whose row was reclaimed it is the
+       merge's new version, or, under a multi-hop unmerge, the later version
+       an ancestor merge shifted the key to. A reclaimed tail that has no key,
+       or a key a later statement reused, is left where it is.
    Then split each affected supersession chain into subject-local chains:
    a link whose two rows now name different subjects is cut, and a claim of
    the restored entity that was superseded only by a claim of the holder is
