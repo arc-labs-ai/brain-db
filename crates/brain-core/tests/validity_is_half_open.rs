@@ -59,7 +59,7 @@ proptest! {
         lo in proptest::option::of(any::<u64>()),
         hi in proptest::option::of(any::<u64>()),
     ) {
-        let empty = ValidityInterval::new(Some(start), Some(start)).expect("equal bounds");
+        let empty = ValidityInterval::open_from(Some(start)).closed_by(start);
         prop_assert!(empty.is_empty());
         prop_assert!(!empty.holds_at(at));
         prop_assert!(!empty.holds_during(lo, hi));
@@ -79,9 +79,10 @@ fn a_window_meets_a_query_window_exactly_when_it_holds_at_one_of_its_instants() 
     let bounds = [None, Some(0), Some(1), Some(5), Some(9), Some(10)];
     for from in bounds {
         for to in bounds {
-            let Ok(window) = ValidityInterval::new(from, to) else {
+            if matches!((from, to), (Some(from), Some(to)) if from > to) {
                 continue;
-            };
+            }
+            let window = ValidityInterval::stored(from, to);
             for lo in bounds {
                 for hi in bounds {
                     let first = lo.unwrap_or(0).max(from.unwrap_or(0));

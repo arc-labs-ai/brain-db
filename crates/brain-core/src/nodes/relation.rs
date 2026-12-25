@@ -408,16 +408,19 @@ pub struct ValidityInterval {
     to: Option<u64>,
 }
 
-/// Refusal of a validity window whose end precedes its start.
+/// Refusal of a stated validity window that is in force at no instant: its
+/// end does not pass its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("valid_to_unix_nanos must be at least valid_from_unix_nanos")]
+#[error("valid_to_unix_nanos must be greater than valid_from_unix_nanos")]
 pub struct InvalidInterval;
 
 impl ValidityInterval {
-    /// Treats `None` as an open bound, accepts `from == to`, and returns
-    /// `Err(InvalidInterval)` when both bounds are present and `from > to`.
+    /// The window a writer states. `None` is an open bound. Returns
+    /// `Err(InvalidInterval)` when both bounds are present and `from >= to`:
+    /// such a window is in force at no instant, so no write may state it.
+    /// Only a displacement records an empty window ([`Self::closed_by`]).
     pub fn new(from: Option<u64>, to: Option<u64>) -> Result<Self, InvalidInterval> {
-        if matches!((from, to), (Some(from), Some(to)) if from > to) {
+        if matches!((from, to), (Some(from), Some(to)) if from >= to) {
             return Err(InvalidInterval);
         }
         Ok(Self { from, to })
@@ -817,10 +820,19 @@ mod tests {
     }
 
     #[test]
-    fn validity_interval_accepts_ordered_equal_and_open_bounds() {
+    fn validity_interval_refuses_a_window_in_force_at_no_instant() {
+        for at in [0, 2, u64::MAX] {
+            assert_eq!(
+                ValidityInterval::new(Some(at), Some(at)),
+                Err(InvalidInterval)
+            );
+        }
+    }
+
+    #[test]
+    fn validity_interval_accepts_ordered_and_open_bounds() {
         for (from, to) in [
             (Some(1), Some(2)),
-            (Some(2), Some(2)),
             (Some(2), None),
             (None, Some(2)),
             (None, None),
@@ -870,7 +882,7 @@ mod tests {
             let end = closed.to().expect("a closed window has an end");
             proptest::prop_assert_eq!(closed.from(), from);
             proptest::prop_assert!(from.is_none_or(|from| from <= end));
-            proptest::prop_assert!(ValidityInterval::new(closed.from(), closed.to()).is_ok());
+            proptest::prop_assert_eq!(ValidityInterval::stored(closed.from(), closed.to()), closed);
             match to {
                 Some(to) => proptest::prop_assert_eq!(end, to),
                 None => proptest::prop_assert_eq!(

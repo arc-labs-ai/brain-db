@@ -1497,15 +1497,18 @@ fn entity_and_relation_constructors_enforce_bounds() {
         .unwrap_err(),
         SpaceEditInvalid::Confidence
     );
-    assert_eq!(
-        RelationReplacement::new(RelationReplacementFields {
-            valid_from_unix_nanos: Some(3),
-            valid_to_unix_nanos: Some(2),
-            ..fields(vec![])
-        })
-        .unwrap_err(),
-        SpaceEditInvalid::Validity
-    );
+    for (from, to) in [(3, 2), (3, 3)] {
+        assert_eq!(
+            RelationReplacement::new(RelationReplacementFields {
+                valid_from_unix_nanos: Some(from),
+                valid_to_unix_nanos: Some(to),
+                ..fields(vec![])
+            })
+            .unwrap_err(),
+            SpaceEditInvalid::Validity,
+            "a replacement window [{from}, {to}) is in force at no instant"
+        );
+    }
     let old = RelationId::new();
     let reuse = RelationReplacement::new(RelationReplacementFields {
         relation_id: old,

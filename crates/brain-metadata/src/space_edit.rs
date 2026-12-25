@@ -101,7 +101,7 @@ pub enum SpaceEditInvalid {
     EvidenceCount,
     #[error("claim evidence memory {:032x} belongs to another namespace", .0.raw())]
     ForeignEvidence(MemoryId),
-    #[error("claim validity interval is empty")]
+    #[error("validity interval is empty: valid_to must be greater than valid_from")]
     Validity,
     #[error("tombstone reason {0:?} is not one a caller may name")]
     TombstoneReason(TombstoneReason),

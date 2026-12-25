@@ -1116,7 +1116,7 @@ pub enum ValidityFilterWire {
 }
 ```
 
-An edge's validity window is `[valid_from, valid_to)` with an absent bound open; a window whose bounds are equal is that single instant. An edge with no recorded window holds at every time and passes every filter; an assertion-projected relation carries its statement's window. A `Window` with neither bound, or with `from >= to`, is `INVALID_ARGUMENT`.
+An edge's validity window is `[valid_from, valid_to)` with an absent bound open; a window whose bounds are equal is in force at no instant. RELATION_CREATE and RELATION_SUPERSEDE refuse a stated window with both bounds and `valid_to <= valid_from` as `INVALID_ARGUMENT`; only a displacement records an empty window. An edge with no recorded window holds at every time and passes every filter; an assertion-projected relation carries its statement's window. A `Window` with neither bound, or with `from >= to`, is `INVALID_ARGUMENT`.
 
 **Open label.** A label filter names wording, not a schema type. It matches an edge whose open label has the same stem: the text lowercased with every run of non-alphanumerics folded to `_` (`Moved To`, `moved-to` and `moved to` are one label). A typed edge without an open label never matches a label filter. A blank label, or one over the qname byte cap, is `INVALID_ARGUMENT`.
 

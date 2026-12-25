@@ -745,7 +745,7 @@ fn relation_create_interval(req: &RelationCreateRequest) -> Result<ValidityInter
     )
     .map_err(|err| OpError::InvalidField {
         field: "valid_to_unix_nanos".into(),
-        expected: Some(format!("at least {}", req.valid_from_unix_nanos)),
+        expected: Some(format!("greater than {}", req.valid_from_unix_nanos)),
         actual: Some(req.valid_to_unix_nanos.to_string()),
         reason: err.to_string(),
     })
@@ -985,6 +985,30 @@ mod validate_relation_tests {
             session_id: 0,
             act_as: None,
         }
+    }
+
+    /// A stated window whose end does not pass its start is in force at no
+    /// instant, so RELATION_CREATE refuses it and names `valid_to_unix_nanos`.
+    #[test]
+    fn a_relation_create_stating_an_empty_validity_window_is_refused() {
+        for (from, to) in [(5, 5), (5, 4)] {
+            let r = RelationCreateRequest {
+                valid_from_unix_nanos: from,
+                valid_to_unix_nanos: to,
+                ..req(Vec::new())
+            };
+            let err = validate_relation_create_request(&r).expect_err("an empty window is refused");
+            let OpError::InvalidField { field, .. } = err else {
+                panic!("an empty window must name the offending field, got {err:?}");
+            };
+            assert_eq!(field, "valid_to_unix_nanos");
+        }
+        let r = RelationCreateRequest {
+            valid_from_unix_nanos: 5,
+            valid_to_unix_nanos: 6,
+            ..req(Vec::new())
+        };
+        assert!(validate_relation_create_request(&r).is_ok());
     }
 
     /// A blob at the cap is accepted: the WAL decoder reads lengths up to and
