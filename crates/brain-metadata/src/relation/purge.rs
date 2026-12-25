@@ -106,6 +106,7 @@ pub fn purge_relation(
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    mod purge_idempotence;
     use super::*;
     use crate::tables::entity_mention::{RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE};
     use brain_core::{
