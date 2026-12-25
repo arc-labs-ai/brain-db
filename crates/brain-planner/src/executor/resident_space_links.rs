@@ -29,8 +29,8 @@ use brain_metadata::{
 use redb::ReadableTable;
 
 use super::resident_space_vectors::{
-    subject_partition, with_vector_snapshot, MemoryRevision, ResidentSpaceVectors,
-    SpaceVectorSnapshot, SpaceVectorsError, WarmStep, WarmVector,
+    subject_partition, with_vector_snapshot_then_rows, MemoryRevision, ResidentSpaceVectors,
+    SpaceRows, SpaceVectorSnapshot, SpaceVectorsError, WarmStep, WarmVector,
 };
 use super::ResidentSpaceRead;
 
@@ -79,6 +79,25 @@ struct Source {
     vector: Option<[f32; VECTOR_DIM]>,
 }
 
+/// What planning reads of one active source under the frame reader: the
+/// source, its unrelated-pair cosines and its temporal stage.
+struct ReadSource {
+    at: usize,
+    source: Source,
+    unrelated: Vec<f32>,
+    temporal: (LinkStageOutcome, Option<FollowedLink>),
+}
+
+/// A batch's sources as read under the frame reader, before any warm index
+/// search: everything planning needs from frames.
+struct ReadBatch {
+    sources: usize,
+    live: Vec<ReadSource>,
+    /// The memory-text similarity calibration of each live source's model.
+    calibrations: BTreeMap<[u8; 16], SimilarityCalibration>,
+    over_capacity: bool,
+}
+
 /// Plan both link stages for `sources`, at most
 /// [`brain_metadata::MAX_LINK_SOURCES`] distinct queued memories of the
 /// snapshot's generation, as batch `batch` derived at `derived_at`.
@@ -107,15 +126,27 @@ pub fn plan_space_links(
     if vectors.identity() != snapshot.identity() {
         return Err(SpaceVectorsError::ForeignGeneration);
     }
-    let result = plan_at_revision(
-        snapshot,
-        vectors,
-        revision,
-        policy,
-        sources,
-        batch,
-        derived_at_unix_nanos,
-    );
+    let read = read_batch(snapshot, vectors, revision, policy, sources, batch);
+    let result = read.and_then(|read| match read {
+        Ok(read) => search_batch(
+            &snapshot.rows(),
+            vectors,
+            revision,
+            policy,
+            sources,
+            (read, batch, derived_at_unix_nanos),
+        ),
+        Err(warming) => Ok(warming),
+    });
+    settle_at_revision(vectors, revision, result)
+}
+
+/// A plan whose revision changed while it was made is planned again.
+fn settle_at_revision(
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    result: Result<SpaceLinkPlan, SpaceVectorsError>,
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
     if !vectors.memory_revision_is_current(revision)
         || matches!(&result, Err(SpaceVectorsError::MemoryRevisionChanged))
     {
@@ -124,25 +155,26 @@ pub fn plan_space_links(
     result
 }
 
-fn plan_at_revision(
+/// Read the batch's sources, vectors, calibrations, unrelated pairs and
+/// temporal predecessors, and admit the sources into the warm index; the
+/// plan when the index is still warming.
+fn read_batch(
     snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     vectors: &ResidentSpaceVectors,
     revision: &MemoryRevision,
     policy: &SpaceLinkPolicy,
     sources: &[MemoryId],
     batch: [u8; 16],
-    derived_at_unix_nanos: u64,
-) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+) -> Result<Result<ReadBatch, SpaceLinkPlan>, SpaceVectorsError> {
     let warm = match policy.auto() {
         None => WarmStep::Warm,
         Some(_) => match vectors.warm_memories(snapshot, revision)? {
-            WarmStep::Warming { rows } => return Ok(SpaceLinkPlan::Warming { rows }),
+            WarmStep::Warming { rows } => return Ok(Err(SpaceLinkPlan::Warming { rows })),
             step => step,
         },
     };
 
     let mut live = Vec::with_capacity(sources.len());
-    let mut planned = Vec::with_capacity(sources.len());
     for (at, id) in sources.iter().enumerate() {
         match snapshot.memory(*id)? {
             Some(row) if row.is_active() => {
@@ -158,7 +190,6 @@ fn plan_at_revision(
             }
             _ => {}
         }
-        planned.push(None);
     }
 
     let mut calibrations: BTreeMap<[u8; 16], SimilarityCalibration> = BTreeMap::new();
@@ -186,32 +217,76 @@ fn plan_at_revision(
         over_capacity = !vectors.admit_memories(snapshot, revision, &admitted)?;
     }
 
-    for (at, source) in &live {
+    let mut read = Vec::with_capacity(live.len());
+    for (at, source) in live {
         let calibration = &calibrations[&source.row.embedding_model_fp];
+        let draws = if calibration.deficit() == 0 {
+            1
+        } else {
+            calibration.deficit().div_ceil(with_vector.max(1))
+        };
+        let unrelated = unrelated_pairs(snapshot, &source, batch, draws)?;
+        let temporal = match policy.temporal() {
+            None => (LinkStageOutcome::Failed(LinkFailure::Disabled), None),
+            Some(temporal) => match predecessor(&snapshot.rows(), temporal, &source)? {
+                Some(link) => (LinkStageOutcome::Linked, Some(link)),
+                None => (LinkStageOutcome::Empty, None),
+            },
+        };
+        read.push(ReadSource {
+            at,
+            source,
+            unrelated,
+            temporal,
+        });
+    }
+    Ok(Ok(ReadBatch {
+        sources: sources.len(),
+        live: read,
+        calibrations,
+        over_capacity,
+    }))
+}
+
+/// Search the warm index for each read source's similar memories over the
+/// snapshot's rows and assemble the batch.
+fn search_batch(
+    rows: &SpaceRows<'_>,
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    policy: &SpaceLinkPolicy,
+    sources: &[MemoryId],
+    (read, batch, derived_at_unix_nanos): (ReadBatch, [u8; 16], u64),
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+    #[cfg(test)]
+    tests::before_search();
+    let ReadBatch {
+        sources: count,
+        live: read,
+        calibrations,
+        over_capacity,
+    } = read;
+    let mut planned: Vec<Option<SourceLinks>> = (0..count).map(|_| None).collect();
+    for live in read {
         let (auto, similar) = match policy.auto() {
             None => (LinkStageOutcome::Failed(LinkFailure::Disabled), Vec::new()),
             Some(_) if over_capacity => (
                 LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
                 Vec::new(),
             ),
-            Some(auto) => similar_links(snapshot, vectors, revision, auto, calibration, source)?,
+            Some(auto) => similar_links(
+                rows,
+                vectors,
+                revision,
+                auto,
+                &calibrations[&live.source.row.embedding_model_fp],
+                &live.source,
+            )?,
         };
-        let draws = if calibration.deficit() == 0 {
-            1
-        } else {
-            calibration.deficit().div_ceil(with_vector.max(1))
-        };
-        let unrelated = unrelated_pairs(snapshot, source, batch, draws)?;
-        let (temporal, followed) = match policy.temporal() {
-            None => (LinkStageOutcome::Failed(LinkFailure::Disabled), None),
-            Some(temporal) => match predecessor(snapshot, temporal, source)? {
-                Some(link) => (LinkStageOutcome::Linked, Some(link)),
-                None => (LinkStageOutcome::Empty, None),
-            },
-        };
-        planned[*at] = Some(
-            SourceLinks::new(source.id, auto, similar, temporal, followed)?
-                .with_unrelated(unrelated)?,
+        let (temporal, followed) = live.temporal;
+        planned[live.at] = Some(
+            SourceLinks::new(live.source.id, auto, similar, temporal, followed)?
+                .with_unrelated(live.unrelated)?,
         );
     }
 
@@ -221,8 +296,8 @@ fn plan_at_revision(
         .map(|(id, links)| links.map_or_else(|| SourceLinks::empty(*id), Ok))
         .collect::<Result<Vec<_>, _>>()?;
     let batch = SpaceLinkBatch::new(
-        snapshot.identity(),
-        snapshot.scope().namespace(),
+        rows.identity(),
+        rows.scope().namespace(),
         batch,
         derived_at_unix_nanos,
         sources,
@@ -234,10 +309,11 @@ fn plan_at_revision(
 }
 
 /// [`plan_space_links`] over one snapshot of `read`'s generation opened with
-/// `keys`.
+/// `keys`. The generation's segment handles are held only while the batch's
+/// sources are read; the warm index searches run with them released.
 ///
 /// # Errors
-/// As [`with_vector_snapshot`] and [`plan_space_links`].
+/// As [`with_vector_snapshot_then_rows`] and [`plan_space_links`].
 pub fn propose_space_links(
     read: &ResidentSpaceRead,
     keys: &dyn SubjectDataKeys,
@@ -253,17 +329,23 @@ pub fn propose_space_links(
     let Some(revision) = vectors.memory_revision() else {
         return Ok(SpaceLinkPlan::Warming { rows: 0 });
     };
-    with_vector_snapshot(read, keys, |snapshot| {
-        plan_space_links(
-            snapshot,
-            vectors,
-            &revision,
-            policy,
-            sources,
-            batch,
-            derived_at_unix_nanos,
-        )
-    })
+    let result = with_vector_snapshot_then_rows(
+        read,
+        keys,
+        |snapshot| read_batch(snapshot, vectors, &revision, policy, sources, batch),
+        |read, rows| match read {
+            Ok(read) => search_batch(
+                rows,
+                vectors,
+                &revision,
+                policy,
+                sources,
+                (read, batch, derived_at_unix_nanos),
+            ),
+            Err(warming) => Ok(warming),
+        },
+    );
+    settle_at_revision(vectors, &revision, result)
 }
 
 /// The cosines between the source and up to `draws` distinct stored memories
@@ -323,7 +405,7 @@ fn unrelated_pairs(
 /// embedding model whose cosine `calibration` judges related; none while it
 /// is cold. Hits the snapshot shows retired leave the index.
 fn similar_links(
-    snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+    snapshot: &SpaceRows<'_>,
     vectors: &ResidentSpaceVectors,
     revision: &MemoryRevision,
     policy: &AutoEdgePolicy,
@@ -381,7 +463,7 @@ fn similar_links(
 /// found by walking the snapshot's timeline backwards from the source for at
 /// most [`TEMPORAL_PROBE_ROWS`] rows.
 fn predecessor(
-    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    snapshot: &SpaceRows<'_>,
     policy: &TemporalEdgePolicy,
     source: &Source,
 ) -> Result<Option<FollowedLink>, SpaceVectorsError> {
@@ -449,6 +531,81 @@ mod tests {
     use super::*;
 
     const BATCH: [u8; 16] = [0xB7; 16];
+
+    thread_local! {
+        static BEFORE_SEARCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the hook a test installed for the next warm index search on this thread.
+    pub fn before_search() {
+        if let Some(hook) = BEFORE_SEARCH.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// While link planning searches the warm memory index, the generation's segment handles
+    /// are free: a recall reading frames then takes them at once instead of waiting for the
+    /// batch's searches.
+    #[test]
+    fn a_recall_during_link_planning_takes_the_segment_handles_without_waiting() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Instant;
+
+        use crate::executor::ResidentSpaceRecordsError;
+
+        let memories: Vec<_> = (1..=8)
+            .map(|slot| Memory::new(slot, random(slot)))
+            .collect();
+        let (records, _dir) = Generation::resident(&memories, "fixture");
+        let identity = records.identity();
+        let read = records.try_read(identity).unwrap();
+        let v = ResidentSpaceVectors::new(
+            identity,
+            SlotStoreBounds::for_machine(&MachineBounds {
+                space_records_cache_share_bytes: 1 << 40,
+                ..MachineBounds::default()
+            }),
+        );
+        let handles_free = Rc::new(Cell::new(None));
+        let seen = Rc::clone(&handles_free);
+        let recall = read.clone();
+        BEFORE_SEARCH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let taken = recall
+                    .with_scoped_snapshot(
+                        |error| error,
+                        |txn, _| {
+                            Ok::<_, ResidentSpaceRecordsError>(
+                                recall
+                                    .with_frame_reader_until(txn, 0, Instant::now(), |_| {
+                                        Ok::<(), ResidentSpaceRecordsError>(())
+                                    })
+                                    .is_some(),
+                            )
+                        },
+                    )
+                    .unwrap();
+                seen.set(Some(taken));
+            }));
+        });
+
+        let sources = [id(1), id(2)];
+        let planned = (0..16).find_map(|_| {
+            match propose_space_links(&read, &keys(), &v, &both(), &sources, BATCH, AT).unwrap() {
+                SpaceLinkPlan::Planned(planned) => Some(planned),
+                SpaceLinkPlan::Warming { .. } => None,
+            }
+        });
+        let planned = planned.expect("the index warmed");
+        assert_eq!(planned.batch().sources().len(), sources.len());
+        assert_eq!(
+            handles_free.get(),
+            Some(true),
+            "the search ran with the segment handles released"
+        );
+    }
 
     fn vectors(g: &Generation) -> Arc<ResidentSpaceVectors> {
         ResidentSpaceVectors::new(

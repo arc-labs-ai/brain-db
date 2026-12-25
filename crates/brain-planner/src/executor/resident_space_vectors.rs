@@ -136,6 +136,67 @@ pub enum SpaceVectorsError {
     Storage(#[from] redb::StorageError),
 }
 
+/// The memory rows of one read snapshot of a space generation, without its
+/// frame reader: reading them never holds the generation's segment handles.
+#[derive(Clone, Copy)]
+pub struct SpaceRows<'s> {
+    identity: SpaceIdentity,
+    scope: RowScope,
+    txn: &'s ReadTransaction,
+}
+
+impl<'s> SpaceRows<'s> {
+    /// The rows of generation `identity` in local namespace `namespace`
+    /// that `txn`, one of that generation's read transactions, holds.
+    pub fn new(identity: SpaceIdentity, namespace: NamespaceId, txn: &'s ReadTransaction) -> Self {
+        Self {
+            identity,
+            scope: RowScope::new(namespace, identity.space()),
+            txn,
+        }
+    }
+
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    pub fn scope(&self) -> RowScope {
+        self.scope
+    }
+
+    pub fn txn(&self) -> &'s ReadTransaction {
+        self.txn
+    }
+
+    /// The memory row `id` of this snapshot, `None` when absent.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::MemoryOwnerMismatch`] for a row stored under
+    /// another key or owned by another namespace or space.
+    pub fn memory(&self, id: MemoryId) -> Result<Option<MemoryMetadata>, SpaceVectorsError> {
+        if id.namespace() != self.scope.namespace() {
+            return Ok(None);
+        }
+        let table = self.txn.open_table(MEMORIES_TABLE)?;
+        let Some(row) = table.get(id.to_be_bytes())? else {
+            return Ok(None);
+        };
+        let row = row.value();
+        if !owns_memory(self.scope, id, &row) {
+            return Err(SpaceVectorsError::MemoryOwnerMismatch);
+        }
+        Ok(Some(row))
+    }
+
+    fn require(&self, identity: SpaceIdentity) -> Result<(), SpaceVectorsError> {
+        if self.identity == identity {
+            Ok(())
+        } else {
+            Err(SpaceVectorsError::ForeignGeneration)
+        }
+    }
+}
+
 /// One read snapshot of a space generation, its memory frame reader, its
 /// entity frame directory and the keys that open them.
 pub struct SpaceVectorSnapshot<'s, 'a, 'h> {
@@ -196,16 +257,16 @@ impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
     /// [`SpaceVectorsError::MemoryOwnerMismatch`] for a row stored under
     /// another key or owned by another namespace or space.
     pub fn memory(&self, id: MemoryId) -> Result<Option<MemoryMetadata>, SpaceVectorsError> {
-        if id.namespace() != self.scope.namespace() {
-            return Ok(None);
+        self.rows().memory(id)
+    }
+
+    /// The snapshot's memory rows, readable once its frame reader is released.
+    pub fn rows(&self) -> SpaceRows<'s> {
+        SpaceRows {
+            identity: self.identity,
+            scope: self.scope,
+            txn: self.txn,
         }
-        let table = self.txn.open_table(MEMORIES_TABLE)?;
-        let Some(row) = table.get(id.to_be_bytes())? else {
-            return Ok(None);
-        };
-        let row = row.value();
-        self.check_owner(id, &row)?;
-        Ok(Some(row))
     }
 
     fn check_owner(&self, id: MemoryId, row: &MemoryMetadata) -> Result<(), SpaceVectorsError> {
@@ -277,6 +338,39 @@ pub fn with_vector_snapshot<T, E: From<SpaceVectorsError>>(
                 ))
             });
             result
+        },
+    )
+}
+
+/// Run `framed` over one snapshot of `read`'s generation, opened with `keys`,
+/// then `rows` over the same snapshot's rows once the frame reader is
+/// released: the generation's segment handles are held only for `framed`,
+/// so a recall that reads frames while `rows` runs never waits for it.
+///
+/// # Errors
+/// The snapshot or frame directory cannot be opened, or either body fails.
+pub fn with_vector_snapshot_then_rows<A, T, E: From<SpaceVectorsError>>(
+    read: &ResidentSpaceRead,
+    keys: &dyn SubjectDataKeys,
+    framed: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> Result<A, E>,
+    rows: impl FnOnce(A, &SpaceRows<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let identity = read.identity();
+    let paths = read.frame_paths().map_err(|error| E::from(error.into()))?;
+    read.with_scoped_snapshot(
+        |error| E::from(error.into()),
+        |txn, scope| {
+            let (framed, _work) = read.with_frame_reader(txn, WARM_FRAME_CACHE_BYTES, |frames| {
+                framed(&mut SpaceVectorSnapshot::new(
+                    identity,
+                    scope.namespace(),
+                    txn,
+                    frames,
+                    &paths,
+                    keys,
+                ))
+            });
+            rows(framed?, &SpaceRows::new(identity, scope.namespace(), txn))
         },
     )
 }
@@ -859,7 +953,7 @@ impl ResidentSpaceVectors {
     /// A foreign snapshot.
     pub fn memory_neighbours(
         &self,
-        snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        snapshot: &SpaceRows<'_>,
         query: &[f32; VECTOR_DIM],
         partition: VectorTag,
         model: [u8; 16],
@@ -881,7 +975,7 @@ impl ResidentSpaceVectors {
     /// A foreign snapshot or a superseded revision.
     pub fn forget_memories(
         &self,
-        snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        snapshot: &SpaceRows<'_>,
         revision: &MemoryRevision,
         ids: &[MemoryId],
     ) -> Result<(), SpaceVectorsError> {
@@ -1647,7 +1741,7 @@ mod tests {
 
             let result = v.admit_memories(snapshot, &revision, &[source]);
             let hits = v
-                .memory_neighbours(snapshot, &vector, partition, model, 2)
+                .memory_neighbours(&snapshot.rows(), &vector, partition, model, 2)
                 .unwrap()
                 .unwrap();
             let resident: Vec<_> = hits.into_iter().map(|(id, _)| id).collect();
@@ -1693,7 +1787,7 @@ mod tests {
             assert_eq!(fresh.batch().sources()[0].similar()[0].peer(), id(2));
 
             assert!(matches!(
-                v.forget_memories(stale, &old_revision, &[id(1)]),
+                v.forget_memories(&stale.rows(), &old_revision, &[id(1)]),
                 Err(SpaceVectorsError::MemoryRevisionChanged)
             ));
             assert_eq!(
@@ -1761,7 +1855,7 @@ mod tests {
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 1100 });
         assert!(v.bytes() >= 1100 * FlatVectorIndex::<MemoryId>::ROW_BYTES);
         let hits = g
-            .snapshot(|s| v.memory_neighbours(s, &random(77), [0; 16], MODEL, 1))
+            .snapshot(|s| v.memory_neighbours(&s.rows(), &random(77), [0; 16], MODEL, 1))
             .unwrap()
             .unwrap();
         assert_eq!(hits[0].0, id(77));
@@ -1816,7 +1910,7 @@ mod tests {
         assert_eq!(v.memory_state(), WarmState::OverCapacity);
         assert_eq!(v.bytes(), 0);
         assert_eq!(
-            g.snapshot(|s| v.memory_neighbours(s, &axis(0), [0; 16], MODEL, 1))
+            g.snapshot(|s| v.memory_neighbours(&s.rows(), &axis(0), [0; 16], MODEL, 1))
                 .unwrap(),
             None
         );
@@ -1855,7 +1949,7 @@ mod tests {
         let v = vectors(&g);
         warm_memories_fully(&g, &v);
         let near = |partition, model| {
-            g.snapshot(|s| v.memory_neighbours(s, &axis(0), partition, model, 8))
+            g.snapshot(|s| v.memory_neighbours(&s.rows(), &axis(0), partition, model, 8))
                 .unwrap()
                 .unwrap()
                 .into_iter()
@@ -2066,7 +2160,7 @@ mod tests {
             let elapsed = started.elapsed();
             let after = rss_kib();
             let query = std::time::Instant::now();
-            let _ = g.snapshot(|s| v.memory_neighbours(s, &random(5), [0; 16], MODEL, 9));
+            let _ = g.snapshot(|s| v.memory_neighbours(&s.rows(), &random(5), [0; 16], MODEL, 9));
             println!(
                 "count={count} cap={} steps={} state={:?} build_ms={} query_us={} index_bytes={} rss_before_kib={before} rss_after_kib={after} rss_delta_kib={}",
                 v.capacity(),
