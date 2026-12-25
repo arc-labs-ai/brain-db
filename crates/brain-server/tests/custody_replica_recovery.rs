@@ -1390,27 +1390,34 @@ async fn assert_held_memories(client: &mut Native, lsns: &[u64], trace: bool) {
             }),
             "lexical recall did not find a replayed memory: {recalled:?}"
         );
-        // Meaning reads see a replayed memory once its embedding lands.
-        let started = std::time::Instant::now();
-        loop {
-            let reply = client.call(recall_text(HELD_TEXTS[0], true)).await;
-            let ResponseBody::Recall(vector) = reply else {
-                panic!("vector recall failed: {reply:?}");
-            };
-            if vector.memories.iter().any(|memory| {
-                memory.text == HELD_TEXTS[0]
-                    && memory
-                        .contributing_retrievers
-                        .contains(&RetrieverNameWire::Semantic)
-            }) {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "semantic recall did not find a replayed memory: {vector:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_semantic_recall(client, HELD_TEXTS[0]).await;
+    }
+}
+
+/// Meaning reads see a replayed memory once its embedding lands: semantic
+/// recall of `text` finds it within 10 s.
+async fn assert_semantic_recall(client: &mut Native, text: &str) {
+    use brain_protocol::shared::enums::RetrieverNameWire;
+
+    let started = std::time::Instant::now();
+    loop {
+        let reply = client.call(recall_text(text, true)).await;
+        let ResponseBody::Recall(vector) = reply else {
+            panic!("semantic recall failed: {reply:?}");
+        };
+        if vector.memories.iter().any(|memory| {
+            memory.text == text
+                && memory
+                    .contributing_retrievers
+                    .contains(&RetrieverNameWire::Semantic)
+        }) {
+            return;
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "semantic recall missed {text:?}: {vector:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1680,7 +1687,6 @@ async fn reanchor_relifts_after_index_retries_are_exhausted() {
 async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
     use std::time::Duration;
 
-    use brain_protocol::shared::enums::RetrieverNameWire;
     use brain_server::shard::lift_pause::{PAUSED, REQUEST, RESUME};
 
     install_log_capture();
@@ -1738,19 +1744,7 @@ async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["entries"], 0, "{body}");
     for text in HELD_TEXTS {
-        let reply = client.call(recall_text(text, true)).await;
-        let ResponseBody::Recall(recalled) = reply else {
-            panic!("semantic recall failed after lift: {reply:?}");
-        };
-        assert!(
-            recalled.memories.iter().any(|memory| {
-                memory.text == text
-                    && memory
-                        .contributing_retrievers
-                        .contains(&RetrieverNameWire::Semantic)
-            }),
-            "semantic recall missed {text:?}: {recalled:?}"
-        );
+        assert_semantic_recall(&mut client, text).await;
     }
     assert!(!root.join(REQUEST).try_exists().unwrap());
     assert!(root.join(PAUSED).is_file());
