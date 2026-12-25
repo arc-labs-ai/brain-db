@@ -1,9 +1,10 @@
 //! The stages of a resident RECALL on this shard and the share of a recall's
 //! remaining deadline each one waits for.
 //!
-//! A stage waits for its measured mean cost against the measured mean cost of
-//! itself and every stage still to run, of the time that remains; execution,
-//! the last stage, runs to the deadline itself.
+//! A stage waits for the time that remains less the measured mean cost of
+//! every stage still to run after it, and never less than its measured mean
+//! cost against the measured mean cost of itself and every stage still to run;
+//! execution, the last stage, runs to the deadline itself.
 
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_stage_waits_its_measured_share_of_what_remains() {
+    fn each_stage_waits_for_what_remains_past_the_later_stages_measured_costs() {
         let costs = RecallStageCosts::default();
         costs.record(RecallStage::CueEmbed, Duration::from_millis(30));
         costs.record(RecallStage::Residency, Duration::from_millis(10));
@@ -83,11 +84,11 @@ mod tests {
         ];
         assert_eq!(
             costs.until(&deadline, now, &stages) - now,
-            Duration::from_millis(300)
+            Duration::from_millis(930)
         );
         assert_eq!(
             costs.until(&deadline, now, &stages[1..]) - now,
-            Duration::from_nanos(142_857_142)
+            Duration::from_millis(940)
         );
         assert_eq!(
             costs.until(&deadline, now, &stages[2..]),

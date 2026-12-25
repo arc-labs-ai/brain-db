@@ -290,6 +290,25 @@ mod tests {
         }
     }
 
+    /// Binding measured far cheaper than the lane and the rest may still run until only their
+    /// measured costs remain, so a burst of contention while binding does not cut the binding
+    /// short and mark the answer slots-partial while most of the deadline is left.
+    #[test]
+    fn binding_runs_until_only_the_lane_and_rest_measured_costs_remain() {
+        let costs = VectorAccessCosts::default();
+        let vectors = space(1);
+        costs.record_bind(Duration::from_micros(200));
+        costs.record_bind(Duration::from_micros(200));
+        for rest in [Duration::from_millis(20), Duration::from_millis(20)] {
+            vectors.recall_costs().record_rest(rest);
+        }
+        let rest = vectors.recall_costs().rest().0.unwrap();
+        let lane = Duration::from_millis(10);
+        let remaining = Duration::from_millis(300);
+        let share = costs.bind_share(&vectors, Some(lane)).unwrap();
+        assert_eq!(share.of(remaining), remaining - lane - rest);
+    }
+
     #[test]
     fn a_bind_share_with_an_unmeasured_stage_splits_the_remainder_equally() {
         let costs = VectorAccessCosts::default();

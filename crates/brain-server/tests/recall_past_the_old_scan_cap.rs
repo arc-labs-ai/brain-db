@@ -395,10 +395,14 @@ async fn a_space_past_the_old_scan_cap_answers_recalls_by_scan_and_then_by_its_i
         break answered(body);
     };
     assert!(probed(&frame), "the semantic lane probed the index");
-    assert!(matches!(
-        frame.degraded,
-        Some(RecallDegradedWire::SemanticApproximate | RecallDegradedWire::SemanticPartial)
-    ));
+    assert!(
+        matches!(
+            frame.degraded,
+            Some(RecallDegradedWire::SemanticApproximate | RecallDegradedWire::SemanticPartial)
+        ),
+        "an index answer is marked approximate, or partial past its share; marked {:?}",
+        frame.degraded
+    );
     assert!(
         frame
             .memories

@@ -142,12 +142,18 @@ fn stage_budget_ceiling(now: Instant) -> Instant {
     latest
 }
 
-/// A stage's part of the time that remains: its cost against its own cost
-/// plus the cost of every stage still after it.
+/// A stage's part of the time that remains: everything the stages still
+/// after it are not measured to need, and never less than its cost against
+/// its own cost plus the cost of every stage still after it. A stage whose
+/// measured cost is small is therefore not refused by a short burst of
+/// contention while most of the deadline remains for the stages after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageShare {
     cost: u128,
     total: u128,
+    /// The measured cost of every stage after this one; `None` while any of
+    /// them is unmeasured.
+    later: Option<u128>,
 }
 
 impl StageShare {
@@ -164,6 +170,7 @@ impl StageShare {
             Some(nanos) if nanos.iter().sum::<u128>() > 0 => Self {
                 cost: nanos[0],
                 total: nanos.iter().sum(),
+                later: Some(nanos[1..].iter().sum()),
             },
             _ => Self::equal(NonZeroUsize::new(costs.len()).unwrap_or(NonZeroUsize::MIN)),
         }
@@ -175,19 +182,29 @@ impl StageShare {
         Self {
             cost: 1,
             total: stages.get() as u128,
+            later: None,
         }
     }
 
     /// The whole remainder: the last stage.
     #[must_use]
     pub fn rest() -> Self {
-        Self { cost: 1, total: 1 }
+        Self {
+            cost: 1,
+            total: 1,
+            later: Some(0),
+        }
     }
 
     /// This share of `remaining`; never more than `remaining`.
     #[must_use]
     pub fn of(self, remaining: Duration) -> Duration {
-        let nanos = remaining.as_nanos() * self.cost / self.total.max(1);
+        let remaining_nanos = remaining.as_nanos();
+        let proportional = remaining_nanos * self.cost / self.total.max(1);
+        let unreserved = self
+            .later
+            .map_or(0, |later| remaining_nanos.saturating_sub(later));
+        let nanos = proportional.max(unreserved);
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)).min(remaining)
     }
 }
@@ -320,25 +337,29 @@ mod tests {
         }
 
         #[test]
-        fn a_shorter_deadline_shortens_every_stage_wait_proportionally(
+        fn a_stage_waits_at_least_its_cost_share_and_leaves_later_stages_their_measured_cost(
             costs in costs(),
-            remaining_ms in 1u64..600_000,
-            divisor in 1u32..64,
+            remaining_ms in 0u64..600_000,
         ) {
-            let now = Instant::now();
-            let full = Duration::from_millis(remaining_ms) * divisor;
-            let short = Duration::from_millis(remaining_ms);
-            let long_waits = waits(now, full, &costs);
-            let short_waits = waits(now, short, &costs);
-            for (long, short) in long_waits.into_iter().zip(short_waits) {
-                let scaled = long / divisor;
-                let error = scaled.abs_diff(short);
-                // Each share is rounded down to the nanosecond, once per stage.
-                prop_assert!(
-                    error <= Duration::from_nanos(costs.len() as u64 * 2),
-                    "{long:?}/{divisor} = {scaled:?} vs {short:?}"
-                );
+            let remaining = Duration::from_millis(remaining_ms);
+            let wait = StageShare::of_costs(&costs).of(remaining);
+            prop_assert!(wait <= remaining);
+            let Some(measured) = costs.iter().copied().collect::<Option<Vec<Duration>>>() else {
+                return Ok(());
+            };
+            let total: u128 = measured.iter().map(Duration::as_nanos).sum();
+            if total == 0 {
+                return Ok(());
             }
+            let proportional = remaining.as_nanos() * measured[0].as_nanos() / total;
+            let later: u128 = measured[1..].iter().map(Duration::as_nanos).sum();
+            prop_assert!(wait.as_nanos() >= proportional);
+            prop_assert!(wait.as_nanos() >= remaining.as_nanos().saturating_sub(later));
+            let left = remaining.as_nanos() - wait.as_nanos();
+            prop_assert!(
+                left >= later.min(remaining.as_nanos() - proportional),
+                "waited {wait:?} of {remaining:?}, later stages need {later} ns"
+            );
         }
 
         #[test]
@@ -395,6 +416,32 @@ mod tests {
             StageShare::of_costs(&[Some(Duration::from_millis(5)), None, None]),
         );
         assert_eq!(until - now, Duration::from_secs(1));
+    }
+
+    /// A cheap stage ahead of an expensive one may run until only the
+    /// expensive stage's measured cost remains, not just its cost share.
+    #[test]
+    fn a_cheap_stage_may_use_the_time_later_stages_are_not_measured_to_need() {
+        let now = Instant::now();
+        let deadline = RequestDeadline::resolve(
+            now,
+            Some(Duration::from_millis(300)),
+            ServiceDeadline::DEFAULT,
+        );
+        let costs = [
+            Some(Duration::from_micros(500)),
+            Some(Duration::from_micros(100)),
+            Some(Duration::from_millis(50)),
+        ];
+        let until = deadline.stage_until(now, StageShare::of_costs(&costs));
+        assert_eq!(until - now, Duration::from_micros(249_900));
+        // Later stages measured to need more than remains: the cost share stands.
+        let costs = [
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(900)),
+        ];
+        let until = deadline.stage_until(now, StageShare::of_costs(&costs));
+        assert_eq!(until - now, Duration::from_millis(30));
     }
 
     #[test]
