@@ -511,9 +511,10 @@ mod resolver_unicode {
     fn name_folding_is_canonical_not_compatibility_folding() {
         assert_eq!(normalize_name("Jose\u{301}"), normalize_name("José"));
         assert_eq!(normalize_name("  JOSÉ\t\u{3000}Ruiz "), "josé ruiz");
+        // Name folding drops default-ignorable code points.
+        assert_eq!(normalize_name("Ac\u{200B}me"), normalize_name("acme"));
         for (left, right) in [
             ("ＡＣＭＥ", "acme"),
-            ("Ac\u{200B}me", "acme"),
             ("ﬁnn", "finn"),
             ("İstanbul", "istanbul"),
         ] {
