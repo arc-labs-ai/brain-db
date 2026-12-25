@@ -497,10 +497,7 @@ fn encode_record(namespace: brain_core::NamespaceId, slot: u64, byte: u8) -> Wal
         request_hash: [byte; 32],
         response_payload: vec![],
         created_at_unix_nanos: 1_700_000_000_000_000_000,
-        deduplicate: false,
-        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
-        // record only for a write that asked to deduplicate, because replay
-        // can no longer compute one from a sealed text.
+        // This fixture carries no fingerprint preimage.
         content_hash: None,
         subject: None,
         tier: brain_metadata::statement::resolve::tier_to_byte(brain_core::TrustTier::Asserted),

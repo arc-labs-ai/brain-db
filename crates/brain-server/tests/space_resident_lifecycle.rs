@@ -833,7 +833,6 @@ fn resident_encode_payload(
             edges: Vec::new(),
             request_hash,
             response_payload: Vec::new(),
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: 300,
             subject: None,

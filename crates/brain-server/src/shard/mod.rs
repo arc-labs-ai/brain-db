@@ -13107,7 +13107,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [0; 32],
             response_payload: Vec::new(),
-            deduplicate: false,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
             subject: None,
             tier: brain_core::TrustTier::Observed as u8,

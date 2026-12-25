@@ -1016,17 +1016,17 @@ pub struct MemoryMetadata {
     pub edges_out_count: u32,
     pub edges_in_count: u32,
 
-    // -- Opt-in dedup index back-reference --
+    // -- Dedup index back-reference --
     /// The row's dedup index digest — a keyed BLAKE3 of the content hash
     /// under the `(space, subject)` partition's own MAC key (§4c r1), never
-    /// a bare content hash — iff this row was written by an ENCODE with
-    /// `deduplicate = true`. The forget, restore and slot-reclamation apply
-    /// paths read it back to address the matching `FINGERPRINTS` row in the
-    /// same write txn as the tombstone, and the digest rather than the hash
-    /// is what the row keeps for two reasons: the hash does not address the
+    /// a bare content hash — iff the ENCODE that wrote this row carried a
+    /// content hash. Every native ENCODE carries one. The forget, restore and
+    /// slot-reclamation apply paths read it back to address the matching
+    /// `FINGERPRINTS` row in the same write txn as the tombstone. The digest
+    /// rather than the hash is stored because the hash does not address the
     /// entry, and a bare content hash beside the row in the clear would be
     /// the membership oracle the keyed index exists not to be.
-    /// `None` for the dedup-off path.
+    /// `None` when the ENCODE carries no content hash.
     pub content_hash: Option<[u8; 32]>,
 
     // -- Provenance: WAL position of the ENCODE that wrote this row --
@@ -1200,10 +1200,10 @@ impl MemoryMetadata {
         }
     }
 
-    /// Stamp the dedup index digest on this row. Set by the ENCODE apply
-    /// path when the request opted in to dedup; the forget, restore and
-    /// slot-reclamation apply paths read it back to address the matching
-    /// `FINGERPRINTS` entry.
+    /// Stamp the dedup index digest on this row. The ENCODE apply path sets
+    /// it when the ENCODE carries a content hash, which every native ENCODE
+    /// does. The forget, restore and slot-reclamation apply paths read it
+    /// back to address the matching `FINGERPRINTS` entry.
     pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
         self.content_hash = Some(content_hash);
         self

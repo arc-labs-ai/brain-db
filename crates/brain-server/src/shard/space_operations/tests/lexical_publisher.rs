@@ -264,7 +264,7 @@ impl LexicalOwner {
         let text = format!("{subject} affect Google.");
         let identity = fixture.first;
         let caller = fixture.caller(identity, Some(SubjectId::from_bytes([9; 16])));
-        let phase = fixture.memory_phase(identity, &caller, slot, &text, false);
+        let phase = fixture.memory_phase(identity, &caller, slot, &text, None);
         let intent = fixture.intent_for_phase(identity, RequestId::from([index; 16]), 11, phase);
         let write = glommio::spawn_local(self.owner.clone().persist_encode(caller, intent));
         deliver(

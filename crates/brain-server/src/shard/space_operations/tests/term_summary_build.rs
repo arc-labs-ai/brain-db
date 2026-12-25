@@ -21,7 +21,7 @@ async fn encode_as(
 ) {
     let caller = fixture.caller(fixture.first, subject);
     let request = RequestId::from([slot as u8; 16]);
-    let phase = fixture.memory_phase(fixture.first, &caller, slot, text, false);
+    let phase = fixture.memory_phase(fixture.first, &caller, slot, text, None);
     let intent = fixture.intent_for_phase(fixture.first, request, slot as u8, phase);
     let task = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
     let message = drain.recv_async().await.unwrap();

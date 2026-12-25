@@ -454,23 +454,23 @@ define predicate affect {{
         request: RequestId,
         digest: u8,
     ) -> SpaceEncodeIntent {
-        self.intent_policy(identity, caller, slot, request, digest, false)
+        self.intent_with_content_hash(identity, caller, slot, request, digest, None)
     }
 
-    fn intent_policy(
+    fn intent_with_content_hash(
         &self,
         identity: SpaceIdentity,
         caller: &RequestCaller,
         slot: u64,
         request: RequestId,
         digest: u8,
-        deduplicate: bool,
+        content_hash: Option<[u8; 32]>,
     ) -> SpaceEncodeIntent {
         self.intent_for_phase(
             identity,
             request,
             digest,
-            self.memory_phase(identity, caller, slot, TEXT, deduplicate),
+            self.memory_phase(identity, caller, slot, TEXT, content_hash),
         )
     }
 
@@ -497,7 +497,7 @@ define predicate affect {{
         caller: &RequestCaller,
         slot: u64,
         text: &str,
-        deduplicate: bool,
+        content_hash: Option<[u8; 32]>,
     ) -> Phase {
         Phase::UpsertMemory {
             source_context: None,
@@ -517,8 +517,8 @@ define predicate affect {{
             ingested_at: 100,
             arena_slot: slot,
             embedding_model_fp: [1; 16],
-            content_hash: deduplicate.then(|| *blake3::hash(text.as_bytes()).as_bytes()),
-            deduplicate,
+            content_hash,
+            deduplicate: content_hash.is_some(),
         }
     }
 
@@ -2600,13 +2600,13 @@ fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
         let (owner, drain) = fixture.owner();
         for (identity, lsn) in [(fixture.first, 1), (fixture.sibling, 2)] {
             let caller = fixture.caller(identity, None);
-            let intent = fixture.intent_policy(
+            let intent = fixture.intent_with_content_hash(
                 identity,
                 &caller,
                 1,
                 RequestId::from([lsn as u8; 16]),
                 lsn as u8,
-                true,
+                Some(*blake3::hash(TEXT.as_bytes()).as_bytes()),
             );
             let task = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
             let message = drain.recv_async().await.unwrap();
