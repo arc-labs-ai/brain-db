@@ -1,13 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::MemoryId;
 use brain_storage::wal::Lsn;
 use redb::{
-    MultimapTable, MultimapTableDefinition, ReadTransaction, ReadableTable, Table, TableDefinition,
+    MultimapTable, MultimapTableDefinition, ReadOnlyMultimapTable, ReadOnlyTable, ReadTransaction,
+    ReadableMultimapTable, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
     TableError, WriteTransaction,
 };
 
-use super::TermDigest;
+use crate::{AnalyzerFingerprint, RowScope, SubjectDataKeys};
+
+use super::{analyzer_fingerprint, lexical_key, LexicalPostingsError, LexicalTermKey, TermDigest};
 
 type MemoryKey = [u8; 16];
 type TermKey = [u8; 32];
@@ -60,6 +63,14 @@ pub enum GenerationTermError {
     DocumentFrequencyUnderflow,
     #[error("lexical generation term memberships disagree with the point row")]
     MembershipMismatch,
+    #[error("generation term rows disagree with the membership recount")]
+    RecountMismatch,
+    #[error("generation term rows have no covered WAL frontier in this snapshot")]
+    UncoveredFrontier,
+    #[error("the snapshot does not have the requested lexical analyzer fingerprint")]
+    AnalyzerMismatch,
+    #[error(transparent)]
+    Postings(#[from] LexicalPostingsError),
     #[error(transparent)]
     Table(#[from] TableError),
     #[error(transparent)]
@@ -72,6 +83,133 @@ pub fn generation_term_frontier(txn: &ReadTransaction) -> Result<Lsn, Generation
         Ok(frontier) => Ok(frontier.get(())?.map_or(Lsn::ZERO, |row| Lsn(row.value()))),
         Err(TableError::TableDoesNotExist(_)) => Ok(Lsn::ZERO),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Body memberships admitted by an independent recount of the pinned records frontier.
+pub struct GenerationTermReader<'txn> {
+    key: LexicalTermKey,
+    forward: ReadOnlyMultimapTable<MemoryKey, TermKey>,
+    inverted: ReadOnlyMultimapTable<TermKey, MemoryKey>,
+    frequencies: ReadOnlyTable<TermKey, u64>,
+    through: Lsn,
+    _records: &'txn ReadTransaction,
+}
+
+impl<'txn> GenerationTermReader<'txn> {
+    /// Admit the term rows only if both posting directions and document
+    /// frequencies agree with every analyzed body membership at `through`.
+    /// The recount can cover records past the term frontier when the corpus
+    /// has stayed the same. Speaker memberships belong to their own index.
+    pub fn after_recount<'term>(
+        txn: &'txn ReadTransaction,
+        scope: RowScope,
+        keys: &dyn SubjectDataKeys,
+        fingerprint: AnalyzerFingerprint,
+        through: Lsn,
+        memberships: impl IntoIterator<Item = (MemoryId, &'term str)>,
+    ) -> Result<Self, GenerationTermError> {
+        let term_frontier = generation_term_frontier(txn)?;
+        if term_frontier == Lsn::ZERO || term_frontier > through {
+            return Err(GenerationTermError::UncoveredFrontier);
+        }
+        if analyzer_fingerprint(txn)? != Some(fingerprint) {
+            return Err(GenerationTermError::AnalyzerMismatch);
+        }
+        let reader = Self {
+            key: lexical_key(txn, Some(keys), scope.namespace_id, scope.space())?,
+            forward: txn.open_multimap_table(FORWARD)?,
+            inverted: txn.open_multimap_table(INVERTED)?,
+            frequencies: txn.open_table(FREQUENCIES)?,
+            through,
+            _records: txn,
+        };
+        reader.verify_recount(memberships)?;
+        Ok(reader)
+    }
+
+    pub const fn through(&self) -> Lsn {
+        self.through
+    }
+
+    /// Memories holding an analyzed body term in ascending ID order.
+    pub fn memories(
+        &self,
+        term: &str,
+    ) -> Result<impl Iterator<Item = Result<MemoryId, GenerationTermError>> + '_, GenerationTermError>
+    {
+        let rows = self.inverted.get(self.key.digest(term).as_bytes())?;
+        Ok(rows.map(|row| Ok(MemoryId::from_be_bytes(row?.value()))))
+    }
+
+    /// Whether the memory's forward membership contains this analyzed body term.
+    pub fn memory_holds(&self, memory: MemoryId, term: &str) -> Result<bool, GenerationTermError> {
+        let wanted = self.key.digest(term);
+        for row in self.forward.get(memory.to_be_bytes())? {
+            match row?.value().cmp(wanted.as_bytes()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// Number of logical memory documents holding this analyzed body term.
+    pub fn document_frequency(&self, term: &str) -> Result<u64, GenerationTermError> {
+        self.frequency(self.key.digest(term).as_bytes())
+    }
+
+    fn frequency(&self, key: &TermKey) -> Result<u64, GenerationTermError> {
+        Ok(self.frequencies.get(key)?.map_or(0, |row| row.value()))
+    }
+
+    fn verify_recount<'term>(
+        &self,
+        memberships: impl IntoIterator<Item = (MemoryId, &'term str)>,
+    ) -> Result<(), GenerationTermError> {
+        use GenerationTermError::RecountMismatch;
+
+        let mut expected = BTreeMap::<TermKey, BTreeSet<MemoryKey>>::new();
+        for (memory, term) in memberships {
+            expected
+                .entry(*self.key.digest(term).as_bytes())
+                .or_default()
+                .insert(memory.to_be_bytes());
+        }
+        let pairs: u64 = expected.values().map(|rows| rows.len() as u64).sum();
+        if self.forward.len()? != pairs
+            || self.inverted.len()? != pairs
+            || self.frequencies.len()? != expected.len() as u64
+        {
+            return Err(RecountMismatch);
+        }
+        for (term, memories) in &expected {
+            if self.frequency(term)? != memories.len() as u64 {
+                return Err(RecountMismatch);
+            }
+            let actual = self.inverted.get(term)?;
+            if actual.len() != memories.len() as u64 {
+                return Err(RecountMismatch);
+            }
+            for (row, memory) in actual.zip(memories) {
+                if row?.value() != *memory {
+                    return Err(RecountMismatch);
+                }
+            }
+        }
+        for row in self.forward.iter()? {
+            let (memory, terms) = row?;
+            for term in terms {
+                if !expected
+                    .get(&term?.value())
+                    .is_some_and(|memories| memories.contains(&memory.value()))
+                {
+                    return Err(RecountMismatch);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

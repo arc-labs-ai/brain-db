@@ -32,7 +32,10 @@ mod planning_tests;
 #[path = "resident_space_records_tests.rs"]
 mod tests;
 
+use brain_index::tantivy_shard::LexicalFrontier;
+use brain_index::LexicalGenerationIdentity;
 use brain_metadata::db::StoreRead;
+use brain_metadata::tables::lexical_postings::{GenerationTermError, GenerationTermReader};
 use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -212,6 +215,10 @@ pub enum ResidentSpaceRecordsError {
     SearchWithdrawn(#[source] brain_index::LexicalError),
     #[error("lexical postings: {0}")]
     LexicalPostings(#[from] LexicalPostingsError),
+    #[error("the membership recount must cover this recall's generation and WAL frontier")]
+    GenerationTermRecountFrontier,
+    #[error(transparent)]
+    GenerationTerms(#[from] GenerationTermError),
     #[error(transparent)]
     TermSummary(#[from] TermSummaryError),
     #[error("space statistics: {0}")]
@@ -735,6 +742,38 @@ impl<K> RecallSnapshot<K> {
 
     pub fn records(&self) -> &PinnedRecordsSnapshot {
         &self.records
+    }
+}
+
+impl<K: SubjectDataKeys> RecallSnapshot<K> {
+    /// Open the term memberships after comparing them with an independent
+    /// memory-document recount from a searcher covering this exact snapshot.
+    pub fn generation_terms_after_recount<'term>(
+        &self,
+        oracle: LexicalFrontier,
+        memberships: impl IntoIterator<Item = (MemoryId, &'term str)>,
+    ) -> Result<GenerationTermReader<'_>, ResidentSpaceRecordsError> {
+        let phase = self.records.phase();
+        let identity = self.identity();
+        let generation = LexicalGenerationIdentity::new(
+            *identity.namespace().as_bytes(),
+            *identity.space().0.as_bytes(),
+            *identity.generation().as_bytes(),
+        )
+        .map_err(|_| ResidentSpaceRecordsError::GenerationTermRecountFrontier)?;
+        let frontier = phase.frontier()?;
+        let applied = frontier.applied_lsn();
+        if frontier.next_lsn() == 0 || oracle.through_for(generation, applied) != Some(applied) {
+            return Err(ResidentSpaceRecordsError::GenerationTermRecountFrontier);
+        }
+        Ok(GenerationTermReader::after_recount(
+            phase.txn,
+            phase.scope(),
+            self.keys.as_ref(),
+            ProcessLexicalAnalyzer.fingerprint(),
+            Lsn(applied),
+            memberships,
+        )?)
     }
 }
 

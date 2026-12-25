@@ -518,3 +518,5 @@ fn a_forget_synced_before_the_records_commit_recovers_the_generation_term_counts
         assert_eq!(cold_counts(&fixture, lsn), expected);
     });
 }
+
+mod recall_parity;
