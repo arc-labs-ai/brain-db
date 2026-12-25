@@ -1749,6 +1749,73 @@ fn grace_expiry_range_deletes_the_archived_mentions_and_collects_the_row() {
 }
 
 #[test]
+fn grace_expiry_purges_an_archived_relation_and_its_attribution() {
+    let (_dir, db, keys) = store(&[alice()]);
+    let memory = MemoryId::from_raw(7);
+    let wtxn = db.write_txn().unwrap();
+    let from = EntityId::new();
+    let to = EntityId::new();
+    for (id, evidence, name) in [(from, 1, "Priya Patel"), (to, 2, "Ravi Shah")] {
+        entity_put(
+            &wtxn,
+            keys.as_ref(),
+            scope(),
+            id,
+            person(),
+            &mention(alice(), evidence, NOW, name),
+        )
+        .unwrap();
+    }
+    let rel_type = brain_metadata::relation_type_intern(
+        &wtxn,
+        brain_metadata::DeclScope::base("test"),
+        "knows",
+        None,
+        None,
+        brain_core::Cardinality::ManyToMany,
+        false,
+        1,
+        "",
+        NOW,
+    )
+    .unwrap();
+    let relation = edge(rel_type, from, to, memory);
+    let id = brain_metadata::relation_create(
+        &wtxn,
+        scope(),
+        &RelationAttribution::Unattributed,
+        SessionId::NONE,
+        &relation,
+        NOW,
+    )
+    .unwrap();
+    brain_metadata::relation_attribute_to_subject(&wtxn, scope(), id, alice()).unwrap();
+    assert_eq!(
+        brain_metadata::relations_asserted_by(&wtxn, scope(), alice()).unwrap(),
+        vec![id]
+    );
+    wtxn.commit().unwrap();
+
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_forget_memory(&wtxn, keys.as_ref(), scope(), memory).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.archived_relations, 1);
+
+    let wtxn = db.write_txn().unwrap();
+    let report = entity_forget_grace_expire(&wtxn, keys.as_ref(), scope(), memory).unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(report.deleted_relations, 1);
+
+    let rtxn = db.read_txn().unwrap();
+    assert!(brain_metadata::relation_get(&rtxn, id).unwrap().is_none());
+    assert!(
+        brain_metadata::relations_asserted_by(&db.write_txn().unwrap(), scope(), alice())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsupported() {
     // A row is collected only when nothing readable cites it. A
     // statement whose subject is the entity keeps the row — unnamed —

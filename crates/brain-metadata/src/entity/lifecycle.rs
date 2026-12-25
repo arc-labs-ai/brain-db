@@ -59,6 +59,7 @@ use super::wtxn_rows::{
 };
 use crate::cascade::{record_cascade_change, CascadeHistory};
 use crate::relation::ops::relation_before_image;
+use crate::relation::purge_relation;
 use crate::space_history::HistoryChange;
 use crate::tables::entity::{
     merged_from_bounds, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE,
@@ -70,8 +71,7 @@ use crate::tables::entity_mention::{
     RELATIONS_BY_SUBJECT_TABLE,
 };
 use crate::tables::relation::{
-    relation_flags, RelationMetadata, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
-    RELATION_METADATA_TABLE,
+    relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
 };
 use crate::tables::scope::RowScope;
 
@@ -190,79 +190,6 @@ fn set_relation_archived(
             HistoryChange::RelationRestored(before)
         },
     );
-    Ok(true)
-}
-
-/// Physically remove a relation row, its edge rows and its three index
-/// rows. The inverse of the relation insert, used where a relation's
-/// payload is already unrecoverable or its grace window has closed.
-fn remove_relation(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    relation_id: RelationId,
-) -> Result<bool, EntityOpError> {
-    use crate::tables::edge::{self, EDGES_REVERSE_TABLE, EDGES_TABLE};
-    use brain_core::{EdgeKindRef, NodeRef, RelationTypeId};
-
-    let row: Option<RelationMetadata> = {
-        let t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        let found = t.get(&relation_id.to_bytes())?.map(|g| g.value());
-        found
-    };
-    let Some(m) = row else {
-        return Ok(false);
-    };
-
-    // Typed entity edges have no memory link count contribution.
-    if let Some((from, to)) = m.entity_endpoints() {
-        let mut edges = wtxn.open_table(EDGES_TABLE)?;
-        let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
-        let kind = EdgeKindRef::Typed(RelationTypeId::from(m.relation_type_id));
-        edge::unlink(
-            &mut edges,
-            &mut reverse,
-            NodeRef::Entity(from),
-            kind,
-            NodeRef::Entity(to),
-            relation_id.to_bytes(),
-        )
-        .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
-        if m.is_symmetric() && from != to {
-            edge::unlink(
-                &mut edges,
-                &mut reverse,
-                NodeRef::Entity(to),
-                kind,
-                NodeRef::Entity(from),
-                relation_id.to_bytes(),
-            )
-            .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
-        }
-    }
-    {
-        let mut t = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
-        for mem in &m.evidence_inline {
-            t.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                *mem,
-                relation_id.to_bytes(),
-            ))?;
-        }
-    }
-    {
-        let mut t = wtxn.open_table(RELATIONS_BY_SESSION_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            m.session_id,
-            relation_id.to_bytes(),
-        ))?;
-    }
-    {
-        let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.remove_graph_row(wtxn, &relation_id.to_bytes())?;
-    }
     Ok(true)
 }
 
@@ -513,7 +440,7 @@ pub fn entity_forget_grace_expire(
                 .map(|g| g.value().flags & relation_flags::ARCHIVED != 0);
             found.unwrap_or(false)
         };
-        if archived && remove_relation(wtxn, scope, relation)? {
+        if archived && purge_relation(wtxn, scope, relation)? {
             report.deleted_relations += 1;
         }
     }
@@ -699,7 +626,7 @@ pub fn entity_erase_subject_step(
         // subject alone asserted does not.
         if relation_has_any_contributor(wtxn, scope, relation)? {
             step.surviving.push(relation);
-        } else if remove_relation(wtxn, scope, relation)? {
+        } else if purge_relation(wtxn, scope, relation)? {
             step.report.relations_removed += 1;
         }
     }
