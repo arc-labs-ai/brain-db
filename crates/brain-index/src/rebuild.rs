@@ -52,8 +52,9 @@ where
     let mut idx = HnswIndex::new(params)?;
     let mut count: u64 = 0;
     for (memory_id, vector) in source {
-        idx.insert(memory_id, &vector)?;
-        count += 1;
+        if idx.insert(memory_id, &vector)? {
+            count += 1;
+        }
     }
     let report = RebuildReport {
         memories_inserted: count,
@@ -101,6 +102,19 @@ mod tests {
         let (idx, report) = rebuild_impl(IndexParams::default(), source).unwrap();
         assert_eq!(idx.len(), 3);
         assert_eq!(report.memories_inserted, 3);
+    }
+
+    #[test]
+    fn rebuild_counts_only_searchable_vectors() {
+        let source = [
+            (mid(1), unit_first(1.0)),
+            (mid(2), [0.0; VECTOR_DIM]),
+            (mid(3), unit_first(-1.0)),
+        ];
+        let (idx, report) = rebuild_impl(IndexParams::default(), source).unwrap();
+        assert_eq!(idx.len(), 2);
+        assert!(!idx.contains(mid(2)));
+        assert_eq!(report.memories_inserted, 2);
     }
 
     #[test]

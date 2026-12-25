@@ -960,7 +960,7 @@ impl SharedHnsw {
             .live_vectors()
             .filter(|(id, _)| filter(*id))
             .filter_map(|(id, vector)| {
-                let direction = HnswIndex::stored_scoring_direction(vector)?;
+                let direction = crate::hnsw::stored_scoring_direction(vector)?;
                 Some((id, query.cosine(&direction)))
             })
             .collect();

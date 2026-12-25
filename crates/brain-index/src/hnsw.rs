@@ -89,6 +89,19 @@ pub fn compare_hits(a: &(MemoryId, f32), b: &(MemoryId, f32)) -> std::cmp::Order
     }
 }
 
+/// Return the direction used to score a published node for this vector.
+/// Pending vectors scored with this direction match their published scores bit for bit.
+pub fn stored_scoring_direction(vector: &[f32; VECTOR_DIM]) -> Option<UnitDirection> {
+    direction_from_stored_lanes(UnitDirection::new(vector)?.as_slice())
+}
+
+fn direction_from_stored_lanes(lanes: &[f32]) -> Option<UnitDirection> {
+    let Ok(lanes) = <&[f32; VECTOR_DIM]>::try_from(lanes) else {
+        return None;
+    };
+    UnitDirection::new(lanes)
+}
+
 impl HnswIndex {
     /// Build a fresh empty index with the given parameters.
     pub fn new(params: IndexParams) -> Result<Self, HnswError> {
@@ -121,36 +134,20 @@ impl HnswIndex {
         })
     }
 
-    fn stored_lanes(vector: &[f32; VECTOR_DIM]) -> Option<UnitDirection> {
-        UnitDirection::new(vector)
-    }
-
-    fn direction_from_stored_lanes(lanes: &[f32]) -> Option<UnitDirection> {
-        let Ok(lanes) = <&[f32; VECTOR_DIM]>::try_from(lanes) else {
-            return None;
-        };
-        UnitDirection::new(lanes)
-    }
-
-    /// Direction used for exact scoring after the vector is stored.
-    pub fn stored_scoring_direction(vector: &[f32; VECTOR_DIM]) -> Option<UnitDirection> {
-        Self::direction_from_stored_lanes(Self::stored_lanes(vector)?.as_slice())
-    }
-
     /// Insert a full-precision vector under `memory_id`.
-    /// Vectors without a searchable direction are accepted without adding a node.
+    /// Returns whether a node was added. Vectors without a searchable direction are skipped.
     pub fn insert(
         &mut self,
         memory_id: MemoryId,
         vector: &[f32; VECTOR_DIM],
-    ) -> Result<(), HnswError> {
-        let Some(direction) = Self::stored_lanes(vector) else {
-            return Ok(());
+    ) -> Result<bool, HnswError> {
+        let Some(direction) = UnitDirection::new(vector) else {
+            return Ok(false);
         };
         let internal_id = self.id_map.insert(memory_id)?;
         self.inner
             .insert_slice((direction.as_slice(), internal_id as usize));
-        Ok(())
+        Ok(true)
     }
 
     /// Search the `k` nearest memories to `query`, returning
@@ -279,7 +276,7 @@ impl HnswIndex {
                         .into_iter()
                         .filter_map(|point| {
                             let (internal_id, memory_id) = live_id(point.get_origin_id())?;
-                            let stored = Self::direction_from_stored_lanes(point.get_v())?;
+                            let stored = direction_from_stored_lanes(point.get_v())?;
                             let score = direction.cosine(&stored);
                             score
                                 .is_finite()

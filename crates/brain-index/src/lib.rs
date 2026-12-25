@@ -32,7 +32,7 @@ pub mod entity_hnsw;
 pub mod flat;
 pub mod graph_frontier;
 pub mod graph_retriever;
-pub mod hnsw;
+mod hnsw;
 pub mod hype_hnsw;
 pub mod idmap;
 pub mod ivf;
