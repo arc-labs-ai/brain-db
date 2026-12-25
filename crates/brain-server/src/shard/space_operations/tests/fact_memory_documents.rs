@@ -274,6 +274,31 @@ impl DocumentOwner {
         );
     }
 
+    /// Relate `from` to `to`, on `evidence`, by a graph write.
+    async fn relate(&self, fixture: &Fixture, from: [u8; 16], to: [u8; 16], evidence: &[MemoryId]) {
+        let body = RequestBody::RelationCreate(brain_protocol::RelationCreateRequest {
+            relation_type: "brain:related_to".into(),
+            definition: None,
+            from_entity: from,
+            to_entity: to,
+            properties_blob: Vec::new(),
+            evidence: inline(evidence),
+            extractor_id: 0,
+            confidence: 0.9,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            session_id: 0,
+            act_as: None,
+        });
+        let answer = self
+            .written(self.owner.clone().write_graph(self.caller(fixture), body))
+            .await;
+        assert!(
+            matches!(answer, ResponseBody::RelationCreate(_)),
+            "{answer:?}"
+        );
+    }
+
     /// Every active memory's document, projected from one records snapshot as
     /// a rebuild projects it.
     async fn rebuilt(&self, fixture: &Fixture) -> BTreeMap<MemoryId, MemoryDocument> {
@@ -400,6 +425,106 @@ async fn encoded(fixture: &Fixture) -> DocumentOwner {
         owner.encode(fixture, slot).await;
     }
     owner
+}
+
+#[test]
+fn a_claimed_fact_puts_its_relation_word_in_each_cited_memory_document_and_counts_each_holder() {
+    let fixture = Fixture::with_space_schema(&schema());
+    run_on_shard(move || async move {
+        let owner = encoded(&fixture).await;
+        let subject = owner.entity(&fixture, ":Person", "Subject One").await;
+        let cited = [fixture.memory(1), fixture.memory(3)];
+        owner
+            .assert_matches_rebuild(
+                &fixture,
+                &BTreeMap::from([("govern".to_owned(), Vec::new())]),
+                "encoding",
+            )
+            .await;
+
+        owner
+            .claim(&fixture, subject, "govern", "first object", &cited)
+            .await;
+        owner
+            .assert_matches_rebuild(
+                &fixture,
+                &BTreeMap::from([("govern".to_owned(), cited.to_vec())]),
+                "a STATEMENT_CREATE citing memories 1 and 3",
+            )
+            .await;
+        owner.stop().await;
+    });
+}
+
+#[test]
+fn a_superseding_fact_puts_its_relation_word_in_the_memory_documents_it_newly_cites() {
+    let fixture = Fixture::with_space_schema(&schema());
+    run_on_shard(move || async move {
+        let owner = encoded(&fixture).await;
+        let subject = owner.entity(&fixture, ":Person", "Subject One").await;
+        let old = owner
+            .claim(
+                &fixture,
+                subject,
+                "observe",
+                "first object",
+                &[fixture.memory(1)],
+            )
+            .await;
+
+        owner
+            .supersede(
+                &fixture,
+                old,
+                subject,
+                "observe",
+                "second object",
+                &[fixture.memory(2), fixture.memory(4)],
+            )
+            .await;
+        // The superseded fact still states its relation about the memory
+        // that evidenced it; the new fact states it about the memories it
+        // cites.
+        owner
+            .assert_matches_rebuild(
+                &fixture,
+                &BTreeMap::from([("observe".to_owned(), memories_of(&fixture, 0b1011))]),
+                "a supersede citing memories 2 and 4",
+            )
+            .await;
+        owner.stop().await;
+    });
+}
+
+/// A relation is no fact a memory evidences: its cited memory's document
+/// gains no relation word, live or rebuilt.
+#[test]
+fn a_graph_written_relation_leaves_the_cited_memory_document_equal_to_a_rebuild() {
+    let fixture = Fixture::with_space_schema(&schema());
+    run_on_shard(move || async move {
+        let owner = encoded(&fixture).await;
+        let person = owner.entity(&fixture, ":Person", "Subject One").await;
+        let concept = owner.entity(&fixture, ":Concept", "Thing One").await;
+        owner
+            .assert_matches_rebuild(
+                &fixture,
+                &BTreeMap::from([("related to".to_owned(), Vec::new())]),
+                "creating the entities",
+            )
+            .await;
+
+        owner
+            .relate(&fixture, person, concept, &[fixture.memory(2)])
+            .await;
+        owner
+            .assert_matches_rebuild(
+                &fixture,
+                &BTreeMap::from([("related to".to_owned(), Vec::new())]),
+                "a RELATION_CREATE citing memory 2",
+            )
+            .await;
+        owner.stop().await;
+    });
 }
 
 #[test]
