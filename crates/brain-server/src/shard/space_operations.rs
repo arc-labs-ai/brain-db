@@ -87,6 +87,7 @@ mod flow;
 mod history_expiry;
 mod hype_entities;
 mod lexical_publisher;
+mod maintenance_refusal;
 mod memory_ann_build;
 mod memory_vectors;
 mod payload_keys;

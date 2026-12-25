@@ -6,7 +6,6 @@
 //! transaction, synced to the WAL before it applies and before it answers,
 //! and replay applies it again to the same end state.
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,8 +19,7 @@ use brain_metadata::space_schema::{SchemaRebuildError, SchemaRebuildState, Schem
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::slot_version::{has_retired, SLOT_VERSIONS_TABLE};
 use brain_metadata::{
-    preview_space_derivation_requeue, BackfillVisit, DerivationRequeueOutcome, MetadataDb,
-    PlacementState, RowScope, SpacePlacements,
+    preview_space_derivation_requeue, BackfillVisit, DerivationRequeueOutcome, MetadataDb, RowScope,
 };
 use brain_ops::handlers::forget::committed_restore_until;
 use brain_ops::index::text_indexer::LexicalChange;
@@ -630,29 +628,10 @@ impl SpaceOperations {
             Ok(Some(visit)) => Ok(BackfillNext::Visit(visit)),
             Ok(None) | Err(OpError::NotFound { what: "space", .. }) => Ok(BackfillNext::Finished),
             Err(error) if defers_maintenance(&error) => Ok(BackfillNext::Deferred),
-            Err(error @ OpError::NamespaceStorageUnavailable { .. }) => {
-                let stores = self.stores.clone();
-                let span = tracing::Span::current();
-                brain_blocking::spawn(move || {
-                    span.in_scope(|| {
-                        let Some(paths) = stores.catalog().lookup(namespace) else {
-                            return Err(error);
-                        };
-                        let control = stores.get(namespace).map_err(unavailable)?;
-                        let placement =
-                            SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-                                .and_then(|placements| placements.lookup(space))
-                                .map_err(unavailable)?;
-                        match placement.map(|placement| placement.state()) {
-                            None | Some(PlacementState::Retiring { .. }) => {
-                                Ok(BackfillNext::Finished)
-                            }
-                            _ => Err(error),
-                        }
-                    })
-                })
+            Err(error @ OpError::NamespaceStorageUnavailable { .. }) => self
+                .unavailable_space_holds_no_work(namespace, space, error)
                 .await
-            }
+                .map(|()| BackfillNext::Finished),
             Err(error) => Err(error),
         }
     }
