@@ -130,7 +130,7 @@ use cue_terms::{weigh_cue, WeightedCue};
 use diversity::Diversity;
 use lexical::{
     merge_memory_lexical, pending_replacements, MemoryLexicalFallback, MemoryLexicalProvenance,
-    MemoryLexicalSearch, MemoryLexicalWork,
+    MemoryLexicalSearch, MemoryLexicalWork, LEXICAL_DEPTH,
 };
 use occurrences::OccurrenceRead;
 pub use premise::PremiseCheck;
@@ -3400,7 +3400,7 @@ impl ResidentSpaceUse {
                                     backend: Some(TraceReadBackend::NativePostings),
                                     lexical_fallback: Some((*reason).into()),
                                     work: RecallTraceWork::Candidates,
-                                    ceiling: budget.candidates(),
+                                    ceiling: budget.candidates().min(LEXICAL_DEPTH as u64),
                                     consumed: ranking.len() as u64,
                                     first_stop: None,
                                 }));

@@ -4123,6 +4123,44 @@ fn a_cue_matching_more_memories_than_the_lexical_budget_returns_its_best_matches
     assert_eq!(row.first_stop, Some(RecallTraceStop::CandidateLimit));
 }
 
+/// The lexical lane hands fusion its best matches up to a depth set by what selection reads,
+/// not by how many memories match: a cue matching ten times as many memories hands on the same
+/// number of candidates, its best match first.
+#[test]
+fn the_lexical_lane_hands_fusion_the_same_bounded_candidates_as_its_matches_grow_tenfold() {
+    let handed = |matches: u64| {
+        let fixture = Fixture::new();
+        let published = fixture.publish(2);
+        let identity = published.paths.identity();
+        seed_recall_document_rows(
+            &fixture,
+            &published,
+            (1..matches)
+                .map(|slot| (slot, "orchard"))
+                .chain([(matches, "orchard orchard")]),
+            |_| None,
+        );
+        let resident = fixture.open(&published);
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
+        let query = RecallFixtureQuery::lexical("orchard");
+        let (hits, metrics) = query
+            .execute(operation, &query.plan(identity), |_| true, recall_keys)
+            .expect("lexical recall")
+            .into_parts();
+        let top = hits.into_iter().next().expect("best match").into_parts().2;
+        assert_eq!(top.id, RankedItemId::Memory(recall_id(matches)));
+        let row = lexical_candidate_row(&metrics.expect("recall metrics"));
+        assert_eq!(row.first_stop, Some(RecallTraceStop::CandidateLimit));
+        row.consumed
+    };
+    let few = 1_500;
+    let handed_few = handed(few);
+    let handed_many = handed(10 * few);
+    assert!(handed_few < few, "the lane hands on fewer than it matched");
+    assert_eq!(handed_few, handed_many);
+}
+
 #[test]
 fn exact_recall_edge_index_work_is_bounded() {
     const EDGE_ENTRY_LIMIT: u64 = 16_384;

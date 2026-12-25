@@ -1,11 +1,11 @@
 #![cfg(target_os = "linux")]
 
-//! The memory-text lane reads a memory's row once per recall. Once the
-//! space's text index covers its writes, the index's hits are the lane's
-//! matches: the postings traversal that checks the index walks every posting
-//! of the cue's terms but reads no row the index already answered, so the
-//! rows a recall reads grow with the writes the index has not covered yet,
-//! not with every memory that matches.
+//! The memory-text lane reads a memory's row once per recall. While the
+//! space's text index has not covered every write, a postings traversal
+//! checks the index and reads only the rows of the writes it has not covered.
+//! Once the index covers every write in the recall's snapshot, its hits are
+//! the lane's matches: the lane walks no posting and reads no row beyond the
+//! hits it hands on.
 
 mod support_derived;
 mod support_harness;
@@ -88,7 +88,7 @@ fn count(lane: &RecallTraceRetriever, name: &str) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recall_reads_no_memory_row_the_text_index_already_answered() {
+async fn a_recall_over_a_covered_snapshot_walks_no_posting_and_reads_no_row_it_answered() {
     let data = tempfile::tempdir().expect("isolated storage");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[SPACE.namespace]).await;
@@ -116,6 +116,7 @@ async fn a_recall_reads_no_memory_row_the_text_index_already_answered() {
             if partitioned
                 && lane.candidate_count as usize == MATCHING
                 && count(&lane, "predicate_evaluations") == 0
+                && count(&lane, "posting_entries") == 0
             {
                 return lane;
             }
@@ -123,11 +124,11 @@ async fn a_recall_reads_no_memory_row_the_text_index_already_answered() {
         }
     })
     .await
-    .expect("once the text index covers every write, a recall reads no row it answered");
+    .expect("once the text index covers every write, a recall walks no posting");
     assert_eq!(
-        count(&covered, "posting_entries"),
-        MATCHING as u64,
-        "the traversal still walks every posting of the cue's term: {:?}",
+        count(&covered, "source_rows"),
+        0,
+        "no traversal reads a row: {:?}",
         covered.status_detail
     );
 }

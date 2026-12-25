@@ -59,7 +59,9 @@ const FACT_CUE: &str = "certifies catalog";
 const SOURCE_COUNT: usize = 70;
 const INVALID_CANDIDATES: usize = 70;
 const TERM_COUNT: usize = 70;
-const WEAK_SLOT_PASSAGE_CANDIDATE_BUDGET: u64 = 64 * 1024;
+/// The deepest lexical rank the memory-text lane hands fusion: the deepest rank coverage
+/// selection reads, one recall's most results.
+const LEXICAL_LANE_DEPTH: u64 = brain_planner::query::MAX_RECALL_RESULTS as u64;
 const FACT_LOOKUP_BUDGET: u64 = 64;
 const NAMES: [&str; 10] = [
     "Ada", "Bruno", "Celia", "Dina", "Ezra", "Freya", "Greta", "Hugo", "Iris", "Jonah",
@@ -617,9 +619,8 @@ async fn assert_recall(
         expected.len() as u64
     );
     assert!(
-        lex.iter().all(
-            |row| row.ceiling == WEAK_SLOT_PASSAGE_CANDIDATE_BUDGET && row.first_stop.is_none()
-        ),
+        lex.iter()
+            .all(|row| row.ceiling == LEXICAL_LANE_DEPTH && row.first_stop.is_none()),
         "{lex:?}"
     );
     let ranks = projection.ranks.as_ref().unwrap();

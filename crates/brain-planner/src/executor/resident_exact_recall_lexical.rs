@@ -17,9 +17,10 @@ use crate::retrieval::{fusion::FusedItem, router::Retriever};
 use super::super::postings::{
     CheckedLexicalFrontier, LexicalCoverage, LexicalCoverageRefusal, LexicalOverlay, LOOKUP_STEPS,
 };
+use super::coverage::COVERAGE_POOL;
 use super::cue_terms::WeightedCue;
 use super::{
-    lexical_terms, order_lane, GenerationKeyError, LexicalCounters, LexicalRetriever,
+    keep_best, lexical_terms, order_lane, GenerationKeyError, LexicalCounters, LexicalRetriever,
     LexicalTraversal, MemoryId, MemoryKind, MemoryMetadata, RankedItem, RankedItemId, RecallRead,
     RecallResult, RecallTxnOverlay, ResidentSpaceUse, SpeakerCue, SubjectDataKeys, SubjectId,
 };
@@ -28,6 +29,18 @@ use brain_index::tantivy_shard::{MAX_CONTENT_TERMS, MAX_CONTENT_TERM_BYTES};
 
 /// The committed memories a pending encode of `overlay` rewrites: their
 /// committed text no longer counts in the transaction's view.
+/// The deepest lexical rank the lane hands fusion: its best candidates by its
+/// own score, never more than coverage selection reads. Before weighing, a
+/// candidate only the lexical lane offers at lexical rank `r` follows the
+/// `r − 1` lexical candidates above it in fused order, so past this depth
+/// selection would read it only after reading a full pool ahead of it; a
+/// candidate another lane also ranks keeps that lane's vote and loses at most
+/// `1 / (rrf_k + LEXICAL_DEPTH + 1)` of its fused score. The search behind
+/// the lane reads every match only while some rows are not yet covered by the
+/// text index; once it covers the snapshot, the search itself stops at the
+/// depth.
+pub const LEXICAL_DEPTH: usize = COVERAGE_POOL;
+
 pub fn pending_replacements(
     resident: &ResidentSpaceUse,
     read: &RecallRead<'_>,
@@ -190,6 +203,9 @@ impl MemoryLexicalRanking {
 
 struct CoveredHits {
     frontier: CheckedLexicalFrontier,
+    /// The frontier covers every row of the snapshot: no row was written past
+    /// it, so there is no uncovered partition and no postings traversal.
+    whole: bool,
     /// The hits whose rows the frontier covers in the recall's snapshot.
     covered: HashSet<MemoryId>,
     eligible: Vec<RankedItem>,
@@ -250,12 +266,13 @@ where
     let query = searcher_frontier
         .retriever
         .map(|_| memory_query((cue, terms), speakers, &searcher_frontier, slots));
+    let depth = candidate_ceiling.min(LEXICAL_DEPTH);
     let covered = match query.as_ref() {
         Some(query) => covered_memory_hits(
             (resident, read),
             &searcher_frontier,
             query,
-            candidate_ceiling,
+            (candidate_ceiling, depth),
             overlay,
             &accepts,
         )?,
@@ -284,16 +301,26 @@ where
 
     let mut merge_dropped = 0;
     let ranking = match covered {
+        Ok(mut covered) if covered.whole => {
+            merge_dropped = keep_best(&mut covered.eligible, depth);
+            order_lane(&mut covered.eligible);
+            let (ranking, dropped) = merge_ranked(Vec::new(), covered, depth);
+            merge_dropped += dropped;
+            Ok(ranking)
+        }
         Ok(mut covered) => {
             let coverage = LexicalCoverage::new(covered.frontier, &covered.covered);
             let mut uncovered = native(Some(&coverage))?;
             if coverage.missed_match() {
                 Err(MemoryLexicalFallback::MissingCoveredMatch)
             } else {
+                // Each partition's ranks past the depth can never be merged in.
+                merge_dropped =
+                    keep_best(&mut uncovered, depth) + keep_best(&mut covered.eligible, depth);
                 order_lane(&mut uncovered);
                 order_lane(&mut covered.eligible);
-                let (ranking, dropped) = merge_ranked(uncovered, covered, candidate_ceiling);
-                merge_dropped = dropped;
+                let (ranking, dropped) = merge_ranked(uncovered, covered, depth);
+                merge_dropped += dropped;
                 Ok(ranking)
             }
         }
@@ -303,6 +330,7 @@ where
         Ok(ranking) => ranking,
         Err(reason) => {
             let mut items = native(None)?;
+            merge_dropped = keep_best(&mut items, depth);
             order_lane(&mut items);
             MemoryLexicalRanking {
                 items,
@@ -322,18 +350,25 @@ where
             terms.index_terms(),
             speakers,
             query.as_ref(),
-            candidate_ceiling,
+            depth,
             counters.as_deref(),
         );
     }
     Ok(ranking)
 }
 
+/// The text index's hits for `query` whose rows its frontier covers in the
+/// recall's snapshot. When the frontier reaches the snapshot's tip and no
+/// pending write shadows the index, every row is covered: the search asks
+/// for the `depth` best hits, and asks again for twice as many while too few
+/// of them are eligible and more remain, never past `ceiling`. Otherwise it
+/// asks for every hit up to `ceiling`, so the postings traversal can check
+/// the uncovered rows against a complete shortlist.
 fn covered_memory_hits(
     (resident, read): (&ResidentSpaceUse, RecallRead<'_>),
     source: &MemoryLexicalSearch<'_>,
     query: &LexicalQuery,
-    ceiling: usize,
+    (ceiling, depth): (usize, usize),
     overlay: Option<LexicalOverlay<'_>>,
     accepts: &impl Fn(&MemoryMetadata) -> bool,
 ) -> RecallResult<Result<CoveredHits, MemoryLexicalFallback>> {
@@ -356,76 +391,94 @@ fn covered_memory_hits(
     if pinned.next_lsn() == 0 && pinned.memory_rows() != 0 {
         return Ok(Err(Fallback::RecordsFrontierUnavailable));
     }
-    let config = LexicalRetrieverConfig {
-        top_k: ceiling.saturating_add(1),
-        min_score: Some(f32::MIN_POSITIVE),
-        ..LexicalRetrieverConfig::default()
-    };
-    read.context.check()?;
-    let result = retriever.retrieve_memory(
-        SpaceAddress::new(resident.records.namespace, owner.space()),
-        identity,
-        query,
-        &config,
-    );
-    read.context.check()?;
-    let (hits, frontier) = match result {
-        Ok(result) => result.into_parts(),
-        Err(LexicalError::QueryParseFailed(_)) => return Ok(Err(Fallback::QueryRejected)),
-        Err(LexicalError::Timeout(_)) => return Ok(Err(Fallback::SearchTimedOut)),
-        Err(LexicalError::Internal(_)) => return Ok(Err(Fallback::SearchFailed)),
-        Err(LexicalError::Withdrawn { .. }) => return Ok(Err(Fallback::NoReader)),
-    };
-    let Some(frontier) = frontier else {
-        return Ok(Err(Fallback::UnprovenFrontier));
-    };
     let pinned_lsn = pinned.applied_lsn();
-    let frontier =
-        match CheckedLexicalFrontier::check(frontier, identity, pinned_lsn, source.previous) {
-            Ok(frontier) => frontier,
-            Err(reason) => return Ok(Err(Fallback::Frontier(reason))),
+    let complete = ceiling.saturating_add(1);
+    let mut top_k = if overlay.is_none() {
+        depth.max(1).min(complete)
+    } else {
+        complete
+    };
+    loop {
+        let config = LexicalRetrieverConfig {
+            top_k,
+            min_score: Some(f32::MIN_POSITIVE),
+            ..LexicalRetrieverConfig::default()
         };
-    if hits.len() > ceiling {
-        return Ok(Err(Fallback::ShortlistLimit));
-    }
-
-    let at_pinned_tip = frontier.frontier().through_lsn() == pinned_lsn;
-    let mut ids = HashSet::with_capacity(hits.len());
-    let mut eligible = Vec::with_capacity(hits.len());
-    let mut covered = HashSet::with_capacity(hits.len());
-    for hit in hits {
         read.context.check()?;
-        let RankedItemId::Memory(id) = hit.id else {
-            return Ok(Err(Fallback::MalformedHits));
+        let result = retriever.retrieve_memory(
+            SpaceAddress::new(resident.records.namespace, owner.space()),
+            identity,
+            query,
+            &config,
+        );
+        read.context.check()?;
+        let (hits, frontier) = match result {
+            Ok(result) => result.into_parts(),
+            Err(LexicalError::QueryParseFailed(_)) => return Ok(Err(Fallback::QueryRejected)),
+            Err(LexicalError::Timeout(_)) => return Ok(Err(Fallback::SearchTimedOut)),
+            Err(LexicalError::Internal(_)) => return Ok(Err(Fallback::SearchFailed)),
+            Err(LexicalError::Withdrawn { .. }) => return Ok(Err(Fallback::NoReader)),
         };
-        if id.namespace() != resident.records.namespace
-            || !hit.score.is_finite()
-            || hit.score <= 0.0
-            || !ids.insert(id)
-        {
-            return Ok(Err(Fallback::MalformedHits));
-        }
-        if overlay.is_some_and(|overlay| overlay.shadows(id)) {
+        let Some(frontier) = frontier else {
+            return Ok(Err(Fallback::UnprovenFrontier));
+        };
+        let frontier =
+            match CheckedLexicalFrontier::check(frontier, identity, pinned_lsn, source.previous) {
+                Ok(frontier) => frontier,
+                Err(reason) => return Ok(Err(Fallback::Frontier(reason))),
+            };
+        let at_pinned_tip = frontier.frontier().through_lsn() == pinned_lsn;
+        let whole = at_pinned_tip && overlay.is_none();
+        if !whole && top_k < complete {
+            top_k = complete;
             continue;
         }
-        let Some(row) = resident.read_memory_from(read.table, id)? else {
-            if at_pinned_tip {
-                return Ok(Err(Fallback::InconsistentCoveredHit));
+        if hits.len() > ceiling {
+            return Ok(Err(Fallback::ShortlistLimit));
+        }
+        let more = hits.len() == top_k;
+        let mut ids = HashSet::with_capacity(hits.len());
+        let mut eligible = Vec::with_capacity(hits.len());
+        let mut covered = HashSet::with_capacity(hits.len());
+        for hit in hits {
+            read.context.check()?;
+            let RankedItemId::Memory(id) = hit.id else {
+                return Ok(Err(Fallback::MalformedHits));
+            };
+            if id.namespace() != resident.records.namespace
+                || !hit.score.is_finite()
+                || hit.score <= 0.0
+                || !ids.insert(id)
+            {
+                return Ok(Err(Fallback::MalformedHits));
             }
-            continue;
-        };
-        if frontier.covers(&row) {
-            covered.insert(id);
-            if accepts(&row) {
-                eligible.push(hit);
+            if overlay.is_some_and(|overlay| overlay.shadows(id)) {
+                continue;
+            }
+            let Some(row) = resident.read_memory_from(read.table, id)? else {
+                if at_pinned_tip {
+                    return Ok(Err(Fallback::InconsistentCoveredHit));
+                }
+                continue;
+            };
+            if frontier.covers(&row) {
+                covered.insert(id);
+                if accepts(&row) {
+                    eligible.push(hit);
+                }
             }
         }
+        if whole && more && eligible.len() < depth && top_k < complete {
+            top_k = top_k.saturating_mul(2).min(complete);
+            continue;
+        }
+        return Ok(Ok(CoveredHits {
+            frontier,
+            whole,
+            covered,
+            eligible,
+        }));
     }
-    Ok(Ok(CoveredHits {
-        frontier,
-        covered,
-        eligible,
-    }))
 }
 fn memory_query(
     (cue, terms): (&str, &WeightedCue),
