@@ -93,6 +93,7 @@ mod payload_keys;
 mod reads;
 mod reasoning;
 mod recall_stages;
+mod reclaim;
 mod registry;
 pub use registry::SlotRead;
 mod retire;

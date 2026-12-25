@@ -56,6 +56,7 @@ use super::flow::{ProcessingBacklog, ProcessingFlow};
 use super::history_expiry::HistoryExpiry;
 use super::memory_vectors::{MemoryVectorsWrite, PendingMemoryVectors};
 use super::now_unix_nanos;
+use super::reclaim::{PendingReclaim, ReclaimExpired};
 use super::registry::{HintObservation, PublishedRead, SlotKey, SlotRead, SpaceWorkHints};
 use super::schema::{PendingSchema, SchemaWrite};
 use super::session::{
@@ -133,6 +134,7 @@ pub enum SlotWrite {
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(SchemaPageWrite, LaneReply<()>),
     Backfill(BackfillWrite, LaneReply<Option<BackfillVisit>>),
+    Reclaim(ReclaimExpired, LaneReply<usize>),
     Reextract(ReextractWrite, LaneReply<ReextractResponse>),
     /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
     SessionCreate(SessionCreateWrite, LaneReply<SessionCreateResponse>),
@@ -298,6 +300,14 @@ impl SlotJob for BackfillWrite {
     }
 }
 
+impl SlotJob for ReclaimExpired {
+    type Output = usize;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Reclaim(self, reply)
+    }
+}
+
 impl SlotJob for RequeueWrite {
     type Output = SpaceRequeueOutcome;
 
@@ -436,6 +446,7 @@ impl SlotWrite {
             Self::Requeue(_, reply) => Reply::Requeue(reply, Err(refusal)),
             Self::SchemaPage(_, reply) => Reply::SchemaPage(reply, Err(refusal)),
             Self::Backfill(_, reply) => Reply::Backfill(reply, Err(refusal)),
+            Self::Reclaim(_, reply) => Reply::Reclaim(reply, Err(refusal)),
             Self::SessionCreate(_, reply) => Reply::SessionCreate(reply, Err(refusal)),
             Self::SessionForget(_, reply) => Reply::SessionForget(reply, Err(refusal)),
             Self::HistoryExpiry(_, reply) => Reply::HistoryExpiry(reply, Err(refusal)),
@@ -835,6 +846,7 @@ enum Reply {
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
     RecallUsage(LaneReply<usize>, Result<usize, OpError>),
     HistoryExpiry(LaneReply<usize>, Result<usize, OpError>),
+    Reclaim(LaneReply<usize>, Result<usize, OpError>),
     Usage(
         LaneReply<MemoryFeedbackResponse>,
         Result<MemoryFeedbackResponse, OpError>,
@@ -933,6 +945,7 @@ impl Answer {
             Reply::Requeue(reply, result) => reply.send(result),
             Reply::SchemaPage(reply, result) => reply.send(result),
             Reply::Backfill(reply, result) => reply.send(result),
+            Reply::Reclaim(reply, result) => reply.send(result),
             Reply::SessionCreate(reply, result) => reply.send(result),
             Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
@@ -978,6 +991,7 @@ pub enum PendingWrite {
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
     SchemaPage(Box<PendingSchemaPage>, LaneReply<()>),
     Backfill(Box<PendingBackfill>, LaneReply<Option<BackfillVisit>>),
+    Reclaim(Box<PendingReclaim>, LaneReply<usize>),
     SessionCreate(Box<PendingSessionCreate>, LaneReply<SessionCreateResponse>),
     SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
     Links(Box<PendingLinks>, LaneReply<LinkCommit<SpaceLinkApplied>>),
@@ -1044,6 +1058,7 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::SubjectErase(..)
         | SlotWrite::Requeue(..)
         | SlotWrite::Backfill(..)
+        | SlotWrite::Reclaim(..)
         | SlotWrite::Graph(..)
         | SlotWrite::Single(..)
         | SlotWrite::SessionForget(..) => true,
@@ -1179,6 +1194,11 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
         SlotWrite::Backfill(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Backfill, |pending, reply| {
                 PendingWrite::Backfill(Box::new(pending), reply)
+            })
+        }
+        SlotWrite::Reclaim(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Reclaim, |pending, reply| {
+                PendingWrite::Reclaim(Box::new(pending), reply)
             })
         }
         SlotWrite::SessionCreate(job, reply) => attach(
@@ -1375,6 +1395,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Backfill(reply, result)),
+            }
+        }
+        PendingWrite::Reclaim(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Reclaim(reply, result)),
             }
         }
         PendingWrite::SessionCreate(pending, reply) => {
