@@ -2457,6 +2457,7 @@ fn space_transaction_commit_writes_exact_group_and_replays_response() {
                     | WalOperation::Unlink(_)
                     | WalOperation::Forget(_)
                     | WalOperation::Restore(_)
+                    | WalOperation::Reclaim(_)
                     | WalOperation::Requeue(_)
                     | WalOperation::SchemaPage(_)
                     | WalOperation::Backfill(_)

@@ -377,6 +377,7 @@ fn verify_range_transaction(
             | SpaceTransactionOperationPayload::Unlink(_)
             | SpaceTransactionOperationPayload::Forget(_)
             | SpaceTransactionOperationPayload::Restore(_)
+            | SpaceTransactionOperationPayload::Reclaim(_)
             | SpaceTransactionOperationPayload::Requeue(_)
             | SpaceTransactionOperationPayload::SchemaPage(_)
             | SpaceTransactionOperationPayload::Backfill(_)
@@ -556,7 +557,8 @@ impl SpaceTransactionEffects {
                         }
                     }
                 }
-                SpaceTransactionOperationPayload::Requeue(_)
+                SpaceTransactionOperationPayload::Reclaim(_)
+                | SpaceTransactionOperationPayload::Requeue(_)
                 | SpaceTransactionOperationPayload::SchemaPage(_)
                 | SpaceTransactionOperationPayload::Backfill(_)
                 | SpaceTransactionOperationPayload::CreateSession { .. }
@@ -1409,6 +1411,7 @@ impl FingerprintLedger {
                 }
                 SpaceTransactionOperationPayload::Link(_)
                 | SpaceTransactionOperationPayload::Unlink(_)
+                | SpaceTransactionOperationPayload::Reclaim(_)
                 | SpaceTransactionOperationPayload::Requeue(_)
                 | SpaceTransactionOperationPayload::SchemaPage(_)
                 | SpaceTransactionOperationPayload::Backfill(_)
@@ -2418,6 +2421,25 @@ impl PublishedSpaceRecords {
                             member.timestamp_ns(),
                         )
                         .map_err(transient)?;
+                    }
+                    SpaceTransactionOperationPayload::Reclaim(payload) => {
+                        let retirement = payload.retirement();
+                        let scope = RowScope::new(namespace, identity.space());
+                        if let Some(row) = super::reclaim::reclaim_row(&txn, retirement.memory_id)?
+                        {
+                            if row.namespace_id == scope.namespace_id
+                                && row.space_id_bytes == scope.space_id_bytes
+                                && row.tombstoned_at_unix_nanos
+                                    == Some(payload.tombstoned_at_unix_nanos())
+                            {
+                                super::reclaim::reclaim_in_txn(
+                                    &txn,
+                                    lsn.raw(),
+                                    retirement,
+                                    Some(&row),
+                                )?;
+                            }
+                        }
                     }
                     SpaceTransactionOperationPayload::SchemaPage(page) => {
                         apply_schema_page(&txn, page, member.timestamp_ns())
@@ -4348,6 +4370,205 @@ mod tests {
 
         fn memory(slot: u64) -> MemoryId {
             MemoryId::pack(NAMESPACE.raw(), slot, 1)
+        }
+
+        fn reclaim_group(
+            identity: SpaceIdentity,
+            tombstones: &[(MemoryId, u64)],
+        ) -> SpaceTransactionPayload {
+            let decision = ForgetGrace::DEFAULT.as_nanos() + 1_000;
+            let members = tombstones
+                .iter()
+                .zip(60u8..)
+                .map(|(&(id, tombstoned_at), request)| {
+                    SpaceTransactionOperation::reclaim(
+                        NAMESPACE,
+                        identity.space(),
+                        id,
+                        tombstoned_at,
+                        RequestId::from([request; 16]),
+                        [request; 32],
+                        decision,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([59; 16])),
+                decision,
+                members,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn space_reclaim_member_retires_soft_and_hard_tombstones() {
+            use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
+
+            let (_root, db, pin, active) = open_records(2);
+            let identity = pin.identity();
+            let ids = [memory(1), memory(2)];
+            let soft =
+                fingerprint_test_forget(ids[0], NAMESPACE, identity.space(), 30, ForgetMode::Soft);
+            let at = soft.timestamp_ns();
+            let hard =
+                fingerprint_test_forget(ids[1], NAMESPACE, identity.space(), 31, ForgetMode::Hard);
+            let hard_at = hard.timestamp_ns();
+            let forget = fingerprint_test_transaction(identity, vec![soft, hard]);
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(41), &forget)
+                .unwrap();
+
+            let record = reclaim_group(identity, &[(ids[0], at), (ids[1], hard_at)]);
+            let lsn = Lsn(42);
+            let apply = |record| {
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, lsn, record)
+                    .unwrap();
+            };
+            let assert_rows_and_versions = |versions: [u32; 2]| {
+                let read = db.read_txn().unwrap();
+                let rows = read.open_table(MEMORIES_TABLE).unwrap();
+                let slots = read.open_table(SLOT_VERSIONS_TABLE).unwrap();
+                for (id, version) in ids.into_iter().zip(versions) {
+                    assert!(rows.get(id.to_be_bytes()).unwrap().is_none());
+                    assert_eq!(slots.get(id.slot()).unwrap().unwrap().value(), version);
+                }
+            };
+            apply(&record);
+            assert_rows_and_versions([2, 2]);
+
+            let txn = db.statement_write_txn().unwrap();
+            txn.open_table(SLOT_VERSIONS_TABLE)
+                .unwrap()
+                .insert(ids[0].slot(), 3)
+                .unwrap();
+            txn.commit().unwrap();
+            apply(&SpaceTransactionPayload::decode(&record.encode_to_bytes()).unwrap());
+            assert_rows_and_versions([3, 2]);
+        }
+
+        #[test]
+        fn space_reclaim_member_leaves_a_row_of_another_space() {
+            use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
+
+            let (_root, db, pin, active) = open_records(1);
+            let identity = pin.identity();
+            let id = memory(1);
+            let forget =
+                fingerprint_test_forget(id, NAMESPACE, identity.space(), 30, ForgetMode::Soft);
+            let tombstoned_at = forget.timestamp_ns();
+            let forget = fingerprint_test_transaction(identity, vec![forget]);
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(41), &forget)
+                .unwrap();
+
+            let write = db.statement_write_txn().unwrap();
+            let expected_row = {
+                let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
+                let mut row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
+                assert_eq!(row.tombstoned_at_unix_nanos, Some(tombstoned_at));
+                record_transition(
+                    &write,
+                    &StatsBudget::PER_SPACE,
+                    Some(StatsImage::of(&row)),
+                    None,
+                )
+                .unwrap();
+                row.space_id_bytes = [8; 16];
+                record_transition(
+                    &write,
+                    &StatsBudget::PER_SPACE,
+                    None,
+                    Some(StatsImage::of(&row)),
+                )
+                .unwrap();
+                rows.insert(id.to_be_bytes(), &row).unwrap();
+                row
+            };
+            write.commit().unwrap();
+            let slot_version = || {
+                db.read_txn()
+                    .unwrap()
+                    .open_table(SLOT_VERSIONS_TABLE)
+                    .unwrap()
+                    .get(id.slot())
+                    .unwrap()
+                    .map(|version| version.value())
+            };
+            let expected_slot_version = slot_version();
+
+            let record = reclaim_group(identity, &[(id, tombstoned_at)]);
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(42), &record)
+                .unwrap();
+
+            let read = db.read_txn().unwrap();
+            let rows = read.open_table(MEMORIES_TABLE).unwrap();
+            assert_eq!(
+                rows.get(id.to_be_bytes()).unwrap().map(|row| row.value()),
+                Some(expected_row),
+                "reclaim must preserve the row from another space"
+            );
+            assert_eq!(slot_version(), expected_slot_version);
+        }
+
+        #[test]
+        fn space_reclaim_member_keeps_restored_and_reforgotten_rows() {
+            let (_root, db, pin, active) = open_records(2);
+            let identity = pin.identity();
+            let ids = [memory(1), memory(2)];
+            let staged = reclaim_group(identity, &[(ids[0], 130), (ids[1], 131)]);
+            let space = identity.space();
+            let forget = |id, request| {
+                fingerprint_test_forget(id, NAMESPACE, space, request, ForgetMode::Soft)
+            };
+            let commit = |lsn, transaction_byte, members| {
+                let group = SpaceTransactionPayload::new_group(
+                    identity,
+                    TxnId(uuid::Uuid::from_bytes([transaction_byte; 16])),
+                    1_000,
+                    members,
+                )
+                .unwrap();
+                pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(lsn), &group)
+                    .unwrap();
+            };
+            commit(41, 40, vec![forget(ids[0], 30), forget(ids[1], 31)]);
+            let restore = |id, request| {
+                SpaceTransactionOperation::restore(
+                    RestorePayload {
+                        memory_id: id,
+                        request_id: RequestId::from([request; 16]),
+                        space_id: space,
+                        namespace_id: NAMESPACE,
+                    },
+                    [request; 32],
+                    100 + u64::from(request),
+                )
+                .unwrap()
+            };
+            commit(
+                42,
+                41,
+                vec![restore(ids[0], 32), restore(ids[1], 33), forget(ids[1], 34)],
+            );
+
+            pin.commit_space_transaction_without_keys(&db, NAMESPACE, active, Lsn(43), &staged)
+                .unwrap();
+            let read = db.read_txn().unwrap();
+            let rows = read.open_table(MEMORIES_TABLE).unwrap();
+            assert!(rows
+                .get(ids[0].to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .is_active());
+            assert_eq!(
+                rows.get(ids[1].to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .tombstoned_at_unix_nanos,
+                Some(134)
+            );
         }
 
         fn assert_counts(

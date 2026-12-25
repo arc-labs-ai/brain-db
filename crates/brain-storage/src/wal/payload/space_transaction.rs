@@ -30,6 +30,7 @@ pub enum SpaceTransactionOperationPayload {
     Unlink(UnlinkPayload),
     /// Reverses a soft FORGET of one memory of this space.
     Restore(RestorePayload),
+    Reclaim(SpaceReclaim),
     /// Puts the selected memories of this space back on its derivation queue.
     Requeue(DerivationRequeuePayload),
     /// Advances the active rebuild cursor and queues the page's sealed selection.
@@ -63,6 +64,26 @@ pub enum SpaceTransactionOperationPayload {
         session_id: SessionId,
         state: SessionDeleteState,
     },
+}
+
+/// A durable decision to retire one exact tombstone in a space.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SpaceReclaim {
+    space_id: SpaceId,
+    tombstoned_at_unix_nanos: u64,
+    retirement: super::ReclaimPayload,
+}
+
+impl SpaceReclaim {
+    #[must_use]
+    pub fn tombstoned_at_unix_nanos(&self) -> u64 {
+        self.tombstoned_at_unix_nanos
+    }
+
+    #[must_use]
+    pub fn retirement(&self) -> &super::ReclaimPayload {
+        &self.retirement
+    }
 }
 
 /// Durable outcome or continuation of one request to delete a session.
@@ -499,6 +520,50 @@ impl SpaceTransactionOperation {
         )
     }
 
+    pub fn reclaim(
+        namespace: NamespaceId,
+        space_id: SpaceId,
+        memory_id: MemoryId,
+        tombstoned_at_unix_nanos: u64,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        decision_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        if memory_id.is_null() || memory_id.namespace() != namespace {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "invalid RECLAIM memory namespace",
+            ));
+        }
+        if tombstoned_at_unix_nanos > decision_at_unix_nanos {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "RECLAIM tombstone is newer than its decision",
+            ));
+        }
+        let old_version = memory_id.version();
+        let new_version =
+            old_version
+                .checked_add(1)
+                .ok_or(SpaceTransactionPayloadError::Invalid(
+                    "RECLAIM version overflows",
+                ))?;
+        Self::new(
+            request_id,
+            request_hash,
+            decision_at_unix_nanos,
+            SpaceTransactionOperationPayload::Reclaim(SpaceReclaim {
+                space_id,
+                tombstoned_at_unix_nanos,
+                retirement: super::ReclaimPayload {
+                    slot_id: memory_id.slot(),
+                    old_version,
+                    new_version,
+                    memory_id,
+                    at_unix_nanos: decision_at_unix_nanos,
+                },
+            }),
+        )
+    }
+
     pub fn requeue(
         payload: DerivationRequeuePayload,
         request_id: RequestId,
@@ -735,6 +800,9 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Link(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Unlink(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
+            SpaceTransactionOperationPayload::Reclaim(payload) => {
+                payload.retirement.memory_id.namespace()
+            }
             SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::SchemaPage(page) => page.namespace(),
             SpaceTransactionOperationPayload::Backfill(payload) => payload.namespace_id,
@@ -751,6 +819,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Link(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Unlink(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
+            SpaceTransactionOperationPayload::Reclaim(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
             SpaceTransactionOperationPayload::SchemaPage(page) => page.identity().space(),
             SpaceTransactionOperationPayload::Backfill(payload) => payload.space_id,
@@ -778,6 +847,14 @@ impl SpaceTransactionOperation {
                 let mut bytes = Vec::new();
                 encode_restore(payload, &mut bytes);
                 (4, bytes)
+            }
+            SpaceTransactionOperationPayload::Reclaim(payload) => {
+                let mut bytes = Vec::with_capacity(44);
+                bytes.extend_from_slice(&<[u8; 16]>::from(payload.space_id));
+                bytes.extend_from_slice(&payload.retirement.memory_id.to_be_bytes());
+                bytes.extend_from_slice(&payload.tombstoned_at_unix_nanos.to_le_bytes());
+                bytes.extend_from_slice(&payload.retirement.new_version.to_le_bytes());
+                (11, bytes)
             }
             SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
             SpaceTransactionOperationPayload::SchemaPage(page) => (9, encode_schema_page(page)),
@@ -975,6 +1052,29 @@ impl SpaceTransactionOperation {
                 SpaceTransactionOperationPayload::SchemaPage(page)
             }
             10 => SpaceTransactionOperationPayload::Backfill(BackfillPayload::decode(nested)?),
+            11 => {
+                let mut reader = Reader::new(nested);
+                let truncated = |_| SpaceTransactionPayloadError::Truncated;
+                let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+                let memory_id = MemoryId::from_be_bytes(reader.array16().map_err(truncated)?);
+                let tombstoned_at = reader.u64_le().map_err(truncated)?;
+                let version = reader.u32_le().map_err(truncated)?;
+                let operation = Self::reclaim(
+                    memory_id.namespace(),
+                    space_id,
+                    memory_id,
+                    tombstoned_at,
+                    request_id,
+                    request_hash,
+                    timestamp_ns,
+                )?;
+                if !reader.is_at_end() || memory_id.version().checked_add(1) != Some(version) {
+                    return Err(SpaceTransactionPayloadError::Invalid(
+                        "invalid RECLAIM body",
+                    ));
+                }
+                return Ok(operation);
+            }
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -1156,6 +1256,7 @@ impl SpaceTransactionPayload {
                         ));
                     }
                 }
+                SpaceTransactionOperationPayload::Reclaim(_) => {}
                 SpaceTransactionOperationPayload::Requeue(payload) => {
                     validate_operation_scope(
                         payload.space_id,
@@ -1484,6 +1585,72 @@ mod tests {
             request_byte,
             sealed_text_len,
         )
+    }
+
+    #[test]
+    fn reclaim_member_round_trips_and_refuses_invalid_decisions() {
+        let identity = fixture_identity(4, 5);
+        let namespace = NamespaceId::from(7);
+        let id = MemoryId::pack(7, 9, 3);
+        let member = |id, tombstoned_at| {
+            SpaceTransactionOperation::reclaim(
+                namespace,
+                identity.space(),
+                id,
+                tombstoned_at,
+                RequestId::from([8; 16]),
+                [8; 32],
+                200,
+            )
+        };
+        assert!(member(MemoryId::pack(8, 9, 3), 100).is_err());
+        assert!(member(MemoryId::pack(7, 9, u32::MAX), 100).is_err());
+
+        let group = SpaceTransactionPayload::new_group_in(
+            identity,
+            namespace,
+            TxnId(Uuid::from_bytes([6; 16])),
+            201,
+            vec![member(id, 100).unwrap()],
+        )
+        .unwrap();
+        let bytes = group.encode_to_bytes();
+        assert_eq!(SpaceTransactionPayload::decode(&bytes).unwrap(), group);
+
+        let mut future_tombstone = bytes.clone();
+        let tombstone_offset = bytes.len() - 12;
+        future_tombstone[tombstone_offset..tombstone_offset + 8]
+            .copy_from_slice(&201u64.to_le_bytes());
+        assert_eq!(
+            (
+                member(id, 201).is_err(),
+                matches!(
+                    SpaceTransactionPayload::decode(&future_tombstone),
+                    Err(SpaceTransactionPayloadError::Invalid(_))
+                ),
+            ),
+            (true, true),
+            "constructor and decoder must both refuse a tombstone newer than the decision"
+        );
+
+        for (offset, replacement) in [
+            (
+                bytes.len() - 28,
+                MemoryId::pack(8, 9, 3).to_be_bytes().to_vec(),
+            ),
+            (
+                bytes.len() - 28,
+                MemoryId::pack(7, 9, u32::MAX).to_be_bytes().to_vec(),
+            ),
+            (bytes.len() - 4, 5u32.to_le_bytes().to_vec()),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + replacement.len()].copy_from_slice(&replacement);
+            assert!(matches!(
+                SpaceTransactionPayload::decode(&malformed),
+                Err(SpaceTransactionPayloadError::Invalid(_))
+            ));
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
 };
-use crate::tables::memory::{memory_scope_index_remove, SaidAtKey, MEMORIES_TABLE};
+use crate::tables::memory::{memory_scope_index_remove, MemoryMetadata, SaidAtKey, MEMORIES_TABLE};
 use crate::tables::memory_payload;
 use crate::tables::memory_source::purge_memory_source;
 use crate::tables::scope::RowScope;
@@ -53,102 +53,9 @@ impl MetadataDb {
         p.validate()
             .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
         let wtxn = self.statement_write_txn().map_err(transient)?;
-        {
-            // O(1) delete: `ReclaimPayload.memory_id` carries the row's
-            // primary key directly, so no scan is needed. The row names the
-            // space that holds it, so the membership entry is dropped in the
-            // same transaction: the space no longer holds a memory whose row
-            // is gone.
-            let key = p.memory_id.to_be_bytes();
-            memory_vector_pointer_remove(&wtxn, p.memory_id).map_err(transient)?;
-            let row = wtxn
-                .open_table(MEMORIES_TABLE)
-                .map_err(transient)?
-                .get(&key)
-                .map_err(transient)?
-                .map(|row| row.value());
-            if let Some(row) = &row {
-                if row.memory_id() != p.memory_id {
-                    return Err(MetadataSinkError::Corruption(
-                        "reclaim source does not match its stored row".into(),
-                    ));
-                }
-                #[cfg(target_os = "linux")]
-                purge_source_derivation(&wtxn, row, p.at_unix_nanos)?;
-
-                wtxn.open_table(MEMORIES_TABLE)
-                    .map_err(transient)?
-                    .remove(&key)
-                    .map_err(transient)?;
-                let namespace_id = row.namespace_id;
-                let space_id_bytes = row.space_id_bytes;
-                let was_active = row.is_active();
-                let _work = record_transition(
-                    &wtxn,
-                    &StatsBudget::PER_SPACE,
-                    Some(StatsImage::of(row)),
-                    None,
-                )?;
-                memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
-                    .map_err(transient)?;
-                if let Some(said_at) = SaidAtKey::of(row) {
-                    said_at.remove(&wtxn).map_err(transient)?;
-                }
-                drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)
-                    .map_err(transient)?;
-                drop_session_memory(
-                    &wtxn,
-                    namespace_id,
-                    space_id_bytes,
-                    row.session_id,
-                    was_active,
-                )
-                .map_err(transient)?;
-
-                strip_evidence_rows(
-                    &wtxn,
-                    namespace_id,
-                    space_id_bytes,
-                    p.memory_id,
-                    p.at_unix_nanos,
-                    lsn,
-                )?;
-                strip_undo_rows(
-                    &wtxn,
-                    RowScope::from_bytes(namespace_id, space_id_bytes),
-                    p.memory_id,
-                )?;
-            }
-            // By-id cleanup is safe even if a prior apply already removed the row.
-            crate::space_derivation::remove_memory_write_identity(&wtxn, p.memory_id)
-                .map_err(transient)?;
-            memory_payload::remove_artifacts(&wtxn, p.memory_id).map_err(transient)?;
-            purge_memory_source(&wtxn, p.memory_id).map_err(transient)?;
-            purge_adjacent_edges(
-                &wtxn,
-                NodeRef::Memory(p.memory_id),
-                row.as_ref()
-                    .map(|row| RowScope::from_bytes(row.namespace_id, row.space_id_bytes)),
-            )?;
-            {
-                let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
-                texts.remove(&key).map_err(transient)?;
-            }
-
-            // The stored value is the version the slot's next occupant carries.
-            // A monotonic maximum keeps that version from moving down.
-            {
-                let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
-                let current = t
-                    .get(&p.slot_id)
-                    .map_err(transient)?
-                    .map_or(0u32, |v| v.value());
-                t.insert(&p.slot_id, &current.max(p.new_version))
-                    .map_err(transient)?;
-            }
-
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+        let row = reclaim_row(&wtxn, p.memory_id)?;
+        reclaim_in_txn(&wtxn, lsn, p, row.as_ref())?;
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         // Aids are derived, but replay also completes the post-commit cleanup.
         // On failure the caller must not publish this record as applied.
@@ -159,6 +66,106 @@ impl MetadataDb {
         }
         Ok(())
     }
+}
+
+pub fn reclaim_row(
+    txn: &StatementWriteTransaction,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, MetadataSinkError> {
+    let row = txn
+        .open_table(MEMORIES_TABLE)
+        .map_err(transient)?
+        .get(id.to_be_bytes())
+        .map_err(transient)?
+        .map(|row| row.value());
+    if row.as_ref().is_some_and(|row| row.memory_id() != id) {
+        return Err(MetadataSinkError::Corruption(
+            "reclaim source does not match its stored row".into(),
+        ));
+    }
+    Ok(row)
+}
+
+/// Retire the occupant and its records within the caller's transaction.
+pub fn reclaim_in_txn(
+    wtxn: &StatementWriteTransaction,
+    lsn: u64,
+    p: &ReclaimPayload,
+    row: Option<&MemoryMetadata>,
+) -> Result<(), MetadataSinkError> {
+    let key = p.memory_id.to_be_bytes();
+    memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
+    if let Some(row) = row {
+        #[cfg(target_os = "linux")]
+        purge_source_derivation(wtxn, row, p.at_unix_nanos)?;
+
+        wtxn.open_table(MEMORIES_TABLE)
+            .map_err(transient)?
+            .remove(&key)
+            .map_err(transient)?;
+        let namespace_id = row.namespace_id;
+        let space_id_bytes = row.space_id_bytes;
+        let was_active = row.is_active();
+        let _work = record_transition(
+            wtxn,
+            &StatsBudget::PER_SPACE,
+            Some(StatsImage::of(row)),
+            None,
+        )?;
+        memory_scope_index_remove(wtxn, namespace_id, space_id_bytes, key).map_err(transient)?;
+        if let Some(said_at) = SaidAtKey::of(row) {
+            said_at.remove(wtxn).map_err(transient)?;
+        }
+        drop_space_memory(wtxn, namespace_id, space_id_bytes, was_active).map_err(transient)?;
+        drop_session_memory(
+            wtxn,
+            namespace_id,
+            space_id_bytes,
+            row.session_id,
+            was_active,
+        )
+        .map_err(transient)?;
+
+        strip_evidence_rows(
+            wtxn,
+            namespace_id,
+            space_id_bytes,
+            p.memory_id,
+            p.at_unix_nanos,
+            lsn,
+        )?;
+        strip_undo_rows(
+            wtxn,
+            RowScope::from_bytes(namespace_id, space_id_bytes),
+            p.memory_id,
+        )?;
+    }
+    // By-id cleanup is safe even if a prior apply already removed the row.
+    crate::space_derivation::remove_memory_write_identity(wtxn, p.memory_id).map_err(transient)?;
+    memory_payload::remove_artifacts(wtxn, p.memory_id).map_err(transient)?;
+    purge_memory_source(wtxn, p.memory_id).map_err(transient)?;
+    purge_adjacent_edges(
+        wtxn,
+        NodeRef::Memory(p.memory_id),
+        row.map(|row| RowScope::from_bytes(row.namespace_id, row.space_id_bytes)),
+    )?;
+    {
+        let mut texts = wtxn.open_table(TEXTS_TABLE).map_err(transient)?;
+        texts.remove(&key).map_err(transient)?;
+    }
+
+    // The stored value is the version the slot's next occupant carries.
+    // A monotonic maximum keeps that version from moving down.
+    {
+        let mut t = wtxn.open_table(SLOT_VERSIONS_TABLE).map_err(transient)?;
+        let current = t
+            .get(&p.slot_id)
+            .map_err(transient)?
+            .map_or(0u32, |v| v.value());
+        t.insert(&p.slot_id, &current.max(p.new_version))
+            .map_err(transient)?;
+    }
+    Ok(())
 }
 
 /// In a records store, reclamation removes all forward rows and reverse-index
@@ -555,6 +562,51 @@ mod tests {
         let statements = rtxn.open_statement_rows().unwrap();
         let row = statements.get(&claim.id.to_bytes()).unwrap().unwrap();
         row.value()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reclaim_and_hard_forget_strip_the_same_evidence_and_citations() {
+        use brain_core::nodes::statement::EvidenceSpan;
+
+        let entries = evidence_entries(2);
+        let victim = entries[0].memory_id;
+        let survivor = entries[1].memory_id;
+        let run = |forget| {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pin, active) = super::super::tests::open_lifecycle_records(dir.path());
+            let mut before = seed_evidence_claim(&db, entries.clone());
+            let id = before.statement_id_bytes;
+            before.extend_canonical_citations(&[
+                EvidenceSpan::whole(victim, "withdrawn").unwrap(),
+                EvidenceSpan::whole(survivor, "retained").unwrap(),
+            ]);
+            let txn = db.statement_write_txn().unwrap();
+            txn.open_statement_rows_mut()
+                .unwrap()
+                .put_graph_row(&id, &before)
+                .unwrap();
+            txn.commit().unwrap();
+
+            if forget {
+                forget_in_space(&db, &pin, active, (1, TS + 1), victim, ForgetMode::Hard, 21);
+            } else {
+                reclaim(&db, 1, victim);
+            }
+
+            let read = db.read_txn().unwrap();
+            let rows = read.open_statement_rows().unwrap();
+            let row = rows.get(&id).unwrap().unwrap().value();
+            let evidence = statement_from_metadata(&row).unwrap().evidence;
+            let ids = read_evidence_ids(&read, row.scope(), &evidence).unwrap();
+            let mut expected_row = row.clone();
+            before.remove_canonical_citations(victim);
+            expected_row.set_citations_from(&[&before]);
+            assert_eq!(row, expected_row);
+            ids
+        };
+        assert_eq!(run(false), vec![survivor]);
+        assert_eq!(run(true), vec![survivor]);
     }
 
     fn evidence_entries(entry_count: u16) -> Vec<EvidenceEntry> {
