@@ -12,6 +12,12 @@
 //! inside the space it belongs to, and reclamation is where the space stops
 //! holding it.
 //!
+//! After sweeping namespace stores, each cycle visits active space placements
+//! through `SpaceReclaimOwner`. Each space's owner logs and applies reclamation.
+//! The placement pass uses the cycle's decision instant for expiry and
+//! `batch_size` as its row budget. If a space reclaim fails, the cycle returns
+//! the error and the next cycle resumes at the following space.
+//!
 //! ## v1 deviations (documented)
 //!
 //! - **No free-list push.** Slots are assigned from a persisted monotonic
@@ -47,30 +53,53 @@
 //!   hash)` gate row is left behind — it's only ever read by the HyPE
 //!   refresh worker, which never runs on a gone memory.
 
+use std::cell::OnceCell;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::MemoryId;
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::memory::{restore_deadline, MEMORIES_TABLE};
+use brain_ops::RealWriterHandle;
 use redb::ReadableTable;
 use tracing::trace;
 
+use super::placements::PlacementPass;
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
+/// Reclaims expired memories through the active generation's records owner.
+pub trait SpaceReclaimOwner {
+    fn reclaim_expired(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+        now: u64,
+        budget: NonZeroUsize,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + '_>>;
+}
+
 pub struct SlotReclamationWorker {
+    writer: Arc<RealWriterHandle>,
+    owner: Rc<dyn SpaceReclaimOwner>,
+    pass: OnceCell<PlacementPass>,
     config: WorkerConfig,
     grace_period: ForgetGrace,
 }
 
 impl SlotReclamationWorker {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(writer: Arc<RealWriterHandle>, owner: Rc<dyn SpaceReclaimOwner>) -> Self {
         Self {
+            writer,
+            owner,
+            pass: OnceCell::new(),
             config: WorkerConfig::defaults_for(WorkerKind::SlotReclamation),
             grace_period: ForgetGrace::DEFAULT,
         }
@@ -79,6 +108,7 @@ impl SlotReclamationWorker {
     #[must_use]
     pub fn with_config(mut self, cfg: WorkerConfig) -> Self {
         self.config = cfg;
+        self.pass = OnceCell::new();
         self
     }
 
@@ -111,12 +141,6 @@ impl SlotReclamationWorker {
     }
 }
 
-impl Default for SlotReclamationWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Worker for SlotReclamationWorker {
     fn name(&self) -> &'static str {
         WorkerKind::SlotReclamation.name()
@@ -140,10 +164,10 @@ async fn do_reclaim_cycle(
     ctx: &WorkerContext,
     now_nanos: u64,
 ) -> Result<usize, WorkerError> {
-    let cfg = worker.config.clone();
-    if cfg.batch_size == 0 {
+    let mut cfg = worker.config.clone();
+    let Some(row_budget) = NonZeroUsize::new(cfg.batch_size) else {
         return Ok(0);
-    }
+    };
     let grace_nanos = worker.grace_nanos();
     let started = Instant::now();
     let mut total_reclaimed = 0usize;
@@ -190,16 +214,8 @@ async fn do_reclaim_cycle(
             if ctx.is_shutdown() {
                 break;
             }
-            let writer = ctx
-                .ops
-                .executor
+            if worker
                 .writer
-                .as_any()
-                .downcast_ref::<brain_ops::RealWriterHandle>()
-                .ok_or_else(|| {
-                    WorkerError::Ops("slot reclaim requires the durable shard writer".into())
-                })?;
-            if writer
                 .reclaim_memory(id, grace_nanos, now_nanos)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("slot reclaim: {e}")))?
@@ -217,7 +233,17 @@ async fn do_reclaim_cycle(
         );
         total_reclaimed = total_reclaimed.saturating_add(reclaimed);
     }
-    Ok(total_reclaimed)
+    cfg.max_runtime = cfg.max_runtime.saturating_sub(started.elapsed());
+    let space_reclaimed = worker
+        .pass
+        .get_or_init(|| PlacementPass::new(worker.writer.clone(), row_budget, "slot reclaim"))
+        .run_cycle(ctx, &cfg, |namespace, space, _, budget| {
+            worker
+                .owner
+                .reclaim_expired(namespace, space, now_nanos, budget)
+        })
+        .await?;
+    Ok(total_reclaimed.saturating_add(space_reclaimed))
 }
 
 // Unit fixtures drive the same shared apply without a running WAL task.
@@ -277,13 +303,133 @@ mod tests {
     use super::*;
     use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use brain_metadata::tables::text::TEXTS_TABLE;
-    use std::sync::Arc;
 
-    use brain_core::{MemoryKind, NamespaceId, SessionId, SpaceId};
+    use brain_core::{MemoryKind, SessionId};
     use brain_metadata::tables::memory::{
         flags, memory_scope_index_put, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
     };
     use brain_metadata::MetadataDb;
+
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct UnusedEmbedder;
+
+    impl brain_embed::Dispatcher for UnusedEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("slot reclamation must not embed")
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("slot reclamation must not embed")
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    struct FakeOwner {
+        namespace: NamespaceId,
+        calls: RefCell<Vec<(SpaceId, u64, usize)>>,
+        fail_next: Cell<bool>,
+        shutdown_after_visit: Option<Arc<AtomicBool>>,
+    }
+
+    impl SpaceReclaimOwner for FakeOwner {
+        fn reclaim_expired(
+            &self,
+            namespace: NamespaceId,
+            space: SpaceId,
+            now: u64,
+            budget: NonZeroUsize,
+        ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + '_>> {
+            Box::pin(async move {
+                assert_eq!(namespace, self.namespace);
+                self.calls.borrow_mut().push((space, now, budget.get()));
+                if let Some(shutdown) = &self.shutdown_after_visit {
+                    shutdown.store(true, Ordering::Release);
+                }
+                if self.fail_next.replace(false) {
+                    return Err(WorkerError::Ops("owner refused reclaim".into()));
+                }
+                Ok(1)
+            })
+        }
+    }
+
+    fn placement_fixture() -> (
+        tempfile::TempDir,
+        Arc<RealWriterHandle>,
+        WorkerContext,
+        Rc<FakeOwner>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let parts = crate::test_support::shard_parts(root.path());
+        let namespace =
+            crate::test_support::provision_placements(root.path(), &parts.stores, 1..=3);
+        let writer = Arc::new(RealWriterHandle::new(
+            parts.stores.clone(),
+            parts.hnsw_writer,
+        ));
+        let executor = crate::test_support::executor_over(
+            &parts.stores,
+            parts.index,
+            Arc::new(UnusedEmbedder),
+            writer.clone(),
+        );
+        let ctx = WorkerContext {
+            ops: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        let owner = Rc::new(FakeOwner {
+            namespace,
+            calls: RefCell::new(Vec::new()),
+            fail_next: Cell::new(false),
+            shutdown_after_visit: None,
+        });
+        (root, writer, ctx, owner)
+    }
+
+    #[tokio::test]
+    async fn placement_reclaim_resumes_after_owner_failure() {
+        let (_root, writer, ctx, owner) = placement_fixture();
+        owner.fail_next.set(true);
+        let mut config = WorkerConfig::defaults_for(WorkerKind::SlotReclamation);
+        config.batch_size = 2;
+        let worker = SlotReclamationWorker::new(writer, owner.clone()).with_config(config);
+
+        assert!(matches!(
+            worker.run_cycle_at(&ctx, 123).await,
+            Err(WorkerError::Ops(message)) if message == "owner refused reclaim"
+        ));
+        assert_eq!(owner.calls.take(), [(SpaceId::from([1; 16]), 123, 2)]);
+
+        assert_eq!(worker.run_cycle_at(&ctx, 456).await.unwrap(), 2);
+        assert_eq!(
+            owner.calls.take(),
+            [
+                (SpaceId::from([2; 16]), 456, 2),
+                (SpaceId::from([3; 16]), 456, 1)
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn placement_reclaim_stops_before_next_space_on_shutdown() {
+        let (_root, writer, ctx, mut owner) = placement_fixture();
+        Rc::get_mut(&mut owner).unwrap().shutdown_after_visit = Some(ctx.shutdown.clone());
+        let worker = SlotReclamationWorker::new(writer, owner.clone());
+
+        assert_eq!(worker.run_cycle_at(&ctx, 123).await.unwrap(), 1);
+        assert!(ctx.is_shutdown());
+        assert_eq!(owner.calls.borrow().len(), 1);
+        assert_eq!(owner.calls.borrow()[0].0, SpaceId::from([1; 16]));
+    }
 
     /// A fixture store with key material attached.
     ///
@@ -594,7 +740,8 @@ mod tests {
     #[test]
     fn memories_forget_grace_reaches_workers() {
         let configured_grace = ForgetGrace::new(Duration::from_secs(2)).unwrap();
-        let reclaim = SlotReclamationWorker::new().with_forget_grace(configured_grace);
+        let (_root, writer, _ctx, owner) = placement_fixture();
+        let reclaim = SlotReclamationWorker::new(writer, owner).with_forget_grace(configured_grace);
         let collect = crate::EntityCollectWorker::new().with_forget_grace(configured_grace);
         assert_eq!(collect.grace_period(), configured_grace.duration());
 

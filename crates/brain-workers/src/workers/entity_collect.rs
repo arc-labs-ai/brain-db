@@ -1325,7 +1325,7 @@ mod tests {
         // after the row is gone.
         assert_eq!(
             EntityCollectWorker::new().grace_period(),
-            crate::SlotReclamationWorker::new().grace_period(),
+            ForgetGrace::DEFAULT.duration(),
         );
     }
 

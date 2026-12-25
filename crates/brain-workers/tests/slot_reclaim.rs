@@ -9,12 +9,15 @@
 
 #![cfg(target_os = "linux")]
 
+use std::future::{ready, Future};
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
+use brain_core::{EdgeKind, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::tables::edge::{
@@ -25,7 +28,8 @@ use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_server::config;
-use brain_workers::{SlotReclamationWorker, Worker, WorkerConfig, WorkerContext};
+use brain_workers::slot_reclaim::SpaceReclaimOwner;
+use brain_workers::{SlotReclamationWorker, Worker, WorkerConfig, WorkerContext, WorkerError};
 use redb::ReadableTable;
 use uuid::Uuid;
 
@@ -72,10 +76,31 @@ impl Dispatcher for MockDispatcher {
     }
 }
 
+struct NoSpaceReclaims;
+
+impl SpaceReclaimOwner for NoSpaceReclaims {
+    fn reclaim_expired(
+        &self,
+        _: NamespaceId,
+        _: SpaceId,
+        _: u64,
+        _: NonZeroUsize,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + '_>> {
+        Box::pin(ready(Ok(0)))
+    }
+}
+
 struct Fixture {
+    writer: Arc<brain_ops::RealWriterHandle>,
     ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn worker(&self) -> SlotReclamationWorker {
+        SlotReclamationWorker::new(self.writer.clone(), Rc::new(NoSpaceReclaims))
+    }
 }
 
 fn build_fixture() -> Fixture {
@@ -93,15 +118,17 @@ fn build_fixture_at(
     if let Some(sink) = sink {
         writer = writer.with_wal_sink(sink);
     }
+    let writer = Arc::new(writer);
     let executor = brain_workers::test_support::executor_over(
         &parts.stores,
         parts.index,
         Arc::new(MockDispatcher),
-        Arc::new(writer),
+        writer.clone(),
     );
     let metadata = brain_workers::test_support::tenant_store(&executor);
 
     Fixture {
+        writer,
         ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
@@ -241,10 +268,11 @@ fn memories_slot_reclaim_at_deadline() {
         let overflow = seed_memory(&fix.metadata, 2, Some(u64::MAX - 1));
         let active = seed_memory(&fix.metadata, 3, None);
         let ctx = WorkerContext {
-            ops: fix.ctx,
+            ops: fix.ctx.clone(),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        let worker = SlotReclamationWorker::new()
+        let worker = fix
+            .worker()
             .with_forget_grace(ForgetGrace::new(Duration::from_nanos(20)).unwrap());
 
         assert_eq!(worker.run_cycle_at(&ctx, 119).await.unwrap(), 0);
@@ -253,7 +281,8 @@ fn memories_slot_reclaim_at_deadline() {
         assert!(!memory_exists(&fix.metadata, boundary));
 
         let zero_grace = seed_memory(&fix.metadata, 4, Some(120));
-        let immediate = SlotReclamationWorker::new()
+        let immediate = fix
+            .worker()
             .with_forget_grace(ForgetGrace::new(Duration::ZERO).unwrap());
         assert_eq!(immediate.run_cycle_at(&ctx, 119).await.unwrap(), 0);
         assert_eq!(immediate.run_cycle_at(&ctx, 120).await.unwrap(), 1);
@@ -271,7 +300,7 @@ fn tombstoned_past_grace_is_reclaimed() {
     glommio_run(|| async {
         let fix = build_fixture();
         let id = seed_memory(&fix.metadata, 1, Some(now_unix_nanos() - 8 * DAY_NS));
-        let worker = SlotReclamationWorker::new(); // 7-day default grace
+        let worker = fix.worker(); // 7-day default grace
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, id));
@@ -342,7 +371,7 @@ fn worker_reclaim_survives_real_wal_recovery_over_an_older_snapshot() {
                 .reserve(lsns[0].raw(), lsns[0].raw());
             msg.reply.send(Ok(lsns)).unwrap();
         };
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let (processed, ()) =
             futures_lite::future::zip(run_one(&worker, fix.ctx.clone()), barrier).await;
         assert_eq!(processed.unwrap(), 1);
@@ -384,7 +413,7 @@ fn tombstoned_within_grace_is_kept() {
     glommio_run(|| async {
         let fix = build_fixture();
         let id = seed_memory(&fix.metadata, 1, Some(now_unix_nanos() - 3 * DAY_NS));
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 0);
         assert!(memory_exists(&fix.metadata, id));
@@ -396,7 +425,7 @@ fn active_memory_never_reclaimed() {
     glommio_run(|| async {
         let fix = build_fixture();
         let id = seed_memory(&fix.metadata, 1, None);
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 0);
         assert!(memory_exists(&fix.metadata, id));
@@ -411,7 +440,7 @@ fn multiple_eligible_rows_all_reclaimed_within_batch_size() {
             seed_memory(&fix.metadata, slot, Some(now_unix_nanos() - 10 * DAY_NS));
         }
         assert_eq!(count_memories(&fix.metadata), 5);
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 5);
         assert_eq!(count_memories(&fix.metadata), 0);
@@ -431,7 +460,7 @@ fn batch_size_caps_per_cycle() {
             batch_size: 10,
             max_runtime: Duration::from_secs(60),
         };
-        let worker = SlotReclamationWorker::new().with_config(cfg);
+        let worker = fix.worker().with_config(cfg);
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 10);
         assert_eq!(count_memories(&fix.metadata), 40);
@@ -447,7 +476,7 @@ fn adjacent_out_edges_purged() {
         seed_edge(&fix.metadata, doomed, EdgeKind::FollowedBy, live);
         assert_eq!(edges_out_count(&fix.metadata, doomed), 1);
 
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(
             edges_out_count(&fix.metadata, doomed),
@@ -467,7 +496,7 @@ fn adjacent_in_edges_purged() {
         seed_edge(&fix.metadata, live, EdgeKind::FollowedBy, doomed);
         assert_eq!(edges_in_count(&fix.metadata, doomed), 1);
 
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(
             edges_in_count(&fix.metadata, doomed),
@@ -490,7 +519,7 @@ fn dangling_edges_other_direction_are_left_for_edge_scrub() {
         seed_edge(&fix.metadata, live, EdgeKind::FollowedBy, doomed);
         assert_eq!(edges_out_count(&fix.metadata, live), 1);
 
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(
             edges_out_count(&fix.metadata, live),
@@ -508,7 +537,7 @@ fn reclaim_purges_hype_vectors() {
         seed_hype_vectors(&fix.metadata, doomed, 3);
         assert!(has_hype_vectors(&fix.metadata, doomed));
 
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, doomed));
@@ -528,7 +557,7 @@ fn reclaim_hype_delete_is_noop_when_absent() {
         let fix = build_fixture();
         let doomed = seed_memory(&fix.metadata, 1, Some(now_unix_nanos() - 10 * DAY_NS));
 
-        let worker = SlotReclamationWorker::new();
+        let worker = fix.worker();
         let processed = run_one(&worker, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);
         assert!(!memory_exists(&fix.metadata, doomed));
@@ -592,6 +621,7 @@ async fn forget_replay_does_not_overwrite_stamp() {
         .await
         .memory_id;
     client.forget(FORGET_SPACE, FORGET_SUBJECT, memory_id).await;
+    server.checkpoint().await;
     let row = read_forget_row(data.path(), Some(scratch.path()), memory_id);
     let stamp = row.tombstoned_at_unix_nanos.unwrap();
 
@@ -613,13 +643,14 @@ fn custom_grace_period_honoured() {
         let fix = build_fixture();
         // 2-day-old tombstone — under default 7d grace, kept.
         let id = seed_memory(&fix.metadata, 1, Some(now_unix_nanos() - 2 * DAY_NS));
-        let default = SlotReclamationWorker::new();
+        let default = fix.worker();
         let processed = run_one(&default, fix.ctx.clone()).await.unwrap();
         assert_eq!(processed, 0);
         assert!(memory_exists(&fix.metadata, id));
 
         // Drop grace to 1 day; now eligible.
-        let short = SlotReclamationWorker::new()
+        let short = fix
+            .worker()
             .with_forget_grace(ForgetGrace::new(Duration::from_secs(24 * 3600)).unwrap());
         let processed = run_one(&short, fix.ctx).await.unwrap();
         assert_eq!(processed, 1);

@@ -27,7 +27,6 @@ pub struct ReclaimExpired {
 impl SpaceOperations {
     /// Reclaim one batch of due tombstones in the active generation.
     /// A closed generation with no due tombstones stays closed.
-    #[allow(dead_code, reason = "entry point for the slot reclamation worker")]
     pub async fn reclaim_expired(
         self: &Arc<Self>,
         namespace: NamespaceId,

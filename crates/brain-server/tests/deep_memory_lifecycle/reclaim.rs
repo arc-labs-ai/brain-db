@@ -31,7 +31,6 @@ fn holds_row(run: &Run, id: u128) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: slot reclamation sweeps namespace stores only; a created space's expired tombstones are never deleted"]
 async fn reclamation_deletes_an_expired_memory_row_from_the_space_records() {
     let mut run = Run::start(RECLAIMING).await;
     run.steps(&[

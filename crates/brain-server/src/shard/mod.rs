@@ -4362,6 +4362,26 @@ impl brain_workers::workers::backfill::BackfillOwner for ShardBackfillOwner {
     }
 }
 
+struct ShardSpaceReclaimOwner(Arc<space_operations::SpaceOperations>);
+
+impl brain_workers::slot_reclaim::SpaceReclaimOwner for ShardSpaceReclaimOwner {
+    fn reclaim_expired(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        now: u64,
+        budget: NonZeroUsize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<usize, brain_workers::WorkerError>> + '_>>
+    {
+        Box::pin(async move {
+            self.0
+                .reclaim_expired(namespace, space, now, budget.get())
+                .await
+                .map_err(|error| brain_workers::WorkerError::Ops(error.to_string()))
+        })
+    }
+}
+
 struct ShardHistoryExpiryOwner(Arc<space_operations::SpaceOperations>);
 
 impl brain_workers::HistoryExpiryOwner for ShardHistoryExpiryOwner {
@@ -4400,6 +4420,8 @@ fn register_phase8_workers(
     checkpoint_source: Rc<dyn CheckpointSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
     access_boost: AccessBoostWorker,
+    writer: Arc<RealWriterHandle>,
+    space_reclaim_owner: Rc<dyn brain_workers::slot_reclaim::SpaceReclaimOwner>,
     forget_grace: ForgetGrace,
     replay_budget: ReplayBudget,
 ) -> Result<(), brain_workers::WorkerError> {
@@ -4430,7 +4452,9 @@ fn register_phase8_workers(
     register_tuned!(hnsw_worker);
     register_tuned!(IdempotencyCleanupWorker::new());
     register_tuned!(EdgeScrubWorker::new());
-    register_tuned!(SlotReclamationWorker::new().with_forget_grace(forget_grace));
+    register_tuned!(
+        SlotReclamationWorker::new(writer, space_reclaim_owner).with_forget_grace(forget_grace)
+    );
     register_tuned!(CounterReconcileWorker::new());
     register_tuned!(CacheEvictionWorker::new(cache_eviction_source));
     register_tuned!(WalRetentionWorker::new(wal_retention_source));
@@ -6830,6 +6854,8 @@ fn spawn_shard_with_bounds(
                 checkpoint_source.clone(),
                 cache_eviction_source,
                 AccessBoostWorker::new().with_space_source(space_operations.clone()),
+                real_writer.clone(),
+                Rc::new(ShardSpaceReclaimOwner(space_operations.clone())),
                 forget_grace,
                 replay_budget,
             )
@@ -10983,12 +11009,27 @@ mod tests {
                     stub_dispatcher(),
                     shared,
                     stores,
-                    writer as Arc<dyn WriterHandle>,
+                    writer.clone() as Arc<dyn WriterHandle>,
                 );
                 let ops = Rc::new(brain_ops::test_support::ops_context_for_tests(
                     executor,
                     tempdir.path(),
                 ));
+                struct NoSpaceReclaims;
+                impl brain_workers::slot_reclaim::SpaceReclaimOwner for NoSpaceReclaims {
+                    fn reclaim_expired(
+                        &self,
+                        _: brain_core::NamespaceId,
+                        _: brain_core::SpaceId,
+                        _: u64,
+                        _: NonZeroUsize,
+                    ) -> std::pin::Pin<
+                        Box<dyn Future<Output = Result<usize, brain_workers::WorkerError>> + '_>,
+                    > {
+                        Box::pin(std::future::ready(Ok(0)))
+                    }
+                }
+
                 let mut scheduler = WorkerScheduler::new();
                 register_phase8_workers(
                     &mut scheduler,
@@ -11000,6 +11041,8 @@ mod tests {
                     Rc::new(brain_workers::DisabledCheckpointSource),
                     Arc::new(DisabledCacheEvictionSource),
                     AccessBoostWorker::new(),
+                    writer,
+                    Rc::new(NoSpaceReclaims),
                     ForgetGrace::DEFAULT,
                     ReplayBudget::default(),
                 )
