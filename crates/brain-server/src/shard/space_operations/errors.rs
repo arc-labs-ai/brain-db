@@ -4,7 +4,7 @@ use brain_metadata::{
     OwnerRefusal, SpaceClaimCorruption, SpaceClaimError, SpaceDerivationCorruption,
     SpaceDerivationError,
 };
-use brain_ops::OpError;
+use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::ResidentSpaceRecordsError;
 use brain_workers::workers::SpaceDerivationPortError;
 
@@ -83,6 +83,19 @@ pub fn space_not_created() -> OpError {
 /// are full or draining, otherwise temporarily unavailable storage.
 pub fn use_refusal(error: ResidentSpaceRecordsError) -> OpError {
     OpError::space_records(error, unavailable)
+}
+
+/// Busy or draining lanes, residency held by an earlier draining generation,
+/// and an overloaded owner defer background maintenance until the next pass.
+pub fn defers_maintenance(error: &OpError) -> bool {
+    matches!(
+        error,
+        OpError::Overloaded(_)
+            | OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::Busy | BackpressureCause::ResidencyFull,
+                ..
+            }
+    )
 }
 
 pub fn unavailable(error: impl std::fmt::Display) -> OpError {
@@ -220,6 +233,37 @@ pub fn port_unavailable(error: impl std::fmt::Display) -> SpaceDerivationPortErr
 mod tests {
     use super::*;
     use brain_protocol::error::MemoryLifecycleReason;
+    use std::num::NonZeroU32;
+
+    fn backpressure(cause: BackpressureCause) -> OpError {
+        OpError::SpaceWriteBackpressure {
+            cause,
+            retry_after_ms: NonZeroU32::MIN,
+        }
+    }
+
+    #[test]
+    fn transient_admission_refusals_defer_the_space_to_the_next_pass() {
+        for error in [
+            OpError::Overloaded("owner overloaded".into()),
+            backpressure(BackpressureCause::Busy),
+            backpressure(BackpressureCause::ResidencyFull),
+        ] {
+            assert!(defers_maintenance(&error), "{error:?} defers the space");
+        }
+    }
+
+    #[test]
+    fn other_refusals_are_reported() {
+        for error in [
+            backpressure(BackpressureCause::QueueFull),
+            backpressure(BackpressureCause::QueueDeadline),
+            backpressure(BackpressureCause::ProcessingLag),
+            OpError::Internal("store failed".into()),
+        ] {
+            assert!(!defers_maintenance(&error), "{error:?} is reported");
+        }
+    }
 
     #[test]
     fn a_superseded_attempt_is_stale_not_a_storage_fault() {

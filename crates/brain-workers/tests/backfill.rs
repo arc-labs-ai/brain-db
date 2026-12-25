@@ -17,8 +17,7 @@ use brain_metadata::tables::entity_mention::{MintingFixtureKeys, FIXTURE_SUBJECT
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
 use brain_metadata::tables::worker_checkpoints::{self, CheckpointSubject, WorkerCheckpointRow};
 use brain_metadata::{
-    BackfillVisit, MetadataDb, RowScope, SpacePlacements, BACKFILL_DRY_RUN_WORKER_ID,
-    BACKFILL_WORKER_ID,
+    MetadataDb, RowScope, SpacePlacements, BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID,
 };
 use brain_ops::RealWriterHandle;
 use brain_planner::SharedMetadataDb;
@@ -26,7 +25,7 @@ use brain_storage::layout::SpaceGenerationPaths;
 use brain_storage::wal::payload::BackfillPayload;
 use brain_workers::test_support::{executor_over, provision_placements, shard_parts};
 use brain_workers::workers::backfill::{
-    BackfillOwner, BackfillStep, BackfillWorker, MAX_ATTEMPTS_PER_ITEM,
+    BackfillNext, BackfillOwner, BackfillStep, BackfillWorker, MAX_ATTEMPTS_PER_ITEM,
 };
 use brain_workers::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
@@ -61,7 +60,7 @@ impl BackfillOwner for RecordsOwner {
         namespace: NamespaceId,
         space: SpaceId,
         step: BackfillStep,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillVisit>, WorkerError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<BackfillNext, WorkerError>> + '_>> {
         assert_eq!(namespace, self.namespace);
         let index = SPACES.iter().position(|&id| space == space_id(id)).unwrap();
         let records = self.records[index].clone();
@@ -84,7 +83,7 @@ impl BackfillOwner for RecordsOwner {
                     .map_err(|e| as_worker_error(&e))?;
                     drop(read);
                     let Some(mut visit) = visit else {
-                        return Ok(None);
+                        return Ok(BackfillNext::Finished);
                     };
                     if visit.writes {
                         let payload = BackfillPayload::new(
@@ -101,7 +100,7 @@ impl BackfillOwner for RecordsOwner {
                                 .map_err(|e| as_worker_error(&e))?;
                         txn.commit().map_err(|e| as_worker_error(&e))?;
                     }
-                    Ok(Some(visit))
+                    Ok(BackfillNext::Visit(visit))
                 })
                 .await
                 .map_err(|error| WorkerError::Ops(format!("fixture backfill job: {error}")))?

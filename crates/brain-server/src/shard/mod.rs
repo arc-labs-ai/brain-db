@@ -4340,7 +4340,7 @@ impl brain_workers::workers::backfill::BackfillOwner for ShardBackfillOwner {
         Box<
             dyn Future<
                     Output = Result<
-                        Option<brain_metadata::BackfillVisit>,
+                        brain_workers::workers::backfill::BackfillNext,
                         brain_workers::WorkerError,
                     >,
                 > + '_,

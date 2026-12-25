@@ -32,7 +32,9 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::{BackfillPairs, BackfillVisit};
 use brain_ops::RealWriterHandle;
 use brain_workers::test_support::{executor_over, provision_placements, shard_parts};
-use brain_workers::workers::backfill::{BackfillOwner, BackfillStep, BackfillWorker};
+use brain_workers::workers::backfill::{
+    BackfillNext, BackfillOwner, BackfillStep, BackfillWorker, MAX_ATTEMPTS_PER_ITEM,
+};
 use brain_workers::{Worker, WorkerConfig, WorkerContext, WorkerError, WorkerKind};
 
 // ---------------------------------------------------------------------------
@@ -68,13 +70,15 @@ struct Call {
 ///
 /// - `refuse`: a `(space, extractor list)` pair the owner refuses on every
 ///   call, forever.
-/// - `vanish_after`: a space that answers `None` (deleted) once it has been
+/// - `defer_first`: the number of initial calls each space defers.
+/// - `vanish_after`: a space that answers `Finished` (deleted) once it has been
 ///   visited this many times.
 #[derive(Default)]
 struct ScriptedOwner {
     memories: HashMap<SpaceId, Vec<u128>>,
     refuse: RefCell<HashSet<(SpaceId, Vec<u32>)>>,
     vanish_after: RefCell<HashMap<SpaceId, usize>>,
+    defer_first: RefCell<HashMap<SpaceId, usize>>,
     visits: RefCell<HashMap<SpaceId, usize>>,
     calls: RefCell<Vec<Call>>,
 }
@@ -91,7 +95,7 @@ impl BackfillOwner for ScriptedOwner {
         _namespace: NamespaceId,
         space: SpaceId,
         step: BackfillStep,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillVisit>, WorkerError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<BackfillNext, WorkerError>> + '_>> {
         Box::pin(async move {
             self.calls.borrow_mut().push(Call {
                 space,
@@ -99,6 +103,12 @@ impl BackfillOwner for ScriptedOwner {
                 last: step.last,
                 extractors: step.extractor_ids.clone(),
             });
+            if let Some(remaining) = self.defer_first.borrow_mut().get_mut(&space) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Ok(BackfillNext::Deferred);
+                }
+            }
             if self
                 .refuse
                 .borrow()
@@ -118,7 +128,7 @@ impl BackfillOwner for ScriptedOwner {
                 .get(&space)
                 .is_some_and(|&after| visits > after)
             {
-                return Ok(None);
+                return Ok(BackfillNext::Finished);
             }
             let candidate = self
                 .memories
@@ -127,7 +137,10 @@ impl BackfillOwner for ScriptedOwner {
                 .flatten()
                 .map(|&raw| MemoryId::from_raw(raw))
                 .find(|&id| step.after.is_none_or(|after| id > after) && id <= step.last);
-            Ok(candidate.map(|memory_id| BackfillVisit {
+            let Some(memory_id) = candidate else {
+                return Ok(BackfillNext::Finished);
+            };
+            Ok(BackfillNext::Visit(BackfillVisit {
                 memory_id,
                 pairs: BackfillPairs {
                     completed: step.extractor_ids.len() as u64,
@@ -246,6 +259,63 @@ where
         .expect("spawn glommio test executor")
         .join()
         .expect("test executor join")
+}
+
+#[test]
+fn deferred_space_resumes_at_the_same_cursor_and_owner_faults_still_count() {
+    glommio_run(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(dir.path(), &[]);
+        fixture.owner.defer_first.borrow_mut().insert(space(1), 2);
+        let worker = fixture.worker(4);
+        let request = worker.submit(by_id(1, 3, &[1]));
+
+        for expected_calls in 1..=2 {
+            assert_eq!(worker.run_cycle(&fixture.ctx).await.unwrap(), 0);
+            assert_eq!(fixture.owner.calls().len(), expected_calls);
+            let progress = worker.progress();
+            assert!(progress.running);
+            assert_eq!(progress.completed, 0);
+            assert_eq!(progress.failed, 0);
+        }
+
+        fixture.finish(&worker).await;
+        let calls = fixture.owner.calls();
+        assert_eq!(calls[0], calls[2]);
+        assert_eq!(calls[1], calls[2]);
+        assert_eq!(calls[2].space, space(1));
+        let progress = worker.progress();
+        assert_eq!(progress.request_id, Some(request));
+        assert_eq!(progress.completed, 3);
+        assert_eq!(
+            progress.last_processed_memory_id,
+            Some(MemoryId::from_raw(3))
+        );
+        assert_eq!(progress.failed, 0);
+        assert!(!progress.running);
+
+        fixture
+            .owner
+            .refuse
+            .borrow_mut()
+            .insert((space(1), vec![2]));
+        let request = worker.submit(by_id(1, 3, &[2]));
+        for _ in 0..MAX_ATTEMPTS_PER_ITEM {
+            assert!(worker.run_cycle(&fixture.ctx).await.is_err());
+            assert!(worker.progress().running);
+            assert_eq!(worker.progress().failed, 0);
+        }
+        assert!(worker.run_cycle(&fixture.ctx).await.is_err());
+        let progress = worker.progress();
+        assert_eq!(progress.request_id, Some(request));
+        assert_eq!(progress.completed, 0);
+        assert_eq!(progress.failed, 1);
+        assert!(!progress.running);
+        assert_eq!(
+            fixture.owner.calls().len() - calls.len(),
+            MAX_ATTEMPTS_PER_ITEM as usize + 1,
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------

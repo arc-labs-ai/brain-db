@@ -35,13 +35,24 @@ pub struct BackfillStep {
     pub mode: BackfillMode,
 }
 
+/// Outcome of stepping through a space during backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillNext {
+    /// The next memory was visited and its extractor pairs were accounted for.
+    Visit(BackfillVisit),
+    /// No memories remain within the range, or the space is gone or retiring.
+    Finished,
+    /// The space cannot admit maintenance until a later cycle.
+    Deferred,
+}
+
 pub trait BackfillOwner {
     fn backfill_next(
         &self,
         namespace: NamespaceId,
         space: SpaceId,
         step: BackfillStep,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillVisit>, WorkerError>> + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<BackfillNext, WorkerError>> + '_>>;
 }
 
 pub struct BackfillWorker {
@@ -268,21 +279,24 @@ impl BackfillWorker {
                     extractor_ids: req.extractor_ids.iter().map(|id| id.raw()).collect(),
                     mode,
                 };
-                let visit = self.owner.backfill_next(namespace, space, step).await?;
+                let next = self.owner.backfill_next(namespace, space, step).await?;
                 let mut current = self.state.current.lock();
                 let run = current.as_mut().expect("backfill run is active");
-                run.consecutive_faults = 0;
-                if let Some(visit) = visit {
-                    run.completed += visit.pairs.completed;
-                    run.failed += visit.pairs.failed;
-                    run.skipped_already_completed += visit.pairs.skipped;
-                    run.active = Some((namespace, space, Some(visit.memory_id)));
-                    run.last_processed = Some(visit.memory_id);
-                    items_processed +=
-                        (visit.pairs.completed + visit.pairs.failed + visit.pairs.skipped) as usize;
-                } else {
-                    run.active = None;
+                match next {
+                    BackfillNext::Visit(visit) => {
+                        run.completed += visit.pairs.completed;
+                        run.failed += visit.pairs.failed;
+                        run.skipped_already_completed += visit.pairs.skipped;
+                        run.active = Some((namespace, space, Some(visit.memory_id)));
+                        run.last_processed = Some(visit.memory_id);
+                        items_processed +=
+                            (visit.pairs.completed + visit.pairs.failed + visit.pairs.skipped)
+                                as usize;
+                    }
+                    BackfillNext::Finished => run.active = None,
+                    BackfillNext::Deferred => break,
                 }
+                run.consecutive_faults = 0;
             } else {
                 let stores = ctx.ops.executor.stores.clone();
                 let visit = self
@@ -416,8 +430,7 @@ mod tests {
             _: NamespaceId,
             space: SpaceId,
             step: BackfillStep,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillVisit>, WorkerError>> + '_>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<BackfillNext, WorkerError>> + '_>> {
             Box::pin(async move {
                 self.calls.borrow_mut().push((space, step.after));
                 assert_eq!(step.extractor_ids, [1, 2]);
@@ -440,7 +453,10 @@ mod tests {
                 if let Some(callback) = self.before_reply.borrow_mut().take() {
                     callback();
                 }
-                Ok(candidate.map(|memory_id| BackfillVisit {
+                let Some(memory_id) = candidate else {
+                    return Ok(BackfillNext::Finished);
+                };
+                Ok(BackfillNext::Visit(BackfillVisit {
                     memory_id,
                     pairs: match memory_id.raw() {
                         10 => BackfillPairs {

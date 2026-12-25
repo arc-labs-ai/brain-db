@@ -35,10 +35,11 @@ use brain_storage::wal::payload::{
 };
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
+use brain_workers::workers::backfill::BackfillNext;
 use redb::ReadableTable;
 use uuid::Uuid;
 
-use super::errors::use_refusal;
+use super::errors::{defers_maintenance, use_refusal};
 use super::registry::{JobClass, SlotKey};
 use super::transaction::{PendingTransaction, SettledTransaction};
 use super::writes::{Effect, LaneCtx, Stage, StageError};
@@ -622,10 +623,12 @@ impl SpaceOperations {
         namespace: NamespaceId,
         space: SpaceId,
         step: BackfillWrite,
-    ) -> Result<Option<BackfillVisit>, OpError> {
+    ) -> Result<BackfillNext, OpError> {
         let key = SlotKey::new(namespace, space)?;
         match self.submit(key, step, JobClass::Background, None).await {
-            Err(OpError::NotFound { what: "space", .. }) => Ok(None),
+            Ok(Some(visit)) => Ok(BackfillNext::Visit(visit)),
+            Ok(None) | Err(OpError::NotFound { what: "space", .. }) => Ok(BackfillNext::Finished),
+            Err(error) if defers_maintenance(&error) => Ok(BackfillNext::Deferred),
             Err(error @ OpError::NamespaceStorageUnavailable { .. }) => {
                 let stores = self.stores.clone();
                 let span = tracing::Span::current();
@@ -640,14 +643,16 @@ impl SpaceOperations {
                                 .and_then(|placements| placements.lookup(space))
                                 .map_err(unavailable)?;
                         match placement.map(|placement| placement.state()) {
-                            None | Some(PlacementState::Retiring { .. }) => Ok(None),
+                            None | Some(PlacementState::Retiring { .. }) => {
+                                Ok(BackfillNext::Finished)
+                            }
                             _ => Err(error),
                         }
                     })
                 })
                 .await
             }
-            result => result,
+            Err(error) => Err(error),
         }
     }
 }
@@ -1073,7 +1078,7 @@ mod tests {
     use redb::{ReadableDatabase, ReadableTableMetadata};
 
     use super::super::published_encode_fixture;
-    use super::{restore_outcome, ForgetGrace, ReadableTable, MEMORIES_TABLE};
+    use super::{restore_outcome, BackfillNext, ForgetGrace, ReadableTable, MEMORIES_TABLE};
     use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
     const NOW: u64 = 1_000_000;
@@ -1163,6 +1168,77 @@ mod tests {
     }
 
     #[test]
+    fn backfill_defers_a_draining_generation_until_reopen() {
+        use brain_ops::{writer::channel_wal_sink, RedbCommittedWatermark};
+
+        use super::{BackfillMode, BackfillWrite, JobClass, SpaceOperations};
+
+        let (root, keys, caller) = published_encode_fixture();
+        let (stores, namespace, _) = published_records(root.path(), &caller);
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let (wal, drain) = channel_wal_sink();
+                    let machine = brain_core::bounds::active();
+                    let owner = Arc::new(
+                        SpaceOperations::with_bounds(
+                            stores,
+                            Some(keys),
+                            wal.clone(),
+                            RedbCommittedWatermark::new(),
+                            super::super::RegistryBounds::for_shard(
+                                machine,
+                                machine.requests_per_shard,
+                            )
+                            .with_service_deadline(Duration::from_secs(2)),
+                            None,
+                            Default::default(),
+                            super::super::stats_rebuild::test_executor(),
+                            None,
+                        )
+                        .unwrap(),
+                    );
+                    let key = owner.slot_key(&caller).await.unwrap();
+                    let published = owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap();
+                    let read = published.records().try_read(published.identity()).unwrap();
+                    drop(published);
+                    owner.registry.evict_once_idle().await;
+                    assert!(owner.registry.resident(key).is_none());
+
+                    let step = || {
+                        owner.clone().backfill_next(
+                            namespace,
+                            key.space(),
+                            BackfillWrite::new(
+                                None,
+                                MemoryId::from_raw(u128::MAX),
+                                vec![7],
+                                BackfillMode::Live,
+                            ),
+                        )
+                    };
+                    assert_eq!(step().await.unwrap(), BackfillNext::Deferred);
+                    assert!(owner.registry.resident(key).is_none());
+                    drop(read);
+
+                    assert_eq!(step().await.unwrap(), BackfillNext::Finished);
+                    assert!(owner.registry.resident(key).is_some());
+                    owner.close().await;
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                    Ok(())
+                })
+                .await
+                .expect("backfill fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn memories_backfill_space_job() {
         use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
         use brain_metadata::tables::worker_checkpoints::{
@@ -1230,12 +1306,18 @@ mod tests {
                     };
 
                     let (first, ()) = tokio::join!(visit(None, BackfillMode::Live), sync(1));
-                    let first = first.unwrap().unwrap();
+                    let BackfillNext::Visit(first) = first.unwrap() else {
+                        panic!("expected the first live visit");
+                    };
                     assert_eq!(first.memory_id, memory(1));
                     assert_eq!(first.pairs.completed, 2);
                     assert_eq!(first.pairs.skipped, 0);
 
-                    let repeated = visit(None, BackfillMode::Live).await.unwrap().unwrap();
+                    let BackfillNext::Visit(repeated) =
+                        visit(None, BackfillMode::Live).await.unwrap()
+                    else {
+                        panic!("expected a repeated live visit");
+                    };
                     assert_eq!(repeated.memory_id, memory(1));
                     assert_eq!(repeated.pairs.completed, 0);
                     assert_eq!(repeated.pairs.skipped, 2);
@@ -1244,12 +1326,14 @@ mod tests {
                     let after_first = Some(memory(1));
                     let (dry_run, ()) =
                         tokio::join!(visit(after_first, BackfillMode::DryRun), sync(2));
-                    let dry_run = dry_run.unwrap().unwrap();
+                    let BackfillNext::Visit(dry_run) = dry_run.unwrap() else {
+                        panic!("expected a dry-run visit");
+                    };
                     assert_eq!(dry_run.memory_id, memory(2));
                     assert_eq!(dry_run.pairs.completed, 2);
                     assert_eq!(
                         visit(Some(memory(12)), BackfillMode::Live).await.unwrap(),
-                        None
+                        BackfillNext::Finished
                     );
                     assert_eq!(
                         owner
@@ -1266,16 +1350,15 @@ mod tests {
                             )
                             .await
                             .unwrap(),
-                        None,
+                        BackfillNext::Finished,
                     );
 
                     let published = owner.registry.resident(key).unwrap();
                     let inspect_records = || {
                         published
                             .records()
-                            .try_write(published.identity())
+                            .try_read(published.identity())
                             .unwrap()
-                            .resident()
                             .with_scoped_snapshot(unavailable, |txn, _| {
                                 assert_eq!(extraction_queue_len(txn).unwrap(), 1);
                                 assert!(txn
@@ -1321,7 +1404,10 @@ mod tests {
                             brain_core::RequestId(uuid::Uuid::from_bytes([98; 16])),
                         )
                         .unwrap();
-                    assert_eq!(visit(after_first, BackfillMode::Live).await.unwrap(), None);
+                    assert_eq!(
+                        visit(after_first, BackfillMode::Live).await.unwrap(),
+                        BackfillNext::Finished,
+                    );
                     assert!(owner.registry.abort_retire(&slot));
                     drop(slot);
                     let fail = async {
