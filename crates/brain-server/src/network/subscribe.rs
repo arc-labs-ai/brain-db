@@ -622,7 +622,7 @@ impl Delivery {
         frame: Frame,
         cursor: Option<SubscriptionCursor>,
     ) -> Result<bool, LiveRevocationError> {
-        self.live_revocation.enforce_live_revocation()?;
+        self.live_revocation.enforce_live_revocation().await?;
         Ok(self
             .slot
             .enqueue(&self.frame_tx, frame, cursor, false)

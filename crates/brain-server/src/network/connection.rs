@@ -57,9 +57,9 @@ use tracing::{debug, info, warn, Instrument as _};
 pub use super::dispatch::Topology;
 
 use super::dispatch::{
-    build_server_ping_frame, dispatch_frame, error_frame, error_frame_from_op_error,
-    run_op_dispatch, Action, CancelSubscribe, ConnState, IdleTimer, SubscribeStart, Tick,
-    TxnRouteOutcome,
+    build_server_ping_frame, check_request_revocation, dispatch_frame, error_frame,
+    error_frame_from_op_error, run_op_dispatch, Action, CancelSubscribe, ConnState, IdleTimer,
+    SubscribeStart, Tick, TxnRouteOutcome,
 };
 use crate::shard::ShardHandle;
 use crate::subscribe::{
@@ -638,10 +638,11 @@ impl BoundConnectionListener {
 /// One connection's lifetime. Splits the stream into
 /// reader + writer halves and runs three loops:
 ///
-/// 1. **Reader** — pulls frames from the socket, decides via
-///    [`super::dispatch::dispatch_frame`] whether to handle inline,
-///    spawn a per-op dispatch sub-task, or close. Drives the idle /
-///    auth timer in the same `select!`.
+/// 1. **Reader** — pulls frames from the socket and awaits
+///    [`super::dispatch::check_request_revocation`] for established operations
+///    that require a live key. Then [`super::dispatch::dispatch_frame`] decides
+///    whether to handle inline, spawn a per-op dispatch sub-task, or close.
+///    The reader drives the idle / auth timer in the same `select!`.
 /// 2. **Writer** — drains a per-connection `flume` queue and writes
 ///    bytes to the socket.
 /// 3. **Op sub-tasks** — `tokio::spawn`-ed per data-plane request;
@@ -1132,7 +1133,10 @@ where
             Ok(frame) => {
                 // Wire size = fixed header + payload bytes.
                 metrics.observe_recv(HEADER_SIZE + frame.payload.len());
-                let action = dispatch_frame(frame, &mut state, topology);
+                let action = match check_request_revocation(&frame, &mut state, topology).await {
+                    Some(refusal) => refusal,
+                    None => dispatch_frame(frame, &mut state, topology),
+                };
                 // Once handshake is complete, drop the auth deadline.
                 if matches!(state.phase, super::dispatch::ConnPhase::Established { .. }) {
                     handshake_deadline = None;

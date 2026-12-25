@@ -13,8 +13,8 @@
 //! - Wire-error mapping: `OpError` → `ErrorResponse`.
 //!
 //! The I/O loops (reader / writer split, idle timer, shutdown handling)
-//! live in [`crate::connection`]. This module is intentionally I/O-free
-//! aside from `Frame` construction — testable as a pure state machine.
+//! live in [`crate::connection`]. The receive loop awaits live authorization
+//! before handing a frame to the synchronous dispatcher.
 
 #![cfg(target_os = "linux")]
 
@@ -26,6 +26,8 @@ use brain_telemetry::StageClock;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
@@ -509,10 +511,53 @@ pub enum CancelSubscribe {
 pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     let op = frame.header.opcode_u16();
     let stream = frame.header.stream_id_u32();
-    let carries = Opcode::from_u16(op).map_or(stream != 0, carries_envelope);
     let mut action = dispatch_frame_inner(frame, state, topology);
+    record_inline_response(&mut action, op, stream, state, topology);
+    action
+}
+
+/// Checks live authorization for established operations before dispatch.
+pub async fn check_request_revocation(
+    frame: &Frame,
+    state: &mut ConnState,
+    topology: &Topology,
+) -> Option<Action> {
+    let ConnPhase::Established {
+        live_revocation, ..
+    } = &state.phase
+    else {
+        return None;
+    };
+    let Ok(opcode) = validate_frame_header(frame) else {
+        return None;
+    };
+    if matches!(
+        opcode,
+        Opcode::Hello | Opcode::Auth | Opcode::Ping | Opcode::Bye | Opcode::ClientPong
+    ) {
+        return None;
+    }
+    match live_revocation.enforce_live_revocation().await {
+        Ok(()) => None,
+        Err(error) => {
+            let stream = frame.header.stream_id_u32();
+            let mut action = Action::CloseWith(error.to_error_frame(stream));
+            record_inline_response(&mut action, opcode.as_u16(), stream, state, topology);
+            Some(action)
+        }
+    }
+}
+
+fn record_inline_response(
+    action: &mut Action,
+    op: u16,
+    stream: u32,
+    state: &mut ConnState,
+    topology: &Topology,
+) {
+    let carries = Opcode::from_u16(op).map_or(stream != 0, carries_envelope);
     if carries {
-        if let Action::Inline(frame) | Action::CloseWith(frame) = &mut action {
+        if let Action::Inline(frame) | Action::CloseWith(frame) = action {
             if frame.header.opcode_u16() == Opcode::Error.as_u16() {
                 topology.request_metrics.record_ingress_refusal(op);
             }
@@ -520,21 +565,15 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
             attach_ingress_receipt(frame, op, id);
         }
     }
-    action
 }
 
-fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
-    let clock = StageClock::start();
+fn validate_frame_header(frame: &Frame) -> Result<Opcode, (ErrorCode, &'static str)> {
     let opcode = match Opcode::from_u16(frame.header.opcode_u16()) {
         Ok(o) => o,
         Err(_) => {
             // Unknown opcodes return BadOpcode and
             // the connection stays open (rather than closing).
-            return Action::Inline(error_frame(
-                frame.header.stream_id_u32(),
-                ErrorCode::BadOpcode,
-                "unknown opcode",
-            ));
+            return Err((ErrorCode::BadOpcode, "unknown opcode"));
         }
     };
 
@@ -549,20 +588,31 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
     if opcode != Opcode::Error {
         if opcode.is_connection_level() {
             if stream_id != 0 {
-                return Action::Inline(error_frame(
-                    stream_id,
+                return Err((
                     ErrorCode::BadFrame,
                     "connection-level opcode requires stream_id = 0",
                 ));
             }
         } else if stream_id == 0 || stream_id.is_multiple_of(2) {
-            return Action::Inline(error_frame(
-                stream_id,
+            return Err((
                 ErrorCode::BadFrame,
                 "op streams must be non-zero and odd (client-initiated)",
             ));
         }
     }
+
+    Ok(opcode)
+}
+
+fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
+    let clock = StageClock::start();
+    let opcode = match validate_frame_header(&frame) {
+        Ok(opcode) => opcode,
+        Err((code, message)) => {
+            return Action::Inline(error_frame(frame.header.stream_id_u32(), code, message));
+        }
+    };
+    let stream_id = frame.header.stream_id_u32();
 
     // Connection-management opcodes are handled regardless of phase
     // (they're stream_id = 0 control frames).
@@ -590,10 +640,6 @@ fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology
             ));
         }
     };
-
-    if let Err(error) = live_revocation.enforce_live_revocation() {
-        return Action::CloseWith(error.to_error_frame(stream_id));
-    }
 
     // Reject opcodes we don't expect from the client (response opcodes,
     // server-pushed events).
@@ -1273,8 +1319,11 @@ struct LiveRevocationInner {
     status: parking_lot::Mutex<RevocationStatus>,
 }
 
+type RevocationVerdict = Result<(), LiveRevocationError>;
+
 enum RevocationStatus {
     Active(Instant),
+    Checking(watch::Receiver<Option<RevocationVerdict>>),
     Denied(LiveRevocationError),
 }
 
@@ -1307,42 +1356,37 @@ impl LiveRevocation {
         }
     }
 
-    /// Recheck at most once per window. A denial remains terminal for this AUTH.
-    pub fn enforce_live_revocation(&self) -> Result<(), LiveRevocationError> {
-        let mut status = self.inner.status.lock();
-        let now = Instant::now();
-        match *status {
-            RevocationStatus::Denied(error) => return Err(error),
-            RevocationStatus::Active(last_check)
-                if now.duration_since(last_check) < REVOCATION_RECHECK_WINDOW =>
-            {
-                return Ok(());
-            }
-            RevocationStatus::Active(_) => {}
-        }
-        let error = match self.inner.auth_store.is_key_active(&self.inner.key_hash) {
-            Ok(true) => {
-                *status = RevocationStatus::Active(now);
-                return Ok(());
-            }
-            Ok(false) => {
-                tracing::warn!(
-                    key_hash = %hex32(&self.inner.key_hash),
-                    "revoked key detected on live connection"
-                );
-                LiveRevocationError::Revoked
-            }
-            Err(error) => {
-                tracing::warn!(
-                    key_hash = %hex32(&self.inner.key_hash),
-                    error = %error,
-                    "api-key store unavailable during live revocation re-check"
-                );
-                LiveRevocationError::BackendUnavailable
+    /// Await any due recheck before admitting a request or push. A revoked key
+    /// ends the subscription, and a store error denies with AuthBackendUnavailable.
+    pub async fn enforce_live_revocation(&self) -> RevocationVerdict {
+        let (mut verdict, publish) = {
+            let mut status = self.inner.status.lock();
+            match &*status {
+                RevocationStatus::Denied(error) => return Err(*error),
+                RevocationStatus::Active(last_check)
+                    if last_check.elapsed() < REVOCATION_RECHECK_WINDOW =>
+                {
+                    return Ok(());
+                }
+                RevocationStatus::Checking(verdict) => (verdict.clone(), None),
+                RevocationStatus::Active(_) => {
+                    let (publish, verdict) = watch::channel(None);
+                    *status = RevocationStatus::Checking(verdict.clone());
+                    (verdict, Some(publish))
+                }
             }
         };
-        *status = RevocationStatus::Denied(error);
-        Err(error)
+        if let Some(publish) = publish {
+            tokio::spawn(Arc::clone(&self.inner).recheck(publish).in_current_span());
+        }
+        let published = verdict.wait_for(Option::is_some).await;
+        match published {
+            Ok(decision) => decision.expect("published revocation verdict"),
+            Err(error) => {
+                tracing::warn!(error = %error, "live revocation verdict channel closed");
+                Err(LiveRevocationError::BackendUnavailable)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1354,8 +1398,46 @@ impl LiveRevocation {
     fn last_check(&self) -> Instant {
         match *self.inner.status.lock() {
             RevocationStatus::Active(instant) => instant,
-            RevocationStatus::Denied(_) => panic!("expected an active key"),
+            _ => panic!("expected an active key"),
         }
+    }
+}
+
+impl LiveRevocationInner {
+    async fn recheck(self: Arc<Self>, publish: watch::Sender<Option<RevocationVerdict>>) {
+        let worker = Arc::clone(&self);
+        let span = tracing::Span::current();
+        let result = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| worker.auth_store.is_key_active(&worker.key_hash))
+        })
+        .await;
+        let decision = match result {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => {
+                tracing::warn!(
+                    key_hash = %hex32(&self.key_hash),
+                    "revoked key detected on live connection"
+                );
+                Err(LiveRevocationError::Revoked)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    key_hash = %hex32(&self.key_hash),
+                    error = %error,
+                    "api-key store unavailable during live revocation re-check"
+                );
+                Err(LiveRevocationError::BackendUnavailable)
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "live revocation re-check job failed");
+                Err(LiveRevocationError::BackendUnavailable)
+            }
+        };
+        *self.status.lock() = match decision {
+            Ok(()) => RevocationStatus::Active(Instant::now()),
+            Err(error) => RevocationStatus::Denied(error),
+        };
+        publish.send_replace(Some(decision));
     }
 }
 
@@ -2181,10 +2263,21 @@ mod tests {
         assert_eq!(auth_ok.space_name, None);
     }
 
+    async fn dispatch_with_revocation(
+        frame: Frame,
+        state: &mut ConnState,
+        topology: &Topology,
+    ) -> Action {
+        match check_request_revocation(&frame, state, topology).await {
+            Some(refusal) => refusal,
+            None => dispatch_frame(frame, state, topology),
+        }
+    }
+
     /// A key revoked mid-connection loses access on the next op once the
     /// live-re-check staleness window has elapsed, and the connection closes.
-    #[test]
-    fn revoked_key_denied_after_window_on_live_connection() {
+    #[tokio::test]
+    async fn revoked_key_denied_after_window_on_live_connection() {
         let topo = test_topology();
         let minted = topo
             .auth_store
@@ -2201,7 +2294,7 @@ mod tests {
         let mut state = establish(&topo, minted.secret_bytes.to_vec());
 
         // Within the freshly-anchored window: the op is admitted.
-        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+        match dispatch_with_revocation(encode_op_frame(), &mut state, &topo).await {
             Action::OpDispatch(_) => {}
             _ => panic!("expected OpDispatch within the re-check window"),
         }
@@ -2215,7 +2308,7 @@ mod tests {
         );
 
         // The next op re-looks-up the key, finds it revoked, denies, and closes.
-        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+        match dispatch_with_revocation(encode_op_frame(), &mut state, &topo).await {
             Action::CloseWith(f) => {
                 assert_eq!(f.header.opcode_u16(), Opcode::Error.as_u16());
             }
@@ -2223,10 +2316,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_caller_arriving_during_a_due_recheck_waits_for_its_verdict() {
+        let topo = test_topology();
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                [0u8; 16],
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let state = establish(&topo, minted.secret_bytes.to_vec());
+
+        assert!(topo.auth_store.revoke(&minted.key_hash).unwrap());
+        let gate = state.live_revocation().clone();
+        gate.set_last_check(
+            Instant::now()
+                .checked_sub(REVOCATION_RECHECK_WINDOW * 2)
+                .unwrap(),
+        );
+
+        let first = gate.enforce_live_revocation();
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("a due recheck answered before its read ran"),
+            () = std::future::ready(()) => {}
+        }
+
+        assert!(matches!(
+            gate.enforce_live_revocation().await,
+            Err(LiveRevocationError::Revoked)
+        ));
+        assert!(matches!(first.await, Err(LiveRevocationError::Revoked)));
+    }
+
     /// A non-revoked key keeps working across the staleness window: the
     /// re-check refreshes the timestamp and admits the op.
-    #[test]
-    fn active_key_survives_window_on_live_connection() {
+    #[tokio::test]
+    async fn active_key_survives_window_on_live_connection() {
         let topo = test_topology();
         let minted = topo
             .auth_store
@@ -2249,7 +2382,7 @@ mod tests {
                 .unwrap(),
         );
 
-        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+        match dispatch_with_revocation(encode_op_frame(), &mut state, &topo).await {
             Action::OpDispatch(_) => {}
             _ => panic!("expected OpDispatch for an active key across the window"),
         }
@@ -2326,8 +2459,8 @@ mod tests {
     /// The live re-check names the same unavailability: an established
     /// connection whose store stops answering can no longer prove its key
     /// is active, so it is denied and closed.
-    #[test]
-    fn live_recheck_reports_backend_unavailable_when_key_store_is_unreadable() {
+    #[tokio::test]
+    async fn live_recheck_reports_backend_unavailable_when_key_store_is_unreadable() {
         let topo = test_topology();
         let minted = topo
             .auth_store
@@ -2350,7 +2483,7 @@ mod tests {
                 .unwrap(),
         );
 
-        match dispatch_frame(encode_op_frame(), &mut state, &topo) {
+        match dispatch_with_revocation(encode_op_frame(), &mut state, &topo).await {
             Action::CloseWith(f) => assert_eq!(
                 error_code_of(&f),
                 ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
