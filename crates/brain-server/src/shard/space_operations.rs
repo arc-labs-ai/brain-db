@@ -684,20 +684,24 @@ impl SpaceOperations {
     /// supplied. The space must match TXN_BEGIN, and a live transaction
     /// requires the full begin authority. With no selector, use the pinned
     /// delegation or the caller's own space scope.
+    /// Returns the effective caller and its space key after one resolution.
+    /// If the connection does not hold the transaction, a missing or
+    /// unauthorized space key resolves to `TxnNotFound`.
     async fn transaction_caller(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
-    ) -> Result<RequestCaller, OpError> {
+    ) -> Result<(RequestCaller, SlotKey), OpError> {
         if caller.delegated {
-            return Ok(caller);
+            let key = self.slot_key(&caller).await?;
+            return Ok((caller, key));
         }
         let authority = match store.scoped_authority_for_connection(txn_id, caller.connection_id) {
             Ok(authority) => authority,
             Err(OpError::TxnNotFound) => {
                 return match self.slot_key(&caller).await {
-                    Ok(_) => Ok(caller),
+                    Ok(key) => Ok((caller, key)),
                     Err(OpError::Unauthorized(_) | OpError::NotFound { .. }) => {
                         Err(OpError::TxnNotFound)
                     }
@@ -707,17 +711,21 @@ impl SpaceOperations {
             Err(error) => return Err(error),
         };
         if authority.tier() != TrustTier::Observed {
-            return Ok(caller);
+            let key = self.slot_key(&caller).await?;
+            return Ok((caller, key));
         }
         let span = tracing::Span::current();
+        let operations = Arc::clone(self);
         let namespace = brain_blocking::spawn(move || {
-            let _entered = span.enter();
-            self.namespace_name(authority.namespace())
-                .map(|name| (name, authority))
+            span.in_scope(|| {
+                operations
+                    .namespace_name(authority.namespace())
+                    .map(|name| (name, authority))
+            })
         })
         .await;
         let (namespace, authority) = namespace?;
-        Ok(RequestCaller::from_scope(
+        let caller = RequestCaller::from_scope(
             authority.space(),
             caller.org_id,
             caller.user_id,
@@ -726,26 +734,9 @@ impl SpaceOperations {
         )
         .with_session_id(caller.connection_id)
         .with_space_string(authority.space_string().to_owned())
-        .delegated(authority.subject()))
-    }
-
-    /// Revalidate a transaction request against its authenticated caller and
-    /// the still-active physical generation pinned when it began.
-    #[cfg(test)]
-    async fn authorize_transaction_request(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        txn_id: [u8; 16],
-        store: Arc<brain_ops::TxnStore>,
-    ) -> Result<TxnAuthority, OpError> {
-        self.authorize_transaction_request_with_reader(
-            caller,
-            txn_id,
-            store,
-            TransactionReaderPurpose::Authority,
-        )
-        .await
-        .map(|(authority, _reader)| authority)
+        .delegated(authority.subject());
+        let key = self.slot_key(&caller).await?;
+        Ok((caller, key))
     }
 
     /// Revalidate a native transaction and admit one reader of the same
@@ -776,7 +767,8 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<(SlotKey, TxnAuthority), OpError> {
-        let (key, request) = self.transaction_scope(caller).await?;
+        let key = self.slot_key(&caller).await?;
+        let request = Self::transaction_scope(caller, key)?;
         let span = tracing::Span::current();
         let authority = brain_blocking::spawn(move || {
             span.in_scope(|| store.scoped_authority_for_request(txn_id, &request))
@@ -785,20 +777,15 @@ impl SpaceOperations {
         Ok((key, authority))
     }
 
-    async fn transaction_scope(
-        self: &Arc<Self>,
-        caller: RequestCaller,
-    ) -> Result<(SlotKey, TxnRequestScope), OpError> {
-        let key = self.slot_key(&caller).await?;
-        let request = TxnRequestScope::new(
+    fn transaction_scope(caller: RequestCaller, key: SlotKey) -> Result<TxnRequestScope, OpError> {
+        TxnRequestScope::new(
             key.namespace(),
             caller.space_id,
             caller.space_string.clone(),
             caller.mention_subject(),
             caller.trust_tier(),
             caller.connection_id,
-        )?;
-        Ok((key, request))
+        )
     }
 
     async fn event_cursor_binding(
@@ -836,11 +823,10 @@ impl SpaceOperations {
         transaction_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<TxnAbortResponse, OpError> {
-        let caller = self
-            .clone()
+        let (caller, key) = self
             .transaction_caller(caller, transaction_id, Arc::clone(&store))
             .await?;
-        let (_, request) = self.transaction_scope(caller).await?;
+        let request = Self::transaction_scope(caller, key)?;
         let span = tracing::Span::current();
         brain_blocking::spawn(move || {
             span.in_scope(|| store.abort_for_request(transaction_id, &request))

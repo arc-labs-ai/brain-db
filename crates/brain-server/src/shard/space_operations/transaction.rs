@@ -101,12 +101,9 @@ impl SpaceOperations {
         transaction_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<TxnCommitResponse, OpError> {
-        let caller = self
-            .clone()
+        let (caller, key) = self
             .transaction_caller(caller, transaction_id, Arc::clone(&store))
             .await?;
-        require_scope(&caller)?;
-        let key = self.slot_key(&caller).await?;
         let write = TransactionWrite {
             caller,
             transaction_id,

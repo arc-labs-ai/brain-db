@@ -1419,7 +1419,17 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
             brain_metadata::api_keys::bits::ENCODE,
         )
         .with_session_id(connection_id);
-        let other_connection = connection.clone().with_session_id([0xa4; 16]);
+        let unscoped = RequestCaller::from_scope(
+            SpaceId::NIL,
+            [7; 16],
+            [8; 16],
+            FOREIGN_NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_session_id([0xa4; 16]);
+        let other_connection = fixture
+            .caller(fixture.first, None)
+            .with_session_id([0xa4; 16]);
         for txn_id in [[0xa3; 16], [0xa5; 16]] {
             owner
                 .clone()
@@ -1437,23 +1447,42 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
         }
 
         let aborted = [0xa3; 16];
-        assert!(owner
-            .clone()
-            .abort_transaction(other_connection.clone(), aborted, Arc::clone(&store))
-            .await
-            .is_err());
+        assert!(matches!(
+            owner
+                .clone()
+                .abort_transaction(unscoped.clone(), aborted, Arc::clone(&store))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            owner
+                .clone()
+                .abort_transaction(other_connection.clone(), aborted, Arc::clone(&store))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
+
+        let committed = [0xa5; 16];
+        assert!(matches!(
+            owner
+                .clone()
+                .commit_transaction(unscoped, committed, Arc::clone(&store))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert!(matches!(
+            owner
+                .clone()
+                .commit_transaction(other_connection, committed, Arc::clone(&store))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
         owner
             .clone()
             .abort_transaction(connection.clone(), aborted, Arc::clone(&store))
             .await
             .expect("the beginning connection aborts under the delegated scope");
 
-        let committed = [0xa5; 16];
-        assert!(owner
-            .clone()
-            .commit_transaction(other_connection, committed, Arc::clone(&store))
-            .await
-            .is_err());
         let committing = glommio::spawn_local(owner.clone().commit_transaction(
             connection,
             committed,
@@ -1465,6 +1494,85 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
             .expect("the beginning connection commits under the delegated scope");
         assert_eq!(response.txn_id, committed);
         assert_eq!(response.operations_applied, 0);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn txn_abort_discards_buffer_after_space_delete() {
+    use brain_ops::{handlers::txn::BufferedForget, TxnStore};
+    use brain_protocol::{ForgetMode, SpaceDeleteRequest, TxnAbortResponse, TxnBeginRequest};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let store = Arc::new(TxnStore::new());
+        let connection_id = [0xa6; 16];
+        let txn_id = [0xa7; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let authority = store
+            .scoped_authority_for_connection(txn_id, connection_id)
+            .unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                buffer.push_forget(BufferedForget {
+                    memory_id: fixture.memory(1),
+                    mode: ForgetMode::Soft,
+                    request_id: [0xa8; 16],
+                    request_hash: [0xa9; 32],
+                    created_at_unix_nanos: 1,
+                    space_id: fixture.first.space(),
+                })
+            })
+            .unwrap();
+
+        let deleter = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_operation_key([0xaa; 16]);
+        let deleting = glommio::spawn_local(
+            owner
+                .clone()
+                .delete_space(deleter, SpaceDeleteRequest { act_as: None }),
+        );
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(1));
+        assert!(deleting.await.unwrap().existed);
+
+        let response = owner
+            .clone()
+            .abort_transaction(caller, txn_id, Arc::clone(&store))
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            TxnAbortResponse {
+                txn_id,
+                operations_discarded: 1,
+            }
+        );
+        assert!(matches!(
+            store.with_scoped_buffer(txn_id, &authority, |_| Ok(())),
+            Err(OpError::TxnExpired)
+        ));
         owner.close().await;
     });
 }
@@ -1533,14 +1641,19 @@ fn txn_owner_request_validation() {
         )
         .unwrap();
 
+        let (resolved, key) = owner
+            .transaction_caller(caller.clone(), txn_id, Arc::clone(&store))
+            .await
+            .unwrap();
         assert_eq!(
-            owner
-                .clone()
-                .authorize_transaction_request(caller.clone(), txn_id, Arc::clone(&store))
-                .await
-                .unwrap(),
-            expected
+            key,
+            SlotKey::new(fixture.namespace, fixture.first.space()).unwrap()
         );
+        assert_eq!(resolved.space_id, expected.space());
+        assert_eq!(resolved.space_string, expected.space_string());
+        assert_eq!(resolved.mention_subject(), expected.subject());
+        assert_eq!(resolved.trust_tier(), expected.tier());
+        assert_eq!(resolved.connection_id, connection_id);
         let sample = owner.registry_sample();
         assert_eq!(sample.reads(), 0);
         assert_eq!(sample.read_reopens(), 0);
