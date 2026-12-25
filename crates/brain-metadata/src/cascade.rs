@@ -3049,9 +3049,20 @@ mod tests {
             &[contest.forgotten],
             NOW + 5,
         );
-        assert!(statement_row(&contest.db, contest.other)
-            .superseded_by_bytes
-            .is_none());
+        let winner = statement_row(&contest.db, contest.forgotten);
+        let loser = statement_row(&contest.db, contest.other);
+        assert_eq!(
+            loser.superseded_by_bytes,
+            Some(contest.forgotten.to_bytes())
+        );
+        assert_eq!(
+            loser.valid_to_unix_nanos,
+            Some(
+                winner
+                    .valid_from_unix_nanos
+                    .unwrap_or(winner.extracted_at_unix_nanos)
+            )
+        );
     }
 
     #[test]
