@@ -4346,6 +4346,24 @@ mod tests {
         (db, pin, keys)
     }
 
+    /// `offset` nanoseconds after one instant taken from the wall clock when
+    /// the test process first asks. A tombstone stamped here stays inside any
+    /// forget grace while the test runs, so a booted shard's reclaim worker
+    /// leaves its row for the test to read.
+    fn recent_instant(offset: u64) -> u64 {
+        static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let base = *BASE.get_or_init(|| {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after the epoch")
+                    .as_nanos(),
+            )
+            .expect("instant fits u64 nanoseconds")
+        });
+        base + offset
+    }
+
     fn forget_only_transaction(
         fixture: &Fixture,
         identity: SpaceIdentity,
@@ -4360,13 +4378,13 @@ mod tests {
                 reason: ForgetReason::ClientRequest,
             },
             [14; 32],
-            30,
+            recent_instant(0),
         )
         .unwrap();
         SpaceTransactionPayload::new_group(
             identity,
             TxnId(uuid::Uuid::from_bytes([15; 16])),
-            31,
+            recent_instant(1),
             vec![member],
         )
         .unwrap()
@@ -4386,13 +4404,13 @@ mod tests {
                 reason: ForgetReason::ClientRequest,
             },
             [17; 32],
-            32,
+            recent_instant(2),
         )
         .unwrap();
         SpaceTransactionPayload::new_group(
             identity,
             TxnId(uuid::Uuid::from_bytes([18; 16])),
-            33,
+            recent_instant(3),
             vec![member],
         )
         .unwrap()
@@ -5313,7 +5331,7 @@ mod tests {
             &hard_transaction,
         )
         .unwrap();
-        let prior_hard_timestamp = 30;
+        let prior_hard_timestamp = recent_instant(0);
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -5333,7 +5351,7 @@ mod tests {
                 .value();
             assert!(row.is_hard_forgotten());
             assert_eq!(row.forgot_at_unix_nanos, Some(prior_hard_timestamp));
-            assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
+            assert_eq!(row.tombstoned_at_unix_nanos, Some(recent_instant(2)));
         }
         drop(db);
         drop(pin);
@@ -5354,7 +5372,7 @@ mod tests {
             .value();
         assert!(row.is_hard_forgotten());
         assert_eq!(row.forgot_at_unix_nanos, Some(prior_hard_timestamp));
-        assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
+        assert_eq!(row.tombstoned_at_unix_nanos, Some(recent_instant(2)));
         drop(db);
         drop(pin);
     }
@@ -5373,13 +5391,13 @@ mod tests {
                 reason: ForgetReason::ClientRequest,
             },
             [19; 32],
-            34,
+            recent_instant(4),
         )
         .unwrap();
         SpaceTransactionPayload::new_group(
             identity,
             TxnId(uuid::Uuid::from_bytes([21; 16])),
-            35,
+            recent_instant(5),
             vec![member],
         )
         .unwrap()
