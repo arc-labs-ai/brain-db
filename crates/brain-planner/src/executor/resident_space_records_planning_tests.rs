@@ -21,6 +21,10 @@ const BUDGET_BYTES: usize = 4096;
 struct Words;
 
 impl LexicalAnalyzer for Words {
+    fn fingerprint(&self) -> brain_metadata::AnalyzerFingerprint {
+        brain_metadata::AnalyzerFingerprint::new([0x15; 32])
+    }
+
     fn terms(&self, text: &str, out: &mut Vec<String>) {
         out.extend(text.split_whitespace().map(str::to_owned));
     }

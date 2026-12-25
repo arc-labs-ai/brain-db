@@ -84,7 +84,7 @@ pub use space_provisioning::{
 
 #[cfg(target_os = "linux")]
 pub use space_records::{
-    LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError,
+    AnalyzerFingerprint, LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError,
 };
 #[cfg(target_os = "linux")]
 pub use space_registration::{

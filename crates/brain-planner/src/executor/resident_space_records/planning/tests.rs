@@ -32,6 +32,10 @@ fn a_failed_count_refresh_marks_counts_stale_and_keeps_the_previous_values() {
 struct UnusedAnalyzer;
 
 impl LexicalAnalyzer for UnusedAnalyzer {
+    fn fingerprint(&self) -> brain_metadata::AnalyzerFingerprint {
+        brain_metadata::AnalyzerFingerprint::new([0x16; 32])
+    }
+
     fn terms(&self, _: &str, _: &mut Vec<String>) {
         panic!("the rows fallback does not analyze the cue");
     }

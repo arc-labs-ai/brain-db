@@ -13,7 +13,8 @@ use brain_metadata::tables::lexical_postings::{
     has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
 use brain_metadata::{
-    lexical_key, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey, PostingsReader, TermDigest,
+    lexical_key, AnalyzerFingerprint, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey,
+    PostingsReader, TermDigest,
 };
 
 use super::exact_recall::{ranked, RecallTxnOverlay};
@@ -32,6 +33,12 @@ pub const LOOKUP_STEPS: u64 = 262_144;
 pub struct ProcessLexicalAnalyzer;
 
 impl LexicalAnalyzer for ProcessLexicalAnalyzer {
+    fn fingerprint(&self) -> AnalyzerFingerprint {
+        AnalyzerFingerprint::new(
+            brain_index::tantivy_shard::tokenizer::active_analyzer_fingerprint(),
+        )
+    }
+
     fn terms(&self, text: &str, out: &mut Vec<String>) {
         out.extend(lexical_terms(text));
     }
@@ -876,6 +883,14 @@ mod resident_space_postings_tests {
 
     fn memory(slot: u64) -> MemoryId {
         MemoryId::pack(NAMESPACE.raw(), slot, 1)
+    }
+
+    #[test]
+    fn process_analyzer_fingerprint_is_the_active_analyzer_fingerprint() {
+        assert_eq!(
+            *ProcessLexicalAnalyzer.fingerprint().as_bytes(),
+            brain_index::tantivy_shard::tokenizer::active_analyzer_fingerprint()
+        );
     }
 
     #[test]

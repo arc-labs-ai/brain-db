@@ -36,6 +36,10 @@ struct Counting {
 }
 
 impl LexicalAnalyzer for Counting {
+    fn fingerprint(&self) -> brain_metadata::AnalyzerFingerprint {
+        brain_metadata::AnalyzerFingerprint::new([0x17; 32])
+    }
+
     fn terms(&self, text: &str, out: &mut Vec<String>) {
         let before = out.len();
         ProcessLexicalAnalyzer.terms(text, out);

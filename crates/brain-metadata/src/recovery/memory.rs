@@ -6042,6 +6042,10 @@ mod tests {
 
             struct Words;
             impl LexicalAnalyzer for Words {
+                fn fingerprint(&self) -> crate::AnalyzerFingerprint {
+                    crate::AnalyzerFingerprint::new([0x12; 32])
+                }
+
                 fn terms(&self, text: &str, out: &mut Vec<String>) {
                     out.extend(text.split_whitespace().map(str::to_owned));
                 }
@@ -6189,6 +6193,10 @@ mod tests {
 
             struct Words;
             impl LexicalAnalyzer for Words {
+                fn fingerprint(&self) -> crate::AnalyzerFingerprint {
+                    crate::AnalyzerFingerprint::new([0x13; 32])
+                }
+
                 fn terms(&self, text: &str, out: &mut Vec<String>) {
                     out.extend(text.split_whitespace().map(str::to_owned));
                 }

@@ -150,7 +150,9 @@ pub use db::{
     SpacePublicationError,
 };
 #[cfg(target_os = "linux")]
-pub use db::{LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError};
+pub use db::{
+    AnalyzerFingerprint, LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError,
+};
 pub use db::{MetadataDb, MetadataDbError};
 pub use entity::erasure::{
     subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,

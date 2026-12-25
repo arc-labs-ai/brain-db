@@ -23,6 +23,10 @@ const ONE_KEY: NonZeroUsize = NonZeroUsize::MIN;
 struct Words;
 
 impl LexicalAnalyzer for Words {
+    fn fingerprint(&self) -> crate::AnalyzerFingerprint {
+        crate::AnalyzerFingerprint::new([0x14; 32])
+    }
+
     fn terms(&self, text: &str, out: &mut Vec<String>) {
         out.extend(text.split_whitespace().map(str::to_owned));
     }

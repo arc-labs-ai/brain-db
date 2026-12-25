@@ -171,9 +171,25 @@ pub enum SpaceRecordsError {
     HistoryCommit(#[source] redb::CommitError),
 }
 
+/// The identity of the analyzer used to build lexical postings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AnalyzerFingerprint([u8; 32]);
+
+impl AnalyzerFingerprint {
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// The text analyzer lexical postings are built with: the port brain-metadata
 /// defines and the tokenizer's owner implements.
 pub trait LexicalAnalyzer: Send + Sync {
+    fn fingerprint(&self) -> AnalyzerFingerprint;
+
     /// Append the analyzed terms of `text` to `out`. Repeats are allowed.
     fn terms(&self, text: &str, out: &mut Vec<String>);
 }
@@ -3044,6 +3060,10 @@ mod space_encode_commit {
     struct WordAnalyzer;
 
     impl LexicalAnalyzer for WordAnalyzer {
+        fn fingerprint(&self) -> AnalyzerFingerprint {
+            AnalyzerFingerprint::new([0x11; 32])
+        }
+
         fn terms(&self, text: &str, out: &mut Vec<String>) {
             out.extend(text.split_whitespace().map(str::to_lowercase));
         }
