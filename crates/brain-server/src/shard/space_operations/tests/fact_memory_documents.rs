@@ -287,8 +287,8 @@ impl DocumentOwner {
         read.records()
             .with_scoped_snapshot(unavailable, |txn, scope| {
                 let keys = read.keys();
-                let texts =
-                    brain_metadata::TextReader::open(txn, Some(keys), scope).map_err(unavailable)?;
+                let texts = brain_metadata::TextReader::open(txn, Some(keys), scope)
+                    .map_err(unavailable)?;
                 let memories = txn
                     .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
                     .map_err(unavailable)?;
@@ -452,8 +452,10 @@ enum Step {
 fn step() -> impl Strategy<Value = Step> {
     let evidence = 1_u8..(1 << MEMORIES);
     prop_oneof![
-        (0..PREDICATES.len(), evidence.clone())
-            .prop_map(|(predicate, evidence)| Step::Assert { predicate, evidence }),
+        (0..PREDICATES.len(), evidence.clone()).prop_map(|(predicate, evidence)| Step::Assert {
+            predicate,
+            evidence
+        }),
         (any::<Index>(), evidence)
             .prop_map(|(target, evidence)| Step::Supersede { target, evidence }),
         any::<Index>().prop_map(|target| Step::Retract { target }),

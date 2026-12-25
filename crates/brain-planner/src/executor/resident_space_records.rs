@@ -47,8 +47,8 @@ use brain_core::{
     RequestId, SessionId, SlotIndex, SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::space_edit::{
-    check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
-    SpaceEditCommit, SpaceEditError,
+    check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCommit,
+    SpaceEditCorruption, SpaceEditError,
 };
 use brain_metadata::space_schema::{
     apply_schema_activation, prepare_schema_activation, SchemaSnapshotLimits,
