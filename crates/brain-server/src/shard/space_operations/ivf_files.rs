@@ -153,7 +153,10 @@ struct ProbePlan {
 }
 
 enum PlanStep {
-    Answered(Result<RecallResponseFrame, OpError>, Option<VectorAccess>),
+    Answered(
+        Box<Result<RecallResponseFrame, OpError>>,
+        Option<VectorAccess>,
+    ),
     Probe(Box<ProbePlan>),
 }
 
@@ -190,7 +193,7 @@ pub async fn run_recall(
     let plan = match step {
         Ok(PlanStep::Answered(result, access)) => {
             return RecallEnd {
-                result,
+                result: *result,
                 stages,
                 access,
             }
@@ -246,12 +249,12 @@ fn plan_step(
     let (Some(access), Some(offer)) = (access, offer) else {
         let result =
             execute_recall_on(planned, &run.reader, &snapshot, None, &run.deadline, stages);
-        return Ok(PlanStep::Answered(result, access));
+        return Ok(PlanStep::Answered(Box::new(result), access));
     };
     let VectorPath::Ivf { lists } = access.path() else {
         let result =
             execute_recall_on(planned, &run.reader, &snapshot, None, &run.deadline, stages);
-        return Ok(PlanStep::Answered(result, Some(access)));
+        return Ok(PlanStep::Answered(Box::new(result), Some(access)));
     };
     let (Some((_, vector)), Some(share_from)) =
         (planned.query_vector(), planned.vector_share_start())
@@ -338,8 +341,10 @@ impl RoundPages {
     /// One page per row: the row's consecutive head and record extents.
     fn row_pages(&self) -> Vec<&[u8]> {
         self.spans
-            .chunks_exact(2)
-            .map(|pair| &self.buffer[pair[0].start..pair[1].end])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[head, record]| &self.buffer[head.start..record.end])
             .collect()
     }
 }
@@ -407,7 +412,7 @@ async fn probe(
     let hop = stepped.elapsed().saturating_sub(ran);
     let mut pages = returned;
     let lists = match step {
-        LaneStep::Done(done) => done,
+        LaneStep::Done(done) => *done,
         LaneStep::Rows(lists) => {
             rerank(
                 run,
@@ -446,7 +451,7 @@ async fn probe(
 
 /// The chunk round's blocking step's outcome.
 enum LaneStep {
-    Done(Done),
+    Done(Box<Done>),
     Rows(Box<ListsRead>),
     Failed(OpError),
 }
@@ -478,7 +483,7 @@ fn read_lists(
         Ok::<_, StepError>(probe.read_lists(&pages, tier, &keys, &rows, &run.budget, timing))
     });
     match stepped {
-        Ok(Ok(ListStep::Done(done))) => LaneStep::Done(done),
+        Ok(Ok(ListStep::Done(done))) => LaneStep::Done(Box::new(done)),
         Ok(Ok(ListStep::ListsRead(lists))) => LaneStep::Rows(Box::new(lists)),
         Ok(Err(error)) => LaneStep::Failed(probe_failed(&run.vectors, error)),
         Err(error) => LaneStep::Failed(error.into()),
@@ -615,12 +620,16 @@ fn probe_failed(vectors: &ResidentSpaceVectors, error: ProbeError) -> OpError {
 /// The distinct segments of `reads`, in first-use order.
 fn segments(reads: &[(u64, Extent)]) -> impl Iterator<Item = u64> + '_ {
     let mut seen = Vec::new();
-    reads.iter().filter_map(move |&(segment, _)| {
-        (!seen.contains(&segment)).then(|| {
-            seen.push(segment);
-            segment
+    reads
+        .iter()
+        .map(|&(segment, _)| segment)
+        .filter(move |segment| {
+            let first = !seen.contains(segment);
+            if first {
+                seen.push(*segment);
+            }
+            first
         })
-    })
 }
 
 /// Read every extent of `reads` in one I/O round: one batch per segment file, all awaited
