@@ -293,3 +293,6 @@ impl<F> SpaceWriters<F> {
         self.clock
     }
 }
+
+#[cfg(test)]
+mod tests;

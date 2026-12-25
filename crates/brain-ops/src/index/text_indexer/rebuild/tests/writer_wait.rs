@@ -3,6 +3,8 @@
 //! sleeps before it sees the request. Past that every writer is busy and the
 //! rebuild is refused instead of waiting on a fixed timer.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -11,11 +13,26 @@ fn writers(release_bound: Duration) -> brain_index::WriterPermits {
     brain_index::WriterPermits::new(1, release_bound)
 }
 
+fn index_contents(path: &Path) -> BTreeMap<OsString, Vec<u8>> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
 #[test]
 fn a_rebuild_whose_writers_stay_busy_is_refused_after_one_commit_interval() {
     let dir = TempDir::new().unwrap();
     let metadata = fresh_metadata(dir.path());
     let dirs = lexical_dirs(&dir);
+    rebuild_memory_text(&dirs, home(), &metadata).expect("seed the live index");
+    let live = brain_index::LexicalDirs::dir(&*dirs, home(), LexicalScope::MemoryText).unwrap();
+    let before = index_contents(&live);
+    let staged = path_with_suffix(&live, brain_index::tantivy_shard::REBUILD_SUFFIX);
+    let backup = path_with_suffix(&live, brain_index::TANTIVY_BACKUP_SUFFIX);
     let interval = Duration::from_millis(40);
     let writers = writers(interval);
     let busy = writers.try_acquire().expect("the only writer");
@@ -36,6 +53,15 @@ fn a_rebuild_whose_writers_stay_busy_is_refused_after_one_commit_interval() {
     assert!(
         writers.release_requested(),
         "the holders were asked to release"
+    );
+    assert_eq!(
+        (
+            staged.try_exists().unwrap(),
+            backup.try_exists().unwrap(),
+            index_contents(&live),
+        ),
+        (false, false, before),
+        "a refused rebuild leaves the live index untouched and creates no swap directories"
     );
     drop(busy);
 }

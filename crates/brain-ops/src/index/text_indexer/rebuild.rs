@@ -194,6 +194,11 @@ fn require_records_owner(
 }
 
 /// Rebuild the memory text of one admitted generation.
+///
+/// The rebuild asks idle holders to return a writer and waits up to the
+/// writer pool's release bound (one commit interval). If no writer becomes
+/// available, it returns [`RebuildError::WriterUnavailable`] and leaves the
+/// index untouched.
 pub fn rebuild_memory_text(
     dirs: &dyn LexicalDirs,
     writers: &WriterPermits,
@@ -269,6 +274,11 @@ fn iterate_memories(
 }
 
 /// Rebuild canonical fact and derived document text of one admitted generation.
+///
+/// The rebuild asks idle holders to return a writer and waits up to the
+/// writer pool's release bound (one commit interval). If no writer becomes
+/// available, it returns [`RebuildError::WriterUnavailable`] and leaves the
+/// index untouched.
 pub fn rebuild_statements(
     dirs: &dyn LexicalDirs,
     writers: &WriterPermits,
