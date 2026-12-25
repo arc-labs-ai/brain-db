@@ -1345,6 +1345,11 @@ async fn crash_after_wal_sync(data: &std::path::Path, id: u128, child_test: &str
         .expect("synced WAL position");
     child.0.kill().expect("kill server before apply");
     assert!(!child.0.wait().expect("reap crashed server").success());
+    assert_eq!(
+        support_derived::held_record_kind(data, &marker),
+        brain_storage::wal::WalRecordKind::SpaceTransaction,
+        "the record synced and never applied is the child's request"
+    );
 
     synced_lsn
 }
@@ -1360,11 +1365,10 @@ async fn memories_lifecycle_wal_crash_recovers_state_receipt_and_history_once() 
         .await
         .memory_id;
     let scratch = tempfile::tempdir().unwrap();
-    support_derived::wait_hint_cleared(
+    support_derived::wait_encode_follow_ups_settled(
         data.path(),
         HOME.namespace,
-        HOME.id(),
-        brain_metadata::SpaceWork::Links,
+        &[HOME.id()],
         scratch.path(),
     )
     .await;
@@ -1455,6 +1459,14 @@ async fn memories_lifecycle_wal_crash_recovers_restored_recall_once() {
     );
     assert!(recall_ids(&mut client, "station clock").await.is_empty());
     drop(client);
+    let scratch = tempfile::tempdir().unwrap();
+    support_derived::wait_encode_follow_ups_settled(
+        data.path(),
+        HOME.namespace,
+        &[HOME.id()],
+        scratch.path(),
+    )
+    .await;
     server.stop().await;
 
     crash_after_wal_sync(data.path(), id, "memories_lifecycle_restore_crash_child").await;

@@ -1034,7 +1034,11 @@ mod wal_replay {
             tokio::time::sleep(POLL_INTERVAL).await;
         };
         assert!(status.success(), "the child exited with {status}");
-        assert!(marker.is_file(), "the child stopped after a synced write");
+        assert_eq!(
+            support_derived::held_record_kind(data, &marker),
+            brain_storage::wal::WalRecordKind::SpaceEncode,
+            "the record synced and never applied is the child's ENCODE"
+        );
     }
 
     /// Five applied memories, then a sixth whose record synced and whose
@@ -1042,7 +1046,10 @@ mod wal_replay {
     async fn synced_not_applied(stack: &Stack) -> Vec<u128> {
         let (server, mut client) = stack.create().await;
         let applied = encode_first(&mut client, CRASHED).await;
-        client.wait_embedded(SPACE, SUBJECT).await;
+        // Every follow-up of the applied writes (embedding, links,
+        // extraction) lands first, so the child's first synced space record
+        // is its own ENCODE.
+        client.wait_settled(SPACE, SUBJECT).await;
         stop(server, client).await;
         crash_after_sync(stack.data()).await;
         assert_eq!(

@@ -678,14 +678,13 @@ async fn plain_forget_synced_before_apply_replays_after_crash() {
     let forgotten = encode(&mut client, 1, "crash HERON-6 forget").await;
     let kept = encode(&mut client, 3, "crash HERON-6 keep").await;
     drop(client);
-    // No link work is left, so the child's first synced space write is its
-    // FORGET.
+    // No follow-up work of the two ENCODEs is left, so the child's first
+    // synced space write is its FORGET.
     let scratch = TempDir::new().expect("scratch for store copies");
-    support_derived::wait_hint_cleared(
+    support_derived::wait_encode_follow_ups_settled(
         data_dir.path(),
         "test",
-        CRASH_CHILD_SPACE,
-        brain_metadata::SpaceWork::Links,
+        &[CRASH_CHILD_SPACE],
         scratch.path(),
     )
     .await;
@@ -716,6 +715,11 @@ async fn plain_forget_synced_before_apply_replays_after_crash() {
     child.0.kill().expect("kill crash child at the barrier");
     child.0.wait().expect("reap crash child");
     drop(child);
+    assert_eq!(
+        support_derived::held_record_kind(data_dir.path(), &marker),
+        brain_storage::wal::WalRecordKind::SpaceTransaction,
+        "the record synced and never applied is the child's FORGET"
+    );
 
     let server = start_with_real_keystore(data_dir.path()).await;
     let token = server.mint(

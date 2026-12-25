@@ -1004,6 +1004,53 @@ pub async fn wait_hint_cleared(
     }
 }
 
+/// The post-ack work an ENCODE leaves that logs space records of its own:
+/// its derivation, and its links or (when it embeds later) its embedding.
+pub const ENCODE_FOLLOW_UP_WORK: [brain_metadata::SpaceWork; 3] = [
+    brain_metadata::SpaceWork::Derivation,
+    brain_metadata::SpaceWork::Links,
+    brain_metadata::SpaceWork::MemoryVectors,
+];
+
+/// Wait until every space in `spaces` has no [`ENCODE_FOLLOW_UP_WORK`] left,
+/// so a server booted on `data_dir` next logs no record of that work before
+/// the request it is given.
+pub async fn wait_encode_follow_ups_settled(
+    data_dir: &Path,
+    namespace: &str,
+    spaces: &[[u8; 16]],
+    scratch: &Path,
+) {
+    for space in spaces {
+        for kind in ENCODE_FOLLOW_UP_WORK {
+            wait_hint_cleared(data_dir, namespace, *space, kind, scratch).await;
+        }
+    }
+}
+
+/// The kind of the WAL record a post-sync crash child synced and never
+/// applied: the record at the LSN its `marker` names, which is the last
+/// record of the shard's log.
+pub fn held_record_kind(data_dir: &Path, marker: &Path) -> WalRecordKind {
+    let held: u64 = std::fs::read_to_string(marker)
+        .expect("read post-sync marker")
+        .trim()
+        .parse()
+        .expect("synced WAL position");
+    let shard = data_dir.join("0");
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    let last = brain_storage::wal::WalReader::open(shard.join("wal"), shard_uuid)
+        .expect("open WAL")
+        .map(|record| record.expect("decode WAL record"))
+        .last()
+        .expect("the crash child synced a record");
+    assert_eq!(last.lsn.raw(), held, "no record follows the held one");
+    last.kind
+}
+
 /// The shard's WAL records of `kind`, by the batch id their payload names.
 pub fn wal_batches(data_dir: &Path, kind: WalRecordKind) -> BTreeMap<[u8; 16], usize> {
     let shard = data_dir.join("0");

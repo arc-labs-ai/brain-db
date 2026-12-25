@@ -48,26 +48,18 @@ use support_harness::start_with_real_keystore_paused_after_sync;
 
 const FLAG_EOS: u8 = 1 << 7;
 
-/// Stops `server` once the link worker has settled every memory written to
-/// `spaces`. A server booted afterwards over `data_dir` finds no link work:
-/// it opens no generation and syncs no record before the test's own requests.
+/// Stops `server` once every memory written to `spaces` has no ENCODE
+/// follow-up work left (derivation, links, embedding). A server booted
+/// afterwards over `data_dir` finds none of it: it syncs no record before
+/// the test's own requests.
 #[cfg(feature = "wal-crash-test-hooks")]
-async fn stop_with_links_settled(
+async fn stop_with_encode_follow_ups_settled(
     server: support_harness::Server,
     data_dir: &std::path::Path,
     spaces: &[[u8; 16]],
 ) {
     let scratch = tempfile::tempdir().expect("scratch for store copies");
-    for space in spaces {
-        support_derived::wait_hint_cleared(
-            data_dir,
-            "test",
-            *space,
-            brain_metadata::SpaceWork::Links,
-            scratch.path(),
-        )
-        .await;
-    }
+    support_derived::wait_encode_follow_ups_settled(data_dir, "test", spaces, scratch.path()).await;
     server.stop().await;
 }
 
@@ -1249,7 +1241,7 @@ async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
     let source = encode(&mut client, 3, "generation refusal source").await;
     let target = encode(&mut client, 5, "generation refusal target").await;
     drop(client);
-    stop_with_links_settled(server, root, &[space]).await;
+    stop_with_encode_follow_ups_settled(server, root, &[space]).await;
 
     let (records, _) = generation_records_paths(root, space, space);
     let namespace = test_namespace_paths(root);
@@ -2995,7 +2987,7 @@ async fn native_encode_restart_child() {
     let (sibling_id, sibling_lsn) =
         encode_with_request_id(&mut b, 1, SIBLING_TEXT, SIBLING_REQUEST_ID).await;
     assert!(sibling_id > 0 && sibling_lsn > 0);
-    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
+    stop_with_encode_follow_ups_settled(initial, &data_dir, &[space_a, space_b]).await;
 
     let marker = data_dir.join("post-sync.marker");
     let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
@@ -3427,7 +3419,7 @@ async fn native_txn_restart_child() {
         CRASH_TXN_SIBLING_REQUEST_ID,
     )
     .await;
-    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
+    stop_with_encode_follow_ups_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,
@@ -3850,7 +3842,7 @@ async fn native_txn_forget_only_restart_child() {
         CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
     )
     .await;
-    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
+    stop_with_encode_follow_ups_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,
