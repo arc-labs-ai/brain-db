@@ -1048,3 +1048,5 @@ fn classification_follows_active_space_declarations() {
     assert!(fx.outside(other_row));
     assert!(!fx.outside(sibling_row));
 }
+
+mod vocabulary_guards;
