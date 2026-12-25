@@ -449,7 +449,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [byte; 32],
             response_payload: vec![],
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: TS,
             subject: None,

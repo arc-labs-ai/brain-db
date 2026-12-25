@@ -1030,7 +1030,6 @@ mod tests {
             edges: vec![],
             request_hash: *expected.request_digest(),
             response_payload: vec![],
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: expected.ingested_at(),
             subject: None,

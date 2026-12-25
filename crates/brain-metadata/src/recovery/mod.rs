@@ -857,7 +857,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [byte; 32],
             response_payload: vec![],
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: TS,
             subject: None,
@@ -1219,7 +1218,6 @@ mod tests {
 
         body.created_at_unix_nanos = at;
         body.content_hash = Some(*blake3::hash(body.request_id.0.as_bytes()).as_bytes());
-        body.deduplicate = true;
         let record = SpaceEncodePayload::new(pin.identity(), body.request_id, body).unwrap();
         pin.commit_space_encode_with_keys(
             db,

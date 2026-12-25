@@ -1083,17 +1083,12 @@ fn verify_transaction_edges(
 
 enum EncodeFingerprint {
     Disabled,
-    MissingPreimage,
     Keyed([u8; 32]),
 }
 
 impl EncodeFingerprint {
     fn select(body: &EncodePayload) -> Self {
-        match (body.deduplicate, body.content_hash) {
-            (false, None) => Self::Disabled,
-            (true, None) => Self::MissingPreimage,
-            (_, Some(preimage)) => Self::Keyed(preimage),
-        }
+        body.content_hash.map_or(Self::Disabled, Self::Keyed)
     }
 }
 
@@ -1249,11 +1244,6 @@ impl FingerprintLedger {
                             }
                             memory_keys.remove(&body.memory_id);
                             continue;
-                        }
-                        EncodeFingerprint::MissingPreimage => {
-                            return Err(MetadataSinkError::Corruption(
-                                "deduplicated ENCODE is missing its WAL content hash".into(),
-                            ));
                         }
                         EncodeFingerprint::Keyed(preimage) => preimage,
                     };
@@ -2030,14 +2020,6 @@ impl PublishedSpaceRecords {
         let body = record
             .body_for(identity, namespace)
             .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-        if matches!(
-            EncodeFingerprint::select(body),
-            EncodeFingerprint::MissingPreimage
-        ) {
-            return Err(MetadataSinkError::Corruption(
-                "scoped ENCODE is missing its content digest".into(),
-            ));
-        }
         let receipt = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let status = insert_space_encode_receipt(txn, identity, namespace, &receipt)
@@ -2182,14 +2164,6 @@ impl PublishedSpaceRecords {
                         let body = record
                             .body_for(identity, namespace)
                             .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                        if matches!(
-                            EncodeFingerprint::select(body),
-                            EncodeFingerprint::MissingPreimage
-                        ) {
-                            return Err(MetadataSinkError::Corruption(
-                                "scoped ENCODE is missing its content digest".into(),
-                            ));
-                        }
                         let receipt = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                         let status =
@@ -2988,26 +2962,12 @@ impl MetadataDb {
         // partition has none — a replay into a fresh store is that
         // partition's first indexed write.
         //
-        // The BLAKE3 preimage rides the record, because the text in it is
-        // sealed and replay cannot compute one. A record that opted in
-        // and carries no preimage, and a partition whose MAC key is gone,
-        // both rebuild the memory row with no index entry: a digest
-        // nothing can recompute is a dedup that stopped deduplicating,
-        // and an absent entry says so where a wrong one would not.
+        // Replay rebuilds the row without a fingerprint entry when the
+        // ENCODE has no content hash or its partition MAC key was destroyed.
         let payload_keys = target.payload_keys(self);
         let row_subject = mem.subject();
         let fingerprint = match EncodeFingerprint::select(p) {
             EncodeFingerprint::Disabled => None,
-            EncodeFingerprint::MissingPreimage => {
-                tracing::warn!(
-                    target: "brain_metadata::recovery",
-                    lsn,
-                    memory_id = ?memory_id,
-                    "replayed ENCODE opted into dedup but carries no content hash; \
-                     the memory row is rebuilt with no dedup index entry",
-                );
-                None
-            }
             EncodeFingerprint::Keyed(preimage) => match ensure_dedup_mac(
                 wtxn,
                 payload_keys,
@@ -3892,7 +3852,8 @@ impl MetadataDb {
 
                 // Restore the dedup FINGERPRINTS row the forget evicted, so a
                 // re-encode of the same text once again folds onto this
-                // memory. Only present when the original encode opted in.
+                // memory. The row is present only when the original ENCODE
+                // carried a content hash.
                 if let Some(digest) = c.content_hash {
                     let fp_key = fingerprint_key(
                         brain_core::SpaceId::from(c.space_id_bytes),
@@ -4143,7 +4104,6 @@ mod tests {
         let encode = |id, request| {
             let sealed = seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
             let mut body = fingerprint_test_body(id, namespace, identity.space(), request, [0; 32]);
-            body.deduplicate = false;
             body.content_hash = None;
             body.sealed_text = sealed.sealed_text;
             body.text_len = sealed.text_len;
@@ -4309,7 +4269,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [request; 32],
             response_payload: Vec::new(),
-            deduplicate: true,
             content_hash: Some(content_hash),
             created_at_unix_nanos: 10 + u64::from(request),
             subject: None,
@@ -4969,7 +4928,6 @@ mod tests {
                     seal_encode_payloads(Some(&keys), scope, id, None, "accept time", &[]).unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -5034,7 +4992,6 @@ mod tests {
                         .unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -5175,7 +5132,6 @@ mod tests {
             let sealed =
                 seal_encode_payloads(Some(&keys), scope, id, None, "forgotten early", &[]).unwrap();
             let mut body = fingerprint_test_body(id, NAMESPACE, identity.space(), 14, [0; 32]);
-            body.deduplicate = false;
             body.content_hash = None;
             body.sealed_text = sealed.sealed_text;
             body.text_len = sealed.text_len;
@@ -5257,7 +5213,6 @@ mod tests {
                         .unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -5343,7 +5298,6 @@ mod tests {
             let sealed =
                 seal_encode_payloads(Some(&keys), scope, encoded, None, "history", &[]).unwrap();
             let mut body = fingerprint_test_body(encoded, NAMESPACE, identity.space(), 14, [0; 32]);
-            body.deduplicate = false;
             body.content_hash = None;
             body.sealed_text = sealed.sealed_text;
             body.text_len = sealed.text_len;
@@ -6136,7 +6090,6 @@ mod tests {
                         request,
                         *blake3::hash(text.as_bytes()).as_bytes(),
                     );
-                    body.deduplicate = false;
                     body.created_at_unix_nanos = AT;
                     body.sealed_text = sealed.sealed_text;
                     body.text_len = sealed.text_len;
@@ -6523,7 +6476,6 @@ mod tests {
                 let sealed = seal_encode_payloads(Some(&keys), scope, id, None, text, &[]).unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -6621,7 +6573,6 @@ mod tests {
                     seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -6740,7 +6691,6 @@ mod tests {
                     seal_encode_payloads(Some(&keys), scope, id, None, "text", &[]).unwrap();
                 let mut body =
                     fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
-                body.deduplicate = false;
                 body.content_hash = None;
                 body.sealed_text = sealed.sealed_text;
                 body.text_len = sealed.text_len;
@@ -6853,7 +6803,6 @@ mod tests {
             let sealed =
                 seal_encode_payloads(Some(&keys), scope, ids[0], None, "edge", &[]).unwrap();
             let mut body = fingerprint_test_body(ids[0], NAMESPACE, identity.space(), 14, [0; 32]);
-            body.deduplicate = false;
             body.content_hash = None;
             body.sealed_text = sealed.sealed_text;
             body.text_len = sealed.text_len;
@@ -7632,6 +7581,32 @@ mod tests {
     }
 
     #[test]
+    fn space_txn_fingerprint_rejects_a_back_reference_on_a_hashless_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let keys = InMemoryEntityKeys::new([22; 32]);
+        let body = fingerprint_test_body(memory_id, namespace, space, 23, [24; 32]);
+        seed_fingerprint_test_row(&db, &body, &keys);
+
+        let mut hashless = body.clone();
+        hashless.content_hash = None;
+        let transaction = fingerprint_test_transaction(
+            identity,
+            vec![fingerprint_test_encode(identity, hashless)],
+        );
+
+        let error = verify_fingerprint_test(&db, namespace, identity, &transaction, Some(&keys))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            MetadataSinkError::Corruption(reason)
+                if reason == "an ENCODE with no content hash has a fingerprint back-reference"
+        ));
+    }
+
+    #[test]
     fn space_txn_fingerprint_rejects_a_wrong_owner() {
         let dir = tempfile::tempdir().unwrap();
         let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
@@ -7803,7 +7778,6 @@ mod tests {
         let record = |slot, request| {
             let id = MemoryId::pack(namespace.raw(), slot, 1);
             let mut body = fingerprint_test_body(id, namespace, space, request, preimage);
-            body.deduplicate = false;
             let sealed =
                 seal_encode_payloads(Some(keys.as_ref()), scope, id, None, "text", &[]).unwrap();
             body.sealed_text = sealed.sealed_text;
@@ -8611,7 +8585,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [8; 32],
             response_payload: Vec::new(),
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: 10,
             subject: None,
@@ -8674,7 +8647,6 @@ mod tests {
                     edges: Vec::new(),
                     request_hash: [8; 32],
                     response_payload: Vec::new(),
-                    deduplicate: false,
                     content_hash: None,
                     created_at_unix_nanos: 10,
                     subject: None,
