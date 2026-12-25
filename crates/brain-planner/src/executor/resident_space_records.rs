@@ -36,6 +36,7 @@ use brain_index::tantivy_shard::LexicalFrontier;
 use brain_index::LexicalGenerationIdentity;
 use brain_metadata::db::StoreRead;
 use brain_metadata::tables::lexical_postings::{GenerationTermError, GenerationTermReader};
+use brain_metadata::tables::memory_ivf_list::{advance_erasure_epoch, MemoryIvfListError};
 use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -193,6 +194,8 @@ pub enum ResidentSpaceRecordsError {
     MemoryOwnerMismatch,
     #[error("ranked memory is missing from the resident snapshot")]
     RankedMemoryMissing,
+    #[error("cannot advance the IVF erasure epoch: {0}")]
+    IvfErasureEpoch(#[source] MemoryIvfListError),
     #[error("memory metadata table: {0}")]
     MemoryTable(#[from] redb::TableError),
     #[error("memory metadata storage: {0}")]
@@ -614,6 +617,7 @@ impl ResidentSpaceRecords {
                 records: Arc::clone(&self.records),
                 permit: Arc::new(UseCharge::Read(permit)),
                 statement_changes: None,
+                ivf_erasure_fence: None,
             },
         })
     }
@@ -630,6 +634,7 @@ impl ResidentSpaceRecords {
                 records: Arc::clone(&self.records),
                 permit: Arc::new(UseCharge::Write(permit)),
                 statement_changes: None,
+                ivf_erasure_fence: None,
             },
         })
     }
@@ -665,6 +670,7 @@ pub struct ResidentSpaceUse {
     records: Arc<Records>,
     permit: Arc<UseCharge>,
     statement_changes: Option<Arc<Mutex<Vec<StatementId>>>>,
+    ivf_erasure_fence: Option<Arc<OnceLock<()>>>,
 }
 
 /// The counted permit a resident use holds: one reader or the single writer.
@@ -1474,6 +1480,7 @@ impl ResidentSpaceUse {
             records: Arc::clone(&self.records),
             permit: Arc::clone(&self.permit),
             statement_changes: self.statement_changes.clone(),
+            ivf_erasure_fence: self.ivf_erasure_fence.clone(),
         }
     }
 
@@ -1797,10 +1804,25 @@ impl ResidentSpaceUse {
         commit: impl FnOnce(&MetadataDb, StatementWriteTransaction) -> Result<T, E>,
     ) -> Result<T, E> {
         self.committed(|| {
-            commit(
-                &self.records.db,
-                self.owned_write_txn(active).map_err(map_error)?,
-            )
+            let fence = self
+                .ivf_erasure_fence
+                .as_ref()
+                .filter(|fence| fence.get().is_none());
+            let txn = self
+                .owned_write_txn(active)
+                .and_then(|txn| {
+                    if fence.is_some() {
+                        advance_erasure_epoch(&txn)
+                            .map_err(ResidentSpaceRecordsError::IvfErasureEpoch)?;
+                    }
+                    Ok(txn)
+                })
+                .map_err(map_error)?;
+            let committed = commit(&self.records.db, txn)?;
+            if let Some(fence) = fence {
+                let _ = fence.set(());
+            }
+            Ok(committed)
         })
     }
 
@@ -2770,43 +2792,6 @@ impl ResidentSpaceRead {
         self.resident.records.pin.file_identity()
     }
 
-    /// Repair membership before this generation offers its published view.
-    pub fn reconcile_disk_ivf<E: std::error::Error + 'static>(
-        &self,
-        store: &brain_storage::vector_index::VectorIndexStore,
-        open_chunk: impl FnMut(
-            brain_storage::vector_index::ChunkPointer,
-            brain_storage::vector_index::SealedChunk<'_>,
-        ) -> Result<Vec<(MemoryId, u32)>, E>,
-    ) -> Result<brain_metadata::memory_ivf::Reconciled, brain_metadata::memory_ivf::MemoryIvfError<E>>
-    {
-        brain_metadata::memory_ivf::reconcile_at_load(store, &self.resident.records.db, open_chunk)
-    }
-
-    /// Publish a disk IVF manifest, then commit its placements and applied
-    /// sequence to the generation's records in one transaction.
-    ///
-    /// # Errors
-    /// See [`brain_metadata::memory_ivf::publish_with_membership`]: after a
-    /// published manifest whose membership commit failed, the next load
-    /// reconciles.
-    pub fn publish_disk_ivf(
-        &self,
-        store: &mut brain_storage::vector_index::VectorIndexStore,
-        manifest: brain_storage::vector_index::Manifest,
-        commit: &brain_metadata::tables::memory_ivf_list::PlacementCommit,
-    ) -> Result<
-        brain_metadata::tables::memory_ivf_list::CommittedPlacements,
-        brain_metadata::memory_ivf::MemoryIvfError,
-    > {
-        brain_metadata::memory_ivf::publish_with_membership(
-            store,
-            manifest,
-            &self.resident.records.db,
-            commit,
-        )
-    }
-
     pub fn with_memory_snapshot<T, E>(
         &self,
         anchor: MemoryId,
@@ -2979,6 +2964,53 @@ impl ResidentSpaceWrite {
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
         self.resident.identity()
+    }
+
+    /// Repair membership before this generation offers its published view.
+    pub fn reconcile_disk_ivf<E: std::error::Error + 'static>(
+        &self,
+        store: &brain_storage::vector_index::VectorIndexStore,
+        open_chunk: impl FnMut(
+            brain_storage::vector_index::ChunkPointer,
+            brain_storage::vector_index::SealedChunk<'_>,
+        ) -> Result<Vec<(MemoryId, u32)>, E>,
+    ) -> Result<brain_metadata::memory_ivf::Reconciled, brain_metadata::memory_ivf::MemoryIvfError<E>>
+    {
+        brain_metadata::memory_ivf::reconcile_at_load(store, &self.resident.records.db, open_chunk)
+    }
+
+    /// Publish a disk IVF manifest, then commit its placements and applied
+    /// sequence to the generation's records in one transaction.
+    ///
+    /// # Errors
+    /// See [`brain_metadata::memory_ivf::publish_with_membership`]: after a
+    /// published manifest whose membership commit failed, the next load
+    /// reconciles.
+    pub fn publish_disk_ivf(
+        &self,
+        store: &mut brain_storage::vector_index::VectorIndexStore,
+        manifest: brain_storage::vector_index::Manifest,
+        commit: &brain_metadata::tables::memory_ivf_list::PlacementCommit,
+        erasure_epoch: u64,
+    ) -> Result<
+        brain_metadata::tables::memory_ivf_list::CommittedPlacements,
+        brain_metadata::memory_ivf::MemoryIvfError,
+    > {
+        brain_metadata::memory_ivf::publish_with_membership(
+            store,
+            manifest,
+            &self.resident.records.db,
+            commit,
+            erasure_epoch,
+        )
+    }
+
+    /// Scope the writer to a subject erasure. Its first records commit also fences IVF builds.
+    pub fn subject_erasure_records(&self) -> ResidentSpaceUse {
+        ResidentSpaceUse {
+            ivf_erasure_fence: Some(Arc::new(OnceLock::new())),
+            ..self.resident.share_for_blocking()
+        }
     }
 
     /// Pin the build snapshot under this generation's write permit.

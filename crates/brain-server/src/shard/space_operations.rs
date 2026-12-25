@@ -211,6 +211,8 @@ pub struct SpaceOperations {
     /// The shard's shared bytes for resident vector indexes and decoded chunks.
     vector_budget: Arc<VectorBudget>,
     disk_ivf_build_seat: Arc<Semaphore>,
+    #[cfg(test)]
+    disk_ivf_publication_hook: Option<disk_ivf_build::PublicationHook>,
     /// The recall fraction disk IVF probes are planned and their builds calibrated to reach.
     ivf_recall_target: RecallTarget,
     /// Threads one memory ANN build step codes and links its rows on: the shard's share of
@@ -547,6 +549,8 @@ impl SpaceOperations {
             )),
             vector_budget,
             disk_ivf_build_seat: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            disk_ivf_publication_hook: None,
             ivf_recall_target,
             ann_build_workers: NonZeroUsize::new(
                 brain_core::bounds::active().blocking_lanes().min(),
@@ -895,6 +899,7 @@ impl SpaceOperations {
         self.stats.stop().await;
         self.registry.close().await;
         self.term_summary_builds.ended().await;
+        let _ivf = self.disk_ivf_build_seat.acquire().await;
     }
 
     /// The registry's slots by state, counters and lane timings, with the
@@ -1386,6 +1391,7 @@ impl SpaceOperations {
             LaneJob::Stats(step) => step.run(slot).await,
             LaneJob::Lexical(step) => step.run(self, key, slot).await,
             LaneJob::TermSummary(step) => step.run(self, slot).await,
+            LaneJob::DiskIvf(step) => step.run(self, slot).await,
         }
     }
 
@@ -1644,7 +1650,11 @@ impl SpaceOperations {
             .lexical
             .memory_enabled()
             .then(|| Arc::new(Mutex::new(Vec::new())));
-        let records = held.write.resident();
+        let erasure_records = matches!(&pending, PendingWrite::SubjectErase(..))
+            .then(|| held.write.subject_erasure_records());
+        let records = erasure_records
+            .as_ref()
+            .unwrap_or_else(|| held.write.resident());
         let before = changes
             .as_ref()
             .map(|_| records.pin_snapshot().map_err(|error| error.to_string()))
@@ -2473,6 +2483,7 @@ pub enum LaneJob {
     Stats(stats_rebuild::StatsStep),
     Lexical(lexical_publisher::LexicalStep),
     TermSummary(term_summary_build::TermSummaryStep),
+    DiskIvf(disk_ivf_build::DiskIvfPublication),
 }
 
 impl LaneWork for LaneJob {
@@ -2483,13 +2494,18 @@ impl LaneWork for LaneJob {
             Self::Stats(step) => step.refuse(refusal),
             Self::Lexical(step) => step.refuse(refusal),
             Self::TermSummary(step) => step.refuse(refusal),
+            Self::DiskIvf(step) => step.refuse(refusal),
         }
     }
 
     fn admission_bytes(&self) -> u64 {
         match self {
             Self::Write(group) => group.admission_bytes(),
-            Self::Retire(_) | Self::Stats(_) | Self::Lexical(_) | Self::TermSummary(_) => {
+            Self::Retire(_)
+            | Self::Stats(_)
+            | Self::Lexical(_)
+            | Self::TermSummary(_)
+            | Self::DiskIvf(_) => {
                 u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap_or(u64::MAX)
             }
         }
@@ -2512,9 +2528,11 @@ impl LaneWork for LaneJob {
     fn foreground_order(&self) -> ForegroundOrder {
         match self {
             Self::Write(_) => ForegroundOrder::AheadOfWaitingBackground,
-            Self::Retire(_) | Self::Stats(_) | Self::Lexical(_) | Self::TermSummary(_) => {
-                ForegroundOrder::AdmissionOrder
-            }
+            Self::Retire(_)
+            | Self::Stats(_)
+            | Self::Lexical(_)
+            | Self::TermSummary(_)
+            | Self::DiskIvf(_) => ForegroundOrder::AdmissionOrder,
         }
     }
 }

@@ -83,7 +83,7 @@ async fn inspect(
 }
 
 /// Erase `subject` from `identity`'s space, committing its record at `lsn`.
-async fn erase(
+pub async fn erase(
     fixture: &Fixture,
     owner: &Arc<SpaceOperations>,
     drain: &flume::Receiver<WalAppendMessage>,

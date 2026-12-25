@@ -115,6 +115,13 @@ pub fn erasure_epoch(rtxn: &ReadTransaction) -> Result<u64, MemoryIvfListError> 
     Ok(epoch)
 }
 
+/// Read the current erasure epoch under the records writer.
+pub fn erasure_epoch_for_write(wtxn: &WriteTransaction) -> Result<u64, MemoryIvfListError> {
+    let table = wtxn.open_table(MEMORY_IVF_ERASURE_EPOCH)?;
+    let epoch = table.get(())?.map_or(0, |row| row.value());
+    Ok(epoch)
+}
+
 /// Placements and list rewrites belonging to one published manifest sequence.
 pub struct PlacementCommit {
     sequence: u64,
@@ -340,8 +347,8 @@ pub fn remove_memory(
     Ok(Some(list))
 }
 
-/// Increment the space's epoch in the first transaction of each subject
-/// erasure. A manifest whose recorded epoch differs is refused at publish.
+/// Fence live builds in the first transaction of a subject erasure.
+/// A manifest whose recorded epoch differs is refused at publish.
 pub fn advance_erasure_epoch(wtxn: &WriteTransaction) -> Result<u64, MemoryIvfListError> {
     let mut table = wtxn.open_table(MEMORY_IVF_ERASURE_EPOCH)?;
     let epoch = table.get(())?.map_or(0, |row| row.value());

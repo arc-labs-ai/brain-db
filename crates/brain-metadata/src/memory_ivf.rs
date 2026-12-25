@@ -10,8 +10,8 @@ use brain_storage::vector_index::{
 };
 
 use crate::tables::memory_ivf_list::{
-    applied, commit_manifest_placements, write_placements, CommittedPlacements, MemoryIvfListError,
-    PlacementCommit,
+    applied, commit_manifest_placements, erasure_epoch_for_write, write_placements,
+    CommittedPlacements, MemoryIvfListError, PlacementCommit,
 };
 use crate::MetadataDb;
 
@@ -27,6 +27,8 @@ pub enum MemoryIvfError<E = Infallible> {
     ReadTransaction(#[from] redb::TransactionError),
     #[error("could not read IVF membership: {0}")]
     MembershipRead(#[from] MemoryIvfListError),
+    #[error("IVF publication was built at erasure epoch {built}, current epoch is {current}")]
+    ErasureEpochChanged { built: u64, current: u64 },
     #[error("manifest {published} was published but its membership commit failed: {source}")]
     MembershipBehind {
         published: u64,
@@ -76,6 +78,7 @@ pub fn publish_with_membership(
     manifest: Manifest,
     db: &MetadataDb,
     commit: &PlacementCommit,
+    erasure_epoch: u64,
 ) -> Result<CommittedPlacements, MemoryIvfError> {
     let sequence = manifest.sequence();
     if commit.sequence() != sequence {
@@ -85,14 +88,25 @@ pub fn publish_with_membership(
         });
     }
 
+    let wtxn = db.write_txn().map_err(MembershipCommitError::from)?;
+    let current = erasure_epoch_for_write(&wtxn)?;
+    if current != erasure_epoch {
+        return Err(MemoryIvfError::ErasureEpochChanged {
+            built: erasure_epoch,
+            current,
+        });
+    }
+
     let replaces_base = manifest.kind() == ManifestKind::Base;
     store.publish(manifest)?;
-    commit_membership(db, commit, replaces_base).map_err(|source| {
-        MemoryIvfError::MembershipBehind {
-            published: sequence,
-            source,
-        }
-    })
+    let behind = |source| MemoryIvfError::MembershipBehind {
+        published: sequence,
+        source,
+    };
+    let committed = commit_manifest_placements(&wtxn, commit, replaces_base)
+        .map_err(|error| behind(error.into()))?;
+    wtxn.commit().map_err(|error| behind(error.into()))?;
+    Ok(committed)
 }
 
 /// Replay the surviving chunks published after the applied sequence. Chunk
@@ -172,17 +186,6 @@ pub fn reconcile_at_load<E: Error + 'static>(
     })
 }
 
-fn commit_membership(
-    db: &MetadataDb,
-    commit: &PlacementCommit,
-    replaces_base: bool,
-) -> Result<CommittedPlacements, MembershipCommitError> {
-    let wtxn = db.write_txn()?;
-    let committed = commit_manifest_placements(&wtxn, commit, replaces_base)?;
-    wtxn.commit()?;
-    Ok(committed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,7 +262,7 @@ mod tests {
             let mut commit = PlacementCommit::new(1);
             commit.place(memory, list);
             assert_eq!(
-                publish_with_membership(store, manifest, &self.db, &commit)
+                publish_with_membership(store, manifest, &self.db, &commit, 0)
                     .unwrap()
                     .placed(),
                 1
@@ -365,7 +368,7 @@ mod tests {
         placements.place(memories[1], 20);
         let stale = finish(ManifestDraft::base(1, fixture.binding, vec![]).unwrap());
         assert!(matches!(
-            publish_with_membership(&mut store, stale, &fixture.db, &placements),
+            publish_with_membership(&mut store, stale, &fixture.db, &placements, 0),
             Err(MemoryIvfError::VectorIndex(
                 VectorIndexError::StaleSequence {
                     published: 1,
@@ -377,7 +380,7 @@ mod tests {
 
         let next = finish(ManifestDraft::base(2, fixture.binding, vec![]).unwrap());
         assert!(matches!(
-            publish_with_membership(&mut store, next, &fixture.db, &placements),
+            publish_with_membership(&mut store, next, &fixture.db, &placements, 0),
             Err(MemoryIvfError::SequenceMismatch {
                 manifest: 2,
                 placements: 1

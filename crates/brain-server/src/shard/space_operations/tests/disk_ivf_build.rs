@@ -64,6 +64,17 @@ pub async fn encode_vector(
     (slot, subject): (u64, Option<SubjectId>),
     embedding: [f32; brain_core::VECTOR_DIM],
 ) {
+    let (caller, intent) = vector_intent(fixture, (slot, subject), embedding);
+    let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+    deliver(drain.recv_async().await.unwrap(), owner, Lsn(slot));
+    write.await.unwrap();
+}
+
+fn vector_intent(
+    fixture: &Fixture,
+    (slot, subject): (u64, Option<SubjectId>),
+    embedding: [f32; brain_core::VECTOR_DIM],
+) -> (RequestCaller, SpaceEncodeIntent) {
     let caller = fixture.caller(fixture.first, subject);
     let mut request = [0; 16];
     request[..8].copy_from_slice(&slot.to_le_bytes());
@@ -80,9 +91,7 @@ pub async fn encode_vector(
     // Embedded by the model the fixture's recall embedder answers cues with.
     *embedding_model_fp = brain_embed::Dispatcher::fingerprint(&NativeFixtureEmbedder::default());
     let intent = fixture.intent_for_phase(fixture.first, RequestId::from(request), 11, phase);
-    let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
-    deliver(drain.recv_async().await.unwrap(), owner, Lsn(slot));
-    write.await.unwrap();
+    (caller, intent)
 }
 
 /// Join the shard after the test body and its shutdown finish.
@@ -347,8 +356,9 @@ fn a_reopened_base_repairs_membership_once_from_its_sealed_chunks() {
             )
             .unwrap();
         let store = VectorIndexStore::open(records.frame_paths().unwrap(), binding).unwrap();
+        let writer = published.records().try_write(published.identity()).unwrap();
         assert_eq!(
-            records
+            writer
                 .reconcile_disk_ivf::<std::convert::Infallible>(&store, |_, _| {
                     panic!("an already reconciled base reads no chunks");
                 })
@@ -356,7 +366,7 @@ fn a_reopened_base_repairs_membership_once_from_its_sealed_chunks() {
             Reconciled::UpToDate
         );
 
-        drop((store, pin, read, vectors, published));
+        drop((store, writer, pin, read, vectors, published));
         reopened.close().await;
     });
 }
@@ -428,5 +438,195 @@ fn a_damaged_manifest_rebuilds_a_base_past_its_old_membership_frontier() {
         assert!(!paths.memory_ivf_manifest(1).exists());
         drop(published);
         reopened.close().await;
+    });
+}
+
+#[test]
+fn erasure_overtaking_a_build_refuses_its_publication() {
+    use super::super::disk_ivf_build::{PublicationHook, PublicationPoint};
+    use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch};
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let (reached, prepared) = flume::bounded(1);
+        let (resume, wait) = flume::bounded(1);
+        let mut owner = SpaceOperations::new(
+            fixture.stores.clone(),
+            Some(Arc::clone(&fixture.keys)),
+            wal,
+            RedbCommittedWatermark::new(),
+        )
+        .unwrap()
+        .with_vector_budget(u64::MAX);
+        owner.disk_ivf_publication_hook = Some(PublicationHook::new(
+            PublicationPoint::Prepared,
+            reached,
+            wait,
+        ));
+        let owner = Arc::new(owner);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let read = published.read().unwrap();
+        let calibration = IvfCalibration::new(
+            RecallTarget::new(0.95).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        prepared.recv_async().await.unwrap();
+
+        let erasure = super::subject_erase::erase(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            SUBJECT,
+            MEMORIES + 1,
+        )
+        .await;
+        assert_eq!(erasure.memories(), MEMORIES / 2);
+        resume.send(()).unwrap();
+        assert_eq!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Absent
+        );
+        let records = read.records();
+        assert!(!records
+            .frame_paths()
+            .unwrap()
+            .memory_ivf_manifest(1)
+            .exists());
+        let snapshot = records.pin_snapshot().unwrap();
+        let phase = snapshot.phase();
+        assert_eq!(applied(phase.transaction()).unwrap(), 0);
+        assert_eq!(erasure_epoch(phase.transaction()).unwrap(), 1);
+        drop((snapshot, read, published));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_vector_write_during_ivf_publication_is_committed_once_after_the_base() {
+    use super::super::disk_ivf_build::{PublicationHook, PublicationPoint};
+    use super::super::encode::EncodeWrite;
+    use brain_metadata::tables::memory_ivf_list::applied;
+    use brain_metadata::tables::memory_ivf_pending::PendingReader;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let (reached, publishing) = flume::bounded(1);
+        let (resume, wait) = flume::bounded(1);
+        let mut owner = SpaceOperations::new(
+            fixture.stores.clone(),
+            Some(Arc::clone(&fixture.keys)),
+            wal,
+            RedbCommittedWatermark::new(),
+        )
+        .unwrap()
+        .with_vector_budget(u64::MAX);
+        owner.disk_ivf_publication_hook = Some(PublicationHook::new(
+            PublicationPoint::Publishing,
+            reached,
+            wait,
+        ));
+        let owner = Arc::new(owner);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let calibration = IvfCalibration::new(
+            RecallTarget::new(0.95).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        publishing.recv_async().await.unwrap();
+
+        assert!(
+            matches!(published.records().try_write(published.identity()), Err(error) if error.is_admission_busy())
+        );
+        let slot = MEMORIES + 1;
+        let (_, intent) = vector_intent(&fixture, (slot, None), distinct_vector(slot));
+        let (reply, response) = LaneReply::channel();
+        let write = EncodeWrite::Intent {
+            intent,
+            subject: None,
+            predecessor: None,
+            pipelined: false,
+        };
+        let write = LaneJob::Write(WriteGroup::of(write.into_write(reply)));
+        let queued = owner
+            .enqueue(key, write, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        assert!(
+            drain.is_empty(),
+            "the queued write cannot reach WAL before publication releases the writer"
+        );
+        resume.send(()).unwrap();
+
+        let message = drain.recv_async().await.unwrap();
+        let read = published.read().unwrap();
+        let check = |after_write| {
+            read.records()
+                .with_scoped_snapshot(
+                    |error| panic!("snapshot: {error}"),
+                    |txn, _| {
+                        assert_eq!(applied(txn).unwrap(), 1);
+                        for base_slot in 1..=MEMORIES {
+                            assert_eq!(
+                                placement(txn, fixture.memory(base_slot))
+                                    .unwrap()
+                                    .unwrap()
+                                    .placed_seq(),
+                                1
+                            );
+                        }
+                        let pending = PendingReader::open(txn)
+                            .unwrap()
+                            .pending(1, None, 2)
+                            .unwrap();
+                        let ids = pending
+                            .rows()
+                            .iter()
+                            .map(|row| row.memory())
+                            .collect::<Vec<_>>();
+                        if after_write {
+                            assert_eq!(ids, [fixture.memory(slot)]);
+                        } else {
+                            assert!(ids.is_empty());
+                        }
+                        assert_eq!(pending.rows_left(), 0);
+                        assert!(placement(txn, fixture.memory(slot)).unwrap().is_none());
+                        Ok::<_, ()>(())
+                    },
+                )
+                .unwrap();
+        };
+        check(false);
+        assert_eq!(message.records.len(), 1);
+        deliver(message, &owner, Lsn(slot));
+        let _ = queued.answer(response).await.unwrap().unwrap();
+        check(true);
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready {
+                seq: 1,
+                codes: MEMORIES,
+                ..
+            }
+        ));
+        drop((read, published));
+        owner.close().await;
     });
 }
