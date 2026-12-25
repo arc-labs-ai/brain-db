@@ -328,6 +328,16 @@ impl Client {
         self.exchange_payload(req.opcode().as_u16(), payload).await
     }
 
+    /// Send a pre-encoded operation body with the default request envelope.
+    pub async fn call_raw_body(&mut self, opcode: Opcode, body: &[u8]) -> (u16, ResponseBody) {
+        let mut payload = Vec::new();
+        brain_protocol::envelope::RequestEnvelope::default()
+            .encode_into(&mut payload)
+            .expect("encode the request envelope");
+        payload.extend_from_slice(body);
+        self.exchange_payload(opcode.as_u16(), payload).await
+    }
+
     async fn exchange_payload(&mut self, opcode: u16, payload: Vec<u8>) -> (u16, ResponseBody) {
         let stream_id = self.next_stream;
         self.next_stream += 2;

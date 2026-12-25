@@ -17,7 +17,7 @@ pub const EMPTY_COMMIT: &str = "empty-commit";
 
 pub async fn empty_commit_scenario(server: &Server) -> Marker {
     let mut client = Client::connect(server, &[SPACE.namespace]).await;
-    let (_, txn, committed) = receipts::empty_commit(&mut client).await;
+    let (_, txn, committed) = receipts::empty_commit(&mut client, txn_id()).await;
     assert_eq!(committed.operations_applied, 0);
     let mut marker = Marker::default();
     marker.put("txn", uuid::Uuid::from_bytes(txn));
@@ -179,12 +179,14 @@ mod receipts {
 
     /// A FORGET of an already-forgotten memory is folded away at commit,
     /// leaving a transaction with no member to persist.
-    pub async fn empty_commit(client: &mut Client) -> (u128, [u8; 16], TxnCommitResponse) {
+    pub async fn empty_commit(
+        client: &mut Client,
+        txn: [u8; 16],
+    ) -> (u128, [u8; 16], TxnCommitResponse) {
         let memory = write(client, SPACE, 0, "The lease ends in June.").await;
         forget(client, SPACE, memory.memory_id, ForgetMode::Soft, None)
             .await
             .expect("FORGET");
-        let txn = txn_id();
         begin(client, txn).await.expect("TXN_BEGIN");
         forget(client, SPACE, memory.memory_id, ForgetMode::Soft, Some(txn))
             .await
@@ -197,7 +199,7 @@ mod receipts {
     async fn an_empty_commit_applies_nothing_and_replays_its_answer() {
         let node = Node::start().await;
         let mut client = node.client().await;
-        let (memory, txn, committed) = empty_commit(&mut client).await;
+        let (memory, txn, committed) = empty_commit(&mut client, txn_id()).await;
         assert_eq!(committed.operations_applied, 0);
         assert_eq!(
             commit(&mut client, txn).await.expect("COMMIT retry"),
@@ -229,14 +231,38 @@ mod receipts {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_empty_commit_answers_its_receipt_and_refuses_its_id_after_a_restart() {
+        const SDK_COMMIT_BODY: &[u8] = &[
+            0xa2, 0x66, 0x74, 0x78, 0x6e, 0x5f, 0x69, 0x64, 0x50, 0x31, 0x31, 0x31, 0x31, 0x31,
+            0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x66, 0x61, 0x63,
+            0x74, 0x5f, 0x61, 0x73, 0xa4, 0x69, 0x6e, 0x61, 0x6d, 0x65, 0x73, 0x70, 0x61, 0x63,
+            0x65, 0x6f, 0x64, 0x65, 0x65, 0x70, 0x5f, 0x74, 0x78, 0x6e, 0x5f, 0x65, 0x76, 0x65,
+            0x6e, 0x74, 0x73, 0x65, 0x73, 0x70, 0x61, 0x63, 0x65, 0x66, 0x6c, 0x65, 0x64, 0x67,
+            0x65, 0x72, 0x67, 0x73, 0x75, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x66, 0x6b, 0x65, 0x65,
+            0x70, 0x65, 0x72, 0x65, 0x67, 0x72, 0x61, 0x6e, 0x74, 0x0f,
+        ];
+        let txn = [0x31; 16];
         let mut node = Node::start().await;
-        let (_, txn, committed) = empty_commit(&mut node.client().await).await;
+        node.create(OTHER).await;
+        let (_, _, committed) = empty_commit(&mut node.client().await, txn).await;
+        assert_eq!(committed.operations_applied, 0);
+
         node.reopen_clean().await;
         let mut client = node.client().await;
+        let error = commit_as(&mut client, txn, OTHER)
+            .await
+            .expect_err("another space cannot find the delegated receipt");
+        assert_eq!(error.code, ErrorCodeWire::TxnNotFound, "{error:?}");
+
+        let (opcode, recovered) = client
+            .call_raw_body(Opcode::TxnCommit, SDK_COMMIT_BODY)
+            .await;
+        let ResponseBody::TxnCommit(recovered) = recovered else {
+            panic!("expected TXN_COMMIT receipt, got {recovered:?}");
+        };
+        assert_eq!(opcode, Opcode::TxnCommitResp.as_u16());
         assert_eq!(
-            commit(&mut client, txn).await,
-            Ok(committed),
-            "a committed transaction answers its receipt after a restart"
+            recovered, committed,
+            "the SDK request recovers the entire committed receipt after restart"
         );
         let error = begin(&mut client, txn)
             .await
@@ -271,7 +297,7 @@ mod receipts {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_undelegated_commit_after_a_restart_finds_no_transaction() {
         let mut node = Node::start().await;
-        let (_, txn, committed) = empty_commit(&mut node.client().await).await;
+        let (_, txn, committed) = empty_commit(&mut node.client().await, txn_id()).await;
         node.reopen_clean().await;
         let mut client = node.client().await;
         let error = commit_undelegated(&mut client, txn)
