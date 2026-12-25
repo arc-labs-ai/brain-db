@@ -32,11 +32,13 @@ const FAILURE_ORDER: TableDefinition<FailureOrder, ()> =
     TableDefinition::new("__settlement_failure_order");
 const APPLIED: TableDefinition<OperationRow, ()> = TableDefinition::new("__settlement_applied");
 const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("__settlement_journal");
-/// Memories whose hard forget has applied and whose rows are not yet
-/// reclaimed. A journal entry appended while a memory is listed here never
-/// names it; the list holds at most one key per retained hard-forgotten row.
+/// Hard-forgotten memories with a pending settlement root.
 const ERASED_MEMORIES: TableDefinition<[u8; 16], ()> =
     TableDefinition::new("__settlement_erased_memories");
+/// The pending settlement root of each hard-forgotten memory, mapped to that
+/// memory; the row is released in the root's terminal transition.
+const ERASED_WRITES: TableDefinition<RootKey, [u8; 16]> =
+    TableDefinition::new("__settlement_erased_writes");
 
 const PIPELINES: TableDefinition<RootKey, &[u8]> = TableDefinition::new("__settlement_pipelines");
 const INACTIVE_PIPELINES: TableDefinition<RootKey, &[u8]> =
@@ -1715,13 +1717,21 @@ fn skipped_extraction(
 }
 
 /// Remove references to a hard-forgotten memory from retained journal rows,
-/// and list it as erased so no entry appended later names it.
+/// and list it as erased exactly while one of its writes is pending.
 pub fn erase_memory_from_journal(
     txn: &WriteTransaction,
     memory_id: brain_core::MemoryId,
 ) -> Result<(), SettlementError> {
+    // A re-extraction repairs the memory's original write root and settles
+    // under it, so that root is the only one to list.
+    if let Some(write) = crate::space_derivation::memory_write_root(txn, memory_id)? {
+        if txn.open_table(PENDING)?.get(write.key())?.is_some() {
+            let id = memory_id.to_be_bytes();
+            txn.open_table(ERASED_WRITES)?.insert(write.key(), id)?;
+            txn.open_table(ERASED_MEMORIES)?.insert(id, ())?;
+        }
+    }
     let memory_id = memory_id.to_be_bytes();
-    txn.open_table(ERASED_MEMORIES)?.insert(memory_id, ())?;
     let mut has_summary = false;
     let mut has_journal = false;
     for table in txn.list_tables()? {
@@ -1752,17 +1762,6 @@ pub fn erase_memory_from_journal(
             journal.insert(position, bytes.as_slice())?;
         }
     }
-    Ok(())
-}
-
-/// Drop a reclaimed memory from the erased list: its row is gone, and no
-/// pipeline obligation or history notice is journaled for it again.
-pub fn release_erased_memory(
-    txn: &WriteTransaction,
-    memory_id: brain_core::MemoryId,
-) -> Result<(), SettlementError> {
-    txn.open_table(ERASED_MEMORIES)?
-        .remove(memory_id.to_be_bytes())?;
     Ok(())
 }
 
@@ -2008,7 +2007,7 @@ pub fn apply_transition(
         });
     }
 
-    let erased = txn.open_table(ERASED_MEMORIES)?;
+    let mut erased = txn.open_table(ERASED_MEMORIES)?;
     summary.append_events(txn, effects.events.into_iter(), |position, event| {
         let event = event.redact_erased_memory(|id| names_erased_memory(&erased, id))?;
         let item = JournalItem {
@@ -2048,6 +2047,15 @@ pub fn apply_transition(
         failure_order.insert((operation, root), ())?;
     }
     if terminal {
+        // An erased memory stays listed exactly while its admission root is
+        // pending, including while this transition journals its final events.
+        if let Some(memory) = txn
+            .open_table(ERASED_WRITES)?
+            .remove(root)?
+            .map(|row| row.value())
+        {
+            erased.remove(memory)?;
+        }
         pending.remove(root)?;
     } else {
         pending.insert(
@@ -2084,6 +2092,385 @@ mod tests {
 
     use super::*;
 
+    mod settlement_erased_release {
+        use super::*;
+        use brain_core::MemoryId;
+
+        const MEMORY_WRITES: TableDefinition<[u8; 16], RootKey> =
+            TableDefinition::new("__space_settlement_memory_writes");
+        const FAILED_WRITES: TableDefinition<[u8; 16], RootKey> =
+            TableDefinition::new("__space_settlement_failed_memory_writes");
+
+        pub fn accept(txn: &WriteTransaction, write: WriteKey, id: MemoryId, stages: &[Stage]) {
+            apply_transition(
+                txn,
+                Transition::new(
+                    OperationKey::wal_member(write),
+                    write,
+                    ProgressChange::Accept {
+                        obligations: stages
+                            .iter()
+                            .map(|stage| {
+                                crate::space_derivation::memory_obligation(write, id, *stage)
+                            })
+                            .collect(),
+                    },
+                ),
+            )
+            .unwrap();
+            txn.open_table(MEMORY_WRITES)
+                .unwrap()
+                .insert(id.to_be_bytes(), write.key())
+                .unwrap();
+        }
+
+        fn pending(stages: &[Stage]) -> (Ledger, MemoryId) {
+            let ledger = Ledger::new();
+            let id = MemoryId::pack(7, 1, 1);
+            let txn = ledger.db.begin_write().unwrap();
+            accept(&txn, ledger.write, id, stages);
+            txn.commit().unwrap();
+            (ledger, id)
+        }
+
+        fn forget(ledger: &Ledger, id: MemoryId) {
+            let txn = ledger.db.begin_write().unwrap();
+            erase_memory_from_journal(&txn, id).unwrap();
+            crate::space_derivation::remove_memory_write_identity(&txn, id).unwrap();
+            txn.commit().unwrap();
+        }
+
+        fn assert_listing(txn: &WriteTransaction, write: WriteKey, id: MemoryId, listed: bool) {
+            assert_eq!(
+                txn.open_table(ERASED_WRITES)
+                    .unwrap()
+                    .get(write.key())
+                    .unwrap()
+                    .map(|row| row.value()),
+                listed.then(|| id.to_be_bytes()),
+            );
+            assert_eq!(
+                txn.open_table(ERASED_MEMORIES)
+                    .unwrap()
+                    .get(id.to_be_bytes())
+                    .unwrap()
+                    .map(|row| row.value()),
+                listed.then_some(()),
+            );
+        }
+
+        fn assert_released(ledger: &Ledger, id: MemoryId) {
+            let txn = ledger.db.begin_write().unwrap();
+            assert_listing(&txn, ledger.write, id, false);
+            assert!(txn.open_table(OBLIGATIONS).unwrap().is_empty().unwrap());
+        }
+
+        fn assert_redacted_completion(ledger: &Ledger, stage: Stage) {
+            let journal = ledger.journal();
+            assert!(journal.iter().any(|item| matches!(
+                item.event(),
+                WriteEvent::Completed { obligation, .. }
+                    if obligation.stage() == stage
+                        && obligation.item() == MemoryId::NULL.to_be_bytes()
+            )));
+        }
+
+        #[test]
+        fn forget_with_nothing_pending_lists_nothing() {
+            let (ledger, id) = pending(&[Stage::Embedding]);
+            ledger.run(
+                6,
+                crate::space_derivation::memory_obligation(ledger.write, id, Stage::Embedding),
+            );
+            forget(&ledger, id);
+            assert_released(&ledger, id);
+        }
+
+        #[test]
+        fn forget_with_embedding_and_auto_edges_pending_releases_at_terminal() {
+            let (ledger, id) = pending(&[Stage::Embedding, Stage::AutoEdges]);
+            forget(&ledger, id);
+            for (index, stage) in [Stage::Embedding, Stage::AutoEdges].into_iter().enumerate() {
+                ledger.run(
+                    6 + index as u64 * 2,
+                    crate::space_derivation::memory_obligation(ledger.write, id, stage),
+                );
+                assert_redacted_completion(&ledger, stage);
+            }
+            assert_released(&ledger, id);
+        }
+
+        #[test]
+        fn halted_terminal_releases_too() {
+            let (ledger, id) = pending(&[Stage::Embedding]);
+            forget(&ledger, id);
+            ledger.fail(
+                6,
+                crate::space_derivation::memory_obligation(ledger.write, id, Stage::Embedding),
+                FailureCause::InvalidData,
+            );
+            assert!(matches!(
+                ledger.journal().last().unwrap().event(),
+                WriteEvent::Halted(_)
+            ));
+            assert_released(&ledger, id);
+        }
+
+        #[test]
+        fn pending_reextraction_at_forget_is_listed_and_released() {
+            let (ledger, id) = pending(&[Stage::Extraction]);
+            let extraction =
+                crate::space_derivation::memory_obligation(ledger.write, id, Stage::Extraction);
+            ledger.fail(6, extraction, FailureCause::InvalidData);
+
+            let txn = ledger.db.begin_write().unwrap();
+            let scope = crate::RowScope::from_bytes(7, [2; 16]);
+            crate::test_support::write_memory(&txn, scope, id).unwrap();
+            txn.open_table(MEMORY_WRITES)
+                .unwrap()
+                .remove(id.to_be_bytes())
+                .unwrap();
+            txn.open_table(FAILED_WRITES)
+                .unwrap()
+                .insert(id.to_be_bytes(), ledger.write.key())
+                .unwrap();
+            let reextract = WriteKey::new(8, 1);
+            crate::MetadataDb::apply_positioned_reextract(&txn, scope, id, reextract, 108).unwrap();
+            crate::test_support::hard_forget_memory(&txn, id);
+            assert_listing(&txn, ledger.write, id, true);
+            assert!(txn
+                .open_table(PENDING)
+                .unwrap()
+                .get(reextract.key())
+                .unwrap()
+                .is_none());
+            assert!(txn
+                .open_table(ERASED_WRITES)
+                .unwrap()
+                .get(reextract.key())
+                .unwrap()
+                .is_none());
+            txn.commit().unwrap();
+
+            ledger.run(9, extraction);
+            assert_redacted_completion(&ledger, Stage::Extraction);
+            assert_released(&ledger, id);
+        }
+
+        #[cfg(all(target_os = "linux", not(miri)))]
+        #[test]
+        fn replay_above_durable_point_yields_same_settlement_tables() {
+            use brain_core::{NamespaceId, RequestId, TxnId};
+            use brain_storage::wal::payload::{
+                ForgetMode, ForgetPayload, ForgetReason, SpaceEntityVectorsPayload,
+                SpaceTransactionOperation, SpaceTransactionPayload,
+            };
+            use brain_storage::wal::{DecodeOutcome, Lsn, WalRecord};
+
+            const DURABLE_LSN: u64 = 5;
+            const AT: u64 = 1_700_000_000_000_000_000;
+            let dir = tempfile::tempdir().unwrap();
+            let (db, pin, active) = crate::recovery::reclaim::open_lifecycle_records(dir.path());
+            let identity = pin.identity();
+            let namespace = NamespaceId::from(1u32);
+            let id = MemoryId::pack(1, 1, 1);
+            let write = WriteKey::new(DURABLE_LSN, 0);
+            let txn = db.db().begin_write().unwrap();
+            crate::test_support::write_memory(
+                &txn,
+                crate::RowScope::new(namespace, identity.space()),
+                id,
+            )
+            .unwrap();
+            accept(&txn, write, id, &[Stage::Embedding, Stage::AutoEdges]);
+            crate::memory_embed_enqueue(&txn, id, AT).unwrap();
+            txn.commit().unwrap();
+
+            let txn = db.db().begin_write().unwrap();
+            let checkpoint = txn.ephemeral_savepoint().unwrap();
+            txn.abort().unwrap();
+
+            let group = SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_u128(6)),
+                AT + 1,
+                vec![SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id: id,
+                        request_id: RequestId(uuid::Uuid::from_u128(6)),
+                        space_id: identity.space(),
+                        namespace_id: namespace,
+                        mode: ForgetMode::Hard,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    [6; 32],
+                    AT + 1,
+                )
+                .unwrap()],
+            )
+            .unwrap();
+            let keys = crate::tables::entity_mention::fixture_entity_keys();
+            let frames = crate::memory_frames::MemoryFrameSink::new(
+                pin.generation().frame_paths().unwrap(),
+                identity.space(),
+            );
+            let vectors = crate::SpaceMemoryVectors::new(
+                identity,
+                namespace,
+                [7; 16],
+                AT + 2,
+                vec![crate::MemoryVectorEntry::withdrawn(id)],
+            )
+            .unwrap()
+            .seal(&keys)
+            .unwrap();
+            let mut forget_record = group.wal_record();
+            forget_record.lsn = Lsn(DURABLE_LSN + 1);
+            let mut vector_record = SpaceEntityVectorsPayload::new(
+                identity,
+                namespace,
+                vectors.record().batch(),
+                vectors.record().derived_at_unix_nanos(),
+                vectors.body().to_vec(),
+            )
+            .unwrap()
+            .wal_record();
+            vector_record.lsn = Lsn(DURABLE_LSN + 2);
+            let wal_tail = [forget_record.encode(), vector_record.encode()];
+            let apply_forget = |lsn, group: &SpaceTransactionPayload| {
+                pin.commit_space_transaction_without_keys(&db, namespace, active, lsn, group)
+                    .unwrap();
+            };
+            let apply_vectors = |lsn, vectors: &crate::SealedSpaceMemoryVectors| {
+                let applied = crate::commit_space_memory_vectors(
+                    db.write_txn().unwrap(),
+                    vectors,
+                    &keys,
+                    &frames,
+                    lsn,
+                )
+                .unwrap();
+                assert_eq!(
+                    applied.settlements(),
+                    [(id, crate::MemoryVectorSettlement::Withdrawn)]
+                );
+            };
+            let snapshot = || {
+                let txn = db.read_txn().unwrap();
+                let memories = txn.open_table(ERASED_MEMORIES).unwrap();
+                let writes = txn.open_table(ERASED_WRITES).unwrap();
+                let obligations = txn.open_table(OBLIGATIONS).unwrap();
+                (
+                    memories
+                        .iter()
+                        .unwrap()
+                        .map(|row| {
+                            let (key, value) = row.unwrap();
+                            (key.value(), value.value())
+                        })
+                        .collect::<Vec<_>>(),
+                    writes
+                        .iter()
+                        .unwrap()
+                        .map(|row| {
+                            let (key, value) = row.unwrap();
+                            (key.value(), value.value())
+                        })
+                        .collect::<Vec<_>>(),
+                    obligations
+                        .iter()
+                        .unwrap()
+                        .map(|row| {
+                            let (key, value) = row.unwrap();
+                            (key.value(), value.value())
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            };
+
+            apply_forget(forget_record.lsn, &group);
+            let live_pending = snapshot();
+            assert_eq!(live_pending.0, vec![(id.to_be_bytes(), ())]);
+            assert_eq!(live_pending.1, vec![(write.key(), id.to_be_bytes())]);
+            assert_eq!(live_pending.2.len(), 2);
+            apply_vectors(vector_record.lsn, &vectors);
+            let live_terminal = snapshot();
+            assert_eq!(live_terminal, (vec![], vec![], vec![]));
+
+            let mut txn = db.db().begin_write().unwrap();
+            txn.restore_savepoint(&checkpoint).unwrap();
+            txn.commit().unwrap();
+
+            let decode = |bytes: &[u8]| {
+                let DecodeOutcome::Record { record, consumed } =
+                    WalRecord::decode_one(bytes).unwrap()
+                else {
+                    panic!("expected one complete WAL frame");
+                };
+                assert_eq!(consumed, bytes.len());
+                assert!(record.lsn.raw() > DURABLE_LSN);
+                record
+            };
+            let record = decode(&wal_tail[0]);
+            let group = SpaceTransactionPayload::decode(&record.payload).unwrap();
+            apply_forget(record.lsn, &group);
+            assert_eq!(snapshot(), live_pending);
+            let record = decode(&wal_tail[1]);
+            let payload = SpaceEntityVectorsPayload::from_wal_record(&record).unwrap();
+            let vectors = crate::SealedSpaceMemoryVectors::open(
+                payload.identity(),
+                payload.local_namespace(),
+                payload.batch(),
+                payload.derived_at_unix_nanos(),
+                payload.body(),
+                &keys,
+            )
+            .unwrap();
+            apply_vectors(record.lsn, &vectors);
+            assert_eq!(snapshot(), live_terminal);
+        }
+
+        #[test]
+        fn reclaim_leaves_pending_erased_entry() {
+            let (ledger, id) = pending(&[Stage::Embedding]);
+            forget(&ledger, id);
+            let txn = crate::StatementWriteTransaction::begin(&ledger.db, None).unwrap();
+            crate::recovery::reclaim::reclaim_in_txn(
+                &txn,
+                6,
+                &brain_storage::wal::payload::ReclaimPayload {
+                    slot_id: id.slot(),
+                    old_version: id.version(),
+                    new_version: id.version() + 1,
+                    memory_id: id,
+                    at_unix_nanos: 106,
+                },
+                None,
+            )
+            .unwrap();
+            assert_listing(&txn, ledger.write, id, true);
+            txn.commit().unwrap();
+            ledger.run(
+                7,
+                crate::space_derivation::memory_obligation(ledger.write, id, Stage::Embedding),
+            );
+            assert_redacted_completion(&ledger, Stage::Embedding);
+        }
+
+        #[test]
+        fn non_terminal_transition_keeps_erased_rows() {
+            let (ledger, id) = pending(&[Stage::Embedding, Stage::AutoEdges]);
+            forget(&ledger, id);
+            ledger.run(
+                6,
+                crate::space_derivation::memory_obligation(ledger.write, id, Stage::Embedding),
+            );
+            let txn = ledger.db.begin_write().unwrap();
+            assert_listing(&txn, ledger.write, id, true);
+            assert_eq!(txn.open_table(OBLIGATIONS).unwrap().len().unwrap(), 1);
+        }
+    }
+
     #[test]
     fn a_hard_forget_redacts_every_journal_entry_naming_the_memory_but_its_forget() {
         use crate::tables::memory::flags;
@@ -2119,6 +2506,8 @@ mod tests {
         };
 
         let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        settlement_erased_release::accept(&txn, original_write, erased, &[Stage::Embedding]);
         crate::test_support::write_memory(&txn, crate::RowScope::from_bytes(7, [2; 16]), erased)
             .unwrap();
         append_history_notices(
@@ -2176,7 +2565,7 @@ mod tests {
 
         let items = || {
             let read = db.begin_read().unwrap();
-            let (missed, items) = read_events(&read, 0, 32).unwrap().into_parts();
+            let (missed, items) = read_events(&read, 2, 32).unwrap().into_parts();
             assert_eq!(missed, None);
             items
         };
@@ -2203,7 +2592,7 @@ mod tests {
             ],
         );
         for (index, item) in before_replay.iter().enumerate() {
-            assert_eq!(item.position(), index as u64 + 1);
+            assert_eq!(item.position(), index as u64 + 3);
             assert_eq!(item.attempt(), 0);
             let (write, time) = if index < 5 {
                 (original_write, 10)

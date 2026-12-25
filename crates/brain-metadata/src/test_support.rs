@@ -77,9 +77,26 @@ pub fn write_memory(
     Ok(id)
 }
 
+/// Admit the memory `id` under the write `(lsn, member)` with its stage
+/// obligations outstanding, so the write stays pending until it settles.
+#[cfg(target_os = "linux")]
+pub fn admit_pending_write(wtxn: &WriteTransaction, id: MemoryId, lsn: u64, member: u32) {
+    crate::space_derivation::admit_memory_write(
+        wtxn,
+        id,
+        brain_storage::wal::Lsn(lsn),
+        member,
+        0,
+        false,
+    )
+    .expect("pending write");
+}
+
 /// Record the resident memory `id` as hard-forgotten the way a hard FORGET's
-/// apply does: its row carries the flag and the settlement journal lists it
-/// as erased, so no entry journaled afterwards names it.
+/// apply does: its row carries the flag and its journal entries are redacted.
+/// The settlement journal lists it as erased only while one of its writes
+/// still has outstanding settlement obligations; only then does an entry
+/// journaled afterwards name no memory.
 pub fn hard_forget_memory(wtxn: &WriteTransaction, id: MemoryId) {
     let mut memories = wtxn.open_table(MEMORIES_TABLE).expect("memories table");
     let mut row = memories

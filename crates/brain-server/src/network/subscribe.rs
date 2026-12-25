@@ -1281,6 +1281,7 @@ mod slot_reclaim_tests {
             .unwrap();
         let txn = db.begin_write().unwrap();
         let memory_id = MemoryId::pack(7, 1, 1);
+        test_support::admit_pending_write(&txn, memory_id, 1, 0);
         test_support::write_memory(&txn, RowScope::from_bytes(7, [2; 16]), memory_id).unwrap();
         test_support::hard_forget_memory(&txn, memory_id);
         let changes: [_; 4] = std::array::from_fn(|_| HistoryEvent {

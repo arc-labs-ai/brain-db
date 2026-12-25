@@ -142,7 +142,6 @@ pub fn reclaim_in_txn(
     }
     // By-id cleanup is safe even if a prior apply already removed the row.
     crate::space_derivation::remove_memory_write_identity(wtxn, p.memory_id).map_err(transient)?;
-    crate::space_settlement::release_erased_memory(wtxn, p.memory_id).map_err(transient)?;
     memory_payload::remove_artifacts(wtxn, p.memory_id).map_err(transient)?;
     purge_memory_source(wtxn, p.memory_id).map_err(transient)?;
     purge_adjacent_edges(
@@ -358,6 +357,9 @@ fn strip_undo_rows(
     }
     Ok(())
 }
+
+#[cfg(all(test, not(miri), target_os = "linux"))]
+pub use super::tests::open_lifecycle_records;
 
 #[cfg(all(test, not(miri)))]
 mod tests {
