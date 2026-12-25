@@ -17,7 +17,7 @@ use tantivy::collector::TopDocs;
 use tantivy::directory::{Directory, WatchCallback, WatchHandle};
 use tantivy::query::{
     BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, Occur, PhraseQuery, Query, QueryParser,
-    RangeQuery, TermQuery, TermSetQuery,
+    RangeQuery, TermQuery,
 };
 use tantivy::schema::document::CompactDocValue;
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
@@ -261,6 +261,16 @@ pub enum LexicalDocumentKind {
     Occurrence = 1,
     Relationship = 2,
     GeneratedQuestion = 3,
+}
+
+impl LexicalDocumentKind {
+    /// Every kind of derived document; a document holding derived text is of
+    /// exactly one of them.
+    pub const ALL: [Self; 3] = [
+        Self::Occurrence,
+        Self::Relationship,
+        Self::GeneratedQuestion,
+    ];
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1072,11 +1082,11 @@ fn build_query(
                 let field = schema
                     .get_field("session")
                     .map_err(|e| LexicalError::Internal(format!("context field: {e}")))?;
-                clauses.push(filter_clause(Box::new(TermSetQuery::new(
+                clauses.push(filter_clause(any_term(
                     f.session_ids
                         .iter()
                         .map(|session| Term::from_field_u64(field, *session)),
-                ))));
+                )));
             }
             memory_filters(f, &schema, &mut clauses)?;
         }
@@ -1166,6 +1176,24 @@ fn field(schema: &Schema, name: &str) -> Result<Field, LexicalError> {
         .map_err(|error| LexicalError::Internal(format!("{name} field: {error}")))
 }
 
+/// Matches the documents that hold any of `terms`. Each term's postings are
+/// read as its scorer advances, so a conjunction with a more selective
+/// clause seeks into them and reads nothing for the documents that clause
+/// rejects; no scorer gathers every document holding a term up front.
+fn any_term(terms: impl IntoIterator<Item = Term>) -> Box<dyn Query> {
+    Box::new(BooleanQuery::new(
+        terms
+            .into_iter()
+            .map(|term| {
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>,
+                )
+            })
+            .collect(),
+    ))
+}
+
 fn filter_clause(query: Box<dyn Query>) -> (Occur, Box<dyn Query>) {
     (Occur::Must, Box::new(ConstScoreQuery::new(query, 0.0)))
 }
@@ -1206,20 +1234,40 @@ impl DerivedSearchFields {
         let text = QueryParser::for_index(searcher.index(), vec![self.text])
             .parse_query(text)
             .map_err(|error| LexicalError::QueryParseFailed(error.to_string()))?;
-        let kinds = TermSetQuery::new(
-            kinds
-                .iter()
-                .map(|&kind| Term::from_field_u64(self.kind, kind as u64)),
-        );
-        let mut clauses = vec![(Occur::Must, text), filter_clause(Box::new(kinds))];
+        let mut clauses = vec![(Occur::Must, text)];
+        clauses.extend(self.kind_clause(kinds));
         if !sessions.is_empty() {
-            clauses.push(filter_clause(Box::new(TermSetQuery::new(
+            clauses.push(filter_clause(any_term(
                 sessions
                     .iter()
                     .map(|&session| Term::from_field_u64(self.session, session)),
-            ))));
+            )));
         }
         Ok(BooleanQuery::new(clauses))
+    }
+
+    /// The clause admitting only documents of `kinds`. Every document the
+    /// text clause matches holds derived text, so it is of exactly one
+    /// [`LexicalDocumentKind`]: the clause names whichever side is smaller,
+    /// requiring one of the asked kinds or excluding the others, and reads
+    /// the postings of that side alone. None when every kind is asked.
+    fn kind_clause(&self, kinds: &[LexicalDocumentKind]) -> Option<(Occur, Box<dyn Query>)> {
+        let (asked, others): (Vec<_>, Vec<_>) = LexicalDocumentKind::ALL
+            .into_iter()
+            .partition(|kind| kinds.contains(kind));
+        let terms = |kinds: &[LexicalDocumentKind]| {
+            kinds
+                .iter()
+                .map(|&kind| Term::from_field_u64(self.kind, kind as u64))
+                .collect::<Vec<_>>()
+        };
+        if others.is_empty() {
+            None
+        } else if asked.len() <= others.len() {
+            Some(filter_clause(any_term(terms(&asked))))
+        } else {
+            Some((Occur::MustNot, any_term(terms(&others))))
+        }
     }
 
     /// The number of distinct source memories whose live facts or derived

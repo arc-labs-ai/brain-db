@@ -1688,11 +1688,7 @@ fn commit_statements(
     shard.statements.bump_commit_generation();
 }
 
-const DERIVED_KINDS: [super::LexicalDocumentKind; 3] = [
-    super::LexicalDocumentKind::Occurrence,
-    super::LexicalDocumentKind::Relationship,
-    super::LexicalDocumentKind::GeneratedQuestion,
-];
+const DERIVED_KINDS: [super::LexicalDocumentKind; 3] = super::LexicalDocumentKind::ALL;
 
 type StatementHits = Vec<(StatementId, u32, f32)>;
 
@@ -2158,4 +2154,82 @@ fn a_tied_shortlist_prefers_lower_ids_across_both_searchers() {
         ]
     );
     assert_eq!(facts[0].2, facts[1].2);
+}
+
+/// Incident notes in three kinds of derived documents: a derived search asked
+/// for any set of kinds returns exactly the documents of those kinds that
+/// hold the cue, in the order and with the scores the search over every kind
+/// gives them. Its kind clause names at most one kind (the asked one, or the
+/// one excluded), so the clause reads that kind's postings only as the text
+/// clause advances, however many documents of the other kinds the index
+/// holds.
+#[test]
+fn a_derived_search_returns_exactly_the_asked_kinds_and_its_filter_names_at_most_one_kind() {
+    let (_dir, shard, retriever) = fresh();
+    let source = MemoryId::pack(0, 1, 0);
+    let documents = (1..=12u8)
+        .map(|id| {
+            let kind = DERIVED_KINDS[usize::from(id) % 3];
+            let text = match id % 4 {
+                0 => "the outage outage outage was paged".to_owned(),
+                1 => "the outage outage was paged".to_owned(),
+                2 => "the outage was paged".to_owned(),
+                _ => "the rollback was paged".to_owned(),
+            };
+            overlay_derived(id, source, &text, kind, 0)
+        })
+        .collect();
+    publish_statements(&shard, documents);
+    let search = |kinds: &[super::LexicalDocumentKind]| {
+        retriever
+            .retrieve_derived_statements(
+                SpaceAddress::new(NS, home()),
+                shard.statements.identity(),
+                &term_query("outage"),
+                kinds,
+                &StatementTail::default(),
+                &LexicalRetrieverConfig::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| {
+                let (_, id, kind, _, score) = hit.into_parts();
+                (id, kind, score)
+            })
+            .collect::<Vec<_>>()
+    };
+    let every = search(&DERIVED_KINDS);
+    assert_eq!(every.len(), 9, "{every:?}");
+    let fields = super::DerivedSearchFields::resolve(&crate::statements_schema()).unwrap();
+    for mask in 1..8usize {
+        let asked: Vec<_> = DERIVED_KINDS
+            .into_iter()
+            .enumerate()
+            .filter(|(at, _)| mask & (1 << at) != 0)
+            .map(|(_, kind)| kind)
+            .collect();
+        let expected: Vec<_> = every
+            .iter()
+            .copied()
+            .filter(|(_, kind, _)| asked.contains(kind))
+            .collect();
+        assert_eq!(search(&asked), expected, "{asked:?}");
+
+        let clause = fields.kind_clause(&asked);
+        let mut named = 0;
+        if let Some((occur, query)) = &clause {
+            query.query_terms(&mut |_, _| named += 1);
+            let expected_occur = if asked.len() == 1 {
+                tantivy::query::Occur::Must
+            } else {
+                tantivy::query::Occur::MustNot
+            };
+            assert_eq!(*occur, expected_occur, "{asked:?}");
+        }
+        assert_eq!(
+            named,
+            usize::from(asked.len() < DERIVED_KINDS.len()),
+            "{asked:?}"
+        );
+    }
 }
