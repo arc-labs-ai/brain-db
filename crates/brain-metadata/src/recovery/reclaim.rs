@@ -142,6 +142,7 @@ pub fn reclaim_in_txn(
     }
     // By-id cleanup is safe even if a prior apply already removed the row.
     crate::space_derivation::remove_memory_write_identity(wtxn, p.memory_id).map_err(transient)?;
+    crate::space_settlement::release_erased_memory(wtxn, p.memory_id).map_err(transient)?;
     memory_payload::remove_artifacts(wtxn, p.memory_id).map_err(transient)?;
     purge_memory_source(wtxn, p.memory_id).map_err(transient)?;
     purge_adjacent_edges(

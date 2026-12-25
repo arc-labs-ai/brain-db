@@ -1237,12 +1237,11 @@ mod slot_reclaim_tests {
 
     #[tokio::test]
     async fn a_redacted_journal_entry_is_a_history_change_that_names_no_memory() {
-        use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
         use brain_metadata::{
             append_history, read_events, test_support, HistoryChange, HistoryEvent,
             HistoryRetention, RowScope, WriteKey,
         };
-        use redb::{ReadableDatabase, ReadableTable};
+        use redb::ReadableDatabase;
 
         let db = redb::Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
@@ -1250,13 +1249,7 @@ mod slot_reclaim_tests {
         let txn = db.begin_write().unwrap();
         let memory_id = MemoryId::pack(7, 1, 1);
         test_support::write_memory(&txn, RowScope::from_bytes(7, [2; 16]), memory_id).unwrap();
-        {
-            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            let key = memory_id.to_be_bytes();
-            let mut row = memories.get(key).unwrap().unwrap().value();
-            row.set_flag(flags::HARD_FORGOTTEN, true);
-            memories.insert(key, row).unwrap();
-        }
+        test_support::hard_forget_memory(&txn, memory_id);
         let changes: [_; 4] = std::array::from_fn(|_| HistoryEvent {
             change: HistoryChange::Restored,
             by_memory: None,

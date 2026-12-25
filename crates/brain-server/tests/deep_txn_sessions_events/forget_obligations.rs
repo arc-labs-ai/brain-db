@@ -96,7 +96,6 @@ async fn a_hard_forget_leaves_no_journal_obligation_naming_the_erased_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "bug: an obligation of a hard-forgotten memory settled after the forget is journaled naming it; the append path does not redact"]
 async fn obligations_settled_after_a_hard_forget_name_no_erased_memory() {
     let node = Node::start().await;
     let mut client = node.client().await;

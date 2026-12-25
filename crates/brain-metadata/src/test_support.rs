@@ -77,6 +77,22 @@ pub fn write_memory(
     Ok(id)
 }
 
+/// Record the resident memory `id` as hard-forgotten the way a hard FORGET's
+/// apply does: its row carries the flag and the settlement journal lists it
+/// as erased, so no entry journaled afterwards names it.
+pub fn hard_forget_memory(wtxn: &WriteTransaction, id: MemoryId) {
+    let mut memories = wtxn.open_table(MEMORIES_TABLE).expect("memories table");
+    let mut row = memories
+        .get(id.to_be_bytes())
+        .expect("memory row")
+        .expect("memory is resident")
+        .value();
+    row.set_flag(crate::tables::memory::flags::HARD_FORGOTTEN, true);
+    memories.insert(id.to_be_bytes(), &row).expect("memory row");
+    drop(memories);
+    crate::space_settlement::erase_memory_from_journal(wtxn, id).expect("journal erasure");
+}
+
 /// Store `text` as the source text of the resident memory `id`, sealed under
 /// the fixture entity keys, so a citation of the memory can be resolved.
 pub fn write_memory_text(wtxn: &WriteTransaction, id: MemoryId, text: &str) {

@@ -15,7 +15,6 @@ pub mod observations;
 use observations::{register, Observation};
 
 use crate::space_history::HistoryForgetMode;
-use crate::tables::memory::MEMORIES_TABLE;
 use crate::{PublishedSpaceRecords, SpaceRecordsError};
 
 type RootKey = (u64, u32);
@@ -33,6 +32,11 @@ const FAILURE_ORDER: TableDefinition<FailureOrder, ()> =
     TableDefinition::new("__settlement_failure_order");
 const APPLIED: TableDefinition<OperationRow, ()> = TableDefinition::new("__settlement_applied");
 const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("__settlement_journal");
+/// Memories whose hard forget has applied and whose rows are not yet
+/// reclaimed. A journal entry appended while a memory is listed here never
+/// names it; the list holds at most one key per retained hard-forgotten row.
+const ERASED_MEMORIES: TableDefinition<[u8; 16], ()> =
+    TableDefinition::new("__settlement_erased_memories");
 
 const PIPELINES: TableDefinition<RootKey, &[u8]> = TableDefinition::new("__settlement_pipelines");
 const INACTIVE_PIPELINES: TableDefinition<RootKey, &[u8]> =
@@ -1710,12 +1714,14 @@ fn skipped_extraction(
         .and_then(|pipeline| pipeline.skipped_extraction()))
 }
 
-/// Remove references to a hard-forgotten memory from retained journal rows.
+/// Remove references to a hard-forgotten memory from retained journal rows,
+/// and list it as erased so no entry appended later names it.
 pub fn erase_memory_from_journal(
     txn: &WriteTransaction,
     memory_id: brain_core::MemoryId,
 ) -> Result<(), SettlementError> {
     let memory_id = memory_id.to_be_bytes();
+    txn.open_table(ERASED_MEMORIES)?.insert(memory_id, ())?;
     let mut has_summary = false;
     let mut has_journal = false;
     for table in txn.list_tables()? {
@@ -1749,6 +1755,25 @@ pub fn erase_memory_from_journal(
     Ok(())
 }
 
+/// Drop a reclaimed memory from the erased list: its row is gone, and no
+/// pipeline obligation or history notice is journaled for it again.
+pub fn release_erased_memory(
+    txn: &WriteTransaction,
+    memory_id: brain_core::MemoryId,
+) -> Result<(), SettlementError> {
+    txn.open_table(ERASED_MEMORIES)?
+        .remove(memory_id.to_be_bytes())?;
+    Ok(())
+}
+
+/// Whether `item` names a memory whose hard forget has applied.
+fn names_erased_memory(
+    erased: &impl ReadableTable<[u8; 16], ()>,
+    item: [u8; 16],
+) -> Result<bool, SettlementError> {
+    Ok(erased.get(item)?.is_some())
+}
+
 /// Append notices for history changes admitted by the history replay guard.
 pub fn append_history_notices(
     txn: &WriteTransaction,
@@ -1762,13 +1787,9 @@ pub fn append_history_notices(
     }
     let mut table = txn.open_table(SUMMARY)?;
     let mut summary = decode_summary(&table)?;
-    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let erased = txn.open_table(ERASED_MEMORIES)?;
     summary.append_events(txn, events, |position, event| {
-        let event = event.redact_erased_memory(|id| {
-            Ok(memories
-                .get(id)?
-                .is_some_and(|row| row.value().is_hard_forgotten()))
-        })?;
+        let event = event.redact_erased_memory(|id| names_erased_memory(&erased, id))?;
         Ok(JournalItem {
             position,
             write: operation,
@@ -1987,7 +2008,9 @@ pub fn apply_transition(
         });
     }
 
+    let erased = txn.open_table(ERASED_MEMORIES)?;
     summary.append_events(txn, effects.events.into_iter(), |position, event| {
+        let event = event.redact_erased_memory(|id| names_erased_memory(&erased, id))?;
         let item = JournalItem {
             position,
             write,
@@ -2056,6 +2079,8 @@ pub fn apply_transition(
 #[cfg(test)]
 mod tests {
     use redb::{Database, ReadableDatabase, ReadableTableMetadata};
+
+    use crate::tables::memory::MEMORIES_TABLE;
 
     use super::*;
 
