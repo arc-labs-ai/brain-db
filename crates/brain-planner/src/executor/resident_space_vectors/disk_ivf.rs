@@ -11,7 +11,17 @@ use brain_storage::vector_index::{
 };
 use parking_lot::Mutex;
 
+use brain_index::rabitq::CodeBits;
+use brain_metadata::tables::memory_ivf_pending::{PendingIndexError, PendingReader};
+
+use super::disk_ivf_build::DISK_IVF_CODE_BITS;
+use super::disk_ivf_tail::DiskIvfTails;
 use crate::query::{lists_for_target, IvfAccess, IvfReady, RecallTarget};
+
+/// The code width the base build encodes, which tails share with their view.
+fn view_code_bits() -> CodeBits {
+    CodeBits::new(DISK_IVF_CODE_BITS).expect("the build's code width is a valid RaBitQ width")
+}
 
 mod payload;
 
@@ -191,7 +201,9 @@ impl DiskIvfView {
         self.resident_bytes
     }
 
-    fn plan_access(&self, target: RecallTarget, backlog_rows: u64) -> IvfAccess {
+    /// The planner's offer from this view: its calibrated depth for `target`
+    /// and its chunk totals, with `backlog_rows` pending rows past its tails.
+    pub fn plan_access(&self, target: RecallTarget, backlog_rows: u64) -> IvfAccess {
         let Some(lists) = NonZeroU64::new(self.lists()) else {
             return IvfAccess::Unavailable;
         };
@@ -493,8 +505,46 @@ enum State {
     Absent,
     Building,
     Loading { seq: u64 },
-    Ready { view: Arc<DiskIvfView> },
+    Ready(PinnedIvf),
     OverBudget { seq: u64, bytes: u64 },
+}
+
+/// One loaded view and the tail codes kept beside it. A probe holds a pin for
+/// its whole run, so the view, its tails and their budget reservations stay
+/// while it reads.
+#[derive(Clone)]
+pub struct PinnedIvf {
+    view: Arc<DiskIvfView>,
+    tails: Arc<DiskIvfTails>,
+}
+
+impl PinnedIvf {
+    pub fn view(&self) -> &Arc<DiskIvfView> {
+        &self.view
+    }
+
+    pub fn tails(&self) -> &DiskIvfTails {
+        &self.tails
+    }
+
+    /// Pending rows of this view's generation past its tails, counted on
+    /// `txn` without reading a row: the rows not placed through the view's
+    /// sequence, less the tail prefix.
+    ///
+    /// # Errors
+    /// The pending index cannot be read.
+    pub fn backlog_rows(&self, txn: &redb::ReadTransaction) -> Result<u64, PendingIndexError> {
+        let pending = PendingReader::open(txn)?.count(self.view.sequence())?;
+        Ok(pending.saturating_sub(self.tails.len() as u64))
+    }
+}
+
+impl std::ops::Deref for PinnedIvf {
+    type Target = DiskIvfView;
+
+    fn deref(&self) -> &DiskIvfView {
+        &self.view
+    }
 }
 
 impl State {
@@ -503,7 +553,7 @@ impl State {
             Self::Absent => DiskIvfState::Absent,
             Self::Building => DiskIvfState::Building,
             Self::Loading { .. } => DiskIvfState::Loading,
-            Self::Ready { view } => DiskIvfState::Ready {
+            Self::Ready(PinnedIvf { view, .. }) => DiskIvfState::Ready {
                 lists: view.lists(),
                 codes: view.codes(),
                 dead: view.dead(),
@@ -601,7 +651,7 @@ impl DiskIvf {
         let previous = {
             let mut slot = self.slot.lock();
             let seq = match &slot.state {
-                State::Ready { view } if view.sequence() >= seq => return,
+                State::Ready(pin) if pin.view.sequence() >= seq => return,
                 State::Loading { seq: published } | State::OverBudget { seq: published, .. } => {
                     seq.max(*published)
                 }
@@ -662,13 +712,17 @@ impl DiskIvf {
         }
 
         let bytes = view.resident_bytes();
+        // Tails start empty: their bound comes from a recall's measured share, which a
+        // load does not have, so every pending row is scanned exactly as backlog.
+        let tails = Arc::new(DiskIvfTails::empty(&view, view_code_bits()));
         // The budget may evict another view, including one owned by this generation.
         let next = match budget.pin(bytes) {
             Some(reservation) => {
                 view.reservation = Some(reservation);
-                State::Ready {
+                State::Ready(PinnedIvf {
                     view: Arc::new(view),
-                }
+                    tails,
+                })
             }
             None => State::OverBudget { seq, bytes },
         };
@@ -680,9 +734,9 @@ impl DiskIvf {
         slot.state.snapshot()
     }
 
-    pub fn pin(&self) -> Option<Arc<DiskIvfView>> {
+    pub fn pin(&self) -> Option<PinnedIvf> {
         match &self.slot.lock().state {
-            State::Ready { view } => Some(Arc::clone(view)),
+            State::Ready(pin) => Some(pin.clone()),
             _ => None,
         }
     }
@@ -693,7 +747,7 @@ impl DiskIvf {
     #[must_use]
     pub fn plan_access(&self, target: RecallTarget, backlog_rows: u64) -> IvfAccess {
         let view = match &self.slot.lock().state {
-            State::Ready { view } => Arc::clone(view),
+            State::Ready(pin) => Arc::clone(&pin.view),
             State::OverBudget { .. } => return IvfAccess::OverBudget,
             State::Absent | State::Building | State::Loading { .. } => {
                 return IvfAccess::Unavailable;
@@ -705,7 +759,7 @@ impl DiskIvf {
     pub fn evict_if_idle(&self) -> bool {
         let previous = {
             let mut slot = self.slot.lock();
-            let State::Ready { view } = &slot.state else {
+            let State::Ready(PinnedIvf { view, .. }) = &slot.state else {
                 return false;
             };
             if Arc::strong_count(view) != 1 {

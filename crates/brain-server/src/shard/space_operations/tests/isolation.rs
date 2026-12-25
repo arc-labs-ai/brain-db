@@ -178,7 +178,7 @@ fn listed(items: &[MemoryListItem]) -> Vec<u128> {
 
 /// A request context whose embedder answers every cue with the fixture's
 /// vector, over the fixture's own namespace stores.
-fn recall_context(fixture: &Fixture) -> brain_ops::OpsContext {
+pub fn recall_context(fixture: &Fixture) -> brain_ops::OpsContext {
     let (index, writer) =
         brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
     let writer = Arc::new(brain_ops::RealWriterHandle::new(

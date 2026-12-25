@@ -8,14 +8,6 @@
 //! then loads the published view under the shard's vector budget. A build
 //! that fails leaves the index absent, so a later plan asks again.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "recall starts the build when its plan asks for the disk tier"
-    )
-)]
-
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 

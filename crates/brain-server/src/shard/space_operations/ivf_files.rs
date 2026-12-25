@@ -1,0 +1,672 @@
+//! A recall's disk IVF lane on the shard: the files it reads and the blocking
+//! steps around those reads.
+//!
+//! A recall opens its records snapshot, pins the generation's loaded disk view
+//! and plans on that snapshot. When the plan probes the disk index, blocking
+//! CPU steps alternate with I/O rounds the shard awaits: the probed chunks,
+//! then the rerank rows beside the snapshot's admission re-read, then the rest
+//! of the recall on the same snapshot with the lane's candidates. Every chunk
+//! and row byte comes from batched page reads, one batch per segment file and
+//! round; nothing on this path reads a chunk or row on the blocking pool.
+//!
+//! Before each round the lane checks its share and the request deadline. Past
+//! either, the round is skipped and the probe finishes with what it holds: no
+//! candidates before the chunk round, the index estimates (re-read on the
+//! snapshot) before the row round. The answer then reports the lane partial.
+//!
+//! The page files belong to the shard's executor: one registry of chunk
+//! segments and one of vector frame segments per resident generation, kept for
+//! the shard thread (as the blocking pool handle is) and dropped, with their
+//! descriptors closed on the executor, once the generation leaves residency.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use brain_metadata::GenerationReadKeys;
+use brain_ops::handlers::recall::RecallTxnContext;
+use brain_ops::handlers::recall::{PlannedResidentRecall, ResidentRecall, ResidentRecallStages};
+use brain_ops::OpError;
+use brain_planner::executor::{
+    with_vector_snapshot_on, BacklogBound, Done, IvfOffer, ListStep, ListsRead, PendingTier,
+    PinnedIvf, Planned, PreparedVectorLane, ProbeError, QueryDeadline, RecallSnapshot,
+    ResidentSpaceRead, ResidentSpaceVectors, RoundTiming, RowsRead, SpaceIvfKeys,
+    SpaceVectorsError, VectorAccessCosts, VectorBudget,
+};
+use brain_planner::query::{VectorAccess, VectorPath};
+use brain_protocol::ops::memory::RecallResponseFrame;
+use brain_storage::page_source::{Extent, PageSource};
+use brain_storage::vector_index::{SegmentRegistry, SegmentReleaseQueue, SegmentSet};
+use brain_storage::SpaceIdentity;
+
+use super::errors::unavailable;
+use super::reads::execute_recall_on;
+
+thread_local! {
+    /// The shard's open disk IVF files, per resident generation. A shard is one executor
+    /// thread, and a page file is read only on the executor that opened it.
+    static SHARD_FILES: RefCell<HashMap<SpaceIdentity, GenerationFiles>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The segment descriptors one resident generation's probes share.
+#[derive(Clone)]
+struct GenerationFiles {
+    owner: Weak<ResidentSpaceVectors>,
+    chunks: SegmentRegistry,
+    frames: SegmentRegistry,
+}
+
+/// The registries of `vectors`' generation, created on first use. Generations that left
+/// residency give up theirs, and their descriptors close on the executor.
+fn generation_files(
+    identity: SpaceIdentity,
+    vectors: &Arc<ResidentSpaceVectors>,
+) -> GenerationFiles {
+    let (files, evicted) = SHARD_FILES.with(|shard| {
+        let mut shard = shard.borrow_mut();
+        let mut evicted = Vec::new();
+        shard.retain(|_, files| {
+            let resident = files.owner.strong_count() > 0;
+            if !resident {
+                evicted.push(files.clone());
+            }
+            resident
+        });
+        let files = shard
+            .entry(identity)
+            .or_insert_with(|| GenerationFiles {
+                owner: Arc::downgrade(vectors),
+                chunks: SegmentRegistry::new(),
+                frames: SegmentRegistry::new(),
+            })
+            .clone();
+        (files, evicted)
+    });
+    for files in evicted {
+        let queues = [files.chunks.release_queue(), files.frames.release_queue()];
+        drop(files);
+        glommio::spawn_local(close_released(queues)).detach();
+    }
+    files
+}
+
+/// Close every released descriptor on the executor. Removing a retired chunk segment's
+/// file belongs to the build seat that retires it; no probe retires one.
+async fn close_released(queues: [SegmentReleaseQueue; 2]) {
+    for queue in queues {
+        for released in queue.take_released() {
+            match released.close().await {
+                Ok(Some(removal)) => tracing::debug!(
+                    segment = removal.segment(),
+                    "retired disk ivf segment released; its file waits for the build seat"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(error = %error, "disk ivf segment close failed"),
+            }
+        }
+    }
+}
+
+/// What a recall reads on its blocking steps: the generation, its keys and costs, and the
+/// one records snapshot every step of the recall reads.
+struct RecallRun {
+    reader: ResidentSpaceRead,
+    keys: Arc<GenerationReadKeys>,
+    vectors: Arc<ResidentSpaceVectors>,
+    costs: Arc<VectorAccessCosts>,
+    budget: Arc<VectorBudget>,
+    deadline: QueryDeadline,
+}
+
+/// The recall's inputs from the handler.
+pub struct RecallLane {
+    pub reader: ResidentSpaceRead,
+    pub keys: Arc<GenerationReadKeys>,
+    pub vectors: Arc<ResidentSpaceVectors>,
+    pub costs: Arc<VectorAccessCosts>,
+    pub budget: Arc<VectorBudget>,
+    pub deadline: QueryDeadline,
+    /// Ends the lane's share at its chunk round, so the probe answers from its estimates.
+    #[cfg(test)]
+    pub share_ends_after_lists: bool,
+}
+
+/// How a recall ended: its answer, the stage ends it recorded, and its plan's vector access.
+pub struct RecallEnd {
+    pub result: Result<RecallResponseFrame, OpError>,
+    pub stages: ResidentRecallStages,
+    pub access: Option<VectorAccess>,
+}
+
+/// A planned recall whose lane probes the disk index.
+struct ProbePlan {
+    planned: PlannedResidentRecall,
+    snapshot: Arc<RecallSnapshot<GenerationReadKeys>>,
+    pin: PinnedIvf,
+    access: VectorAccess,
+    probe: Planned,
+    share_from: Instant,
+}
+
+enum PlanStep {
+    Answered(Result<RecallResponseFrame, OpError>, Option<VectorAccess>),
+    Probe(Box<ProbePlan>),
+}
+
+/// Run `query` on the lane's generation: plan and answer in one blocking step, or drive the
+/// disk probe the plan chose and answer with its candidates.
+pub async fn run_recall(
+    lane: RecallLane,
+    query: ResidentRecall,
+    txn_context: Option<RecallTxnContext>,
+) -> RecallEnd {
+    #[cfg(test)]
+    let share_ends_after_lists = lane.share_ends_after_lists;
+    let run = Arc::new(RecallRun {
+        reader: lane.reader,
+        keys: lane.keys,
+        vectors: lane.vectors,
+        costs: lane.costs,
+        budget: lane.budget,
+        deadline: lane.deadline,
+    });
+    let span = tracing::Span::current();
+    let (step, mut stages) = brain_blocking::spawn({
+        let run = Arc::clone(&run);
+        let span = span.clone();
+        move || {
+            span.in_scope(|| {
+                let mut stages = ResidentRecallStages::default();
+                let step = plan_step(&run, query, txn_context, &mut stages);
+                (step, stages)
+            })
+        }
+    })
+    .await;
+    let plan = match step {
+        Ok(PlanStep::Answered(result, access)) => {
+            return RecallEnd {
+                result,
+                stages,
+                access,
+            }
+        }
+        Ok(PlanStep::Probe(plan)) => plan,
+        Err(error) => {
+            return RecallEnd {
+                result: Err(error),
+                stages,
+                access: None,
+            }
+        }
+    };
+    let access = Some(plan.access);
+    #[cfg(not(test))]
+    let share_ends_after_lists = false;
+    let result = probe(&run, *plan, &mut stages, share_ends_after_lists, &span).await;
+    RecallEnd {
+        result,
+        stages,
+        access,
+    }
+}
+
+/// Open the snapshot, offer the pinned disk view, plan, and either answer or prepare the
+/// probe's first round.
+fn plan_step(
+    run: &RecallRun,
+    query: ResidentRecall,
+    txn_context: Option<RecallTxnContext>,
+    stages: &mut ResidentRecallStages,
+) -> Result<PlanStep, OpError> {
+    let snapshot = run
+        .reader
+        .open_recall_snapshot(Arc::clone(&run.keys))
+        .map_err(unavailable)?;
+    let offer = match run.vectors.disk_ivf().pin() {
+        Some(pin) => {
+            let backlog = pin
+                .backlog_rows(snapshot.records().phase().transaction())
+                .map_err(unavailable)?;
+            Some(IvfOffer::new(pin, backlog))
+        }
+        None => None,
+    };
+    let query = query.with_occurrence_names(Arc::clone(&run.keys));
+    let query = match &offer {
+        Some(offer) => query.with_ivf_offer(offer.clone()),
+        None => query,
+    };
+    let planned = query.plan(&run.reader, &run.deadline, txn_context)?;
+    let access = planned.vector_access();
+    let (Some(access), Some(offer)) = (access, offer) else {
+        let result =
+            execute_recall_on(planned, &run.reader, &snapshot, None, &run.deadline, stages);
+        return Ok(PlanStep::Answered(result, access));
+    };
+    let VectorPath::Ivf { lists } = access.path() else {
+        let result =
+            execute_recall_on(planned, &run.reader, &snapshot, None, &run.deadline, stages);
+        return Ok(PlanStep::Answered(result, Some(access)));
+    };
+    let (Some((_, vector)), Some(share_from)) =
+        (planned.query_vector(), planned.vector_share_start())
+    else {
+        return Err(unavailable(
+            "a disk probe plan carries the cue vector and its share start",
+        ));
+    };
+    let share = access.share().unwrap_or_else(|| {
+        run.deadline
+            .expires_at()
+            .saturating_duration_since(share_from)
+    });
+    let pin = offer.pin().clone();
+    let probe = Planned::new(
+        Arc::clone(pin.view()),
+        *vector,
+        lists,
+        planned.page_limit(),
+        share,
+        &run.budget,
+    )
+    .map_err(|error| probe_failed(&run.vectors, error))?;
+    Ok(PlanStep::Probe(Box::new(ProbePlan {
+        planned,
+        snapshot: Arc::new(snapshot),
+        pin,
+        access,
+        probe,
+        share_from,
+    })))
+}
+
+/// The probe's lane time and whether its share or the request deadline has ended.
+struct LaneClock {
+    share_from: Instant,
+    share: Duration,
+}
+
+impl LaneClock {
+    /// The lane's elapsed time for a round, reported as the whole share once the request
+    /// deadline has passed, so the probe finishes with what it holds.
+    fn elapsed(&self, deadline: &QueryDeadline) -> Duration {
+        let elapsed = self.share_from.elapsed();
+        if deadline.check().is_err() {
+            elapsed.max(self.share)
+        } else {
+            elapsed
+        }
+    }
+
+    fn expired(&self, deadline: &QueryDeadline) -> bool {
+        self.elapsed(deadline) >= self.share
+    }
+}
+
+/// Bytes one round read, in request order, with each extent's span in the shared buffer.
+struct RoundPages {
+    buffer: Vec<u8>,
+    spans: Vec<Range<usize>>,
+}
+
+impl RoundPages {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer.clear();
+        self.spans.clear();
+    }
+
+    /// One page per extent.
+    fn pages(&self) -> Vec<&[u8]> {
+        self.spans
+            .iter()
+            .map(|span| &self.buffer[span.clone()])
+            .collect()
+    }
+
+    /// One page per row: the row's consecutive head and record extents.
+    fn row_pages(&self) -> Vec<&[u8]> {
+        self.spans
+            .chunks_exact(2)
+            .map(|pair| &self.buffer[pair[0].start..pair[1].end])
+            .collect()
+    }
+}
+
+async fn probe(
+    run: &Arc<RecallRun>,
+    plan: ProbePlan,
+    stages: &mut ResidentRecallStages,
+    share_ends_after_lists: bool,
+    span: &tracing::Span,
+) -> Result<RecallResponseFrame, OpError> {
+    let ProbePlan {
+        planned,
+        snapshot,
+        pin,
+        access,
+        probe,
+        share_from,
+    } = plan;
+    let clock = LaneClock {
+        share_from,
+        share: access.share().unwrap_or(Duration::MAX),
+    };
+    let identity = run.reader.identity();
+    let files = generation_files(identity, &run.vectors);
+    let paths = run.reader.frame_paths().map_err(unavailable)?;
+    // One buffer carries both rounds' bytes into their blocking steps.
+    let mut pages = RoundPages::new();
+
+    let lists_timing = if clock.expired(&run.deadline) {
+        RoundTiming::new(clock.elapsed(&run.deadline), Duration::ZERO, None)
+    } else {
+        let reads: Vec<(u64, Extent)> = probe
+            .chunk_reads()
+            .iter()
+            .map(|read| (read.pointer().segment(), read.extent()))
+            .collect();
+        let started = Instant::now();
+        let set = files
+            .chunks
+            .pin(segments(&reads).map(|segment| (segment, paths.memory_ivf_chunk_segment(segment))))
+            .await
+            .map_err(unavailable)?;
+        read_round(&set, &reads, &mut pages).await?;
+        let io_wait = started.elapsed();
+        RoundTiming::new(clock.elapsed(&run.deadline), io_wait, None)
+    };
+
+    let bound = run.costs.backlog_bound(&access);
+    let stepped = Instant::now();
+    let (step, returned, ran) = brain_blocking::spawn({
+        let run = Arc::clone(run);
+        let snapshot = Arc::clone(&snapshot);
+        let pin = pin.clone();
+        let span = span.clone();
+        move || {
+            span.in_scope(|| {
+                let started = Instant::now();
+                let step = read_lists(&run, &snapshot, &pin, probe, &pages, bound, lists_timing);
+                (step, pages, started.elapsed())
+            })
+        }
+    })
+    .await;
+    let hop = stepped.elapsed().saturating_sub(ran);
+    let mut pages = returned;
+    let lists = match step {
+        LaneStep::Done(done) => done,
+        LaneStep::Rows(lists) => {
+            rerank(
+                run,
+                (&planned, &snapshot, &files, &paths),
+                (*lists, &mut pages),
+                (&clock, hop, share_ends_after_lists),
+                span,
+            )
+            .await?
+        }
+        LaneStep::Failed(error) => return Err(error),
+    };
+    run.costs.record_ivf(lists.outcome().samples());
+    let lane = PreparedVectorLane::new(access, lists)
+        .map_err(|error| unavailable(format!("disk probe lane: {error}")))?;
+    let span = span.clone();
+    let run = Arc::clone(run);
+    let (result, returned) = brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let mut stages = ResidentRecallStages::default();
+            let result = execute_recall_on(
+                planned,
+                &run.reader,
+                &snapshot,
+                Some(lane),
+                &run.deadline,
+                &mut stages,
+            );
+            (result, stages)
+        })
+    })
+    .await;
+    *stages = returned;
+    result
+}
+
+/// The chunk round's blocking step's outcome.
+enum LaneStep {
+    Done(Done),
+    Rows(Box<ListsRead>),
+    Failed(OpError),
+}
+
+/// Open and score the chunk round on the snapshot, with the pending rows past the view's
+/// tails scanned exactly within `bound`.
+fn read_lists(
+    run: &RecallRun,
+    snapshot: &RecallSnapshot<GenerationReadKeys>,
+    pin: &PinnedIvf,
+    probe: Planned,
+    pages: &RoundPages,
+    bound: Option<BacklogBound>,
+    timing: RoundTiming,
+) -> LaneStep {
+    let identity = run.reader.identity();
+    let keys = SpaceIvfKeys::new(run.keys.as_ref(), identity);
+    let phase = snapshot.records().phase();
+    let stepped = with_vector_snapshot_on(&run.reader, &phase, run.keys.as_ref(), |vectors| {
+        let query = probe.query();
+        let tier = {
+            let pending = vectors.pending_rows();
+            PendingTier::read(pin.tails(), &pending, bound, query).map_err(|error| {
+                StepError::Op(unavailable(format!("disk probe backlog: {error}")))
+            })?
+        };
+        let rows = vectors.rerank_rows();
+        let pages = pages.pages();
+        Ok::<_, StepError>(probe.read_lists(&pages, tier, &keys, &rows, &run.budget, timing))
+    });
+    match stepped {
+        Ok(Ok(ListStep::Done(done))) => LaneStep::Done(done),
+        Ok(Ok(ListStep::ListsRead(lists))) => LaneStep::Rows(Box::new(lists)),
+        Ok(Err(error)) => LaneStep::Failed(probe_failed(&run.vectors, error)),
+        Err(error) => LaneStep::Failed(error.into()),
+    }
+}
+
+/// Why a blocking step could not read the generation's vectors.
+enum StepError {
+    Vectors(SpaceVectorsError),
+    Op(OpError),
+}
+
+impl From<SpaceVectorsError> for StepError {
+    fn from(error: SpaceVectorsError) -> Self {
+        Self::Vectors(error)
+    }
+}
+
+impl From<StepError> for OpError {
+    fn from(error: StepError) -> Self {
+        match error {
+            StepError::Vectors(error) => unavailable(format!("disk probe vectors: {error}")),
+            StepError::Op(error) => error,
+        }
+    }
+}
+
+/// The row round: read the rerank rows while the snapshot re-reads the candidates'
+/// records, then rerank the admitted rows.
+async fn rerank(
+    run: &Arc<RecallRun>,
+    (planned, snapshot, files, paths): (
+        &PlannedResidentRecall,
+        &Arc<RecallSnapshot<GenerationReadKeys>>,
+        &GenerationFiles,
+        &brain_storage::layout::SpacePaths,
+    ),
+    (lists, pages): (ListsRead, &mut RoundPages),
+    (clock, hop, share_ends_after_lists): (&LaneClock, Duration, bool),
+    span: &tracing::Span,
+) -> Result<Done, OpError> {
+    let expired = share_ends_after_lists || clock.expired(&run.deadline);
+    pages.clear();
+    let mut admitted = Vec::new();
+    let mut records_elapsed = None;
+    let mut io_wait = Duration::ZERO;
+    if !expired {
+        let reads: Vec<(u64, Extent)> = lists
+            .row_reads()
+            .iter()
+            .flat_map(|read| {
+                let segment = read.pointer().segment;
+                [(segment, read.head()), (segment, read.record())]
+            })
+            .collect();
+        let keys = lists.record_keys();
+        let admission = brain_blocking::spawn({
+            let run = Arc::clone(run);
+            let snapshot = Arc::clone(snapshot);
+            let model = planned.query_vector().map(|(model, _)| model);
+            let restorable = planned.restores_tombstones();
+            let span = span.clone();
+            move || {
+                span.in_scope(|| {
+                    let started = Instant::now();
+                    let admitted = match model {
+                        Some(model) => run
+                            .reader
+                            .admit_probe_keys(snapshot.records(), &keys, model, restorable)
+                            .map_err(|error| unavailable(format!("disk probe admission: {error}"))),
+                        None => Ok(Vec::new()),
+                    };
+                    (admitted, started.elapsed())
+                })
+            }
+        });
+        let started = Instant::now();
+        let set = files
+            .frames
+            .pin(segments(&reads).map(|segment| (segment, paths.vector_segment(segment))))
+            .await
+            .map_err(unavailable)?;
+        let read = read_round(&set, &reads, pages).await;
+        io_wait = started.elapsed();
+        let (keys_admitted, elapsed) = admission.await;
+        read?;
+        admitted = keys_admitted?;
+        records_elapsed = Some(elapsed);
+    }
+    let lane_elapsed = if share_ends_after_lists {
+        clock.share
+    } else {
+        clock.elapsed(&run.deadline)
+    };
+    let timing = RoundTiming::new(lane_elapsed, io_wait, Some(hop));
+    let buffer = std::mem::replace(pages, RoundPages::new());
+    let span = span.clone();
+    let worker = Arc::clone(run);
+    let snapshot = Arc::clone(snapshot);
+    let (done, returned) = brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let run = worker;
+            let phase = snapshot.records().phase();
+            let done = with_vector_snapshot_on(&run.reader, &phase, run.keys.as_ref(), |vectors| {
+                let rows = vectors.rerank_rows();
+                let row_pages = buffer.row_pages();
+                Ok::<_, StepError>(
+                    lists
+                        .read_rows(&row_pages, &admitted, records_elapsed, &rows, timing)
+                        .map(RowsRead::finish),
+                )
+            });
+            (done, buffer)
+        })
+    })
+    .await;
+    *pages = returned;
+    match done {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(error)) => Err(probe_failed(&run.vectors, error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A failed probe: a chunk that fails authentication under a live key drops the view, so
+/// the next plan scans or rebuilds; the recall reports the failure.
+fn probe_failed(vectors: &ResidentSpaceVectors, error: ProbeError) -> OpError {
+    if let ProbeError::IndexCorrupt(corrupt) = &error {
+        vectors.disk_ivf().report_corrupt(corrupt);
+    }
+    unavailable(format!("disk ivf probe: {error}"))
+}
+
+/// The distinct segments of `reads`, in first-use order.
+fn segments(reads: &[(u64, Extent)]) -> impl Iterator<Item = u64> + '_ {
+    let mut seen = Vec::new();
+    reads.iter().filter_map(move |&(segment, _)| {
+        (!seen.contains(&segment)).then(|| {
+            seen.push(segment);
+            segment
+        })
+    })
+}
+
+/// Read every extent of `reads` in one I/O round: one batch per segment file, all awaited
+/// together, appended to `pages` in request order.
+async fn read_round(
+    set: &Rc<SegmentSet>,
+    reads: &[(u64, Extent)],
+    pages: &mut RoundPages,
+) -> Result<(), OpError> {
+    let mut batches: Vec<(u64, Vec<usize>, Vec<Extent>)> = Vec::new();
+    for (index, &(segment, extent)) in reads.iter().enumerate() {
+        match batches.iter_mut().find(|(owner, _, _)| *owner == segment) {
+            Some((_, indexes, extents)) => {
+                indexes.push(index);
+                extents.push(extent);
+            }
+            None => batches.push((segment, vec![index], vec![extent])),
+        }
+    }
+    let reading: Vec<_> = batches
+        .into_iter()
+        .map(|(segment, indexes, extents)| {
+            let set = Rc::clone(set);
+            let task = glommio::spawn_local(async move {
+                let file = set.file(segment).ok_or_else(|| {
+                    unavailable(format!("disk ivf segment {segment} is not pinned"))
+                })?;
+                file.read_batch(&extents).await.map_err(unavailable)
+            });
+            (indexes, task)
+        })
+        .collect();
+    let mut placed: Vec<Option<brain_storage::page_source::Page>> = vec![None; reads.len()];
+    for (indexes, task) in reading {
+        for (index, page) in indexes.into_iter().zip(task.await?) {
+            placed[index] = Some(page);
+        }
+    }
+    let bytes: usize = reads.iter().map(|(_, extent)| extent.len().get()).sum();
+    pages.buffer.reserve(bytes);
+    for page in placed {
+        let page =
+            page.ok_or_else(|| unavailable("a page batch returned fewer pages than extents"))?;
+        let start = pages.buffer.len();
+        pages.buffer.extend_from_slice(&page);
+        pages.spans.push(start..pages.buffer.len());
+    }
+    Ok(())
+}

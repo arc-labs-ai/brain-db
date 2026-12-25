@@ -32,6 +32,7 @@ use brain_core::{DEFAULT_HISTORY_MAX_AGE_NANOS, DEFAULT_HISTORY_MAX_ENTRIES_PER_
 use brain_metadata::{cascade::ForgetGrace, HistoryRetention};
 #[cfg(target_os = "linux")]
 use brain_planner::executor::StatementVectorWidth;
+use brain_planner::query::RecallTarget;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 // The built-in cadence table and the worker kinds it is keyed on. Linux-only
@@ -191,7 +192,31 @@ pub struct MemoryConfig {
         serialize_with = "serialize_history_max_age"
     )]
     max_age_nanos: NonZeroU64,
+    /// The fraction of the exact top-k a disk IVF probe is planned and
+    /// calibrated to return, in (0, 1).
+    #[serde(
+        deserialize_with = "deserialize_ivf_recall_target",
+        serialize_with = "serialize_ivf_recall_target"
+    )]
+    ivf_recall_target: IvfRecallTarget,
 }
+
+/// The disk IVF recall target as configured. Equality compares the
+/// fraction's bits, so the configuration keeps a total equality.
+#[derive(Clone, Copy, Debug)]
+struct IvfRecallTarget(RecallTarget);
+
+impl PartialEq for IvfRecallTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.fraction().to_bits() == other.0.fraction().to_bits()
+    }
+}
+
+impl Eq for IvfRecallTarget {}
+
+/// The disk tier design's recall target (disk-tier design §6.2): a probe
+/// returns at least 95% of the exact top-k on average.
+const DEFAULT_IVF_RECALL_TARGET: f32 = 0.95;
 
 #[cfg(target_os = "linux")]
 type ConfigForgetGrace = ForgetGrace;
@@ -209,6 +234,9 @@ impl Default for MemoryConfig {
             forget_grace,
             max_entries_per_memory: DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY,
             max_age_nanos: DEFAULT_HISTORY_MAX_AGE_NANOS,
+            ivf_recall_target: IvfRecallTarget(
+                RecallTarget::new(DEFAULT_IVF_RECALL_TARGET).expect("0.95 is a recall fraction"),
+            ),
         }
     }
 }
@@ -225,6 +253,12 @@ impl MemoryConfig {
         self.forget_grace
     }
 
+    /// The recall fraction disk IVF probes are planned and calibrated to reach.
+    #[must_use]
+    pub const fn ivf_recall_target(&self) -> RecallTarget {
+        self.ivf_recall_target.0
+    }
+
     #[cfg(target_os = "linux")]
     pub const fn history_retention(&self) -> HistoryRetention {
         HistoryRetention::new(self.max_entries_per_memory, self.max_age_nanos)
@@ -237,12 +271,38 @@ impl MemoryConfig {
             max_age_secs = history_age_seconds(self.max_age_nanos),
             forget_grace_secs = self.forget_grace.duration().as_secs(),
             list_visit_budget = self.list_visit_budget().get(),
+            ivf_recall_target = f64::from(self.ivf_recall_target().fraction()),
             "memory lifecycle configured"
         );
     }
 }
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+fn deserialize_ivf_recall_target<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<IvfRecallTarget, D::Error> {
+    let refused = || {
+        serde::de::Error::custom(
+            "memory.ivf_recall_target must be a fraction strictly between 0 and 1",
+        )
+    };
+    let fraction = f32::deserialize(deserializer).map_err(|_| refused())?;
+    // A target of 1 asks every probe to read every list: that is the exact scan.
+    if !(fraction > 0.0 && fraction < 1.0) {
+        return Err(refused());
+    }
+    RecallTarget::new(fraction)
+        .map(IvfRecallTarget)
+        .ok_or_else(refused)
+}
+
+fn serialize_ivf_recall_target<S: serde::Serializer>(
+    target: &IvfRecallTarget,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f32(target.0.fraction())
+}
 
 fn deserialize_list_visit_budget<'de, D: Deserializer<'de>>(
     deserializer: D,

@@ -24,8 +24,10 @@ use brain_ops::handlers::cursor::event_cursor;
 use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome, MemoryVectorAccess};
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_planner::executor::{
-    HypeAdmission, QueryDeadline, QueryInterrupted, RecallReadPolicy, StatementVectorAdmission,
+    HypeAdmission, IvfCalibration, IvfOffer, QueryDeadline, QueryInterrupted, RecallReadPolicy,
+    RecallSnapshot, ResidentSpaceRead, StatementVectorAdmission,
 };
+use brain_planner::query::IndexRequest;
 use brain_protocol::ops::memory::{
     EventIncompleteReasonWire, MemoryGetRequest, RecallRequest, RecallResponseFrame,
 };
@@ -43,6 +45,48 @@ use zeroize::Zeroizing;
 use super::errors::unavailable;
 use super::registry::{EventCursor, JobClass, PublishedRead};
 use super::{now_unix_nanos, require_scope, RecallCredential, SlotRead, SpaceOperations};
+
+/// Execute `planned` on `snapshot`, with the disk probe's `lane` when its plan chose one,
+/// and stamp the answer with the snapshot's write watermarks.
+pub fn execute_recall_on(
+    planned: brain_ops::handlers::recall::PlannedResidentRecall,
+    reader: &ResidentSpaceRead,
+    snapshot: &RecallSnapshot<brain_metadata::GenerationReadKeys>,
+    lane: Option<brain_planner::executor::PreparedVectorLane>,
+    deadline: &QueryDeadline,
+    stages: &mut brain_ops::handlers::recall::ResidentRecallStages,
+) -> Result<RecallResponseFrame, OpError> {
+    let result = (|| {
+        let status = brain_metadata::read_status(snapshot.records().phase().transaction())
+            .map_err(unavailable)?;
+        let mut frame = planned.execute_recorded(
+            reader,
+            snapshot,
+            lane,
+            deadline.clone(),
+            |subject| {
+                #[cfg(feature = "wal-crash-test-hooks")]
+                tracing::debug!("recall worker key lookup");
+                snapshot.keys().payload_key(subject).map(ReadPayloadKey)
+            },
+            stages,
+        )?;
+        frame.accepted_write_lsn = status.accepted_write_lsn();
+        frame.settled_through_lsn = status.settled_through_lsn();
+        Ok::<_, OpError>(frame)
+    })();
+    #[cfg(feature = "wal-crash-test-hooks")]
+    tracing::debug!(
+        cancelled = matches!(
+            &result,
+            Err(OpError::RecallInterrupted(
+                brain_planner::executor::QueryInterrupted::Cancelled
+            ))
+        ),
+        "recall worker finished"
+    );
+    result
+}
 
 pub struct RecallCancellation {
     token: Arc<AtomicBool>,
@@ -572,10 +616,26 @@ impl SpaceOperations {
         brain_blocking::spawn(move || {
             span.in_scope(|| {
                 deadline.check().map_err(OpError::RecallInterrupted)?;
+                // EXPLAIN plans with the disk view a recall would probe now.
+                let offer = match vectors.disk_ivf().pin() {
+                    Some(pin) => {
+                        let backlog =
+                            read.records().with_scoped_snapshot(unavailable, |txn, _| {
+                                pin.backlog_rows(txn).map_err(unavailable)
+                            })?;
+                        Some(IvfOffer::new(pin, backlog))
+                    }
+                    None => None,
+                };
+                let access = MemoryVectorAccess::new(&vectors, &costs);
+                let access = match &offer {
+                    Some(offer) => access.with_ivf_offer(offer),
+                    None => access,
+                };
                 let result = brain_ops::handlers::query::handle_query_explain(
                     request,
                     read.records(),
-                    Some(MemoryVectorAccess::new(&vectors, &costs)),
+                    Some(access),
                     deadline_at,
                 );
                 deadline.check().map_err(OpError::RecallInterrupted)?;
@@ -809,62 +869,36 @@ impl SpaceOperations {
         };
         let query = query.with_memory_access(published.vectors(), &self.vector_costs);
         let memory_vectors = Arc::clone(published.vectors());
-        let span = tracing::Span::current();
+        let page = query.page_limit();
         let execute_started = Instant::now();
-        let (result, stages) = brain_blocking::spawn(move || {
-            span.in_scope(|| {
-                let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
-                let result = (|| {
-                    let keys = published.keys();
-                    let planned = query.with_occurrence_names(Arc::clone(keys)).plan(
-                        &reader,
-                        &deadline,
-                        txn_context,
-                    )?;
-                    let snapshot = reader
-                        .open_recall_snapshot(Arc::clone(keys))
-                        .map_err(unavailable)?;
-                    let status =
-                        brain_metadata::read_status(snapshot.records().phase().transaction())
-                            .map_err(unavailable)?;
-                    let mut frame = planned.execute_recorded(
-                        &reader,
-                        &snapshot,
-                        None,
-                        deadline,
-                        |subject| {
-                            #[cfg(feature = "wal-crash-test-hooks")]
-                            tracing::debug!("recall worker key lookup");
-                            snapshot.keys().payload_key(subject).map(ReadPayloadKey)
-                        },
-                        &mut stages,
-                    )?;
-                    frame.accepted_write_lsn = status.accepted_write_lsn();
-                    frame.settled_through_lsn = status.settled_through_lsn();
-                    Ok::<_, OpError>(frame)
-                })();
-                #[cfg(feature = "wal-crash-test-hooks")]
-                tracing::debug!(
-                    cancelled = matches!(
-                        &result,
-                        Err(OpError::RecallInterrupted(
-                            brain_planner::executor::QueryInterrupted::Cancelled
-                        ))
-                    ),
-                    "recall worker finished"
-                );
-                (result, stages)
-            })
-        })
-        .await;
+        let lane = super::ivf_files::RecallLane {
+            reader,
+            keys: Arc::clone(published.keys()),
+            vectors: Arc::clone(&memory_vectors),
+            costs: Arc::clone(&self.vector_costs),
+            budget: Arc::clone(&self.vector_budget),
+            deadline,
+            #[cfg(test)]
+            share_ends_after_lists: self.ends_disk_probe_share_after_lists(),
+        };
+        let ended = super::ivf_files::run_recall(lane, query, txn_context).await;
+        drop(published);
         self.recall_stages
             .record(RecallStage::Execute, execute_started.elapsed());
-        for (stage, end) in stages.ends() {
+        for (stage, end) in ended.stages.ends() {
             clock.mark_at(stage, end);
         }
         self.start_memory_ann_build(key, &memory_vectors);
+        if let Some(IndexRequest::Disk(_)) = ended.access.map(|access| access.index_request()) {
+            self.start_disk_ivf_build(
+                key,
+                &memory_vectors,
+                IvfCalibration::new(self.ivf_recall_target, page),
+            );
+        }
         self.start_term_summary_build(key);
         drop(memory_vectors);
+        let result = ended.result;
         let response = result?;
         self.recall_accesses
             .record(key, identity, &response.memories);

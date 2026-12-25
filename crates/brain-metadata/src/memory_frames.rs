@@ -9,11 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use brain_storage::frames::pipeline::{
-    open_frame, open_frame_with_context, FrameAppender, PipelineError, Placement,
+    open_frame, open_frame_with_context, open_read_row, FrameAppender, PipelineError, Placement,
 };
 use brain_storage::frames::segment::{SegmentError, SegmentReadContext, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
-use brain_storage::frames::HandleScan;
+use brain_storage::frames::{HandleScan, FRAME_HEAD_BYTES, ROW_RECORD_BYTES};
 use brain_storage::layout::SpacePaths;
 use brain_storage::PinnedSpaceGeneration;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
@@ -279,30 +279,107 @@ impl<'a, 'h> GenerationFrameReader<'a, 'h> {
         };
         let mut body = self
             .scan
-            .open_frame(&crypto, key, segment, frame_offset, "memory_embedding")
-            .map_err(|error| match &error {
-                PipelineError::Open { source, .. } => {
-                    match source.downcast_ref::<FrameCryptoError>() {
-                        Some(FrameCryptoError::NoSubjectKey) => MemoryPayloadError::NoSubjectKey,
-                        Some(FrameCryptoError::NoSpaceKey) => MemoryPayloadError::NoSpaceKey,
-                        _ => MemoryPayloadError::Unreadable,
-                    }
-                }
-                PipelineError::Segment(SegmentError::Io(io))
-                    if io.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    MemoryPayloadError::AbsentVectorSegment {
-                        memory_id: row.memory_id(),
-                        segment,
-                    }
-                }
-                _ => MemoryPayloadError::Unreadable,
-            })?;
+            .open_frame(&crypto, key, segment, frame_offset, MEMORY_CLASS)
+            .map_err(|error| frame_payload_error(&error, row.memory_id(), segment))?;
         self.decodes += 1;
         let decoded = brain_storage::frames::decode_body(&body);
         body.zeroize();
         self.decode_time = self.decode_time.saturating_add(started.elapsed());
         decoded.map_err(storage)
+    }
+}
+
+impl GenerationFrameReader<'_, '_> {
+    /// The row's vector from its frame head and row record, which the caller
+    /// read at the row's pointer in this reader's snapshot. Refuses exactly
+    /// as [`Self::read`] for scope, sealing and keys; the bytes must
+    /// authenticate at the pointer this snapshot holds for the row, and the
+    /// frame index comes from the held segment's offset index without I/O.
+    /// `record` is opened in place and wiped before returning.
+    pub fn open_read_row(
+        &mut self,
+        row: &MemoryMetadata,
+        keys: &dyn crate::SubjectDataKeys,
+        head: &[u8; FRAME_HEAD_BYTES],
+        record: &mut [u8; ROW_RECORD_BYTES],
+    ) -> Result<[f32; VECTOR_DIM], MemoryPayloadError> {
+        let opened = self.open_read_row_in_place(row, keys, head, record);
+        record.zeroize();
+        opened
+    }
+
+    fn open_read_row_in_place(
+        &mut self,
+        row: &MemoryMetadata,
+        keys: &dyn crate::SubjectDataKeys,
+        head: &[u8; FRAME_HEAD_BYTES],
+        record: &mut [u8; ROW_RECORD_BYTES],
+    ) -> Result<[f32; VECTOR_DIM], MemoryPayloadError> {
+        let scope = self.scope;
+        if row.namespace_id != scope.namespace_id
+            || row.space_id_bytes != scope.space_id_bytes
+            || row.memory_id().namespace().raw() != scope.namespace_id
+        {
+            return Err(MemoryPayloadError::NoRow);
+        }
+        let pointer = crate::memory_vector_pointer_get(self.rtxn, row.memory_id())
+            .map_err(storage)?
+            .ok_or(MemoryPayloadError::Unreadable)?;
+        match (pointer.sealed_under, row.subject()) {
+            (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed),
+            (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch),
+            _ => {}
+        }
+        if !key_held(keys, row.subject()) {
+            return Err(if row.subject().is_some() {
+                MemoryPayloadError::NoSubjectKey
+            } else {
+                MemoryPayloadError::NoSpaceKey
+            });
+        }
+        let crypto = FrameCrypto::new(scope, keys);
+        let key = FrameKey {
+            space: scope.space(),
+            subject: row.subject(),
+        };
+        let segment = self.scan.segment(pointer.segment).map_err(|error| {
+            frame_payload_error(&error.into(), row.memory_id(), pointer.segment)
+        })?;
+        let mut out = [0.0; VECTOR_DIM];
+        open_read_row(
+            segment,
+            &crypto,
+            key,
+            (pointer.frame_offset, pointer.row_index()),
+            MEMORY_CLASS,
+            row.memory_id().raw(),
+            (head, record),
+            &mut out,
+        )
+        .map_err(|error| frame_payload_error(&error, row.memory_id(), pointer.segment))?;
+        Ok(out)
+    }
+}
+
+/// A frame read's refusal in payload terms: a missing key, an absent
+/// segment, or an unreadable frame.
+fn frame_payload_error(
+    error: &PipelineError,
+    memory_id: MemoryId,
+    segment: u64,
+) -> MemoryPayloadError {
+    match error {
+        PipelineError::Open { source, .. } => match source.downcast_ref::<FrameCryptoError>() {
+            Some(FrameCryptoError::NoSubjectKey) => MemoryPayloadError::NoSubjectKey,
+            Some(FrameCryptoError::NoSpaceKey) => MemoryPayloadError::NoSpaceKey,
+            _ => MemoryPayloadError::Unreadable,
+        },
+        PipelineError::Segment(SegmentError::Io(io))
+            if io.kind() == std::io::ErrorKind::NotFound =>
+        {
+            MemoryPayloadError::AbsentVectorSegment { memory_id, segment }
+        }
+        _ => MemoryPayloadError::Unreadable,
     }
 }
 

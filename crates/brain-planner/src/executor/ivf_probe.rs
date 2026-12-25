@@ -31,20 +31,29 @@ const BOUND_EPSILON_TAIL: f32 = 3.2905;
 /// A nanosecond expressed in picoseconds.
 const PICOS_PER_NANO: u128 = 1_000;
 
-/// A candidate's row location in the probe's records snapshot.
+/// A candidate's row location in the probe's records snapshot: the extent
+/// of its frame's head (the frame key's wrap) and the extent of its sealed
+/// record, read together in one batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RowRead {
     memory: MemoryId,
     pointer: VectorPointer,
-    extent: Extent,
+    head: Extent,
+    record: Extent,
 }
 
 impl RowRead {
-    pub const fn new(memory: MemoryId, pointer: VectorPointer, extent: Extent) -> Self {
+    pub const fn new(
+        memory: MemoryId,
+        pointer: VectorPointer,
+        head: Extent,
+        record: Extent,
+    ) -> Self {
         Self {
             memory,
             pointer,
-            extent,
+            head,
+            record,
         }
     }
 
@@ -56,8 +65,14 @@ impl RowRead {
         self.pointer
     }
 
-    pub const fn extent(self) -> Extent {
-        self.extent
+    /// The frame head's extent.
+    pub const fn head(self) -> Extent {
+        self.head
+    }
+
+    /// The row record's extent.
+    pub const fn record(self) -> Extent {
+        self.record
     }
 }
 
@@ -67,7 +82,8 @@ pub trait RerankRows {
     fn locate(&self, memory: MemoryId) -> Result<Option<RowRead>, RowRefused>;
 
     /// Authenticates the row and checks its sealed id against `read.memory()`.
-    /// Any frame metadata needed to open the extent belongs to the adapter.
+    /// `page` holds the frame head's bytes followed by the record's bytes.
+    /// Any other frame metadata needed to open them belongs to the adapter.
     fn open(
         &self,
         read: &RowRead,
@@ -190,13 +206,39 @@ struct RowCandidate {
 /// Round two's bounded result, ready to return in distance order.
 pub struct RowsRead {
     nearest: BinaryHeap<Ranked<MemoryId>>,
+    similarities: HashMap<MemoryId, f32>,
     outcome: ProbeOutcome,
 }
 
 #[derive(Debug)]
 pub struct Done {
     candidates: ProbeCandidates,
+    similarities: ExactSimilarities,
     outcome: ProbeOutcome,
+}
+
+/// The cosine similarity of each exact candidate to the query, computed by
+/// [`crate::vsa::cosine`] on the vector the probe opened from the planning
+/// snapshot: the function the exact scan scores rows with.
+#[derive(Debug, Default)]
+pub struct ExactSimilarities(HashMap<MemoryId, f32>);
+
+impl ExactSimilarities {
+    /// The candidate's similarity; `None` for a memory the probe did not score exactly.
+    #[must_use]
+    pub fn get(&self, memory: MemoryId) -> Option<f32> {
+        self.0.get(&memory).copied()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Squared distances, ordered ascending with ties by memory id.
@@ -211,6 +253,16 @@ pub enum ProbeCandidates {
 impl Done {
     pub fn into_parts(self) -> (ProbeCandidates, ProbeOutcome) {
         (self.candidates, self.outcome)
+    }
+
+    /// The candidates, the exact candidates' similarities (empty unless the
+    /// candidates are exact), and the outcome.
+    pub fn into_scored_parts(self) -> (ProbeCandidates, ExactSimilarities, ProbeOutcome) {
+        (self.candidates, self.similarities, self.outcome)
+    }
+
+    pub fn outcome(&self) -> &ProbeOutcome {
+        &self.outcome
     }
 }
 
@@ -336,6 +388,11 @@ impl Planned {
         &self.reads
     }
 
+    /// The query vector the probe scores against.
+    pub fn query(&self) -> &[f32; VECTOR_DIM] {
+        &self.query
+    }
+
     /// Open and score the first batch, then locate rows on the records snapshot.
     pub fn read_lists(
         self,
@@ -369,6 +426,7 @@ impl Planned {
         if expired {
             return Ok(ListStep::Done(Done {
                 candidates: ProbeCandidates::Exact(Vec::new()),
+                similarities: ExactSimilarities::default(),
                 outcome,
             }));
         }
@@ -627,7 +685,7 @@ impl ListsRead {
         located.sort_unstable_by_key(|(read, _)| {
             (
                 read.pointer().segment,
-                read.extent().offset(),
+                read.record().offset(),
                 read.memory(),
             )
         });
@@ -651,7 +709,8 @@ impl ListsRead {
         })
     }
 
-    /// The row extents in (segment, offset) order.
+    /// The rows to read in (segment, offset) order; each row's head and
+    /// record extents are read in the same batch.
     pub fn row_reads(&self) -> &[RowRead] {
         &self.row_reads
     }
@@ -701,7 +760,11 @@ impl ListsRead {
                     candidate.squared_distance(),
                 );
             }
-            return Ok(RowsRead { nearest, outcome });
+            return Ok(RowsRead {
+                nearest,
+                similarities: HashMap::new(),
+                outcome,
+            });
         }
         if pages.len() != row_reads.len() {
             return Err(ProbeError::RowReadCount {
@@ -717,9 +780,11 @@ impl ListsRead {
             return Err(ProbeError::RecordVerdict);
         }
 
+        let mut similarities = HashMap::new();
         for candidate in backlog {
             let memory = candidate.row().memory();
             if admitted.binary_search(&memory).is_ok() {
+                similarities.insert(memory, candidate.similarity());
                 keep_best(&mut nearest, k, memory, candidate.squared_distance());
             }
         }
@@ -742,6 +807,10 @@ impl ListsRead {
                     source,
                 })?;
             let distance = squared_distance(&query, &vector);
+            similarities.insert(
+                candidate.memory,
+                crate::vsa::cosine(&query[..], &vector[..]),
+            );
             elapsed += started.elapsed();
             outcome.rows_opened += 1;
             keep_best(&mut nearest, k, candidate.memory, distance);
@@ -749,7 +818,11 @@ impl ListsRead {
         outcome.samples.row_random =
             time_per_unit(timing.io_wait.saturating_add(elapsed), outcome.rows_opened);
         outcome.round_two_finished = true;
-        Ok(RowsRead { nearest, outcome })
+        Ok(RowsRead {
+            nearest,
+            similarities,
+            outcome,
+        })
     }
 }
 
@@ -760,19 +833,32 @@ fn tail_lower(bounds: DistanceBounds) -> f32 {
 
 impl RowsRead {
     pub fn finish(self) -> Done {
-        let ranked = self
+        let ranked: Vec<(MemoryId, f32)> = self
             .nearest
             .into_sorted_vec()
             .into_iter()
             .map(|rank| (rank.key, rank.distance))
             .collect();
-        let candidates = if self.outcome.round_two_finished {
-            ProbeCandidates::Exact(ranked)
+        let (candidates, similarities) = if self.outcome.round_two_finished {
+            // Only the kept candidates carry a similarity.
+            let kept = ranked
+                .iter()
+                .filter_map(|&(memory, _)| {
+                    self.similarities
+                        .get(&memory)
+                        .map(|&similarity| (memory, similarity))
+                })
+                .collect();
+            (ProbeCandidates::Exact(ranked), ExactSimilarities(kept))
         } else {
-            ProbeCandidates::EstimatedNeedsSnapshotCheck(ranked)
+            (
+                ProbeCandidates::EstimatedNeedsSnapshotCheck(ranked),
+                ExactSimilarities::default(),
+            )
         };
         Done {
             candidates,
+            similarities,
             outcome: self.outcome,
         }
     }

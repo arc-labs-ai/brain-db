@@ -41,6 +41,7 @@ use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::context::StoreGate;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::{VectorAccessCosts, VectorBudget};
+use brain_planner::query::RecallTarget;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
@@ -87,6 +88,7 @@ mod errors;
 mod flow;
 mod history_expiry;
 mod hype_entities;
+mod ivf_files;
 mod lexical_publisher;
 mod maintenance_refusal;
 mod memory_ann_build;
@@ -207,6 +209,8 @@ pub struct SpaceOperations {
     vector_costs: Arc<VectorAccessCosts>,
     /// The shard's shared bytes for resident vector indexes and decoded chunks.
     vector_budget: Arc<VectorBudget>,
+    /// The recall fraction disk IVF probes are planned and their builds calibrated to reach.
+    ivf_recall_target: RecallTarget,
     /// Threads one memory ANN build step codes and links its rows on: the shard's share of
     /// the machine's cores, the lanes its blocking pool keeps however idle it is.
     ann_build_workers: NonZeroUsize,
@@ -216,6 +220,9 @@ pub struct SpaceOperations {
     stops_before_lexical_publication: bool,
     #[cfg(test)]
     stops_before_statement_visibility_ack: bool,
+    /// Ends every disk probe's share once its chunk round is read.
+    #[cfg(test)]
+    ends_disk_probe_share_after_lists: bool,
 }
 
 /// Every published generation is observed by its statistics rebuild and by
@@ -504,6 +511,7 @@ impl SpaceOperations {
         )?;
         let vector_budget =
             VectorBudget::new(brain_core::bounds::active().space_graph_cache_bytes_per_store);
+        let ivf_recall_target = crate::config::MemoryConfig::default().ivf_recall_target();
         Ok(Self {
             stores,
             registry: Arc::new(registry),
@@ -531,8 +539,12 @@ impl SpaceOperations {
                 crate::config::MemoryConfig::default().list_visit_budget(),
             ),
             recall_stages: recall_stages::RecallStageCosts::default(),
-            vector_costs: Arc::new(VectorAccessCosts::with_budget(Arc::clone(&vector_budget))),
+            vector_costs: Arc::new(VectorAccessCosts::with_budget(
+                Arc::clone(&vector_budget),
+                ivf_recall_target,
+            )),
             vector_budget,
+            ivf_recall_target,
             ann_build_workers: NonZeroUsize::new(
                 brain_core::bounds::active().blocking_lanes().min(),
             )
@@ -543,6 +555,8 @@ impl SpaceOperations {
             stops_before_lexical_publication: false,
             #[cfg(test)]
             stops_before_statement_visibility_ack: false,
+            #[cfg(test)]
+            ends_disk_probe_share_after_lists: false,
         })
     }
 
@@ -579,9 +593,21 @@ impl SpaceOperations {
     /// Grants the machine's per-shard index-memory share to the vector budget.
     pub fn with_vector_budget(mut self, bytes: u64) -> Self {
         self.vector_budget = VectorBudget::new(bytes);
-        self.vector_costs = Arc::new(VectorAccessCosts::with_budget(Arc::clone(
-            &self.vector_budget,
-        )));
+        self.vector_costs = Arc::new(VectorAccessCosts::with_budget(
+            Arc::clone(&self.vector_budget),
+            self.ivf_recall_target,
+        ));
+        self
+    }
+
+    /// Plans disk IVF probes, and calibrates their builds, for `target`. The shard sets it
+    /// from `[memory] ivf_recall_target`.
+    pub fn with_ivf_recall_target(mut self, target: RecallTarget) -> Self {
+        self.ivf_recall_target = target;
+        self.vector_costs = Arc::new(VectorAccessCosts::with_budget(
+            Arc::clone(&self.vector_budget),
+            target,
+        ));
         self
     }
 
@@ -2149,6 +2175,13 @@ impl SpaceOperations {
             self.lexical_publisher.abandoned(abandoned.changes);
             abandoned.log(key, error);
         }
+    }
+
+    /// Whether every disk probe's share ends once its chunk round is read, as a request
+    /// deadline expiring between the chunk and row rounds leaves it.
+    #[cfg(test)]
+    fn ends_disk_probe_share_after_lists(&self) -> bool {
+        self.ends_disk_probe_share_after_lists
     }
 
     /// Whether this process stops between a derivation's commit and its

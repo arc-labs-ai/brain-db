@@ -32,10 +32,10 @@ use crate::executor::resident_space_vectors::fixture::{
 };
 use crate::executor::{
     ann_bytes_per_node, with_vector_snapshot, AnnBuildStart, AnnBuildStep, AnnGraph,
-    ExactRecallOutput, MatchFacet, MemoryAnn, PlannedSpaceRecall, PreparedVectorLane,
-    ProbeCandidates, ProbeOutcome, QueryDeadline, QueryExecutionError, RecallSnapshot,
-    ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors, VectorAccessCosts,
-    VectorBudget,
+    ExactRecallOutput, ExactSimilarities, MatchFacet, MemoryAnn, PlannedSpaceRecall,
+    PreparedVectorLane, ProbeCandidates, ProbeOutcome, QueryDeadline, QueryExecutionError,
+    RecallSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
+    VectorAccessCosts, VectorBudget,
 };
 use crate::query::{
     AccessStrategy, AdmittedRows, AnnState, AnnTopK, BoundQuery, Estimate, ExactRecallPlan,
@@ -1018,6 +1018,7 @@ fn a_prepared_ivf_lane_is_admitted_and_scored_on_the_snapshot() {
         let prepared = PreparedVectorLane {
             lists,
             candidates,
+            similarities: ExactSimilarities::default(),
             outcome: ProbeOutcome::default(),
         };
         let output = read
@@ -1056,6 +1057,7 @@ fn a_prepared_lane_for_another_path_is_refused() {
     let prepared = |lists| PreparedVectorLane {
         lists,
         candidates: ProbeCandidates::Exact(Vec::new()),
+        similarities: ExactSimilarities::default(),
         outcome: ProbeOutcome::default(),
     };
     let wrong_depth = NonZeroUsize::new(lists.get() + 1).unwrap();
@@ -1704,7 +1706,7 @@ fn the_first_probe_is_priced_at_the_measured_row_read_by_id_for_each_row_it_resc
     assert_eq!(plan.vector_access().unwrap().path(), VectorPath::Exact);
     assert!(execute(plan, deadline).complete());
     let measured = costs
-        .access_stats(&vectors, AnnState::Absent, Duration::from_secs(30))
+        .access_stats(&vectors, AnnState::Absent, Duration::from_secs(30), None)
         .costs();
     let (exact_row, random_row) = (
         measured.exact_row().unwrap(),

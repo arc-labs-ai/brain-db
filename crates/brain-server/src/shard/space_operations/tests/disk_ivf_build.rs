@@ -21,7 +21,7 @@ const SUBJECT: SubjectId = SubjectId::from_bytes([9; 16]);
 
 /// A unit vector of its own for each slot, from a xorshift stream seeded by
 /// the slot.
-fn distinct_vector(slot: u64) -> [f32; brain_core::VECTOR_DIM] {
+pub fn distinct_vector(slot: u64) -> [f32; brain_core::VECTOR_DIM] {
     let mut state = slot.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut vector = [0.0_f32; brain_core::VECTOR_DIM];
     for lane in &mut vector {
@@ -44,14 +44,41 @@ async fn encode_distinct(
     slot: u64,
 ) {
     let subject = slot.is_multiple_of(2).then_some(SUBJECT);
+    encode_vector(
+        fixture,
+        owner,
+        drain,
+        (slot, subject),
+        distinct_vector(slot),
+    )
+    .await;
+}
+
+/// Encode memory `slot` with `embedding` by the fixture embedder's model, committed at LSN
+/// `slot`, sealed under
+/// `subject`'s key, or the space key without one.
+pub async fn encode_vector(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    (slot, subject): (u64, Option<SubjectId>),
+    embedding: [f32; brain_core::VECTOR_DIM],
+) {
     let caller = fixture.caller(fixture.first, subject);
     let mut request = [0; 16];
     request[..8].copy_from_slice(&slot.to_le_bytes());
     let mut phase = fixture.memory_phase(fixture.first, &caller, slot, TEXT, None);
-    let Phase::UpsertMemory { vector, .. } = &mut phase else {
+    let Phase::UpsertMemory {
+        vector,
+        embedding_model_fp,
+        ..
+    } = &mut phase
+    else {
         panic!("a memory phase upserts a memory");
     };
-    *vector = Some(Box::new(distinct_vector(slot)));
+    *vector = Some(Box::new(embedding));
+    // Embedded by the model the fixture's recall embedder answers cues with.
+    *embedding_model_fp = brain_embed::Dispatcher::fingerprint(&NativeFixtureEmbedder::default());
     let intent = fixture.intent_for_phase(fixture.first, RequestId::from(request), 11, phase);
     let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
     deliver(drain.recv_async().await.unwrap(), owner, Lsn(slot));
@@ -59,7 +86,7 @@ async fn encode_distinct(
 }
 
 /// The index's state once its build and load ended.
-async fn settled(vectors: &ResidentSpaceVectors) -> DiskIvfState {
+pub async fn settled(vectors: &ResidentSpaceVectors) -> DiskIvfState {
     for _ in 0..5_000 {
         let state = vectors.disk_ivf().state();
         if !matches!(state, DiskIvfState::Building | DiskIvfState::Loading) {

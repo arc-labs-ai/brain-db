@@ -44,6 +44,10 @@ pub enum SegmentError {
     OffsetBeforeFrames { offset: u64, first_frame: usize },
     #[error("offset {offset} is not the start of a frame")]
     NotFrameBoundary { offset: u64 },
+    #[error(
+        "frame at {offset} has no indexed frame number: the segment's offset index was discarded"
+    )]
+    OffsetIndexDiscarded { offset: u64 },
     #[error("segment header names sequence {found}; expected {expected}")]
     ForeignSequence { expected: u64, found: u64 },
     #[error("segment creation time precedes the Unix epoch: {0}")]

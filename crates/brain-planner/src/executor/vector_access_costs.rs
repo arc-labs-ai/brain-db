@@ -8,9 +8,13 @@ use brain_core::deadline::StageShare;
 
 use super::adaptive_cost::AdaptiveCost;
 use super::ivf_probe::ProbeSamples;
+use super::resident_space_vectors::{BacklogBound, DiskIvfState, PinnedIvf};
 use super::vector_cache::VectorBudget;
 use crate::executor::{ann_bytes_per_node, ResidentSpaceVectors};
-use crate::query::{AnnRoom, AnnState, ByteCost, IvfCosts, VectorAccessStats, VectorCosts};
+use crate::query::{
+    AnnRoom, AnnState, ByteCost, IvfAccess, IvfCosts, RecallTarget, VectorAccess,
+    VectorAccessStats, VectorCosts,
+};
 
 /// The shard's adaptive estimate of one slot binding, recorded after every bind stage.
 #[derive(Debug, Default)]
@@ -40,9 +44,36 @@ pub struct VectorAccessCosts {
     ann_probe: AdaptiveCost,
     binding: BindingCost,
     ivf: AdaptiveIvfCosts,
-    /// The shard's vector budget an in-memory index draws on; without one, only a build's
-    /// refusal sends a space to the disk tier.
-    budget: Option<Arc<VectorBudget>>,
+    /// The shard's vector budget an in-memory index draws on, and the recall fraction a disk
+    /// IVF probe is planned to reach; without them, only a build's refusal sends a space to
+    /// the disk tier and no disk index is offered.
+    budget: Option<(Arc<VectorBudget>, RecallTarget)>,
+}
+
+/// A loaded disk IVF view offered to one plan, with the pending rows past its tails counted
+/// on the snapshot the recall reads. The plan's IVF depth comes from this view's
+/// calibration, and the probe reads this same pinned view.
+#[derive(Clone)]
+pub struct IvfOffer {
+    pin: PinnedIvf,
+    backlog_rows: u64,
+}
+
+impl IvfOffer {
+    #[must_use]
+    pub fn new(pin: PinnedIvf, backlog_rows: u64) -> Self {
+        Self { pin, backlog_rows }
+    }
+
+    #[must_use]
+    pub fn pin(&self) -> &PinnedIvf {
+        &self.pin
+    }
+
+    #[must_use]
+    pub fn backlog_rows(&self) -> u64 {
+        self.backlog_rows
+    }
 }
 
 #[derive(Debug, Default)]
@@ -87,13 +118,20 @@ impl AdaptiveByteCost {
 }
 
 impl VectorAccessCosts {
-    /// Costs that plan each space's tier against `budget`'s room for an in-memory index.
+    /// Costs that plan each space's tier against `budget`'s room for an in-memory index, and
+    /// plan a disk IVF probe at the depth its calibration gives for `target`.
     #[must_use]
-    pub fn with_budget(budget: Arc<VectorBudget>) -> Self {
+    pub fn with_budget(budget: Arc<VectorBudget>, target: RecallTarget) -> Self {
         Self {
-            budget: Some(budget),
+            budget: Some((budget, target)),
             ..Self::default()
         }
+    }
+
+    /// The recall fraction disk IVF probes are planned and calibrated to reach.
+    #[must_use]
+    pub fn recall_target(&self) -> Option<RecallTarget> {
+        self.budget.as_ref().map(|(_, target)| *target)
     }
 
     /// One slot binding that took `elapsed`.
@@ -122,16 +160,19 @@ impl VectorAccessCosts {
     }
 
     /// What the planner reads to choose the memory-vector lane's path over `vectors`: the
-    /// pinned index state, shard-wide row and probe estimates, time left, probe beam, and the
-    /// index's measured rows re-scored per asked candidate.
+    /// pinned index state, shard-wide row and probe estimates, time left, probe beam, the
+    /// index's measured rows re-scored per asked candidate, and the disk IVF offer.
     /// The space generation's rest estimate includes its mean absolute deviation. The
     /// deviation is also the rest spread; both are unknown until two samples are measured.
+    /// A disk index is offered only through `ivf`, the view a caller can probe; without it the
+    /// offer is unavailable, or over budget when the budget refused the space's view.
     #[must_use]
     pub fn access_stats(
         &self,
         vectors: &ResidentSpaceVectors,
         ann: AnnState,
         time_left: Duration,
+        ivf: Option<&IvfOffer>,
     ) -> VectorAccessStats {
         let params = vectors.memory_ann().params();
         let ef_search = NonZeroUsize::new(params.ef_search).unwrap_or(NonZeroUsize::MIN);
@@ -149,15 +190,29 @@ impl VectorAccessCosts {
         let stats = VectorAccessStats::new(ann, costs, time_left, ef_search)
             .with_rescore_depth(vectors.memory_ann().rescore_depth());
         let stats = match &self.budget {
-            Some(budget) => {
-                stats.with_ann_room(AnnRoom::new(ann_bytes_per_node(params), budget.unpinned()))
-            }
+            Some((budget, target)) => stats
+                .with_ann_room(AnnRoom::new(ann_bytes_per_node(params), budget.unpinned()))
+                .with_ivf(match ivf {
+                    Some(offer) => offer.pin.plan_access(*target, offer.backlog_rows),
+                    None => match vectors.disk_ivf().state() {
+                        DiskIvfState::OverBudget { .. } => IvfAccess::OverBudget,
+                        _ => IvfAccess::Unavailable,
+                    },
+                }),
             None => stats,
         };
         match NonZeroUsize::new(params.ef_search_max) {
             Some(max_beam) => stats.with_max_beam(max_beam),
             None => stats,
         }
+    }
+
+    /// The pending rows a disk IVF probe planned as `access` may scan exactly: what its share
+    /// leaves after the probe's estimate, at the measured exact-row cost. `None` while either
+    /// is unmeasured, which scans no backlog row and leaves the lane partial when rows pend.
+    #[must_use]
+    pub fn backlog_bound(&self, access: &VectorAccess) -> Option<BacklogBound> {
+        BacklogBound::from_costs(access.share()?, access.estimate(), self.exact_row.mean())
     }
 
     /// One exact scan that visited `rows` rows in `elapsed`; a scan that visited no row
@@ -224,7 +279,7 @@ mod tests {
 
     use super::*;
     use crate::executor::resident_space_vectors::fixture::identity;
-    use crate::query::{VectorAccess, VectorPath};
+    use crate::query::VectorPath;
 
     fn space(id: u8) -> std::sync::Arc<ResidentSpaceVectors> {
         let generation = identity(1);
@@ -238,7 +293,7 @@ mod tests {
     }
 
     fn stats(costs: &VectorAccessCosts, vectors: &ResidentSpaceVectors) -> VectorAccessStats {
-        costs.access_stats(vectors, AnnState::Absent, Duration::from_secs(1))
+        costs.access_stats(vectors, AnnState::Absent, Duration::from_secs(1), None)
     }
 
     #[test]
@@ -371,6 +426,7 @@ mod tests {
                 tombstoned: 0,
             },
             Duration::from_secs(1),
+            None,
         );
         let access = VectorAccess::plan(rows, &ready, std::num::NonZeroUsize::new(8).unwrap());
         let VectorPath::Ann { ef } = access.path() else {
@@ -538,7 +594,8 @@ mod tests {
         let rows = 10_000;
         let needed = rows * ann_bytes_per_node(vectors.memory_ann().params());
         let budget = VectorBudget::new(needed);
-        let costs = VectorAccessCosts::with_budget(Arc::clone(&budget));
+        let costs =
+            VectorAccessCosts::with_budget(Arc::clone(&budget), RecallTarget::new(0.95).unwrap());
         let scan = Duration::from_millis(100);
         costs.record_exact(scan, rows);
         costs.record_ann(scan / 10);

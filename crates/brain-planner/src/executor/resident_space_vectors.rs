@@ -43,7 +43,7 @@ use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 
-use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
+use super::{RecordsPhaseSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod disk_ivf;
 mod disk_ivf_build;
@@ -51,6 +51,7 @@ mod disk_ivf_build;
 pub mod disk_ivf_fixture;
 mod disk_ivf_keys;
 mod disk_ivf_pending;
+mod disk_ivf_rows;
 mod disk_ivf_tail;
 mod hype;
 mod memory_ann;
@@ -60,8 +61,8 @@ mod warm_readiness;
 
 pub use disk_ivf::{
     open_chunk, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused, CorruptCause,
-    DiskIvf, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain, PinnedBytes, ViewBudget,
-    ViewLoadError,
+    DiskIvf, DiskIvfState, DiskIvfView, IndexCorrupt, KeyDomain, PinnedBytes, PinnedIvf,
+    ViewBudget, ViewLoadError,
 };
 #[expect(
     unused_imports,
@@ -77,20 +78,17 @@ pub use disk_ivf_build::{
 };
 pub use disk_ivf_keys::{FramedSeal, SealRefused, SpaceIvfKeys};
 
-#[expect(
-    unused_imports,
-    reason = "the executor facade exposes these when disk IVF tails are wired"
-)]
 pub use disk_ivf_pending::{SnapshotPendingError, SnapshotPendingRows};
+pub use disk_ivf_rows::{RowOpenError, SnapshotRerankRows, ROW_READ_BYTES};
 
+pub use disk_ivf_tail::{BacklogBound, DiskIvfTails, PendingTier, TailError};
 #[expect(
     unused_imports,
-    reason = "the executor facade exposes these when disk IVF tails are wired"
+    reason = "the executor facade exposes these when disk IVF tail maintenance is wired"
 )]
 pub use disk_ivf_tail::{
-    BacklogBound, BacklogCandidate, BacklogOutcome, BacklogScan, DiskIvfTails, EncodeWatermark,
-    L0Cap, PendingBatch, PendingRows, PendingTier, PendingVectorRow, PointerPosition, TailError,
-    TailScoreError,
+    BacklogCandidate, BacklogOutcome, BacklogScan, EncodeWatermark, L0Cap, PendingBatch,
+    PendingRows, PendingVectorRow, PointerPosition, TailScoreError,
 };
 
 use recall_costs::SpaceRecallCosts;
@@ -350,6 +348,39 @@ pub fn with_vector_snapshot<T, E: From<SpaceVectorsError>>(
             result
         },
     )
+}
+
+/// Run `body` over the caller's records snapshot `phase` of `read`'s generation, opened with
+/// `keys`, so a multi-step read sees one snapshot throughout. The generation's segment
+/// handles are held for the call.
+///
+/// # Errors
+/// The snapshot belongs to another generation, the frame directory cannot be opened, or
+/// `body` fails.
+pub fn with_vector_snapshot_on<T, E: From<SpaceVectorsError>>(
+    read: &ResidentSpaceRead,
+    phase: &RecordsPhaseSnapshot<'_>,
+    keys: &dyn SubjectDataKeys,
+    body: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let identity = read.identity();
+    let scope = phase.scope();
+    if scope != RowScope::new(scope.namespace(), identity.space()) {
+        return Err(E::from(SpaceVectorsError::ForeignGeneration));
+    }
+    let paths = read.frame_paths().map_err(|error| E::from(error.into()))?;
+    let txn = phase.transaction();
+    let (result, _work) = read.with_frame_reader(txn, WARM_FRAME_CACHE_BYTES, |frames| {
+        body(&mut SpaceVectorSnapshot::new(
+            identity,
+            scope.namespace(),
+            txn,
+            frames,
+            &paths,
+            keys,
+        ))
+    });
+    result
 }
 
 /// Run `framed` over one snapshot of `read`'s generation, opened with `keys`,

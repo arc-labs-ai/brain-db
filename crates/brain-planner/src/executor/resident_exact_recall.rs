@@ -45,7 +45,8 @@ use brain_protocol::{
 
 use crate::config::StatementCandidateLimit;
 use crate::executor::claim_text::MatchedStatement;
-use crate::executor::ivf_probe::{Done, ProbeCandidates, ProbeOutcome};
+use crate::executor::ivf_probe::{Done, ExactSimilarities, ProbeCandidates, ProbeOutcome};
+use crate::executor::IvfOffer;
 use crate::executor::{
     ExecutionContext, QueryDeadline, QueryExecutionError, RecallTraceSink, RecallTraceStage,
     TraceLimits, TraceRow,
@@ -343,10 +344,12 @@ pub struct ExactRecallInputs<'a> {
     prepared_vector: Option<PreparedVectorLane>,
 }
 
-/// The space's memory vectors and the shard's measured costs.
+/// The space's memory vectors, the shard's measured costs, and the disk IVF view the
+/// caller can probe.
 struct MemoryAccess<'a> {
     vectors: &'a ResidentSpaceVectors,
     costs: &'a VectorAccessCosts,
+    ivf: Option<&'a IvfOffer>,
 }
 
 /// The index state and share start used by both planning and execution.
@@ -365,6 +368,7 @@ impl MemoryAccess<'_> {
             deadline
                 .expires_at()
                 .saturating_duration_since(planned.planned_at),
+            self.ivf,
         )
     }
 
@@ -495,7 +499,23 @@ impl<'a> ExactRecallInputs<'a> {
         vectors: &'a ResidentSpaceVectors,
         costs: &'a VectorAccessCosts,
     ) -> Self {
-        self.memory_access = Some(MemoryAccess { vectors, costs });
+        self.memory_access = Some(MemoryAccess {
+            vectors,
+            costs,
+            ivf: None,
+        });
+        self
+    }
+
+    /// Offers the planner `offer`'s pinned disk IVF view. Only a caller that probes that
+    /// view and hands the result back as a [`PreparedVectorLane`] may offer one, because a
+    /// plan that chooses it cannot execute without the prepared lane. Without memory access
+    /// the offer is unused.
+    #[must_use]
+    pub fn with_ivf_offer(mut self, offer: &'a IvfOffer) -> Self {
+        if let Some(access) = &mut self.memory_access {
+            access.ivf = Some(offer);
+        }
         self
     }
 
@@ -1749,6 +1769,7 @@ impl PlannedSpaceRecall {
 pub struct PreparedVectorLane {
     lists: NonZeroUsize,
     candidates: ProbeCandidates,
+    similarities: ExactSimilarities,
     outcome: ProbeOutcome,
 }
 
@@ -1757,15 +1778,25 @@ impl PreparedVectorLane {
         let VectorPath::Ivf { lists } = access.path() else {
             return Err(QueryExecutionError::InvalidRecallPlan);
         };
-        let (candidates, outcome) = done.into_parts();
+        let (candidates, similarities, outcome) = done.into_scored_parts();
         if outcome.planned_lists() != lists.get() {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
         Ok(Self {
             lists,
             candidates,
+            similarities,
             outcome,
         })
+    }
+
+    /// The exact similarity the probe computed for `memory` from the row it opened on the
+    /// recall snapshot; `None` when the probe returned estimates or did not rerank it.
+    fn exact_similarity(&self, memory: MemoryId) -> Option<f32> {
+        match self.candidates {
+            ProbeCandidates::Exact(_) => self.similarities.get(memory),
+            ProbeCandidates::EstimatedNeedsSnapshotCheck(_) => None,
+        }
     }
 
     pub fn outcome(&self) -> &ProbeOutcome {
@@ -4394,18 +4425,32 @@ impl ResidentSpaceUse {
                         if !accepted {
                             return Ok(None);
                         }
-                        let row_keys = keys.for_subject(context, row.subject())?;
-                        let candidate = reader
-                            .read(row, row_keys)
-                            .map_err(ResidentSpaceRecordsError::from)?;
-                        context.check()?;
-                        let Some(candidate) = candidate else {
-                            return Ok(None);
+                        // A reranked probe row was opened from this snapshot at its pointer,
+                        // so its similarity stands; the snapshot row only decides admission.
+                        // The relevance populations need the vector itself.
+                        let probed = match rows {
+                            VectorRows::Prepared(lane) if relevance.is_none() => {
+                                lane.exact_similarity(id)
+                            }
+                            _ => None,
                         };
-                        if let Some(relevance) = relevance.as_deref_mut() {
-                            relevance.observe(id, &candidate);
-                        }
-                        let score = exact_vector_score(vector, &candidate, threshold);
+                        let score = match probed {
+                            Some(similarity) => vector_score(similarity, threshold),
+                            None => {
+                                let row_keys = keys.for_subject(context, row.subject())?;
+                                let candidate = reader
+                                    .read(row, row_keys)
+                                    .map_err(ResidentSpaceRecordsError::from)?;
+                                context.check()?;
+                                let Some(candidate) = candidate else {
+                                    return Ok(None);
+                                };
+                                if let Some(relevance) = relevance.as_deref_mut() {
+                                    relevance.observe(id, &candidate);
+                                }
+                                exact_vector_score(vector, &candidate, threshold)
+                            }
+                        };
                         if let Some(work) = work.as_deref_mut() {
                             work.score_vector_row(score.is_some());
                         }
@@ -5138,6 +5183,41 @@ impl ResidentSpaceRead {
         self.resident.records.db.forget_grace()
     }
 
+    /// The disk probe's candidate `keys` the vector lane may score on `snapshot`, ascending:
+    /// each row present in the snapshot, owned by this generation, admitted by the read
+    /// (active, or restorable when `restorable_tombstones`) and embedded by the cue's
+    /// `model`. `keys` must be ascending. The recall re-checks the read's predicates on the
+    /// same snapshot when it scores the lane's candidates.
+    pub fn admit_probe_keys(
+        &self,
+        snapshot: &PinnedRecordsSnapshot,
+        keys: &[MemoryId],
+        model: [u8; 16],
+        restorable_tombstones: bool,
+    ) -> RecallResult<Vec<MemoryId>> {
+        snapshot.check_identity(self.identity())?;
+        let table = snapshot
+            .phase()
+            .transaction()
+            .open_table(MEMORIES_TABLE)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let mut admitted = Vec::with_capacity(keys.len());
+        for &id in keys {
+            let Some(row) = table
+                .get(id.to_be_bytes())
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                continue;
+            };
+            let row = row.value();
+            self.resident.check_search_row(id, &row)?;
+            if admits_vector_row(&row, restorable_tombstones, model) {
+                admitted.push(id);
+            }
+        }
+        Ok(admitted)
+    }
+
     /// Visit and rank exact-space vector peers in the caller's pinned snapshot.
     /// Mark the result incomplete when the space exceeds the row budget.
     /// The budget counts even rows excluded from scoring.
@@ -5465,8 +5545,14 @@ fn exact_vector_score(
     candidate: &[f32; VECTOR_DIM],
     threshold: f32,
 ) -> Option<f32> {
-    let score = crate::vsa::cosine(query, candidate);
-    (score.is_finite() && score > 0.0 && score >= threshold).then(|| score.min(1.0))
+    vector_score(crate::vsa::cosine(query, candidate), threshold)
+}
+
+/// The lane's score for a row whose cosine similarity to the cue is `similarity`: kept when
+/// finite, positive and at least `threshold`, capped at one.
+fn vector_score(similarity: f32, threshold: f32) -> Option<f32> {
+    (similarity.is_finite() && similarity > 0.0 && similarity >= threshold)
+        .then(|| similarity.min(1.0))
 }
 
 pub fn ranked(id: MemoryId, score: f32) -> RankedItem {

@@ -1,13 +1,5 @@
 //! The pending rows of a published IVF view, split by the tail encode watermark.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the disk IVF driver and encode job will use the tail API"
-    )
-)]
-
 use std::collections::{hash_map::Entry, HashMap};
 use std::error::Error;
 use std::mem::size_of;
@@ -149,8 +141,22 @@ pub trait PendingRows {
 
 /// The most L0 codes that fit the measured probe estimate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tail encode job checkpoints and compacts by this cap"
+    )
+)]
 pub struct L0Cap(u64);
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tail encode job checkpoints and compacts by this cap"
+    )
+)]
 impl L0Cap {
     /// A missing or zero estimate or code cost provides no cap.
     pub fn from_costs(
@@ -235,6 +241,7 @@ pub enum TailScoreError {
 pub struct BacklogCandidate {
     row: PendingVectorRow,
     squared_distance: f32,
+    similarity: f32,
 }
 
 impl BacklogCandidate {
@@ -244,6 +251,11 @@ impl BacklogCandidate {
 
     pub fn squared_distance(&self) -> f32 {
         self.squared_distance
+    }
+
+    /// The row's cosine similarity to the query, as the exact scan scores it.
+    pub fn similarity(&self) -> f32 {
+        self.similarity
     }
 }
 
@@ -337,14 +349,7 @@ impl DiskIvfTails {
         bound: Option<BacklogBound>,
         bits: CodeBits,
     ) -> Result<Self, TailError<P::Error>> {
-        let mut tails = Self {
-            sequence: view.sequence(),
-            watermark: EncodeWatermark::NothingEncoded,
-            bits,
-            len: 0,
-            lists: HashMap::new(),
-            reservations: HashMap::new(),
-        };
+        let mut tails = Self::empty(view, bits);
         let limit = bound.map_or(0, BacklogBound::rows);
         if limit == 0 {
             return Ok(tails);
@@ -403,6 +408,18 @@ impl DiskIvfTails {
         tails.watermark = batch.watermark(tails.watermark);
         tails.len = batch.rows.len();
         Ok(tails)
+    }
+
+    /// Tails holding no code: every pending row of `view`'s sequence is backlog.
+    pub fn empty(view: &DiskIvfView, bits: CodeBits) -> Self {
+        Self {
+            sequence: view.sequence(),
+            watermark: EncodeWatermark::NothingEncoded,
+            bits,
+            len: 0,
+            lists: HashMap::new(),
+            reservations: HashMap::new(),
+        }
     }
 
     pub fn watermark(&self) -> EncodeWatermark {
@@ -527,6 +544,7 @@ impl DiskIvfTails {
             candidates.push(BacklogCandidate {
                 row,
                 squared_distance,
+                similarity: crate::vsa::cosine(&query[..], &vector[..]),
             });
         }
         Ok(BacklogScan {

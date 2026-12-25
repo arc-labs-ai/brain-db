@@ -814,6 +814,8 @@ pub struct ShardSpawnConfig {
     boot_replay_budget: std::time::Duration,
     forget_grace: ForgetGrace,
     list_visit_budget: NonZeroUsize,
+    /// The recall fraction disk IVF probes are planned to reach, from `[memory]`.
+    ivf_recall_target: brain_planner::query::RecallTarget,
     history_retention: brain_metadata::HistoryRetention,
     /// Process-wide updates to supported maintenance cadences.
     live_worker_intervals: Option<LiveWorkerIntervalPublisher>,
@@ -1413,6 +1415,7 @@ impl ShardSpawnConfig {
             boot_replay_budget: brain_core::bounds::DEFAULT_BOOT_REPLAY_BUDGET,
             forget_grace: ForgetGrace::DEFAULT,
             list_visit_budget: crate::config::MemoryConfig::default().list_visit_budget(),
+            ivf_recall_target: crate::config::MemoryConfig::default().ivf_recall_target(),
             history_retention: crate::config::MemoryConfig::default().history_retention(),
             live_worker_intervals: None,
             auto_edge: AutoEdgeSpawnConfig::default(),
@@ -1503,6 +1506,7 @@ impl ShardSpawnConfig {
             boot_replay_budget: cfg.server.boot_replay_budget(),
             forget_grace: cfg.memory.forget_grace(),
             list_visit_budget: cfg.memory.list_visit_budget(),
+            ivf_recall_target: cfg.memory.ivf_recall_target(),
             history_retention: cfg.memory.history_retention(),
             live_worker_intervals: None,
             auto_edge: AutoEdgeSpawnConfig {
@@ -5909,6 +5913,7 @@ fn spawn_shard_with_bounds(
     let boot_replay_budget = cfg.boot_replay_budget;
     let forget_grace = cfg.forget_grace;
     let list_visit_budget = cfg.list_visit_budget;
+    let ivf_recall_target = cfg.ivf_recall_target;
     let live_worker_intervals = cfg.live_worker_intervals;
 
     // ---- Cross-encoder (rerank) capability gate ----------------------------
@@ -6437,6 +6442,7 @@ fn spawn_shard_with_bounds(
                         list_visit_budget,
                     ))
                     .with_vector_budget(vector_budget_bytes)
+                    .with_ivf_recall_target(ivf_recall_target)
                     .with_statement_vectors(cfg.statement_vectors.clone())
                     .with_memory_inspect_max_rows(cfg.memory_inspect_max_rows);
                 match schema_budget {

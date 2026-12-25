@@ -16,7 +16,7 @@ use super::segment::{read_tip, write_tip, SegmentError, SegmentReadContext, Vect
 use super::segment_reader::HeldSegment;
 use super::writer::{FrameKey, FrameWriter, WriterError};
 use super::{
-    Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES, ROW_RECORD_BYTES,
+    Tip, FRAME_HEAD_BYTES, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES, ROW_RECORD_BYTES,
     SEALED_FRAME_KEY_BYTES,
 };
 use crate::layout::SpacePaths;
@@ -219,6 +219,55 @@ pub fn open_row_held<O: FrameOpener>(
         },
         row_index,
         &mut record,
+        out,
+    )?;
+    if found != expected_row_id {
+        return Err(PipelineError::RowIdMismatch {
+            expected: expected_row_id,
+            found,
+        });
+    }
+    Ok(())
+}
+
+/// Open a row from its frame head and record, both read by the caller, and
+/// verify its sealed id against the pointer. The segment supplies the frame
+/// index from its offset index and validates the head without any I/O;
+/// key, destination and class authentication are identical to
+/// [`open_row_held`].
+///
+/// # Errors
+/// As [`open_row_held`], and [`SegmentError::OffsetIndexDiscarded`] when the
+/// segment's frame numbers are not indexed.
+#[allow(clippy::too_many_arguments)]
+pub fn open_read_row<O: FrameOpener>(
+    segment: &HeldSegment,
+    opener: &O,
+    key: FrameKey,
+    (frame_offset, row_index): (u64, u16),
+    class: &str,
+    expected_row_id: u128,
+    (head, record): (&[u8; FRAME_HEAD_BYTES], &mut [u8; ROW_RECORD_BYTES]),
+    out: &mut [f32; VECTOR_DIM],
+) -> Result<(), PipelineError> {
+    let header = segment.header();
+    header
+        .accept(*key.space.0.as_bytes())
+        .map_err(SegmentError::from)?;
+    let row = segment.row_head_of(frame_offset, row_index, head)?;
+    let found = opener.open_row(
+        key,
+        FrameBinding {
+            segment: header.sequence,
+            frame_index: row.frame_index,
+            class,
+        },
+        FrameHead {
+            nonce: &row.nonce,
+            wrapped_key: &row.wrapped_key,
+        },
+        row_index,
+        record,
         out,
     )?;
     if found != expected_row_id {

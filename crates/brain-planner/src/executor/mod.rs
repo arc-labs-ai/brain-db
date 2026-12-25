@@ -39,8 +39,8 @@ pub use context::{
 };
 pub use error::ExecError;
 pub use ivf_probe::{
-    ChunkRead, Done, ListStep, ListsRead, Planned, ProbeCandidates, ProbeError, ProbeOutcome,
-    ProbeSamples, RerankRows, RoundTiming, RowRead, RowRefused, RowsRead,
+    ChunkRead, Done, ExactSimilarities, ListStep, ListsRead, Planned, ProbeCandidates, ProbeError,
+    ProbeOutcome, ProbeSamples, RerankRows, RoundTiming, RowRead, RowRefused, RowsRead,
 };
 pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
@@ -71,19 +71,20 @@ pub use resident_space_records::{
     WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
-    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBuildStart, AnnBuildStep,
-    AnnGraph, AnnStepRead, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange,
-    MemoryRevision, PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
-    ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
-    StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementVisibility,
-    StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait, WarmState, WarmStep,
-    WarmVector, WARM_ROWS_PER_STEP,
+    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,
+    AnnBuildStart, AnnBuildStep, AnnGraph, AnnStepRead, EntityHits, HypeAdmission, HypeHit,
+    HypeRow, MemoryAnn, MemoryChange, MemoryRevision, PinnedAnn, ResidentHypeVectors,
+    ResidentSpaceVectors, ResidentStatementVectors, ResidentVectorSet, SpaceVectorSnapshot,
+    SpaceVectorsError, StatementSetState, StatementVectorAdmission, StatementVectorHits,
+    StatementVectorRow, StatementVisibility, StatementWarmStep, VectorFootprint,
+    VectorSetReadiness, VectorWarmWait, WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use resident_space_vectors::{
-    base_lists, build_base, open_chunk, BaseRows, BaseSummary, BuildError, BuiltBase, ChunkEntry,
-    ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused, CorruptCause, DiskIvfState, DiskIvfView,
-    FramedSeal, IndexCorrupt, IvfCalibration, KeyDomain, SealRefused, SpaceIvfKeys, ViewLoadError,
-    DISK_IVF_CODE_BITS,
+    base_lists, build_base, open_chunk, BacklogBound, BaseRows, BaseSummary, BuildError, BuiltBase,
+    ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen, ChunkOpenRefused, CorruptCause, DiskIvfState,
+    DiskIvfTails, DiskIvfView, FramedSeal, IndexCorrupt, IvfCalibration, KeyDomain, PendingTier,
+    PinnedIvf, RowOpenError, SealRefused, SnapshotPendingError, SnapshotPendingRows,
+    SnapshotRerankRows, SpaceIvfKeys, TailError, ViewLoadError, DISK_IVF_CODE_BITS, ROW_READ_BYTES,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{
@@ -107,7 +108,7 @@ pub use statement_vector_codec::{
     quantize, reduce, score as statement_vector_score, QuantizedVector, ReducedVector,
     StatementVectorWidth, StatementVectorWidthError,
 };
-pub use vector_access_costs::VectorAccessCosts;
+pub use vector_access_costs::{IvfOffer, VectorAccessCosts};
 pub use vector_cache::{ChunkKey, VectorBudget};
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

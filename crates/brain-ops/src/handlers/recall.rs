@@ -25,7 +25,7 @@ use brain_planner::executor::statement_lanes::{
 use brain_planner::executor::{
     execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
     EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
-    ExactRecallInputs, ExactRecallMetrics, FacetPredicate, HypeAdmission, MatchFacet,
+    ExactRecallInputs, ExactRecallMetrics, FacetPredicate, HypeAdmission, IvfOffer, MatchFacet,
     PinnedRecordsSnapshot, PlannedSpaceRecall, PreparedVectorLane, QueryDeadline,
     QueryExecutionError, RecallLaneMetrics, RecallPlanning, RecallSnapshot, ResidentHypeScorer,
     ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
@@ -721,6 +721,8 @@ pub struct ResidentRecall {
     /// The space's memory vectors and the shard's measured lane costs; without them the
     /// memory-vector lane is planned as an exact scan to the request deadline.
     memory_access: Option<(Arc<ResidentSpaceVectors>, Arc<VectorAccessCosts>)>,
+    /// The disk IVF view the caller probes when the plan chooses it.
+    ivf_offer: Option<IvfOffer>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
     /// When preparation began; a served recall's latency runs from here.
@@ -802,12 +804,26 @@ fn resident_recall_binding(
 pub struct MemoryVectorAccess<'a> {
     vectors: &'a ResidentSpaceVectors,
     costs: &'a VectorAccessCosts,
+    ivf: Option<&'a IvfOffer>,
 }
 
 impl<'a> MemoryVectorAccess<'a> {
     #[must_use]
     pub fn new(vectors: &'a ResidentSpaceVectors, costs: &'a VectorAccessCosts) -> Self {
-        Self { vectors, costs }
+        Self {
+            vectors,
+            costs,
+            ivf: None,
+        }
+    }
+
+    /// Plans with `offer`'s disk IVF view, as RECALL does when it can probe it.
+    #[must_use]
+    pub fn with_ivf_offer(self, offer: &'a IvfOffer) -> Self {
+        Self {
+            ivf: Some(offer),
+            ..self
+        }
     }
 
     /// The lane's planning statistics now: the index state pinned at this call, the
@@ -818,6 +834,7 @@ impl<'a> MemoryVectorAccess<'a> {
             self.vectors,
             self.vectors.memory_ann().pin().state(),
             deadline.saturating_duration_since(Instant::now()),
+            self.ivf,
         )
     }
 }
@@ -973,6 +990,16 @@ fn resident_recall_execution_error(
 }
 
 impl ResidentRecall {
+    /// The recall's page: the candidates a disk probe keeps, and the depth a disk index
+    /// build calibrates for.
+    pub fn page_limit(&self) -> std::num::NonZeroUsize {
+        let limit = match self.request.max_results {
+            0 => DEFAULT_RECALL_RESULTS,
+            limit => limit,
+        };
+        std::num::NonZeroUsize::new(limit as usize).unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
     pub async fn prepare(
         mut req: RecallRequest,
         caller: &crate::RequestCaller,
@@ -1022,6 +1049,7 @@ impl ResidentRecall {
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
+            ivf_offer: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
             started,
@@ -1125,6 +1153,15 @@ impl ResidentRecall {
         self
     }
 
+    /// Offers the plan `offer`'s pinned disk IVF view. The caller must probe that view and
+    /// pass the result to [`PlannedResidentRecall::execute_recorded`] when the plan's path
+    /// is IVF.
+    #[must_use]
+    pub fn with_ivf_offer(mut self, offer: IvfOffer) -> Self {
+        self.ivf_offer = Some(offer);
+        self
+    }
+
     pub fn with_trace_identity(mut self, build: &'static str, request: ServerRequestId) -> Self {
         if self.request.trace {
             self.trace_identity = Some((build, request));
@@ -1204,6 +1241,9 @@ impl ResidentRecall {
         );
         if let Some((vectors, costs)) = &self.memory_access {
             inputs = inputs.with_memory_access(vectors, costs);
+            if let Some(offer) = &self.ivf_offer {
+                inputs = inputs.with_ivf_offer(offer);
+            }
         }
         if req.state == MemoryListStateWire::Forgotten {
             inputs = inputs.with_restorable_tombstones();
@@ -1344,8 +1384,27 @@ impl PlannedResidentRecall {
         self.planned.vector_access()
     }
 
+    /// The cue's embedding model and vector, absent for a recall without one.
+    pub fn query_vector(&self) -> Option<([u8; 16], &[f32; brain_embed::VECTOR_DIM])> {
+        self.recall
+            .query_vector
+            .as_ref()
+            .map(|(model, vector)| (*model, vector))
+    }
+
+    /// The instant from which the planned vector lane's share is measured.
     pub fn vector_share_start(&self) -> Option<Instant> {
         self.planned.vector_share_start()
+    }
+
+    /// The recall's page: the candidates a disk probe keeps.
+    pub fn page_limit(&self) -> std::num::NonZeroUsize {
+        self.recall.page_limit()
+    }
+
+    /// Whether the read admits restorable tombstones (a read of forgotten memories).
+    pub fn restores_tombstones(&self) -> bool {
+        self.recall.request.state == MemoryListStateWire::Forgotten
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1913,7 +1972,7 @@ fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
             RecallTraceVectorPath::Ann,
             Some(u32::try_from(ef.get()).unwrap_or(u32::MAX)),
         ),
-        VectorPath::Ivf { .. } => (RecallTraceVectorPath::Ann, None),
+        VectorPath::Ivf { .. } => (RecallTraceVectorPath::Ivf, None),
         VectorPath::ExactBounded => (RecallTraceVectorPath::ExactBounded, None),
     };
     let regime = match access.regime() {
@@ -4388,6 +4447,7 @@ pub mod tests {
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
+            ivf_offer: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
@@ -4465,6 +4525,7 @@ pub mod tests {
             statement_vectors: None,
             answered_questions: None,
             memory_access: None,
+            ivf_offer: None,
             statement_lanes: StatementLanes::default(),
             memory_retriever: None,
             planner_config: PlannerConfig::default(),

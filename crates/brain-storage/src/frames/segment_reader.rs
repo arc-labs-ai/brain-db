@@ -384,6 +384,43 @@ impl HeldSegment {
         })
     }
 
+    /// Validate a row's frame head that the caller read itself, without any
+    /// I/O: the frame index comes from the segment's offset index, and the
+    /// head must frame a sealed length that holds `row_index` within the
+    /// indexed end.
+    ///
+    /// # Errors
+    /// Refuses an offset that is not an indexed frame start, a segment whose
+    /// offset index was discarded ([`SegmentError::OffsetIndexDiscarded`]: its
+    /// frame index needs a header walk), a head whose framing runs past the
+    /// indexed end, and a row index outside the frame.
+    pub fn row_head_of(
+        &self,
+        frame_offset: u64,
+        row_index: u16,
+        head: &[u8; FRAME_HEAD_BYTES],
+    ) -> Result<SegmentRowHead, SegmentError> {
+        if self.offsets.is_none() {
+            return Err(SegmentError::OffsetIndexDiscarded {
+                offset: frame_offset,
+            });
+        }
+        let frame_index = self.frame_index(frame_offset)?;
+        let start = addressable(frame_offset)?;
+        let header_end = frame_header_end(start, self.indexed_end)?;
+        let (header, wrapped_key) = head.split_first_chunk::<FRAME_HEADER_BYTES>().unwrap();
+        let header = parse_frame_header(header, start, header_end, self.indexed_end)?;
+        let rows = sealed_rows(header.sealed_length)?;
+        if usize::from(row_index) >= rows {
+            return Err(FrameError::RowOutOfBounds { row_index, rows }.into());
+        }
+        Ok(SegmentRowHead {
+            frame_index,
+            nonce: header.nonce,
+            wrapped_key: wrapped_key.try_into().unwrap(),
+        })
+    }
+
     fn frame_index(&self, frame_offset: u64) -> Result<u64, SegmentError> {
         if frame_offset < SEGMENT_HEADER_BYTES as u64 {
             return Err(SegmentError::OffsetBeforeFrames {

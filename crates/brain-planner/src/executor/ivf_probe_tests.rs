@@ -77,9 +77,10 @@ impl RerankRows for Rows {
         // Reverse placement order so sorting by row offset differs from sorting by memory id.
         let bytes = size_of::<MemoryId>();
         let offset = (self.vectors.len() as u64 - memory.slot()) * bytes as u64;
+        // The fixture's row page is the id alone, so the head and record share one extent.
         let extent = Extent::new(offset, NonZeroUsize::new(bytes).unwrap()).unwrap();
         let pointer = VectorPointer::new(1, offset, 0, SealedUnder::Space).unwrap();
-        Ok(Some(RowRead::new(memory, pointer, extent)))
+        Ok(Some(RowRead::new(memory, pointer, extent, extent)))
     }
 
     fn open(
@@ -901,7 +902,7 @@ fn records_are_read_by_key_rows_by_extent_and_only_admitted_rows_surface() {
     assert!(lists.record_keys().is_sorted_by(|left, right| left < right));
     assert!(lists
         .row_reads()
-        .is_sorted_by_key(|read| (read.pointer().segment, read.extent().offset())));
+        .is_sorted_by_key(|read| (read.pointer().segment, read.record().offset())));
     let mut row_keys: Vec<_> = lists.row_reads().iter().map(|read| read.memory()).collect();
     assert!(row_keys.is_sorted_by(|left, right| left > right));
     row_keys.sort_unstable();
@@ -1070,7 +1071,7 @@ fn probe_samples_become_ivf_unit_costs_in_access_stats() {
     let vectors = ResidentSpaceVectors::new(fixture.identity, Default::default());
     assert_eq!(
         costs
-            .access_stats(&vectors, AnnState::Absent, Duration::from_secs(1))
+            .access_stats(&vectors, AnnState::Absent, Duration::from_secs(1), None)
             .costs()
             .ivf(),
         IvfCosts::new(
