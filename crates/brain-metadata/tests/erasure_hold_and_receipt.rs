@@ -22,8 +22,8 @@ use brain_crypto::{
 };
 use brain_metadata::entity::keys::KeystoreEntityKeys;
 use brain_metadata::erasure_receipt::{
-    ErasureCounts, ReceiptDraft, ReceiptKind, ReceiptLog, ReceiptSigner, ERASURE_RECEIPTS_FILE,
-    NOT_REACHED,
+    ErasureCounts, ReceiptDraft, ReceiptKind, ReceiptLog, ReceiptSigner, ReceiptSubject,
+    ERASURE_RECEIPTS_FILE, NOT_REACHED,
 };
 use brain_metadata::frames::reclaim::{
     reclaim_memory_frames_tracked, FrameRefusalReason, SweepContinuation, TrackedProgress,
@@ -728,8 +728,7 @@ fn a_receipt_drafted_from_a_real_phase_1_carries_its_counts_and_the_limit() {
     let draft = ReceiptDraft {
         kind: ReceiptKind::Phase1,
         namespace: NS.into(),
-        subject_bytes: alice().to_bytes(),
-        spaces: vec![space().into()],
+        subjects: vec![ReceiptSubject::new(space().into(), alice().to_bytes())],
         destroyed_key_ids: report
             .destruction
             .key_ids()

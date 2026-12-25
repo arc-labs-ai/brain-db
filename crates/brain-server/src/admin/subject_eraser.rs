@@ -101,7 +101,7 @@ impl StoreSubjectEraser {
     /// Every space of the namespace whose placement is `Active`. A space
     /// being created holds no subject rows yet, and a retiring space is being
     /// erased whole.
-    fn active_spaces(&self, store: &NamespaceStore) -> Result<Vec<SpaceId>, EraseError> {
+    fn list_active_spaces(&self, store: &NamespaceStore) -> Result<Vec<SpaceId>, EraseError> {
         let placements = SpacePlacements::new(store.db.db(), store.paths.uuid(), NonZeroU64::MIN)
             .map_err(|e| failed("space placements", e))?;
         let mut spaces = Vec::new();
@@ -131,21 +131,37 @@ impl StoreSubjectEraser {
 }
 
 impl SubjectEraser for StoreSubjectEraser {
+    fn active_spaces(&self, namespace: &str) -> Result<Vec<[u8; 16]>, EraseError> {
+        let store = self.namespace(namespace)?;
+        Ok(self
+            .list_active_spaces(&store)?
+            .into_iter()
+            .map(<[u8; 16]>::from)
+            .collect())
+    }
+
     fn spaces_holding(
         &self,
         namespace: &str,
         _subject: SubjectId,
+        space: Option<[u8; 16]>,
     ) -> Result<Vec<[u8; 16]>, EraseError> {
+        // Any active placement may hold subject rows.
+        let Some(space) = space else {
+            return self.active_spaces(namespace);
+        };
         let store = self.namespace(namespace)?;
-        // Over-enumerates every active space: no index names the spaces a
-        // subject has rows in. Each extra space costs a hold consult and a
-        // destruction record for a key it never held, and a hold in an
-        // unrelated space can refuse the erasure.
-        Ok(self
-            .active_spaces(&store)?
-            .into_iter()
-            .map(<[u8; 16]>::from)
-            .collect())
+        let placements = SpacePlacements::new(store.db.db(), store.paths.uuid(), NonZeroU64::MIN)
+            .map_err(|e| failed("space placements", e))?;
+        let placement = placements
+            .lookup(SpaceId::from(space))
+            .map_err(|e| failed("space placements", e))?;
+        if placement.is_some_and(|placement| matches!(placement.state(), PlacementState::Active(_)))
+        {
+            Ok(vec![space])
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     fn holds_covering(
@@ -279,7 +295,7 @@ impl SubjectEraser for StoreSubjectEraser {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::time::Duration;
 
     use brain_core::{MemoryId, SpaceId, VECTOR_DIM};
@@ -297,7 +313,7 @@ mod tests {
     use crate::config::KeystoreConfig;
     use crate::shard::{keys, spawn_shard, ShardJoiner, ShardSpawnConfig, SpaceSubjectErasure};
 
-    const NAMESPACE: &str = "erasure-worker-test";
+    pub const NAMESPACE: &str = "erasure-worker-test";
     const DEADLINE: Duration = Duration::from_secs(5);
     const AT_UNIX_MS: u64 = 1_700_000_000_000;
 
@@ -327,7 +343,7 @@ mod tests {
         }
     }
 
-    struct Fixture {
+    pub struct Fixture {
         _dir: tempfile::TempDir,
         shard: ShardHandle,
         joiner: ShardJoiner,
@@ -335,7 +351,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn spawn() -> Self {
+        pub fn spawn() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let keystore = KeystoreConfig {
                 dir: Some(dir.path().join("keystore")),
@@ -356,7 +372,7 @@ mod tests {
             }
         }
 
-        async fn join(self) {
+        pub async fn join(self) {
             let Self {
                 _dir,
                 shard,
@@ -372,7 +388,7 @@ mod tests {
                 .expect("shard joins cleanly");
         }
 
-        async fn erase(&self, space: [u8; 16], subject: SubjectId) -> SpaceSubjectErasure {
+        pub async fn erase(&self, space: [u8; 16], subject: SubjectId) -> SpaceSubjectErasure {
             match timeout(
                 DEADLINE,
                 self.eraser.erase_in_space(NAMESPACE, space, subject),
@@ -384,6 +400,39 @@ mod tests {
                 SpaceSubjectEraseOutcome::Erased(erasure) => erasure,
                 SpaceSubjectEraseOutcome::NotFound => panic!("the space is held"),
             }
+        }
+
+        pub fn eraser(&self) -> &StoreSubjectEraser {
+            &self.eraser
+        }
+
+        pub async fn create(&self, space: &str) -> [u8; 16] {
+            create_space(&self.shard, space).await
+        }
+
+        pub async fn seed(&self, space: &str, subject: SubjectId) {
+            encode(&self.shard, space, subject).await;
+        }
+
+        pub fn receipt_path(&self) -> PathBuf {
+            self.eraser.namespace(NAMESPACE).unwrap().receipt_path
+        }
+
+        pub fn first_receipt(&self) -> SignedReceipt {
+            ReceiptLog::open(self.receipt_path())
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .unwrap()
+        }
+
+        pub fn erasure_records(&self) -> Vec<brain_storage::wal::WalRecord> {
+            use brain_storage::wal::{WalReader, WalRecordKind};
+            WalReader::open(self.shard.wal_dir(), self.shard.shard_uuid())
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|record| record.kind == WalRecordKind::SpaceSubjectErase)
+                .collect()
         }
 
         fn hold(&self, space: [u8; 16], covers: HoldScope) -> Result<bool, EraseError> {
@@ -467,8 +516,10 @@ mod tests {
         ReceiptDraft {
             kind: brain_metadata::erasure_receipt::ReceiptKind::Phase1,
             namespace: NAMESPACE.into(),
-            subject_bytes: subject.to_bytes(),
-            spaces: vec![space],
+            subjects: vec![brain_metadata::erasure_receipt::ReceiptSubject::new(
+                space,
+                subject.to_bytes(),
+            )],
             destroyed_key_ids: vec![],
             destruction_seqs: vec![],
             counts: brain_metadata::erasure_receipt::ErasureCounts::default(),
@@ -560,7 +611,7 @@ mod tests {
             assert!(
                 fixture
                     .eraser
-                    .spaces_holding(NAMESPACE, subject)
+                    .spaces_holding(NAMESPACE, subject, None)
                     .unwrap()
                     .is_empty(),
                 "a retiring space is not erased again"
@@ -581,7 +632,10 @@ mod tests {
         encode(&fixture.shard, "first", bystander).await;
         encode(&fixture.shard, "second", subject).await;
 
-        let mut spaces = fixture.eraser.spaces_holding(NAMESPACE, subject).unwrap();
+        let mut spaces = fixture
+            .eraser
+            .spaces_holding(NAMESPACE, subject, None)
+            .unwrap();
         spaces.sort_unstable();
         let mut expected = vec![first, second];
         expected.sort_unstable();

@@ -249,6 +249,27 @@ pub struct ErasureCounts {
     pub aids_dropped: u64,
 }
 
+/// The subject id erased in one space.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptSubject {
+    space: [u8; 16],
+    subject_id: [u8; 16],
+}
+
+impl ReceiptSubject {
+    pub const fn new(space: [u8; 16], subject_id: [u8; 16]) -> Self {
+        Self { space, subject_id }
+    }
+
+    pub const fn space(self) -> [u8; 16] {
+        self.space
+    }
+
+    pub const fn subject_id(self) -> [u8; 16] {
+        self.subject_id
+    }
+}
+
 /// A receipt as it is stored and signed.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ErasureReceipt {
@@ -257,8 +278,7 @@ pub struct ErasureReceipt {
     pub prev: [u8; 32],
     pub kind: ReceiptKind,
     pub namespace: String,
-    pub subject_bytes: [u8; 16],
-    pub spaces: Vec<[u8; 16]>,
+    pub subjects: Vec<ReceiptSubject>,
     pub destroyed_key_ids: Vec<[u8; 32]>,
     /// Where each destruction sits in the destruction log, so a tenant can go from the report to the proof without the operator's help.
     pub destruction_seqs: Vec<u64>,
@@ -274,7 +294,10 @@ pub struct ErasureReceipt {
     /// The public half the signature checks against, carried so the receipt is self-describing.
     pub verifier: [u8; 32],
 }
-crate::impl_redb_rkyv_value!(ErasureReceipt, "brain_metadata::ErasureReceipt");
+crate::impl_redb_rkyv_value!(
+    ErasureReceipt,
+    "brain_metadata::erasure_receipt::ErasureReceipt"
+);
 
 impl ErasureReceipt {
     /// The disclosure every receipt carries: structural drift is observable to a party with before-and-after query access, and to anyone who can diff two published operator snapshots. A full index rebuild does not remove it, so phase 2 is not an answer to it. A guarantee that quietly excludes a known failure is worse than a narrower one stated plainly.
@@ -299,10 +322,10 @@ impl ErasureReceipt {
             }
         }
         push_string(&mut out, &self.namespace);
-        out.extend_from_slice(&self.subject_bytes);
-        push_u32(&mut out, self.spaces.len());
-        for item in &self.spaces {
-            out.extend_from_slice(item);
+        push_u32(&mut out, self.subjects.len());
+        for subject in &self.subjects {
+            out.extend_from_slice(&subject.space);
+            out.extend_from_slice(&subject.subject_id);
         }
         push_u32(&mut out, self.destroyed_key_ids.len());
         for item in &self.destroyed_key_ids {
@@ -359,8 +382,14 @@ impl ErasureReceipt {
         let mut out = String::new();
         writeln!(&mut out, "seq: {}", self.seq).expect("String cannot fail");
         writeln!(&mut out, "namespace: {}", self.namespace).expect("String cannot fail");
-        writeln!(&mut out, "subject: {:02x?}", self.subject_bytes).expect("String cannot fail");
-        writeln!(&mut out, "spaces: {:02x?}", self.spaces).expect("String cannot fail");
+        for subject in &self.subjects {
+            writeln!(
+                &mut out,
+                "space {:02x?}: subject {:02x?}",
+                subject.space, subject.subject_id,
+            )
+            .expect("String cannot fail");
+        }
         writeln!(
             &mut out,
             "destroyed key ids: {:02x?}",
@@ -436,8 +465,7 @@ pub struct SignedReceipt {
 pub struct ReceiptDraft {
     pub kind: ReceiptKind,
     pub namespace: String,
-    pub subject_bytes: [u8; 16],
-    pub spaces: Vec<[u8; 16]>,
+    pub subjects: Vec<ReceiptSubject>,
     pub destroyed_key_ids: Vec<[u8; 32]>,
     pub destruction_seqs: Vec<u64>,
     pub counts: ErasureCounts,
@@ -616,8 +644,7 @@ impl ReceiptLog {
             prev,
             kind: draft.kind,
             namespace: draft.namespace,
-            subject_bytes: draft.subject_bytes,
-            spaces: draft.spaces,
+            subjects: draft.subjects,
             destroyed_key_ids: draft.destroyed_key_ids,
             destruction_seqs: draft.destruction_seqs,
             counts: draft.counts,
@@ -751,8 +778,7 @@ mod tests {
         ReceiptDraft {
             kind,
             namespace: "ns".into(),
-            subject_bytes: [1; 16],
-            spaces: vec![[2; 16]],
+            subjects: vec![ReceiptSubject::new([2; 16], [1; 16])],
             destroyed_key_ids: vec![[3; 32]],
             destruction_seqs: vec![7],
             counts: ErasureCounts::default(),
@@ -902,6 +928,29 @@ mod tests {
         assert_eq!(one.prev, [0; 32]);
         assert_eq!(two.prev, one.hash());
     }
+    #[test]
+    fn the_signature_binds_each_subject_to_its_space() {
+        let (_dir, log, signer) = log();
+        let verifier = signer.verifier();
+        let mut draft = draft(ReceiptKind::Phase1);
+        draft.subjects.push(ReceiptSubject::new([4; 16], [5; 16]));
+        let signed = log.append(draft, &signer).unwrap();
+        let persisted = log.get(signed.receipt.seq).unwrap().unwrap();
+        assert_eq!(persisted, signed);
+        assert_eq!(log.verify_chain(verifier.as_bytes()).unwrap().0, 1);
+
+        for replacement in [
+            ReceiptSubject::new([4; 16], [1; 16]),
+            ReceiptSubject::new([2; 16], [5; 16]),
+        ] {
+            let mut rewritten = persisted.receipt.clone();
+            rewritten.subjects[0] = replacement;
+            assert!(verifier
+                .verify_bytes(&rewritten.signing_preimage(), &persisted.signature)
+                .is_err());
+        }
+    }
+
     /// A rewritten receipt is refused at the link, not at its own signature. The operator holds the signing key, so a rewrite can be re-signed and its own position verifies; the receipt after it names the hash of what was there, and that is what no re-signing repairs.
     #[test]
     fn a_rewritten_receipt_breaks_the_chain() {

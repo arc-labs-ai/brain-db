@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_http::body::{read_to_bytes, ResponseBody, MAX_BODY_BYTES};
 use brain_metadata::erasure_receipt::{
-    EndpointRetention, ErasureCounts, ReceiptDraft, ReceiptKind, SignedReceipt,
+    EndpointRetention, ErasureCounts, ReceiptDraft, ReceiptKind, ReceiptSubject, SignedReceipt,
 };
 use brain_metadata::legal_hold::{HoldScope, LegalHold};
 use brain_metadata::SubjectId;
@@ -45,8 +45,11 @@ use crate::shard::SpaceSubjectEraseOutcome;
 /// What the erasure and legal-hold operations need from the shard that owns
 /// the row store and the keystore.
 pub trait SubjectEraser: Send + Sync {
-    /// Every active space of the namespace that may hold this subject. An
-    /// empty answer means the namespace has no active space.
+    /// The namespace's active spaces, before deriving space-scoped subject ids.
+    fn active_spaces(&self, namespace: &str) -> Result<Vec<[u8; 16]>, EraseError>;
+
+    /// Active spaces that may hold this subject, restricted to the given
+    /// space when the id was derived for that space.
     ///
     /// # Errors
     /// [`EraseError::UnknownNamespace`] for a namespace this engine does not
@@ -55,6 +58,7 @@ pub trait SubjectEraser: Send + Sync {
         &self,
         namespace: &str,
         subject: SubjectId,
+        space: Option<[u8; 16]>,
     ) -> Result<Vec<[u8; 16]>, EraseError>;
 
     /// The holds covering this subject in one space, broadest first. Empty
@@ -165,14 +169,82 @@ impl std::fmt::Display for EraseError {
 }
 impl std::error::Error for EraseError {}
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EraseBody {
     namespace: String,
-    subject_hex: String,
+    subject: EraseSubject,
     phase2_deadline_hours: u64,
     #[serde(default)]
     endpoints: Option<Vec<EndpointBody>>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EraseSubject {
+    Name(String),
+    Hex(String),
+}
+
+enum SubjectSelector {
+    Name(String),
+    Id(SubjectId),
+}
+
+impl EraseSubject {
+    fn validate(self) -> Result<SubjectSelector, String> {
+        match self {
+            Self::Name(name) => {
+                SubjectId::validate_name(&name).map_err(|error| error.to_string())?;
+                Ok(SubjectSelector::Name(name))
+            }
+            Self::Hex(hex) => {
+                let bytes = parse_16(&hex)?;
+                if bytes == [0; 16] {
+                    return Err("the all-zero subject names the knowledge base, which has no contributing end user and which no erasure reaches".into());
+                }
+                Ok(SubjectSelector::Id(SubjectId::from_bytes(bytes)))
+            }
+        }
+    }
+}
+
+impl SubjectSelector {
+    fn resolve(
+        self,
+        eraser: &dyn SubjectEraser,
+        namespace: &str,
+    ) -> Result<Vec<([u8; 16], SubjectId)>, EraseError> {
+        match self {
+            // A raw id consults every active space: no index names the spaces
+            // a subject has rows in. Each extra space costs a hold consult and
+            // a destruction record for a key it never held, and a hold in an
+            // unrelated space refuses the erasure.
+            Self::Id(id) => Ok(eraser
+                .spaces_holding(namespace, id, None)?
+                .into_iter()
+                .map(|space| (space, id))
+                .collect()),
+            Self::Name(name) => {
+                let mut subjects = Vec::new();
+                for space in eraser.active_spaces(namespace)? {
+                    let id = SubjectId::derive_from_string(namespace, space.into(), &name)
+                        .map_err(|error| EraseError::Failed {
+                            stage: "subject derivation",
+                            detail: error.to_string(),
+                        })?;
+                    if eraser
+                        .spaces_holding(namespace, id, Some(space))?
+                        .contains(&space)
+                    {
+                        subjects.push((space, id));
+                    }
+                }
+                Ok(subjects)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EndpointBody {
     endpoint: String,
@@ -259,7 +331,7 @@ struct RefusedReply {
 #[derive(Debug, Serialize)]
 struct EraseReply {
     namespace: String,
-    subject_hex: String,
+    subjects: Vec<ErasedSubjectView>,
     spaces: Vec<String>,
     receipt_seq: u64,
     keys_destroyed: u64,
@@ -281,6 +353,11 @@ struct EraseReply {
     holds_arrived_mid_run: Vec<HoldView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
+}
+#[derive(Debug, Serialize)]
+struct ErasedSubjectView {
+    space: String,
+    subject_id: String,
 }
 #[derive(Debug, Serialize)]
 struct HoldsReply {
@@ -320,12 +397,25 @@ impl HoldView {
 /// `POST /v1/erasure` — the operator's erasure request: hold, then each
 /// active space's erasure, then the receipt, in that order.
 ///
+/// The body names the subject with exactly one of two selectors:
+/// - `subject: {"name": ...}` is validated, derived once per active space with
+///   `SubjectId::derive_from_string`, and erased in each space under that
+///   space's own id. The name is never logged, written to the WAL, stored in
+///   the receipt, or echoed in a reply or refusal; only the derived ids
+///   travel past intake.
+/// - `subject: {"hex": ...}` is one raw 16-byte id, applied unchanged in every
+///   active space. The all-zero id is refused.
+///
+/// Both forms, neither form, or any other key is refused with `400`. The
+/// reply's `subjects` lists the `{space, subject_id}` pairs that were erased.
+///
 /// The hold is consulted across **every** active space of the namespace
 /// before anything is erased. A hold refuses the whole request and nothing is
 /// applied; the response names every hold, its scope and who set it. A hold
 /// that arrives after the first space was erased preserves the space it
-/// covers: that space is left out of `spaces` and the receipt, and the hold is
-/// reported in `holds_arrived_mid_run` with the response at `207`. A space
+/// covers: that space is left out of `subjects`, `spaces` and the receipt,
+/// and the hold is reported in `holds_arrived_mid_run` with the response at
+/// `207`. A space
 /// deleted during the run is left out with nothing to erase.
 ///
 /// The reply carries the receipt's rendered text, not only the counts,
@@ -342,51 +432,48 @@ pub async fn erase(
         Ok(b) => b,
         Err(e) => return Ok(map_body_error(e)),
     };
-    let parsed: EraseBody = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid JSON body: expected namespace, subject_hex, phase2_deadline_hours and optional endpoints\n")) };
-    let subject_bytes = match parse_16(&parsed.subject_hex) {
-        Ok(v) => v,
-        Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, &e)),
+    Ok(erase_body(body, eraser).await)
+}
+
+async fn erase_body(body: Bytes, eraser: &dyn SubjectEraser) -> Response<ResponseBody> {
+    let parsed = match serde_json::from_slice::<EraseBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid JSON body: expected namespace, subject with exactly one name or hex, phase2_deadline_hours and optional endpoints\n",
+        ),
     };
-    if subject_bytes == [0; 16] {
-        return Ok(error_response(StatusCode::BAD_REQUEST, "the all-zero subject names the knowledge base, which has no contributing end user and which no erasure reaches\n"));
-    }
+    drop(body);
+    let selector = match parsed.subject.validate() {
+        Ok(selector) => selector,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+    };
     if parsed.phase2_deadline_hours == 0 {
-        return Ok(error_response(
+        return error_response(
             StatusCode::BAD_REQUEST,
             "phase2_deadline_hours of zero is a deadline that cannot be met\n",
-        ));
+        );
     }
-    let subject = SubjectId::from_bytes(subject_bytes);
-    let spaces = match eraser.spaces_holding(&parsed.namespace, subject) {
+    let subjects = match selector.resolve(eraser, &parsed.namespace) {
         Ok(v) => v,
         Err(EraseError::UnknownNamespace) => {
-            return Ok(error_response(StatusCode::NOT_FOUND, "unknown namespace\n"))
+            return error_response(StatusCode::NOT_FOUND, "unknown namespace\n")
         }
-        Err(e) => {
-            return Ok(error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("{e}\n"),
-            ))
-        }
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}\n")),
     };
-    if spaces.is_empty() {
-        return Ok(error_response(
+    if subjects.is_empty() {
+        return error_response(
             StatusCode::NOT_FOUND,
             "this namespace has no active space\n",
-        ));
+        );
     }
     let mut all_holds = Vec::new();
     // Every space is consulted before the first erasure, so a hold anywhere
     // refuses the request with nothing applied.
-    for space in &spaces {
-        match eraser.holds_covering(&parsed.namespace, *space, subject) {
+    for &(space, subject) in &subjects {
+        match eraser.holds_covering(&parsed.namespace, space, subject) {
             Ok(mut holds) => all_holds.append(&mut holds),
-            Err(e) => {
-                return Ok(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("{e}\n"),
-                ))
-            }
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}\n")),
         }
     }
     if !all_holds.is_empty() {
@@ -400,7 +487,7 @@ pub async fn erase(
     let mut covered = Vec::new();
     let mut late = Vec::new();
     let mut errors = Vec::new();
-    for space in spaces {
+    for (space, subject) in subjects {
         match eraser
             .erase_in_space(&parsed.namespace, space, subject)
             .await
@@ -410,7 +497,7 @@ pub async fn erase(
                 destroyed_key_ids.push(data_key.key_id());
                 destruction_seqs.push(data_key.seq());
                 add_counts(&mut counts, &erasure.counts());
-                covered.push(space);
+                covered.push(ReceiptSubject::new(space, subject.to_bytes()));
             }
             Ok(SpaceSubjectEraseOutcome::NotFound) => {}
             Err(EraseError::Held(hold)) if covered.is_empty() => return refused(vec![hold]),
@@ -423,15 +510,15 @@ pub async fn erase(
     }
     if covered.is_empty() {
         if errors.is_empty() {
-            return Ok(error_response(
+            return error_response(
                 StatusCode::NOT_FOUND,
                 "every space of this namespace was deleted during the erasure\n",
-            ));
+            );
         }
-        return Ok(error_response(
+        return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("erasure reached no space; errors: {}\n", errors.join("; ")),
-        ));
+        );
     }
     let endpoints_stated = parsed.endpoints.is_some();
     let endpoints = parsed
@@ -447,8 +534,7 @@ pub async fn erase(
     let draft = ReceiptDraft {
         kind: ReceiptKind::Phase1,
         namespace: parsed.namespace.clone(),
-        subject_bytes,
-        spaces: covered.clone(),
+        subjects: covered,
         destroyed_key_ids,
         destruction_seqs,
         counts,
@@ -461,16 +547,29 @@ pub async fn erase(
     let signed = match eraser.emit_receipt(&parsed.namespace, draft) {
         Ok(v) => v,
         Err(e) => {
-            return Ok(error_response(
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("keys are destroyed and the receipt could not be recorded: {e}\n"),
-            ))
+            )
         }
     };
     let reply = EraseReply {
         namespace: parsed.namespace,
-        subject_hex: hex32(&subject_bytes),
-        spaces: covered.iter().map(hex32).collect(),
+        subjects: signed
+            .receipt
+            .subjects
+            .iter()
+            .map(|subject| ErasedSubjectView {
+                space: hex32(&subject.space()),
+                subject_id: hex32(&subject.subject_id()),
+            })
+            .collect(),
+        spaces: signed
+            .receipt
+            .subjects
+            .iter()
+            .map(|subject| hex32(&subject.space()))
+            .collect(),
         receipt_seq: signed.receipt.seq,
         keys_destroyed: counts.keys_destroyed,
         mentions_removed: counts.mentions_removed,
@@ -493,10 +592,13 @@ pub async fn erase(
     } else {
         StatusCode::MULTI_STATUS
     };
-    Ok(json_response(
-        status,
-        serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()),
-    ))
+    match serde_json::to_string(&reply) {
+        Ok(body) => json_response(status, body),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("erasure reply could not be rendered: {error}"),
+        ),
+    }
 }
 
 /// `GET /v1/legal-holds?namespace=&space=` — every hold in one space,
@@ -689,12 +791,15 @@ fn map_hold_error(error: EraseError) -> Response<ResponseBody> {
     }
 }
 
-fn refused(holds: Vec<LegalHold>) -> brain_http::Result<Response<ResponseBody>> {
+fn refused(holds: Vec<LegalHold>) -> Response<ResponseBody> {
     let body = RefusedReply { error: "legal_hold", detail: "a legal hold covers this subject: the erasure is refused, not queued, and nothing was applied", holds: holds.iter().map(HoldView::of).collect() };
-    Ok(json_response(
-        StatusCode::CONFLICT,
-        serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()),
-    ))
+    match serde_json::to_string(&body) {
+        Ok(body) => json_response(StatusCode::CONFLICT, body),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("hold refusal could not be rendered: {error}"),
+        ),
+    }
 }
 
 /// Add one space's erasure counts to the request's total.
@@ -782,6 +887,188 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use brain_storage::wal::payload::SpaceSubjectErasePayload;
+    use serde_json::{json, Value};
+    use tracing::instrument::WithSubscriber;
+
+    use crate::admin::subject_eraser::tests::{Fixture, NAMESPACE};
+
+    const NAME: &str = "erasure-private-name-canary@example.test";
+
+    #[derive(Clone, Default)]
+    struct TraceCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TraceCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn erasure_with_trace(fixture: &Fixture, fields: Value) -> (StatusCode, Bytes, Vec<u8>) {
+        let mut body = json!({
+            "namespace": NAMESPACE,
+            "phase2_deadline_hours": 24,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let input = Bytes::from(serde_json::to_vec(&body).unwrap());
+        let capture = TraceCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let response = async {
+            tracing::trace!("erasure test capture active");
+            erase_body(input, fixture.eraser()).await
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let status = response.status();
+        let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        let log = capture.0.lock().unwrap().clone();
+        assert!(String::from_utf8_lossy(&log).contains("erasure test capture active"));
+        (status, body, log)
+    }
+
+    fn assert_absent(bytes: &[u8], name: &str) {
+        assert!(!bytes
+            .windows(name.len())
+            .any(|window| window == name.as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn erasure_by_name_reaches_each_space_under_its_own_id() {
+        let fixture = Fixture::spawn();
+        let first = fixture.create("first").await;
+        let second = fixture.create("second").await;
+        let first_id = SubjectId::derive_from_string(NAMESPACE, first.into(), NAME).unwrap();
+        let second_id = SubjectId::derive_from_string(NAMESPACE, second.into(), NAME).unwrap();
+        assert_ne!(first_id, second_id);
+        fixture.seed("first", first_id).await;
+        fixture.seed("second", second_id).await;
+
+        let (status, body, _) =
+            erasure_with_trace(&fixture, json!({"subject": {"name": NAME}})).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        let mut actual = fixture.first_receipt().receipt.subjects;
+        let mut expected = vec![
+            ReceiptSubject::new(first, first_id.to_bytes()),
+            ReceiptSubject::new(second, second_id.to_bytes()),
+        ];
+        actual.sort_unstable_by_key(|subject| subject.space());
+        expected.sort_unstable_by_key(|subject| subject.space());
+        assert_eq!(actual, expected);
+        assert_eq!(reply["subjects"].as_array().unwrap().len(), 2);
+        let mut wal: Vec<_> = fixture
+            .erasure_records()
+            .iter()
+            .map(|record| {
+                let payload = SpaceSubjectErasePayload::from_wal_record(record).unwrap();
+                ReceiptSubject::new(
+                    payload.identity().space().into(),
+                    payload.subject().to_bytes(),
+                )
+            })
+            .collect();
+        wal.sort_unstable_by_key(|subject| subject.space());
+        assert_eq!(wal, expected);
+        for (space, id) in [(first, first_id), (second, second_id)] {
+            assert!(!fixture.erase(space, id).await.key_was_live());
+        }
+        fixture.join().await;
+    }
+
+    #[tokio::test]
+    async fn erasure_name_is_never_persisted_or_logged() {
+        let fixture = Fixture::spawn();
+        let space = fixture.create("privacy").await;
+        let id = SubjectId::derive_from_string(NAMESPACE, space.into(), NAME).unwrap();
+        fixture.seed("privacy", id).await;
+
+        let (status, body, log) =
+            erasure_with_trace(&fixture, json!({"subject": {"name": NAME}})).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_absent(&body, NAME);
+        assert_absent(&log, NAME);
+        assert_eq!(
+            fixture.first_receipt().receipt.subjects,
+            [ReceiptSubject::new(space, id.to_bytes())]
+        );
+        let receipt_bytes = std::fs::read(fixture.receipt_path()).unwrap();
+        assert!(receipt_bytes
+            .windows(16)
+            .any(|window| window == id.to_bytes()));
+        assert_absent(&receipt_bytes, NAME);
+        let records = fixture.erasure_records();
+        assert_eq!(records.len(), 1);
+        assert_absent(&records[0].encode(), NAME);
+        fixture.join().await;
+    }
+
+    #[tokio::test]
+    async fn erasure_by_hex_uses_the_supplied_id() {
+        let fixture = Fixture::spawn();
+        let space = fixture.create("hex").await;
+        let id = SubjectId::from_bytes([0x42; 16]);
+        fixture.seed("hex", id).await;
+
+        let (status, body, _) =
+            erasure_with_trace(&fixture, json!({"subject": {"hex": hex32(&id.to_bytes())}})).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            fixture.first_receipt().receipt.subjects,
+            [ReceiptSubject::new(space, id.to_bytes())]
+        );
+        assert!(!fixture.erase(space, id).await.key_was_live());
+        fixture.join().await;
+    }
+
+    #[tokio::test]
+    async fn erasure_refuses_invalid_subject() {
+        let fixture = Fixture::spawn();
+        fixture.create("validation").await;
+        let too_long = NAME.repeat(SubjectId::MAX_NAME_BYTES / NAME.len() + 1);
+        for fields in [
+            json!({"subject": {"name": ""}}),
+            json!({"subject": {"name": too_long}}),
+            json!({"subject": {"name": format!("{NAME} é")}}),
+            json!({"subject": {"hex": "invalid"}}),
+            json!({"subject": {"hex": "z".repeat(32)}}),
+            json!({"subject": {"hex": "0".repeat(32)}}),
+            json!({"subject": {"name": NAME, "hex": "1".repeat(32)}}),
+            json!({"subject": {}}),
+            json!({"subject_hex": "1".repeat(32)}),
+            json!({"subject": {"name": NAME}, "subject_hex": "1".repeat(32)}),
+            json!({}),
+        ] {
+            let (status, body, log) = erasure_with_trace(&fixture, fields).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["status"], 400);
+            assert_absent(&body, NAME);
+            assert_absent(&log, NAME);
+        }
+        assert!(fixture.erasure_records().is_empty());
+        assert!(!fixture.receipt_path().try_exists().unwrap());
+        fixture.join().await;
+    }
 
     fn hold_body_json(set_by: &str, reason: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
@@ -946,7 +1233,7 @@ mod tests {
     fn an_erase_reply_carries_the_not_reached_count_and_the_receipt_text() {
         let r = EraseReply {
             namespace: "n".into(),
-            subject_hex: "01".into(),
+            subjects: vec![],
             spaces: vec![],
             receipt_seq: 1,
             keys_destroyed: 1,

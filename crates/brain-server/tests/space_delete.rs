@@ -647,7 +647,7 @@ async fn release(server: &Server, space: Space, subject: Option<SubjectId>) {
 
 async fn erase(server: &Server, subject: SubjectId) -> (u16, serde_json::Value) {
     let body = format!(
-        r#"{{"namespace":"{NAMESPACE}","subject_hex":"{}","phase2_deadline_hours":24}}"#,
+        r#"{{"namespace":"{NAMESPACE}","subject":{{"hex":"{}"}},"phase2_deadline_hours":24}}"#,
         hex(subject.to_bytes())
     );
     let (status, reply) = admin(server, "POST", "/v1/erasure", &body).await;

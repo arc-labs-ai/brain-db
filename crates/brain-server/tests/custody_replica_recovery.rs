@@ -812,7 +812,7 @@ async fn assert_hot_destruction_quarantines_and_recovers() {
     let (status, problem) = admin(
         &server,
         "/v1/erasure",
-        json!({"namespace": NAMESPACE, "subject_hex": subject_hex, "phase2_deadline_hours": 24}),
+        json!({"namespace": NAMESPACE, "subject": {"hex": subject_hex}, "phase2_deadline_hours": 24}),
         true,
     )
     .await;
@@ -855,7 +855,7 @@ async fn assert_hot_destruction_quarantines_and_recovers() {
     let (status, erased) = admin(
         &server,
         "/v1/erasure",
-        json!({"namespace": NAMESPACE, "subject_hex": subject_hex, "phase2_deadline_hours": 24}),
+        json!({"namespace": NAMESPACE, "subject": {"hex": subject_hex}, "phase2_deadline_hours": 24}),
         true,
     )
     .await;
@@ -970,7 +970,7 @@ async fn reanchor_records_signed_loss_and_preserves_earlier_receipts() {
     let (status, receipt) = admin(
         &server,
         "/v1/erasure",
-        json!({"namespace": NAMESPACE, "subject_hex": subject_hex, "phase2_deadline_hours": 24}),
+        json!({"namespace": NAMESPACE, "subject": {"hex": subject_hex}, "phase2_deadline_hours": 24}),
         true,
     )
     .await;
