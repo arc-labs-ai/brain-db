@@ -212,7 +212,7 @@ fn fixture_payload(
     owner: &OwnedSpace,
     text: &str,
     vector: &[f32],
-    deduplicate: bool,
+    with_fingerprint: bool,
 ) -> SpaceEncodePayload {
     let identity = owner.paths.identity();
     let keys = owner.payload_keys();
@@ -280,8 +280,7 @@ fn fixture_payload(
             edges: Vec::new(),
             request_hash: *digest.finalize().as_bytes(),
             response_payload: Vec::new(),
-            deduplicate,
-            content_hash: deduplicate.then(|| content_hash(text)),
+            content_hash: with_fingerprint.then(|| content_hash(text)),
             created_at_unix_nanos: 111,
             subject: None,
             tier: TrustTier::Observed as u8,

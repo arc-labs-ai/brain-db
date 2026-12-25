@@ -335,7 +335,6 @@ fn encode_payload(slot: u64, subject: Option<[u8; 16]>) -> EncodePayload {
         edges: Vec::new(),
         request_hash: [slot as u8; 32],
         response_payload: vec![1, 2, 3, 4],
-        deduplicate: true,
         // The dedup preimage is pinned now: replay cannot compute one from a
         // sealed text.
         content_hash: Some(brain_metadata::tables::fingerprint::content_hash(

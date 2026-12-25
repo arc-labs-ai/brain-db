@@ -1810,7 +1810,6 @@ mod tests {
             edges: Vec::new(),
             request_hash: [0u8; 32],
             response_payload: Vec::new(),
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: T0,
             subject: None,

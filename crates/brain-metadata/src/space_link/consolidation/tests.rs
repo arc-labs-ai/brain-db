@@ -133,7 +133,6 @@ fn memory_payload_with(
         edges,
         request_hash: [9; 32],
         response_payload: Vec::new(),
-        deduplicate: false,
         content_hash: None,
         created_at_unix_nanos: CONSOLIDATED_AT,
         subject: Some(ALICE.to_bytes()),

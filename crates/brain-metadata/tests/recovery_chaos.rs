@@ -195,10 +195,7 @@ fn encode_payload(slot: u64, byte: u8) -> EncodePayload {
         edges: Vec::new(),
         request_hash: [byte; 32],
         response_payload: vec![],
-        deduplicate: false,
-        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
-        // record only for a write that asked to deduplicate, because replay
-        // can no longer compute one from a sealed text.
+        // Replay indexes fingerprints only for records with a content hash.
         content_hash: None,
         created_at_unix_nanos: T0,
         subject: None,

@@ -313,7 +313,6 @@ fn encode(owner: &OwnedSpace, slot: u32) -> SpaceEncodePayload {
             edges: Vec::new(),
             request_hash: *blake3::hash(text.as_bytes()).as_bytes(),
             response_payload: Vec::new(),
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: 111 + u64::from(slot),
             subject: None,

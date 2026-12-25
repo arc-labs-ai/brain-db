@@ -1984,7 +1984,6 @@ mod tests {
                 edges: Vec::new(),
                 request_hash: [6; 32],
                 response_payload: Vec::new(),
-                deduplicate: false,
                 content_hash: None,
                 created_at_unix_nanos: AT + slot,
                 subject: None,

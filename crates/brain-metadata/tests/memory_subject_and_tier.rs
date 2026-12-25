@@ -389,10 +389,7 @@ fn encode_payload(subject: Option<[u8; 16]>, tier: TrustTier) -> EncodePayload {
         edges: Vec::new(),
         request_hash: [0x22; 32],
         response_payload: Vec::new(),
-        deduplicate: false,
-        // No dedup opt-in, so no preimage. **I3** pins the BLAKE3 of the text
-        // in the record precisely because replay can no longer compute one:
-        // the text in the record is sealed.
+        // Replay indexes fingerprints only for records with a content hash.
         content_hash: None,
         created_at_unix_nanos: T0,
         subject,

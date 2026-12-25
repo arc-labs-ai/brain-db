@@ -1528,7 +1528,6 @@ mod space_encode_commit {
                 edges: Vec::new(),
                 request_hash: [6; 32],
                 response_payload: Vec::new(),
-                deduplicate: false,
                 content_hash: None,
                 created_at_unix_nanos: CREATED + slot,
                 subject: None,
@@ -1589,7 +1588,6 @@ mod space_encode_commit {
     fn content_hit_fixture() -> (Fixture, EncodePayload) {
         let fixture = Fixture::new();
         let mut body = fixture.body();
-        body.deduplicate = true;
         body.content_hash = Some(*blake3::hash(TEXT.as_bytes()).as_bytes());
         fixture.commit(body.clone()).unwrap();
         (fixture, body)

@@ -257,10 +257,7 @@ fn encode_payload_with(
         edges: Vec::new(),
         request_hash: [byte; 32],
         response_payload: vec![],
-        deduplicate: false,
-        // No dedup opt-in, so no preimage: the BLAKE3 of the text rides the
-        // record only for a write that asked to deduplicate, because replay
-        // can no longer compute one from a sealed text.
+        // Replay indexes fingerprints only for records with a content hash.
         content_hash: None,
         created_at_unix_nanos: T_CREATED,
         subject: None,
@@ -1554,6 +1551,7 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
 
     // r2: supersedes r1, two evidence memories.
     let mut create_b = relation_link_payload(2, 2, 3, Some(r1), r1, vec![mem_b, mem_a], ty);
+    create_b.valid_from_unix_nanos = Some(T0 + 100);
     create_b.extracted_at_unix_nanos = T0 + 100;
 
     // r3: fresh create that will be tombstoned at the end.
@@ -1595,8 +1593,8 @@ fn scenario_h_relation_link_supersede_tombstone_replays() {
     let m_r1 = sidecar.get(&r1.to_bytes()).unwrap().unwrap().value();
     assert_eq!(m_r1.is_current, 0, "r1 superseded ⇒ is_current=0");
     assert_eq!(m_r1.superseded_by_bytes, Some(r2.to_bytes()));
-    // valid_to defaults to the supersede record's timestamp when not
-    // pinned explicitly by the writer.
+    // The superseded window ends where its successor starts (the
+    // successor's valid_from).
     assert_eq!(m_r1.valid_to_unix_nanos, Some(T0 + 100));
 
     let m_r2 = sidecar.get(&r2.to_bytes()).unwrap().unwrap().value();

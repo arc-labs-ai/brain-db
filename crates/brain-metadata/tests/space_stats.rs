@@ -855,7 +855,6 @@ fn memories_stats_census_and_restore_transitions() {
             edges: Vec::new(),
             request_hash: [0; 32],
             response_payload: Vec::new(),
-            deduplicate: false,
             content_hash: None,
             created_at_unix_nanos: 1,
             subject: None,
