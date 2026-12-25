@@ -2770,6 +2770,19 @@ impl ResidentSpaceRead {
         self.resident.records.pin.file_identity()
     }
 
+    /// Repair membership before this generation offers its published view.
+    pub fn reconcile_disk_ivf<E: std::error::Error + 'static>(
+        &self,
+        store: &brain_storage::vector_index::VectorIndexStore,
+        open_chunk: impl FnMut(
+            brain_storage::vector_index::ChunkPointer,
+            brain_storage::vector_index::SealedChunk<'_>,
+        ) -> Result<Vec<(MemoryId, u32)>, E>,
+    ) -> Result<brain_metadata::memory_ivf::Reconciled, brain_metadata::memory_ivf::MemoryIvfError<E>>
+    {
+        brain_metadata::memory_ivf::reconcile_at_load(store, &self.resident.records.db, open_chunk)
+    }
+
     /// Publish a disk IVF manifest, then commit its placements and applied
     /// sequence to the generation's records in one transaction.
     ///

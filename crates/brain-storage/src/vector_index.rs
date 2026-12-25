@@ -97,6 +97,25 @@ pub enum VectorIndexError {
     SequenceExhausted,
 }
 
+impl VectorIndexError {
+    /// Whether the derived files cannot represent a complete published index.
+    pub fn requires_rebuild(&self) -> bool {
+        match self {
+            Self::Io(error) | Self::Chunk(ChunkError::Io(error)) => {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+                )
+            }
+            Self::Chunk(_)
+            | Self::Manifest { .. }
+            | Self::MissingSegment { .. }
+            | Self::ForeignEntry { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// The points of a publication a crash can interrupt, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishStep {
@@ -276,6 +295,28 @@ impl VectorIndexStore {
     #[must_use]
     pub const fn paths(&self) -> &SpacePaths {
         &self.paths
+    }
+
+    /// An empty base store has no referenced segments. Use the base sequence
+    /// to keep its segment distinct from cached descriptors of earlier bases.
+    pub fn number_base_segment(&mut self, sequence: u64) {
+        if self.chain.is_none() {
+            self.next_segment = sequence;
+        }
+    }
+
+    /// Read and validate one published chunk into a reused recovery buffer.
+    pub fn read_chunk<'b>(
+        &self,
+        pointer: ChunkPointer,
+        buffer: &'b mut Vec<u8>,
+    ) -> Result<SealedChunk<'b>, VectorIndexError> {
+        let segment = pointer.segment();
+        let file = self
+            .segments
+            .get(&segment)
+            .ok_or(VectorIndexError::UnpublishedSegment { segment })?;
+        Ok(chunks::read_chunk(file, pointer, buffer)?)
     }
 
     /// Start a new chunk segment after every segment this index has used.
@@ -471,13 +512,7 @@ impl CompactionInput<'_> {
         pointer: ChunkPointer,
         buffer: &'b mut Vec<u8>,
     ) -> Result<SealedChunk<'b>, VectorIndexError> {
-        let segment = pointer.segment();
-        let file = self
-            .store
-            .segments
-            .get(&segment)
-            .ok_or(VectorIndexError::UnpublishedSegment { segment })?;
-        Ok(chunks::read_chunk(file, pointer, buffer)?)
+        self.store.read_chunk(pointer, buffer)
     }
 }
 

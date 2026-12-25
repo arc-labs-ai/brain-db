@@ -11,7 +11,7 @@
 use brain_core::MemoryId;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use super::memory_ivf_pending::PendingPlacementWriter;
+use super::memory_ivf_pending::{put_pointer, PendingPlacementWriter};
 use super::vector_pointer::{VectorPointer, MEMORY_VECTOR_POINTERS_TABLE};
 
 /// Big-endian memory ID to IVF list and manifest sequence of placement.
@@ -33,6 +33,8 @@ pub enum MemoryIvfListError {
     Table(#[from] redb::TableError),
     #[error("IVF placement sequence {offered} is older than applied sequence {applied}")]
     StaleSequence { applied: u64, offered: u64 },
+    #[error("IVF row sequence {placed} exceeds publication sequence {published}")]
+    UnpublishedPlacement { placed: u64, published: u64 },
     #[error("IVF erasure epoch overflow")]
     ErasureEpochOverflow,
 }
@@ -171,46 +173,146 @@ pub fn commit_placements(
     wtxn: &WriteTransaction,
     commit: &PlacementCommit,
 ) -> Result<CommittedPlacements, MemoryIvfListError> {
-    let mut applied_table = wtxn.open_table(MEMORY_IVF_APPLIED)?;
-    let applied = applied_table.get(())?.map_or(0, |row| row.value());
-    if commit.sequence < applied {
+    commit_manifest_placements(wtxn, commit, false)
+}
+
+/// Apply membership and advance its frontier in the caller's transaction.
+pub fn write_placements<E: From<MemoryIvfListError>>(
+    wtxn: &WriteTransaction,
+    sequence: u64,
+    replacing_base: Option<u64>,
+    write: impl FnOnce(&mut PlacementWriter<'_>) -> Result<(), E>,
+) -> Result<CommittedPlacements, E> {
+    let mut applied_table = wtxn
+        .open_table(MEMORY_IVF_APPLIED)
+        .map_err(MemoryIvfListError::from)?;
+    let applied = applied_table
+        .get(())
+        .map_err(MemoryIvfListError::from)?
+        .map_or(0, |row| row.value());
+    if sequence < applied {
         return Err(MemoryIvfListError::StaleSequence {
             applied,
-            offered: commit.sequence,
-        });
-    }
-
-    let pointers = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
-    let mut placements = wtxn.open_table(MEMORY_IVF_LIST)?;
-    let mut pending =
-        PendingPlacementWriter::open(wtxn, (commit.sequence > applied).then_some(applied))?;
-    let mut result = CommittedPlacements {
-        placed: 0,
-        skipped_without_vector: 0,
-    };
-    for &(memory, list) in &commit.placed {
-        let key = memory.to_be_bytes();
-        if let Some(row) = pointers.get(key)? {
-            let pointer = VectorPointer::from_bytes(row.value()).map_err(|_| {
-                redb::StorageError::Corrupted(
-                    "IVF placement has an invalid stored vector pointer".into(),
-                )
-            })?;
-            pending.place(memory, pointer)?;
-            placements.insert(key, (list, commit.sequence))?;
-            result.placed += 1;
-        } else {
-            result.skipped_without_vector += 1;
+            offered: sequence,
         }
+        .into());
     }
 
+    let mut writer = PlacementWriter {
+        sequence,
+        pointers: wtxn
+            .open_table(MEMORY_VECTOR_POINTERS_TABLE)
+            .map_err(MemoryIvfListError::from)?,
+        placements: wtxn
+            .open_table(MEMORY_IVF_LIST)
+            .map_err(MemoryIvfListError::from)?,
+        pending: PendingPlacementWriter::open(wtxn, (sequence > applied).then_some(applied))
+            .map_err(MemoryIvfListError::from)?,
+        result: CommittedPlacements {
+            placed: 0,
+            skipped_without_vector: 0,
+        },
+    };
+    write(&mut writer)?;
+    let PlacementWriter {
+        pointers,
+        mut placements,
+        pending,
+        result,
+        ..
+    } = writer;
+    drop(pending);
+    if let Some(base) = replacing_base.filter(|_| applied != 0) {
+        // A new base supersedes every older list. A surviving vector that the
+        // base omitted returns to the pending index.
+        (|| -> Result<(), MemoryIvfListError> {
+            for removed in placements.extract_if(.., |_, (_, placed_seq)| placed_seq < base)? {
+                let (key, _) = removed?;
+                let id = key.value();
+                if let Some(pointer) = pointers.get(id)? {
+                    put_pointer(
+                        wtxn,
+                        MemoryId::from_be_bytes(id),
+                        None,
+                        decode_pointer(pointer.value())?,
+                    )?;
+                }
+            }
+            wtxn.delete_table(MEMORY_IVF_DEAD)?;
+            wtxn.open_table(MEMORY_IVF_DEAD)?;
+            Ok(())
+        })()?;
+    }
+    applied_table
+        .insert((), sequence)
+        .map_err(MemoryIvfListError::from)?;
+    Ok(result)
+}
+
+pub struct PlacementWriter<'txn> {
+    sequence: u64,
+    pointers: redb::Table<'txn, [u8; 16], [u8; super::vector_pointer::VECTOR_POINTER_BYTES]>,
+    placements: redb::Table<'txn, [u8; 16], (u32, u64)>,
+    pending: PendingPlacementWriter<'txn>,
+    result: CommittedPlacements,
+}
+
+impl PlacementWriter<'_> {
+    pub fn place(
+        &mut self,
+        memory: MemoryId,
+        list: u32,
+        sequence: u64,
+    ) -> Result<(), MemoryIvfListError> {
+        if sequence > self.sequence {
+            return Err(MemoryIvfListError::UnpublishedPlacement {
+                placed: sequence,
+                published: self.sequence,
+            });
+        }
+        let key = memory.to_be_bytes();
+        if let Some(row) = self.pointers.get(key)? {
+            self.pending.place(memory, decode_pointer(row.value())?)?;
+            self.placements.insert(key, (list, sequence))?;
+            self.result.placed += 1;
+        } else {
+            self.result.skipped_without_vector += 1;
+        }
+        Ok(())
+    }
+}
+
+fn decode_pointer(
+    bytes: [u8; super::vector_pointer::VECTOR_POINTER_BYTES],
+) -> Result<VectorPointer, redb::StorageError> {
+    VectorPointer::from_bytes(bytes).map_err(|_| {
+        redb::StorageError::Corrupted("IVF placement has an invalid stored vector pointer".into())
+    })
+}
+
+/// Apply a manifest's placements, replacing old membership when publishing a base.
+pub fn commit_manifest_placements(
+    wtxn: &WriteTransaction,
+    commit: &PlacementCommit,
+    replaces_base: bool,
+) -> Result<CommittedPlacements, MemoryIvfListError> {
+    let result = write_placements(
+        wtxn,
+        commit.sequence,
+        replaces_base.then_some(commit.sequence),
+        |writer| {
+            for &(memory, list) in &commit.placed {
+                writer.place(memory, list, commit.sequence)?;
+            }
+            Ok::<_, MemoryIvfListError>(())
+        },
+    )?;
     if !commit.rewritten.is_empty() {
         let mut dead = wtxn.open_table(MEMORY_IVF_DEAD)?;
         for &list in &commit.rewritten {
             dead.remove(list)?;
         }
     }
-    applied_table.insert((), commit.sequence)?;
     Ok(result)
 }
 

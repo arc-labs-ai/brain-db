@@ -5,10 +5,13 @@ use std::convert::Infallible;
 use std::error::Error;
 
 use brain_core::MemoryId;
-use brain_storage::vector_index::{ChunkPointer, Manifest, VectorIndexError, VectorIndexStore};
+use brain_storage::vector_index::{
+    ChunkPointer, Manifest, ManifestKind, SealedChunk, VectorIndexError, VectorIndexStore,
+};
 
 use crate::tables::memory_ivf_list::{
-    applied, commit_placements, CommittedPlacements, MemoryIvfListError, PlacementCommit,
+    applied, commit_manifest_placements, write_placements, CommittedPlacements, MemoryIvfListError,
+    PlacementCommit,
 };
 use crate::MetadataDb;
 
@@ -18,6 +21,8 @@ pub enum MemoryIvfError<E = Infallible> {
     SequenceMismatch { manifest: u64, placements: u64 },
     #[error("vector index operation failed: {0}")]
     VectorIndex(#[from] VectorIndexError),
+    #[error("records membership sequence {applied} is ahead of manifest {published}")]
+    AppliedAhead { applied: u64, published: u64 },
     #[error("could not begin a membership read transaction: {0}")]
     ReadTransaction(#[from] redb::TransactionError),
     #[error("could not read IVF membership: {0}")]
@@ -80,10 +85,13 @@ pub fn publish_with_membership(
         });
     }
 
+    let replaces_base = manifest.kind() == ManifestKind::Base;
     store.publish(manifest)?;
-    commit_membership(db, commit).map_err(|source| MemoryIvfError::MembershipBehind {
-        published: sequence,
-        source,
+    commit_membership(db, commit, replaces_base).map_err(|source| {
+        MemoryIvfError::MembershipBehind {
+            published: sequence,
+            source,
+        }
     })
 }
 
@@ -97,7 +105,7 @@ pub fn publish_with_membership(
 pub fn reconcile_at_load<E: Error + 'static>(
     store: &VectorIndexStore,
     db: &MetadataDb,
-    mut open_chunk: impl FnMut(ChunkPointer, &[u8]) -> Result<Vec<(MemoryId, u32)>, E>,
+    mut open_chunk: impl FnMut(ChunkPointer, SealedChunk<'_>) -> Result<Vec<(MemoryId, u32)>, E>,
 ) -> Result<Reconciled, MemoryIvfError<E>> {
     let Some(chain) = store.chain() else {
         return Ok(Reconciled::UpToDate);
@@ -107,7 +115,13 @@ pub fn reconcile_at_load<E: Error + 'static>(
         applied(&rtxn)?
     };
     let to = chain.sequence();
-    if from >= to {
+    if from > to {
+        return Err(MemoryIvfError::AppliedAhead {
+            applied: from,
+            published: to,
+        });
+    }
+    if from == to {
         return Ok(Reconciled::UpToDate);
     }
 
@@ -128,24 +142,27 @@ pub fn reconcile_at_load<E: Error + 'static>(
                 .iter()
                 .rev()
                 .copied()
-                .filter(|pointer| seen.insert(*pointer)),
+                .filter(|pointer| seen.insert(*pointer))
+                .map(|pointer| (manifest.sequence(), pointer)),
         );
     }
     drop(seen);
 
-    let input = store.compaction_input();
     let mut buffer = Vec::new();
-    let mut commit = PlacementCommit::new(to);
-    for &pointer in chunks.iter().rev() {
-        let chunk = input.read_chunk(pointer, &mut buffer)?;
-        let placements = open_chunk(pointer, chunk.sealed())
-            .map_err(|source| MemoryIvfError::OpenChunk { pointer, source })?;
-        for (memory, list) in placements {
-            commit.place(memory, list);
+    let base = chain.base().sequence();
+    let wtxn = db.write_txn().map_err(MembershipCommitError::from)?;
+    let committed = write_placements(&wtxn, to, (base > from).then_some(base), |writer| {
+        for &(sequence, pointer) in chunks.iter().rev() {
+            let chunk = store.read_chunk(pointer, &mut buffer)?;
+            let placements = open_chunk(pointer, chunk)
+                .map_err(|source| MemoryIvfError::OpenChunk { pointer, source })?;
+            for (memory, list) in placements {
+                writer.place(memory, list, sequence)?;
+            }
         }
-    }
-
-    let committed = commit_membership(db, &commit)?;
+        Ok::<_, MemoryIvfError<E>>(())
+    })?;
+    wtxn.commit().map_err(MembershipCommitError::from)?;
     Ok(Reconciled::Applied {
         from,
         to,
@@ -158,9 +175,10 @@ pub fn reconcile_at_load<E: Error + 'static>(
 fn commit_membership(
     db: &MetadataDb,
     commit: &PlacementCommit,
+    replaces_base: bool,
 ) -> Result<CommittedPlacements, MembershipCommitError> {
     let wtxn = db.write_txn()?;
-    let committed = commit_placements(&wtxn, commit)?;
+    let committed = commit_manifest_placements(&wtxn, commit, replaces_base)?;
     wtxn.commit()?;
     Ok(committed)
 }
@@ -304,7 +322,7 @@ mod tests {
         let mut reads = Vec::new();
         let result = reconcile_at_load(&store, &fixture.db, |pointer, sealed| {
             reads.push(pointer);
-            Ok::<_, Infallible>(decode_chunk(sealed))
+            Ok::<_, Infallible>(decode_chunk(sealed.sealed()))
         })
         .unwrap();
         assert_eq!(reads, added);
@@ -390,7 +408,7 @@ mod tests {
         let store = fixture.open_store();
         assert_eq!(
             reconcile_at_load(&store, &fixture.db, |_, sealed| {
-                Ok::<_, Infallible>(decode_chunk(sealed))
+                Ok::<_, Infallible>(decode_chunk(sealed.sealed()))
             })
             .unwrap(),
             Reconciled::Applied {
@@ -431,7 +449,7 @@ mod tests {
         let store = fixture.open_store();
         assert_eq!(
             reconcile_at_load(&store, &recovered, |_, sealed| {
-                Ok::<_, Infallible>(decode_chunk(sealed))
+                Ok::<_, Infallible>(decode_chunk(sealed.sealed()))
             })
             .unwrap(),
             Reconciled::Applied {
@@ -463,16 +481,19 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_replays_surviving_chunks_from_an_unapplied_base_in_manifest_order() {
+    fn reconciliation_preserves_the_sequence_of_surviving_chunks() {
         let fixture = Fixture::new();
-        let memories = fixture.memories_with_vectors(1..=2);
+        let memories = fixture.memories_with_vectors(1..=4);
         let mut store = fixture.open_store();
         fixture.publish_base(&mut store, memories[0], 10);
 
         let later = write_chunk(&mut store, &[(memories[0], 30), (memories[1], 30)]);
-        let earlier = write_chunk(&mut store, &[(memories[0], 20)]);
+        let earlier = write_chunk(&mut store, &[(memories[0], 20), (memories[2], 20)]);
+        let additional = write_chunk(&mut store, &[(memories[3], 20)]);
         let retired = write_chunk(&mut store, &[(memories[1], 20)]);
-        let base = finish(ManifestDraft::base(2, fixture.binding, vec![earlier, retired]).unwrap());
+        let base = finish(
+            ManifestDraft::base(2, fixture.binding, vec![earlier, additional, retired]).unwrap(),
+        );
         store.publish(base).unwrap();
         let delta = finish(
             ManifestDraft::delta(3, 2, fixture.binding, vec![later], vec![retired]).unwrap(),
@@ -486,7 +507,7 @@ mod tests {
             if pointer == later {
                 return Err(std::io::Error::other("fixture could not open the chunk"));
             }
-            Ok(decode_chunk(sealed))
+            Ok(decode_chunk(sealed.sealed()))
         });
         assert!(matches!(
             result,
@@ -497,25 +518,25 @@ mod tests {
         let mut reads = Vec::new();
         let result = reconcile_at_load(&store, &fixture.db, |pointer, sealed| {
             reads.push(pointer);
-            Ok::<_, Infallible>(decode_chunk(sealed))
+            Ok::<_, Infallible>(decode_chunk(sealed.sealed()))
         })
         .unwrap();
-        assert_eq!(reads, [earlier, later]);
+        assert_eq!(reads, [earlier, additional, later]);
         assert_eq!(
             result,
             Reconciled::Applied {
                 from: 1,
                 to: 3,
-                chunks_read: 2,
-                placed: 3,
+                chunks_read: 3,
+                placed: 5,
                 skipped_without_vector: 0,
             }
         );
         let (applied_after, rows) = fixture.membership(&memories);
         assert_eq!(applied_after, 3);
-        for row in rows {
+        for (row, expected) in rows.into_iter().zip([(30, 3), (30, 3), (20, 2), (20, 2)]) {
             let row = row.unwrap();
-            assert_eq!((row.list(), row.placed_seq()), (30, 3));
+            assert_eq!((row.list(), row.placed_seq()), expected);
         }
     }
 }

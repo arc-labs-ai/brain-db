@@ -11,13 +11,22 @@
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use brain_core::MemoryId;
+use brain_index::ivf::chunk::{ChunkError, DecodedChunk};
 use brain_metadata::memory_ivf::MemoryIvfError;
+use brain_metadata::tables::memory_ivf_list::applied;
+use brain_metadata::tables::vector_pointer::PlacementReader;
+use brain_metadata::SubjectKeyState;
 use brain_planner::executor::{
-    build_base, with_vector_snapshot_on, BaseRows, BaseSummary, BuildError, DiskIvfState,
-    DiskIvfView, IvfCalibration, ResidentSpaceRecordsError, ResidentSpaceVectors, SpaceIvfKeys,
-    VectorBudget,
+    build_base, with_vector_snapshot_on, BaseRows, BaseSummary, BuildError, BuiltBase, ChunkKeys,
+    ChunkLevel, ChunkOpenRefused, DiskIvfState, DiskIvfView, IvfCalibration, KeyDomain,
+    ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors, SpaceIvfKeys, VectorBudget,
+    ViewLoadError,
 };
-use brain_storage::vector_index::{IndexBinding, VectorIndexError, VectorIndexStore};
+use brain_storage::layout::SpacePaths;
+use brain_storage::vector_index::{
+    ChunkPointer, IndexBinding, SealedChunk, VectorIndexError, VectorIndexStore,
+};
 use tracing::Instrument;
 
 use super::memory_ann_build::next_step_read;
@@ -35,8 +44,14 @@ enum BuildFailure {
     Store(#[from] VectorIndexError),
     #[error(transparent)]
     Publish(#[from] MemoryIvfError),
-    #[error("cannot read a published manifest: {0}")]
-    ManifestRead(#[from] std::io::Error),
+    #[error("cannot access the disk IVF files: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    View(#[from] ViewLoadError),
+    #[error(transparent)]
+    Recovery(#[from] MemoryIvfError<RecoveryChunkError>),
+    #[error("the space payload key is unavailable")]
+    NoSpaceKey,
 }
 
 /// How one build ended.
@@ -188,9 +203,7 @@ async fn build_disk_ivf(
     outcome.log(started.elapsed());
 }
 
-/// Build and publish the base when the store holds none, then load the
-/// published view. A failure before publication abandons the build; one
-/// after it drops the published state, so the next plan starts again.
+/// Offer a view only after its records membership is current.
 fn build_and_load(
     vectors: &ResidentSpaceVectors,
     read: &SlotRead,
@@ -198,10 +211,8 @@ fn build_and_load(
     calibration: IvfCalibration,
 ) -> BuildOutcome {
     let disk = vectors.disk_ivf();
-    let records = read.records();
-    let keys = SpaceIvfKeys::new(read.keys(), records.identity());
-    let (store, binding, built) = match publish_base(read, &keys, budget, calibration) {
-        Ok(published) => published,
+    let (view, built) = match load_or_build(read, budget, calibration) {
+        Ok(ready) => ready,
         Err(BuildFailure::Build(BuildError::OverBudget)) => {
             disk.build_abandoned();
             return BuildOutcome::BudgetUnavailable;
@@ -211,42 +222,173 @@ fn build_and_load(
             return BuildOutcome::Failed(error);
         }
     };
-    let Some(chain) = store.chain() else {
-        disk.build_abandoned();
-        return BuildOutcome::Withdrawn;
-    };
-    disk.published(chain.sequence());
+    disk.published(view.sequence());
     let Some(ticket) = disk.begin_load() else {
         return BuildOutcome::Withdrawn;
     };
-    let reads = match store
-        .load_plan()
-        .into_iter()
-        .map(|manifest| Ok((manifest.sequence(), std::fs::read(manifest.path())?)))
-        .collect::<std::io::Result<Vec<_>>>()
-    {
-        Ok(reads) => reads,
-        Err(error) => {
-            drop(ticket);
-            disk.invalidate();
-            return BuildOutcome::Failed(error.into());
-        }
-    };
-    let view = DiskIvfView::load(reads, &binding, &keys);
     BuildOutcome::Offered {
-        state: disk.finish_load(ticket, view, budget),
+        state: disk.finish_load(ticket, Ok(view), budget),
         built,
     }
 }
 
-/// Open the generation's vector index store and publish its base manifest
-/// when it holds none.
-fn publish_base(
+fn load_or_build(
     read: &SlotRead,
+    budget: &VectorBudget,
+    calibration: IvfCalibration,
+) -> Result<(DiskIvfView, Option<BaseSummary>), BuildFailure> {
+    let records = read.records();
+    let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+    let paths = records.frame_paths()?;
+    if keys.state(KeyDomain::Space) != SubjectKeyState::Live {
+        return Err(BuildFailure::NoSpaceKey);
+    }
+    if paths.memory_ivf().try_exists()? {
+        match load_existing(records, &paths, &keys) {
+            Ok(Some(view)) => return Ok((view, None)),
+            Ok(None) => {}
+            Err(error) if error.requires_rebuild() => {
+                VectorIndexStore::discard(&paths)?;
+                tracing::warn!(error = %error, "discarded damaged disk IVF index");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let (mut store, base) = prepare_base(read, paths, &keys, budget, calibration)?;
+    let (manifest, commit, summary, workspace) = base.into_parts();
+    records.publish_disk_ivf(&mut store, manifest, &commit)?;
+    drop((commit, workspace));
+    Ok((load_view(&store, &keys)?, Some(summary)))
+}
+
+impl BuildFailure {
+    fn requires_rebuild(&self) -> bool {
+        match self {
+            Self::Store(error) | Self::Recovery(MemoryIvfError::VectorIndex(error)) => {
+                error.requires_rebuild()
+            }
+            Self::Recovery(
+                MemoryIvfError::OpenChunk { .. } | MemoryIvfError::AppliedAhead { .. },
+            )
+            | Self::View(_) => true,
+            _ => false,
+        }
+    }
+}
+
+fn binding(records: &ResidentSpaceRead, model: [u8; 16]) -> IndexBinding {
+    IndexBinding::new(records.identity(), records.records_file_identity(), model)
+}
+
+/// Validate the stored model binding from records without reading frames or
+/// taking a training reservation.
+fn load_existing(
+    records: &ResidentSpaceRead,
+    paths: &SpacePaths,
+    keys: &SpaceIvfKeys<'_>,
+) -> Result<Option<DiskIvfView>, BuildFailure> {
+    let model = records.with_scoped_snapshot(BuildFailure::from, |txn, scope| {
+        let mut model = None;
+        let placements = PlacementReader::open(txn, scope).map_err(BuildError::from)?;
+        placements.visit_rows::<BuildError>(|row| {
+            let domain = row.subject().map_or(KeyDomain::Space, KeyDomain::Subject);
+            if row.is_active()
+                && keys.state(domain) != SubjectKeyState::Erased
+                && *model.get_or_insert(row.embedding_model_fp) != row.embedding_model_fp
+            {
+                return Err(BuildError::MixedModels);
+            }
+            Ok(())
+        })?;
+        Ok::<_, BuildFailure>(model)
+    })?;
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    let store = VectorIndexStore::open(paths.clone(), binding(records, model))?;
+    if store.chain().is_none() {
+        return Ok(None);
+    }
+    let view = load_view(&store, keys)?;
+    records.reconcile_disk_ivf(&store, |pointer, chunk| {
+        recover_chunk(&view, keys, pointer, chunk)
+    })?;
+    Ok(Some(view))
+}
+
+fn load_view(
+    store: &VectorIndexStore,
+    keys: &SpaceIvfKeys<'_>,
+) -> Result<DiskIvfView, BuildFailure> {
+    let reads = store
+        .chain()
+        .into_iter()
+        .flat_map(|chain| chain.manifests())
+        .map(|manifest| (manifest.sequence(), manifest.as_bytes().to_vec()))
+        .collect();
+    Ok(DiskIvfView::load(reads, store.binding(), keys)?)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RecoveryChunkError {
+    #[error("chunk has no directory entry")]
+    MissingEntry,
+    #[error("chunk key state is unknown")]
+    UnknownKey,
+    #[error("chunk seal refused: {0}")]
+    Seal(#[from] ChunkOpenRefused),
+    #[error("chunk layout refused: {0}")]
+    Layout(#[from] ChunkError),
+    #[error("chunk holds {found} rows, its directory names {expected}")]
+    RowCount { expected: u32, found: usize },
+}
+
+fn recover_chunk(
+    view: &DiskIvfView,
+    keys: &SpaceIvfKeys<'_>,
+    pointer: ChunkPointer,
+    chunk: SealedChunk<'_>,
+) -> Result<Vec<(MemoryId, u32)>, RecoveryChunkError> {
+    let entry = view
+        .chunk(pointer)
+        .ok_or(RecoveryChunkError::MissingEntry)?;
+    match keys.state(entry.domain()) {
+        SubjectKeyState::Erased => return Ok(Vec::new()),
+        SubjectKeyState::Unknown => return Err(RecoveryChunkError::UnknownKey),
+        SubjectKeyState::Live => {}
+    }
+    let decoded = DecodedChunk::from_plaintext(keys.open(entry.domain(), pointer, chunk)?)?;
+    if decoded.rows() != entry.codes() as usize {
+        return Err(RecoveryChunkError::RowCount {
+            expected: entry.codes(),
+            found: decoded.rows(),
+        });
+    }
+    let chunk = &decoded;
+    let rows = |list, range: std::ops::Range<usize>| {
+        range.map(move |row| (MemoryId::from_be_bytes(*chunk.key(row)), list))
+    };
+    Ok(match entry.level() {
+        ChunkLevel::L1 { list } => rows(*list, 0..decoded.rows()).collect(),
+        ChunkLevel::L0(ranges) => ranges
+            .iter()
+            .flat_map(|range| {
+                let start = range.first_code as usize;
+                rows(range.list, start..start + range.codes as usize)
+            })
+            .collect(),
+    })
+}
+
+/// Write a base's chunks from one pinned records snapshot.
+fn prepare_base(
+    read: &SlotRead,
+    paths: SpacePaths,
     keys: &SpaceIvfKeys<'_>,
     budget: &VectorBudget,
     calibration: IvfCalibration,
-) -> Result<(VectorIndexStore, IndexBinding, Option<BaseSummary>), BuildFailure> {
+) -> Result<(VectorIndexStore, BuiltBase), BuildFailure> {
     let records = read.records();
     let pinned = records.pin_snapshot()?;
     let phase = pinned.phase();
@@ -254,23 +396,17 @@ fn publish_base(
         with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
             BaseRows::read(snapshot, budget, calibration)
         })?;
-    let binding = IndexBinding::new(
-        records.identity(),
-        records.records_file_identity(),
-        rows.model_fingerprint(),
-    );
-    let mut store = VectorIndexStore::open(records.frame_paths()?, binding)?;
-    if store.chain().is_some() {
-        return Ok((store, binding, None));
-    }
+    let mut store = VectorIndexStore::open(paths, binding(records, rows.model_fingerprint()))?;
+    let sequence = applied(phase.transaction())
+        .map_err(BuildError::from)?
+        .max(store.chain().map_or(0, |chain| chain.sequence()))
+        .checked_add(1)
+        .ok_or(VectorIndexError::SequenceExhausted)?;
+    store.number_base_segment(sequence);
     let trained = rows.train()?;
-    let (manifest, commit, summary, _workspace) =
+    let base =
         with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
-            // The first manifest of an index is its first base.
-            build_base(trained, snapshot, &mut store, keys, 1, calibration)
-        })?
-        .into_parts();
-    drop(pinned);
-    records.publish_disk_ivf(&mut store, manifest, &commit)?;
-    Ok((store, binding, Some(summary)))
+            build_base(trained, snapshot, &mut store, keys, sequence, calibration)
+        })?;
+    Ok((store, base))
 }

@@ -207,3 +207,226 @@ fn a_base_build_places_every_active_vector_once_in_a_chunk_its_keys_reopen() {
         owner.close().await;
     });
 }
+
+#[test]
+fn a_reopened_base_repairs_membership_once_from_its_sealed_chunks() {
+    use brain_metadata::memory_ivf::Reconciled;
+    use brain_metadata::tables::memory_ivf_list::applied;
+    use brain_planner::executor::{
+        build_base, with_vector_snapshot_on, BaseRows, BuildError, DiskIvfView, VectorBudget,
+    };
+    use brain_storage::vector_index::{IndexBinding, VectorIndexStore};
+
+    const RESTART_MEMORIES: u64 = 8;
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (owner, drain) = fixture.owner();
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        for slot in 1..=RESTART_MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let calibration = IvfCalibration::new(
+            RecallTarget::new(0.95).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let read = published.read().unwrap();
+
+        // Stop after an actual production-sealed manifest has been synced.
+        let (binding, resident_bytes) = brain_blocking::spawn(move || {
+            let records = read.records();
+            let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+            let budget = VectorBudget::new(u64::MAX);
+            let snapshot = records.pin_snapshot().unwrap();
+            let phase = snapshot.phase();
+            let rows = with_vector_snapshot_on::<_, BuildError>(
+                records,
+                &phase,
+                read.keys(),
+                |snapshot| BaseRows::read(snapshot, &budget, calibration),
+            )
+            .unwrap();
+            let binding = IndexBinding::new(
+                records.identity(),
+                records.records_file_identity(),
+                rows.model_fingerprint(),
+            );
+            let paths = records.frame_paths().unwrap();
+            let mut store = VectorIndexStore::open(paths.clone(), binding).unwrap();
+            let trained = rows.train().unwrap();
+            let base = with_vector_snapshot_on::<_, BuildError>(
+                records,
+                &phase,
+                read.keys(),
+                |snapshot| build_base(trained, snapshot, &mut store, &keys, 1, calibration),
+            )
+            .unwrap();
+            let (manifest, _, _, _) = base.into_parts();
+            store.publish(manifest).unwrap();
+            assert_eq!(applied(phase.transaction()).unwrap(), 0);
+            let view = DiskIvfView::load(
+                store
+                    .chain()
+                    .unwrap()
+                    .manifests()
+                    .map(|manifest| (manifest.sequence(), manifest.as_bytes().to_vec()))
+                    .collect(),
+                &binding,
+                &keys,
+            )
+            .unwrap();
+            (binding, view.resident_bytes())
+        })
+        .await;
+        drop(published);
+        let watermark = owner.watermark.clone();
+        owner.close().await;
+
+        let (wal, _) = channel_wal_sink();
+        let reopened = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                watermark,
+            )
+            .unwrap()
+            .with_vector_budget(resident_bytes),
+        );
+        let published = reopened
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let vectors = Arc::clone(published.vectors());
+        let read = published.read().unwrap();
+        {
+            let records = read.records();
+            let budget = &reopened.vector_budget;
+            let snapshot = records.pin_snapshot().unwrap();
+            let phase = snapshot.phase();
+            assert_eq!(applied(phase.transaction()).unwrap(), 0);
+            assert!(
+                matches!(
+                    with_vector_snapshot_on::<_, BuildError>(
+                        records,
+                        &phase,
+                        read.keys(),
+                        |snapshot| { BaseRows::read(snapshot, budget, calibration) }
+                    ),
+                    Err(BuildError::OverBudget)
+                ),
+                "this shard budget can hold the view and cannot train a new one"
+            );
+        }
+        assert!(vectors.disk_ivf().pin().is_none());
+        reopened.start_disk_ivf_build(key, &vectors, calibration);
+        assert!(matches!(
+            settled(&reopened, &vectors).await,
+            DiskIvfState::Ready {
+                seq: 1,
+                codes: RESTART_MEMORIES,
+                ..
+            }
+        ));
+        let pin = vectors.disk_ivf().pin().unwrap();
+        let records = read.records();
+        let expected = (1..=RESTART_MEMORIES).map(|slot| fixture.memory(slot));
+        records
+            .with_scoped_snapshot(
+                |error| panic!("snapshot: {error}"),
+                |txn, _| {
+                    assert_eq!(applied(txn).unwrap(), pin.sequence());
+                    for memory in expected {
+                        assert_eq!(placement(txn, memory).unwrap().unwrap().placed_seq(), 1);
+                    }
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+        let store = VectorIndexStore::open(records.frame_paths().unwrap(), binding).unwrap();
+        assert_eq!(
+            records
+                .reconcile_disk_ivf::<std::convert::Infallible>(&store, |_, _| {
+                    panic!("an already reconciled base reads no chunks");
+                })
+                .unwrap(),
+            Reconciled::UpToDate
+        );
+
+        drop((store, pin, read, vectors, published));
+        reopened.close().await;
+    });
+}
+
+#[test]
+fn a_damaged_manifest_rebuilds_a_base_past_its_old_membership_frontier() {
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_vector_budget(u64::MAX),
+        );
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let calibration = IvfCalibration::new(
+            RecallTarget::new(0.95).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let paths = published.read().unwrap().records().frame_paths().unwrap();
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { seq: 1, .. }
+        ));
+        std::fs::write(paths.memory_ivf_manifest(1), b"torn manifest").unwrap();
+        drop(published);
+        let watermark = owner.watermark.clone();
+        owner.close().await;
+
+        let (wal, _) = channel_wal_sink();
+        let reopened = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                watermark,
+            )
+            .unwrap()
+            .with_vector_budget(u64::MAX),
+        );
+        let published = reopened
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        reopened.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&reopened, published.vectors()).await,
+            DiskIvfState::Ready {
+                seq: 2,
+                codes: MEMORIES,
+                ..
+            }
+        ));
+        let paths = published.read().unwrap().records().frame_paths().unwrap();
+        assert!(paths.memory_ivf_manifest(2).exists());
+        assert!(!paths.memory_ivf_manifest(1).exists());
+        drop(published);
+        reopened.close().await;
+    });
+}
