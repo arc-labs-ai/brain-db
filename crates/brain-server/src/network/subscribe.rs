@@ -24,6 +24,10 @@ struct SubscriptionMetricsInner {
     dropped_due_to_lag: AtomicU64,
     /// Positions skipped across delivered journal lag notices.
     skipped_events_on_lag: AtomicU64,
+    /// Live lag notices delivered to subscribers.
+    live_lag_notices: AtomicU64,
+    /// Broadcast events missed across delivered live lag notices.
+    live_events_missed: AtomicU64,
 }
 
 impl SubscriptionMetrics {
@@ -42,6 +46,12 @@ impl SubscriptionMetrics {
     }
     fn record_start(&self) {
         self.inner.started.fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_live_lag(&self, missed: u64) {
+        self.inner.live_lag_notices.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .live_events_missed
+            .fetch_add(missed, Ordering::Relaxed);
     }
     fn record_lag(&self, skipped: u64) {
         self.inner
@@ -69,8 +79,8 @@ use brain_protocol::envelope::response::{
 use brain_protocol::error::{ErrorCode, ProtocolError};
 use brain_protocol::ops::subscribe::{
     ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleObligation, LifecycleState,
-    RestoredEvent, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
-    SupersededEvent,
+    LiveLaggedEvent, RestoredEvent, SubscriptionCursor, SubscriptionEvent,
+    SubscriptionJournalEvent, SupersededEvent,
 };
 use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
 use brain_protocol::ForgetMode;
@@ -339,7 +349,7 @@ impl SubscriptionRegistry {
             slot,
             frame_tx,
             filter,
-            business,
+            business: LiveFeed(business),
             hints,
             position,
             generation,
@@ -422,13 +432,38 @@ impl OpError {
     }
 }
 
+/// Owns the shard's live receiver and translates broadcast gaps into missed-event counts.
+struct LiveFeed(broadcast::Receiver<EventEnvelope>);
+
+/// A live event, the exact number dropped, or closure of the shard's feed.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The received live event is stored inline"
+)]
+enum LiveItem {
+    Event(EventEnvelope),
+    Missed(u64),
+    Closed,
+}
+
+impl LiveFeed {
+    /// Reports a gap before yielding the oldest retained event.
+    async fn next(&mut self) -> LiveItem {
+        match self.0.recv().await {
+            Ok(event) => LiveItem::Event(event),
+            Err(broadcast::error::RecvError::Lagged(missed)) => LiveItem::Missed(missed),
+            Err(broadcast::error::RecvError::Closed) => LiveItem::Closed,
+        }
+    }
+}
+
 struct Delivery {
     live_revocation: LiveRevocation,
     owner: SubscriptionOwnerLease,
     slot: SubscriptionSlot,
     frame_tx: flume::Sender<OutgoingFrame>,
     filter: ParsedFilter,
-    business: broadcast::Receiver<EventEnvelope>,
+    business: LiveFeed,
     hints: watch::Receiver<()>,
     position: u64,
     generation: [u8; 16],
@@ -539,19 +574,24 @@ impl Delivery {
                 }
                 _ = refresh.tick() => read_journal = true,
                 _ = tokio::task::yield_now(), if read_journal => {}
-                event = self.business.recv() => match event {
-                    Ok(event) if self.filter.matches_business_event(space, &event) => {
+                item = self.business.next() => match item {
+                    LiveItem::Event(event) if self.filter.matches_business_event(space, &event) => {
                         let frame = event_frame(self.slot.stream_id, event.to_wire())
                             .map_err(|_| OpError::OversizeEvent)?;
                         if !self.push(frame, None).await? {
                             return Ok(());
                         }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(stream_id = self.slot.stream_id, skipped, "live business feed lagged");
+                    LiveItem::Event(_) => {}
+                    LiveItem::Missed(missed) => {
+                        debug!(stream_id = self.slot.stream_id, missed, "live business feed lagged");
+                        let frame = live_lag_frame(self.slot.stream_id, self.cursor(self.position), missed)?;
+                        if !self.push(frame, None).await? {
+                            return Ok(());
+                        }
+                        self.metrics.record_live_lag(missed);
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    LiveItem::Closed => return Ok(()),
                 },
             }
         }
@@ -830,6 +870,17 @@ fn lifecycle_frame(
     .map(Some)
 }
 
+fn live_lag_frame(
+    stream_id: u32,
+    cursor: SubscriptionCursor,
+    missed: u64,
+) -> Result<Frame, OpError> {
+    journal_frame(
+        stream_id,
+        SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent { cursor, missed }),
+    )
+}
+
 fn journal_frame(stream_id: u32, journal: SubscriptionJournalEvent) -> Result<Frame, OpError> {
     event_frame(stream_id, SubscriptionEvent::from_journal(journal))
         .map_err(|_| OpError::OversizeEvent)
@@ -902,7 +953,7 @@ mod slot_reclaim_tests {
     /// A hub with one broadcast bus and no real shard behind it. The
     /// caller keeps the returned `Sender` to publish synthetic events
     /// onto the single shard's channel.
-    fn test_hub() -> (ShardEventHub, broadcast::Sender<EventEnvelope>) {
+    pub fn test_hub() -> (ShardEventHub, broadcast::Sender<EventEnvelope>) {
         let (tx, _keep) = broadcast::channel::<EventEnvelope>(16);
         let hub = ShardEventHub {
             per_shard_bus: Arc::new(vec![tx.clone()]),
@@ -1288,7 +1339,7 @@ mod slot_reclaim_tests {
         );
     }
 
-    fn synthetic_event(lsn: u64) -> EventEnvelope {
+    pub fn synthetic_event(lsn: u64) -> EventEnvelope {
         EventEnvelope {
             lsn,
             event_type: EventType::Encoded,
@@ -1411,5 +1462,68 @@ mod slot_reclaim_tests {
         let (frame_tx, _frame_rx) = flume::bounded(16);
         start_test_feed(&registry, 999, frame_tx);
         assert_eq!(registry.active_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod live_feed_tests {
+    use super::slot_reclaim_tests::{synthetic_event, test_hub};
+    use super::*;
+    use brain_protocol::envelope::response::EventType;
+
+    #[tokio::test]
+    async fn reports_exact_gap_then_resumes_at_the_oldest_retained_event() {
+        let (hub, tx) = test_hub();
+        let mut feed = LiveFeed(hub.subscribe_shard(0).expect("shard zero"));
+        for lsn in 1..=40 {
+            tx.send(synthetic_event(lsn)).expect("broadcast send");
+        }
+        drop(tx);
+        drop(hub);
+
+        assert!(matches!(feed.next().await, LiveItem::Missed(24)));
+        for lsn in 25..=40 {
+            assert!(matches!(feed.next().await, LiveItem::Event(event) if event.lsn == lsn));
+        }
+        assert!(matches!(feed.next().await, LiveItem::Closed));
+    }
+
+    #[test]
+    fn live_lag_frame_carries_the_count_and_current_journal_cursor() {
+        let cursor = SubscriptionCursor {
+            generation: [3; 16],
+            position: 42,
+        };
+        let frame = live_lag_frame(17, cursor, 24).expect("encode notice");
+        assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+        assert_eq!(frame.header.stream_id_u32(), 17);
+        let ResponseBody::SubscribeEvent(event) =
+            ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload).expect("decode notice")
+        else {
+            panic!("expected a subscription event");
+        };
+        assert_eq!(event.event_type, EventType::Lagged);
+        assert_eq!(event.event_type as u8, 35);
+        assert_eq!(event.memory_id, None);
+        assert!(matches!(
+            event.journal.as_deref(),
+            Some(SubscriptionJournalEvent::LiveLagged(notice))
+                if notice.cursor == cursor && notice.missed == 24
+        ));
+    }
+
+    #[test]
+    fn records_live_lag_separately_from_journal_lag() {
+        let metrics = SubscriptionMetrics::default();
+        metrics.record_start();
+        metrics.record_lag(7);
+        metrics.record_live_lag(24);
+        metrics.record_live_lag(3);
+
+        assert_eq!(metrics.inner.live_lag_notices.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.inner.live_events_missed.load(Ordering::Relaxed), 27);
+        assert_eq!(metrics.started(), 1);
+        assert_eq!(metrics.dropped_due_to_lag(), 1);
+        assert_eq!(metrics.skipped_events_on_lag(), 7);
     }
 }

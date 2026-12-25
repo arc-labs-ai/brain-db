@@ -748,15 +748,18 @@ mod transitions {
 mod lag {
     use super::*;
 
-    /// More business events than the live feed holds (1024) plus what the
-    /// connection's queue and socket buffers can absorb.
-    const UPDATES: usize = 3000;
-    /// Each rename is a mention, and an entity holds at most 256, so the
-    /// updates spread over enough entities to stay under the cap.
-    const ENTITIES: usize = 15;
+    /// The concurrent burst can outrun DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY
+    /// while the subscriber holds its reads. The connection has a 256-frame
+    /// outgoing queue plus socket buffering. PEER_STALL_WINDOW limits stalled writes.
+    const UPDATES: usize = ENTITIES * UPDATES_PER_ENTITY;
+    /// Each writer edits a separate entity.
+    const ENTITIES: usize = 64;
+    /// Each rename adds a mention, and each entity holds at most 256 mentions.
+    const UPDATES_PER_ENTITY: usize = 32;
+    /// The EntityUpdated event carries the canonical name, limited by ENTITY_NAME_MAX_BYTES.
+    const NAME_BYTES: usize = 256;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "bug: a lagging business feed only logs WARN; no Lagged notice reaches the client and the lost events are silent (BRN-704)"]
     async fn a_slow_consumer_of_the_business_feed_is_told_what_it_missed() {
         let node = Node::start().await;
         let types = declare_fixture_vocabulary(node.server(), SPACE, SUBJECT).await;
@@ -774,27 +777,32 @@ mod lag {
             .expect("the slow feed opens");
 
         let mut client = node.client().await;
-        let mut entities = Vec::with_capacity(ENTITIES);
+        let mut writers = Vec::with_capacity(ENTITIES);
         for entity in 0..ENTITIES {
-            entities.push(
-                client
-                    .create_entity(
-                        SPACE,
-                        SUBJECT,
-                        types.concept,
-                        &format!("Concept {entity:02}"),
-                    )
-                    .await,
-            );
+            let id = client
+                .create_entity(
+                    SPACE,
+                    SUBJECT,
+                    types.concept,
+                    &format!("Concept {entity:02}"),
+                )
+                .await;
+            writers.push((node.client().await, id));
         }
-        for update in 0..UPDATES {
-            let entity = update % ENTITIES;
-            update_entity(
-                &mut client,
-                entities[entity],
-                &format!("Concept {entity:02} {update:04}"),
-            )
-            .await;
+
+        let padding = "x".repeat(NAME_BYTES - "Concept 00 000 ".len());
+        let mut burst = tokio::task::JoinSet::new();
+        for (entity, (mut writer, id)) in writers.into_iter().enumerate() {
+            let padding = padding.clone();
+            burst.spawn(tracing::Instrument::in_current_span(async move {
+                for update in 0..UPDATES_PER_ENTITY {
+                    let name = format!("Concept {entity:02} {update:03} {padding}");
+                    update_entity(&mut writer, id, &name).await;
+                }
+            }));
+        }
+        while let Some(result) = burst.join_next().await {
+            result.expect("entity writer completes");
         }
         let seen = slow.drain().await;
         let created = business_of(&seen)
@@ -804,7 +812,7 @@ mod lag {
         let signalled = seen.iter().any(|frame| match frame {
             Seen::Event(event) => matches!(
                 event.journal.as_deref(),
-                Some(SubscriptionJournalEvent::Lagged(_))
+                Some(SubscriptionJournalEvent::LiveLagged(_))
             ),
             Seen::Refused(_) => true,
             Seen::Ended => false,
