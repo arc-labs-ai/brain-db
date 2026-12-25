@@ -1317,3 +1317,91 @@ fn frame_reclaim_keeps_every_segment_the_durable_records_name_and_removes_orphan
     assert_live_vectors_read_from_present_segments(&fixture, live);
     drop((db, pin));
 }
+
+#[test]
+fn generation_term_rebuild_survives_checkpoint_restore_and_repeated_replay() {
+    use brain_metadata::tables::lexical_postings::{
+        analyzer_fingerprint, generation_terms_cover, records_lexical_frontier,
+        GenerationTermReader,
+    };
+    use redb::TableDefinition;
+
+    let image = image(0, CrashAt::CheckpointWithUnappliedTail);
+    let fixture = &image.fixture;
+    boot(fixture);
+    let analyzer = ProcessLexicalAnalyzer;
+    let fingerprint = analyzer.fingerprint();
+    let snapshot = fixture.root.path().join("term-records-checkpoint.redb");
+    let through = with_target(fixture, |_, db, _, _| {
+        let read = db.read_txn().unwrap();
+        let through = records_lexical_frontier(&read, image.writes.len() as u64)
+            .unwrap()
+            .unwrap();
+        let write = db.statement_write_txn().unwrap();
+        write
+            .delete_table(TableDefinition::<(), u64>::new(
+                "lexical_generation_term_frontier",
+            ))
+            .unwrap();
+        write.commit_durable().unwrap();
+        assert!(!generation_terms_cover(&db.read_txn().unwrap(), fingerprint, through).unwrap());
+        assert_eq!(analyzer_fingerprint(&read).unwrap(), Some(fingerprint));
+        through
+    });
+
+    let assert_terms = || {
+        with_target(fixture, |identity, db, _, keys| {
+            let read = db.read_txn().unwrap();
+            let scope = RowScope::new(fixture.namespace, identity.space());
+            let texts = TextReader::open(&read, Some(keys), scope).unwrap();
+            let memberships: Vec<_> = image
+                .writes
+                .iter()
+                .flat_map(|write| {
+                    let text = texts.get_string(write.memory).unwrap().unwrap();
+                    let mut terms = Vec::new();
+                    analyzer.terms(&text, &mut terms);
+                    terms.into_iter().map(|term| (write.memory, term))
+                })
+                .collect();
+            assert!(generation_terms_cover(&read, fingerprint, through).unwrap());
+            let reader = GenerationTermReader::after_recount(
+                &read,
+                scope,
+                keys,
+                fingerprint,
+                through,
+                memberships
+                    .iter()
+                    .map(|(memory, term)| (*memory, term.as_str())),
+            )
+            .unwrap();
+            assert_eq!(
+                reader.document_frequency("orchard").unwrap(),
+                image.writes.len() as u64
+            );
+        })
+    };
+
+    boot(fixture);
+    assert_terms();
+    let records_path = with_target(fixture, |identity, db, _, _| {
+        db.checkpoint_durability()
+            .capture_store(db.path(), &snapshot)
+            .unwrap();
+        brain_storage::SpaceGenerationPaths::new(fixture.layout.root(), &fixture.paths, identity)
+            .unwrap()
+            .records()
+            .to_path_buf()
+    });
+    std::fs::copy(&snapshot, records_path).unwrap();
+    let (pin, _, _) =
+        select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+    drop(pin.open_for_replay(CACHE).unwrap());
+    assert_terms();
+    for _ in 0..2 {
+        replay_all(fixture);
+        boot(fixture);
+        assert_terms();
+    }
+}

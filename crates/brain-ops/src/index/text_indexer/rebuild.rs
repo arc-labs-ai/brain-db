@@ -13,8 +13,8 @@ use brain_index::{
     LexicalGenerationIdentity, LexicalOpenError, LexicalScope, SpaceAddress, SpaceLexical,
     WriterPermit, WriterPermits, BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX,
 };
+use brain_metadata::tables::lexical_postings::{records_lexical_frontier, GenerationTermError};
 use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
-use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{GenerationReadKeys, RowScope, TextReader};
 use redb::{ReadTransaction, ReadableTable};
 use tantivy::{Directory, Index, IndexWriter, TantivyError};
@@ -88,6 +88,8 @@ pub enum RebuildError {
     #[error("metadata: {0}")]
     Metadata(String),
     #[error(transparent)]
+    RecordsFrontier(#[from] GenerationTermError),
+    #[error(transparent)]
     StoredRow(#[from] brain_metadata::tables::StoredRowDecodeError),
     #[error("lexical directory: {0}")]
     Directory(#[from] LexicalOpenError),
@@ -149,20 +151,10 @@ impl<'a> RebuildSnapshot<'a> {
     }
 
     fn coverage(&self, indexed_rows: u64) -> Result<LexicalCoverage, RebuildError> {
-        // The generation writer advances NEXT_LSN in the transaction that applies its records.
-        let table = self
-            .txn
-            .open_table(NEXT_LSN_TABLE)
-            .map_err(ReindexError::from)?;
-        let next = table
-            .get(())
-            .map_err(ReindexError::from)?
-            .map(|entry| entry.value());
-        Ok(match next {
-            Some(next) if next > 0 => LexicalCoverage::Complete(next - 1),
-            None if indexed_rows == 0 => LexicalCoverage::Complete(0),
-            _ => LexicalCoverage::Unavailable,
-        })
+        Ok(records_lexical_frontier(self.txn, indexed_rows)?
+            .map_or(LexicalCoverage::Unavailable, |lsn| {
+                LexicalCoverage::Complete(lsn.raw())
+            }))
     }
 }
 
@@ -212,12 +204,7 @@ pub fn rebuild_memory_text(
         LexicalScope::MemoryText,
         |writer, index| {
             let rows = iterate_memories(writer, index, source)?;
-            Ok((
-                rows,
-                source
-                    .coverage(rows)?
-                    .payload(source.identity, LexicalScope::MemoryText),
-            ))
+            Ok((rows, source.coverage(rows)?))
         },
     )
 }
@@ -309,12 +296,7 @@ pub fn rebuild_statements(
                     Ok(())
                 },
             )?;
-            Ok((
-                rows,
-                source
-                    .coverage(rows)?
-                    .payload(source.identity, LexicalScope::StatementText),
-            ))
+            Ok((rows, source.coverage(rows)?))
         },
     )
 }
@@ -337,7 +319,7 @@ fn rebuild_with(
     source: &RebuildSnapshot<'_>,
     schema: tantivy::schema::Schema,
     scope: LexicalScope,
-    populate: impl FnOnce(&mut IndexWriter, &Index) -> Result<(u64, String), RebuildError>,
+    populate: impl FnOnce(&mut IndexWriter, &Index) -> Result<(u64, LexicalCoverage), RebuildError>,
 ) -> Result<RebuildReport, RebuildError> {
     let started = Instant::now();
     // The rebuild holds a shard permit for as long as its writer lives.
@@ -358,9 +340,9 @@ fn rebuild_with(
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
     let mut writer = index.writer_with_num_threads(1, super::writer_heap::bytes())?;
     writer.set_merge_policy(super::merge_policy::policy());
-    let (rows, payload) = populate(&mut writer, &index)?;
+    let (rows, coverage) = populate(&mut writer, &index)?;
     let mut prepared = writer.prepare_commit()?;
-    prepared.set_payload(&payload);
+    prepared.set_payload(&coverage.payload(identity, scope));
     prepared.commit()?;
     writer.wait_merging_threads()?;
     drop(permit);
@@ -372,6 +354,11 @@ fn rebuild_with(
     let replacement = Index::open(EncryptedDirectory::open(staged.clone())?)?;
     let reader = replacement.reader()?;
     reader.reload()?;
+    if LexicalCoverage::committed(&replacement, identity, scope)? != Some(coverage)
+        || (scope == LexicalScope::MemoryText && reader.searcher().num_docs() != rows)
+    {
+        return Err(RebuildError::Incomplete);
+    }
     drop(reader);
     drop(replacement);
 

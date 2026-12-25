@@ -74,16 +74,19 @@ use brain_metadata::{
     DerivationOrigin, DerivedVectorRecord, EntityOpError, ExtractionQueueError, GenerationKeyState,
     GenerationReadKeys, GenerationRootKeys, HistoryRetention, LexicalAnalyzer, LexicalIndexing,
     MentionKeyError, MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords,
-    RelationOpError, RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError,
-    SpaceDerivation, SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
-    SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
-    SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
-    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
-    SpaceTxnReceipt, SpaceWork, SubjectDataKeys, SubjectKeyState, SubjectSweep,
+    RelationOpError, RelationTypeOpError, RowScope, SpaceClaim, SpaceClaimCorruption,
+    SpaceClaimError, SpaceDerivation, SpaceDerivationError, SpaceEncodeReceipt,
+    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsOutcome,
+    SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError, SpaceLinkOutcome, SpacePlacement,
+    SpacePlacements, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
+    SpaceRepairTarget, SpaceRetirementError, SpaceTxnReceipt, SpaceWork, SubjectDataKeys,
+    SubjectKeyState, SubjectSweep,
 };
 use brain_metadata::{memory_frames::MemoryFrameSink, receipt_store::ReceiptStore};
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
+use brain_planner::executor::{
+    ProcessLexicalAnalyzer, ResidentSpaceRecords, ResidentSpaceRecordsError,
+};
 use brain_storage::arena::{ArenaFile, SlotAllocator};
 use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
@@ -375,17 +378,18 @@ fn refile_held_spaces(
             let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
             let cache_bytes = bounds.page_cache_bytes();
             let analyzer = ProcessLexicalAnalyzer;
-            if pin
-                .probe_lexical_analyzer(cache_bytes)
+            if !pin
+                .probe_lexical_corpus(cache_bytes, analyzer.fingerprint())
                 .map_err(|error| records_error(error.into()))?
-                != Some(analyzer.fingerprint())
             {
                 let (db, _pin) = pin
                     .with_checkpoint_durability(stores.shared().checkpoint_durability().clone())
                     .open_clean_pinned(cache_bytes)
                     .map_err(|error| records_error(error.into()))?;
-                StartupRecordsRecovery::refile(&db, namespace, placement, &custody, &analyzer)
-                    .map_err(records_error)?;
+                StartupRecordsRecovery::refile(
+                    &db, namespace, placement, &custody, &analyzer, bounds,
+                )
+                .map_err(records_error)?;
             }
         }
         Ok(())
@@ -437,6 +441,8 @@ pub enum StartupRecordsError {
     #[error(transparent)]
     Records(#[from] brain_metadata::SpaceRecordsError),
     #[error(transparent)]
+    WalFrontier(#[from] Box<ResidentSpaceRecordsError>),
+    #[error(transparent)]
     Journal(#[from] SpaceRepairJournalError),
     #[error("records namespace differs from the catalog address")]
     Namespace,
@@ -466,7 +472,7 @@ pub struct StartupRecordsRecovery<'a> {
 
 impl StartupRecordsRecovery<'_> {
     /// Reconcile a pinned generation before its startup readers may open it.
-    /// Resident admission verifies and completes the durable intent.
+    /// Rebuilding requires a verified repair frontier. Resident admission completes the intent.
     pub fn reconcile(
         &self,
         pin: PublishedSpaceRecords,
@@ -480,13 +486,20 @@ impl StartupRecordsRecovery<'_> {
             return Err(SpaceRepairJournalError::Occupied.into());
         }
         let analyzer = ProcessLexicalAnalyzer;
-        match pin.probe_lexical_analyzer(cache_bytes) {
-            Ok(stamp) => {
-                if stamp != Some(analyzer.fingerprint()) {
+        match pin.probe_lexical_corpus(cache_bytes, analyzer.fingerprint()) {
+            Ok(current) => {
+                if !current {
                     let (db, _pin) = pin
                         .with_checkpoint_durability(self.checkpoint.clone())
                         .open_clean_pinned(cache_bytes)?;
-                    self.refile_pinned(&db, namespace, placement, &analyzer)?;
+                    if let Some(intent) = pending {
+                        ResidentSpaceRecords::require_engine_resolved_through(
+                            &db,
+                            intent.resolved_through(),
+                        )
+                        .map_err(Box::new)?;
+                    }
+                    self.refile_pinned(&db, namespace, placement, &analyzer, cache_bytes)?;
                     drop(db);
                 }
                 Ok(if pending.is_some() {
@@ -496,13 +509,18 @@ impl StartupRecordsRecovery<'_> {
                 })
             }
             Err(brain_metadata::SpaceRecordsError::RepairRequired) => {
-                self.journal.begin(target, self.through)?;
+                let intent = self.journal.begin(target, self.through)?;
                 let pin = pin
                     .with_forget_grace(self.forget_grace)
                     .with_history_retention(self.history_retention);
                 let (db, pin, repaired) =
                     open_replay_records(pin, namespace, cache_bytes, self.checkpoint.clone())?;
-                self.refile_pinned(&db, namespace, placement, &analyzer)?;
+                ResidentSpaceRecords::require_engine_resolved_through(
+                    &db,
+                    intent.resolved_through(),
+                )
+                .map_err(Box::new)?;
+                self.refile_pinned(&db, namespace, placement, &analyzer, cache_bytes)?;
                 drop(db);
                 pin.probe_clean(cache_bytes)?;
                 Ok(if repaired {
@@ -521,6 +539,7 @@ impl StartupRecordsRecovery<'_> {
         namespace: NamespaceId,
         placement: SpacePlacement,
         analyzer: &ProcessLexicalAnalyzer,
+        cache_bytes: NonZeroUsize,
     ) -> Result<(), StartupRecordsError> {
         let identity = placement.intent().identity();
         let paths = self
@@ -529,7 +548,9 @@ impl StartupRecordsRecovery<'_> {
             .filter(|paths| paths.uuid() == identity.namespace())
             .ok_or(StartupRecordsError::Namespace)?;
         let custody = self.custody.existing(namespace, &paths).map_err(Box::new)?;
-        Self::refile(db, namespace, placement, &custody, analyzer)
+        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active())
+            .with_page_cache_bytes(cache_bytes);
+        Self::refile(db, namespace, placement, &custody, analyzer, bounds)
     }
 
     fn refile(
@@ -538,17 +559,22 @@ impl StartupRecordsRecovery<'_> {
         placement: SpacePlacement,
         custody: &NamespaceCustody,
         analyzer: &ProcessLexicalAnalyzer,
+        bounds: SlotStoreBounds,
     ) -> Result<(), StartupRecordsError> {
         let identity = placement.intent().identity();
         let PlacementState::Active(active) = placement.state() else {
             return Err(brain_metadata::SpaceRecordsError::InactivePlacement.into());
         };
         let binding = GenerationBindingId::from_bytes(active.key_binding())?;
-        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
         let keys = custody.read_keys(identity, binding, bounds.read_keys())?;
-        if let Some(summary) =
-            LexicalIndexing::new(analyzer, &keys).refile_on_open(db, namespace, identity.space())?
-        {
+        let lexical = LexicalIndexing::new(analyzer, &keys);
+        let native = lexical.refile_on_open(db, namespace, identity.space())?;
+        lexical.reconcile_generation_terms(
+            db,
+            RowScope::new(namespace, identity.space()),
+            bounds.page_cache_bytes(),
+        )?;
+        if let Some(summary) = native {
             let previous = summary.previous();
             let documents = summary.documents();
             let fingerprint = analyzer.fingerprint();
@@ -7985,6 +8011,118 @@ define predicate met {
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
                 assert_eq!(matches, vec![fixture.memory()]);
+            });
+        }
+
+        #[test]
+        fn generation_term_admission_preserves_published_rows_when_a_derived_input_is_malformed() {
+            use brain_metadata::tables::{
+                statement::{StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE},
+                ArchiveBytes,
+            };
+            use postings::{
+                generation_terms_cover, records_lexical_frontier, GenerationTermReader,
+            };
+            use redb::TableDefinition;
+
+            let fixture = Fixture::new();
+            let payload = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            fixture.write_wal(vec![payload.wal_record()]);
+            boot(&fixture);
+            with_target(&fixture, |identity, db, _, keys| {
+                let scope = RowScope::new(fixture.namespace, identity.space());
+                let analyzer = ProcessLexicalAnalyzer;
+                let fingerprint = analyzer.fingerprint();
+                let records = db.read_txn().unwrap();
+                let covered = records_lexical_frontier(&records, 1).unwrap().unwrap();
+                let replacement = covered.next();
+                let memory = fixture.memory();
+                let mut terms = Vec::new();
+                analyzer.terms(DIRTY_TEXT, &mut terms);
+                let memberships = || terms.iter().map(|term| (memory, term.as_str()));
+                let raw_statements =
+                    TableDefinition::<[u8; 16], ArchiveBytes<StatementMetadata>>::new("statements");
+                let fact = *uuid::Uuid::new_v4().as_bytes();
+                let evidence = (
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    memory.to_be_bytes(),
+                    fact,
+                );
+
+                let write = db.statement_write_txn().unwrap();
+                write
+                    .open_table(raw_statements)
+                    .unwrap()
+                    .insert(fact, &[255_u8][..])
+                    .unwrap();
+                write
+                    .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+                    .unwrap()
+                    .insert(evidence, ())
+                    .unwrap();
+                write
+                    .open_table(NEXT_LSN_TABLE)
+                    .unwrap()
+                    .insert((), replacement.next().raw())
+                    .unwrap();
+                write.commit_durable().unwrap();
+
+                let lexical = LexicalIndexing::new(&analyzer, keys);
+                assert!(lexical
+                    .reconcile_generation_terms(db, scope, NonZeroUsize::MIN)
+                    .is_err());
+                let read = db.read_txn().unwrap();
+                assert!(!generation_terms_cover(&read, fingerprint, replacement).unwrap());
+                assert_eq!(postings::generation_term_frontier(&read).unwrap(), covered);
+                let staged = TableDefinition::<([u8; 16], [u8; 32]), (bool, u32)>::new(
+                    "lexical_generation_term_rebuild_counts",
+                );
+                // One contribution per batch writes body rows before the faulty fact is read.
+                assert!(
+                    !redb::ReadableTableMetadata::is_empty(&read.open_table(staged).unwrap())
+                        .unwrap()
+                );
+                for read in [&records, &read] {
+                    let reader = GenerationTermReader::after_recount(
+                        read,
+                        scope,
+                        keys,
+                        fingerprint,
+                        covered,
+                        memberships(),
+                    )
+                    .unwrap();
+                    assert_eq!(reader.document_frequency(&terms[0]).unwrap(), 1);
+                }
+                drop((records, read));
+
+                // A dangling reverse reference supplies no derived terms.
+                let write = db.statement_write_txn().unwrap();
+                write
+                    .open_table(raw_statements)
+                    .unwrap()
+                    .remove(fact)
+                    .unwrap();
+                write.commit_durable().unwrap();
+                assert_eq!(
+                    lexical
+                        .reconcile_generation_terms(db, scope, NonZeroUsize::MIN)
+                        .unwrap(),
+                    Some(1)
+                );
+                let read = db.read_txn().unwrap();
+                assert!(generation_terms_cover(&read, fingerprint, replacement).unwrap());
+                let reader = GenerationTermReader::after_recount(
+                    &read,
+                    scope,
+                    keys,
+                    fingerprint,
+                    replacement,
+                    memberships(),
+                )
+                .unwrap();
+                assert_eq!(reader.document_frequency(&terms[0]).unwrap(), 1);
             });
         }
 

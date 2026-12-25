@@ -388,12 +388,7 @@ fn rebuild_holds_its_permit_while_populating_the_writer() {
             LexicalScope::MemoryText,
             |_, _| {
                 assert_eq!(writers.available(), 0);
-                Ok((
-                    0,
-                    source
-                        .coverage(0)?
-                        .payload(source.identity, LexicalScope::MemoryText),
-                ))
+                Ok((0, source.coverage(0)?))
             },
         )
     })

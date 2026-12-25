@@ -32,10 +32,12 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
-    self as postings, ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError,
-    TermDigest,
+    self as postings, ensure_lexical_key, insert_speaker, insert_terms, GenerationTermError,
+    GenerationTermRebuild, LexicalPostingsError, TermDigest,
 };
-use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
+use crate::tables::memory::{
+    memory_scope_upper, MemoryMetadata, MemoryScopeIndexError, MEMORIES_TABLE,
+};
 use crate::tables::memory_payload::{MemoryPayloadError, TextReader};
 use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
 use crate::tables::relation_type::RELATION_TYPES_BY_SCOPE_TABLE;
@@ -174,6 +176,8 @@ pub enum SpaceRecordsError {
     #[error(transparent)]
     LexicalPostings(#[from] LexicalPostingsError),
     #[error(transparent)]
+    GenerationTerms(#[from] GenerationTermError),
+    #[error(transparent)]
     LexicalPayload(#[from] MemoryPayloadError),
     #[error("missing text for lexical document {0:?}")]
     MissingLexicalText(MemoryId),
@@ -311,13 +315,15 @@ impl<'a> LexicalIndexing<'a> {
     ) -> Result<Option<LexicalRefile>, SpaceRecordsError> {
         let fingerprint = self.analyzer.fingerprint();
         let read = db.read_txn().map_err(MetadataDbError::from)?;
-        if postings::analyzer_fingerprint(&read)? == Some(fingerprint) {
+        if postings::analyzer_fingerprint(&read)? == Some(fingerprint)
+            && !postings::generation_term_key_changed(&read)?
+        {
             return Ok(None);
         }
         let write = db.statement_write_txn().map_err(MetadataDbError::from)?;
         let read = db.read_txn().map_err(MetadataDbError::from)?;
         let previous = postings::analyzer_fingerprint(&read)?;
-        if previous == Some(fingerprint) {
+        if previous == Some(fingerprint) && !postings::generation_term_key_changed(&read)? {
             return Ok(None);
         }
         postings::clear_corpus(&write)?;
@@ -365,6 +371,74 @@ impl<'a> LexicalIndexing<'a> {
             documents,
         }))
     }
+
+    /// Rebuild the term corpus on the exclusive records owner before admitting readers.
+    pub fn reconcile_generation_terms(
+        &self,
+        db: &MetadataDb,
+        scope: RowScope,
+        cache_bytes: NonZeroUsize,
+    ) -> Result<Option<u64>, SpaceRecordsError> {
+        let read = db.read_txn().map_err(MetadataDbError::from)?;
+        let fingerprint = self.analyzer.fingerprint();
+        if lexical_records_coverage(&read, fingerprint)?
+            .is_some_and(|coverage| coverage.terms == coverage.applied)
+        {
+            return Ok(None);
+        }
+        let key = match postings::lexical_key(
+            &read,
+            Some(self.keys),
+            scope.namespace_id,
+            scope.space(),
+        ) {
+            Ok(key) => Some(key),
+            Err(LexicalPostingsError::KeyAbsent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut rebuild =
+            GenerationTermRebuild::begin(db, GenerationTermRebuild::batch_capacity(cache_bytes))?;
+        let documents = crate::SourceDerivedTexts::recount_generation_terms(
+            &read,
+            scope,
+            self.keys,
+            self.analyzer,
+            key.as_ref(),
+            &mut rebuild,
+        )
+        .map_err(MetadataDbError::from)?;
+        let through = postings::records_lexical_frontier(&read, documents)?
+            .ok_or(GenerationTermError::SourceFrontier)?;
+        drop(read);
+        rebuild.publish(through, key.as_ref(), fingerprint, documents)?;
+        Ok(Some(documents))
+    }
+}
+
+struct LexicalRecordsCoverage {
+    terms: Lsn,
+    applied: Lsn,
+}
+
+fn lexical_records_coverage(
+    read: &ReadTransaction,
+    fingerprint: AnalyzerFingerprint,
+) -> Result<Option<LexicalRecordsCoverage>, SpaceRecordsError> {
+    if postings::analyzer_fingerprint(read)? != Some(fingerprint) {
+        return Ok(None);
+    }
+    let memories = read
+        .open_table(MEMORIES_TABLE)
+        .map_err(MetadataDbError::from)?;
+    let documents = redb::ReadableTableMetadata::len(&memories).map_err(MetadataDbError::from)?;
+    let Some(applied) = postings::records_lexical_frontier(read, documents)? else {
+        return Ok(None);
+    };
+    let terms = postings::generation_term_frontier(read)?;
+    if terms > applied || !postings::generation_terms_cover(read, fingerprint, terms)? {
+        return Ok(None);
+    }
+    Ok(Some(LexicalRecordsCoverage { terms, applied }))
 }
 
 /// The corpus published by an analyzer reconciliation.
@@ -855,15 +929,16 @@ impl PublishedSpaceRecords {
         Ok((self.configure_store(db), self))
     }
 
-    /// Read the analyzer stamp from the clean attested records.
-    pub fn probe_lexical_analyzer(
+    /// Check for a term baseline under the current native analysis and within the records frontier.
+    pub fn probe_lexical_corpus(
         &self,
         cache_bytes: NonZeroUsize,
-    ) -> Result<Option<AnalyzerFingerprint>, SpaceRecordsError> {
+        fingerprint: AnalyzerFingerprint,
+    ) -> Result<bool, SpaceRecordsError> {
         let reader = self.clean_reader(cache_bytes)?;
         load_durable_lsn(&reader)?;
         let txn = reader.begin_read().map_err(MetadataDbError::from)?;
-        Ok(postings::analyzer_fingerprint(&txn)?)
+        Ok(lexical_records_coverage(&txn, fingerprint)?.is_some())
     }
 
     /// Check the attested records without opening a writable engine.
@@ -3328,6 +3403,42 @@ mod space_encode_commit {
         assert_eq!(receipts.len(), 1);
         assert_eq!(fixture.memories_for("alpha"), vec![memory]);
         assert_eq!(stamp(), Some(analyzer.fingerprint()));
+    }
+
+    #[test]
+    fn a_certified_generation_term_prefix_survives_a_corpus_neutral_records_advance() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer;
+        let body = fixture.body_at(0, 81, "Alpha beta");
+        fixture
+            .commit_indexed_transaction(LSN, &fixture.encode_group(90, &[body]), &analyzer)
+            .unwrap();
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        let lexical = LexicalIndexing::new(&analyzer, fixture.db.subject_keys().unwrap());
+        lexical
+            .reconcile_generation_terms(&fixture.db, scope, CACHE)
+            .unwrap();
+
+        let advanced = LSN.next();
+        let write = fixture.db.statement_write_txn().unwrap();
+        write
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .insert((), advanced.next().raw())
+            .unwrap();
+        write.commit_durable().unwrap();
+        let read = fixture.db.read_txn().unwrap();
+        assert!(postings::generation_terms_cover(&read, analyzer.fingerprint(), LSN).unwrap());
+        assert!(
+            !postings::generation_terms_cover(&read, analyzer.fingerprint(), advanced).unwrap()
+        );
+        drop(read);
+        drop(fixture.db);
+
+        assert!(fixture
+            .pin
+            .probe_lexical_corpus(CACHE, analyzer.fingerprint())
+            .unwrap());
     }
 
     #[test]
