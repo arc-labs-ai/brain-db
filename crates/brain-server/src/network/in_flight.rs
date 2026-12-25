@@ -298,7 +298,7 @@ mod tests {
         InFlightSet::new(2, Arc::new(Semaphore::new(2)))
     }
 
-    fn refusal() -> IngressRefusal {
+    async fn refusal() -> IngressRefusal {
         use super::super::super::dispatch::{
             dispatch_frame, Action, ConnPhase, ConnState, Topology,
         };
@@ -342,11 +342,14 @@ mod tests {
             method: AuthMethod::Token,
             credentials: AuthCredentials::Token(key.secret_bytes.to_vec()),
         };
-        let action = dispatch_frame(
+        let Action::Authenticate(auth) = dispatch_frame(
             Frame::new(Opcode::Auth.as_u16(), 0x80, 0, auth.encode()),
             &mut state,
             &topology,
-        );
+        ) else {
+            panic!("expected pending AUTH");
+        };
+        let action = auth.complete(&mut state, &topology).await;
         assert!(
             matches!(action, Action::Inline(ref frame) if frame.header.opcode_u16() == Opcode::AuthOk.as_u16())
         );
@@ -402,7 +405,7 @@ mod tests {
         let reply_tx = tx.clone();
         let reply_bytes = reply.clone();
         requests
-            .admit(7, Some(refusal()))
+            .admit(7, Some(refusal().await))
             .unwrap()
             .spawn(move |terminal| async move {
                 wait.await.expect("release the read");
@@ -439,7 +442,7 @@ mod tests {
     async fn deadline_cancels_a_pending_read_once() {
         let mut requests = set();
         requests
-            .admit(7, Some(refusal()))
+            .admit(7, Some(refusal().await))
             .unwrap()
             .spawn(|_| pending());
         let (tx, rx) = flume::bounded(1);
@@ -497,7 +500,7 @@ mod tests {
         let mut requests = set();
         let (read_lifetime, read_dropped) = oneshot::channel::<()>();
         requests
-            .admit(1, Some(refusal()))
+            .admit(1, Some(refusal().await))
             .unwrap()
             .spawn(move |_| async move {
                 pending::<()>().await;

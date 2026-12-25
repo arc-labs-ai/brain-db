@@ -4,8 +4,7 @@
 //!
 //! - The per-connection state machine (HELLO → WELCOME → AUTH → AUTH_OK
 //!   → Established → Closing).
-//! - Inline handlers for connection-management opcodes (HELLO, AUTH,
-//!   PING, CLIENT_PONG, BYE).
+//! - Connection-management handlers (HELLO, AUTH, PING, CLIENT_PONG, BYE).
 //! - Op routing: the request's NAMESPACE picks the shard — a namespace
 //!   lives on exactly one shard (architecture §3a);
 //!   `ShardHandle::dispatch_op` runs `brain_ops::dispatch` on the
@@ -14,7 +13,8 @@
 //!
 //! The I/O loops (reader / writer split, idle timer, shutdown handling)
 //! live in [`crate::connection`]. The receive loop awaits live authorization
-//! before handing a frame to the synchronous dispatcher.
+//! before handing a frame to the synchronous dispatcher. It awaits pending
+//! AUTH credential resolution before reading the next frame.
 
 #![cfg(target_os = "linux")]
 
@@ -391,6 +391,7 @@ pub struct Topology {
 pub enum Action {
     Inline(Frame),
     OpDispatch(OpDispatch),
+    Authenticate(PendingAuth),
     /// Open a new SUBSCRIBE stream. The connection
     /// loop registers the subscription, spawns the per-sub task, and
     /// emits an opening empty SUBSCRIBE_EVENT frame on the same
@@ -505,9 +506,9 @@ pub enum CancelSubscribe {
 // Public entry — synchronous decision per frame
 // ---------------------------------------------------------------------------
 
-/// Decide what to do with `frame` given the current `state`. Mutates
-/// `state` for handshake / phase transitions. Pure aside from
-/// `SystemTime::now()` in PONG and AUTH_OK.
+/// Decide what to do with `frame` given the current `state`.
+/// For accepted AUTH frames, the caller awaits credential resolution
+/// before the connection enters the established phase.
 pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     let op = frame.header.opcode_u16();
     let stream = frame.header.stream_id_u32();
@@ -927,50 +928,102 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
         ));
     }
 
-    let scope = match derive_scope_from_handshake(&auth, &topology.auth_store) {
-        Ok(s) => s,
-        Err(e) => {
-            let code = match e {
-                AuthError::Missing | AuthError::Unknown | AuthError::Revoked => {
-                    ErrorCode::Unauthenticated
-                }
-                AuthError::UnsupportedMethod => ErrorCode::NoSuchAuthMethod,
-                AuthError::Storage(_) => ErrorCode::AuthBackendUnavailable,
-            };
-            return Action::CloseWith(error_frame(0, code, &e.to_string()));
-        }
-    };
+    Action::Authenticate(PendingAuth { auth })
+}
 
-    let space = scope.space_id;
-    // Refcount-bump load. The published table may swap between AUTH
-    // and a later request; both observers see a coherent snapshot.
-    let routing = topology.routing.load_full();
-    // The connection binds to the shard that owns its key's NAMESPACE: a
-    // namespace lives on exactly one shard, so every space the key can
-    // reach is on that shard (architecture §3a).
-    let bound_shard = routing.shard_for_namespace(&scope.namespace);
-    let permissions = scope.to_space_permissions();
-    state.phase = ConnPhase::Established {
-        bound_shard,
-        scope: scope.clone(),
-        live_revocation: LiveRevocation::new(scope.key_hash, topology.auth_store.clone()),
-    };
+pub struct PendingAuth {
+    auth: AuthPayload,
+}
 
-    let auth_ok = AuthOkPayload {
-        // The space is resolved entirely from the key — the client never
-        // claims one. This is how the client learns its identity.
-        space_id: *space.0.as_bytes(),
-        // The key row's name for its space, read with the row above: the
-        // client learns its space's name without a second lookup.
-        space_name: scope.space_name.clone(),
-        bound_shard_id: bound_shard,
-        permissions,
-        // Surface the tenant the connection resolved to (the key's
-        // namespace). The client only displays this — it never sends one.
-        namespace: scope.namespace.clone(),
-        server_time_unix_nanos: now_unix_nanos(),
-    };
-    Action::Inline(build_response_frame(0, true, ResponseBody::AuthOk(auth_ok)))
+impl PendingAuth {
+    /// Resolve the credential and finish AUTH before dispatching another frame.
+    pub async fn complete(self, state: &mut ConnState, topology: &Topology) -> Action {
+        self.complete_with_store(state, topology, topology.auth_store.clone())
+            .await
+    }
+
+    async fn complete_with_store(
+        self,
+        state: &mut ConnState,
+        topology: &Topology,
+        key_activity: Arc<dyn KeyActivity>,
+    ) -> Action {
+        let store = Arc::clone(&key_activity);
+        let auth = self.auth;
+        let span = tracing::Span::current();
+        let resolution =
+            tokio::task::spawn_blocking(move || span.in_scope(|| store.resolve_handshake(&auth)))
+                .await;
+        let mut action = match resolution {
+            Ok(resolved) => Self::finish(resolved, state, topology, key_activity),
+            Err(error) => {
+                tracing::warn!(
+                    panicked = error.is_panic(),
+                    cancelled = error.is_cancelled(),
+                    "AUTH credential resolution job failed"
+                );
+                Action::CloseWith(error_frame(
+                    0,
+                    ErrorCode::AuthBackendUnavailable,
+                    "api-key store unavailable; closing connection",
+                ))
+            }
+        };
+        record_inline_response(&mut action, Opcode::Auth.as_u16(), 0, state, topology);
+        action
+    }
+
+    fn finish(
+        resolved: Result<RequestScope, AuthError>,
+        state: &mut ConnState,
+        topology: &Topology,
+        key_activity: Arc<dyn KeyActivity>,
+    ) -> Action {
+        let scope = match resolved {
+            Ok(s) => s,
+            Err(e) => {
+                let code = match e {
+                    AuthError::Missing | AuthError::Unknown | AuthError::Revoked => {
+                        ErrorCode::Unauthenticated
+                    }
+                    AuthError::UnsupportedMethod => ErrorCode::NoSuchAuthMethod,
+                    AuthError::Storage(_) => ErrorCode::AuthBackendUnavailable,
+                };
+                return Action::CloseWith(error_frame(0, code, &e.to_string()));
+            }
+        };
+
+        let space = scope.space_id;
+        // Refcount-bump load. The published table may swap between AUTH
+        // and a later request; both observers see a coherent snapshot.
+        let routing = topology.routing.load_full();
+        // The connection binds to the shard that owns its key's NAMESPACE: a
+        // namespace lives on exactly one shard, so every space the key can
+        // reach is on that shard (architecture §3a).
+        let bound_shard = routing.shard_for_namespace(&scope.namespace);
+        let permissions = scope.to_space_permissions();
+        state.phase = ConnPhase::Established {
+            bound_shard,
+            scope: scope.clone(),
+            live_revocation: LiveRevocation::new(scope.key_hash, key_activity),
+        };
+
+        let auth_ok = AuthOkPayload {
+            // The space is resolved entirely from the key — the client never
+            // claims one. This is how the client learns its identity.
+            space_id: *space.0.as_bytes(),
+            // The key row's name for its space, read with the row above: the
+            // client learns its space's name without a second lookup.
+            space_name: scope.space_name.clone(),
+            bound_shard_id: bound_shard,
+            permissions,
+            // Surface the tenant the connection resolved to (the key's
+            // namespace). The client only displays this — it never sends one.
+            namespace: scope.namespace.clone(),
+            server_time_unix_nanos: now_unix_nanos(),
+        };
+        Action::Inline(build_response_frame(0, true, ResponseBody::AuthOk(auth_ok)))
+    }
 }
 
 fn on_ping(frame: Frame) -> Action {
@@ -1319,11 +1372,17 @@ struct LiveRevocationInner {
     status: parking_lot::Mutex<RevocationStatus>,
 }
 
+/// The key-store reads a connection's authorization performs.
 trait KeyActivity: Send + Sync {
+    fn resolve_handshake(self: Arc<Self>, auth: &AuthPayload) -> Result<RequestScope, AuthError>;
     fn is_key_active(&self, key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError>;
 }
 
 impl KeyActivity for AuthStore {
+    fn resolve_handshake(self: Arc<Self>, auth: &AuthPayload) -> Result<RequestScope, AuthError> {
+        derive_scope_from_handshake(auth, &self)
+    }
+
     fn is_key_active(&self, key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError> {
         AuthStore::is_key_active(self, key_hash)
     }
@@ -1855,6 +1914,13 @@ mod tests {
     }
 
     impl KeyActivity for CountingKeyActivity {
+        fn resolve_handshake(
+            self: Arc<Self>,
+            _auth: &AuthPayload,
+        ) -> Result<RequestScope, AuthError> {
+            unreachable!("the revocation fixture starts with an established key")
+        }
+
         fn is_key_active(&self, _key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(true)
@@ -2209,16 +2275,29 @@ mod tests {
         operation_frame(Opcode::EncodeReq.as_u16(), 1, &body)
     }
 
-    /// Drive HELLO + AUTH with `secret` and return the established state.
-    fn establish(topo: &Topology, secret: Vec<u8>) -> ConnState {
-        let mut state = ConnState::new(true);
-        let _ = dispatch_frame(build_hello_frame(), &mut state, topo);
+    fn auth_frame(secret: Vec<u8>) -> Frame {
         let auth = AuthPayload {
             method: AuthMethod::Token,
             credentials: AuthCredentials::Token(secret),
         };
-        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
-        let action = dispatch_frame(frame, &mut state, topo);
+        Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode())
+    }
+
+    async fn dispatch_auth(topo: &Topology, state: &mut ConnState, secret: Vec<u8>) -> Action {
+        assert!(matches!(
+            dispatch_frame(build_hello_frame(), state, topo),
+            Action::Inline(_)
+        ));
+        match dispatch_frame(auth_frame(secret), state, topo) {
+            Action::Authenticate(auth) => auth.complete(state, topo).await,
+            action => action,
+        }
+    }
+
+    /// Drive HELLO + AUTH with `secret` and return the established state.
+    async fn establish(topo: &Topology, secret: Vec<u8>) -> ConnState {
+        let mut state = ConnState::new(true);
+        let action = dispatch_auth(topo, &mut state, secret).await;
         assert!(
             matches!(action, Action::Inline(_)),
             "AUTH should be accepted"
@@ -2228,15 +2307,9 @@ mod tests {
     }
 
     /// The AUTH_OK a key's secret earns.
-    fn auth_ok_for(topo: &Topology, secret: Vec<u8>) -> AuthOkPayload {
+    async fn auth_ok_for(topo: &Topology, secret: Vec<u8>) -> AuthOkPayload {
         let mut state = ConnState::new(true);
-        let _ = dispatch_frame(build_hello_frame(), &mut state, topo);
-        let auth = AuthPayload {
-            method: AuthMethod::Token,
-            credentials: AuthCredentials::Token(secret),
-        };
-        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
-        let Action::Inline(reply) = dispatch_frame(frame, &mut state, topo) else {
+        let Action::Inline(reply) = dispatch_auth(topo, &mut state, secret).await else {
             panic!("AUTH should be accepted");
         };
         match ResponseBody::decode(Opcode::AuthOk, &reply.payload).expect("AUTH_OK decodes") {
@@ -2247,8 +2320,8 @@ mod tests {
 
     /// A key bound by name tells its connection that name at AUTH_OK; a key
     /// bound by storage id reports none.
-    #[test]
-    fn auth_ok_names_the_space_the_key_binds() {
+    #[tokio::test]
+    async fn auth_ok_names_the_space_the_key_binds() {
         let topo = test_topology();
         let name = "01a26961-64f5-7c00-bb01-0def32cfc36b";
         let named_space = *SpaceId::derive_from_string("acme", name).0.as_bytes();
@@ -2265,7 +2338,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let auth_ok = auth_ok_for(&topo, named.secret_bytes.to_vec());
+        let auth_ok = auth_ok_for(&topo, named.secret_bytes.to_vec()).await;
         assert_eq!(auth_ok.space_id, named_space);
         assert_eq!(auth_ok.space_name.as_deref(), Some(name));
 
@@ -2281,7 +2354,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let auth_ok = auth_ok_for(&topo, opaque.secret_bytes.to_vec());
+        let auth_ok = auth_ok_for(&topo, opaque.secret_bytes.to_vec()).await;
         assert_eq!(auth_ok.space_id, space_id_bytes(7));
         assert_eq!(auth_ok.space_name, None);
     }
@@ -2314,7 +2387,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
 
         // Within the freshly-anchored window: the op is admitted.
         match dispatch_with_revocation(encode_op_frame(), &mut state, &topo).await {
@@ -2354,7 +2427,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let state = establish(&topo, minted.secret_bytes.to_vec());
+        let state = establish(&topo, minted.secret_bytes.to_vec()).await;
 
         assert!(topo.auth_store.revoke(&minted.key_hash).unwrap());
         let gate = state.live_revocation().clone();
@@ -2396,7 +2469,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
 
         // Force the window to have elapsed without revoking the key.
         state.live_revocation().set_last_check(
@@ -2445,8 +2518,8 @@ mod tests {
     /// A store it cannot read leaves AUTH unable to judge the credential at
     /// all, so the server names the backend as unavailable rather than
     /// reporting a credential it never checked as rejected.
-    #[test]
-    fn auth_reports_backend_unavailable_when_key_store_is_unreadable() {
+    #[tokio::test]
+    async fn auth_reports_backend_unavailable_when_key_store_is_unreadable() {
         let topo = test_topology();
         let minted = topo
             .auth_store
@@ -2463,19 +2536,85 @@ mod tests {
         break_key_store(&topo);
 
         let mut state = ConnState::new(true);
-        let _ = dispatch_frame(build_hello_frame(), &mut state, &topo);
-        let auth = AuthPayload {
-            method: AuthMethod::Token,
-            credentials: AuthCredentials::Token(minted.secret_bytes.to_vec()),
-        };
-        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
-        match dispatch_frame(frame, &mut state, &topo) {
+        match dispatch_auth(&topo, &mut state, minted.secret_bytes.to_vec()).await {
             Action::CloseWith(f) => assert_eq!(
                 error_code_of(&f),
                 ErrorCodeWire::from(ErrorCode::AuthBackendUnavailable) as u16,
             ),
             _ => panic!("expected CloseWith(ERROR) when the key store is unreadable"),
         }
+        assert!(!matches!(state.phase, ConnPhase::Established { .. }));
+    }
+
+    #[derive(Default)]
+    struct RecordingKeyActivity {
+        lookup_thread: std::sync::OnceLock<std::thread::ThreadId>,
+    }
+
+    impl KeyActivity for RecordingKeyActivity {
+        fn resolve_handshake(
+            self: Arc<Self>,
+            _auth: &AuthPayload,
+        ) -> Result<RequestScope, AuthError> {
+            self.lookup_thread.set(std::thread::current().id()).unwrap();
+            Ok(test_scope())
+        }
+
+        fn is_key_active(&self, _key_hash: &[u8; 32]) -> Result<bool, brain_metadata::ApiKeyError> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auth_resolves_the_credential_off_the_executor() {
+        let executor = std::thread::current().id();
+        let topo = test_topology();
+        let store = Arc::new(RecordingKeyActivity::default());
+        let mut state = ConnState::new(true);
+        assert!(matches!(
+            dispatch_frame(build_hello_frame(), &mut state, &topo),
+            Action::Inline(_)
+        ));
+        let Action::Authenticate(auth) = dispatch_frame(auth_frame(vec![1]), &mut state, &topo)
+        else {
+            panic!("expected pending AUTH");
+        };
+        let action = auth
+            .complete_with_store(&mut state, &topo, store.clone())
+            .await;
+        assert_ne!(
+            *store.lookup_thread.get().expect("credential resolved"),
+            executor
+        );
+        assert!(matches!(
+            action,
+            Action::Inline(reply) if reply.header.opcode_u16() == Opcode::AuthOk.as_u16()
+        ));
+        assert!(matches!(state.phase, ConnPhase::Established { .. }));
+
+        let minted = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                space_id_bytes(3),
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        assert!(topo.auth_store.revoke(&minted.key_hash).unwrap());
+        let mut state = ConnState::new(true);
+        let Action::CloseWith(reply) =
+            dispatch_auth(&topo, &mut state, minted.secret_bytes.to_vec()).await
+        else {
+            panic!("expected CloseWith(ERROR) for a revoked key");
+        };
+        assert_eq!(
+            error_code_of(&reply),
+            ErrorCodeWire::from(ErrorCode::Unauthenticated) as u16
+        );
         assert!(!matches!(state.phase, ConnPhase::Established { .. }));
     }
 
@@ -2497,7 +2636,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
 
         break_key_store(&topo);
         state.live_revocation().set_last_check(
@@ -2532,8 +2671,8 @@ mod tests {
     }
 
     /// A TXN_COMMIT or TXN_ABORT whose act_as names a namespace on another shard, on a connection with no route for its txn, dispatches to that namespace's shard.
-    #[test]
-    fn delegated_txn_commit_without_a_route_lands_on_the_act_as_shard() {
+    #[tokio::test]
+    async fn delegated_txn_commit_without_a_route_lands_on_the_act_as_shard() {
         use brain_protocol::envelope::request::{TxnAbortRequest, TxnCommitRequest};
 
         let topology = test_topology_shards(8);
@@ -2573,7 +2712,7 @@ mod tests {
                 act_as: Some(act_as),
             }),
         ] {
-            let mut state = establish(&topology, minted.secret_bytes.to_vec());
+            let mut state = establish(&topology, minted.secret_bytes.to_vec()).await;
             assert_eq!(state.txn_shards.route(&txn_id), None);
             let frame = operation_frame(request.opcode().as_u16(), 1, &request);
             let Action::OpDispatch(op) = dispatch_frame(frame, &mut state, &topology) else {
@@ -2634,8 +2773,8 @@ mod tests {
     }
 
     /// A delegated TXN_BEGIN pins selector-free terminal requests to its shard.
-    #[test]
-    fn delegated_txn_commit_abort_pin_to_begin_shard() {
+    #[tokio::test]
+    async fn delegated_txn_commit_abort_pin_to_begin_shard() {
         const SHARDS: u16 = 8;
         let topo = test_topology_shards(SHARDS);
         // A namespace lives on exactly one shard (§3a), so the shard a
@@ -2665,7 +2804,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -2773,8 +2912,8 @@ mod tests {
     /// Asserted on the dispatcher's own routing decision, not on the routing
     /// table in isolation: the hazard was a call site that keyed on something
     /// space-derived, which a table-level test cannot see.
-    #[test]
-    fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
+    #[tokio::test]
+    async fn two_spaces_of_one_namespace_dispatch_to_the_same_shard() {
         use brain_core::time::{CivilDateTime, TimePrecision};
 
         const SHARDS: u16 = 8;
@@ -2796,7 +2935,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -3010,8 +3149,8 @@ mod tests {
     /// a fresh `TXN_BEGIN` is rejected with `TransactionLimitExceeded` (a
     /// structured error, not a panic and not a misroute), while a `TXN_COMMIT`
     /// for an already-open txn still routes to that txn's begin shard.
-    #[test]
-    fn txn_begin_rejected_with_transaction_limit_at_cap() {
+    #[tokio::test]
+    async fn txn_begin_rejected_with_transaction_limit_at_cap() {
         let topo = test_topology_shards(8);
         let minted = topo
             .auth_store
@@ -3025,7 +3164,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -3085,8 +3224,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn txn_route_begin_store_full_refusals_release_capacity() {
+    #[tokio::test]
+    async fn txn_route_begin_store_full_refusals_release_capacity() {
         let topo = test_topology_shards(8);
         let minted = topo
             .auth_store
@@ -3100,7 +3239,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let begin_frame = |txn_id| {
             let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
                 txn_id,
@@ -3189,8 +3328,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn txn_route_begin_cross_shard_success_survives_old_terminal_in_both_orders() {
+    #[tokio::test]
+    async fn txn_route_begin_cross_shard_success_survives_old_terminal_in_both_orders() {
         use brain_protocol::envelope::{
             request::{TxnAbortRequest, TxnBeginRequest, TxnCommitRequest},
             response::{TxnAbortResponse, TxnBeginResponse, TxnCommitResponse},
@@ -3256,7 +3395,7 @@ mod tests {
             ),
         ] {
             for terminal_first in [true, false] {
-                let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
                 let dispatch_terminal =
                     |state: &mut ConnState, opcode: Opcode, req: &RequestBody| {
                         let frame = operation_frame(opcode.as_u16(), 3, req);
@@ -3449,7 +3588,7 @@ mod tests {
                 ] {
                     for terminal_first in [true, false] {
                         let cell = format!("{opcode:?}, BEGIN on {new_shard} {result:?}, terminal_first={terminal_first}");
-                        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+                        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
                         let old_begin = dispatch_begin(&mut state, 4, &cell);
                         state.txn_shards.apply_outcome(classify(
                             &old_begin,
@@ -3503,7 +3642,7 @@ mod tests {
         }
 
         let cell = "overlapping BEGINs with stale transient outcome";
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let old_begin = dispatch_begin(&mut state, 4, cell);
         let new_begin = dispatch_begin(&mut state, 5, cell);
         state
@@ -3744,8 +3883,8 @@ mod tests {
 
     /// A commit for a txn_id this connection never began falls through to
     /// the bound shard (no affinity entry) — unchanged prior behavior.
-    #[test]
-    fn unknown_txn_commit_falls_through_to_bound_shard() {
+    #[tokio::test]
+    async fn unknown_txn_commit_falls_through_to_bound_shard() {
         const SHARDS: u16 = 8;
         let topo = test_topology_shards(SHARDS);
         let minted = topo
@@ -3760,7 +3899,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let bound_shard = match &state.phase {
             ConnPhase::Established { bound_shard, .. } => *bound_shard,
             _ => panic!("not established"),
@@ -3875,8 +4014,8 @@ mod tests {
     /// Running `terminate()` synchronously here parks the route in the small
     /// retry window before the terminal outcome is known; the route stays in
     /// the active tier until the shard confirms the terminal.
-    #[test]
-    fn txn_commit_dispatch_does_not_demote_route() {
+    #[tokio::test]
+    async fn txn_commit_dispatch_does_not_demote_route() {
         let topo = test_topology_shards(8);
         let minted = topo
             .auth_store
@@ -3890,7 +4029,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut state = establish(&topo, minted.secret_bytes.to_vec());
+        let mut state = establish(&topo, minted.secret_bytes.to_vec()).await;
         let txn_id = [0x7e; 16];
 
         let begin = RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {

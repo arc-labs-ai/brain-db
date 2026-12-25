@@ -641,7 +641,8 @@ impl BoundConnectionListener {
 /// 1. **Reader** — pulls frames from the socket and awaits
 ///    [`super::dispatch::check_request_revocation`] for established operations
 ///    that require a live key. Then [`super::dispatch::dispatch_frame`] decides
-///    whether to handle inline, spawn a per-op dispatch sub-task, or close.
+///    whether to handle inline, await AUTH resolution, spawn a per-op
+///    dispatch sub-task, or close. AUTH completes before the next frame is read.
 ///    The reader drives the idle / auth timer in the same `select!`.
 /// 2. **Writer** — drains a per-connection `flume` queue and writes
 ///    bytes to the socket.
@@ -1137,6 +1138,10 @@ where
                     Some(refusal) => refusal,
                     None => dispatch_frame(frame, &mut state, topology),
                 };
+                let action = match action {
+                    Action::Authenticate(auth) => auth.complete(&mut state, topology).await,
+                    action => action,
+                };
                 // Once handshake is complete, drop the auth deadline.
                 if matches!(state.phase, super::dispatch::ConnPhase::Established { .. }) {
                     handshake_deadline = None;
@@ -1318,6 +1323,7 @@ where
                         metrics.record_close(reason);
                         exit!(ReceiverEnd::Peer(Ok(())));
                     }
+                    Action::Authenticate(_) => unreachable!("AUTH completion returns a reply"),
                     Action::Nothing => {}
                 }
             }
