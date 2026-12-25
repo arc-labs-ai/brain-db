@@ -40,6 +40,12 @@ use super::memory_payload::MemoryPayload;
 use crate::row_aad::{push_hex, SPACE_KEYED};
 use crate::AnalyzerFingerprint;
 
+mod generation_terms;
+pub use generation_terms::{
+    apply_generation_term_deltas, generation_term_frontier, GenerationTermApply,
+    GenerationTermDelta, GenerationTermError,
+};
+
 type PostingValue = ([u8; 16], u32);
 type ForwardValue = ([u8; 32], u32);
 
