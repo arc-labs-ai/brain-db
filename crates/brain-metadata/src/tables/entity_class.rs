@@ -26,6 +26,8 @@
 
 use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadableTable, StorageError, Table, TableDefinition, TableError, WriteTransaction};
+#[cfg(target_os = "linux")]
+use {brain_core::MemoryId, redb::TableHandle, std::collections::BTreeSet};
 
 use crate::tables::scope::RowScope;
 
@@ -80,6 +82,93 @@ pub fn entity_classes_bounds(
     )
 }
 
+// The pending source touches exist inside an enrolled records transaction.
+// Class pairs cancel on a reversal, and memory IDs are recorded once.
+#[cfg(target_os = "linux")]
+type GenerationTermSourceKey = (u32, [u8; 16], [u8; 16], Option<u32>);
+
+#[cfg(target_os = "linux")]
+const GENERATION_TERM_SOURCES: TableDefinition<GenerationTermSourceKey, ()> =
+    TableDefinition::new("__pending_generation_term_sources");
+
+#[cfg(target_os = "linux")]
+pub struct GenerationTermSources<'txn>(Table<'txn, GenerationTermSourceKey, ()>);
+
+#[cfg(target_os = "linux")]
+type GenerationTermSourceTouches = (BTreeSet<MemoryId>, BTreeSet<EntityId>);
+
+#[cfg(target_os = "linux")]
+impl<'txn> GenerationTermSources<'txn> {
+    pub fn pending(txn: &'txn WriteTransaction) -> Result<Self, TableError> {
+        txn.open_table(GENERATION_TERM_SOURCES).map(Self)
+    }
+
+    pub fn finish(txn: &WriteTransaction) -> Result<(), TableError> {
+        txn.delete_table(GENERATION_TERM_SOURCES).map(|_| ())
+    }
+
+    pub fn open(txn: &'txn WriteTransaction) -> Result<Option<Self>, TableError> {
+        if txn
+            .list_tables()?
+            .any(|table| table.name() == GENERATION_TERM_SOURCES.name())
+        {
+            return Self::pending(txn).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub fn touch_memory(
+        txn: &'txn WriteTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+    ) -> Result<(), TableError> {
+        if let Some(mut sources) = Self::open(txn)? {
+            sources.0.insert(
+                (
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    memory.to_be_bytes(),
+                    None,
+                ),
+                (),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn toggle_class(
+        &mut self,
+        (ns, space, entity, class): ClassesByEntityKey,
+    ) -> Result<(), StorageError> {
+        let key = (ns, space, entity, Some(class));
+        if self.0.remove(key)?.is_none() {
+            self.0.insert(key, ())?;
+        }
+        Ok(())
+    }
+
+    pub fn in_scope(&self, scope: RowScope) -> Result<GenerationTermSourceTouches, StorageError> {
+        let mut memories = BTreeSet::new();
+        let mut entities = BTreeSet::new();
+        let key = |id, class| (scope.namespace_id, scope.space_id_bytes, id, class);
+        for entry in self
+            .0
+            .range(key([0; 16], None)..=key([u8::MAX; 16], Some(u32::MAX)))?
+        {
+            let (_, _, id, class) = entry?.0.value();
+            match class {
+                Some(_) => {
+                    entities.insert(EntityId::from_bytes(id));
+                }
+                None => {
+                    memories.insert(MemoryId::from_be_bytes(id));
+                }
+            }
+        }
+        Ok((memories, entities))
+    }
+}
+
 /// The writer of class tags: records and removes `(entity, class)` pairs in
 /// both class indexes, and refiles the claims about the entity into or out of
 /// their holders' class sets in the same write transaction.
@@ -87,6 +176,8 @@ pub struct ClassTagWriter<'txn> {
     txn: &'txn WriteTransaction,
     by_class: Table<'txn, EntitiesByClassKey, ()>,
     by_entity: Table<'txn, ClassesByEntityKey, ()>,
+    #[cfg(target_os = "linux")]
+    term_sources: Option<GenerationTermSources<'txn>>,
 }
 
 impl<'txn> ClassTagWriter<'txn> {
@@ -96,6 +187,8 @@ impl<'txn> ClassTagWriter<'txn> {
             txn,
             by_class: txn.open_table(ENTITIES_BY_CLASS_TABLE)?,
             by_entity: txn.open_table(CLASSES_BY_ENTITY_TABLE)?,
+            #[cfg(target_os = "linux")]
+            term_sources: GenerationTermSources::open(txn)?,
         })
     }
 
@@ -122,6 +215,10 @@ impl<'txn> ClassTagWriter<'txn> {
             .insert(&(ns, space, class_raw, entity_bytes), &())?;
         if fresh {
             crate::set_members::refile_class(self.txn, scope, entity, class, true)?;
+            #[cfg(target_os = "linux")]
+            if let Some(sources) = &mut self.term_sources {
+                sources.toggle_class((ns, space, entity_bytes, class_raw))?;
+            }
         }
         Ok(fresh)
     }
@@ -149,6 +246,10 @@ impl<'txn> ClassTagWriter<'txn> {
             .remove(&(ns, space, class_raw, entity_bytes))?;
         if present {
             crate::set_members::refile_class(self.txn, scope, entity, class, false)?;
+            #[cfg(target_os = "linux")]
+            if let Some(sources) = &mut self.term_sources {
+                sources.toggle_class((ns, space, entity_bytes, class_raw))?;
+            }
         }
         Ok(present)
     }

@@ -28,7 +28,9 @@
 //! the classes of the entities its live facts bind and the words of those
 //! facts' relations. A forgotten source has none.
 
-use brain_core::{EntityId, MemoryId, StatementId, StatementObject, SubjectRef};
+use brain_core::{
+    EntityId, MemoryId, PredicateId, Statement, StatementId, StatementObject, SubjectRef,
+};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{
@@ -36,19 +38,39 @@ use redb::{
 };
 
 use super::SpaceDerivationError;
-use crate::entity::ops::entity_identity_get;
-use crate::schema::predicate::{predicate_get, predicate_surface};
+use crate::schema::predicate::predicate_surface;
 use crate::space_settlement::{
     apply_transition, obligation_is_open, FailureCause, Obligation, OperationKey, OperationKind,
     ProgressChange, SettlementError, Stage, Transition, WriteKey,
 };
+use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::entity_class::{classes_of_entity, CLASSES_BY_ENTITY_TABLE};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-use crate::tables::memory::MEMORIES_TABLE;
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     statement_from_metadata, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
+};
+
+#[cfg(target_os = "linux")]
+use {
+    crate::{
+        tables::{
+            entity_class::GenerationTermSources,
+            lexical_postings::{
+                apply_generation_term_deltas, native_body_terms, GenerationTermDelta,
+                LexicalTermKey, TermDigest, LEXICAL_FORWARD_TABLE,
+            },
+            statement::{
+                statement_evidence_key, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+                STATEMENTS_BY_SUBJECT_TABLE,
+            },
+        },
+        LexicalAnalyzer,
+    },
+    std::collections::{BTreeMap, BTreeSet},
 };
 
 /// `(lsn, subject kind, subject id)`.
@@ -430,10 +452,16 @@ pub fn memory_evidenced_statements(
     scope: RowScope,
     memory: MemoryId,
 ) -> Result<Vec<StatementId>, SettlementError> {
-    let table = match txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+    evidenced_statements(txn, scope, memory)
+}
+
+fn evidenced_statements(
+    txn: &impl LexicalSnapshot,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<Vec<StatementId>, SettlementError> {
+    let Some(table) = txn.table(STATEMENTS_BY_EVIDENCE_TABLE)? else {
+        return Ok(Vec::new());
     };
     let key = |id| {
         (
@@ -511,11 +539,7 @@ pub fn source_derived_texts(
         Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    let Some(source) = source.filter(|row| {
-        row.memory_id_bytes == memory.to_be_bytes()
-            && scope.owns(row.namespace_id, row.space_id_bytes)
-            && row.is_active()
-    }) else {
+    let Some(source) = source.filter(|row| active_source(row, scope, memory)) else {
         return Ok(derived);
     };
     for question in
@@ -546,46 +570,337 @@ pub fn source_derived_texts(
         if !relations.contains(&statement.predicate) {
             relations.push(statement.predicate);
         }
-        let subject = match statement.subject {
-            SubjectRef::Entity(entity) => Some(entity),
-            SubjectRef::Memory(_) | SubjectRef::Pending(_) | SubjectRef::Literal(_) => None,
-        };
-        let object = match statement.object {
-            StatementObject::Entity(entity) => Some(entity),
-            _ => None,
-        };
-        for entity in subject.into_iter().chain(object) {
+        for entity in bound_entities(&statement) {
             if !bound.contains(&entity) {
                 bound.push(entity);
             }
         }
     }
-    let classes = match txn.open_table(CLASSES_BY_ENTITY_TABLE) {
-        Ok(table) => Some(table),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(error) => return Err(error.into()),
+    visit_class_texts(txn, scope, bound, |text| derived.push(text))?;
+    visit_relation_texts(txn, relations, |text| derived.push(text))?;
+    Ok(derived)
+}
+
+trait LexicalSnapshot: OpenStatementRows {
+    fn table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        definition: TableDefinition<'static, K, V>,
+    ) -> Result<Option<impl ReadableTable<K, V>>, redb::TableError>;
+
+    #[cfg(target_os = "linux")]
+    fn evidence_ids(
+        &self,
+        scope: RowScope,
+        evidence: &brain_core::EvidenceRef,
+    ) -> Result<Vec<MemoryId>, crate::statement::StatementOpError>;
+}
+
+impl LexicalSnapshot for ReadTransaction {
+    fn table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        definition: TableDefinition<'static, K, V>,
+    ) -> Result<Option<impl ReadableTable<K, V>>, redb::TableError> {
+        match self.open_table(definition) {
+            Ok(table) => Ok(Some(table)),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn evidence_ids(
+        &self,
+        scope: RowScope,
+        evidence: &brain_core::EvidenceRef,
+    ) -> Result<Vec<MemoryId>, crate::statement::StatementOpError> {
+        crate::statement::read_evidence_ids(self, scope, evidence)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LexicalSnapshot for WriteTransaction {
+    fn table<K: redb::Key + 'static, V: redb::Value + 'static>(
+        &self,
+        definition: TableDefinition<'static, K, V>,
+    ) -> Result<Option<impl ReadableTable<K, V>>, redb::TableError> {
+        self.open_table(definition).map(Some)
+    }
+
+    fn evidence_ids(
+        &self,
+        scope: RowScope,
+        evidence: &brain_core::EvidenceRef,
+    ) -> Result<Vec<MemoryId>, crate::statement::StatementOpError> {
+        crate::statement::read_evidence_ids_w(self, scope, evidence)
+    }
+}
+
+fn bound_entities(statement: &Statement) -> impl Iterator<Item = EntityId> {
+    let subject = match statement.subject {
+        SubjectRef::Entity(entity) => Some(entity),
+        _ => None,
     };
-    if let Some(classes) = &classes {
-        let types = txn.open_table(ENTITY_TYPES_TABLE)?;
-        for entity in bound {
-            let live = entity_identity_get(txn, entity)?
-                .is_some_and(|row| row.scope() == scope && !row.is_tombstoned());
-            if !live {
-                continue;
-            }
-            for class in classes_of_entity(classes, scope, entity, usize::MAX)? {
+    let object = match statement.object {
+        StatementObject::Entity(entity) => Some(entity),
+        _ => None,
+    };
+    subject
+        .into_iter()
+        .chain(object.filter(|entity| Some(*entity) != subject))
+}
+
+fn active_source(row: &MemoryMetadata, scope: RowScope, memory: MemoryId) -> bool {
+    memory.namespace() == scope.namespace()
+        && row.memory_id_bytes == memory.to_be_bytes()
+        && scope.owns(row.namespace_id, row.space_id_bytes)
+        && row.is_active()
+}
+
+fn visit_class_texts(
+    txn: &impl LexicalSnapshot,
+    scope: RowScope,
+    entities: impl IntoIterator<Item = EntityId>,
+    mut visit: impl FnMut(String),
+) -> Result<(), redb::StorageError> {
+    let Some(classes) = txn
+        .table(CLASSES_BY_ENTITY_TABLE)
+        .map_err(projection_storage)?
+    else {
+        return Ok(());
+    };
+    let Some(types) = txn.table(ENTITY_TYPES_TABLE).map_err(projection_storage)? else {
+        return Ok(());
+    };
+    let Some(identities) = txn.table(ENTITIES_TABLE).map_err(projection_storage)? else {
+        return Ok(());
+    };
+    for entity in entities {
+        let live = identities.get(entity.to_bytes())?.is_some_and(|entry| {
+            let row = entry.value();
+            row.scope() == scope && !row.is_tombstoned()
+        });
+        if live {
+            for class in classes_of_entity(&classes, scope, entity, usize::MAX)? {
                 if let Some(definition) = types.get(class.raw())? {
-                    derived.push(definition.value().name);
+                    visit(definition.value().name);
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn visit_relation_texts(
+    txn: &impl LexicalSnapshot,
+    relations: impl IntoIterator<Item = PredicateId>,
+    mut visit: impl FnMut(String),
+) -> Result<(), redb::StorageError> {
+    let Some(predicates) = txn.table(PREDICATES_TABLE).map_err(projection_storage)? else {
+        return Ok(());
+    };
     for predicate in relations {
-        if let Some(stored) = predicate_get(txn, predicate)? {
-            derived.push(predicate_surface(&stored.name).replace('_', " "));
+        if let Some(definition) = predicates.get(predicate.raw())? {
+            visit(predicate_surface(&definition.value().name).replace('_', " "));
         }
     }
-    Ok(derived)
+    Ok(())
+}
+
+fn projection_storage(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> redb::StorageError {
+    redb::StorageError::Io(std::io::Error::other(error))
+}
+
+#[cfg(target_os = "linux")]
+type FactTouches = BTreeMap<StatementId, BTreeSet<MemoryId>>;
+
+#[cfg(target_os = "linux")]
+type TermChanges = BTreeMap<(MemoryId, TermDigest), (Option<bool>, i64)>;
+
+#[cfg(target_os = "linux")]
+impl SourceDerivedTexts {
+    /// Stage native body and distinct live-fact memberships with the records.
+    pub fn stage_generation_term_advance(
+        before: &ReadTransaction,
+        after: &WriteTransaction,
+        scope: RowScope,
+        through: Lsn,
+        analyzer: &dyn LexicalAnalyzer,
+        key: &LexicalTermKey,
+        mut facts: FactTouches,
+    ) -> Result<(), redb::StorageError> {
+        let (memories, retags) = GenerationTermSources::pending(after)
+            .map_err(projection_storage)?
+            .in_scope(scope)?;
+        if !retags.is_empty() {
+            collect_retagged_facts(before, scope, &retags, &mut facts)?;
+            collect_retagged_facts(after, scope, &retags, &mut facts)?;
+        }
+
+        let mut changes = TermChanges::new();
+        if !memories.is_empty() {
+            let old_forward = match before.open_multimap_table(LEXICAL_FORWARD_TABLE) {
+                Ok(table) => Some(table),
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(error) => return Err(projection_storage(error)),
+            };
+            let new_forward = after
+                .open_multimap_table(LEXICAL_FORWARD_TABLE)
+                .map_err(projection_storage)?;
+            for memory in memories {
+                let old_terms = old_forward
+                    .as_ref()
+                    .map(|table| native_body_terms(table, memory))
+                    .transpose()
+                    .map_err(projection_storage)?
+                    .unwrap_or_default();
+                let new_terms =
+                    native_body_terms(&new_forward, memory).map_err(projection_storage)?;
+                for &term in old_terms.difference(&new_terms) {
+                    changes.entry((memory, term)).or_default().0 = Some(false);
+                }
+                for &term in new_terms.difference(&old_terms) {
+                    changes.entry((memory, term)).or_default().0 = Some(true);
+                }
+                for id in memory_evidenced_statements(before, scope, memory)
+                    .map_err(projection_storage)?
+                    .into_iter()
+                    .chain(evidenced_statements(after, scope, memory).map_err(projection_storage)?)
+                {
+                    facts.entry(id).or_default().insert(memory);
+                }
+            }
+        }
+
+        let projection = FactTermProjection {
+            scope,
+            analyzer,
+            key,
+        };
+        projection.collect(before, &facts, -1, &mut changes)?;
+        projection.collect(after, &facts, 1, &mut changes)?;
+        let deltas = changes
+            .into_iter()
+            .filter(|(_, (base, facts))| base.is_some() || *facts != 0)
+            .map(|(point, (base, facts))| (point, GenerationTermDelta::new(base, facts)))
+            .collect();
+        apply_generation_term_deltas(after, through, &deltas).map_err(projection_storage)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_retagged_facts(
+    txn: &impl LexicalSnapshot,
+    scope: RowScope,
+    entities: &BTreeSet<EntityId>,
+    touched: &mut FactTouches,
+) -> Result<(), redb::StorageError> {
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    if let Some(subjects) = txn
+        .table(STATEMENTS_BY_SUBJECT_TABLE)
+        .map_err(projection_storage)?
+    {
+        for entity in entities {
+            let prefix = entity.to_bytes();
+            for row in subjects.range(
+                (ns, space, prefix, u8::MIN, u32::MIN, u8::MIN, [0; 16])
+                    ..=(ns, space, prefix, u8::MAX, u32::MAX, u8::MAX, [u8::MAX; 16]),
+            )? {
+                touched
+                    .entry(StatementId::from_bytes(row?.1.value()))
+                    .or_default();
+            }
+        }
+    }
+    if let Some(objects) = txn
+        .table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)
+        .map_err(projection_storage)?
+    {
+        for entity in entities {
+            let prefix = entity.to_bytes();
+            for row in objects.range(
+                (ns, space, prefix, u32::MIN, u8::MIN, [0; 16])
+                    ..=(ns, space, prefix, u32::MAX, u8::MAX, [u8::MAX; 16]),
+            )? {
+                touched
+                    .entry(StatementId::from_bytes(row?.1.value()))
+                    .or_default();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct FactTermProjection<'a> {
+    scope: RowScope,
+    analyzer: &'a dyn LexicalAnalyzer,
+    key: &'a LexicalTermKey,
+}
+
+#[cfg(target_os = "linux")]
+impl FactTermProjection<'_> {
+    fn collect(
+        &self,
+        txn: &impl LexicalSnapshot,
+        touched: &FactTouches,
+        sign: i64,
+        changes: &mut TermChanges,
+    ) -> Result<(), redb::StorageError> {
+        if touched.is_empty() {
+            return Ok(());
+        }
+        let Some(evidence) = txn
+            .table(STATEMENTS_BY_EVIDENCE_TABLE)
+            .map_err(projection_storage)?
+        else {
+            return Ok(());
+        };
+        let Some(memories) = txn.table(MEMORIES_TABLE).map_err(projection_storage)? else {
+            return Ok(());
+        };
+        let rows = txn.open_statement_rows().map_err(projection_storage)?;
+        let mut analyzed = Vec::new();
+        for (id, evidence_touches) in touched {
+            let Some(row) = rows.get(id.to_bytes())?.map(|guard| guard.value()) else {
+                continue;
+            };
+            if row.scope() != self.scope || !row.contributes_to_memory_document() {
+                continue;
+            }
+            let Some(statement) = statement_from_metadata(&row) else {
+                continue;
+            };
+            let mut cited: BTreeSet<_> = txn
+                .evidence_ids(self.scope, &statement.evidence)
+                .map_err(projection_storage)?
+                .into_iter()
+                .collect();
+            cited.extend(evidence_touches);
+            analyzed.clear();
+            let mut analyze = |text: String| self.analyzer.terms(&text, &mut analyzed);
+            visit_class_texts(txn, self.scope, bound_entities(&statement), &mut analyze)?;
+            visit_relation_texts(txn, [statement.predicate], analyze)?;
+            let digests: BTreeSet<_> = analyzed.iter().map(|term| self.key.digest(term)).collect();
+            for memory in cited {
+                if evidence
+                    .get(statement_evidence_key(&row, memory.to_be_bytes()))?
+                    .is_none()
+                    || !memories
+                        .get(memory.to_be_bytes())?
+                        .is_some_and(|source| active_source(&source.value(), self.scope, memory))
+                {
+                    continue;
+                }
+                for &term in &digests {
+                    changes.entry((memory, term)).or_default().1 += sign;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

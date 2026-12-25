@@ -27,6 +27,22 @@ use crate::tables::{
 };
 use crate::HistoryRetention;
 
+#[cfg(target_os = "linux")]
+use {
+    crate::{
+        db::{MetadataDb, StoreRead},
+        space_derivation::SourceDerivedTexts,
+        tables::{
+            entity_class::GenerationTermSources,
+            entity_mention::SubjectDataKeys,
+            lexical_postings::{ensure_lexical_key, generation_term_frontier, LexicalTermKey},
+        },
+        LexicalAnalyzer,
+    },
+    brain_storage::wal::Lsn,
+    std::collections::BTreeMap,
+};
+
 /// The row images for a single statement write, in transaction write order.
 pub struct StatementChange {
     before: Option<StatementMetadata>,
@@ -129,6 +145,57 @@ struct StatementTouches {
     touched: RefCell<BTreeSet<StatementId>>,
 }
 
+#[cfg(target_os = "linux")]
+struct GenerationTermAdvance {
+    before: StoreRead,
+    scope: RowScope,
+    through: Lsn,
+    analyzer: Arc<dyn LexicalAnalyzer>,
+    key: LexicalTermKey,
+    facts: RefCell<BTreeMap<StatementId, BTreeSet<MemoryId>>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("generation term advancement requires a generation records store")]
+struct GenerationTermStoreRequired;
+
+#[cfg(target_os = "linux")]
+impl MetadataDb {
+    /// Begin a records write that advances generation terms through the final
+    /// inclusive WAL LSN. Enroll before editing records and pass the matching
+    /// analyzer and generation custody used to file native body postings.
+    /// Each commit must include the complete ordered advance from the frontier.
+    /// Enrollment starts on an empty corpus or a corpus counted through that frontier.
+    pub fn statement_write_txn_with_generation_terms(
+        &self,
+        scope: RowScope,
+        through: Lsn,
+        analyzer: Arc<dyn LexicalAnalyzer>,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<StatementWriteTransaction, StorageError> {
+        let mut write = self.statement_write_txn().map_err(storage_error)?;
+        write
+            .count_identity(scope)?
+            .ok_or_else(|| storage_error(GenerationTermStoreRequired))?;
+        let before = self.read_txn().map_err(storage_error)?;
+        if through > generation_term_frontier(&before).map_err(storage_error)? {
+            let key = ensure_lexical_key(&write, Some(keys), scope.namespace_id, scope.space())
+                .map_err(storage_error)?;
+            drop(GenerationTermSources::pending(&write).map_err(storage_error)?);
+            write.generation_terms = Some(Box::new(GenerationTermAdvance {
+                before,
+                scope,
+                through,
+                analyzer,
+                key,
+                facts: RefCell::default(),
+            }));
+        }
+        Ok(write)
+    }
+}
+
 pub struct StatementWriteTransaction {
     txn: WriteTransaction,
     commit_mode: CommitMode,
@@ -137,6 +204,8 @@ pub struct StatementWriteTransaction {
     resident: RefCell<Option<ResidentStatementChanges>>,
     failed: Cell<bool>,
     changed_statements: Option<StatementTouches>,
+    #[cfg(target_os = "linux")]
+    generation_terms: Option<Box<GenerationTermAdvance>>,
 }
 
 impl StatementWriteTransaction {
@@ -166,6 +235,8 @@ impl StatementWriteTransaction {
             resident: RefCell::new(None),
             failed: Cell::new(false),
             changed_statements: None,
+            #[cfg(target_os = "linux")]
+            generation_terms: None,
         })
     }
 
@@ -185,6 +256,16 @@ impl StatementWriteTransaction {
                 .touched
                 .borrow_mut()
                 .insert(StatementId::from_bytes(row.statement_id_bytes));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(advance) = &self.generation_terms {
+            if row.scope() == advance.scope {
+                advance
+                    .facts
+                    .borrow_mut()
+                    .entry(row.statement_id())
+                    .or_default();
+            }
         }
     }
 
@@ -209,6 +290,19 @@ impl StatementWriteTransaction {
     ) -> Result<(), CommitError> {
         if self.failed.get() {
             return Err(CommitError::TransactionPoisoned);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(advance) = self.generation_terms {
+            SourceDerivedTexts::stage_generation_term_advance(
+                &advance.before,
+                &self.txn,
+                advance.scope,
+                advance.through,
+                advance.analyzer.as_ref(),
+                &advance.key,
+                advance.facts.into_inner(),
+            )?;
+            GenerationTermSources::finish(&self.txn).map_err(storage_error)?;
         }
         commit(&self.commit_mode, self.txn)?;
         if let Some(changes) = self.changed_statements {
@@ -265,6 +359,17 @@ impl StatementWriteTransaction {
                 index.remove(key)?;
             }
             self.record_statement_change(row);
+            #[cfg(target_os = "linux")]
+            if let Some(advance) = &self.generation_terms {
+                if row.scope() == advance.scope {
+                    advance
+                        .facts
+                        .borrow_mut()
+                        .entry(row.statement_id())
+                        .or_default()
+                        .insert(MemoryId::from_be_bytes(memory));
+                }
+            }
             Ok(())
         })();
         result.inspect_err(|_| self.failed.set(true))

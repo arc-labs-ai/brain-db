@@ -84,6 +84,8 @@ use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 #[cfg(target_os = "linux")]
 use crate::statement::evidence::SourceEvidence;
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
+#[cfg(target_os = "linux")]
+use crate::tables::entity_class::GenerationTermSources;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId};
 use crate::tables::fingerprint::{
     dedup_mac, ensure_dedup_mac, fingerprint_key, DedupMac, FingerprintEntry, FINGERPRINTS_TABLE,
@@ -3080,6 +3082,10 @@ impl MetadataDb {
         )?;
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
+        #[cfg(target_os = "linux")]
+        if matches!(target, EncodeTarget::Published(..)) {
+            GenerationTermSources::touch_memory(wtxn, scope, memory_id).map_err(transient)?;
+        }
         if let (Some(lexical), Some(text)) = (target.lexical(), text) {
             lexical_postings::remove_memory(wtxn, memory_id).map_err(lexical_replay_error)?;
             lexical
@@ -3594,6 +3600,11 @@ impl MetadataDb {
                 change.apply(wtxn)?;
             }
 
+            #[cfg(target_os = "linux")]
+            if prior == SpaceMemoryState::Active {
+                GenerationTermSources::touch_memory(wtxn, forget_scope(p), p.memory_id)
+                    .map_err(transient)?;
+            }
             match (p.mode, prior) {
                 (ForgetMode::Hard, _) => {
                     lexical_postings::remove_memory(wtxn, p.memory_id)
@@ -3852,6 +3863,9 @@ impl MetadataDb {
 
             if let Some(c) = coords {
                 if restored {
+                    #[cfg(target_os = "linux")]
+                    GenerationTermSources::touch_memory(wtxn, restore_scope(p), p.memory_id)
+                        .map_err(transient)?;
                     lexical_postings::restore_memory(wtxn, p.memory_id, c.encoded_at_lsn)
                         .map_err(lexical_replay_error)?;
                 }
@@ -4017,6 +4031,8 @@ fn apply_replacement(
     if let Some(change) = FingerprintChange::forget(&predecessor) {
         change.apply(wtxn)?;
     }
+    #[cfg(target_os = "linux")]
+    GenerationTermSources::touch_memory(wtxn, scope, id).map_err(transient)?;
     crate::tables::lexical_postings::remove_memory(wtxn, id)
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     Ok(())
@@ -4504,6 +4520,8 @@ mod tests {
             MemoryId::pack(NAMESPACE.raw(), slot, 1)
         }
 
+        #[cfg(not(miri))]
+        mod generation_term_tests;
         mod reclaim_member_namespace_tests;
 
         fn reclaim_group(
