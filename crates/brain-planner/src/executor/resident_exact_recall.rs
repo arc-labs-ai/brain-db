@@ -69,9 +69,7 @@ use crate::recall_limits::{
     TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::cell::read_scoped_cell;
-#[cfg(test)]
-use crate::resolution::CellClaim;
-use crate::resolution::{CellReading, DeclaredCell};
+use crate::resolution::{CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::filters::read_source_context;
 use crate::retrieval::fusion::{
     fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
@@ -1388,8 +1386,6 @@ impl StatementTracePairs {
             .collect()
     }
 }
-
-/// `(namespace, space, memory, statement)` evidence index key.
 
 /// Reads hits' weights inside one recall snapshot, each table opened once.
 struct RecallWeigher<'a> {
