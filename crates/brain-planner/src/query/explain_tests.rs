@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::super::{
     AdmittedRows, AnnRefusal, AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse,
     GraphExpand, Hydrate, IvfAccess, IvfCosts, IvfReady, LexicalTopK, Limit, OperatorBudget,
-    PredicateMatches, TxnOverlay, VectorAccessStats, VectorCosts,
+    PredicateMatches, RecallTarget, TxnOverlay, VectorAccessStats, VectorCosts,
 };
 use super::*;
 
@@ -103,7 +103,8 @@ fn explain_prints_the_vector_regime_and_its_parameters() {
         Some(0),
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_target(RecallTarget::new(0.95).unwrap());
     let exact = stats.with_admitted(AdmittedRows::Filtered {
         matches: PredicateMatches::exactly(matches),
         tombstones: false,
@@ -113,21 +114,24 @@ fn explain_prints_the_vector_regime_and_its_parameters() {
         tombstones: false,
     });
     let bound = bound("cue", &[1.0]);
-    for (stats, expected) in [
-        (exact, format!("regime=over-matches matches={matches}")),
+    for (stats, expected, parameters) in [
+        (exact, "regime=over-matches", format!(" matches={matches}")),
         (
             exact.with_ivf(IvfAccess::Ready(ready.with_current_list_map())),
-            format!("regime=match-aware matches={matches}"),
+            "path=ivf regime=match-aware lists=2/4 target_r10=0.95 rerank_est=0 io_rounds=2 estimate_us=1 share_us=",
+            format!(" matches={matches}"),
         ),
         (
             upper_bound.with_ivf(IvfAccess::Ready(ready)),
-            "regime=deepened extra_round=true".into(),
+            "path=ivf regime=deepened lists=2/4 target_r10=0.95 rerank_est=0 io_rounds=2 estimate_us=2 share_us=",
+            " extra_round=true".into(),
         ),
         (
             exact.with_ivf(IvfAccess::Ready(ready)),
-            "regime=deepened".into(),
+            "path=ivf regime=deepened lists=2/4 target_r10=0.95 rerank_est=0 io_rounds=2 estimate_us=2 share_us=",
+            String::new(),
         ),
-        (stats.for_filtered_read(), "regime=scan-filtered".into()),
+        (stats.for_filtered_read(), "regime=scan-filtered", String::new()),
     ] {
         let access = VectorAccess::plan(lists.get(), &stats, bound.limit());
         let leaf = PhysicalPlan::leaf(
@@ -141,7 +145,7 @@ fn explain_prints_the_vector_regime_and_its_parameters() {
         let rendered =
             ExactRecallPlan::Pipeline(leaf).explain(bound.limit(), None, &SpaceStats::unknown());
         assert!(
-            rendered.contains(&format!(" {expected} budget(")),
+            rendered.contains(expected) && rendered.contains(&format!("{parameters} budget(")),
             "{rendered}"
         );
     }

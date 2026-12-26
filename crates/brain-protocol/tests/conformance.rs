@@ -3171,6 +3171,7 @@ define predicate calibrated {
                     share_micros: Some(2_000),
                     index_wanted: false,
                 }),
+                disk_ivf: None,
             },
             RecallTraceSpaceRead {
                 space: FP,
@@ -3195,6 +3196,7 @@ define predicate calibrated {
                     share_micros: Some(2_000),
                     index_wanted: true,
                 }),
+                disk_ivf: None,
             },
         ];
         frame

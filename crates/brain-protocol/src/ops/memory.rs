@@ -3079,6 +3079,49 @@ pub struct RecallTraceSpaceRead {
     /// `strategy`, `coverage` and the counters report it carried out. Absent
     /// when the read was not planned from the space's statistics.
     pub planned: Option<RecallTraceVectorPlan>,
+    /// Measured probe work, present for a disk IVF read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_ivf: Option<RecallTraceDiskIvf>,
+}
+
+/// Work performed by the disk IVF probe before returning its candidates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceDiskIvf {
+    pub planned_lists: u64,
+    /// Lists processed by the probe, including lists served from the cache.
+    pub lists_read: u64,
+    /// Sealed chunks opened successfully during this probe.
+    pub chunks_opened: u64,
+    /// Chunks skipped because their key domain was erased, including cached chunks.
+    pub chunks_erased: u64,
+    /// Codes scored from the published chunks and resident tails.
+    pub codes_scored: u64,
+    /// Full vector rows opened and scored exactly by the probe.
+    pub rows_opened: u64,
+    /// Full vector rows read for reranking, before admission and pruning.
+    pub rows_reranked: u64,
+    /// Requested chunk and vector extents returned by the two I/O rounds.
+    pub bytes_read: u64,
+    /// Decoded chunk cache hits at probe preparation.
+    pub cache_hits: u64,
+    pub cache_temperature: RecallTraceIvfCacheTemperature,
+    pub io_wait_us: u64,
+    /// Worker handoff and wake time for the probe's list and rerank steps.
+    pub hop_us: u64,
+    /// The probe finished its planned rounds and covered the pending backlog.
+    pub complete: bool,
+}
+
+/// The mix of decoded chunk cache lookups for one IVF probe.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallTraceIvfCacheTemperature {
+    Unobserved = 0,
+    Cold = 1,
+    Mixed = 2,
+    Warm = 3,
 }
 
 /// The memory-vector access path a recall planned for one space.
@@ -3177,6 +3220,7 @@ pub enum RecallTraceReadStrategy {
     SharedHnsw = 3,
     /// Repeated reads of this space used different strategies.
     Mixed = 4,
+    DiskIvf = 5,
 }
 
 /// The cue's embed stage in a traced RECALL.
@@ -4605,6 +4649,7 @@ mod serde_smoke {
                 share_micros: Some(4_000),
                 index_wanted: true,
             }),
+            disk_ivf: None,
         };
         assert_eq!(
             from_cbor_bytes::<RecallTraceSpaceRead>(&to_cbor_bytes(&read)).unwrap(),
@@ -4613,7 +4658,8 @@ mod serde_smoke {
         assert_eq!(to_cbor_bytes(&RecallTraceCoverage::Behind), vec![2]);
         assert_eq!(to_cbor_bytes(&RecallTraceReadStrategy::Rescore), vec![0]);
         assert_eq!(to_cbor_bytes(&RecallTraceVectorPath::ExactBounded), vec![2]);
-        assert!(from_cbor_bytes::<RecallTraceVectorPath>(&[3]).is_err());
+        assert_eq!(to_cbor_bytes(&RecallTraceVectorPath::Ivf), vec![3]);
+        assert!(from_cbor_bytes::<RecallTraceVectorPath>(&[4]).is_err());
         for (regime, code) in [
             (RecallTraceVectorRegime::Unfiltered, 0),
             (RecallTraceVectorRegime::ScanFiltered, 1),
@@ -4630,6 +4676,77 @@ mod serde_smoke {
         assert!(from_cbor_bytes::<RecallTraceVectorRegime>(&[5]).is_err());
         assert!(from_cbor_bytes::<RecallTraceCoverage>(&[24, 42]).is_err());
         assert!(from_cbor_bytes::<RecallTraceReadStrategy>(&[24, 42]).is_err());
+    }
+
+    #[test]
+    fn recall_disk_ivf_work_round_trips_with_integer_wire_values() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let read = RecallTraceSpaceRead {
+            space: [7; 16],
+            tip: None,
+            coverage: RecallTraceCoverage::Behind,
+            strategy: RecallTraceReadStrategy::DiskIvf,
+            frames_opened: None,
+            rows_visited: Some(7),
+            rows_scored: Some(5),
+            rows_dropped_dead: Some(2),
+            hits: 4,
+            latency_micros: 81,
+            planned: Some(RecallTraceVectorPlan {
+                path: RecallTraceVectorPath::Ivf,
+                regime: RecallTraceVectorRegime::MatchAware,
+                ef: None,
+                rows: Some(57),
+                estimate_micros: Some(75),
+                share_micros: Some(80),
+                index_wanted: false,
+            }),
+            disk_ivf: Some(RecallTraceDiskIvf {
+                planned_lists: 9,
+                lists_read: 8,
+                chunks_opened: 6,
+                chunks_erased: 1,
+                codes_scored: 57,
+                rows_opened: 5,
+                rows_reranked: 7,
+                bytes_read: u64::MAX,
+                cache_hits: 2,
+                cache_temperature: RecallTraceIvfCacheTemperature::Mixed,
+                io_wait_us: 31,
+                hop_us: 3,
+                complete: false,
+            }),
+        };
+        assert_eq!(
+            from_cbor_bytes::<RecallTraceSpaceRead>(&to_cbor_bytes(&read)).unwrap(),
+            read
+        );
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["strategy"], 5);
+        assert_eq!(json["planned"]["path"], 3);
+        assert_eq!(
+            json["disk_ivf"],
+            serde_json::json!({
+                "planned_lists": 9, "lists_read": 8, "chunks_opened": 6, "chunks_erased": 1,
+                "codes_scored": 57, "rows_opened": 5, "rows_reranked": 7, "bytes_read": u64::MAX,
+                "cache_hits": 2, "cache_temperature": 2, "io_wait_us": 31, "hop_us": 3,
+                "complete": false,
+            })
+        );
+        assert!(from_cbor_bytes::<RecallTraceReadStrategy>(&[6]).is_err());
+        for (temperature, code) in [
+            (RecallTraceIvfCacheTemperature::Unobserved, 0),
+            (RecallTraceIvfCacheTemperature::Cold, 1),
+            (RecallTraceIvfCacheTemperature::Mixed, 2),
+            (RecallTraceIvfCacheTemperature::Warm, 3),
+        ] {
+            assert_eq!(to_cbor_bytes(&temperature), vec![code]);
+            assert_eq!(
+                from_cbor_bytes::<RecallTraceIvfCacheTemperature>(&[code]).unwrap(),
+                temperature
+            );
+        }
+        assert!(from_cbor_bytes::<RecallTraceIvfCacheTemperature>(&[4]).is_err());
     }
 
     #[test]

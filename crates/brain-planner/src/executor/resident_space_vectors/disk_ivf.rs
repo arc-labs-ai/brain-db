@@ -244,7 +244,9 @@ impl DiskIvfView {
             None,
             None,
         )
-        .map_or(IvfAccess::Unavailable, IvfAccess::Ready)
+        .map_or(IvfAccess::Unavailable, |ready| {
+            IvfAccess::Ready(ready.with_target(target))
+        })
     }
 }
 
@@ -1614,6 +1616,7 @@ mod tests {
         let budget = FixedBudget::new(view.resident_bytes());
         disk.published(view.sequence());
         load(&disk, view, &budget);
+        let target = RecallTarget::new(1.0).unwrap();
         let ready = IvfReady::new(
             NonZeroU64::MIN,
             5,
@@ -1627,11 +1630,9 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
-        assert_eq!(
-            disk.plan_access(RecallTarget::new(1.0).unwrap(), 0),
-            IvfAccess::Ready(ready)
-        );
+        .unwrap()
+        .with_target(target);
+        assert_eq!(disk.plan_access(target, 0), IvfAccess::Ready(ready));
     }
 
     proptest! {

@@ -264,6 +264,11 @@ impl Done {
     pub fn outcome(&self) -> &ProbeOutcome {
         &self.outcome
     }
+
+    /// Record a worker handoff measured after the probe step returns.
+    pub fn record_worker_hop(&mut self, elapsed: Duration) {
+        self.outcome.hop = self.outcome.hop.saturating_add(elapsed);
+    }
 }
 
 /// Work performed by the lane, including reads returned before share expiry.
@@ -273,6 +278,8 @@ pub struct ProbeOutcome {
     lists_probed: usize,
     chunks_read: usize,
     chunks_from_cache: usize,
+    chunk_cache_misses: usize,
+    chunks_opened: usize,
     chunks_erased: usize,
     codes_scored: usize,
     tail_codes_scored: usize,
@@ -365,6 +372,7 @@ impl Planned {
         let outcome = ProbeOutcome {
             planned_lists: lists.get(),
             chunks_from_cache: cached.len(),
+            chunk_cache_misses: reads.len(),
             samples: ProbeSamples {
                 chunk_byte_cached: picoseconds_per_byte(cached_time, cached_bytes),
                 ..ProbeSamples::default()
@@ -452,7 +460,6 @@ impl Planned {
             .collect();
         let mut scorer = ChunkScorer::new(k, list_queries, &backlog_keys);
         let mut open_time = Duration::ZERO;
-        let mut opened = 0;
         for (read, page) in reads.into_iter().zip(pages) {
             let pointer = read.pointer;
             let entry = entry(&view, pointer);
@@ -463,7 +470,7 @@ impl Planned {
                 ChunkOpen::Codes(chunk) => {
                     let elapsed = started.elapsed();
                     open_time += elapsed;
-                    opened += 1;
+                    outcome.chunks_opened += 1;
                     check_chunk_rows(pointer, entry, &chunk)?;
                     let chunk = load.admit(
                         ChunkKey::new(view.identity(), pointer, entry.domain()),
@@ -495,7 +502,7 @@ impl Planned {
         }
 
         outcome.codes_scored = scorer.codes;
-        outcome.samples.seal_open = time_per_unit(open_time, opened);
+        outcome.samples.seal_open = time_per_unit(open_time, outcome.chunks_opened);
         outcome.samples.code_score = time_per_unit(scorer.elapsed, scorer.codes);
         outcome.tail_codes_scored = tails.score(
             &view,
@@ -953,6 +960,14 @@ impl ProbeOutcome {
 
     pub const fn chunks_from_cache(&self) -> usize {
         self.chunks_from_cache
+    }
+
+    pub const fn chunk_cache_misses(&self) -> usize {
+        self.chunk_cache_misses
+    }
+
+    pub const fn chunks_opened(&self) -> usize {
+        self.chunks_opened
     }
 
     pub const fn chunks_erased(&self) -> usize {

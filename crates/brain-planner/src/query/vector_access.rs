@@ -197,6 +197,9 @@ impl VectorTier {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecallTarget(f32);
 
+// The constructor admits only finite, positive fractions.
+impl Eq for RecallTarget {}
+
 impl RecallTarget {
     #[must_use]
     pub fn new(fraction: f32) -> Option<Self> {
@@ -273,6 +276,7 @@ pub struct IvfReady {
     l0_seals: u64,
     l0_codes: u64,
     depth: NonZeroU64,
+    target: Option<RecallTarget>,
     backlog_rows: u64,
     rerank_expected: Option<u64>,
     cache: Option<CacheTemperature>,
@@ -305,11 +309,21 @@ impl IvfReady {
             l0_seals,
             l0_codes,
             depth,
+            target: None,
             backlog_rows,
             rerank_expected,
             cache,
             list_map_current: false,
         })
+    }
+
+    /// The recall target that selected the calibrated depth.
+    #[must_use]
+    pub const fn with_target(self, target: RecallTarget) -> Self {
+        Self {
+            target: Some(target),
+            ..self
+        }
     }
 
     /// The memory-to-list map has applied through this view's sequence.
@@ -774,12 +788,43 @@ pub struct VectorAccess {
     path: VectorPath,
     regime: VectorRegime,
     rows: Option<u64>,
-    /// The rows an index probe is expected to re-score exactly; `None` off the ANN path.
-    rescore_rows: Option<u64>,
+    probe: PlannedProbe,
     estimate: Option<Duration>,
     share: Option<Duration>,
     index: IndexRequest,
     capped_by_share: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlannedProbe {
+    None,
+    Ann { rescore_rows: u64 },
+    Ivf(IvfProbePlan),
+}
+
+/// The IVF work priced by the plan, before the probe sees any chunk or row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvfProbePlan {
+    total_lists: NonZeroU64,
+    target: Option<RecallTarget>,
+    rerank_rows: u64,
+}
+
+impl IvfProbePlan {
+    // The plan prices a chunk batch and a row batch. A batch can have no extents at runtime.
+    pub const IO_ROUNDS: u64 = 2;
+
+    pub const fn total_lists(self) -> u64 {
+        self.total_lists.get()
+    }
+
+    pub const fn target(self) -> Option<RecallTarget> {
+        self.target
+    }
+
+    pub const fn rerank_rows(self) -> u64 {
+        self.rerank_rows
+    }
 }
 
 impl VectorAccess {
@@ -790,7 +835,7 @@ impl VectorAccess {
             path: VectorPath::Exact,
             regime: VectorRegime::Unfiltered,
             rows: None,
-            rescore_rows: None,
+            probe: PlannedProbe::None,
             estimate: None,
             share: None,
             index: IndexRequest::Unneeded,
@@ -864,7 +909,7 @@ impl VectorAccess {
             },
             regime,
             rows: Some(rows),
-            rescore_rows: None,
+            probe: PlannedProbe::None,
             estimate,
             share: Some(share),
             index: IndexRequest::Unneeded,
@@ -1034,7 +1079,9 @@ impl VectorAccess {
             path: VectorPath::Ann { ef },
             regime,
             rows: Some(rows),
-            rescore_rows: Some(stats.rescore.expected_rows(ef)),
+            probe: PlannedProbe::Ann {
+                rescore_rows: stats.rescore.expected_rows(ef),
+            },
             estimate: Some(estimate),
             share: Some(share_of(Some(estimate), stats.costs.rest, stats.time_left)),
             index: IndexRequest::Unneeded,
@@ -1066,7 +1113,18 @@ impl VectorAccess {
     /// path.
     #[must_use]
     pub const fn rescore_rows(&self) -> Option<u64> {
-        self.rescore_rows
+        match self.probe {
+            PlannedProbe::Ann { rescore_rows } => Some(rescore_rows),
+            PlannedProbe::None | PlannedProbe::Ivf(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn ivf_probe(&self) -> Option<IvfProbePlan> {
+        match self.probe {
+            PlannedProbe::Ivf(plan) => Some(plan),
+            PlannedProbe::None | PlannedProbe::Ann { .. } => None,
+        }
     }
 
     /// The time the lane may spend; `None` runs to the request deadline.
@@ -1147,7 +1205,7 @@ impl IvfProbe {
             path: VectorPath::Ivf { lists },
             regime: self.regime,
             rows: Some(rows),
-            rescore_rows: None,
+            probe: PlannedProbe::Ivf(self.estimate.probe),
             estimate: Some(if capped_by_share {
                 self.estimate.duration_at(depth)
             } else {
@@ -1222,7 +1280,7 @@ fn add_residues(left: u128, right: u128, denominator: u128) -> (u128, bool) {
 struct IvfEstimate {
     fixed: PicoCost,
     all_lists: PicoCost,
-    lists: u64,
+    probe: IvfProbePlan,
     weight: u128,
 }
 
@@ -1259,13 +1317,20 @@ impl IvfEstimate {
         let mut fixed = chunks(ready.l0_bytes, ready.l0_seals, ready.l0_codes);
         fixed.whole = fixed
             .whole
-            .saturating_add(time_picos(costs.io_round.unwrap_or_default(), 2))
+            .saturating_add(time_picos(
+                costs.io_round.unwrap_or_default(),
+                IvfProbePlan::IO_ROUNDS,
+            ))
             .saturating_add(time_picos(exact_row, ready.backlog_rows))
             .saturating_add(time_picos(row_round, rerank));
         Self {
             fixed,
             all_lists: chunks(ready.l1_bytes, ready.l1_seals, ready.codes),
-            lists: ready.lists.get(),
+            probe: IvfProbePlan {
+                total_lists: ready.lists,
+                target: ready.target,
+                rerank_rows: rerank,
+            },
             weight,
         }
     }
@@ -1280,7 +1345,7 @@ impl IvfEstimate {
     }
 
     fn at(&self, depth: u64) -> PicoCost {
-        let lists = u128::from(self.lists);
+        let lists = u128::from(self.probe.total_lists());
         let depth = u128::from(depth);
         // Apply the depth fraction to the total; the remainder product fits two list counts.
         let remainder = (self.all_lists.whole % lists) * depth;
@@ -1322,10 +1387,10 @@ impl IvfEstimate {
         }
         let room = budget.subtract(self.fixed, self.weight);
         if room >= self.all_lists {
-            return self.lists;
+            return self.probe.total_lists();
         }
         // p × all_lists / lists <= share − fixed.
-        fraction_of_list_count(room, self.all_lists, self.weight, self.lists)
+        fraction_of_list_count(room, self.all_lists, self.weight, self.probe.total_lists())
     }
 }
 

@@ -4,10 +4,13 @@
 //! filters and forgotten rows are honoured; a share that ends between the
 //! probe's rounds answers partially; and the budget alone picks the tier.
 
-use brain_planner::executor::{ann_bytes_per_node, DiskIvfState, ResidentSpaceVectors};
+use brain_planner::executor::{
+    ann_bytes_per_node, ChunkKey, DiskIvfState, ResidentSpaceVectors, ROW_READ_BYTES,
+};
 use brain_planner::query::AnnState;
 use brain_protocol::ops::memory::{
-    RecallDegradedWire, RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime,
+    RecallDegradedWire, RecallTraceDiskIvf, RecallTraceIvfCacheTemperature,
+    RecallTraceReadStrategy, RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime,
 };
 use brain_protocol::{
     ForgetMode, ForgetRequest, RecallRequest, RecallResponseFrame, RequestBody, ResponseBody,
@@ -142,6 +145,13 @@ fn planned(frame: &RecallResponseFrame) -> RecallTraceVectorPlan {
         .expect("the space read reports its vector plan")
 }
 
+fn disk_probe(frame: &RecallResponseFrame) -> RecallTraceDiskIvf {
+    let read = &frame.trace.as_ref().unwrap().space_reads[0];
+    assert_eq!(read.strategy, RecallTraceReadStrategy::DiskIvf);
+    read.disk_ivf
+        .expect("the disk read carries probe measurements")
+}
+
 /// The answer's memories with their similarity scores, in rank order.
 fn ranked(frame: &RecallResponseFrame) -> Vec<(u128, f32)> {
     frame
@@ -236,6 +246,9 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
         let vectors = encode_space(&fixture, &owner, &drain).await;
         let ctx = recall_context(&fixture);
         let exact = recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        assert!(exact.trace.as_ref().unwrap().space_reads[0]
+            .disk_ivf
+            .is_none());
         let expected: Vec<u128> = (1..=PAGE).map(|slot| fixture.memory(slot).raw()).collect();
         assert_eq!(
             ranked(&exact).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -254,6 +267,41 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
             probed.degraded,
             Some(RecallDegradedWire::SemanticApproximate)
         );
+        let cold = disk_probe(&probed);
+        assert!(cold.complete);
+        assert!((1..=cold.planned_lists).contains(&cold.lists_read));
+        let base = vectors.disk_ivf().pin().unwrap();
+        assert!(cold.planned_lists <= base.lists());
+        assert!((1..=MEMORIES).contains(&cold.codes_scored));
+        assert!((PAGE..=cold.rows_reranked).contains(&cold.rows_opened));
+        assert!(cold.rows_reranked <= cold.codes_scored);
+        assert_eq!(cold.chunks_erased, 0);
+        assert_eq!(cold.cache_hits, 0);
+        assert_eq!(cold.cache_temperature, RecallTraceIvfCacheTemperature::Cold);
+        let warm = disk_probe(&recall(&owner, &fixture, &ctx, traced_request()).await);
+        assert_eq!(warm.planned_lists, cold.planned_lists);
+        assert_eq!(warm.lists_read, cold.lists_read);
+        assert_eq!(warm.codes_scored, cold.codes_scored);
+        assert_eq!(warm.rows_reranked, cold.rows_reranked);
+        assert_eq!(warm.rows_opened, cold.rows_opened);
+        assert_eq!(warm.bytes_read, warm.rows_reranked * ROW_READ_BYTES as u64);
+        assert_eq!(warm.cache_hits, cold.chunks_opened);
+        assert!(warm.cache_hits > 0);
+        assert_eq!(warm.chunks_opened, 0);
+        assert_eq!(warm.cache_temperature, RecallTraceIvfCacheTemperature::Warm);
+        let chunk_bytes: u64 = base
+            .directory()
+            .iter()
+            .filter_map(|(pointer, entry)| {
+                let key = ChunkKey::new(base.identity(), *pointer, entry.domain());
+                owner
+                    .vector_budget
+                    .chunk(&key)
+                    .map(|_| pointer.framed_len())
+            })
+            .sum();
+        assert_eq!(cold.bytes_read, warm.bytes_read + chunk_bytes);
+        drop(base);
         // The calibration's target admits ⌊(1 − 0.95) × 10⌋ = 0 misses in a page of ten.
         let exact_scores: std::collections::HashMap<u128, f32> =
             ranked(&exact).into_iter().collect();
@@ -276,7 +324,7 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
 
 #[test]
 fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
-    use brain_planner::executor::{ChunkKey, KeyDomain};
+    use brain_planner::executor::KeyDomain;
 
     use super::super::ivf_files::probe_fixture;
 
@@ -345,8 +393,13 @@ fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
 
         probe.resume.send(()).unwrap();
 
+        let in_flight = in_flight.await;
+        assert_eq!(
+            disk_probe(&in_flight).chunks_erased,
+            subject_chunks.len() as u64
+        );
         for after in [
-            in_flight.await,
+            in_flight,
             recall(&owner, &fixture, &ctx, traced_request()).await,
         ] {
             assert_eq!(planned(&after).path, RecallTraceVectorPath::Ivf);
@@ -433,6 +486,12 @@ fn a_probe_whose_share_ends_after_its_list_read_answers_partially() {
 
         let frame = recall(&owner, &fixture, &ctx, traced_request()).await;
         assert!(matches!(planned(&frame).path, RecallTraceVectorPath::Ivf));
+        let probe = disk_probe(&frame);
+        assert!(!probe.complete);
+        assert!((1..=probe.planned_lists).contains(&probe.lists_read));
+        assert!(probe.chunks_opened > 0 && probe.bytes_read > 0);
+        assert_eq!(probe.rows_opened, 0);
+        assert_eq!(probe.rows_reranked, 0);
         assert_eq!(
             frame.degraded,
             Some(RecallDegradedWire::SemanticPartial),

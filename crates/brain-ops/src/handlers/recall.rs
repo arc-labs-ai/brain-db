@@ -48,12 +48,12 @@ use brain_protocol::envelope::request::{RecallRequest, RecallScopeWire};
 use brain_protocol::envelope::response::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
     RecallResponseFrame, RecallTrace, RecallTraceAssembly, RecallTraceCandidate,
-    RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDropReason, RecallTraceDroppedId,
-    RecallTraceEmbed, RecallTraceFilterChain, RecallTraceFusion, RecallTraceFusionItem,
-    RecallTraceGap, RecallTraceReadStrategy, RecallTraceRerank, RecallTraceResolution,
-    RecallTraceResolutionOutcome, RecallTraceRetriever, RecallTraceRetrieverStatus,
-    RecallTraceSpaceRead, RecallTraceStatementSource, RecallTraceVectorPath, RecallTraceVectorPlan,
-    RecallTraceVectorRegime,
+    RecallTraceCoverage, RecallTraceDiagnostics, RecallTraceDiskIvf, RecallTraceDropReason,
+    RecallTraceDroppedId, RecallTraceEmbed, RecallTraceFilterChain, RecallTraceFusion,
+    RecallTraceFusionItem, RecallTraceGap, RecallTraceIvfCacheTemperature, RecallTraceReadStrategy,
+    RecallTraceRerank, RecallTraceResolution, RecallTraceResolutionOutcome, RecallTraceRetriever,
+    RecallTraceRetrieverStatus, RecallTraceSpaceRead, RecallTraceStatementSource,
+    RecallTraceVectorPath, RecallTraceVectorPlan, RecallTraceVectorRegime,
 };
 use brain_protocol::ops::memory::{
     validate_event_operator, validate_time_window, EventIncompleteReasonWire, EventOperandWire,
@@ -1453,6 +1453,10 @@ impl PlannedResidentRecall {
             return Err(map_error(QueryExecutionError::ScopeMismatch));
         }
         let planned_vector = self.vector_access();
+        let disk_ivf = prepared
+            .as_ref()
+            .filter(|_| self.recall.request.trace)
+            .map(trace_disk_ivf);
         let Self {
             mut recall,
             planned,
@@ -1660,6 +1664,7 @@ impl PlannedResidentRecall {
         let vector = VectorRead {
             planned: planned_vector,
             outcome: output.vector_outcome().map(VectorReadOutcome::from),
+            disk_ivf,
             planning: output.planning(),
             binding: output.binding(),
             slots_partial: output.binding_stop().is_some(),
@@ -1901,6 +1906,7 @@ fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
 struct VectorRead {
     planned: Option<VectorAccess>,
     outcome: Option<VectorReadOutcome>,
+    disk_ivf: Option<RecallTraceDiskIvf>,
     planning: Option<RecallPlanning>,
     /// How long the bind stage took; binding is the recall's first execution stage.
     binding: Option<Duration>,
@@ -1963,6 +1969,35 @@ fn recall_degraded(
 /// A duration in whole microseconds, saturating.
 fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn trace_disk_ivf(lane: &PreparedVectorLane) -> RecallTraceDiskIvf {
+    let probe = lane.outcome();
+    let cache_hits = probe.chunks_from_cache() as u64;
+    let cache_temperature = match (cache_hits, probe.chunk_cache_misses()) {
+        (0, 0) => RecallTraceIvfCacheTemperature::Unobserved,
+        (0, _) => RecallTraceIvfCacheTemperature::Cold,
+        (_, 0) => RecallTraceIvfCacheTemperature::Warm,
+        _ => RecallTraceIvfCacheTemperature::Mixed,
+    };
+    RecallTraceDiskIvf {
+        planned_lists: probe.planned_lists() as u64,
+        lists_read: probe.lists_probed() as u64,
+        chunks_opened: probe.chunks_opened() as u64,
+        chunks_erased: probe.chunks_erased() as u64,
+        codes_scored: (probe.codes_scored() as u64)
+            .saturating_add(probe.tail_codes_scored() as u64),
+        rows_opened: probe.rows_opened() as u64,
+        rows_reranked: probe.rows_reranked() as u64,
+        bytes_read: probe
+            .chunk_bytes_read()
+            .saturating_add(probe.row_bytes_read()),
+        cache_hits,
+        cache_temperature,
+        io_wait_us: micros(probe.io_wait()),
+        hop_us: micros(probe.hop()),
+        complete: probe.complete(),
+    }
 }
 
 fn trace_vector_plan(access: VectorAccess) -> RecallTraceVectorPlan {
@@ -2381,6 +2416,7 @@ fn resident_recall_trace(
                     },
                     strategy: match outcome.map(|outcome| outcome.path) {
                         Some(VectorPath::Ann { .. }) => RecallTraceReadStrategy::ResidentHnsw,
+                        _ if vector.disk_ivf.is_some() => RecallTraceReadStrategy::DiskIvf,
                         _ => RecallTraceReadStrategy::Rescore,
                     },
                     frames_opened: Some(lane.frame_opens),
@@ -2397,6 +2433,7 @@ fn resident_recall_trace(
                     )
                     .unwrap_or(u64::MAX),
                     planned: vector.planned.map(trace_vector_plan),
+                    disk_ivf: vector.disk_ivf,
                 }
             })
             .collect(),
@@ -3875,6 +3912,7 @@ pub mod tests {
                 rows_scored: 40,
                 elapsed: Duration::from_micros(450),
             }),
+            disk_ivf: None,
             planning: None,
             binding: None,
             slots_partial: false,
@@ -3935,6 +3973,7 @@ pub mod tests {
                         .map(|share| u64::try_from(share.as_micros()).unwrap()),
                     index_wanted: true,
                 }),
+                disk_ivf: None,
             }],
         );
         assert_eq!(trace.filter_chain.before, u32::MAX);

@@ -411,7 +411,7 @@ async fn probe(
     // One buffer carries both rounds' bytes into their blocking steps.
     let mut pages = RoundPages::new();
 
-    let lists_timing = if clock.expired(&run.deadline) {
+    let lists_timing = if clock.expired(&run.deadline) || probe.chunk_reads().is_empty() {
         RoundTiming::new(clock.elapsed(&run.deadline), Duration::ZERO, None)
     } else {
         let reads: Vec<(u64, Extent)> = probe
@@ -430,8 +430,8 @@ async fn probe(
             .pin(segments(&reads).map(|segment| (segment, paths.memory_ivf_chunk_segment(segment))))
             .await
             .map_err(unavailable)?;
-        read_round(&set, &reads, &mut pages).await?;
-        let io_wait = started.elapsed();
+        let open_wait = started.elapsed();
+        let io_wait = open_wait.saturating_add(read_round(&set, &reads, &mut pages).await?);
         RoundTiming::new(clock.elapsed(&run.deadline), io_wait, None)
     };
 
@@ -460,7 +460,10 @@ async fn probe(
     let hop = stepped.elapsed().saturating_sub(ran);
     let mut pages = returned;
     let lists = match step {
-        LaneStep::Done(done) => *done,
+        LaneStep::Done(mut done) => {
+            done.record_worker_hop(hop);
+            *done
+        }
         LaneStep::Rows(lists) => {
             rerank(
                 run,
@@ -610,16 +613,22 @@ async fn rerank(
                 })
             }
         });
-        let started = Instant::now();
-        let set = files
-            .frames
-            .pin(segments(&reads).map(|segment| (segment, paths.vector_segment(segment))))
-            .await
-            .map_err(unavailable)?;
-        let read = read_round(&set, &reads, pages).await;
-        io_wait = started.elapsed();
+        let read = if reads.is_empty() {
+            Ok(Duration::ZERO)
+        } else {
+            let started = Instant::now();
+            let set = files
+                .frames
+                .pin(segments(&reads).map(|segment| (segment, paths.vector_segment(segment))))
+                .await
+                .map_err(unavailable)?;
+            let open_wait = started.elapsed();
+            read_round(&set, &reads, pages)
+                .await
+                .map(|wait| open_wait.saturating_add(wait))
+        };
         let (keys_admitted, elapsed) = admission.await;
-        read?;
+        io_wait = read?;
         admitted = keys_admitted?;
         records_elapsed = Some(elapsed);
     }
@@ -633,8 +642,10 @@ async fn rerank(
     let span = span.clone();
     let worker = Arc::clone(run);
     let snapshot = Arc::clone(snapshot);
-    let (done, returned) = brain_blocking::spawn(move || {
+    let stepped = Instant::now();
+    let (done, returned, ran) = brain_blocking::spawn(move || {
         span.in_scope(|| {
+            let started = Instant::now();
             let run = worker;
             let phase = snapshot.records().phase();
             let done = with_vector_snapshot_on(&run.reader, &phase, run.keys.as_ref(), |vectors| {
@@ -646,13 +657,16 @@ async fn rerank(
                         .map(RowsRead::finish),
                 )
             });
-            (done, buffer)
+            (done, buffer, started.elapsed())
         })
     })
     .await;
     *pages = returned;
     match done {
-        Ok(Ok(done)) => Ok(done),
+        Ok(Ok(mut done)) => {
+            done.record_worker_hop(stepped.elapsed().saturating_sub(ran));
+            Ok(done)
+        }
         Ok(Err(error)) => Err(probe_failed(&run.vectors, error)),
         Err(error) => Err(error.into()),
     }
@@ -683,12 +697,12 @@ fn segments(reads: &[(u64, Extent)]) -> impl Iterator<Item = u64> + '_ {
 }
 
 /// Read every extent of `reads` in one I/O round: one batch per segment file, all awaited
-/// together, appended to `pages` in request order.
+/// together, appended to `pages` in request order. Returns the time spent awaiting the batches.
 async fn read_round(
     set: &Rc<SegmentSet>,
     reads: &[(u64, Extent)],
     pages: &mut RoundPages,
-) -> Result<(), OpError> {
+) -> Result<Duration, OpError> {
     let mut batches: Vec<(u64, Vec<usize>, Vec<Extent>)> = Vec::new();
     for (index, &(segment, extent)) in reads.iter().enumerate() {
         match batches.iter_mut().find(|(owner, _, _)| *owner == segment) {
@@ -713,8 +727,12 @@ async fn read_round(
         })
         .collect();
     let mut placed: Vec<Option<brain_storage::page_source::Page>> = vec![None; reads.len()];
+    let mut wait = Duration::ZERO;
     for (indexes, task) in reading {
-        for (index, page) in indexes.into_iter().zip(task.await?) {
+        let started = Instant::now();
+        let batch = task.await?;
+        wait += started.elapsed();
+        for (index, page) in indexes.into_iter().zip(batch) {
             placed[index] = Some(page);
         }
     }
@@ -727,7 +745,7 @@ async fn read_round(
         pages.buffer.extend_from_slice(&page);
         pages.spans.push(start..pages.buffer.len());
     }
-    Ok(())
+    Ok(wait)
 }
 
 #[cfg(test)]

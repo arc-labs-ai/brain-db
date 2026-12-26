@@ -66,6 +66,7 @@ impl TryFrom<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpace
             hits: read.hits,
             latency_micros: read.micros,
             planned: None,
+            disk_ivf: None,
         })
     }
 }

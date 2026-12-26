@@ -6,7 +6,7 @@ use super::logical::LogicalPlan;
 use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
-use super::vector_access::{IndexRequest, VectorAccess, VectorPath, VectorRegime};
+use super::vector_access::{IndexRequest, IvfProbePlan, VectorAccess, VectorPath, VectorRegime};
 
 impl LogicalPlan {
     /// Render the scoped operator tree using only plan metadata.
@@ -234,6 +234,7 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
 /// in-memory index when that keeps it exact.
 fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Result {
     let path = access.path();
+    let regime = access.regime();
     write!(output, "Access strategy=Vector path={}", path.name())?;
     match path {
         VectorPath::Ann { ef } => {
@@ -242,15 +243,31 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
                 write!(output, " rescore_rows={rows}")?;
             }
         }
-        VectorPath::Ivf { lists } => write!(output, " lists={lists}")?,
+        VectorPath::Ivf { lists } => {
+            let probe = access
+                .ivf_probe()
+                .expect("an IVF path carries its probe plan");
+            write!(
+                output,
+                " regime={} lists={lists}/{} target_r10=",
+                regime.name(),
+                probe.total_lists()
+            )?;
+            match probe.target() {
+                Some(target) => write!(output, "{}", target.fraction())?,
+                None => write!(output, "unknown")?,
+            }
+            write!(
+                output,
+                " rerank_est={} io_rounds={}",
+                probe.rerank_rows(),
+                IvfProbePlan::IO_ROUNDS
+            )?;
+        }
         VectorPath::Exact | VectorPath::ExactBounded => {}
     }
-    if access.capped_by_share() {
-        write!(output, " capped_by_share=true")?;
-    }
-    match access.rows() {
-        Some(rows) => write!(output, " rows={rows}")?,
-        None => write!(output, " rows=unknown")?,
+    if access.ivf_probe().is_none() {
+        render_vector_rows(output, access)?;
     }
     match access.estimate() {
         Some(estimate) => write!(output, " estimate_us={}", estimate.as_micros())?,
@@ -260,8 +277,11 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
         Some(share) => write!(output, " share_us={}", share.as_micros()),
         None => write!(output, " share_us=deadline"),
     }?;
-    let regime = access.regime();
-    write!(output, " regime={}", regime.name())?;
+    if access.ivf_probe().is_some() {
+        render_vector_rows(output, access)?;
+    } else {
+        write!(output, " regime={}", regime.name())?;
+    }
     match regime {
         VectorRegime::OverMatches { matches } | VectorRegime::MatchAware { matches } => {
             write!(output, " matches={matches}")
@@ -281,6 +301,16 @@ fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Resul
             refusal.available()
         ),
         IndexRequest::Unneeded | IndexRequest::Wanted => Ok(()),
+    }
+}
+
+fn render_vector_rows(output: &mut String, access: VectorAccess) -> fmt::Result {
+    if access.capped_by_share() {
+        write!(output, " capped_by_share=true")?;
+    }
+    match access.rows() {
+        Some(rows) => write!(output, " rows={rows}"),
+        None => write!(output, " rows=unknown"),
     }
 }
 
