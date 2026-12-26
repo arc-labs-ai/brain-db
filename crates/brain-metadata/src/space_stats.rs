@@ -26,7 +26,10 @@ mod reconcile;
 mod state;
 mod store;
 
-pub use facet_changes::{facet_change_position, record_facet_change, visit_facet_changes};
+pub use facet_changes::{
+    facet_change_position, record_entity_facet_change, record_facet_change, visit_facet_changes,
+    FacetChange,
+};
 pub use graph_rows::{
     materialize_statement_rows, statement_snapshot, GraphRowTable, OpenStatementRows,
     ResidentStatementChanges, ResidentStatementIndexMaintainer, StatementChange,

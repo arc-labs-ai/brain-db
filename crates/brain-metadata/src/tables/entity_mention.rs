@@ -86,7 +86,7 @@ use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
 use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
-use crate::space_stats::{record_facet_change, SpaceStatsError};
+use crate::space_stats::{record_entity_facet_change, SpaceStatsError};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::memory_counts::{apply_memory_count_delta, MemoryCountDelta, MemoryCountError};
@@ -1242,13 +1242,57 @@ pub fn purge_entity_facets(txn: &WriteTransaction, scope: RowScope) -> Result<()
     Ok(())
 }
 
+/// Scoped totals of distinct citing memories in one records snapshot.
+pub struct EntityFacetTotals<'txn> {
+    scope: RowScope,
+    table: ReadOnlyTable<EntityFacetKey, u64>,
+    snapshot: PhantomData<&'txn ReadTransaction>,
+}
+
+impl<'txn> EntityFacetTotals<'txn> {
+    pub fn open(txn: &'txn ReadTransaction, scope: RowScope) -> Result<Self, TableError> {
+        Ok(Self {
+            scope,
+            table: txn.open_table(ENTITY_FACET_TOTALS)?,
+            snapshot: PhantomData,
+        })
+    }
+
+    pub fn total(&self, entity: EntityId) -> Result<u64, StorageError> {
+        Ok(self
+            .table
+            .get(self.key(entity.to_bytes()))?
+            .map_or(0, |entry| entry.value()))
+    }
+
+    /// Stream nonzero totals by entity ID, strictly past the cursor.
+    pub fn totals_after(
+        &self,
+        after: Option<EntityId>,
+    ) -> Result<impl Iterator<Item = Result<(EntityId, u64), StorageError>> + '_, StorageError>
+    {
+        let first = match after {
+            Some(entity) => Excluded(self.key(entity.to_bytes())),
+            None => Included(self.key([0; 16])),
+        };
+        let last = Included(self.key([u8::MAX; 16]));
+        Ok(self.table.range((first, last))?.map(|entry| {
+            let (key, total) = entry?;
+            Ok((EntityId::from_bytes(key.value().2), total.value()))
+        }))
+    }
+
+    fn key(&self, id: [u8; 16]) -> EntityFacetKey {
+        (self.scope.namespace_id, self.scope.space_id_bytes, id)
+    }
+}
+
 /// Distinct memories citing one exact entity in the records snapshot.
 /// Archived citations remain members; memory lifecycle is filtered separately.
 pub struct EntityFacetReader<'txn> {
-    key: EntityFacetKey,
-    totals: ReadOnlyTable<EntityFacetKey, u64>,
+    entity: EntityId,
+    totals: EntityFacetTotals<'txn>,
     members: ReadOnlyTable<EntityFacetMemberKey, ()>,
-    snapshot: PhantomData<&'txn ReadTransaction>,
 }
 
 impl<'txn> EntityFacetReader<'txn> {
@@ -1258,15 +1302,14 @@ impl<'txn> EntityFacetReader<'txn> {
         entity: EntityId,
     ) -> Result<Self, TableError> {
         Ok(Self {
-            key: (scope.namespace_id, scope.space_id_bytes, entity.to_bytes()),
-            totals: txn.open_table(ENTITY_FACET_TOTALS)?,
+            entity,
+            totals: EntityFacetTotals::open(txn, scope)?,
             members: txn.open_table(ENTITY_FACET_MEMBERS)?,
-            snapshot: PhantomData,
         })
     }
 
     pub fn total(&self) -> Result<u64, StorageError> {
-        Ok(self.totals.get(self.key)?.map_or(0, |row| row.value()))
+        self.totals.total(self.entity)
     }
 
     /// Stream distinct members in ascending order, strictly past the cursor.
@@ -1274,7 +1317,7 @@ impl<'txn> EntityFacetReader<'txn> {
         &self,
         after: Option<MemoryId>,
     ) -> Result<impl Iterator<Item = Result<MemoryId, StorageError>> + '_, StorageError> {
-        let (ns, space, entity) = self.key;
+        let (ns, space, entity) = self.totals.key(self.entity.to_bytes());
         let first = match after {
             Some(memory) => Excluded((ns, space, entity, memory.to_be_bytes())),
             None => Included((ns, space, entity, [0; 16])),
@@ -1569,7 +1612,7 @@ fn apply_entity_facet_change(
         totals.insert(key, next)?;
     }
 
-    record_facet_change(wtxn, scope, memory).map_err(|error| match error {
+    record_entity_facet_change(wtxn, scope, entity).map_err(|error| match error {
         SpaceStatsError::Storage(error) => error.into(),
         SpaceStatsError::Table(error) => error.into(),
         other => MentionStorageError::FacetChange(other),
@@ -2763,12 +2806,15 @@ mod tests {
         snapshot: &redb::ReadTransaction,
         scope: RowScope,
         from: u64,
-    ) -> Vec<MemoryId> {
+    ) -> Vec<crate::space_stats::FacetChange> {
         use crate::space_stats::{facet_change_position, visit_facet_changes};
 
         let head = facet_change_position(snapshot, scope).unwrap();
         let mut changed = Vec::new();
-        assert!(visit_facet_changes(snapshot, scope, from, head, |id| changed.push(id)).unwrap());
+        assert!(visit_facet_changes(snapshot, scope, from, head, |change| {
+            changed.push(change);
+        })
+        .unwrap());
         changed
     }
 
@@ -2895,10 +2941,66 @@ mod tests {
             }
             prop_assert!(facet.members_after(cursor).unwrap().next().is_none());
         }
+
+        #[test]
+        fn entity_facet_total_pages_cover_only_the_pinned_scope(
+            citations in prop::collection::vec((0..8u8, 0..8u64), 1..32),
+            page_size in 1..8usize,
+        ) {
+            use redb::ReadableDatabase;
+            use std::collections::BTreeSet;
+
+            let db = redb::Database::builder()
+                .create_with_backend(redb::backends::InMemoryBackend::new())
+                .unwrap();
+            let scope = scope();
+            let sibling = RowScope::from_bytes(scope.namespace_id, [0xCD; 16]);
+            let write = db.begin_write().unwrap();
+            let mut model = BTreeMap::<_, BTreeSet<_>>::new();
+            for (entity, slot) in citations {
+                let entity = EntityId::from_bytes([entity; 16]);
+                let memory = MemoryId::pack(scope.namespace_id, slot, 1);
+                entity_facet_citation(&write, scope, entity, memory, 10);
+                model.entry(entity).or_default().insert(memory);
+            }
+            let later = EntityId::from_bytes([u8::MAX; 16]);
+            let memory = MemoryId::pack(scope.namespace_id, 1, 1);
+            entity_facet_citation(&write, sibling, later, memory, 10);
+            write.commit().unwrap();
+
+            let before = db.begin_read().unwrap();
+            let totals = EntityFacetTotals::open(&before, scope).unwrap();
+            let write = db.begin_write().unwrap();
+            entity_facet_citation(&write, scope, later, memory, 10);
+            write.commit().unwrap();
+
+            let expected: Vec<_> = model
+                .into_iter()
+                .map(|(entity, members)| (entity, members.len() as u64))
+                .collect();
+            let mut cursor = None;
+            for page in expected.chunks(page_size) {
+                let actual = totals.totals_after(cursor).unwrap()
+                    .take(page_size)
+                    .collect::<Result<Vec<_>, _>>().unwrap();
+                prop_assert_eq!(actual, page);
+                for &(entity, count) in page {
+                    prop_assert_eq!(totals.total(entity).unwrap(), count);
+                }
+                cursor = page.last().map(|(entity, _)| *entity);
+            }
+            prop_assert!(totals.totals_after(cursor).unwrap().next().is_none());
+            prop_assert_eq!(totals.total(later).unwrap(), 0);
+            let after = db.begin_read().unwrap();
+            let current = EntityFacetTotals::open(&after, scope).unwrap();
+            prop_assert_eq!(current.totals_after(cursor).unwrap().next().transpose().unwrap(),
+                Some((later, 1)));
+        }
     }
 
     #[test]
     fn entity_facet_feed_records_only_committed_membership_additions() {
+        use crate::space_stats::FacetChange;
         use redb::ReadableDatabase;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2915,8 +3017,9 @@ mod tests {
 
         let write = db.begin_write().unwrap();
         let memories = [5, 2, 9].map(|slot| MemoryId::pack(scope.namespace_id, slot, 1));
+        let entities = [entity, EntityId::new(), entity];
         entity_facet_citation(&write, scope, entity, MemoryId::NULL, 10);
-        for id in memories {
+        for (id, entity) in memories.into_iter().zip(entities) {
             let key = entity_facet_citation(&write, scope, entity, id, 10);
             assert_eq!(entity_facet_citation(&write, scope, entity, id, 10), key);
             entity_facet_citation(&write, scope, entity, id, 20);
@@ -2927,13 +3030,19 @@ mod tests {
         write.commit().unwrap();
         assert!(entity_facet_changes(&before, scope, 0).is_empty());
         let after = db.begin_read().unwrap();
-        assert_eq!(entity_facet_changes(&after, scope, 0), memories);
-        assert_eq!(entity_facet_changes(&after, sibling, 0), [memory]);
+        assert_eq!(
+            entity_facet_changes(&after, scope, 0),
+            entities.map(FacetChange::Entity)
+        );
+        assert_eq!(
+            entity_facet_changes(&after, sibling, 0),
+            [FacetChange::Entity(entity)]
+        );
     }
 
     #[test]
     fn entity_facet_feed_records_only_the_last_removed_citation_of_each_entity() {
-        use crate::space_stats::facet_change_position;
+        use crate::space_stats::{facet_change_position, FacetChange};
         use crate::statement::evidence::EntityEvidenceReader;
         use redb::ReadableDatabase;
 
@@ -2979,7 +3088,10 @@ mod tests {
         );
         write.commit().unwrap();
         let after_last = db.begin_read().unwrap();
-        assert_eq!(entity_facet_changes(&after_last, scope, position), [memory]);
+        assert_eq!(
+            entity_facet_changes(&after_last, scope, position),
+            [FacetChange::Entity(entity)]
+        );
         assert!(!EntityEvidenceReader::open(&after_last, scope, entity)
             .unwrap()
             .contains(memory)

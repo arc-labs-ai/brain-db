@@ -7,8 +7,8 @@ use std::ops::Bound;
 use brain_core::MemoryId;
 use brain_metadata::db::StoreRead;
 use brain_metadata::space_stats::{
-    facet_change_position, read_lifecycle_count, visit_facet_changes, MemoryLifecycleState,
-    RedbSpaceStats, StatsDimension,
+    facet_change_position, read_lifecycle_count, visit_facet_changes, FacetChange,
+    MemoryLifecycleState, RedbSpaceStats, StatsDimension,
 };
 use brain_metadata::tables::lexical_postings::{
     lexical_key_id, speaker_postings_total, SpeakerPostings, LEXICAL_KEY_ID_LEN,
@@ -102,7 +102,10 @@ impl Changes {
         let snapshot = SnapshotFacets::read(after, scope)?;
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
-        if !visit_facet_changes(after, scope, from, snapshot.position, |id| {
+        if !visit_facet_changes(after, scope, from, snapshot.position, |change| {
+            let FacetChange::Memory(id) = change else {
+                return;
+            };
             if seen.insert(id) {
                 ids.push(id);
             }
