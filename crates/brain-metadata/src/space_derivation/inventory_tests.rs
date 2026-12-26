@@ -871,3 +871,163 @@ fn property_prefixes_supply_senses_only_when_exact_wording_names_none() {
         );
     }
 }
+
+#[test]
+fn alias_resolution_uses_the_visible_entity_version() {
+    use brain_core::{Entity, EntityId, EntityType, MemoryId, SessionId};
+    use brain_storage::wal::Lsn;
+
+    use crate::entity::merge::{merge_entity, unmerge_entity, MergeActor};
+    use crate::entity::ops::{entity_put_named, entity_rename, normalize_name, MentionWrite};
+    use crate::tables::entity_mention::FIXTURE_SUBJECT;
+    use crate::{VersionRead, VersionRow};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::MetadataDb::open(dir.path().join("inventory.redb")).unwrap();
+    let scope = RowScope::from_bytes(1, SPACE);
+    let keys = fixture_entity_keys();
+    let source = EntityId::new();
+    let survivor = EntityId::new();
+    let actor = MergeActor::Space(SPACE);
+    let seed = db.statement_write_txn().unwrap();
+    crate::test_support::fixture_entity_type(&seed, scope.namespace_id, "Person");
+    seed.with_graph_versions(scope, crate::entity::ops::EntityOpError::from, |txn| {
+        for (id, name) in [(source, "Inlet"), (survivor, "Outlet")] {
+            entity_put_named(
+                txn,
+                &keys,
+                scope,
+                &Entity::new_active(
+                    id,
+                    EntityType::PERSON_ID,
+                    name.into(),
+                    normalize_name(name),
+                    T0,
+                ),
+                Some(FIXTURE_SUBJECT),
+                SessionId::NONE,
+                MemoryId::from_raw(0),
+                T0,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    seed.stage_statement_publication(scope, Lsn(1), 0, T0, Some(&keys))
+        .unwrap();
+    seed.commit().unwrap();
+
+    let rename = db.statement_write_txn().unwrap();
+    rename
+        .with_graph_versions(scope, crate::entity::ops::EntityOpError::from, |txn| {
+            entity_rename(
+                txn,
+                &keys,
+                source,
+                &MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    SessionId::NONE,
+                    MemoryId::from_raw(0),
+                    T0 + 1,
+                    "Valve",
+                ),
+            )
+        })
+        .unwrap();
+    rename
+        .stage_statement_publication(scope, Lsn(2), 0, T0 + 1, Some(&keys))
+        .unwrap();
+    rename.commit().unwrap();
+
+    let merged = db.statement_write_txn().unwrap();
+    merged
+        .with_graph_versions(
+            scope,
+            crate::entity::merge::EntityMergeOpError::from,
+            |txn| {
+                merge_entity(
+                    txn,
+                    survivor,
+                    source,
+                    0.9,
+                    "same identity".into(),
+                    actor,
+                    1,
+                    T0 + 2,
+                )
+            },
+        )
+        .unwrap();
+    merged
+        .stage_statement_publication(scope, Lsn(3), 0, T0 + 2, Some(&keys))
+        .unwrap();
+    merged.commit().unwrap();
+
+    let undone = db.statement_write_txn().unwrap();
+    undone
+        .with_graph_versions(
+            scope,
+            crate::entity::merge::EntityMergeOpError::from,
+            |txn| unmerge_entity(txn, source, actor, T0 + 3),
+        )
+        .unwrap();
+    undone
+        .stage_statement_publication(scope, Lsn(4), 0, T0 + 3, Some(&keys))
+        .unwrap();
+    undone.commit().unwrap();
+
+    let read = db.read_txn().unwrap();
+    let allowed = ScopedRecallInventory::new(&read, scope, &keys, &|_, _| true, &|_| true);
+    let lookup = |inventory: &ScopedRecallInventory<'_>, span, cutoff| {
+        inventory
+            .lookup_subjects_at_record(span, cutoff, &mut InventoryBudget::new(256, PROBES, 128))
+            .unwrap()
+    };
+    assert_eq!(lookup(&allowed, "Valve", T0), InventoryMatch::Unknown);
+    assert_eq!(
+        lookup(&allowed, "Inlet", T0),
+        InventoryMatch::Unique(source)
+    );
+    assert_eq!(
+        lookup(&allowed, "Inlet", T0 + 1),
+        InventoryMatch::Unique(source)
+    );
+    assert_eq!(
+        lookup(&allowed, "Inlet", T0 + 2),
+        InventoryMatch::Unique(survivor)
+    );
+    assert_eq!(
+        lookup(&allowed, "Inlet", T0 + 3),
+        InventoryMatch::Unique(source)
+    );
+
+    let before = VersionRead::open(&read, scope, Some(T0)).unwrap();
+    let after = VersionRead::open(&read, scope, Some(T0 + 1)).unwrap();
+    let entity_type = EntityType::PERSON_ID;
+    let name_tag = crate::entity::ops::name_tag_of(&keys, entity_type, "Inlet").unwrap();
+    let name = VersionRow::EntityName {
+        entity_type,
+        name_tag,
+        entity: source,
+    };
+    let alias = VersionRow::Alias {
+        entity_type,
+        name_tag,
+        entity: source,
+    };
+    assert!(before.visible(name, None).unwrap().is_some());
+    assert!(before.visible(alias, None).unwrap().is_none());
+    assert!(after.visible(name, None).unwrap().is_none());
+    assert!(after.visible(alias, None).unwrap().is_some());
+
+    let foreign = ScopedRecallInventory::new(
+        &read,
+        RowScope::from_bytes(1, OTHER_SPACE),
+        &keys,
+        &|_, _| true,
+        &|_| true,
+    );
+    let denied = ScopedRecallInventory::new(&read, scope, &keys, &|_, _| false, &|_| true);
+    assert_eq!(lookup(&foreign, "Inlet", T0 + 2), InventoryMatch::Unknown);
+    assert_eq!(lookup(&denied, "Inlet", T0 + 2), InventoryMatch::Unknown);
+}

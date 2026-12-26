@@ -665,6 +665,90 @@ impl RelationMetadata {
 
 impl_redb_rkyv_value!(RelationMetadata, "brain_metadata::RelationMetadata");
 
+/// Codec for a retained relation sidecar. Properties retain the same sealed
+/// representation and row binding as the current sidecar.
+pub struct RelationVersion;
+
+impl RelationVersion {
+    pub fn open(
+        image: &crate::VersionImage<'_>,
+    ) -> Result<RelationMetadata, crate::VersionStoreError> {
+        let header = image.header();
+        let id = header.id();
+        let crate::VersionRow::Relation(relation) = id.row() else {
+            return Err(crate::VersionStoreError::Corrupt("expected relation image"));
+        };
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(image.payload().len());
+        aligned.extend_from_slice(image.payload());
+        let (key, row) =
+            rkyv::from_bytes::<([u8; 16], RelationMetadata), rkyv::rancor::Error>(&aligned)
+                .map_err(crate::snapshot::version_storage_error)?;
+        if key != relation.to_bytes()
+            || row.scope() != id.scope()
+            || row.version_validity() != header.validity()
+            || row.version_disposition() != header.disposition()
+        {
+            return Err(crate::VersionStoreError::Corrupt("relation image identity"));
+        }
+        Ok(row)
+    }
+
+    pub fn publish(
+        writer: &mut crate::VersionWriter<'_>,
+        record: crate::RecordStamp,
+        relation: RelationId,
+        row: RelationMetadata,
+    ) -> Result<(), crate::VersionStoreError> {
+        let validity = row.version_validity();
+        let disposition = row.version_disposition();
+        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&(relation.to_bytes(), row))
+            .map_err(crate::snapshot::version_storage_error)?;
+        writer.put_changed(
+            record,
+            crate::VersionRow::Relation(relation),
+            validity,
+            disposition,
+            &archive,
+        )
+    }
+}
+
+impl RelationMetadata {
+    /// End the effective region where the successor displaces this relation.
+    /// An earlier stated end leaves its original gap.
+    pub fn close_validity_at(&mut self, successor_start: u64) {
+        let end = self
+            .valid_from_unix_nanos
+            .map_or(successor_start, |start| start.max(successor_start));
+        self.valid_to_unix_nanos = Some(
+            self.valid_to_unix_nanos
+                .map_or(end, |end_before| end_before.min(end)),
+        );
+    }
+
+    fn version_validity(&self) -> brain_core::nodes::relation::ValidityInterval {
+        brain_core::nodes::relation::ValidityInterval::stored(
+            self.valid_from_unix_nanos,
+            self.valid_to_unix_nanos,
+        )
+    }
+
+    fn version_disposition(&self) -> crate::VersionDisposition {
+        use crate::{VersionDisposition, VersionRow};
+        if self.is_tombstoned() || self.flags & relation_flags::ARCHIVED != 0 {
+            VersionDisposition::Tombstone {
+                reason: self.tombstoned,
+            }
+        } else if let Some(next) = self.superseded_by_bytes {
+            VersionDisposition::Superseded {
+                by: VersionRow::Relation(RelationId::from_bytes(next)),
+            }
+        } else {
+            VersionDisposition::Value
+        }
+    }
+}
+
 mod qualification_codec {
     use brain_core::nodes::assertion::{Modality, Polarity};
 

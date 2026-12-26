@@ -260,7 +260,7 @@ fn apply_members(
             continue;
         }
         let (outcome, events) = commit_stage(CommitStage::MemberApply, || {
-            txn.with_statement_versions(|txn| {
+            txn.with_graph_versions(scope, SpaceDerivationError::from, |txn| {
                 apply_space_derivation_member(txn, &graph, keys, lsn, Some(applied.len() as u32))
             })
         })

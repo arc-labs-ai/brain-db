@@ -97,7 +97,7 @@ impl MetadataSink for MetadataDb {
             WalPayload::PhaseBody(record) => self.apply_phase_body(lsn, timestamp_ns, record),
             WalPayload::RelationLink(p) => self.apply_relation_link(lsn, timestamp_ns, p),
             WalPayload::RelationSupersede(p) => self.apply_relation_supersede(lsn, timestamp_ns, p),
-            WalPayload::RelationTombstone(p) => self.apply_relation_tombstone(lsn, p),
+            WalPayload::RelationTombstone(p) => self.apply_relation_tombstone(lsn, timestamp_ns, p),
         }
     }
 }
@@ -167,6 +167,7 @@ trait RelationReplay {
     fn apply_relation_tombstone(
         &self,
         lsn: u64,
+        timestamp_ns: u64,
         p: &RelationTombstonePayload,
     ) -> Result<(), MetadataSinkError>;
 }

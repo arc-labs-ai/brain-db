@@ -96,13 +96,9 @@ impl super::RelationReplay for MetadataDb {
         timestamp_ns: u64,
         p: &RelationLinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            replay_relation_create(&wtxn, lsn, p, timestamp_ns)?;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+        self.replay_graph_member(payload_scope(p), lsn, timestamp_ns, |txn| {
+            replay_relation_create(txn, lsn, p)
+        })
     }
 
     fn apply_relation_supersede(
@@ -111,13 +107,9 @@ impl super::RelationReplay for MetadataDb {
         timestamp_ns: u64,
         p: &RelationSupersedePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            replay_relation_supersede(&wtxn, lsn, p, timestamp_ns)?;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+        self.replay_graph_member(payload_scope(&p.new), lsn, timestamp_ns, |txn| {
+            replay_relation_supersede(txn, lsn, p, timestamp_ns)
+        })
     }
 
     /// Replay a `RelationTombstone` payload through the `relation_tombstone`
@@ -134,10 +126,10 @@ impl super::RelationReplay for MetadataDb {
     fn apply_relation_tombstone(
         &self,
         lsn: u64,
+        timestamp_ns: u64,
         p: &RelationTombstonePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
+        self.replay_graph_member(tombstone_scope(p), lsn, timestamp_ns, |wtxn| {
             let owner = {
                 let sidecar = wtxn
                     .open_table(RELATION_METADATA_TABLE)
@@ -159,9 +151,10 @@ impl super::RelationReplay for MetadataDb {
                     refusal = "relation belongs to another tenant",
                     "replayed relation tombstone refused at write time; skipping",
                 );
+                Ok(false)
             } else {
-                match relation_tombstone(&wtxn, p.relation_id, p.at_unix_nanos) {
-                    Ok(()) => {}
+                match relation_tombstone(wtxn, p.relation_id, p.at_unix_nanos) {
+                    Ok(()) => Ok(true),
                     Err(e) if relation_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -173,18 +166,14 @@ impl super::RelationReplay for MetadataDb {
                             refusal = %e,
                             "replayed relation tombstone refused at write time; skipping",
                         );
+                        Ok(false)
                     }
-                    Err(e) => {
-                        return Err(MetadataSinkError::Corruption(format!(
-                            "relation_tombstone: {e}"
-                        )));
-                    }
+                    Err(e) => Err(MetadataSinkError::Corruption(format!(
+                        "relation_tombstone: {e}"
+                    ))),
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+        })
     }
 }
 
@@ -252,8 +241,7 @@ fn replay_relation_create(
     wtxn: &WriteTransaction,
     lsn: u64,
     p: &RelationLinkPayload,
-    now_unix_nanos: u64,
-) -> Result<(), MetadataSinkError> {
+) -> Result<bool, MetadataSinkError> {
     {
         let sidecar = wtxn
             .open_table(RELATION_METADATA_TABLE)
@@ -263,9 +251,10 @@ fn replay_relation_create(
             .map_err(transient)?
             .is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
     }
+    let now_unix_nanos = p.extracted_at_unix_nanos;
     // A relation created as the root of its own chain carries version 1.
     let relation = relation_from_payload(wtxn, p, now_unix_nanos, 1)?;
     let properties = decode_properties(p)?;
@@ -282,7 +271,7 @@ fn replay_relation_create(
         &relation,
         now_unix_nanos,
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(e) if relation_rejection_is_replayable(&e) => {
             tracing::warn!(
                 target: "brain_metadata::recovery",
@@ -294,7 +283,7 @@ fn replay_relation_create(
                 refusal = %e,
                 "replayed relation create refused at write time; skipping",
             );
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(MetadataSinkError::Corruption(format!(
             "relation_create: {e}"
@@ -337,7 +326,7 @@ fn replay_relation_supersede(
     lsn: u64,
     p: &RelationSupersedePayload,
     now_unix_nanos: u64,
-) -> Result<(), MetadataSinkError> {
+) -> Result<bool, MetadataSinkError> {
     {
         let sidecar = wtxn
             .open_table(RELATION_METADATA_TABLE)
@@ -347,7 +336,7 @@ fn replay_relation_supersede(
             .map_err(transient)?
             .is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
     }
     // The chain position is `relation_supersede`'s to stamp, so the version
@@ -366,7 +355,7 @@ fn replay_relation_supersede(
         &replacement,
         now_unix_nanos,
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(e) if relation_rejection_is_replayable(&e) => {
             tracing::warn!(
                 target: "brain_metadata::recovery",
@@ -379,7 +368,7 @@ fn replay_relation_supersede(
                 refusal = %e,
                 "replayed relation supersede refused at write time; skipping",
             );
-            Ok(())
+            Ok(false)
         }
         Err(e) => Err(MetadataSinkError::Corruption(format!(
             "relation_supersede: {e}"

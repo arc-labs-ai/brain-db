@@ -650,8 +650,9 @@ pub fn commit_space_edit(
         },
         None => {
             let mut history = EditHistory::new(edit);
-            let answer =
-                txn.with_statement_versions(|txn| apply_op(txn, edit, keys, &mut history))?;
+            let answer = txn.with_graph_versions(edit.scope(), SpaceEditError::from, |txn| {
+                apply_op(txn, edit, keys, &mut history)
+            })?;
             let recorded_at = txn.stage_statement_publication(
                 edit.scope(),
                 lsn,

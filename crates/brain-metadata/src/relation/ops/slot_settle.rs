@@ -12,8 +12,8 @@ use super::{
 use crate::tables::merge::RelationSettlement;
 
 /// Move a current relation off its slot and record the diff for unmerge.
-/// With `closed_at`, the holder's start, an open window closes by
-/// [`ValidityInterval::closed_by`], so it never ends before its own start.
+/// With `closed_at`, the holder's start, the loser's effective window
+/// closes without extending its stated end or ending before its own start.
 pub fn relation_settle_in_place(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -41,22 +41,19 @@ pub fn relation_settle_in_place(
         return Err(RelationOpError::EndpointMismatch);
     }
 
-    let valid_to_after = match (row.valid_to_unix_nanos, closed_at) {
-        (None, Some(holder_start)) => ValidityInterval::open_from(row.valid_from_unix_nanos)
-            .closed_by(holder_start)
-            .to(),
-        (valid_to, _) => valid_to,
-    };
+    let valid_to_before = row.valid_to_unix_nanos;
+    if let Some(holder_start) = closed_at {
+        row.close_validity_at(holder_start);
+    }
     let settlement = RelationSettlement::new(
         loser.to_bytes(),
         holder.to_bytes(),
         row.superseded_by_bytes,
+        valid_to_before,
         row.valid_to_unix_nanos,
-        valid_to_after,
     );
     row.is_current = 0;
     row.superseded_by_bytes = Some(holder.to_bytes());
-    row.valid_to_unix_nanos = valid_to_after;
     wtxn.open_table(RELATION_METADATA_TABLE)?
         .put_graph_row(wtxn, &loser.to_bytes(), &row)?;
     Ok(settlement)
@@ -66,7 +63,7 @@ pub fn relation_settle_in_place(
 /// Relations in force at `at_unix_nanos` outrank dated plans, then later starts
 /// (`valid_from` or `extracted_at`), later extraction times, and greater ID bytes
 /// take precedence, in that order. Settle each losing member against the highest-ranked
-/// kept member sharing a slot, closing an open `valid_to` at the later of the holder's
+/// kept member sharing a slot, closing `valid_to` no later than the later of the holder's
 /// start and the member's own start unless both name the same target.
 pub fn relation_settle_merged_slots(
     wtxn: &WriteTransaction,

@@ -3,7 +3,10 @@
 use brain_core::nodes::relation::ValidityInterval;
 
 mod versions;
-pub use versions::{materialize_versions, publish_record, purge_versions};
+pub use versions::{
+    materialize_versions, publish_record, purge_row_versions, purge_versions,
+    version_storage_error, GraphVersionEdits,
+};
 pub use versions::{
     VersionDisposition, VersionHeader, VersionId, VersionImage, VersionRead, VersionReclaim,
     VersionRow, VersionStoreError, VersionWriter,

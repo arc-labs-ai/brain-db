@@ -17,8 +17,8 @@ use crate::HistoryRetention;
 
 type ScopeKey = [u8; 20];
 type StampKey = (u64, u64, u32);
-type AliasKey = (u32, NameTag);
-type RowKey = (u8, [u8; 16], Option<AliasKey>);
+type BindingKey = (NameTag, u32);
+type RowKey = (u8, Option<BindingKey>, [u8; 16]);
 type HeadKey = (ScopeKey, RowKey);
 type VersionKey = (ScopeKey, RowKey, StampKey);
 type PublicationKey = (ScopeKey, StampKey);
@@ -36,11 +36,11 @@ const FLOORS: TableDefinition<ScopeKey, u64> = TableDefinition::new("version_flo
 
 const MIN_STAMP: StampKey = (u64::MIN, u64::MIN, u32::MIN);
 const MAX_STAMP: StampKey = (u64::MAX, u64::MAX, u32::MAX);
-const MIN_ROW: RowKey = (u8::MIN, [u8::MIN; 16], None);
+const MIN_ROW: RowKey = (u8::MIN, None, [u8::MIN; 16]);
 const MAX_ROW: RowKey = (
     u8::MAX,
+    Some(([u8::MAX; NAME_TAG_LEN], u32::MAX)),
     [u8::MAX; 16],
-    Some((u32::MAX, [u8::MAX; NAME_TAG_LEN])),
 );
 
 fn stamp_key(stamp: RecordStamp) -> StampKey {
@@ -62,6 +62,16 @@ pub enum VersionRow {
     Statement(StatementId),
     Relation(RelationId),
     Entity(EntityId),
+    EntityRedirect(EntityId),
+    EntityName {
+        entity_type: EntityTypeId,
+        name_tag: NameTag,
+        entity: EntityId,
+    },
+    SubjectName {
+        name_tag: NameTag,
+        entity: EntityId,
+    },
     Alias {
         entity_type: EntityTypeId,
         name_tag: NameTag,
@@ -73,29 +83,56 @@ impl VersionRow {
     // Discriminants and alias coordinates are part of the ordered key layout.
     fn key(self) -> RowKey {
         match self {
-            Self::Memory(id) => (0, id.to_be_bytes(), None),
-            Self::Statement(id) => (1, id.to_bytes(), None),
-            Self::Relation(id) => (2, id.to_bytes(), None),
-            Self::Entity(id) => (3, id.to_bytes(), None),
+            Self::Memory(id) => (0, None, id.to_be_bytes()),
+            Self::Statement(id) => (1, None, id.to_bytes()),
+            Self::Relation(id) => (2, None, id.to_bytes()),
+            Self::Entity(id) => (3, None, id.to_bytes()),
             Self::Alias {
                 entity_type,
                 name_tag,
                 entity,
-            } => (4, entity.to_bytes(), Some((entity_type.raw(), name_tag))),
+            } => (4, Some((name_tag, entity_type.raw())), entity.to_bytes()),
+            Self::EntityName {
+                entity_type,
+                name_tag,
+                entity,
+            } => (5, Some((name_tag, entity_type.raw())), entity.to_bytes()),
+            Self::SubjectName { name_tag, entity } => (6, Some((name_tag, 0)), entity.to_bytes()),
+            Self::EntityRedirect(id) => (7, None, id.to_bytes()),
         }
     }
 
-    fn from_key((kind, id, alias): RowKey) -> Result<Self, VersionStoreError> {
-        match (kind, alias) {
+    fn is_erasable_binding(self) -> bool {
+        matches!(
+            self,
+            Self::Alias { .. }
+                | Self::EntityName { .. }
+                | Self::SubjectName { .. }
+                | Self::EntityRedirect(_)
+        )
+    }
+
+    fn from_key((kind, binding, id): RowKey) -> Result<Self, VersionStoreError> {
+        match (kind, binding) {
             (0, None) => Ok(Self::Memory(MemoryId::from_be_bytes(id))),
             (1, None) => Ok(Self::Statement(StatementId::from_bytes(id))),
             (2, None) => Ok(Self::Relation(RelationId::from_bytes(id))),
             (3, None) => Ok(Self::Entity(EntityId::from_bytes(id))),
-            (4, Some((entity_type, name_tag))) => Ok(Self::Alias {
+            (4, Some((name_tag, entity_type))) => Ok(Self::Alias {
                 entity_type: EntityTypeId::from(entity_type),
                 name_tag,
                 entity: EntityId::from_bytes(id),
             }),
+            (5, Some((name_tag, entity_type))) => Ok(Self::EntityName {
+                entity_type: EntityTypeId::from(entity_type),
+                name_tag,
+                entity: EntityId::from_bytes(id),
+            }),
+            (6, Some((name_tag, 0))) => Ok(Self::SubjectName {
+                name_tag,
+                entity: EntityId::from_bytes(id),
+            }),
+            (7, None) => Ok(Self::EntityRedirect(EntityId::from_bytes(id))),
             _ => Err(VersionStoreError::Corrupt("invalid row key")),
         }
     }
@@ -245,7 +282,7 @@ pub enum VersionStoreError {
     OutOfOrder,
     #[error("a publication cannot write two images of the same row")]
     DuplicateRow,
-    #[error("memory version belongs to another namespace")]
+    #[error("version row belongs to another scope")]
     WrongScope,
     #[error("retained record cutoff {cutoff} is before floor {floor}")]
     BeforeFloor { cutoff: u64, floor: u64 },
@@ -358,6 +395,78 @@ pub fn publish_record(
     Ok(())
 }
 
+type PendingTable = TableDefinition<'static, Option<RowKey>, ScopeKey>;
+const GRAPH_EDITS: PendingTable = TableDefinition::new("__pending_graph_versions");
+
+/// Collect final graph row identities during one WAL member's apply transaction.
+pub struct GraphVersionEdits;
+
+impl GraphVersionEdits {
+    pub fn begin(txn: &WriteTransaction, scope: RowScope) -> Result<(), VersionStoreError> {
+        let mut edits = txn.open_table(GRAPH_EDITS)?;
+        if edits.first()?.is_some() {
+            return Err(VersionStoreError::Corrupt("unfinished graph publication"));
+        }
+        edits.insert(None, scope_key(scope))?;
+        Ok(())
+    }
+
+    pub fn track(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        row: VersionRow,
+    ) -> Result<(), VersionStoreError> {
+        let mut edits = txn.open_table(GRAPH_EDITS)?;
+        let active = edits.get(None)?.map(|scope| scope.value());
+        if let Some(active) = active {
+            if active != scope_key(scope) {
+                return Err(VersionStoreError::WrongScope);
+            }
+            edits.insert(Some(row.key()), active)?;
+        }
+        Ok(())
+    }
+
+    pub fn end(txn: &WriteTransaction) -> Result<(), VersionStoreError> {
+        txn.open_table(GRAPH_EDITS)?.remove(None)?;
+        Ok(())
+    }
+
+    pub fn pending(txn: &WriteTransaction) -> Result<bool, VersionStoreError> {
+        Ok(txn
+            .open_table(GRAPH_EDITS)?
+            .last()?
+            .is_some_and(|(key, _)| key.value().is_some()))
+    }
+
+    pub fn publish(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        writer: &mut VersionWriter<'_>,
+        mut apply: impl FnMut(&mut VersionWriter<'_>, VersionRow) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut edits = txn.open_table(GRAPH_EDITS).map_err(version_storage_error)?;
+        let mut changes = edits.extract_if(Some(MIN_ROW)..=Some(MAX_ROW), |_, _| true)?;
+        for change in changes.by_ref() {
+            let (key, owner) = change?;
+            if owner.value() != scope_key(scope) {
+                return Err(version_storage_error(VersionStoreError::WrongScope));
+            }
+            let row = VersionRow::from_key(key.value().expect("range covers graph row keys"))
+                .map_err(version_storage_error)?;
+            apply(writer, row)?;
+        }
+        changes.close()?;
+        Ok(())
+    }
+}
+
+pub fn version_storage_error(
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> StorageError {
+    StorageError::Io(std::io::Error::other(error))
+}
+
 /// Writes a space's versions inside the caller's metadata transaction.
 /// The caller must abort the transaction on a storage error.
 pub struct VersionWriter<'txn> {
@@ -398,6 +507,36 @@ impl<'txn> VersionWriter<'txn> {
         }
         writer.last_written = Some(record);
         Ok(writer)
+    }
+
+    /// Publish a changed graph image at the current member's coordinate.
+    pub fn put_changed(
+        &mut self,
+        record: RecordStamp,
+        row: VersionRow,
+        valid: ValidityInterval,
+        disposition: VersionDisposition,
+        payload: &[u8],
+    ) -> Result<(), VersionStoreError> {
+        let row_key = row.key();
+        if let Some(head) = self.heads.get((self.key, row_key))? {
+            let key = (self.key, row_key, head.value());
+            let header = self
+                .headers
+                .get(key)?
+                .ok_or(VersionStoreError::Corrupt("head is missing its version"))?;
+            let bytes = self
+                .payloads
+                .get(key)?
+                .ok_or(VersionStoreError::Corrupt("version is missing its payload"))?;
+            if header.value() == (None, valid.from(), valid.to(), disposition.stored())
+                && bytes.value() == payload
+            {
+                return Ok(());
+            }
+        }
+        self.put(record, row, valid, disposition, payload)?;
+        Ok(())
     }
 
     /// Publish an image at the prepared effective stamp. Several different
@@ -457,9 +596,17 @@ impl<'txn> VersionWriter<'txn> {
             (None, valid.from(), valid.to(), disposition.stored()),
         )?;
         if let Some((key, closed)) = previous {
+            if row.is_erasable_binding() && closed.3 .1.is_some() {
+                self.closings.remove((self.key, key.2, row_key, key.2))?;
+            }
             self.headers.insert(key, closed)?;
             self.closings
                 .insert((self.key, start, row_key, key.2), ())?;
+        }
+        if row.is_erasable_binding() && matches!(disposition, VersionDisposition::Tombstone { .. })
+        {
+            self.closings
+                .insert((self.key, start, row_key, start), ())?;
         }
         self.heads.insert(head, start)?;
         if new_publication {
@@ -539,6 +686,27 @@ impl<'pin> VersionRead<'pin> {
             return Ok(None);
         }
         self.load(header).map(Some)
+    }
+
+    /// Candidate identities for a type-independent spelling in this scope.
+    /// Each candidate still requires a binding and primary image check.
+    pub fn subject_name_candidates(
+        &self,
+        name_tag: NameTag,
+    ) -> Result<impl Iterator<Item = Result<EntityId, StorageError>> + '_, VersionStoreError> {
+        let scope = scope_key(self.scope);
+        let key = |id| {
+            VersionRow::SubjectName {
+                name_tag,
+                entity: EntityId::from_bytes(id),
+            }
+            .key()
+        };
+        let bounds = (scope, key([u8::MIN; 16]))..=(scope, key([u8::MAX; 16]));
+        Ok(self.heads.range(bounds)?.map(|entry| {
+            let (key, _) = entry?;
+            Ok(EntityId::from_bytes(key.value().1 .2))
+        }))
     }
 
     fn header(&self, row: VersionRow) -> Result<Option<VersionHeader>, VersionStoreError> {
@@ -677,10 +845,14 @@ impl VersionReclaim {
         let mut closings = txn.open_table(CLOSINGS)?;
         let mut headers = txn.open_table(HEADERS)?;
         let mut payloads = txn.open_table(PAYLOADS)?;
+        let mut heads = txn.open_table(HEADS)?;
         let mut images = 0;
         let mut closed = closings.extract_if(closing_range(scope, cutoff), |_, _| true)?;
         for closed in closed.by_ref().take(limit) {
-            let (_, _, row, start) = closed?.0.value();
+            let (_, end, row, start) = closed?.0.value();
+            if end == start {
+                heads.remove((scope, row))?;
+            }
             headers.remove((scope, row, start))?;
             payloads.remove((scope, row, start))?;
             images += 1;
@@ -713,6 +885,39 @@ pub fn materialize_versions(txn: &WriteTransaction) -> Result<(), TableError> {
     txn.open_table(PUBLICATIONS)?;
     txn.open_table(CLOSINGS)?;
     txn.open_table(FLOORS)?;
+    txn.open_table(GRAPH_EDITS)?;
+    Ok(())
+}
+
+/// Physically erase every retained image of one row in the requested scope.
+pub fn purge_row_versions(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    row: VersionRow,
+) -> Result<(), VersionStoreError> {
+    let scope = scope_key(scope);
+    let erasable = row.is_erasable_binding();
+    let row = row.key();
+    let mut headers = txn.open_table(HEADERS)?;
+    let mut payloads = txn.open_table(PAYLOADS)?;
+    let mut closings = txn.open_table(CLOSINGS)?;
+    let mut versions = headers
+        .extract_if((scope, row, MIN_STAMP)..=(scope, row, MAX_STAMP), |_, _| {
+            true
+        })?;
+    for version in versions.by_ref() {
+        let (key, header) = version?;
+        let key = key.value();
+        let stored = header.value();
+        if let Some(end) = stored.0 {
+            closings.remove((scope, end, row, key.2))?;
+        } else if erasable && stored.3 .1.is_some() {
+            closings.remove((scope, key.2, row, key.2))?;
+        }
+        payloads.remove(key)?;
+    }
+    versions.close()?;
+    txn.open_table(HEADS)?.remove((scope, row))?;
     Ok(())
 }
 

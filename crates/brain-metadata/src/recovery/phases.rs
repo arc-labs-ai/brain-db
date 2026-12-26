@@ -155,10 +155,34 @@ impl ReplayedStatementPhase {
 }
 
 impl MetadataDb {
+    /// Apply and publish one scoped graph WAL member exactly once.
+    pub fn replay_graph_member(
+        &self,
+        scope: RowScope,
+        lsn: u64,
+        prepared_at: u64,
+        apply: impl FnOnce(&StatementWriteTransaction) -> Result<bool, MetadataSinkError>,
+    ) -> Result<(), MetadataSinkError> {
+        let phase = ReplayedStatementPhase::new(scope, lsn, prepared_at);
+        let txn = self.statement_write_txn().map_err(transient)?;
+        if !phase.already_published(&txn)? && txn.with_graph_versions(scope, transient, apply)? {
+            phase.publish(&txn, self)?;
+        }
+        self.bump_next_lsn_in_txn(&txn, lsn)?;
+        txn.commit().map_err(transient)
+    }
+}
+
+impl MetadataDb {
     /// Replay an `EntityCreate` body: rebuild the identity row and
     /// re-seal its first mention, so the replayed entity carries the
     /// same tag and the same name the write produced.
-    fn apply_entity_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_create(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create decode: {e}")))?;
         // The WAL body carries the identity row, so it already carries
@@ -175,23 +199,26 @@ impl MetadataDb {
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            // `entity_put` refuses a duplicate name tag, so a naive
-            // re-apply of an already-recovered create would error. On a
-            // re-replay (crash between this commit and the next
-            // checkpoint) the row is already present — record the
-            // mention alone, which is idempotent on its own key.
-            let present = entity_identity_get_inside_wtxn(&wtxn, id)
-                .map_err(|e| MetadataSinkError::Corruption(format!("entity_create lookup: {e}")))?
-                .is_some();
-            let outcome = if present {
-                entity_mention_record(&wtxn, keys, id, &mention)
+        self.replay_graph_member(scope, lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
+            let owner = entity_row_owner(wtxn, id)?;
+            if names_another_tenants_row(owner, scope) {
+                tracing::warn!(
+                    target: "brain_metadata::recovery",
+                    lsn,
+                    skipped_id = ?id,
+                    refusal = "entity belongs to another tenant",
+                    "replayed entity create refused at write time; skipping",
+                );
+                return Ok(false);
+            }
+            let outcome = if owner.is_some() {
+                entity_mention_record(wtxn, keys, id, &mention)
             } else {
-                entity_put(&wtxn, keys, scope, id, entity_type, &mention)
+                entity_put(wtxn, keys, scope, id, entity_type, &mention)
             };
             match outcome {
-                Ok(()) => {}
+                Ok(()) => accepted = true,
                 Err(e) if entity_rejection_is_replayable(&e) => {
                     // A create the write path refused writes nothing and
                     // is logged at warn with its LSN and its entity id —
@@ -212,10 +239,8 @@ impl MetadataDb {
                     return Err(MetadataSinkError::Corruption(format!("entity_put: {e}")));
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay an `EntityTombstone` body via `entity_tombstone`.
@@ -231,13 +256,18 @@ impl MetadataDb {
     /// tombstone naming no row writes nothing. Either way nothing is
     /// written, one warning names the LSN and the entity id, and the boot
     /// completes.
-    fn apply_entity_tombstone(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_tombstone(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_tombstone(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_tombstone decode: {e}")))?;
         let id = EntityId::from(b.id);
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            let owner = entity_row_owner(&wtxn, id)?;
+        self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
+            let owner = entity_row_owner(wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
@@ -251,8 +281,8 @@ impl MetadataDb {
                 let keys = self.entity_keys().map_err(|e| {
                     MetadataSinkError::Corruption(format!("entity_tombstone keys: {e}"))
                 })?;
-                match entity_tombstone(&wtxn, keys, id) {
-                    Ok(_) => {}
+                match entity_tombstone(wtxn, keys, id) {
+                    Ok(_) => accepted = true,
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -270,10 +300,8 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay an `EntityUpdate` body: record the mention it carried.
@@ -288,16 +316,21 @@ impl MetadataDb {
     /// `(namespace, space)` is refused the way the write path refused it,
     /// and one naming no row writes nothing. Either way one warning names
     /// the LSN and the entity id, and the boot completes.
-    fn apply_entity_update(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_update(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_update(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update keys: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            let owner = entity_row_owner(&wtxn, id)?;
+        self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
+            let owner = entity_row_owner(wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
@@ -313,8 +346,8 @@ impl MetadataDb {
             } else {
                 let attributes = AttributeIntent::Set(b.mention.attributes_blob.clone());
                 let mention = b.mention.to_mention(attributes);
-                match entity_mention_record(&wtxn, keys, id, &mention) {
-                    Ok(()) => {}
+                match entity_mention_record(wtxn, keys, id, &mention) {
+                    Ok(()) => accepted = true,
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -331,10 +364,8 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay a `SchemaUpdate` body: re-parse + re-validate the DSL blob,
@@ -424,7 +455,12 @@ impl MetadataDb {
     /// the same one named there: the WAL journals the attempt BEFORE the
     /// apply decides whether it is legal, so a merge the write path refused
     /// is in the log too and replays forever.
-    fn apply_entity_merge(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_merge(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_merge(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_merge decode: {e}")))?;
         let survivor = EntityId::from(b.target);
@@ -434,17 +470,17 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.statement_write_txn().map_err(transient)?;
-        {
+        self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
             // Both endpoints are the record's to merge, or neither is: the
             // survivor adopts the merged row's edges, statements and the
             // mentions a read unions into it, so either row belonging to
             // another tenant would move that tenant's data across the wall.
-            let foreign = names_another_tenants_row(entity_row_owner(&wtxn, survivor)?, b.scope())
-                || names_another_tenants_row(entity_row_owner(&wtxn, merged)?, b.scope());
+            let foreign = names_another_tenants_row(entity_row_owner(wtxn, survivor)?, b.scope())
+                || names_another_tenants_row(entity_row_owner(wtxn, merged)?, b.scope());
             // Idempotent re-replay: skip if `merged` already points at
             // `survivor` (the merge already ran).
-            let already = entity_identity_get_inside_wtxn(&wtxn, merged)
+            let already = entity_identity_get_inside_wtxn(wtxn, merged)
                 .map_err(|e| MetadataSinkError::Corruption(format!("entity_merge lookup: {e}")))?
                 .and_then(|e| e.merged_into())
                 == Some(survivor);
@@ -459,7 +495,7 @@ impl MetadataDb {
                 );
             } else if !already {
                 match merge_entity(
-                    &wtxn,
+                    wtxn,
                     survivor,
                     merged,
                     b.confidence,
@@ -468,7 +504,7 @@ impl MetadataDb {
                     b.grace_seconds,
                     b.at_unix_nanos,
                 ) {
-                    Ok(_) => {}
+                    Ok(_) => accepted = true,
                     Err(e) if merge_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -484,10 +520,8 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay an `EntityUnmerge` body via `unmerge_entity` (guarded by
@@ -497,7 +531,12 @@ impl MetadataDb {
     /// naming an entity in another `(namespace, space)` is refused the way
     /// the write path refused it — the merge stands — and one warning names
     /// the LSN and the merged id. The boot completes either way.
-    fn apply_entity_unmerge(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_unmerge(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_unmerge(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_unmerge decode: {e}")))?;
         let merged = EntityId::from(b.merged);
@@ -506,12 +545,12 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.statement_write_txn().map_err(transient)?;
-        {
+        self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
             // The merged row's survivor shares its scope (a merge never
             // crosses tenants), so the merged row's owner settles both.
-            let foreign = names_another_tenants_row(entity_row_owner(&wtxn, merged)?, b.scope());
-            let still_merged = entity_identity_get_inside_wtxn(&wtxn, merged)
+            let foreign = names_another_tenants_row(entity_row_owner(wtxn, merged)?, b.scope());
+            let still_merged = entity_identity_get_inside_wtxn(wtxn, merged)
                 .map_err(|e| MetadataSinkError::Corruption(format!("entity_unmerge lookup: {e}")))?
                 .and_then(|e| e.merged_into())
                 .is_some();
@@ -527,8 +566,8 @@ impl MetadataDb {
                 // Same reasoning as `apply_entity_merge`: a rejection here is
                 // this record meeting state that moved on, or an attempt the
                 // write path refused and the WAL journalled anyway.
-                match unmerge_entity(&wtxn, merged, actor, b.at_unix_nanos) {
-                    Ok(_) => {}
+                match unmerge_entity(wtxn, merged, actor, b.at_unix_nanos) {
+                    Ok(_) => accepted = true,
                     Err(e) if merge_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -545,10 +584,8 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay an `EntityRename` body via `entity_rename` (alias-trail).
@@ -558,16 +595,21 @@ impl MetadataDb {
     /// the write path refused it — the row keeps its canonical name and its
     /// alias trail — and a rename naming no row writes nothing. Either way
     /// one warning names the LSN and the entity id, and the boot completes.
-    fn apply_entity_rename(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_entity_rename(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_entity_rename(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename keys: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            let owner = entity_row_owner(&wtxn, id)?;
+        self.replay_graph_member(b.scope(), lsn, timestamp_ns, |wtxn| {
+            let mut accepted = false;
+            let owner = entity_row_owner(wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
@@ -586,8 +628,8 @@ impl MetadataDb {
                 // the tag it computes is already the row's own, and the
                 // mention is keyed on `(entity, instant, subject, memory)`.
                 let mention = b.mention.to_mention(AttributeIntent::Unchanged);
-                match entity_rename(&wtxn, keys, id, &mention) {
-                    Ok(()) => {}
+                match entity_rename(wtxn, keys, id, &mention) {
+                    Ok(()) => accepted = true,
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -602,10 +644,8 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+            Ok(accepted)
+        })
     }
 
     /// Replay a `StatementCreate` body. Re-resolves the predicate when the
@@ -1427,12 +1467,22 @@ impl super::PhaseReplay for MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         use brain_storage::wal::kinds::WalRecordKind;
         match record.kind {
-            WalRecordKind::EntityCreate => self.apply_entity_create(lsn, &record.body),
-            WalRecordKind::EntityUpdate => self.apply_entity_update(lsn, &record.body),
-            WalRecordKind::EntityRename => self.apply_entity_rename(lsn, &record.body),
-            WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, &record.body),
-            WalRecordKind::EntityUnmerge => self.apply_entity_unmerge(lsn, &record.body),
-            WalRecordKind::EntityTombstone => self.apply_entity_tombstone(lsn, &record.body),
+            WalRecordKind::EntityCreate => {
+                self.apply_entity_create(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::EntityUpdate => {
+                self.apply_entity_update(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::EntityRename => {
+                self.apply_entity_rename(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, timestamp_ns, &record.body),
+            WalRecordKind::EntityUnmerge => {
+                self.apply_entity_unmerge(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::EntityTombstone => {
+                self.apply_entity_tombstone(lsn, timestamp_ns, &record.body)
+            }
             WalRecordKind::StatementCreate => {
                 self.apply_statement_create(lsn, timestamp_ns, &record.body)
             }
@@ -1855,7 +1905,7 @@ mod tests {
         let orphan_id = orphan.id;
 
         let body = create_body(&orphan, test_scope());
-        db.apply_entity_create(180, &body)
+        db.apply_entity_create(180, NOW, &body)
             .expect("a create naming a dropped type must be skipped, not abort the shard");
 
         let rtxn = db.read_txn().unwrap();
@@ -1876,7 +1926,7 @@ mod tests {
         let id = e.id;
 
         let body = create_body(&e, test_scope());
-        db.apply_entity_create(181, &body).unwrap();
+        db.apply_entity_create(181, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         assert!(
@@ -1893,7 +1943,7 @@ mod tests {
         let id = e.id;
 
         let body = create_body(&e, test_scope());
-        db.apply_entity_create(10, &body).unwrap();
+        db.apply_entity_create(10, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id)
@@ -1942,7 +1992,7 @@ mod tests {
         let winner = person_entity("Priya Patel");
         let winner_id = winner.id;
         let winner_body = create_body(&winner, test_scope());
-        db.apply_entity_create(10, &winner_body).unwrap();
+        db.apply_entity_create(10, NOW, &winner_body).unwrap();
 
         // The duplicate attempt: SAME canonical name, DIFFERENT id, exactly
         // as the write path mints it before the apply refuses.
@@ -1951,7 +2001,7 @@ mod tests {
         assert_ne!(refused_id, winner_id, "the attempt carries its own id");
         let refused_body = create_body(&refused, test_scope());
 
-        db.apply_entity_create(11, &refused_body)
+        db.apply_entity_create(11, NOW, &refused_body)
             .expect("a refused create must be skipped on replay, not abort the shard");
 
         let rtxn = db.read_txn().unwrap();
@@ -1973,11 +2023,11 @@ mod tests {
         let id = e.id;
         let body = create_body(&e, test_scope());
 
-        db.apply_entity_create(10, &body).unwrap();
+        db.apply_entity_create(10, NOW, &body).unwrap();
         // Second apply (re-replay) must not error on the duplicate name
         // tag and must leave state unchanged: the mention is keyed on
         // (entity, instant, subject, memory), so it overwrites itself.
-        db.apply_entity_create(10, &body).unwrap();
+        db.apply_entity_create(10, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id)
@@ -2016,9 +2066,9 @@ mod tests {
         }
 
         let body = own_entity_tombstone(id, NOW + 999);
-        db.apply_entity_tombstone(11, &body).unwrap();
+        db.apply_entity_tombstone(11, NOW, &body).unwrap();
         // Re-replay: still succeeds (row persists, teardown is a no-op).
-        db.apply_entity_tombstone(11, &body).unwrap();
+        db.apply_entity_tombstone(11, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id)
@@ -2044,14 +2094,14 @@ mod tests {
         // path refused — the exact pair the API produces.
         let winner = person_entity("Priya Patel");
         let winner_id = winner.id;
-        db.apply_entity_create(10, &create_body(&winner, test_scope()))
+        db.apply_entity_create(10, NOW, &create_body(&winner, test_scope()))
             .unwrap();
         let refused = person_entity("Priya Patel");
         let refused_id = refused.id;
-        db.apply_entity_create(11, &create_body(&refused, test_scope()))
+        db.apply_entity_create(11, NOW, &create_body(&refused, test_scope()))
             .unwrap();
 
-        db.apply_entity_tombstone(12, &own_entity_tombstone(refused_id, NOW + 5))
+        db.apply_entity_tombstone(12, NOW, &own_entity_tombstone(refused_id, NOW + 5))
             .expect("a refused tombstone must not fail the boot");
 
         let rtxn = db.read_txn().unwrap();
@@ -2076,7 +2126,7 @@ mod tests {
         let absent = EntityId::new();
 
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
-            db.apply_entity_tombstone(77, &own_entity_tombstone(absent, NOW + 5))
+            db.apply_entity_tombstone(77, NOW, &own_entity_tombstone(absent, NOW + 5))
         });
         outcome.expect("a refused tombstone must not fail the boot");
 
@@ -2128,9 +2178,10 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_tombstone(
                 50,
+                NOW,
                 &entity_tombstone_from(sibling_space_scope(), defended_id, NOW + 5),
             )?;
-            db.apply_entity_tombstone(51, &own_entity_tombstone(retired_id, NOW + 6))
+            db.apply_entity_tombstone(51, NOW, &own_entity_tombstone(retired_id, NOW + 6))
         });
         outcome.expect("a cross-tenant tombstone must not fail the boot");
 
@@ -2199,6 +2250,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_tombstone(
                 52,
+                NOW,
                 &entity_tombstone_from(other_namespace_scope(), id, NOW + 5),
             )
         });
@@ -2243,7 +2295,7 @@ mod tests {
 
         let zero = RowScope::from_bytes(0, crate::tables::scope::SPACE_BASE);
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
-            db.apply_entity_tombstone(53, &entity_tombstone_from(zero, id, NOW + 5))
+            db.apply_entity_tombstone(53, NOW, &entity_tombstone_from(zero, id, NOW + 5))
         });
         outcome.expect("a zero-scope tombstone must not fail the boot");
         assert_eq!(
@@ -2266,7 +2318,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
         let err = db
-            .apply_entity_tombstone(10, &[0xFF, 0x00, 0x13, 0x37])
+            .apply_entity_tombstone(10, NOW, &[0xFF, 0x00, 0x13, 0x37])
             .expect_err("an undecodable body is damage, not a refusal");
         assert!(
             matches!(err, MetadataSinkError::Corruption(ref m) if m.contains("entity_tombstone decode")),
@@ -2360,21 +2412,24 @@ mod tests {
             .unwrap();
         }
         wtxn.commit().unwrap();
-        db.apply_entity_tombstone(20, &own_entity_tombstone(retired.id, NOW + 10))
+        db.apply_entity_tombstone(20, NOW, &own_entity_tombstone(retired.id, NOW + 10))
             .unwrap();
         db.apply_entity_merge(
             21,
+            NOW,
             &entity_merge_from(test_scope(), source.id, target.id, NOW + 11),
         )
         .unwrap();
 
         db.apply_entity_update(
             18,
+            NOW,
             &entity_update_from(test_scope(), retired.id, "Earlier Update", NOW + 1),
         )
         .unwrap();
         db.apply_entity_rename(
             19,
+            NOW,
             &entity_rename_from(test_scope(), source.id, "Earlier Rename", NOW + 2),
         )
         .unwrap();
@@ -2394,6 +2449,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_update(
                 10,
+                NOW,
                 &entity_update_from(test_scope(), absent, "Priya P. Patel", NOW + 60),
             )
         });
@@ -2420,6 +2476,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_rename(
                 10,
+                NOW,
                 &entity_rename_from(test_scope(), absent, "Priya P. Patel", NOW + 60),
             )
         });
@@ -2477,6 +2534,7 @@ mod tests {
         use crate::recovery::phase_bodies::{encode_entity_rename, EntityRenameBody};
         db.apply_entity_rename(
             10,
+            NOW,
             &encode_entity_rename(&EntityRenameBody {
                 id: mover_id.to_bytes(),
                 namespace_id: test_scope().namespace_id,
@@ -2535,11 +2593,11 @@ mod tests {
             space_id: test_scope().space_id_bytes,
             mention: mention_body("Priya P. Patel", NOW + 60),
         });
-        db.apply_entity_update(12, &body).unwrap();
+        db.apply_entity_update(12, NOW, &body).unwrap();
         // Re-replay: the mention is keyed on (entity, instant, subject,
         // memory), so a second apply overwrites its own row. No guard and
         // no churn.
-        db.apply_entity_update(12, &body).unwrap();
+        db.apply_entity_update(12, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), id)
@@ -2609,7 +2667,7 @@ mod tests {
             space_id: test_scope().space_id_bytes,
             mention: mention_body(fixture_name(&winner), NOW + 60),
         });
-        db.apply_entity_update(42, &body)
+        db.apply_entity_update(42, NOW, &body)
             .expect("a refused update must be skipped on replay, not abort the shard");
 
         let rtxn = db.read_txn().unwrap();
@@ -2675,7 +2733,7 @@ mod tests {
             space_id: test_scope().space_id_bytes,
             mention: mention_body(fixture_name(&winner), NOW + 60),
         });
-        db.apply_entity_rename(42, &body)
+        db.apply_entity_rename(42, NOW, &body)
             .expect("a refused rename must be skipped on replay, not abort the shard");
 
         let rtxn = db.read_txn().unwrap();
@@ -2726,11 +2784,11 @@ mod tests {
             space_id: test_scope().space_id_bytes,
             mention: mention_body("Priya P. Patel", NOW + 30),
         });
-        db.apply_entity_rename(13, &body).unwrap();
+        db.apply_entity_rename(13, NOW, &body).unwrap();
         // Re-replay: the second apply finds the tag already its own and
         // falls through to the mention write, which is idempotent on its
         // own key. No guard needed.
-        db.apply_entity_rename(13, &body).unwrap();
+        db.apply_entity_rename(13, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         // A rename moves the IDENTITY TAG, which is what resolution keys
@@ -2816,9 +2874,9 @@ mod tests {
             actor_space: [0u8; 16],
             grace_seconds: 7 * 24 * 60 * 60,
         });
-        db.apply_entity_merge(14, &body).unwrap();
+        db.apply_entity_merge(14, NOW, &body).unwrap();
         // Re-replay: the merged_into guard skips the re-merge; no error.
-        db.apply_entity_merge(14, &body).unwrap();
+        db.apply_entity_merge(14, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), merged_id)
@@ -2892,9 +2950,10 @@ mod tests {
         });
 
         // The live sequence, in order.
-        db.apply_entity_merge(445, &merge_body).unwrap();
+        db.apply_entity_merge(445, NOW, &merge_body).unwrap();
         db.apply_entity_unmerge(
             446,
+            NOW,
             &encode_entity_unmerge(&EntityUnmergeBody {
                 merged: merged_id.to_bytes(),
                 namespace_id: test_scope().namespace_id,
@@ -2906,13 +2965,13 @@ mod tests {
         )
         .unwrap();
         for (lsn, id) in [(447, merged_id), (448, survivor_id)] {
-            db.apply_entity_tombstone(lsn, &own_entity_tombstone(id, NOW + 300))
+            db.apply_entity_tombstone(lsn, NOW, &own_entity_tombstone(id, NOW + 300))
                 .unwrap();
         }
 
         // Recovery replays from before the checkpoint — the merge record
         // comes round again, now against tombstoned rows.
-        db.apply_entity_merge(445, &merge_body)
+        db.apply_entity_merge(445, NOW, &merge_body)
             .expect("a merge that no longer applies must not fail recovery");
 
         // Skipped, not applied: the tombstones are still the truth.
@@ -2967,7 +3026,7 @@ mod tests {
             actor_space: [0u8; 16],
             grace_seconds: 7 * 24 * 60 * 60,
         });
-        db.apply_entity_merge(500, &self_merge)
+        db.apply_entity_merge(500, NOW, &self_merge)
             .expect("a refused merge must not fail recovery");
 
         // And one whose confidence never cleared the threshold.
@@ -3002,7 +3061,7 @@ mod tests {
             actor_space: [0u8; 16],
             grace_seconds: 7 * 24 * 60 * 60,
         });
-        db.apply_entity_merge(501, &low_confidence)
+        db.apply_entity_merge(501, NOW, &low_confidence)
             .expect("a refused merge must not fail recovery");
 
         let rtxn = db.read_txn().unwrap();
@@ -3055,6 +3114,7 @@ mod tests {
         }
         db.apply_entity_merge(
             14,
+            NOW,
             &encode_entity_merge(&EntityMergeBody {
                 source: merged_id.to_bytes(),
                 target: survivor_id.to_bytes(),
@@ -3080,9 +3140,9 @@ mod tests {
             actor_space: [0u8; 16],
             at_unix_nanos: NOW + 200,
         });
-        db.apply_entity_unmerge(15, &body).unwrap();
+        db.apply_entity_unmerge(15, NOW, &body).unwrap();
         // Re-replay: the merged_into guard skips re-unmerging; no error.
-        db.apply_entity_unmerge(15, &body).unwrap();
+        db.apply_entity_unmerge(15, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = entity_get(&rtxn, &keys(), merged_id)
@@ -3137,12 +3197,14 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_update(
                 60,
+                NOW,
                 &entity_update_from(sibling_space_scope(), defended_id, "Taken Over", NOW + 5),
             )
         });
         outcome.expect("a cross-space update must not fail the boot");
         db.apply_entity_update(
             61,
+            NOW,
             &entity_update_from(test_scope(), updated_id, "Updated By Owner", NOW + 5),
         )
         .expect("the owner may update its own entity");
@@ -3215,6 +3277,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_update(
                 62,
+                NOW,
                 &entity_update_from(other_namespace_scope(), id, "Taken Over", NOW + 5),
             )
         });
@@ -3263,7 +3326,11 @@ mod tests {
 
         let zero = RowScope::from_bytes(0, crate::tables::scope::SPACE_BASE);
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
-            db.apply_entity_update(63, &entity_update_from(zero, id, "Taken Over", NOW + 5))
+            db.apply_entity_update(
+                63,
+                NOW,
+                &entity_update_from(zero, id, "Taken Over", NOW + 5),
+            )
         });
         outcome.expect("a zero-scope update must not fail the boot");
         assert_eq!(
@@ -3314,12 +3381,14 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_rename(
                 64,
+                NOW,
                 &entity_rename_from(sibling_space_scope(), defended_id, "Taken Over", NOW + 5),
             )
         });
         outcome.expect("a cross-space rename must not fail the boot");
         db.apply_entity_rename(
             65,
+            NOW,
             &entity_rename_from(test_scope(), renamed_id, "Renamed By Owner", NOW + 5),
         )
         .expect("the owner may rename its own entity");
@@ -3393,6 +3462,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_rename(
                 66,
+                NOW,
                 &entity_rename_from(other_namespace_scope(), id, "Taken Over", NOW + 5),
             )
         });
@@ -3439,7 +3509,11 @@ mod tests {
 
         let zero = RowScope::from_bytes(0, crate::tables::scope::SPACE_BASE);
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
-            db.apply_entity_rename(67, &entity_rename_from(zero, id, "Taken Over", NOW + 5))
+            db.apply_entity_rename(
+                67,
+                NOW,
+                &entity_rename_from(zero, id, "Taken Over", NOW + 5),
+            )
         });
         outcome.expect("a zero-scope rename must not fail the boot");
         assert_eq!(
@@ -3496,12 +3570,14 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_merge(
                 70,
+                NOW,
                 &entity_merge_from(other_namespace_scope(), defended_id, survivor_id, NOW + 100),
             )
         });
         outcome.expect("a cross-namespace merge must not fail the boot");
         db.apply_entity_merge(
             71,
+            NOW,
             &entity_merge_from(test_scope(), own_merged_id, own_survivor_id, NOW + 100),
         )
         .expect("the owner may merge its own pair");
@@ -3590,6 +3666,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_merge(
                 72,
+                NOW,
                 &entity_merge_from(test_scope(), source_id, survivor_id, NOW + 100),
             )
         });
@@ -3653,6 +3730,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_merge(
                 74,
+                NOW,
                 &entity_merge_from(test_scope(), source_id, survivor_id, NOW + 100),
             )
         });
@@ -3705,6 +3783,7 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_merge(
                 73,
+                NOW,
                 &entity_merge_from(zero, merged_id, survivor_id, NOW + 100),
             )
         });
@@ -3763,6 +3842,7 @@ mod tests {
         ] {
             db.apply_entity_merge(
                 lsn,
+                NOW,
                 &entity_merge_from(test_scope(), source, target, NOW + 100),
             )
             .expect("the owner's merges are legitimate");
@@ -3771,12 +3851,14 @@ mod tests {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_entity_unmerge(
                 82,
+                NOW,
                 &entity_unmerge_from(other_namespace_scope(), defended_id, NOW + 200),
             )
         });
         outcome.expect("a cross-namespace unmerge must not fail the boot");
         db.apply_entity_unmerge(
             83,
+            NOW,
             &entity_unmerge_from(test_scope(), own_merged_id, NOW + 200),
         )
         .expect("the owner may reverse its own merge");
@@ -3839,13 +3921,14 @@ mod tests {
         }
         db.apply_entity_merge(
             84,
+            NOW,
             &entity_merge_from(test_scope(), merged_id, survivor_id, NOW + 100),
         )
         .unwrap();
 
         let zero = RowScope::from_bytes(0, crate::tables::scope::SPACE_BASE);
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
-            db.apply_entity_unmerge(85, &entity_unmerge_from(zero, merged_id, NOW + 200))
+            db.apply_entity_unmerge(85, NOW, &entity_unmerge_from(zero, merged_id, NOW + 200))
         });
         outcome.expect("a zero-scope unmerge must not fail the boot");
         assert_eq!(
@@ -3897,18 +3980,22 @@ mod tests {
             crate::recovery::log_capture::capture(|| -> Result<(), MetadataSinkError> {
                 db.apply_entity_update(
                     90,
+                    NOW,
                     &entity_update_from(test_scope(), survivor_id, "Survivor Updated", NOW + 5),
                 )?;
                 db.apply_entity_rename(
                     91,
+                    NOW,
                     &entity_rename_from(test_scope(), survivor_id, "Survivor Renamed", NOW + 10),
                 )?;
                 db.apply_entity_merge(
                     92,
+                    NOW,
                     &entity_merge_from(test_scope(), merged_id, survivor_id, NOW + 100),
                 )?;
                 db.apply_entity_unmerge(
                     93,
+                    NOW,
                     &entity_unmerge_from(test_scope(), merged_id, NOW + 200),
                 )
             });
@@ -4502,7 +4589,7 @@ define predicate admires {
         let subject_entity = person_entity("Replay Subject");
         let subject_id = subject_entity.id;
         let entity_body = create_body(&subject_entity, scope);
-        db.apply_entity_create(30, &entity_body).unwrap();
+        db.apply_entity_create(30, NOW, &entity_body).unwrap();
 
         // 2. Replay a schemaless statement about that subject.
         let s = schemaless_statement(subject_id);
@@ -4812,13 +4899,17 @@ define predicate admires {
         seed_sources(&replay);
         let replay_all = || {
             replay
-                .apply_entity_create(10, &create_body(&survivor, scope))
+                .apply_entity_create(10, NOW, &create_body(&survivor, scope))
                 .unwrap();
             replay
-                .apply_entity_create(11, &create_body(&merged, scope))
+                .apply_entity_create(11, NOW, &create_body(&merged, scope))
                 .unwrap();
             replay
-                .apply_entity_rename(12, &entity_rename_from(scope, merged.id, alias, NOW + 1))
+                .apply_entity_rename(
+                    12,
+                    NOW,
+                    &entity_rename_from(scope, merged.id, alias, NOW + 1),
+                )
                 .unwrap();
             for (lsn, name, statement) in [(13, "kept", &kept), (14, "forgotten", &forgotten)] {
                 let body = encode_statement_create(&StatementCreateBody {
@@ -4831,6 +4922,7 @@ define predicate admires {
             replay
                 .apply_entity_merge(
                     15,
+                    NOW,
                     &entity_merge_from(scope, merged.id, survivor.id, NOW + 2),
                 )
                 .unwrap();
@@ -4859,7 +4951,7 @@ define predicate admires {
         let subject_entity = person_entity("Session Replay Subject");
         let subject_id = subject_entity.id;
         let entity_body = create_body(&subject_entity, scope);
-        db.apply_entity_create(40, &entity_body).unwrap();
+        db.apply_entity_create(40, NOW, &entity_body).unwrap();
 
         let source_text = "Session Replay Subject likes blue.";
         let source = brain_core::MemoryId::pack(scope.namespace_id, 41, 1);

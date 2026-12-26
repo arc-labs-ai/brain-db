@@ -55,7 +55,8 @@ use super::ops::{
 use super::wtxn_rows::mark_orphaned;
 use crate::db::MetadataDb;
 use crate::tables::entity::{
-    flags, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
+    flags, put_alias_binding, put_name_binding, remove_name_binding, track_alias_binding,
+    ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
     ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
 };
 use crate::tables::entity_mention::{
@@ -235,16 +236,15 @@ impl<'a> EntityTagReindex<'a> {
                 for spelling in spellings {
                     let alias = under_new.name_tag(entity_type, &normalize_name(&spelling))?;
                     if alias != new_tag {
-                        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
-                        t.insert(
-                            &(
+                        put_alias_binding(
+                            wtxn,
+                            (
                                 self.scope.namespace_id,
                                 self.scope.space_id_bytes,
                                 row.entity_type_id,
                                 alias,
                                 row.entity_id_bytes,
                             ),
-                            &(),
                         )?;
                     }
                     super::subject_names::index_subject_name(
@@ -400,12 +400,16 @@ fn drop_tags_of(wtxn: &WriteTransaction, row: &EntityMetadata) -> Result<(), Ent
     let scope = row.scope();
     {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.entity_type_id,
-            row.name_tag,
-        ))?;
+        remove_name_binding(
+            wtxn,
+            &mut t,
+            (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                row.entity_type_id,
+                row.name_tag,
+            ),
+        )?;
     }
     let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
     let lo = (
@@ -423,7 +427,8 @@ fn drop_tags_of(wtxn: &WriteTransaction, row: &EntityMetadata) -> Result<(), Ent
         [0xFFu8; 16],
     );
     for entry in t.extract_if(lo..=hi, |key, _| key.4 == row.entity_id_bytes)? {
-        entry?;
+        let (key, _) = entry?;
+        track_alias_binding(wtxn, key.value())?;
     }
     Ok(())
 }
@@ -455,7 +460,7 @@ fn claim_tag(
             });
         }
     }
-    t.insert(&key, &row.entity_id_bytes)?;
+    put_name_binding(wtxn, &mut t, key, row.entity_id_bytes)?;
     Ok(())
 }
 

@@ -58,7 +58,8 @@ use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
 
 use crate::assertion_ports::AdmissionInput;
 use crate::tables::entity::{
-    flags, kind_vote_key, merged_from_bounds, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata,
+    flags, kind_vote_key, merged_from_bounds, put_alias_binding, put_name_binding,
+    remove_name_binding, track_alias_binding, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata,
     KindEvidence, MergedFromKey, RenderedName, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
     ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE, ENTITY_KIND_VOTES_TABLE,
     ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
@@ -609,16 +610,15 @@ fn index_spelling(
     let scope = row.scope();
     let tag = keys.name_tag(row.entity_type(), &normalize_name(spelling))?;
     if tag != row.name_tag {
-        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
-        t.insert(
-            &(
+        put_alias_binding(
+            wtxn,
+            (
                 scope.namespace_id,
                 scope.space_id_bytes,
                 row.entity_type_id,
                 tag,
                 row.entity_id_bytes,
             ),
-            &(),
         )?;
     }
     let trigrams = super::trigram::extract_trigrams(&normalize_name(spelling));
@@ -2548,7 +2548,7 @@ fn put_tagged_identity(
     }
     {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
-        t.insert(&tag_key, &row.entity_id_bytes)?;
+        put_name_binding(wtxn, &mut t, tag_key, row.entity_id_bytes)?;
     }
     // By-(scope, type) listing index — the capped ENTITY_LIST walk
     // range-scans this instead of the cross-tenant primary table.
@@ -2884,7 +2884,7 @@ pub fn entity_retype(
                 existing: EntityId::from(bytes),
             });
         }
-        t.insert(&key, &current.entity_id_bytes)?;
+        put_name_binding(wtxn, &mut t, key, current.entity_id_bytes)?;
     }
 
     {
@@ -3017,26 +3017,29 @@ pub fn entity_rename(
 
     {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            entity_type.raw(),
-            old_tag,
-        ))?;
-        t.insert(&key, &next.entity_id_bytes)?;
+        remove_name_binding(
+            wtxn,
+            &mut t,
+            (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                entity_type.raw(),
+                old_tag,
+            ),
+        )?;
+        put_name_binding(wtxn, &mut t, key, next.entity_id_bytes)?;
     }
     // The displaced spelling keeps resolving, as an alias.
     if had_name_tag {
-        let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
-        t.insert(
-            &(
+        put_alias_binding(
+            wtxn,
+            (
                 scope.namespace_id,
                 scope.space_id_bytes,
                 entity_type.raw(),
                 old_tag,
                 next.entity_id_bytes,
             ),
-            &(),
         )?;
     }
 
@@ -3118,12 +3121,16 @@ pub fn teardown_resolver_indexes(
     let scope = row.scope();
     if row.has_name_tag() {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.entity_type_id,
-            row.name_tag,
-        ))?;
+        remove_name_binding(
+            wtxn,
+            &mut t,
+            (
+                scope.namespace_id,
+                scope.space_id_bytes,
+                row.entity_type_id,
+                row.name_tag,
+            ),
+        )?;
     }
     {
         let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
@@ -3150,7 +3157,9 @@ pub fn teardown_resolver_indexes(
             }
         }
         for v in victims {
-            t.remove(&v)?;
+            if t.remove(v)?.is_some() {
+                track_alias_binding(wtxn, v)?;
+            }
         }
     }
     super::subject_names::unindex_subject_names(wtxn, scope, row.entity_id())?;

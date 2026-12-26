@@ -56,7 +56,9 @@ pub fn index_subject_name(
     let entity = entity.to_bytes();
     let mut forward = wtxn.open_table(SUBJECT_NAMES_TABLE)?;
     let mut reverse = wtxn.open_table(SUBJECT_NAMES_BY_ENTITY_TABLE)?;
-    forward.insert((ns, space, tag, entity), ())?;
+    if forward.insert((ns, space, tag, entity), ())?.is_none() {
+        track(wtxn, scope, tag, EntityId::from_bytes(entity))?;
+    }
     reverse.insert((ns, space, entity, tag), ())?;
     Ok(())
 }
@@ -74,9 +76,26 @@ pub fn unindex_subject_names(
     let range = (ns, space, entity, [0; 32])..=(ns, space, entity, [0xFF; 32]);
     for entry in reverse.extract_if(range, |_, _| true)? {
         let (key, _) = entry?;
-        forward.remove((ns, space, key.value().3, entity))?;
+        let tag = key.value().3;
+        if forward.remove((ns, space, tag, entity))?.is_some() {
+            track(wtxn, scope, tag, EntityId::from_bytes(entity))?;
+        }
     }
     Ok(())
+}
+
+fn track(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    name_tag: NameTag,
+    entity: EntityId,
+) -> Result<(), redb::StorageError> {
+    crate::snapshot::GraphVersionEdits::track(
+        txn,
+        scope,
+        crate::VersionRow::SubjectName { name_tag, entity },
+    )
+    .map_err(crate::snapshot::version_storage_error)
 }
 
 pub struct SubjectNames {

@@ -821,13 +821,15 @@ impl RealWriterHandle {
             // redb work rather than overlap.
             let apply_timer = metrics.stages().start(WriteStage::RedbApply);
             let mut acks = Vec::with_capacity(write.phases.len());
-            let mut statements = appended.statements.into_iter().peekable();
+            let mut publications = appended.publications.into_iter().peekable();
             for (index, phase) in write.phases.iter().enumerate() {
-                let publication = statements.next_if(|publication| publication.index == index);
+                let publication = publications.next_if(|publication| publication.index == index);
                 let result = if let Some(publication) = publication {
-                    wtxn.with_statement_versions(|txn| {
+                    let apply = |txn: &brain_metadata::StatementWriteTransaction| {
                         let ack = dispatch(txn, &store, phase, &write)?;
-                        if !publication.requires_change || txn.has_statement_version_changes() {
+                        if !matches!(publication.kind, PublicationKind::ChangedStatement)
+                            || txn.has_statement_version_changes()
+                        {
                             txn.stage_statement_publication(
                                 RowScope::new(write.namespace, write.space_id),
                                 publication.lsn,
@@ -840,7 +842,16 @@ impl RealWriterHandle {
                             )?;
                         }
                         Ok(ack)
-                    })
+                    };
+                    if matches!(publication.kind, PublicationKind::Graph) {
+                        wtxn.with_graph_versions(
+                            RowScope::new(write.namespace, write.space_id),
+                            ApplyError::from,
+                            apply,
+                        )
+                    } else {
+                        wtxn.with_statement_versions(apply)
+                    }
                 } else {
                     dispatch(&wtxn, &store, phase, &write)
                 };
@@ -1096,17 +1107,24 @@ fn record_phase_outcomes(
 #[derive(Default)]
 struct AppendedWrite {
     range: Option<(Lsn, Lsn)>,
-    statements: Vec<StatementPublication>,
+    publications: Vec<PhasePublication>,
 }
 
-struct StatementPublication {
+struct PhasePublication {
     index: usize,
     lsn: Lsn,
-    requires_change: bool,
+    kind: PublicationKind,
+}
+
+#[derive(Clone, Copy)]
+enum PublicationKind {
+    Statement,
+    ChangedStatement,
+    Graph,
 }
 
 /// Append the mapped phases in write order. The first LSN stamps published
-/// events and the last advances the commit watermark. Each statement phase
+/// events and the last advances the commit watermark. Each publishing phase
 /// retains its own LSN, including inside a multi-phase WAL envelope.
 async fn wal_append_for_write(
     writer: &RealWriterHandle,
@@ -1126,7 +1144,7 @@ async fn wal_append_for_write(
     // in logs without raising the alert ceiling.
     let metrics = writer.writer_metrics();
     let mut mapped: Vec<WalPayload> = Vec::with_capacity(write.phases.len());
-    let mut statement_records = Vec::new();
+    let mut published_records = Vec::new();
     for (index, phase) in write.phases.iter().enumerate() {
         match phase_to_wal_payload(phase, write, keys).map_err(|e| match e {
             WalMapError::EncodeSeal(e) => WriterError::Internal(format!("metadata: {e}")),
@@ -1140,19 +1158,41 @@ async fn wal_append_for_write(
             }
         })? {
             Some(payload) => {
-                if let WalPayload::PhaseBody(record) = &payload {
-                    match record.kind {
+                match &payload {
+                    WalPayload::RelationLink(_)
+                    | WalPayload::RelationSupersede(_)
+                    | WalPayload::RelationTombstone(_) => {
+                        published_records.push((index, mapped.len(), PublicationKind::Graph));
+                    }
+                    WalPayload::PhaseBody(record) => match record.kind {
+                        WalRecordKind::EntityCreate
+                        | WalRecordKind::EntityUpdate
+                        | WalRecordKind::EntityRename
+                        | WalRecordKind::EntityMerge
+                        | WalRecordKind::EntityUnmerge
+                        | WalRecordKind::EntityTombstone => {
+                            published_records.push((index, mapped.len(), PublicationKind::Graph));
+                        }
                         WalRecordKind::StatementCreate | WalRecordKind::StatementSupersede => {
-                            statement_records.push((index, mapped.len(), false));
+                            published_records.push((
+                                index,
+                                mapped.len(),
+                                PublicationKind::Statement,
+                            ));
                         }
                         WalRecordKind::StatementTombstone
                         | WalRecordKind::StatementResolveConflict
                         | WalRecordKind::StatementVoid
                         | WalRecordKind::StatementRetier => {
-                            statement_records.push((index, mapped.len(), true));
+                            published_records.push((
+                                index,
+                                mapped.len(),
+                                PublicationKind::ChangedStatement,
+                            ));
                         }
                         _ => {}
-                    }
+                    },
+                    _ => {}
                 }
                 mapped.push(payload);
             }
@@ -1217,20 +1257,16 @@ async fn wal_append_for_write(
         .stages()
         .record(WriteStage::WalAppend, append_started.elapsed());
     let lsns = append_result.map_err(writer_error_from_wal_sink)?;
-    let mut statements = Vec::with_capacity(statement_records.len());
-    for (index, record, requires_change) in statement_records {
+    let mut publications = Vec::with_capacity(published_records.len());
+    for (index, record, kind) in published_records {
         let lsn = lsns.get(record + envelope).copied().ok_or_else(|| {
-            WriterError::Internal("WAL append returned no LSN for a statement phase".into())
+            WriterError::Internal("WAL append returned no LSN for a publishing phase".into())
         })?;
-        statements.push(StatementPublication {
-            index,
-            lsn,
-            requires_change,
-        });
+        publications.push(PhasePublication { index, lsn, kind });
     }
     Ok(AppendedWrite {
         range: lsns.first().copied().zip(lsns.last().copied()),
-        statements,
+        publications,
     })
 }
 

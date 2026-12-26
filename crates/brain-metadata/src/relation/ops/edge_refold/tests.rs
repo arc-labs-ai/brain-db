@@ -406,3 +406,105 @@ proptest! {
         prop_assert_eq!(shuffled, strict, "arrival order {:?}", arrival);
     }
 }
+
+#[test]
+fn refold_replay_preserves_relation_versions() {
+    use brain_storage::wal::Lsn;
+
+    use crate::tables::relation::RelationVersion;
+    use crate::{VersionRead, VersionRow};
+
+    let (_live_dir, live, live_pair) = store("inlet", "outlet", "connects");
+    let (replay_dir, replay, replay_pair) = store("inlet", "outlet", "connects");
+    let later = stated(0x0B, Polarity::Affirmed, Modality::Actual);
+    let earlier = stated(0x0A, Polarity::Affirmed, Modality::Planned);
+    let frames = [(later, 3, 1, T0 + 10), (earlier, 1, 2, T0 + 11)];
+    let apply = |txn: &crate::StatementWriteTransaction, pair, row, origin| {
+        let mut relation = relation(pair, row, origin);
+        relation.valid_to_unix_nanos = Some(T0 + 20);
+        relation_create_ordered(
+            txn,
+            scope(),
+            &RelationAttribution::Unattributed,
+            SessionId::NONE,
+            &relation,
+            RelationOrder::Origin {
+                claim: OriginKey::new(origin).unwrap().claim(0),
+                at_unix_nanos: T0 + origin,
+            },
+        )?;
+        Ok::<_, crate::relation::ops::RelationOpError>(())
+    };
+    for (row, origin, lsn, prepared_at) in frames {
+        let txn = live.statement_write_txn().unwrap();
+        txn.with_graph_versions(
+            scope(),
+            crate::relation::ops::RelationOpError::from,
+            |txn| apply(txn, live_pair, row, origin),
+        )
+        .unwrap();
+        txn.stage_record_publication(scope(), Lsn(lsn), 0, prepared_at)
+            .unwrap();
+        txn.commit().unwrap();
+        replay
+            .replay_graph_member(scope(), lsn, prepared_at, |txn| {
+                apply(txn, replay_pair, row, origin).unwrap();
+                Ok(true)
+            })
+            .unwrap();
+    }
+
+    replay
+        .replay_graph_member(scope(), 1, T0 + 10, |_| {
+            panic!("a covered member must leave the refold untouched")
+        })
+        .unwrap();
+    drop(replay);
+    let replay = crate::MetadataDb::open(replay_dir.path().join("md.redb")).unwrap();
+    let later_key = VersionRow::Relation(RelationId::from([later.id; 16]));
+    let earlier_key = VersionRow::Relation(RelationId::from([earlier.id; 16]));
+    for db in [&live, &replay] {
+        let read = db.read_txn().unwrap();
+        let before = VersionRead::open(&read, scope(), Some(T0 + 10)).unwrap();
+        let original = before.image(later_key).unwrap().unwrap();
+        assert_eq!(
+            original.header().recorded_until().unwrap().wal_order(),
+            (2, 0)
+        );
+        assert_eq!(
+            RelationVersion::open(&original).unwrap().supersedes_bytes,
+            None
+        );
+        assert_eq!(original.header().validity().to(), Some(T0 + 20));
+        assert!(before.image(earlier_key).unwrap().is_none());
+
+        let after = VersionRead::open(&read, scope(), Some(T0 + 11)).unwrap();
+        let later_image = after.image(later_key).unwrap().unwrap();
+        let row = RelationVersion::open(&later_image).unwrap();
+        assert_eq!(row.supersedes_bytes, Some([earlier.id; 16]));
+        assert_eq!(row.chain_root_bytes, [earlier.id; 16]);
+        assert_eq!(
+            later_image.header().id().recorded_from().wal_order(),
+            (2, 0)
+        );
+        assert!(after.visible(earlier_key, Some(T0 + 2)).unwrap().is_some());
+        assert!(after.visible(earlier_key, Some(T0 + 3)).unwrap().is_none());
+        let other = VersionRead::open(
+            &read,
+            RowScope::from_bytes(scope().namespace_id, [0; 16]),
+            None,
+        )
+        .unwrap();
+        assert!(other.image(later_key).unwrap().is_none());
+    }
+
+    let txn = replay.write_txn().unwrap();
+    crate::relation::purge_relation(&txn, scope(), RelationId::from([later.id; 16])).unwrap();
+    txn.commit().unwrap();
+    let read = replay.read_txn().unwrap();
+    let before = VersionRead::open(&read, scope(), Some(T0 + 10)).unwrap();
+    assert!(before.image(later_key).unwrap().is_none());
+    let after = VersionRead::open(&read, scope(), Some(T0 + 11)).unwrap();
+    assert!(after.image(later_key).unwrap().is_none());
+    assert!(after.image(earlier_key).unwrap().is_some());
+}

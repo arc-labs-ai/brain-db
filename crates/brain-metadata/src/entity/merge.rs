@@ -3155,6 +3155,10 @@ mod tests {
 
     #[test]
     fn unmerge_restores_rerouted_statements_and_relations() {
+        use crate::tables::{relation::RelationVersion, statement::StatementVersion};
+        use crate::{VersionRead, VersionRow};
+        use brain_storage::wal::Lsn;
+
         let dir = TempDir::new().unwrap();
         let mut db = fresh_db(&dir);
         let survivor = person("URSurvivor");
@@ -3171,30 +3175,66 @@ mod tests {
         let from_rel = make_relation(&db, rt, merged.id, other.id, false);
         let to_rel = make_relation(&db, rt, other.id, merged.id, false);
 
-        do_merge(&db, survivor.id, merged.id);
+        let keys = keys();
+        let scope = test_scope();
+        let merge = db.statement_write_txn().unwrap();
+        merge
+            .with_graph_versions(scope, EntityMergeOpError::from, |txn| {
+                merge_entity(
+                    txn,
+                    survivor.id,
+                    merged.id,
+                    0.99,
+                    "same identity".into(),
+                    MergeActor::Space([1; 16]),
+                    GRACE_SECS,
+                    LATER,
+                )
+            })
+            .unwrap();
+        merge
+            .stage_statement_publication(scope, Lsn(2), 0, LATER, Some(&keys))
+            .unwrap();
+        merge.commit().unwrap();
 
+        let undone_at = LATER + 1_000_000_000;
         // Unmerge within grace.
         {
             let wtxn = db.statement_write_txn().unwrap();
-            let restored = unmerge_entity(
-                &wtxn,
-                merged.id,
-                MergeActor::Space([2; 16]),
-                LATER + 1_000_000_000,
-            )
-            .unwrap();
+            let restored = wtxn
+                .with_graph_versions(scope, EntityMergeOpError::from, |txn| {
+                    unmerge_entity(txn, merged.id, MergeActor::Space([2; 16]), undone_at)
+                })
+                .unwrap();
+            wtxn.stage_statement_publication(scope, Lsn(3), 0, undone_at, Some(&keys))
+                .unwrap();
             assert_eq!(restored, survivor.id);
             wtxn.commit().unwrap();
         }
 
         let rtxn = db.read_txn().unwrap();
+        for (cutoff, owner) in [(LATER, survivor.id), (undone_at, merged.id)] {
+            let history = VersionRead::open(&rtxn, scope, Some(cutoff)).unwrap();
+            let subject = history
+                .visible(VersionRow::Statement(subj_fact), None)
+                .unwrap()
+                .unwrap();
+            let subject = StatementVersion::open(&subject, &keys).unwrap();
+            assert_eq!(subject.row().subject_entity_bytes, owner.to_bytes());
+            let relation = history
+                .visible(VersionRow::Relation(from_rel), None)
+                .unwrap()
+                .unwrap();
+            let relation = RelationVersion::open(&relation).unwrap();
+            assert_eq!(relation.entity_endpoints(), Some((owner, other.id)));
+        }
         // Merged resolves again (redirect cleared).
-        assert!(!entity_get(&rtxn, &keys(), merged.id)
+        assert!(!entity_get(&rtxn, &keys, merged.id)
             .unwrap()
             .unwrap()
             .is_merged());
         assert_eq!(
-            entity_get_resolved(&rtxn, &keys(), merged.id)
+            entity_get_resolved(&rtxn, &keys, merged.id)
                 .unwrap()
                 .unwrap()
                 .id,

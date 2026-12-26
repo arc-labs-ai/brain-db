@@ -101,6 +101,8 @@ pub fn purge_relation(
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
         t.remove_graph_row(wtxn, &relation_id.to_bytes())?;
     }
+    crate::snapshot::purge_row_versions(wtxn, scope, crate::VersionRow::Relation(relation_id))
+        .map_err(crate::snapshot::version_storage_error)?;
     Ok(true)
 }
 

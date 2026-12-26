@@ -574,6 +574,129 @@ pub struct RenderedName {
     pub last_recorded_at_unix_nanos: u64,
 }
 
+pub fn put_name_binding(
+    txn: &redb::WriteTransaction,
+    table: &mut redb::Table<'_, ByNameTagKey, [u8; 16]>,
+    key: ByNameTagKey,
+    entity: [u8; 16],
+) -> Result<(), redb::StorageError> {
+    let previous = table.insert(key, entity)?.map(|value| value.value());
+    if previous != Some(entity) {
+        if let Some(previous) = previous {
+            track_name_binding(txn, key, previous)?;
+        }
+        track_name_binding(txn, key, entity)?;
+    }
+    Ok(())
+}
+
+pub fn remove_name_binding(
+    txn: &redb::WriteTransaction,
+    table: &mut redb::Table<'_, ByNameTagKey, [u8; 16]>,
+    key: ByNameTagKey,
+) -> Result<(), redb::StorageError> {
+    if let Some(previous) = table.remove(key)? {
+        track_name_binding(txn, key, previous.value())?;
+    }
+    Ok(())
+}
+
+fn track_name_binding(
+    txn: &redb::WriteTransaction,
+    (namespace, space, entity_type, name_tag): ByNameTagKey,
+    entity: [u8; 16],
+) -> Result<(), redb::StorageError> {
+    crate::snapshot::GraphVersionEdits::track(
+        txn,
+        RowScope::from_bytes(namespace, space),
+        crate::VersionRow::EntityName {
+            entity_type: EntityTypeId::from(entity_type),
+            name_tag,
+            entity: EntityId::from_bytes(entity),
+        },
+    )
+    .map_err(crate::snapshot::version_storage_error)
+}
+
+pub fn put_alias_binding(
+    txn: &redb::WriteTransaction,
+    key: AliasTagKey,
+) -> Result<(), redb::StorageError> {
+    let mut table = txn
+        .open_table(ENTITY_ALIAS_TAGS_TABLE)
+        .map_err(crate::snapshot::version_storage_error)?;
+    if table.insert(key, ())?.is_none() {
+        track_alias_binding(txn, key)?;
+    }
+    Ok(())
+}
+
+pub fn track_alias_binding(
+    txn: &redb::WriteTransaction,
+    (namespace, space, entity_type, name_tag, entity): AliasTagKey,
+) -> Result<(), redb::StorageError> {
+    crate::snapshot::GraphVersionEdits::track(
+        txn,
+        RowScope::from_bytes(namespace, space),
+        crate::VersionRow::Alias {
+            entity_type: EntityTypeId::from(entity_type),
+            name_tag,
+            entity: EntityId::from_bytes(entity),
+        },
+    )
+    .map_err(crate::snapshot::version_storage_error)
+}
+
+/// Codec for retained entity identity rows. Spellings and attributes stay
+/// in their custody-bound mention rows.
+pub struct EntityVersion;
+
+impl EntityVersion {
+    pub fn open(
+        image: &crate::VersionImage<'_>,
+    ) -> Result<EntityMetadata, crate::VersionStoreError> {
+        let header = image.header();
+        let id = header.id();
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(image.payload().len());
+        aligned.extend_from_slice(image.payload());
+        let row = rkyv::from_bytes::<EntityMetadata, rkyv::rancor::Error>(&aligned)
+            .map_err(crate::snapshot::version_storage_error)?;
+        if id.row() != crate::VersionRow::Entity(row.entity_id())
+            || id.scope() != row.scope()
+            || header.disposition() != row.version_disposition()
+        {
+            return Err(crate::VersionStoreError::Corrupt("entity image identity"));
+        }
+        Ok(row)
+    }
+
+    pub fn publish(
+        writer: &mut crate::VersionWriter<'_>,
+        record: crate::RecordStamp,
+        row: &EntityMetadata,
+    ) -> Result<(), crate::VersionStoreError> {
+        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(row)
+            .map_err(crate::snapshot::version_storage_error)?;
+        writer.put_changed(
+            record,
+            crate::VersionRow::Entity(row.entity_id()),
+            brain_core::nodes::relation::ValidityInterval::open_from(None),
+            row.version_disposition(),
+            &archive,
+        )
+    }
+}
+
+impl EntityMetadata {
+    fn version_disposition(&self) -> crate::VersionDisposition {
+        if self.is_tombstoned() || self.is_orphaned() {
+            crate::VersionDisposition::Tombstone { reason: 0 }
+        } else {
+            crate::VersionDisposition::Value
+        }
+    }
+}
+
 impl_redb_rkyv_value!(EntityMetadata, "brain_metadata::EntityMetadata");
 
 // ---------------------------------------------------------------------------

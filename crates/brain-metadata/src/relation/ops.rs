@@ -9,10 +9,9 @@
 //!   to [`RELATION_METADATA_TABLE`] (the sidecar) + 0..N rows to
 //!   [`RELATION_BY_EVIDENCE_TABLE`].
 //! - `relation_supersede` updates the old sidecar (`is_current = 0`,
-//!   `superseded_by = new_id`, an open `valid_to` closed by
-//!   [`ValidityInterval::closed_by`] at the new relation's start) and inserts the new
-//!   relation. The edge row of the superseded relation stays — the
-//!   sidecar carries history.
+//!   `superseded_by = new_id`, validity ends at or before the new relation's
+//!   start) and inserts the successor. The edge row of the superseded
+//!   relation stays and its earlier image retains the original validity.
 //! - `relation_tombstone` flips the sidecar `tombstoned` bit; the
 //!   edge row stays.
 //! - `relation_list_from` / `_to` walk the unified edge table
@@ -30,7 +29,6 @@
 
 use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
@@ -1261,17 +1259,11 @@ fn supersede_relation(
 
     let before = relation_before_image(old_id, &old)?;
     old.superseded_by_bytes = Some(new_to_insert.id.to_bytes());
-    // The successor starts at its stated `valid_from`, else when it was
-    // recorded; the superseded window never ends before its own start.
-    if old.valid_to_unix_nanos.is_none() {
-        old.valid_to_unix_nanos = ValidityInterval::open_from(old.valid_from_unix_nanos)
-            .closed_by(
-                new_to_insert
-                    .valid_from_unix_nanos
-                    .unwrap_or(new_to_insert.extracted_at_unix_nanos),
-            )
-            .to();
-    }
+    old.close_validity_at(
+        new_to_insert
+            .valid_from_unix_nanos
+            .unwrap_or(new_to_insert.extracted_at_unix_nanos),
+    );
     old.is_current = 0;
 
     {

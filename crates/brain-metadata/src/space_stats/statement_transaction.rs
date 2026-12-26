@@ -9,13 +9,15 @@ use redb::{
     StorageError, Table, TableDefinition, TableError, TransactionError, WriteTransaction,
 };
 
-use super::{maintain_put, maintain_remove, records_identity};
+use super::{
+    graph_versions::publish_graph_versions, maintain_put, maintain_remove, records_identity,
+};
 
 use brain_core::{MemoryId, StatementId};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 
 use crate::checkpoint_durability::CommitMode;
-use crate::snapshot::{publish_record, RecordStamp, VersionWriter};
+use crate::snapshot::{publish_record, GraphVersionEdits, RecordStamp, VersionWriter};
 use crate::tables::{
     apply_memory_count_delta,
     entity_mention::SubjectDataKeys,
@@ -283,6 +285,7 @@ pub struct StatementWriteTransaction {
     publication: Cell<Option<RecordPublication>>,
     purpose: Cell<WritePurpose>,
     pending_statement_versions: Cell<bool>,
+    graph_enrolled: Cell<bool>,
     history_retention: HistoryRetention,
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
@@ -317,6 +320,7 @@ impl StatementWriteTransaction {
             publication: Cell::new(None),
             purpose: Cell::new(WritePurpose::Publication),
             pending_statement_versions: Cell::new(false),
+            graph_enrolled: Cell::new(false),
             history_retention,
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
@@ -372,6 +376,36 @@ impl StatementWriteTransaction {
         self.with_purpose(WritePurpose::StatementVersion, apply)
     }
 
+    /// Collect graph and statement changes made by one applied WAL member.
+    pub fn with_graph_versions<T, E>(
+        &self,
+        scope: RowScope,
+        map_storage: impl Fn(StorageError) -> E,
+        apply: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = (|| {
+            if self.purpose.get() == WritePurpose::PhysicalMaintenance {
+                return Err(map_storage(storage_error(
+                    RecordPublicationError::PhysicalMaintenance,
+                )));
+            }
+            GraphVersionEdits::begin(&self.txn, scope)
+                .map_err(|error| map_storage(storage_error(error)))?;
+            self.graph_enrolled.set(true);
+            let applied = self.with_statement_versions(apply)?;
+            GraphVersionEdits::end(&self.txn).map_err(|error| map_storage(storage_error(error)))?;
+            Ok(applied)
+        })();
+        result.inspect_err(|_| self.failed.set(true))
+    }
+
+    fn pending_graph_versions(&self) -> Result<bool, StorageError> {
+        if !self.graph_enrolled.get() {
+            return Ok(false);
+        }
+        GraphVersionEdits::pending(&self.txn).map_err(storage_error)
+    }
+
     fn with_purpose<T>(&self, purpose: WritePurpose, apply: impl FnOnce(&Self) -> T) -> T {
         let _restore = WritePurposeGuard {
             purpose: &self.purpose,
@@ -401,6 +435,7 @@ impl StatementWriteTransaction {
         scope: RowScope,
         record: RecordStamp,
         keys: Option<&dyn SubjectDataKeys>,
+        writer: &mut VersionWriter<'_>,
     ) -> Result<(), StorageError> {
         if !self.has_statement_version_changes() {
             return Ok(());
@@ -414,8 +449,6 @@ impl StatementWriteTransaction {
             .txn
             .open_table(PENDING_STATEMENT_VERSIONS)
             .map_err(storage_error)?;
-        let mut writer =
-            VersionWriter::at_publication(&self.txn, scope, record).map_err(storage_error)?;
         let mut changes = pending.extract_if([u8::MIN; 16]..=[u8::MAX; 16], |_, _| true)?;
         for change in changes.by_ref() {
             let (key, _) = change?;
@@ -426,7 +459,7 @@ impl StatementWriteTransaction {
             if row.scope() != scope {
                 return Err(storage_error(RecordPublicationError::MixedScope));
             }
-            StatementVersion::publish(&self.txn, &mut writer, record, row, keys)
+            StatementVersion::publish(&self.txn, writer, record, row, keys)
                 .map_err(storage_error)?;
         }
         changes.close()?;
@@ -487,7 +520,10 @@ impl StatementWriteTransaction {
         if self.purpose.get() == WritePurpose::PhysicalMaintenance {
             return Err(storage_error(RecordPublicationError::PhysicalMaintenance).into());
         }
-        if self.publication.get().is_some() || self.has_statement_version_changes() {
+        if self.publication.get().is_some()
+            || self.has_statement_version_changes()
+            || self.pending_graph_versions()?
+        {
             return Err(storage_error(RecordPublicationError::NonemptyFrame).into());
         }
         let frontier = self.stored_record_frontier(scope)?;
@@ -566,7 +602,15 @@ impl StatementWriteTransaction {
             let at = effective.recorded_at();
             let retain_from = at.saturating_sub(self.history_retention.max_age_nanos().get());
             publish_record(&self.txn, scope, effective, retain_from).map_err(storage_error)?;
-            self.publish_statement_versions(scope, effective, keys)?;
+            let graph_pending = self.pending_graph_versions()?;
+            if self.has_statement_version_changes() || graph_pending {
+                let mut writer = VersionWriter::at_publication(&self.txn, scope, effective)
+                    .map_err(storage_error)?;
+                self.publish_statement_versions(scope, effective, keys, &mut writer)?;
+                if graph_pending {
+                    publish_graph_versions(&self.txn, scope, effective, &mut writer)?;
+                }
+            }
             self.publication.set(Some(RecordPublication {
                 scope,
                 position: (at, lsn, ordinal),
@@ -605,7 +649,10 @@ impl StatementWriteTransaction {
         self,
         commit: impl FnOnce(&CommitMode, WriteTransaction) -> Result<(), CommitError>,
     ) -> Result<(), CommitError> {
-        if self.failed.get() || self.has_statement_version_changes() {
+        if self.failed.get()
+            || self.has_statement_version_changes()
+            || self.pending_graph_versions()?
+        {
             return Err(CommitError::TransactionPoisoned);
         }
         if let Some(publication) = self.publication.get() {

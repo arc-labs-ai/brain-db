@@ -1,16 +1,18 @@
 use std::collections::BTreeSet;
 
-use brain_core::{MemoryId, SpaceId};
+use brain_core::{MemoryId, RelationId, SpaceId};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, StorageError, Table, Value, WriteTransaction};
 
 use super::{record_graph_transition, GraphCensus, SpaceStatsError};
+use crate::snapshot::{version_storage_error, GraphVersionEdits};
 use crate::tables::relation::{RelationMetadata, CURRENT_RELATIONS_BY_MEMORY};
 use crate::tables::space::{space_key, SPACES_TABLE};
 use crate::tables::{
     apply_memory_count_delta, entity::EntityMetadata, scope::RowScope,
     statement::StatementMetadata, MemoryCountDelta,
 };
+use crate::VersionRow;
 use crate::{MetadataDbError, PublishedSpaceRecords, SpaceRecordsError};
 
 trait GraphRow: for<'a> Value<SelfType<'a> = Self> + Sized + 'static {
@@ -36,6 +38,13 @@ impl GraphRow for StatementMetadata {
 }
 
 trait RawGraphRow: GraphRow {
+    fn track_version(
+        txn: &WriteTransaction,
+        key: &[u8; 16],
+        before: Option<&Self>,
+        after: &Self,
+    ) -> Result<(), StorageError>;
+
     fn maintain_memory_relations(
         _txn: &WriteTransaction,
         _key: &[u8; 16],
@@ -46,8 +55,49 @@ trait RawGraphRow: GraphRow {
     }
 }
 
-impl RawGraphRow for EntityMetadata {}
+impl RawGraphRow for EntityMetadata {
+    fn track_version(
+        txn: &WriteTransaction,
+        _: &[u8; 16],
+        before: Option<&Self>,
+        after: &Self,
+    ) -> Result<(), StorageError> {
+        if before == Some(after) {
+            return Ok(());
+        }
+        let scope = after.scope();
+        let id = after.entity_id();
+        GraphVersionEdits::track(txn, scope, VersionRow::Entity(id))
+            .map_err(version_storage_error)?;
+        let redirect = |row: &Self| {
+            row.merged_into()
+                .filter(|_| !row.is_tombstoned() && !row.is_orphaned())
+        };
+        if before.and_then(redirect) != redirect(after) {
+            GraphVersionEdits::track(txn, scope, VersionRow::EntityRedirect(id))
+                .map_err(version_storage_error)?;
+        }
+        Ok(())
+    }
+}
 impl RawGraphRow for RelationMetadata {
+    fn track_version(
+        txn: &WriteTransaction,
+        key: &[u8; 16],
+        before: Option<&Self>,
+        after: &Self,
+    ) -> Result<(), StorageError> {
+        if before != Some(after) {
+            GraphVersionEdits::track(
+                txn,
+                after.scope(),
+                VersionRow::Relation(RelationId::from_bytes(*key)),
+            )
+            .map_err(version_storage_error)?;
+        }
+        Ok(())
+    }
+
     fn maintain_memory_relations(
         txn: &WriteTransaction,
         key: &[u8; 16],
@@ -155,6 +205,7 @@ impl<Row: RawGraphRow> GraphRowTable<Row> for Table<'_, [u8; 16], Row> {
         row: &Row,
     ) -> Result<(), StorageError> {
         let before = self.get(key)?.map(|previous| previous.value());
+        Row::track_version(txn, key, before.as_ref(), row)?;
         Row::maintain_memory_relations(txn, key, before.as_ref(), Some(row))?;
         self.insert(key, row)?;
         maintain_put(txn, before.as_ref(), row)
@@ -216,6 +267,9 @@ pub fn stats_storage_error(error: SpaceStatsError) -> StorageError {
         error => StorageError::Io(std::io::Error::other(error)),
     }
 }
+
+#[path = "graph_versions.rs"]
+mod graph_versions;
 
 #[path = "statement_transaction.rs"]
 mod statement_transaction;
