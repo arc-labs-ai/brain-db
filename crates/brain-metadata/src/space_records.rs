@@ -45,7 +45,8 @@ use crate::tables::scope::{RowScope, SPACE_BASE};
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
     CheckpointDurability, GenerationKeySnapshot, HistoryRetention, PlacementState,
-    SpaceCreateReceipt, SpacePlacement, SpaceRegistrationError, TermSummary,
+    SpaceCreateReceipt, SpacePlacement, SpaceRegistrationError, TermSummary, VersionReclaim,
+    VersionStoreError,
 };
 
 pub const OWNER_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__space_records_owner");
@@ -171,6 +172,8 @@ pub enum SpaceRecordsError {
     SchemaScanStart(#[from] SchemaActivationRecordError),
     #[error(transparent)]
     History(#[from] crate::HistoryStoreError),
+    #[error(transparent)]
+    Versions(#[from] VersionStoreError),
     #[error("space history expiry commit: {0}")]
     HistoryCommit(#[source] redb::CommitError),
     #[error(transparent)]
@@ -662,17 +665,35 @@ pub struct PublishedSpaceRecords {
 }
 
 impl PublishedSpaceRecords {
+    /// Oldest history stamp eligible for age-based cleanup in this generation.
+    pub fn oldest_history_stamp(
+        txn: &ReadTransaction,
+        scope: RowScope,
+    ) -> Result<Option<u64>, SpaceRecordsError> {
+        let memory_history = crate::oldest_history_stamp(txn)?;
+        let version_history = VersionReclaim::oldest_reclaimable_stamp(txn, scope)?;
+        Ok(memory_history.into_iter().chain(version_history).min())
+    }
+
     /// Commit one age-index page in the generation owner's write transaction.
     /// The owner must retain its active placement and exclusive write permit
     /// through this call. An error drops the entire page transaction.
     pub fn expire_history(
         txn: crate::StatementWriteTransaction,
+        namespace: NamespaceId,
         now: u64,
         budget: NonZeroUsize,
     ) -> Result<usize, SpaceRecordsError> {
-        Self::read_records_owner(&txn)?.ok_or(SpaceRecordsError::MissingOwnerRecord)?;
-        let removed = txn.with_physical_maintenance(|txn| {
-            crate::prune_history(txn, txn.history_retention(), now, budget)
+        let owner = Self::read_records_owner(&txn)?.ok_or(SpaceRecordsError::MissingOwnerRecord)?;
+        let scope = RowScope::new(namespace, owner.space());
+        let removed = txn.with_physical_maintenance(|txn| -> Result<_, SpaceRecordsError> {
+            let retention = txn.history_retention();
+            let memory_history = crate::prune_history(txn, retention, now, budget)?;
+            let Some(remaining) = NonZeroUsize::new(budget.get() - memory_history) else {
+                return Ok(memory_history);
+            };
+            let versions = VersionReclaim::expire(txn, scope, retention, now, remaining)?;
+            Ok(memory_history + versions)
         })?;
         if removed != 0 {
             txn.commit().map_err(SpaceRecordsError::HistoryCommit)?;
@@ -1537,6 +1558,7 @@ mod space_encode_commit {
             assert!(matches!(
                 PublishedSpaceRecords::expire_history(
                     db.statement_write_txn().unwrap(),
+                    NAMESPACE,
                     now,
                     budget
                 ),
@@ -1556,6 +1578,7 @@ mod space_encode_commit {
             let expire = || {
                 PublishedSpaceRecords::expire_history(
                     db.statement_write_txn().unwrap(),
+                    NAMESPACE,
                     now,
                     budget,
                 )
@@ -1582,6 +1605,126 @@ mod space_encode_commit {
             assert_eq!(expire(), 0);
             drop(db);
             drop(pin);
+        }
+    }
+
+    #[test]
+    fn retained_versions_expire_within_the_owner_grant() {
+        use brain_core::nodes::relation::ValidityInterval;
+        use brain_core::{EntityId, EntityTypeId, RelationId, StatementId};
+
+        use crate::{
+            append_history, HistoryChange, HistoryEvent, RecordStamp, VersionDisposition,
+            VersionRead, VersionRow, VersionWriter,
+        };
+
+        let fixture = Fixture::new();
+        let retention = HistoryRetention::new(NonZeroU32::MIN, NonZeroU64::new(10).unwrap());
+        let db = fixture.db.with_history_retention(retention);
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        let statement = VersionRow::Statement(StatementId::from_bytes([1; 16]));
+        let relation = VersionRow::Relation(RelationId::from_bytes([2; 16]));
+        let alias = VersionRow::Alias {
+            entity_type: EntityTypeId::from(1),
+            name_tag: [3; crate::tables::entity_mention::NAME_TAG_LEN],
+            entity: EntityId::from_bytes([3; 16]),
+        };
+        let sibling_scopes = [
+            RowScope::new(NAMESPACE, SpaceId::from([8; 16])),
+            RowScope::from_bytes(NAMESPACE.raw() + 1, scope.space_id_bytes),
+        ];
+        let write = db.write_txn().unwrap();
+        for scope in [scope, sibling_scopes[0], sibling_scopes[1]] {
+            let mut writer = VersionWriter::open(&write, scope).unwrap();
+            for (position, at) in (1..).zip([2, 4, 6, 10]) {
+                for row in [statement, relation, alias] {
+                    writer
+                        .put(
+                            RecordStamp::new(at, position, 0),
+                            row,
+                            ValidityInterval::stored(None, None),
+                            VersionDisposition::Value,
+                            &at.to_be_bytes(),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        append_history(
+            &write,
+            MemoryId::pack(NAMESPACE.raw(), 1, 1),
+            1,
+            1,
+            &[HistoryEvent {
+                change: HistoryChange::Stored,
+                by_memory: None,
+                actor: None,
+            }],
+            retention,
+        )
+        .unwrap();
+        write.commit().unwrap();
+
+        let pinned = db.read_txn().unwrap();
+        let original = VersionRead::open(&pinned, scope, Some(2)).unwrap();
+        let expire = |now| {
+            PublishedSpaceRecords::expire_history(
+                db.statement_write_txn().unwrap(),
+                NAMESPACE,
+                now,
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap()
+        };
+        for expected in [2, 2, 2, 2, 1, 0] {
+            assert_eq!(expire(20), expected, "one grant covers both history stores");
+        }
+
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            VersionRead::open(&read, scope, Some(8)),
+            Err(VersionStoreError::BeforeFloor {
+                cutoff: 8,
+                floor: 9
+            })
+        ));
+        let anchor = VersionRead::open(&read, scope, Some(9)).unwrap();
+        assert_eq!(anchor.record(), Some(RecordStamp::new(6, 3, 0)));
+        for row in [statement, relation, alias] {
+            assert_eq!(
+                anchor.image(row).unwrap().unwrap().payload(),
+                &6u64.to_be_bytes()
+            );
+        }
+
+        for expected in [2, 2, 0] {
+            assert_eq!(expire(21), expected);
+        }
+        assert_eq!(expire(19), 0);
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            VersionRead::open(&read, scope, Some(9)),
+            Err(VersionStoreError::BeforeFloor {
+                cutoff: 9,
+                floor: 10
+            })
+        ));
+        let head = VersionRead::open(&read, scope, Some(10)).unwrap();
+        assert_eq!(head.record(), Some(RecordStamp::new(10, 4, 0)));
+        assert_eq!(
+            PublishedSpaceRecords::oldest_history_stamp(&read, scope).unwrap(),
+            None
+        );
+        assert_eq!(
+            original.image(statement).unwrap().unwrap().payload(),
+            &2u64.to_be_bytes()
+        );
+        for sibling in sibling_scopes {
+            let sibling = VersionRead::open(&read, sibling, Some(2)).unwrap();
+            assert_eq!(
+                sibling.image(statement).unwrap().unwrap().payload(),
+                &2u64.to_be_bytes()
+            );
         }
     }
 

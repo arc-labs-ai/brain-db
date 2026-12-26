@@ -119,7 +119,7 @@ impl HistoryExpiry {
     pub fn commit(self, ctx: &LaneCtx<'_>) -> Result<usize, OpError> {
         ctx.records()
             .commit_with_records(ctx.placement(), unavailable, |_, txn| {
-                PublishedSpaceRecords::expire_history(txn, self.now, self.budget)
+                PublishedSpaceRecords::expire_history(txn, ctx.namespace(), self.now, self.budget)
                     .map_err(unavailable)
             })
     }
@@ -581,6 +581,86 @@ mod tests {
                     assert!(
                         owner.registry.resident(key).is_none(),
                         "the close recorded the next oldest stamp, which is not yet due"
+                    );
+                    owner.close().await;
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                    Ok(())
+                })
+                .await
+                .expect("history expiry fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn history_expiry_reopens_a_closed_generation_with_expired_versions() {
+        use brain_metadata::RowScope;
+        use brain_storage::wal::Lsn;
+
+        let (root, keys, caller) = published_encode_fixture();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let shard_root = root.path().join("0");
+                    let paths = ShardPaths::at(&shard_root);
+                    let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+                    let retention =
+                        HistoryRetention::new(NonZeroU32::MIN, NonZeroU64::new(10).unwrap());
+                    let (wal, drain) = channel_wal_sink();
+                    let make_owner = || {
+                        Arc::new(
+                            SpaceOperations::new(
+                                stores.clone(),
+                                Some(Arc::clone(&keys)),
+                                wal.clone(),
+                                RedbCommittedWatermark::new(),
+                            )
+                            .unwrap()
+                            .with_history_retention(retention)
+                            .unwrap(),
+                        )
+                    };
+                    let seed_owner = make_owner();
+                    let key = seed_owner.slot_key(&caller).await.unwrap();
+                    let scope = RowScope::new(key.namespace(), key.space());
+                    edit_records(&seed_owner, key, move |ctx| {
+                        ctx.records()
+                            .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+                                for ordinal in 0..=1 {
+                                    txn.stage_record_publication(scope, Lsn(1), ordinal, 5)
+                                        .unwrap();
+                                }
+                                txn.commit().unwrap();
+                                Ok(())
+                            })
+                    })
+                    .await;
+                    seed_owner.close().await;
+
+                    let budget = NonZeroUsize::MIN;
+                    let owner = make_owner();
+                    let expire =
+                        |now| owner.expire_history(key.namespace(), key.space(), now, budget);
+                    assert_eq!(expire(15).await.unwrap(), 0);
+                    assert!(owner.registry.resident(key).is_none());
+                    assert_eq!(expire(16).await.unwrap(), 1, "aged versions open the space");
+                    assert!(owner.registry.resident(key).is_some());
+                    owner.close().await;
+
+                    let owner = make_owner();
+                    assert_eq!(
+                        owner
+                            .expire_history(key.namespace(), key.space(), 17, budget)
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                    assert!(
+                        owner.registry.resident(key).is_none(),
+                        "a floor anchor stays closed"
                     );
                     owner.close().await;
                     assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));

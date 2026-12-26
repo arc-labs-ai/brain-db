@@ -1,5 +1,6 @@
 //! Scoped retained versions and their publication and reclamation indexes.
 
+use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 
 use brain_core::nodes::relation::ValidityInterval;
@@ -12,6 +13,7 @@ use redb::{
 use super::{RecordStamp, Snapshot, VersionWindow};
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN};
 use crate::tables::{scope::RowScope, space::space_key};
+use crate::HistoryRetention;
 
 type ScopeKey = [u8; 20];
 type StampKey = (u64, u64, u32);
@@ -255,6 +257,30 @@ pub enum VersionStoreError {
 
 fn publication_range(scope: ScopeKey, until: StampKey) -> RangeInclusive<PublicationKey> {
     (scope, MIN_STAMP)..=(scope, until)
+}
+
+fn closing_range(scope: ScopeKey, until: StampKey) -> RangeInclusive<ClosingKey> {
+    (scope, MIN_STAMP, MIN_ROW, MIN_STAMP)..=(scope, until, MAX_ROW, MAX_STAMP)
+}
+
+fn oldest_reclaimable_stamp(
+    publications: &impl ReadableTable<PublicationKey, ()>,
+    closings: &impl ReadableTable<ClosingKey, ()>,
+    scope: ScopeKey,
+) -> Result<Option<u64>, StorageError> {
+    let closing = closings
+        .range(closing_range(scope, MAX_STAMP))?
+        .next()
+        .transpose()?
+        .map(|(key, _)| (key.value().1).0);
+    // The first publication is removable only once a successor can anchor the floor.
+    let mut positions = publications.range(publication_range(scope, MAX_STAMP))?;
+    positions.next().transpose()?;
+    let successor = positions
+        .next()
+        .transpose()?
+        .map(|(key, _)| (key.value().1).0);
+    Ok(closing.into_iter().chain(successor).min())
 }
 
 fn latest_stamp(
@@ -571,6 +597,49 @@ pub struct VersionReclaim {
 }
 
 impl VersionReclaim {
+    /// Oldest age-index stamp that can become reclaimable in this scope.
+    pub fn oldest_reclaimable_stamp(
+        txn: &ReadTransaction,
+        scope: RowScope,
+    ) -> Result<Option<u64>, VersionStoreError> {
+        Ok(oldest_reclaimable_stamp(
+            &txn.open_table(PUBLICATIONS)?,
+            &txn.open_table(CLOSINGS)?,
+            scope_key(scope),
+        )?)
+    }
+
+    /// Remove one bounded page of aged versions under the generation owner.
+    pub fn expire(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        retention: HistoryRetention,
+        now: u64,
+        budget: NonZeroUsize,
+    ) -> Result<usize, VersionStoreError> {
+        let key = scope_key(scope);
+        let frontier = {
+            let publications = txn.open_table(PUBLICATIONS)?;
+            let closings = txn.open_table(CLOSINGS)?;
+            let due = oldest_reclaimable_stamp(&publications, &closings, key)?;
+            if !due.is_some_and(|at| retention.has_expired(at, now)) {
+                return Ok(0);
+            }
+            latest_stamp(&publications, key, MAX_STAMP)?.ok_or(VersionStoreError::Corrupt(
+                "reclaimable history is missing its publication frontier",
+            ))?
+        };
+        // Reclamation includes its floor. History expires strictly before the age cutoff.
+        let expired_through = now - retention.max_age_nanos().get() - 1;
+        let floor = expired_through.min(frontier.0);
+        let floor = txn
+            .open_table(FLOORS)?
+            .get(key)?
+            .map_or(floor, |current| current.value().max(floor));
+        let removed = Self::through(txn, scope, floor, budget.get())?;
+        Ok(removed.images + removed.publications)
+    }
+
     /// Advance the retained floor and reclaim at most `limit` records in the
     /// caller's transaction. Calling again at that floor resumes reclamation.
     /// The caller must abort the transaction on a storage error.
@@ -595,10 +664,7 @@ impl VersionReclaim {
         let mut headers = txn.open_table(HEADERS)?;
         let mut payloads = txn.open_table(PAYLOADS)?;
         let mut images = 0;
-        let mut closed = closings.extract_if(
-            (scope, MIN_STAMP, MIN_ROW, MIN_STAMP)..=(scope, cutoff, MAX_ROW, MAX_STAMP),
-            |_, _| true,
-        )?;
+        let mut closed = closings.extract_if(closing_range(scope, cutoff), |_, _| true)?;
         for closed in closed.by_ref().take(limit) {
             let (_, _, row, start) = closed?.0.value();
             headers.remove((scope, row, start))?;
@@ -648,10 +714,8 @@ pub fn purge_versions(txn: &WriteTransaction, scope: RowScope) -> Result<(), red
         .retain_in(version_range, |_, _| false)?;
     txn.open_table(PUBLICATIONS)?
         .retain_in(publication_range(scope, MAX_STAMP), |_, _| false)?;
-    txn.open_table(CLOSINGS)?.retain_in(
-        (scope, MIN_STAMP, MIN_ROW, MIN_STAMP)..=(scope, MAX_STAMP, MAX_ROW, MAX_STAMP),
-        |_, _| false,
-    )?;
+    txn.open_table(CLOSINGS)?
+        .retain_in(closing_range(scope, MAX_STAMP), |_, _| false)?;
     txn.open_table(FLOORS)?.remove(scope)?;
     Ok(())
 }

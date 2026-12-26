@@ -2590,12 +2590,11 @@ impl ResidentSpaceUse {
         )?)
     }
 
-    /// The stamp of the generation's oldest retained history entry; `None`
-    /// when it retains none.
+    /// Oldest age-index stamp eligible for cleanup in this generation.
     pub fn oldest_history_stamp(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
         let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        brain_metadata::oldest_history_stamp(&txn)
-            .map_err(|error| SpaceRecordsError::from(error).into())
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        Ok(PublishedSpaceRecords::oldest_history_stamp(&txn, scope)?)
     }
 
     /// The oldest tombstone instant in this generation's space.
