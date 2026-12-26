@@ -36,7 +36,10 @@ use {
         tables::{
             entity_class::GenerationTermSources,
             entity_mention::SubjectDataKeys,
-            lexical_postings::{ensure_lexical_key, generation_term_frontier, LexicalTermKey},
+            lexical_postings::{
+                ensure_lexical_key, generation_term_frontier, lexical_key, LexicalPostingsError,
+                LexicalTermKey,
+            },
         },
         LexicalAnalyzer,
     },
@@ -44,8 +47,19 @@ use {
 };
 
 type PublicationPosition = (u64, u64, u32);
-const RECORD_PUBLICATIONS: TableDefinition<[u8; 20], PublicationPosition> =
+type EmptyFramePosition = (u64, u64);
+type StoredRecordFrontier = (Option<PublicationPosition>, Option<EmptyFramePosition>);
+const RECORD_PUBLICATIONS: TableDefinition<[u8; 20], StoredRecordFrontier> =
     TableDefinition::new("__space_record_publications");
+
+fn frontier_stamp((published, empty_frame): StoredRecordFrontier) -> Option<RecordStamp> {
+    if let Some((at, lsn)) = empty_frame {
+        // Every member of this frame settled without a logical publication.
+        Some(RecordStamp::new(at, lsn, u32::MAX))
+    } else {
+        published.map(|(at, lsn, ordinal)| RecordStamp::new(at, lsn, ordinal))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RecordPublication {
@@ -59,6 +73,8 @@ enum RecordPublicationError {
     MixedScope,
     #[error("physical maintenance cannot publish a logical record")]
     PhysicalMaintenance,
+    #[error("an empty frame cannot commit staged logical publications")]
+    NonemptyFrame,
     #[error(
         "record publication at WAL position {lsn}:{ordinal} does not advance the space frontier"
     )]
@@ -174,6 +190,7 @@ struct GenerationTermAdvance {
     through: Lsn,
     analyzer: Arc<dyn LexicalAnalyzer>,
     key: LexicalTermKey,
+    bootstrap: Option<redb::Savepoint>,
     facts: RefCell<BTreeMap<StatementId, BTreeSet<MemoryId>>>,
 }
 
@@ -197,13 +214,26 @@ impl MetadataDb {
         keys: &dyn SubjectDataKeys,
     ) -> Result<StatementWriteTransaction, StorageError> {
         let mut write = self.statement_write_txn().map_err(storage_error)?;
+        let before = self.read_txn().map_err(storage_error)?;
+        let stored_key = (through > generation_term_frontier(&before).map_err(storage_error)?)
+            .then(|| lexical_key(&before, Some(keys), scope.namespace_id, scope.space()));
+        let bootstrap = if matches!(stored_key, Some(Err(LexicalPostingsError::KeyAbsent))) {
+            Some(write.txn.ephemeral_savepoint().map_err(storage_error)?)
+        } else {
+            None
+        };
         write
             .count_identity(scope)?
             .ok_or_else(|| storage_error(GenerationTermStoreRequired))?;
-        let before = self.read_txn().map_err(storage_error)?;
-        if through > generation_term_frontier(&before).map_err(storage_error)? {
-            let key = ensure_lexical_key(&write, Some(keys), scope.namespace_id, scope.space())
-                .map_err(storage_error)?;
+        if let Some(stored_key) = stored_key {
+            let key = match stored_key {
+                Ok(key) => key,
+                Err(LexicalPostingsError::KeyAbsent) => {
+                    ensure_lexical_key(&write, Some(keys), scope.namespace_id, scope.space())
+                        .map_err(storage_error)?
+                }
+                Err(error) => return Err(storage_error(error)),
+            };
             drop(GenerationTermSources::pending(&write).map_err(storage_error)?);
             write.generation_terms = Some(Box::new(GenerationTermAdvance {
                 before,
@@ -211,6 +241,7 @@ impl MetadataDb {
                 through,
                 analyzer,
                 key,
+                bootstrap,
                 facts: RefCell::default(),
             }));
         }
@@ -327,23 +358,80 @@ impl StatementWriteTransaction {
         apply(self)
     }
 
-    fn stored_publication(
+    fn stored_record_frontier(
         &self,
         scope: RowScope,
-    ) -> Result<Option<PublicationPosition>, StorageError> {
+    ) -> Result<StoredRecordFrontier, StorageError> {
         let table = self
             .txn
             .open_table(RECORD_PUBLICATIONS)
             .map_err(storage_error)?;
         let key = space_key(scope.namespace_id, scope.space_id_bytes);
         let stored = table.get(key)?;
-        Ok(stored.map(|value| value.value()))
+        Ok(stored.map(|value| value.value()).unwrap_or_default())
+    }
+
+    fn write_record_frontier(
+        &self,
+        scope: RowScope,
+        frontier: StoredRecordFrontier,
+    ) -> Result<(), StorageError> {
+        self.txn
+            .open_table(RECORD_PUBLICATIONS)
+            .map_err(storage_error)?
+            .insert(
+                space_key(scope.namespace_id, scope.space_id_bytes),
+                frontier,
+            )?;
+        Ok(())
+    }
+
+    /// Preserve the prepared clock of a settled frame with no applied members.
+    /// An exact repeat or an older frame leaves the committed clock in place.
+    pub fn commit_empty_record_frame(
+        mut self,
+        scope: RowScope,
+        lsn: Lsn,
+        prepared_at: u64,
+    ) -> Result<(), CommitError> {
+        if self.failed.get() {
+            return Err(CommitError::TransactionPoisoned);
+        }
+        if self.purpose.get() == WritePurpose::PhysicalMaintenance {
+            return Err(storage_error(RecordPublicationError::PhysicalMaintenance).into());
+        }
+        if self.publication.get().is_some() {
+            return Err(storage_error(RecordPublicationError::NonemptyFrame).into());
+        }
+        let frontier = self.stored_record_frontier(scope)?;
+        let wal = lsn.raw();
+        let incoming = RecordStamp::new(prepared_at, wal, 0);
+        let effective = match frontier_stamp(frontier) {
+            Some(previous) => match previous.followed_by(incoming) {
+                Some(effective) => effective,
+                None => return Ok(()),
+            },
+            None => incoming,
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(advance) = self.generation_terms.take() {
+            if let Some(bootstrap) = advance.bootstrap {
+                self.txn
+                    .restore_savepoint(&bootstrap)
+                    .map_err(storage_error)?;
+            } else {
+                GenerationTermSources::finish(&self.txn).map_err(storage_error)?;
+            }
+        }
+        self.write_record_frontier(scope, (frontier.0, Some((effective.recorded_at(), wal))))?;
+        self.txn.commit()
     }
 
     /// A replayed single-operation phase is covered by the committed frontier.
     pub fn covers_replayed_phase(&self, scope: RowScope, lsn: Lsn) -> Result<bool, StorageError> {
         Ok(self
-            .stored_publication(scope)?
+            .stored_record_frontier(scope)?
+            .0
             .is_some_and(|(_, wal, _)| wal >= lsn.raw()))
     }
 
@@ -361,18 +449,19 @@ impl StatementWriteTransaction {
                 return Err(storage_error(RecordPublicationError::PhysicalMaintenance));
             }
             let previous = match self.publication.get() {
-                Some(staged) if staged.scope == scope => Some(staged.position),
+                Some(staged) if staged.scope == scope => {
+                    let (at, wal, ordinal) = staged.position;
+                    Some(RecordStamp::new(at, wal, ordinal))
+                }
                 Some(_) => return Err(storage_error(RecordPublicationError::MixedScope)),
-                None => self.stored_publication(scope)?,
+                None => frontier_stamp(self.stored_record_frontier(scope)?),
             };
             let lsn = lsn.raw();
             let incoming = RecordStamp::new(prepared_at, lsn, ordinal);
             let effective = match previous {
-                Some((at, wal, member)) => RecordStamp::new(at, wal, member)
-                    .followed_by(incoming)
-                    .ok_or_else(|| {
-                        storage_error(RecordPublicationError::OutOfOrder { lsn, ordinal })
-                    })?,
+                Some(previous) => previous.followed_by(incoming).ok_or_else(|| {
+                    storage_error(RecordPublicationError::OutOfOrder { lsn, ordinal })
+                })?,
                 None => incoming,
             };
             let at = effective.recorded_at();
@@ -397,7 +486,7 @@ impl StatementWriteTransaction {
         };
         let key = space_key(scope.namespace_id, scope.space_id_bytes);
         let stored = table.get(key)?;
-        Ok(stored.map(|value| value.value()))
+        Ok(stored.and_then(|value| value.value().0))
     }
 
     pub fn commit(self) -> Result<(), CommitError> {
@@ -417,15 +506,8 @@ impl StatementWriteTransaction {
         if self.failed.get() {
             return Err(CommitError::TransactionPoisoned);
         }
-        if let Some(publication) = self.publication.into_inner() {
-            let key = space_key(
-                publication.scope.namespace_id,
-                publication.scope.space_id_bytes,
-            );
-            self.txn
-                .open_table(RECORD_PUBLICATIONS)
-                .map_err(storage_error)?
-                .insert(key, publication.position)?;
+        if let Some(publication) = self.publication.get() {
+            self.write_record_frontier(publication.scope, (Some(publication.position), None))?;
         }
         #[cfg(target_os = "linux")]
         if let Some(advance) = self.generation_terms {

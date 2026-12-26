@@ -80,7 +80,8 @@ pub type MemberCommit = Result<SpaceDerivationApplied, SpaceDerivationError>;
 /// Applies every member in order, advances the next LSN, and commits atomically.
 /// The returned graph outcomes omit erased-subject entries.
 /// An empty, mixed-owner or repeated-origin batch commits nothing.
-/// A record with only erased-subject entries leaves the next LSN untouched.
+/// A record with only erased-subject entries preserves its prepared clock
+/// and leaves the next LSN untouched.
 /// Any refusal ends the commit; [`commit_space_derivations_settling`] leaves a
 /// refused member out instead.
 pub fn commit_space_derivations<'a>(
@@ -193,7 +194,6 @@ fn apply_members(
     let mut history = DerivationHistory::default();
     let scope = RowScope::new(batch_owner.1, batch_owner.0.space());
     let mut recorded_at = prepared_at;
-    let mut erased = 0;
     for index in 0..count {
         let graph = match batch {
             SpaceDerivationBatch::Graphs(graphs) => {
@@ -250,7 +250,6 @@ fn apply_members(
                             keys.subject_key_state(id) == SubjectKeyState::Erased
                         }) =>
                     {
-                        erased += 1;
                         continue;
                     }
                     Err(error) => return Err(Refusal::batch(error)),
@@ -281,7 +280,12 @@ fn apply_members(
         history.extend(events);
         applied.push((index, outcome));
     }
-    if erased + skipped.len() != count {
+    if applied.is_empty() {
+        commit_stage(CommitStage::RedbCommit, || {
+            txn.commit_empty_record_frame(scope, lsn, prepared_at)
+        })
+        .map_err(Refusal::batch)?;
+    } else {
         commit_stage(
             CommitStage::History,
             || -> Result<(), SpaceDerivationError> {
@@ -366,12 +370,288 @@ fn is_store_fault(error: &SpaceDerivationError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space_derivation::DerivationSettlement;
-    use crate::tables::entity_mention::fixture_entity_keys;
+    use crate::space_derivation::{read_space_derivation_receipt, DerivationSettlement};
+    use crate::tables::entity_mention::{fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT};
+    use crate::tables::next_lsn::NEXT_LSN_TABLE;
     use crate::{FailureCause, MetadataDb, OwnerRefusal};
     use brain_core::derivation_order::{DerivationStamp, OriginKey};
     use brain_core::{MemoryId, SessionId, SpaceId};
+    use brain_storage::wal::payload::SpaceDerivationEntry;
     use brain_storage::NamespaceUuid;
+    use redb::{ReadableTable, TableError};
+
+    #[test]
+    fn derivation_replay_preserves_clock_after_erased_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = NamespaceId::from(7);
+        let new_space = || {
+            SpaceIdentity::new(
+                NamespaceUuid::allocate(),
+                SpaceId::new(),
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap()
+        };
+        let identity = new_space();
+        let sibling = new_space();
+        let scope = RowScope::new(namespace, identity.space());
+        let sibling_scope = RowScope::new(namespace, sibling.space());
+        let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
+        let graph = |identity, slot, at, subject, session| {
+            SpaceDerivation::new(
+                identity,
+                namespace,
+                DerivationOrigin::Extraction {
+                    memory_id: memory(slot),
+                },
+                subject,
+                session,
+                DerivationStamp::new(OriginKey::new(1).unwrap(), at).unwrap(),
+                DerivationSettlement::Abandoned {
+                    cause: FailureCause::InvalidData,
+                    reason: "source revision declined".into(),
+                },
+            )
+            .unwrap()
+        };
+        let unavailable =
+            |slot, at| graph(identity, slot, at, Some(FIXTURE_SUBJECT), SessionId::NONE);
+        let survivor = graph(identity, 3, 10, None, SessionId::NONE);
+        let sibling_member = graph(sibling, 4, 11, None, SessionId::NONE);
+        let mut keys = fixture_entity_keys();
+        let seal = |graphs: &[SpaceDerivation], keys: &dyn EntityKeys| {
+            let entries = graphs
+                .iter()
+                .map(|graph| {
+                    let DerivationOrigin::Extraction { memory_id } = graph.origin() else {
+                        panic!("fixture settles source extractions");
+                    };
+                    SpaceDerivationEntry::new(
+                        SpaceDerivationOrigin::Extraction { memory_id },
+                        graph.stamp(),
+                        graph.subject().map(SubjectId::to_bytes),
+                        graph.seal_wal_body(keys).unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            SpaceDerivationPayload::new(graphs[0].identity(), namespace, entries).unwrap()
+        };
+        let first = [unavailable(1, 90)];
+        let second = [unavailable(2, 20), survivor];
+        let first_frame = seal(&first, &keys);
+        let second_frame = seal(&second, &keys);
+        let repeat_with_regressed_order = seal(&[unavailable(1, 900)], &keys);
+        let unknown_keys = InMemoryEntityKeys::new([0x5a; 32]);
+        let commit = |db: &MetadataDb, frame, keys: &dyn EntityKeys, lsn| {
+            commit_space_derivations_settling(
+                || Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap()),
+                frame,
+                keys,
+                Lsn(lsn),
+            )
+        };
+        let path = |name| dir.path().join(name);
+        let open = |name| {
+            let db = MetadataDb::open(path(name)).unwrap();
+            let txn = db.write_txn().unwrap();
+            for id in [1, 2, 3] {
+                crate::test_support::write_memory(&txn, scope, memory(id)).unwrap();
+            }
+            crate::test_support::write_memory(&txn, sibling_scope, memory(4)).unwrap();
+            txn.commit().unwrap();
+            db
+        };
+        let published = |db: &MetadataDb, scope| {
+            StatementWriteTransaction::published_record(&db.read_txn().unwrap(), scope).unwrap()
+        };
+        let assert_empty = |db: &MetadataDb| {
+            assert_eq!(published(db, scope), None, "no logical publication");
+            let read = db.read_txn().unwrap();
+            for slot in 1..=3 {
+                let origin = DerivationOrigin::Extraction {
+                    memory_id: memory(slot),
+                };
+                assert_eq!(
+                    read_space_derivation_receipt(&read, identity, origin).unwrap(),
+                    None
+                );
+            }
+            match read.open_table(NEXT_LSN_TABLE) {
+                Ok(table) => assert!(table.get(()).unwrap().is_none()),
+                Err(TableError::TableDoesNotExist(_)) => {}
+                Err(error) => panic!("{error}"),
+            }
+            assert!(!db
+                .statement_write_txn()
+                .unwrap()
+                .covers_replayed_phase(scope, Lsn(7))
+                .unwrap());
+        };
+
+        let live = open("live.redb");
+        // The durable frame's source fails the live owner's admission.
+        let live_first = commit(&live, SpaceDerivationBatch::Graphs(&first), &keys, 7).unwrap();
+        assert!(matches!(
+            &live_first[..],
+            [Err(SpaceDerivationError::Assertion(
+                OwnerRefusal::WrongScope
+            ))]
+        ));
+        assert_empty(&live);
+        drop(live);
+
+        let replay = open("replay.redb");
+        assert!(matches!(
+            commit(
+                &replay,
+                SpaceDerivationBatch::Record(&repeat_with_regressed_order),
+                &unknown_keys,
+                6
+            ),
+            Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
+        ));
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        assert!(commit(
+            &replay,
+            SpaceDerivationBatch::Record(&first_frame),
+            &keys,
+            7
+        )
+        .unwrap()
+        .is_empty());
+        assert!(commit(
+            &replay,
+            SpaceDerivationBatch::Record(&repeat_with_regressed_order),
+            &keys,
+            7
+        )
+        .unwrap()
+        .is_empty());
+        assert_empty(&replay);
+        drop(replay);
+
+        let live = MetadataDb::open(path("live.redb")).unwrap();
+        let replay = MetadataDb::open(path("replay.redb")).unwrap();
+        let live_second = commit(
+            &live,
+            SpaceDerivationBatch::Graphs(&second),
+            &fixture_entity_keys(),
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            &live_second[..],
+            [
+                Err(SpaceDerivationError::Assertion(OwnerRefusal::WrongScope)),
+                Ok(_)
+            ]
+        ));
+        let replay_second = commit(
+            &replay,
+            SpaceDerivationBatch::Record(&second_frame),
+            &keys,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(&replay_second[..], [Ok(_)]));
+        assert_eq!(published(&live, scope), Some((90, 8, 1)));
+        assert_eq!(published(&replay, scope), published(&live, scope));
+        assert!(commit(
+            &replay,
+            SpaceDerivationBatch::Record(&repeat_with_regressed_order),
+            &keys,
+            7
+        )
+        .unwrap()
+        .is_empty());
+        let read = replay.read_txn().unwrap();
+        for missing in [&first[0], &second[0]] {
+            assert_eq!(
+                read_space_derivation_receipt(&read, identity, missing.origin()).unwrap(),
+                None
+            );
+        }
+        assert_eq!(published(&replay, scope), Some((90, 8, 1)));
+        commit(
+            &replay,
+            SpaceDerivationBatch::Graphs(&[sibling_member]),
+            &keys,
+            9,
+        )
+        .unwrap();
+        assert_eq!(published(&replay, sibling_scope), Some((11, 9, 0)));
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn derivation_replay_preserves_clock_after_erased_frames_without_publishing_terms() {
+        use crate::recovery::reclaim::open_lifecycle_records;
+        use crate::tables::lexical_postings::{generation_term_frontier, lexical_key_id};
+        use crate::{AnalyzerFingerprint, LexicalAnalyzer};
+        use std::sync::Arc;
+
+        struct Analyzer;
+        impl LexicalAnalyzer for Analyzer {
+            fn fingerprint(&self) -> AnalyzerFingerprint {
+                AnalyzerFingerprint::new([1; 32])
+            }
+
+            fn terms(&self, text: &str, out: &mut Vec<String>) {
+                out.extend(text.split_whitespace().map(str::to_owned));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, pin, _) = open_lifecycle_records(dir.path());
+        let namespace = NamespaceId::from(1);
+        let identity = pin.identity();
+        let scope = RowScope::new(namespace, identity.space());
+        let mut keys = fixture_entity_keys();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let stamp = DerivationStamp::new(OriginKey::new(1).unwrap(), 90).unwrap();
+        let graph = SpaceDerivation::new(
+            identity,
+            namespace,
+            DerivationOrigin::Extraction { memory_id },
+            Some(FIXTURE_SUBJECT),
+            SessionId::NONE,
+            stamp,
+            DerivationSettlement::Abandoned {
+                cause: FailureCause::InvalidData,
+                reason: "source revision declined".into(),
+            },
+        )
+        .unwrap();
+        let entry = SpaceDerivationEntry::new(
+            SpaceDerivationOrigin::Extraction { memory_id },
+            stamp,
+            Some(FIXTURE_SUBJECT.to_bytes()),
+            graph.seal_wal_body(&keys).unwrap(),
+        )
+        .unwrap();
+        let frame = SpaceDerivationPayload::new(identity, namespace, vec![entry]).unwrap();
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        let terms = || {
+            let read = db.read_txn().unwrap();
+            (
+                generation_term_frontier(&read).unwrap(),
+                lexical_key_id(&read).unwrap(),
+            )
+        };
+        let before = terms();
+        assert_eq!(before, (Lsn::ZERO, None));
+        let txn = db
+            .statement_write_txn_with_generation_terms(scope, Lsn(7), Arc::new(Analyzer), &keys)
+            .unwrap();
+        let applied = commit_space_derivations(txn, &frame, &keys, Lsn(7)).unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(
+            terms(),
+            before,
+            "empty replay leaves generation terms untouched"
+        );
+    }
 
     #[test]
     fn refused_members_leave_no_publication_stamp() {
