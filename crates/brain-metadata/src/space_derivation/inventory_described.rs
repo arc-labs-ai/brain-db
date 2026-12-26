@@ -18,7 +18,7 @@ use crate::tables::entity::ENTITIES_TABLE;
 
 use super::{
     InventoryBudget, InventoryLookupError, LinkEnd, RelationLink, ScopedRecallInventory,
-    StoredValue,
+    StatedText, StoredValue,
 };
 
 /// What a cue states outside a relation span: the entities its subject
@@ -68,6 +68,12 @@ impl<'c> CueStatement<'c> {
     }
 }
 
+#[derive(Default)]
+struct StatedLinkEvidence {
+    values: BTreeSet<StoredValue>,
+    text: StatedText,
+}
+
 impl ScopedRecallInventory<'_> {
     /// The senses of `senses` a current claim names with an end `cue`
     /// states, whatever the claim affirms or how it holds, each with that end
@@ -85,7 +91,7 @@ impl ScopedRecallInventory<'_> {
         at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
-        let mut links: BTreeMap<(PredicateId, LinkEnd), BTreeSet<StoredValue>> = BTreeMap::new();
+        let mut links: BTreeMap<(PredicateId, LinkEnd), StatedLinkEvidence> = BTreeMap::new();
         if senses.is_empty() {
             return Ok(Vec::new());
         }
@@ -107,32 +113,38 @@ impl ScopedRecallInventory<'_> {
                 let Some(end) = cue.end(claim) else {
                     continue;
                 };
-                let values = links.entry((*sense, end)).or_default();
+                let evidence = links.entry((*sense, end)).or_default();
                 let far = match end {
                     LinkEnd::Subject => match claim.object() {
                         StatementObject::Entity(object) => Some(*object),
                         StatementObject::Value(value) => {
-                            values.insert(StoredValue::of(value));
+                            evidence.values.insert(StoredValue::of(value));
                             None
                         }
                         StatementObject::Memory(_) | StatementObject::Statement(_) => None,
                     },
-                    LinkEnd::Object => Some(claim.subject()),
+                    LinkEnd::Object => {
+                        if let StatementObject::Value(StatementValue::Text(text)) = claim.object() {
+                            evidence.text.record(text, budget.max_span_bytes);
+                        }
+                        Some(claim.subject())
+                    }
                 };
                 if let Some(far) = far {
                     if let Some(class) = self.entity_class(far, &entities, budget)? {
-                        values.insert(StoredValue::Entity(class));
+                        evidence.values.insert(StoredValue::Entity(class));
                     }
                 }
                 if end == LinkEnd::Subject && claim.event_at_unix_nanos().is_some() {
-                    values.insert(StoredValue::Time);
+                    evidence.values.insert(StoredValue::Time);
                 }
             }
         }
         Ok(links
             .into_iter()
-            .map(|((predicate, end), values)| {
-                RelationLink::new(predicate, end, values.into_iter().collect())
+            .map(|((predicate, end), evidence)| {
+                RelationLink::new(predicate, end, evidence.values.into_iter().collect())
+                    .with_stated_text(evidence.text)
             })
             .collect())
     }

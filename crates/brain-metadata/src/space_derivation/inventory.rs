@@ -255,6 +255,25 @@ impl StoredValue {
     }
 }
 
+/// Whether an object role is supported by one exact stored text.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum StatedText {
+    #[default]
+    Absent,
+    Exact(Box<str>),
+    Unresolved,
+}
+
+impl StatedText {
+    fn record(&mut self, text: &str, max_bytes: usize) {
+        match self {
+            Self::Absent if text.len() <= max_bytes => *self = Self::Exact(text.into()),
+            Self::Exact(previous) if previous.as_ref() == text => {}
+            _ => *self = Self::Unresolved,
+        }
+    }
+}
+
 /// A relation sense the space links to an entity: at least one live claim
 /// under `predicate` holds the entity at `end`, and the claims hold values
 /// of `values` at the other end, each kind once, in order.
@@ -263,6 +282,7 @@ pub struct RelationLink {
     predicate: PredicateId,
     end: LinkEnd,
     values: Vec<StoredValue>,
+    stated_text: StatedText,
 }
 
 impl RelationLink {
@@ -274,7 +294,19 @@ impl RelationLink {
             predicate,
             end,
             values,
+            stated_text: StatedText::Absent,
         }
+    }
+
+    #[must_use]
+    pub fn with_stated_text(mut self, text: StatedText) -> Self {
+        self.stated_text = text;
+        self
+    }
+
+    #[must_use]
+    pub fn stated_text(&self) -> &StatedText {
+        &self.stated_text
     }
 
     #[must_use]
@@ -850,10 +882,8 @@ impl<'a> ScopedRecallInventory<'a> {
         }
         Ok(links
             .into_iter()
-            .map(|((predicate, end), values)| RelationLink {
-                predicate,
-                end,
-                values: values.into_iter().collect(),
+            .map(|((predicate, end), values)| {
+                RelationLink::new(predicate, end, values.into_iter().collect())
             })
             .collect())
     }

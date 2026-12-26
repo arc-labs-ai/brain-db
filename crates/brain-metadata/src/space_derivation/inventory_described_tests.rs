@@ -16,7 +16,7 @@ use super::CueStatement;
 use crate::graph_step::ReadInstant;
 use crate::schema::predicate::predicate_intern_open;
 use crate::tables::entity_mention::{
-    fixture_entity_keys, InventoryBudget, LinkEnd, ScopedRecallInventory,
+    fixture_entity_keys, InventoryBudget, LinkEnd, ScopedRecallInventory, StatedText,
 };
 use crate::tables::memory::MemoryMetadata;
 use crate::tables::scope::RowScope;
@@ -266,6 +266,27 @@ proptest! {
             })
             .collect();
         prop_assert_eq!(got, expected(&claims, &space.current, &operands, &words));
+        for (sense, predicate) in space.senses.iter().enumerate() {
+            let exact: BTreeSet<String> = claims.iter().zip(&space.current)
+                .filter(|(claim, current)| **current && claim.sense == sense && !operands.contains(&claim.subject))
+                .filter_map(|(claim, _)| match &claim.object {
+                    Object::Literal(literal) if literal.iter().all(|word| words.contains(word)) => {
+                        Some(literal.iter().map(|word| WORDS[*word]).collect::<Vec<_>>().join(" "))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let actual = links.iter()
+                .find(|link| link.predicate() == *predicate && link.end() == LinkEnd::Object)
+                .map_or(&StatedText::Absent, |link| link.stated_text());
+            let expected = match exact.len() {
+                0 => StatedText::Absent,
+                1 => StatedText::Exact(exact.first().unwrap().as_str().into()),
+                _ => StatedText::Unresolved,
+            };
+            prop_assert_eq!(actual, &expected);
+        }
+
         // One index range per sense, one point read per claim it lists, and
         // at most one entity read per claim that joins.
         let spent = probes - budget.probes_left();

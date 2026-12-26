@@ -4,15 +4,21 @@
 //! structure is preserved so cross-shard fan-out lands later without
 //! re-spelling the plan.
 
+use std::time::Instant;
+
 use brain_core::MemoryId;
+
+use crate::query::{BoundQuery, RowPlanError};
 
 use super::common::{FilterRule, FilterStage, ShardId, SortKey};
 
 mod aggregate;
+mod bind;
 mod chain;
 mod said_at_window;
 mod slots;
 pub use aggregate::AggregateOperator;
+pub use bind::{bind_cell, BoundRecall, CueProjection};
 pub use chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
@@ -101,6 +107,7 @@ impl RankedRecallPlan {
             slots,
             statements: self.statements,
             reverse: self.reverse.budget(),
+            rows: BoundRecall::ranked(),
         }
     }
 }
@@ -113,9 +120,39 @@ pub struct RankedRecallWork {
     statements: StatementKindBudgets,
     reverse: ReverseWorkBudget,
     aggregate: Option<AggregateOperator>,
+    rows: BoundRecall,
 }
 
 impl RankedRecallWork {
+    pub fn bind_rows(
+        mut self,
+        bound: &BoundQuery,
+        window: Option<&SaidAtWindow>,
+        record_as_of: Option<u64>,
+        paths: bool,
+        work: usize,
+        until: Instant,
+    ) -> Result<Self, RowPlanError> {
+        self.rows = bind::RecallInputs {
+            slots: &self.slots,
+            said_at: window,
+            record_as_of,
+            paths,
+            work,
+            until: until.min(bound.deadline()),
+        }
+        .bind(bound.scope())?;
+        Ok(self)
+    }
+
+    pub fn rows(&self) -> &BoundRecall {
+        &self.rows
+    }
+
+    pub fn into_rows(self) -> BoundRecall {
+        self.rows
+    }
+
     #[must_use]
     pub fn slots(&self) -> &RecallSlots {
         &self.slots

@@ -2865,10 +2865,27 @@ fn bind_slots(
     access: Option<&MemoryAccess<'_>>,
     lane: Option<Duration>,
     deadline: &QueryDeadline,
+    inputs: &ExactRecallInputs<'_>,
 ) -> RecallResult<(RankedRecallWork, Option<SlotBinding>)> {
+    let bind_rows = |slots, until| {
+        ranked
+            .bind(slots)
+            .bind_rows(
+                bound,
+                inputs.said_at_window,
+                inputs.record_as_of,
+                inputs.graph_enabled,
+                ranked.binding().candidates(),
+                until,
+            )
+            .map_err(|_| QueryExecutionError::InvalidRecallPlan)
+    };
     let Some(request) = ranked.binding().request() else {
         return Ok((
-            ranked.bind(RecallSlots::unbound(bound.row_predicate())),
+            bind_rows(
+                RecallSlots::unbound(bound.row_predicate()),
+                deadline.expires_at(),
+            )?,
             None,
         ));
     };
@@ -2888,15 +2905,16 @@ fn bind_slots(
         .map_err(|error| {
             QueryExecutionError::from(ResidentSpaceRecordsError::SearchIndex(error.to_string()))
         })?;
-    let elapsed = started.elapsed();
-    if let Some(access) = access {
-        access.costs.record_bind(elapsed);
-    }
     let stop = match slots.status() {
         RecallSlotStatus::Partial { stop, .. } => Some(stop),
         _ => None,
     };
-    Ok((ranked.bind(slots), Some(SlotBinding { elapsed, stop })))
+    let work = bind_rows(slots, until)?;
+    let elapsed = started.elapsed();
+    if let Some(access) = access {
+        access.costs.record_bind(elapsed);
+    }
+    Ok((work, Some(SlotBinding { elapsed, stop })))
 }
 
 fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
@@ -3091,6 +3109,7 @@ impl ResidentSpaceRead {
                         inputs.memory_access.as_ref(),
                         lane,
                         &deadline,
+                        &inputs,
                     )?;
                     (Some(work), binding)
                 }

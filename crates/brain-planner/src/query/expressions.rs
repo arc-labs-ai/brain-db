@@ -16,6 +16,13 @@ pub enum TimeAxis {
     SaidAt,
 }
 
+impl TimeAxis {
+    /// Signed said-at nanoseconds in chronological unsigned key order.
+    pub const fn said_at_key(instant: i64) -> u64 {
+        (instant as u64) ^ (1 << (i64::BITS - 1))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityType {
     Entity,

@@ -6,7 +6,7 @@ use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
 use crate::error::PlanError;
 use crate::plan::recall::{
-    RankedRecallPlan, ReverseReserve, SlotBindingPlan, SlotRequest, StatementKindBudgets,
+    bind_cell, RankedRecallPlan, ReverseReserve, SlotBindingPlan, SlotRequest, StatementKindBudgets,
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, TEXT_BYTES,
@@ -14,7 +14,7 @@ use crate::recall_limits::{
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
-use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan};
+use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan, RowPlan, RowPlanError};
 use super::super::stats::{LexicalState, SpacePlanContext, SpaceStats};
 use super::super::vector_access::{VectorAccess, VECTOR_CANDIDATES};
 use super::super::{QueryBudget, QueryBudgetError, RowPredicateSummary};
@@ -56,6 +56,7 @@ pub struct ClaimedRecall {
 pub struct ClaimLane {
     leaf: PhysicalPlan,
     cell: ClaimCell,
+    rows: RowPlan,
 }
 
 impl ClaimLane {
@@ -67,6 +68,10 @@ impl ClaimLane {
     #[must_use]
     pub fn cell(&self) -> &ClaimCell {
         &self.cell
+    }
+
+    pub fn rows(&self) -> &RowPlan {
+        &self.rows
     }
 
     #[must_use]
@@ -161,6 +166,8 @@ pub enum ExactRecallLoweringError {
     Physical(#[from] PhysicalPlanError),
     #[error(transparent)]
     WorkBudget(#[from] QueryBudgetError),
+    #[error(transparent)]
+    Rows(#[from] RowPlanError),
     #[error("exact recall operator {operator} has an unsupported input shape: {cause}")]
     InvalidShape {
         operator: &'static str,
@@ -322,6 +329,7 @@ fn lower_shape(
         claim: ClaimLane {
             leaf,
             cell: claim.cell().clone(),
+            rows: bind_cell(bound.scope(), claim.cell())?,
         },
     })))
 }

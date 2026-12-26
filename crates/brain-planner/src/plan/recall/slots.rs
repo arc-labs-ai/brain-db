@@ -11,12 +11,13 @@ use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
 };
 
+use super::bind::{BoundSpan, EndpointRole};
 use super::chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
-use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
+use crate::query::{BoundQuery, QueryScope, RowPlanError, RowPredicateSummary};
 
 pub use brain_metadata::relation::traversal::TraversalDirection;
 pub use brain_metadata::tables::entity_mention::{
-    AnswerTypeCandidate, CueStatement, LinkEnd, RelationLink, ScopedRecallInventory,
+    AnswerTypeCandidate, CueStatement, LinkEnd, RelationLink, ScopedRecallInventory, StatedText,
     StoredEntityClass, StoredValue,
 };
 pub use brain_metadata::ReadInstant;
@@ -409,6 +410,8 @@ pub struct RecallSlots {
     probes: usize,
     value_terms: Vec<String>,
     chain: Option<RelationChain>,
+    binding_spans: Vec<BoundSpan>,
+    binding_scope: Option<QueryScope>,
 }
 
 impl RecallSlots {
@@ -430,7 +433,16 @@ impl RecallSlots {
             probes: 0,
             value_terms: Vec::new(),
             chain: None,
+            binding_spans: Vec::new(),
+            binding_scope: None,
         }
+    }
+
+    pub fn binding_spans(&self, scope: QueryScope) -> Result<&[BoundSpan], RowPlanError> {
+        if self.binding_scope.is_some_and(|owner| owner != scope) {
+            return Err(RowPlanError::ScopeMismatch);
+        }
+        Ok(&self.binding_spans)
     }
 
     /// The relations the cue chains from its bound subjects; `None` unless a
@@ -920,6 +932,8 @@ impl<'a> RecallSlotInput<'a> {
                 ChainAnswer::of(&resolved.class),
             )
         });
+        slots.binding_spans = resolved.binding_spans;
+        slots.binding_scope = Some(self.scope);
         slots.subjects = resolved.subjects;
         slots.relation = resolved.relation;
         slots.answer = AnswerSlot {
@@ -1048,6 +1062,7 @@ impl Binding<'_, '_> {
         let mut joined_steps = Vec::new();
         let mut pending = Vec::new();
         let mut roles = Join::default();
+        let mut binding_spans = Vec::new();
         let relation = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
@@ -1061,6 +1076,7 @@ impl Binding<'_, '_> {
                     None => match self.join(found.matches, &operands, subject_words, budget)? {
                         Joined::Spans(mut join) => {
                             unjoined = join.unjoined;
+                            binding_spans = std::mem::take(&mut join.binding_spans);
                             if let (Some(joined), Some(continuations)) = (
                                 std::mem::take(&mut join.joined)
                                     .into_iter()
@@ -1161,6 +1177,7 @@ impl Binding<'_, '_> {
             relation,
             joined: joined_steps,
             pending,
+            binding_spans,
             values: values.into_iter().collect(),
             head,
             class,
@@ -1232,6 +1249,9 @@ impl Binding<'_, '_> {
                 SlotResolution::Ambiguous(senses) => senses,
             };
             let mut joined = BTreeSet::new();
+            let mut endpoint_roles = Vec::new();
+            let mut stated_texts = Vec::new();
+            let mut unresolved_text = false;
             let mut ends: Option<StepEnds> = None;
             let mut reaches_entity = false;
             for &operand in operands {
@@ -1257,10 +1277,17 @@ impl Binding<'_, '_> {
                         };
                         ends = Some(ends.map_or(end, |ends| ends.union(end)));
                         join.hold(operand, end);
-                        reaches_entity |= link
+                        let entity_endpoint = link
                             .values()
                             .iter()
                             .any(|value| matches!(value, StoredValue::Entity(_)));
+                        reaches_entity |= entity_endpoint;
+                        endpoint_roles.push(EndpointRole::new(
+                            operand,
+                            link.predicate(),
+                            link.end(),
+                            entity_endpoint,
+                        ));
                         join.values.extend(link.values().iter().cloned());
                     }
                 }
@@ -1287,6 +1314,13 @@ impl Binding<'_, '_> {
                 for link in links {
                     if senses.contains(&link.predicate()) {
                         joined.insert(link.predicate());
+                        match link.stated_text() {
+                            StatedText::Exact(text) => {
+                                stated_texts.push((link.predicate(), text.clone()))
+                            }
+                            StatedText::Unresolved => unresolved_text = true,
+                            StatedText::Absent => {}
+                        }
                         let end = match link.end() {
                             LinkEnd::Subject => StepEnds::Subject,
                             LinkEnd::Object => StepEnds::Object,
@@ -1299,6 +1333,15 @@ impl Binding<'_, '_> {
                         join.values.extend(link.values().iter().cloned());
                     }
                 }
+            }
+            if !senses.is_empty() {
+                join.binding_spans.push(BoundSpan::new(
+                    tokens.start,
+                    senses.clone(),
+                    endpoint_roles,
+                    stated_texts,
+                    unresolved_text,
+                ));
             }
             match ends {
                 Some(ends) if !joined.is_empty() => {
@@ -1502,6 +1545,7 @@ enum Joined {
 struct Join {
     /// The joined spans, in cue order.
     spans: Vec<RelationSpan>,
+    binding_spans: Vec<BoundSpan>,
     /// The kinds of value the joining claims hold opposite the operands.
     values: BTreeSet<StoredValue>,
     /// The unjoined spans' words, as a word mask.
@@ -1546,6 +1590,7 @@ struct ResolvedSpans {
     relation: Option<RelationSlot>,
     joined: Vec<JoinedStep>,
     pending: Vec<ChainStep>,
+    binding_spans: Vec<BoundSpan>,
     values: Vec<StoredValue>,
     head: Option<Range<usize>>,
     class: SlotResolution<AnswerTypeCandidate>,

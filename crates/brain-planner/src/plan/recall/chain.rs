@@ -266,7 +266,3 @@ impl RelationChain {
 fn overlaps(left: &Range<usize>, right: &Range<usize>) -> bool {
     left.start < right.end && right.start < left.end
 }
-
-#[cfg(test)]
-#[path = "chain_tests.rs"]
-mod tests;

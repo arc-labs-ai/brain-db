@@ -96,7 +96,8 @@ use crate::tables::scope::RowScope;
 mod inventory;
 pub use inventory::{
     AnswerTypeCandidate, CueStatement, InventoryBudget, InventoryLookupError, InventoryMatch,
-    LabelFold, LinkEnd, RelationLink, ScopedRecallInventory, StoredEntityClass, StoredValue,
+    LabelFold, LinkEnd, RelationLink, ScopedRecallInventory, StatedText, StoredEntityClass,
+    StoredValue,
 };
 
 // ---------------------------------------------------------------------------
