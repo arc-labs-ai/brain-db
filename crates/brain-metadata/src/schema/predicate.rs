@@ -15,8 +15,9 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransacti
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
 use crate::tables::entity::EntityMetadata;
 use crate::tables::predicate::{
-    PredicateDefinition, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
-    PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE, PREDICATE_SURFACES_TABLE,
+    PredicateDefinition, PredicateSurfaceKind, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE,
+    PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+    PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::scope::{space_chain, DeclScope, SPACE_BASE};
 use crate::tables::statement::{
@@ -1468,14 +1469,47 @@ pub fn predicate_record_surface(
     if folded.is_empty() || folded == surface_label(base_form) {
         return Ok(());
     }
-    wtxn.open_table(PREDICATE_SURFACES_TABLE)?
-        .insert(&(space, folded.as_str(), id.raw()), &())?;
+    wtxn.open_table(PREDICATE_SURFACES_TABLE)?.insert(
+        &(
+            space,
+            folded.as_str(),
+            PredicateSurfaceKind::Exact as u8,
+            id.raw(),
+        ),
+        &(),
+    )?;
     Ok(())
 }
 
-/// `words` as a predicate surface is keyed and looked up: case-folded, with
-/// `_` and `-` read as spaces and runs of space collapsed.
-#[must_use]
+/// Record proper word prefixes of an explicitly stated property's normalized
+/// predicate. They can name the property when the cue has no exact sense.
+pub fn predicate_record_property_prefixes(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    id: PredicateId,
+    base_form: &str,
+) -> Result<(), PredicateOpError> {
+    let label = surface_label(base_form);
+    let prefixes = brain_core::word_ranges(&label)
+        .map(|word| &label[..word.end])
+        .filter(|prefix| prefix.len() < label.len());
+    let mut table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
+    for prefix in prefixes {
+        table.insert(
+            &(
+                space,
+                prefix,
+                PredicateSurfaceKind::PropertyPrefix as u8,
+                id.raw(),
+            ),
+            &(),
+        )?;
+    }
+    Ok(())
+}
+
+/// `words` as a predicate label: case-folded, with `_` and `-` read as
+/// spaces and runs of space collapsed.
 pub fn surface_label(words: &str) -> String {
     crate::entity::ops::fold_name(&words.replace(['_', '-'], " "))
 }

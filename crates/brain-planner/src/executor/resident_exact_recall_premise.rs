@@ -43,6 +43,8 @@
 //! - A bearing claim is ended by a bearing claim of its kind and the
 //!   opposite polarity on the same element that holds from a later instant:
 //!   the later one is what holds. An ended claim neither supports nor denies.
+//!   For a bound property, opposite claims about distinct comparable values
+//!   can stand together.
 //! - Contested: an affirming and a denying bearing claim of one kind on one
 //!   element (a holder, or a presupposed named entity) that nothing ends.
 //!   Every memory holding one of them is a contested memory.
@@ -114,7 +116,7 @@ use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId, StatementId};
 use std::cell::RefCell;
 
 use brain_metadata::attribution::{
-    holds_claims, object_claims, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim,
+    holds_claims, object_claims, ClaimBinding, ClaimValue as Value, ExtractionState, HoldingClaim,
     MemoryEvidence, Quantity, SubjectBasis, UnresolvedRelation,
 };
 use brain_metadata::entity::ops::entity_identity_get;
@@ -472,14 +474,20 @@ impl PremiseLexicon for StoredLexicon<'_> {
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
-        object_claims(self.txn, self.scope, thing, limit)
-            .map(|claims| {
-                claims
-                    .iter()
-                    .filter_map(|claim| Claim::of(claim, SubjectBasis::Unrecorded))
-                    .collect()
-            })
-            .unwrap_or_default()
+        object_claims(
+            self.txn,
+            self.scope,
+            thing,
+            brain_metadata::ReadInstant::at_unix_nanos(self.read_at),
+            limit,
+        )
+        .map(|claims| {
+            claims
+                .into_iter()
+                .filter_map(|claim| Claim::of(claim, SubjectBasis::Unrecorded))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     fn holdings(&self, thing: EntityId, limit: usize) -> Vec<HoldingClaim> {
@@ -497,7 +505,7 @@ impl PremiseLexicon for StoredLexicon<'_> {
 /// about when its value is one, its typed value, whether its predicate holds
 /// one value at a time, whether it holds for one subject per object, whether
 /// it denies what it states, its modality, and the instant it holds from.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Claim {
     statement: StatementId,
     subject: EntityId,
@@ -512,30 +520,11 @@ pub struct Claim {
     since: Option<u64>,
 }
 
-/// A claim's value as the premise compares it: an entity by id, a quantity
-/// by number. Any other value is not compared.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Value {
-    Entity(EntityId),
-    Quantity(Quantity),
-    Other,
-}
-
-impl Value {
-    fn of(value: &ClaimValue) -> Self {
-        match value {
-            ClaimValue::Entity(id) => Self::Entity(*id),
-            ClaimValue::Quantity(quantity) => Self::Quantity(*quantity),
-            _ => Self::Other,
-        }
-    }
-}
-
 impl Claim {
     /// The claim `binding` makes about its subject, decided on `basis`;
     /// `None` when it binds no entity or its subject's reference is
     /// unresolved.
-    fn of(binding: &ClaimBinding, basis: SubjectBasis) -> Option<Self> {
+    fn of(binding: ClaimBinding, basis: SubjectBasis) -> Option<Self> {
         if !basis.binds() {
             return None;
         }
@@ -545,12 +534,12 @@ impl Claim {
             basis,
             predicate: binding.relation(),
             object: binding.value().entity(),
-            value: Value::of(binding.value()),
             single: false,
             exclusive: false,
             denied: binding.denied(),
             modality: binding.modality(),
             since: binding.since(),
+            value: binding.into_value(),
         })
     }
 }
@@ -581,7 +570,7 @@ impl Evidence {
     /// value at a time or one subject per object, and the open predicates
     /// the cue spells.
     fn read(read: EvidenceRead, lexicon: &impl PremiseLexicon) -> Self {
-        let held = match read {
+        let mut held = match read {
             Ok(held) => held,
             Err(ReadFault(memory)) => {
                 return Self {
@@ -594,8 +583,9 @@ impl Evidence {
         };
         let mut claims: Vec<Claim> = Vec::new();
         let mut declared: Vec<(PredicateId, bool, bool)> = Vec::new();
-        for binding in held.bound() {
-            let Some(mut claim) = Claim::of(binding, held.basis(binding.statement())) else {
+        for binding in held.take_claims() {
+            let basis = held.basis(binding.statement());
+            let Some(mut claim) = Claim::of(binding, basis) else {
                 continue;
             };
             (claim.single, claim.exclusive) =
@@ -648,29 +638,61 @@ fn may_bear(claim: &Claim) -> bool {
 /// memory's place in the evidence, its polarity, whether it is actual or a
 /// norm, and the instant it holds from.
 #[derive(Clone, Copy)]
-struct Bearing {
+struct Bearing<'a> {
     element: EntityId,
     memory: usize,
     claim: usize,
     denied: bool,
     actual: bool,
     since: Option<u64>,
+    property: Option<&'a Claim>,
 }
 
-impl Bearing {
-    /// Whether `other` is of this bearing's kind and polarity-opposed on its
-    /// element.
+impl Bearing<'_> {
+    /// Whether `other` denies the same proposition that this bearing affirms,
+    /// or affirms the same proposition that this bearing denies.
     fn opposes(&self, other: &Self) -> bool {
-        other.element == self.element && other.actual == self.actual && other.denied != self.denied
+        self.same_element_and_kind(other)
+            && other.denied != self.denied
+            && !matches!((self.property, other.property), (Some(left), Some(right))
+                if left.predicate != right.predicate)
+            && !self.distinct_property_value(other)
+    }
+
+    fn same_element_and_kind(&self, other: &Self) -> bool {
+        self.element == other.element && self.actual == other.actual
+    }
+
+    fn distinct_property_value(&self, other: &Self) -> bool {
+        matches!((self.property, other.property), (Some(left), Some(right))
+            if left.predicate == right.predicate
+                && !matches!(left.value, Value::None)
+                && !matches!(right.value, Value::None)
+                && left.value != right.value)
     }
 }
 
 /// The actual bearing claims of a premise, sorted by what ends what.
 #[derive(Default)]
-struct Bearings(Vec<Bearing>);
+struct Bearings<'a>(Vec<Bearing<'a>>);
 
-impl Bearings {
-    fn add(&mut self, element: EntityId, (memory, at): (usize, usize), claim: &Claim) {
+impl<'a> Bearings<'a> {
+    fn add(&mut self, element: EntityId, location: (usize, usize), claim: &Claim) {
+        self.record(element, location, claim, None);
+    }
+
+    fn add_holder(&mut self, location: (usize, usize), claim: &'a Claim, relation_bound: bool) {
+        let property = (claim.single && relation_bound).then_some(claim);
+        self.record(claim.subject, location, claim, property);
+    }
+
+    fn record(
+        &mut self,
+        element: EntityId,
+        (memory, at): (usize, usize),
+        claim: &Claim,
+        property: Option<&'a Claim>,
+    ) {
         self.0.push(Bearing {
             element,
             memory,
@@ -678,12 +700,13 @@ impl Bearings {
             denied: claim.denied,
             actual: claim.modality.is_actual(),
             since: claim.since,
+            property,
         });
     }
 
     /// The bearings no later bearing of the opposite polarity on the same
     /// element ends.
-    fn standing(&self) -> Vec<Bearing> {
+    fn standing(&self) -> Vec<Bearing<'a>> {
         self.0
             .iter()
             .filter(|bearing| {
@@ -703,7 +726,7 @@ impl Bearings {
 /// The elements on which standing bearings of one kind both affirm and
 /// deny, in `order`, and the memories holding the opposed bearings, by their
 /// place in the evidence, ascending.
-fn contest(standing: &[Bearing], order: &[EntityId]) -> (Vec<EntityId>, Vec<usize>) {
+fn contest(standing: &[Bearing<'_>], order: &[EntityId]) -> (Vec<EntityId>, Vec<usize>) {
     let opposed = |bearing: &Bearing| standing.iter().any(|other| bearing.opposes(other));
     let contested: Vec<EntityId> = order
         .iter()
@@ -1138,7 +1161,7 @@ impl HeldPremise<'_> {
             Value::Quantity(quantity) => {
                 !self.values.is_empty() && !self.values.contains(&quantity)
             }
-            Value::Other => false,
+            _ => false,
         }
     }
 
@@ -1482,7 +1505,11 @@ impl PremiseCheck {
                     }
                 } else if premise.holders.contains(&subject) {
                     if may_bear(claim) && premise.bears(claim) {
-                        bearings.add(subject, (memory, at), claim);
+                        bearings.add_holder(
+                            (memory, at),
+                            claim,
+                            !premise.elements.relation.is_empty(),
+                        );
                     } else if may_bear(claim)
                         && claim.modality.is_actual()
                         && !claim.denied
@@ -1535,7 +1562,13 @@ impl PremiseCheck {
         let mut denial = Holdings::default();
         for bearing in &standing {
             if bearing.denied {
-                denial.add(bearing.element, (bearing.memory, bearing.claim));
+                if !standing.iter().any(|other| {
+                    !other.denied
+                        && bearing.same_element_and_kind(other)
+                        && bearing.distinct_property_value(other)
+                }) {
+                    denial.add(bearing.element, (bearing.memory, bearing.claim));
+                }
             } else {
                 support.add(bearing.element, (bearing.memory, bearing.claim));
             }

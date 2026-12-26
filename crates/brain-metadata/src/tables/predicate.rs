@@ -62,17 +62,21 @@ pub const PREDICATE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 pub const PREDICATES_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
     TableDefinition::new("predicates_by_scope");
 
-/// `predicate_surfaces` — the words a source wrote for an open predicate
-/// where they differ from its base form ("won" for `win`, "ganó" for
-/// `ganar`), keyed `(space, folded words, predicate id)`. Written when a fact
-/// citing those words is applied in the space; a recall cue that spells the
-/// words names the predicate, however irregularly they inflect it.
-///
-/// `space` leads the key so one space's surfaces are a contiguous range a
-/// space erase removes; the trailing id keeps one row per predicate the same
-/// words were written for.
-pub const PREDICATE_SURFACES_TABLE: TableDefinition<'static, ([u8; 16], &str, u32), ()> =
-    TableDefinition::new("predicate_surfaces");
+/// On-disk ordering puts exact surfaces before property prefixes for a spelling.
+#[repr(u8)]
+pub enum PredicateSurfaceKind {
+    Exact,
+    PropertyPrefix,
+}
+
+type PredicateSurfaceKey<'a> = ([u8; 16], &'a str, u8, u32);
+
+/// Exact source wording and the proper word prefixes of explicitly stated
+/// properties, keyed by (space, folded words, kind, predicate ID). A single
+/// spelling range yields exact rows first. One space's keys are contiguous
+/// so erasing it removes both kinds together.
+pub const PREDICATE_SURFACES_TABLE: TableDefinition<'static, PredicateSurfaceKey<'static>, ()> =
+    TableDefinition::new("predicate_surface_matches");
 
 /// `predicate_review_queue` — durable record of predicate qnames the
 /// extractor coined that NO schema declared. Key is the coining space and

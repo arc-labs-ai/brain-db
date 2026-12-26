@@ -35,7 +35,7 @@ use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::namespace::NAMESPACES_TABLE;
 use crate::tables::predicate::{
-    PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_SURFACES_TABLE,
+    PredicateSurfaceKind, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
@@ -641,10 +641,10 @@ impl<'a> ScopedRecallInventory<'a> {
 
     /// The predicates a cue span names as a relation: a schema-declared or
     /// system predicate whose label folds to the span, and an open predicate
-    /// coined in this exact space whose readable stem the span spells
-    /// (`sign up for` names `brain:sign_up_for--<digest>`). Each span costs a
-    /// map probe and one key range over its own stem, never a scan of the
-    /// space's predicates.
+    /// coined in this exact space whose readable stem or recorded wording
+    /// the span spells. A proper property prefix can supply a sense when
+    /// exact lookup finds none. Each span uses one map probe and key ranges
+    /// limited to its own stem and spelling.
     pub fn lookup_predicates(
         &self,
         span: &str,
@@ -659,16 +659,15 @@ impl<'a> ScopedRecallInventory<'a> {
             }
             if !query.contains(':') {
                 self.lookup_open_predicates(&query, budget, matches)?;
-                self.lookup_surfaces(&query, budget, matches)?;
+                self.lookup_surface_matches(&query, budget, matches)?;
             }
             Ok(())
         })
     }
 
-    /// The open predicates coined in this exact space whose sources wrote
-    /// `query` for them ("won" for `win`): one key range under the folded
-    /// words.
-    fn lookup_surfaces(
+    /// Read one spelling range. Exact entries sort first and a prefix only
+    /// supplies senses when no exact source identified a predicate.
+    fn lookup_surface_matches(
         &self,
         query: &str,
         budget: &mut InventoryBudget,
@@ -676,13 +675,24 @@ impl<'a> ScopedRecallInventory<'a> {
     ) -> Result<(), InventoryLookupError> {
         let words = surface_label(query);
         let space = self.scope.space_id_bytes;
+        let exact = PredicateSurfaceKind::Exact as u8;
+        let last = if matches.is_empty() {
+            PredicateSurfaceKind::PropertyPrefix as u8
+        } else {
+            exact
+        };
         let surfaces = self.txn.open_table(PREDICATE_SURFACES_TABLE)?;
         budget.probe()?;
-        let mut entries =
-            surfaces.range((space, words.as_str(), 0)..=(space, words.as_str(), u32::MAX))?;
+        let mut entries = surfaces
+            .range((space, words.as_str(), exact, 0)..=(space, words.as_str(), last, u32::MAX))?;
+        let mut first_kind = None;
         while let Some(entry) = budget.next(&mut entries)? {
             let (key, _) = entry?;
-            budget.admit(matches, PredicateId::from(key.value().2))?;
+            let (_, _, kind, id) = key.value();
+            if *first_kind.get_or_insert(kind) != kind {
+                break;
+            }
+            budget.admit(matches, PredicateId::from(id))?;
         }
         Ok(())
     }
@@ -943,10 +953,9 @@ impl<'a> ScopedRecallInventory<'a> {
     /// an open predicate coined in this exact space whose stem it spells or
     /// folds alike with, and an open predicate whose sources wrote the span's
     /// words for it ("won" for `win`). A span with an owner names only the
-    /// declared label it spells. Each span costs the map probes and at most
-    /// two key ranges: one over the stems sharing its folded first letters
-    /// (or, for a fold too short to range on, its own stem) and one over its
-    /// surface.
+    /// declared label it spells. An unqualified span costs map probes, a
+    /// stem range, and an exact surface range. A property prefix range is
+    /// read only when the other lookups found no sense.
     pub fn lookup_relations(
         &self,
         span: &str,
@@ -973,7 +982,7 @@ impl<'a> ScopedRecallInventory<'a> {
             if !self.lookup_folded_open_predicates(&folded, fold, budget, matches)? {
                 self.lookup_open_predicates(&query, budget, matches)?;
             }
-            self.lookup_surfaces(&query, budget, matches)
+            self.lookup_surface_matches(&query, budget, matches)
         })
     }
 

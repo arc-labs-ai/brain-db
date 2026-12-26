@@ -10,6 +10,7 @@ use crate::plan::recall::{
     StoredEntityClass, StoredValue,
 };
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
+use brain_metadata::tables::entity_mention::CueStatement;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
 };
@@ -27,6 +28,7 @@ struct Space {
     names: Vec<(&'static str, EntityId, EntityTypeId)>,
     relations: Vec<(&'static str, PredicateId)>,
     claims: Vec<(EntityId, PredicateId, Far)>,
+    stated_literal: Option<(&'static str, PredicateId)>,
 }
 
 impl Space {
@@ -67,13 +69,17 @@ impl SlotInventory for Space {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
         budget.probe()?;
-        Ok(self
+        let senses: Vec<_> = self
             .relations
             .iter()
-            .find(|(label, _)| *label == span)
-            .map_or(InventoryMatch::Unknown, |(_, sense)| {
-                InventoryMatch::Unique(*sense)
-            }))
+            .filter(|(label, _)| *label == span)
+            .map(|(_, sense)| *sense)
+            .collect();
+        Ok(match senses.as_slice() {
+            [] => InventoryMatch::Unknown,
+            [sense] => InventoryMatch::Unique(*sense),
+            _ => InventoryMatch::Ambiguous(senses),
+        })
     }
 
     fn relation_links(
@@ -105,6 +111,24 @@ impl SlotInventory for Space {
             }
         }
         Ok(links)
+    }
+
+    fn stated_links(
+        &self,
+        senses: &[PredicateId],
+        cue: CueStatement<'_>,
+        _at: brain_metadata::ReadInstant,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .stated_literal
+            .filter(|(word, sense)| cue.writes(word) && senses.contains(sense))
+            .map(|(_, sense)| {
+                RelationLink::new(sense, LinkEnd::Object, vec![self.class(entity(2))])
+            })
+            .into_iter()
+            .collect())
     }
 
     fn answer_types(
@@ -197,6 +221,7 @@ fn space(domain: &Domain, literal_first: bool, both_join: bool) -> Space {
         ],
         relations: vec![(domain.first, first), (domain.pending, pending)],
         claims,
+        stated_literal: None,
     }
 }
 
@@ -237,6 +262,7 @@ fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
     for domain in &DOMAINS {
         let name = domain.name;
         let slots = bind(&space(domain, false, false), domain.cue);
+        assert!(slots.has_unbound_chain_step(), "{name}");
         let chain = slots
             .chain()
             .unwrap_or_else(|| panic!("{name}: a joined step and a pending one make a chain"));
@@ -248,9 +274,8 @@ fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
         );
         assert!(!chain.anchors()[0].is_ambiguous(), "{name}");
         let first: Vec<(&[PredicateId], StepEnds)> = chain
-            .first()
-            .iter()
-            .map(|step| (step.senses(), step.ends()))
+            .steps(0)
+            .map(|(_, senses, ends)| (senses, ends))
             .collect();
         assert_eq!(
             first,
@@ -258,9 +283,8 @@ fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
             "{name}: the first step is the joined relation, read from the anchor's end"
         );
         let pending: Vec<(&[PredicateId], StepEnds)> = chain
-            .pending()
-            .iter()
-            .map(|step| (step.senses(), step.ends()))
+            .steps(chain.steps(0).next().unwrap().0)
+            .map(|(_, senses, ends)| (senses, ends))
             .collect();
         assert_eq!(
             pending,
@@ -286,12 +310,6 @@ fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
             "{name}: without a chain the relation binds as before"
         );
 
-        let both = bind(&space(domain, false, true), domain.cue);
-        assert!(
-            both.chain().is_none(),
-            "{name}: relations that each join the anchor are one-step reads, not a chain"
-        );
-
         let unanchored = space(domain, false, false);
         let cue = domain.cue.replace(domain.anchor, "someone");
         let cue = cue.replace(&capitalized(domain.anchor), "someone");
@@ -301,6 +319,70 @@ fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
             "{name}: with no bound subject nothing joins and no chain is planned"
         );
     }
+}
+
+#[test]
+fn a_chain_keeps_its_steps_when_each_also_joins_the_anchor() {
+    for domain in &DOMAINS {
+        let both = bind(&space(domain, false, true), domain.cue);
+        assert!(!both.has_unbound_chain_step(), "{}", domain.name);
+        let chain = both.chain().expect("both joined spans can form a chain");
+        assert_eq!(chain.depth(), 2);
+        assert_eq!(chain.steps(0).count(), chain.depth());
+        for (bit, start, _) in chain.steps(0) {
+            let (next_bit, next, _) = chain.steps(bit).next().expect("a continuation");
+            assert_ne!(start, next);
+            assert!(chain.steps(bit | next_bit).next().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_direct_match_keeps_other_senses_of_its_span_available_for_later_hops() {
+    let domain = &DOMAINS[0];
+    let mut graph = space(domain, false, false);
+    let homograph = PredicateId::from(12);
+    let third = PredicateId::from(13);
+    graph
+        .relations
+        .extend([(domain.pending, homograph), ("dispenses", third)]);
+    graph
+        .claims
+        .push((entity(1), homograph, Far::Entity(entity(3))));
+    let cue = format!("{} dispenses", domain.cue.trim_end_matches('?'));
+    let slots = bind(&graph, &cue);
+    let chain = slots.chain().expect("the cue has a three-relation chain");
+    assert_eq!(chain.depth(), 3);
+    let (first_bit, _, _) = chain
+        .steps(0)
+        .find(|(_, senses, _)| senses == &[PredicateId::from(10)])
+        .expect("the original hop still starts the chain");
+    assert!(chain.steps(0).any(|(_, senses, _)| senses == [homograph]));
+    let later: Vec<_> = chain
+        .steps(first_bit)
+        .map(|(_, senses, _)| senses)
+        .collect();
+    assert_eq!(
+        later,
+        [&[PredicateId::from(11), homograph][..], &[third][..]]
+    );
+}
+
+#[test]
+fn a_relation_joined_by_a_stated_literal_can_still_continue_a_chain() {
+    let domain = &DOMAINS[0];
+    let mut graph = space(domain, false, false);
+    let sense = PredicateId::from(11);
+    graph.stated_literal = Some(("apixaban", sense));
+    let cue = format!("{} apixaban", domain.cue.trim_end_matches('?'));
+    let slots = bind(&graph, &cue);
+    assert!(slots.relation().unwrap().contains(sense));
+    assert!(!slots.has_unbound_chain_step());
+    let chain = slots
+        .chain()
+        .expect("a stated literal does not replace the continuation");
+    let (first, _, _) = chain.steps(0).next().unwrap();
+    assert!(chain.steps(first).any(|(_, senses, _)| senses == [sense]));
 }
 
 #[test]

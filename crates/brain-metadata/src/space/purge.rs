@@ -93,7 +93,7 @@ use crate::tables::merge_review_queue::{
     proposal_status, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
 };
 use crate::tables::predicate::{
-    PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
+    PredicateSurfaceKind, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
     PREDICATE_REVIEW_QUEUE_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::relation::{
@@ -1371,23 +1371,19 @@ fn purge_declarations(
         wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
             .remove(&(space_id, qname.as_str()))?;
     }
-    // The words the space's sources wrote for its open predicates.
-    let mut surfaces: Vec<(String, u32)> = Vec::new();
-    {
-        let table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
-        for entry in table.range((space_id, "", 0)..)? {
-            let (key, _) = entry?;
-            let key = key.value();
-            if key.0 != space_id {
-                break;
-            }
-            surfaces.push((key.1.to_owned(), key.2));
-        }
-    }
     {
         let mut table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
-        for (surface, id) in &surfaces {
-            table.remove(&(space_id, surface.as_str(), *id))?;
+        let mut spellings = Vec::new();
+        for entry in table.range((space_id, "", PredicateSurfaceKind::Exact as u8, 0)..)? {
+            let (key, _) = entry?;
+            let (space, spelling, kind, id) = key.value();
+            if space != space_id {
+                break;
+            }
+            spellings.push((spelling.to_owned(), kind, id));
+        }
+        for (spelling, kind, id) in &spellings {
+            table.remove(&(space_id, spelling.as_str(), *kind, *id))?;
         }
     }
 
@@ -4237,6 +4233,50 @@ mod tests {
             table.get(&(sorts_after, shared)).unwrap().is_some(),
             "a sighting under a space id above the erased one was erased"
         );
+    }
+
+    #[test]
+    fn erasing_a_space_removes_its_exact_and_prefix_predicate_spellings() {
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let wtxn = db.write_txn().unwrap();
+        for seeded in [&doomed, &sibling] {
+            let id = brain_core::PredicateId::from(seeded.predicate);
+            crate::schema::predicate::predicate_record_surface(
+                &wtxn,
+                seeded.space,
+                id,
+                "route through",
+                "routes through",
+            )
+            .unwrap();
+            crate::schema::predicate::predicate_record_property_prefixes(
+                &wtxn,
+                seeded.space,
+                id,
+                "route through",
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(PREDICATE_SURFACES_TABLE).unwrap();
+        for (kind, label) in [
+            (PredicateSurfaceKind::Exact, "routes through"),
+            (PredicateSurfaceKind::PropertyPrefix, "route"),
+        ] {
+            let kind = kind as u8;
+            assert!(table
+                .get((doomed.space, label, kind, doomed.predicate))
+                .unwrap()
+                .is_none());
+            assert!(table
+                .get((sibling.space, label, kind, sibling.predicate))
+                .unwrap()
+                .is_some());
+        }
     }
 
     /// Two spaces may declare the same local name, each getting its own row.

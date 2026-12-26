@@ -3840,7 +3840,11 @@ impl ResidentSpaceUse {
                         }
                         _ => None,
                     };
-                    if let Some(answer) = walked.as_ref().and_then(walk::WalkReport::answer) {
+                    if let Some(answer) = walked
+                        .as_ref()
+                        .filter(|_| slots.has_unbound_chain_step())
+                        .and_then(walk::WalkReport::answer)
+                    {
                         reservation = reservation.with_walk(answer.reserved_memories());
                         reservation.admit_walk(&mut ranks);
                     }
@@ -4177,14 +4181,15 @@ impl ResidentSpaceUse {
                                 hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
                             ));
                         }
+                        let at = match inputs.read_at_unix_nanos {
+                            0 => u64::MAX,
+                            at => at,
+                        };
                         let lexicon = StoredLexicon::new(
                             txn,
                             RowScope::new(self.records.namespace, self.identity().space()),
                             inputs.cue,
-                            match inputs.read_at_unix_nanos {
-                                0 => u64::MAX,
-                                at => at,
-                            },
+                            at,
                         );
                         let premise_cue = PremiseCue::of(slots);
                         let space = self.identity();
@@ -4195,7 +4200,13 @@ impl ResidentSpaceUse {
                                 RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
                             let memory = hit.row.memory_id();
                             let fault = ReadFault::new(memory);
-                            let held = memory_evidence(txn, scope, memory, CLAIM_READS)
+                            let held = memory_evidence(
+                                txn,
+                                scope,
+                                memory,
+                                brain_metadata::ReadInstant::at_unix_nanos(at),
+                                CLAIM_READS,
+                            )
                                 .map_err(|_| fault)?;
                             let keys = payload_keys
                                 .for_subject(context, hit.row.subject())

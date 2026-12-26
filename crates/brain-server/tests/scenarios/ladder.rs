@@ -400,3 +400,86 @@ async fn an_unrelated_question_over_the_ladder_is_no_match() {
     assert!(recalled.ids().is_empty(), "{:?}", recalled.ids());
     lab.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn property_recall_binds_the_source_predicate_without_changing_the_claim_key() {
+    use brain_protocol::ops::memory::PremiseStateWire;
+
+    use crate::harness::{Composition, Fact, Kind, Memory, Role, Values};
+
+    let mut lab = Lab::boot(Setup::default()).await;
+    let fact = Fact::new("Valve Alpha feeds into Loop Omega", "feed into", "supply a circuit")
+        .with(
+            "predicate",
+            serde_json::json!({
+                "base_form": "feed into", "definition": "supply a circuit", "text": "feeds into", "symmetric": false
+            }),
+        )
+        .subject(Role::named("Valve Alpha", Kind::Thing))
+        .object(Role::named("Loop Omega", Kind::Thing))
+        .property("supply circuit", Values::One);
+    let composition = Composition::new()
+        .fact(fact)
+        .name("Valve Alpha", Kind::Thing)
+        .name("Loop Omega", Kind::Thing);
+    let written = lab
+        .write(
+            &Memory::new("Valve Alpha feeds into Loop Omega."),
+            &composition,
+        )
+        .await
+        .settled();
+    let valve = lab.entity("Valve Alpha").await.entity_id;
+    let circuit = lab.entity("Loop Omega").await.entity_id;
+    let statements = lab.claims_between(valve, circuit).await;
+    assert_eq!(statements.len(), 1);
+    let claim = &statements[0];
+    assert!(claim.predicate.contains("supply_circuit"));
+    for cue in [
+        "What does Valve Alpha feed?",
+        "Valve Alpha feeds into what?",
+    ] {
+        let recalled = lab.recall(cue).await;
+        let premise = recalled
+            .premise()
+            .expect("source wording binds the property");
+        assert_eq!(premise.state, PremiseStateWire::Supported, "{cue}");
+        assert_eq!(premise.found, [valve], "{cue}");
+        assert!(
+            premise.claims.iter().any(|evidence| {
+                evidence.statement == claim.statement_id && evidence.memory == written.memory
+            }),
+            "{cue}: {premise:?}"
+        );
+    }
+    let implied = Fact::new(
+        "Valve Beta supplies Loop Sigma",
+        "prime",
+        "prepare a circuit",
+    )
+    .subject(Role::named("Valve Beta", Kind::Thing))
+    .object(Role::named("Loop Sigma", Kind::Thing))
+    .property("return circuit", Values::One)
+    .inferred();
+    let composition = Composition::new()
+        .fact(implied)
+        .name("Valve Beta", Kind::Thing)
+        .name("Loop Sigma", Kind::Thing);
+    lab.write(
+        &Memory::new("Valve Beta supplies Loop Sigma."),
+        &composition,
+    )
+    .await
+    .settled();
+    let stored_name = lab.recall("What is Valve Beta's return circuit?").await;
+    assert_eq!(
+        stored_name.premise().expect("the property is stored").state,
+        PremiseStateWire::Supported,
+    );
+    let unstated_wording = lab.recall("What does Valve Beta prime?").await;
+    assert!(
+        unstated_wording.premise().is_none(),
+        "the source did not write the implied predicate"
+    );
+    lab.stop().await;
+}

@@ -1687,7 +1687,26 @@ impl OpenVocabulary {
         Ok(Some(match sense.resolution() {
             PredicateResolution::Declared(id) => id,
             PredicateResolution::Open => match assertion.property() {
-                Some(property) => self.property(txn, derivation, property, at)?,
+                Some(property) => {
+                    let id = self.property(txn, derivation, property, at)?;
+                    if let Some(words) = sense.text() {
+                        let space = derivation.scope().space_id_bytes;
+                        let base = sense.base_form();
+                        for spelling in [base, words] {
+                            crate::schema::predicate::predicate_record_surface(
+                                txn,
+                                space,
+                                id,
+                                property.name(),
+                                spelling,
+                            )?;
+                        }
+                        crate::schema::predicate::predicate_record_property_prefixes(
+                            txn, space, id, base,
+                        )?;
+                    }
+                    id
+                }
                 None => self.predicate(txn, derivation, sense, at)?,
             },
         }))

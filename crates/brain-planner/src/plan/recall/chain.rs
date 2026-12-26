@@ -1,10 +1,9 @@
 //! A chain of relations a cue asks the graph to walk from a bound subject.
 //!
-//! A chain exists only when one relation span joins a bound subject through
-//! a stored claim whose far end is an entity, and at least one more span
-//! names relations that no stored claim joins to a subject. The joined spans
-//! are the walk's first steps; the others are pending, in no order: the
-//! graph decides which one follows which, never the cue's word order.
+//! A chain starts with a span that joins a bound subject through a stored
+//! claim reaching an entity. It can continue through every other relation
+//! span, including one that also joins the anchor. The graph decides which
+//! step follows which.
 
 use std::ops::Range;
 
@@ -118,6 +117,7 @@ impl ChainStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinedStep {
     step: ChainStep,
+    continuation: Option<ChainStep>,
     reaches_entity: bool,
 }
 
@@ -126,8 +126,26 @@ impl JoinedStep {
     pub fn new(step: ChainStep, reaches_entity: bool) -> Self {
         Self {
             step,
+            continuation: None,
             reaches_entity,
         }
+    }
+    /// Keeps all of the span's senses for a hop beyond the anchor.
+    #[must_use]
+    pub fn with_continuation(self, senses: Vec<PredicateId>) -> Option<Self> {
+        let continuation = if self.step.senses == senses {
+            None
+        } else {
+            Some(ChainStep::new(
+                self.step.tokens.clone(),
+                senses,
+                StepEnds::Either,
+            )?)
+        };
+        Some(Self {
+            continuation,
+            ..self
+        })
     }
 }
 
@@ -154,17 +172,15 @@ impl ChainAnswer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationChain {
     anchors: Vec<ChainAnchor>,
-    first: Vec<ChainStep>,
+    first: Vec<JoinedStep>,
     pending: Vec<ChainStep>,
     answer: ChainAnswer,
 }
 
 impl RelationChain {
-    /// The chain from `anchors` through the `first` steps their claims join
-    /// and the `pending` steps no claim joins. `None` unless there is an
-    /// anchor, a first step and a pending step, at least one first step
-    /// reaches an entity, and no two steps or a step and an anchor share a
-    /// cue word.
+    /// Plan a chain from `anchors` through an entity-reaching first step
+    /// and at least one distinct continuation. Each span must name
+    /// disjoint cue words.
     #[must_use]
     pub fn plan(
         anchors: Vec<(ChainAnchor, Option<Range<usize>>)>,
@@ -174,7 +190,7 @@ impl RelationChain {
     ) -> Option<Self> {
         if anchors.is_empty()
             || first.is_empty()
-            || pending.is_empty()
+            || !(2..=brain_protocol::MAX_PATH_EDGES).contains(&(first.len() + pending.len()))
             || !first.iter().any(|joined| joined.reaches_entity)
         {
             return None;
@@ -192,7 +208,7 @@ impl RelationChain {
         }
         Some(Self {
             anchors: anchors.into_iter().map(|(anchor, _)| anchor).collect(),
-            first: first.into_iter().map(|joined| joined.step).collect(),
+            first,
             pending,
             answer,
         })
@@ -205,22 +221,40 @@ impl RelationChain {
         &self.anchors
     }
 
-    /// The steps a stored claim joins to an anchor, in cue order.
-    #[must_use]
-    pub fn first(&self) -> &[ChainStep] {
-        &self.first
-    }
-
-    /// The steps no stored claim joins to an anchor, in no order.
-    #[must_use]
-    pub fn pending(&self) -> &[ChainStep] {
-        &self.pending
-    }
-
-    /// The number of steps a complete walk takes.
+    /// The relation spans in a complete path.
     #[must_use]
     pub fn depth(&self) -> usize {
-        1 + self.pending.len()
+        self.first.len() + self.pending.len()
+    }
+
+    /// The span bit, senses and direction of each step available from the
+    /// current position. The anchor's claims constrain only the first hop.
+    pub fn steps(&self, used: u64) -> impl Iterator<Item = (u64, &[PredicateId], StepEnds)> {
+        let starting = used == 0;
+        let joined = self
+            .first
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, joined)| {
+                let bit = 1 << i;
+                if starting {
+                    Some((bit, joined.step.senses(), joined.step.ends()))
+                } else if used & bit == 0 {
+                    let step = joined.continuation.as_ref().unwrap_or(&joined.step);
+                    Some((bit, step.senses(), StepEnds::Either))
+                } else {
+                    None
+                }
+            });
+        let pending = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, step)| {
+                let bit = 1 << (self.first.len() + i);
+                (!starting && used & bit == 0).then_some((bit, step.senses(), step.ends()))
+            });
+        joined.chain(pending)
     }
 
     #[must_use]

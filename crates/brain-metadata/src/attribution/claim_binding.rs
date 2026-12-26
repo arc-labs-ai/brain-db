@@ -10,6 +10,7 @@
 //! A memory's evidence also says whether its extraction has settled, because
 //! "no claim binds the subject" is evidence only once extraction has ended.
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::statement::{Statement, StatementObject, StatementValue, SubjectRef};
 use brain_core::nodes::{
     Assertion, DeclaredAgent, Modality, Polarity as AssertionPolarity, PredicateResolution,
@@ -32,7 +33,8 @@ use crate::tables::statement::{
     object_index_bounds, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
 };
 use crate::{
-    read_pipeline, MemoryPipeline, PipelineStageState, RowScope, SettlementError, Stage, WriteKey,
+    read_pipeline, MemoryPipeline, PipelineStageState, ReadInstant, RowScope, SettlementError,
+    Stage, WriteKey,
 };
 
 /// One live claim and whom it binds: its statement, its subject, the relation
@@ -99,6 +101,12 @@ impl ClaimBinding {
     #[must_use]
     pub const fn value(&self) -> &ClaimValue {
         &self.value
+    }
+
+    /// Takes the claimed value from this evidence row.
+    #[must_use]
+    pub fn into_value(self) -> ClaimValue {
+        self.value
     }
 
     #[must_use]
@@ -363,6 +371,11 @@ impl MemoryEvidence {
         &self.claims
     }
 
+    /// Takes the claims while keeping the memory's extraction state and references.
+    pub fn take_claims(&mut self) -> Vec<ClaimBinding> {
+        std::mem::take(&mut self.claims)
+    }
+
     /// The claims whose subject is a resolved entity.
     pub fn bound(&self) -> impl Iterator<Item = &ClaimBinding> {
         self.claims
@@ -400,9 +413,9 @@ pub enum ClaimReadError {
 }
 
 /// The evidence `memory` holds in the space `scope`: its extraction state and
-/// each live claim it is evidence for, reading at most `limit` index rows. A
-/// tombstoned or superseded statement is no claim, and neither is an index
-/// row whose statement is gone.
+/// each live claim it evidences in force at `at`, reading at most `limit`
+/// index rows. Tombstoned, superseded and out-of-window statements carry
+/// no evidence at that instant.
 ///
 /// - "I signed up for a pottery class" by Melanie, extracted → settled,
 ///   claims `[(Melanie, agent, sign_up_for, pottery class)]`.
@@ -416,6 +429,7 @@ pub fn memory_evidence(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     memory: MemoryId,
+    at: ReadInstant,
     limit: usize,
 ) -> Result<MemoryEvidence, ClaimReadError> {
     let pipeline = match WriteKey::for_memory(rtxn, memory)? {
@@ -438,14 +452,14 @@ pub fn memory_evidence(
     for entry in table.range(lo..=hi)?.take(limit) {
         let (key, _) = entry?;
         let (_, _, _, id) = key.value();
-        if let Some(claim) = live_binding(rtxn, StatementId::from_bytes(id), &mut subjects)? {
+        if let Some(claim) = live_binding(rtxn, StatementId::from_bytes(id), at, &mut subjects)? {
             claims.push(claim);
         }
     }
     Ok(MemoryEvidence::new(memory, extraction, claims))
 }
 
-/// Each live claim of the space `scope` whose value is the entity `thing`,
+/// Each live claim of `scope` in force at `at` whose value is the entity `thing`,
 /// reading at most `limit` index rows.
 ///
 /// - Chat "Nate keeps two turtles as pets", "Joanna loves the turtles" →
@@ -458,6 +472,7 @@ pub fn object_claims(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     thing: EntityId,
+    at: ReadInstant,
     limit: usize,
 ) -> Result<Vec<ClaimBinding>, ClaimReadError> {
     let mut claims = Vec::new();
@@ -470,7 +485,8 @@ pub fn object_claims(
     let mut subjects = SubjectKinds::new(scope);
     for entry in table.range(lo..=hi)?.take(limit) {
         let (_, id) = entry?;
-        if let Some(claim) = live_binding(rtxn, StatementId::from_bytes(id.value()), &mut subjects)?
+        if let Some(claim) =
+            live_binding(rtxn, StatementId::from_bytes(id.value()), at, &mut subjects)?
         {
             claims.push(claim);
         }
@@ -527,22 +543,28 @@ impl SubjectKinds {
     }
 }
 
-/// The binding of the statement `id`, when it is live.
+/// The binding of the statement `id`, when it is live and in force at `at`.
 fn live_binding(
     rtxn: &redb::ReadTransaction,
     id: StatementId,
+    at: ReadInstant,
     subjects: &mut SubjectKinds,
 ) -> Result<Option<ClaimBinding>, ClaimReadError> {
     let Some(statement) = statement_get(rtxn, id)? else {
         return Ok(None);
     };
-    if statement.tombstoned || statement.superseded_by.is_some() {
+    if statement.tombstoned
+        || statement.superseded_by.is_some()
+        || !ValidityInterval::stored(
+            statement.valid_from_unix_nanos,
+            statement.valid_to_unix_nanos,
+        )
+        .holds_at(at.unix_nanos())
+    {
         return Ok(None);
     }
-    Ok(Some(bind(
-        &statement,
-        subjects.subject(rtxn, statement.subject)?,
-    )))
+    let subject = subjects.subject(rtxn, statement.subject)?;
+    Ok(Some(bind(&statement, subject)))
 }
 
 fn bind(statement: &Statement, subject: BoundSubject) -> ClaimBinding {

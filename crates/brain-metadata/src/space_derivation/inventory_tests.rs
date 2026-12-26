@@ -822,3 +822,52 @@ fn the_words_a_source_wrote_for_a_predicate_name_it_beside_its_stem() {
         "a surface names a predicate only in the space that wrote it"
     );
 }
+
+#[test]
+fn property_prefixes_supply_senses_only_when_exact_wording_names_none() {
+    let (_dir, db) = fresh_db_in();
+    let [exact, property] = coin(
+        &db,
+        SPACE,
+        &[
+            ("report", "submit a notice"),
+            ("recipient", "responsible party"),
+        ],
+    )[..] else {
+        unreachable!()
+    };
+    let wtxn = db.begin_write().unwrap();
+    crate::schema::predicate::predicate_record_surface(&wtxn, SPACE, exact, "report", "relayed")
+        .unwrap();
+    for label in ["report to", "notify through", "relayed to"] {
+        crate::schema::predicate::predicate_record_property_prefixes(&wtxn, SPACE, property, label)
+            .unwrap();
+    }
+    wtxn.commit().unwrap();
+
+    let rtxn = db.begin_read().unwrap();
+    let keys = fixture_entity_keys();
+    let admits_mention = |_: Option<_>, _| true;
+    let admits_source = |_: &_| true;
+    for (space, span, expected) in [
+        (SPACE, "report", InventoryMatch::Unique(exact)),
+        (SPACE, "relayed", InventoryMatch::Unique(exact)),
+        (SPACE, "notify", InventoryMatch::Unique(property)),
+        (OTHER_SPACE, "notify", InventoryMatch::Unknown),
+    ] {
+        let inventory = ScopedRecallInventory::new(
+            &rtxn,
+            RowScope::from_bytes(1, space),
+            &keys,
+            &admits_mention,
+            &admits_source,
+        );
+        let mut budget = InventoryBudget::new(256, PROBES, 1);
+        assert_eq!(
+            inventory
+                .lookup_relations(span, &SuffixFold, &mut budget)
+                .unwrap(),
+            expected
+        );
+    }
+}

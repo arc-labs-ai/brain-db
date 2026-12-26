@@ -330,6 +330,77 @@ fn a_chain_step_order_comes_from_the_graph_not_the_cue() {
 }
 
 #[test]
+fn a_chain_can_answer_even_when_its_later_relation_also_joins_the_anchor() {
+    for mut domain in domains() {
+        domain
+            .graph
+            .claim(domain.anchor, domain.second, EntityId::new());
+        let chain = RelationChain::plan(
+            vec![(ChainAnchor::new(domain.anchor, 0, 1), Some(0..1))],
+            vec![
+                JoinedStep::new(step(1..2, &[domain.first], domain.first_end), true),
+                JoinedStep::new(step(2..3, &[domain.second], StepEnds::Subject), true),
+            ],
+            Vec::new(),
+            ChainAnswer::Any,
+        )
+        .expect("joining both spans to the anchor still admits a chain");
+        let report = walk(&mut domain.graph, &chain, limits(64)).unwrap();
+        assert_eq!(
+            answers(&report),
+            [StepFar::Entity(domain.answer)],
+            "{}",
+            domain.name
+        );
+        for path in report.paths().iter().filter(|path| path.is_complete()) {
+            assert_eq!(path.edges().len(), chain.depth());
+            assert_ne!(path.edges()[0].predicate(), path.edges()[1].predicate());
+        }
+    }
+}
+
+#[test]
+fn a_chain_keeps_intermediate_hops_when_the_anchor_gains_another_sense() {
+    let mut graph = Graph::new();
+    let (anchor, bridge, next, answer, distractor) = (
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+    );
+    let (first, middle, last, homograph) = (sense(10), sense(11), sense(12), sense(13));
+    graph.claim(anchor, first, bridge);
+    graph.claim(bridge, middle, next);
+    graph.claim(next, last, answer);
+    graph.claim(anchor, homograph, distractor);
+    let chain = RelationChain::plan(
+        vec![(ChainAnchor::new(anchor, 0, 1), Some(0..1))],
+        vec![
+            JoinedStep::new(step(1..2, &[first], StepEnds::Subject), true),
+            JoinedStep::new(step(2..3, &[homograph], StepEnds::Subject), true)
+                .with_continuation(vec![middle, homograph])
+                .unwrap(),
+        ],
+        vec![step(3..4, &[last], StepEnds::Either)],
+        ChainAnswer::Any,
+    )
+    .unwrap();
+    let report = walk(&mut graph, &chain, limits(64)).unwrap();
+    assert_eq!(answers(&report), [StepFar::Entity(answer)]);
+    assert_eq!(
+        report
+            .answer()
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|e| e.predicate())
+            .collect::<Vec<_>>(),
+        [first, middle, last]
+    );
+}
+
+#[test]
 fn every_step_reads_one_index_range_within_the_allowance() {
     for allowance in [1, 2, 3, 5, 8, 64] {
         for mut domain in domains() {

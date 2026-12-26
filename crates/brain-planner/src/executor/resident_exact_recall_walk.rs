@@ -24,8 +24,7 @@ use brain_metadata::{RefusalCounts, StepEdge, StepEnd, StepFar, StepOutcome};
 use brain_protocol::MAX_PATH_EDGES;
 
 use crate::plan::recall::{
-    AnswerTypeCandidate, ChainAnchor, ChainAnswer, ChainStep, RelationChain, SlotResolution,
-    StepEnds,
+    AnswerTypeCandidate, ChainAnchor, ChainAnswer, RelationChain, SlotResolution, StepEnds,
 };
 
 /// The stored graph a walk reads, and the clock it reads it against.
@@ -486,21 +485,10 @@ impl<G: WalkGraph> Walker<'_, '_, G> {
     /// Every range a state may read next: each sense of each step it has not
     /// taken, at each end the step's entity may hold.
     fn reads_of(&self, state: &State) -> Vec<(u64, PredicateId, StepEnd)> {
-        let steps: Vec<(u64, &ChainStep)> = if state.used == 0 {
-            self.chain.first().iter().map(|step| (1, step)).collect()
-        } else {
-            self.chain
-                .pending()
-                .iter()
-                .enumerate()
-                .map(|(at, step)| (1_u64 << (at + 1), step))
-                .filter(|(bit, _)| state.used & bit == 0)
-                .collect()
-        };
         let mut reads = Vec::new();
-        for (bit, step) in steps {
-            for &sense in step.senses() {
-                for &end in ends(step.ends()) {
+        for (bit, senses, direction) in self.chain.steps(state.used) {
+            for &sense in senses {
+                for &end in ends(direction) {
                     reads.push((bit, sense, end));
                 }
             }

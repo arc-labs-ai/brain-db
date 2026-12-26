@@ -1,7 +1,7 @@
 use brain_core::nodes::{DeclaredAgent, ReferenceLabel};
 use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
 use brain_metadata::attribution::{
-    BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim, MemoryEvidence,
+    BoundSubject, ClaimBinding, ClaimTime, ExtractionState, HoldingClaim, Literal, MemoryEvidence,
     Quantity, SubjectBasis, SubjectReferences, UnresolvedFact, UnresolvedRelation,
 };
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
@@ -91,7 +91,7 @@ fn fact(subject: u8, predicate: u32) -> Claim {
         basis: SubjectBasis::Composer(Some(ReferenceLabel::Named)),
         predicate: PredicateId::from(predicate),
         object: None,
-        value: Value::Other,
+        value: Value::None,
         single: false,
         exclusive: false,
         denied: false,
@@ -150,7 +150,7 @@ fn bound(claim: Claim) -> ClaimBinding {
             agent: true,
         },
         claim.predicate,
-        claim.object.map_or(ClaimValue::None, ClaimValue::Entity),
+        claim.value,
         if claim.denied {
             Polarity::Denied
         } else {
@@ -577,6 +577,56 @@ fn a_named_holders_own_affirmation_and_denial_on_one_day_contest_its_premise() {
 }
 
 #[test]
+fn a_denied_property_value_contests_only_the_same_comparable_value() {
+    let property = |value| Claim {
+        value,
+        ..fact(NATE, HAVE)
+    };
+    let literal = |text| Value::Literal(Literal::normalized(text).unwrap());
+    for (given, other) in [
+        (about(NATE, HAVE, TURTLES), about(NATE, HAVE, SCREENPLAY)),
+        (measured(NATE, HAVE, 5), measured(NATE, HAVE, 10)),
+        (property(literal("automatic")), property(literal("manual"))),
+        (property(Value::Flag(true)), property(Value::Flag(false))),
+        (
+            property(Value::Time(ClaimTime::Instant(5))),
+            property(Value::Time(ClaimTime::Instant(10))),
+        ),
+    ] {
+        let affirmed = Claim {
+            single: true,
+            ..given.clone()
+        };
+        let denied_other = Claim {
+            single: true,
+            ..denied(other)
+        };
+        let elements = role(&[NATE], &[], Some(HAVE));
+        let check = |claims: &[Evidence]| judged(&cue(&[NATE]), &elements, claims);
+        for claims in [
+            vec![memory(vec![affirmed.clone(), denied_other.clone()])],
+            vec![
+                memory(vec![denied_other.clone()]),
+                memory(vec![denied_other.clone()]),
+                memory(vec![affirmed.clone()]),
+            ],
+        ] {
+            let result = check(&claims);
+            assert_eq!(result.state(), PremiseState::Supported);
+            assert_eq!(result.found(), [entity(NATE)]);
+            assert!(result.contested().is_empty());
+            assert_eq!(result.claims()[0].statement(), affirmed.statement);
+        }
+        let opposite = Claim {
+            single: true,
+            ..denied(given)
+        };
+        let result = check(&[memory(vec![affirmed, opposite])]);
+        assert_eq!(result.state(), PremiseState::Contested);
+    }
+}
+
+#[test]
 fn a_later_claim_ends_the_earlier_opposite_one_and_nothing_is_contested() {
     for (never_at, implemented_at, state) in [
         (5, 9, PremiseState::Supported),
@@ -608,7 +658,7 @@ fn an_intent_and_an_actual_claim_never_contest() {
     let check = judged(
         &cue(&[LOGIN_MODULE]),
         &elements,
-        &[memory(vec![trying]), memory(vec![never])],
+        &[memory(vec![trying]), memory(vec![never.clone()])],
     );
     assert_ne!(check.state(), PremiseState::Contested);
     assert!(check.contested().is_empty());
@@ -636,10 +686,14 @@ fn an_act_held_only_as_an_intent_has_no_evidence() {
         let intent = judged(
             &cue(&[LOGIN_MODULE]),
             &elements,
-            &[memory(vec![intended(trying)])],
+            &[memory(vec![intended(trying.clone())])],
         );
         assert_eq!(intent.state(), PremiseState::NoEvidence);
-        let act = judged(&cue(&[LOGIN_MODULE]), &elements, &[memory(vec![trying])]);
+        let act = judged(
+            &cue(&[LOGIN_MODULE]),
+            &elements,
+            &[memory(vec![trying.clone()])],
+        );
         assert_eq!(act.state(), PremiseState::Supported);
     }
     // A holder's intent never supports the holder's premise.
@@ -849,7 +903,7 @@ impl PremiseLexicon for Recorded {
             .iter()
             .filter(|claim| claim.object == Some(thing))
             .take(limit)
-            .copied()
+            .cloned()
             .collect()
     }
 
@@ -1036,7 +1090,7 @@ fn another_physicians_claim_of_a_relation_held_once_per_patient_contradicts_the_
         intended(exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, BOB))),
         exclusive(about(DR_KIM, PRIMARY_PHYSICIAN_OF, ALICE)),
     ] {
-        let check = judged(&premise, &elements, &[memory(vec![unbearing])]);
+        let check = judged(&premise, &elements, &[memory(vec![unbearing.clone()])]);
         assert_eq!(check.state(), PremiseState::NoEvidence, "{unbearing:?}");
     }
     // Dr. Lee's own claim supports the premise beside Dr. Kim's.
@@ -1564,15 +1618,19 @@ fn a_claim_whose_subject_reference_is_unresolved_is_never_support() {
     // Clinical note: the store binds a subject the reference record marks
     // unresolved; the claim is read as no evidence about anyone.
     let claim = about(MARIA, START, METFORMIN);
-    let held = MemoryEvidence::new(next_memory(), ExtractionState::Settled, vec![bound(claim)])
-        .with_references(SubjectReferences::new(
-            vec![(claim.statement, SubjectBasis::Unresolved)],
-            vec![UnresolvedFact::new(
-                UnresolvedRelation::Declared(PredicateId::from(START)),
-                Some(entity(METFORMIN)),
-                false,
-            )],
-        ));
+    let held = MemoryEvidence::new(
+        next_memory(),
+        ExtractionState::Settled,
+        vec![bound(claim.clone())],
+    )
+    .with_references(SubjectReferences::new(
+        vec![(claim.statement, SubjectBasis::Unresolved)],
+        vec![UnresolvedFact::new(
+            UnresolvedRelation::Declared(PredicateId::from(START)),
+            Some(entity(METFORMIN)),
+            false,
+        )],
+    ));
     let evidence = Evidence::read(Ok(held), &Unrecorded);
     assert!(evidence.claims.is_empty());
     let check = judged(
@@ -1703,7 +1761,7 @@ fn a_claim_read_from_the_store_takes_the_basis_its_memory_records() {
     let held = MemoryEvidence::new(
         next_memory(),
         ExtractionState::Settled,
-        vec![bound(recorded), bound(written)],
+        vec![bound(recorded.clone()), bound(written)],
     )
     .with_references(SubjectReferences::new(
         vec![(
@@ -1930,7 +1988,7 @@ fn a_thing_beside_the_holder_linked_to_it_by_a_claim_of_any_relation_is_supporte
             let check = judged(
                 &cue(&asked),
                 &beside_role(&[WAREHOUSE], &[ACME], OPEN),
-                &[memory(vec![opens, link])],
+                &[memory(vec![opens.clone(), link.clone()])],
             );
             assert_eq!(check.state(), PremiseState::Supported, "{link:?}");
             assert_eq!(check.found(), [entity(ACME)]);
@@ -2090,9 +2148,9 @@ mod premise_support_guarantee {
                 subject: object,
                 object: Some(claim.subject),
                 value: Value::Entity(claim.subject),
-                ..*claim
+                ..claim.clone()
             },
-            None => *claim,
+            None => claim.clone(),
         }
     }
 
@@ -2125,7 +2183,7 @@ mod premise_support_guarantee {
                         && matches!((claim.since, later.since), (Some(a), Some(b)) if b > a)
                 })
             })
-            .map(|claim| **claim)
+            .map(|claim| (*claim).clone())
             .collect()
     }
 
@@ -2145,7 +2203,7 @@ mod premise_support_guarantee {
         ) {
             let evidence: Vec<Evidence> = memories.iter().cloned().map(memory).collect();
             let check = judged(&cue(&[HOLDER, THING]), &elements(beside), &evidence);
-            let claims: Vec<Claim> = memories.iter().flatten().copied().collect();
+            let claims: Vec<Claim> = memories.iter().flatten().cloned().collect();
             let standing = standing(&claims, beside);
             let affirms = standing.iter().any(|c| !c.denied);
             let denies = standing.iter().any(|c| c.denied);
@@ -2204,7 +2262,7 @@ mod premise_support_guarantee {
                                 let linked = [entity(HOLDER), entity(THING)];
                                 let links = linked.contains(&claim.subject)
                                     && claim.object.is_some_and(|o| linked.contains(&o));
-                                if links { mirrored(claim) } else { *claim }
+                                if links { mirrored(claim) } else { claim.clone() }
                             })
                             .collect(),
                     )

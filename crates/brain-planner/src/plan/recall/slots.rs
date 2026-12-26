@@ -441,6 +441,15 @@ impl RecallSlots {
         self.chain.as_ref()
     }
 
+    /// Whether a path can supply evidence for a relation without a direct binding.
+    #[must_use]
+    pub fn has_unbound_chain_step(&self) -> bool {
+        self.chain
+            .as_ref()
+            .zip(self.relation.as_ref())
+            .is_some_and(|(chain, relation)| chain.depth() > relation.spans().len())
+    }
+
     #[must_use]
     pub fn subjects(&self) -> &[SubjectOperand] {
         &self.subjects
@@ -1052,22 +1061,17 @@ impl Binding<'_, '_> {
                     None => match self.join(found.matches, &operands, subject_words, budget)? {
                         Joined::Spans(mut join) => {
                             unjoined = join.unjoined;
-                            pending = std::mem::take(&mut join.pending);
-                            joined_steps = join
-                                .spans
-                                .iter()
-                                .zip(&join.reaches_entity)
-                                .zip(&join.anchored)
-                                .filter(|(_, anchored)| **anchored)
-                                .filter_map(|((span, reaches), _)| {
-                                    ChainStep::new(
-                                        span.tokens.clone(),
-                                        span.senses.clone(),
-                                        span.ends,
-                                    )
-                                    .map(|step| JoinedStep::new(step, *reaches))
-                                })
-                                .collect();
+                            if let (Some(joined), Some(continuations)) = (
+                                std::mem::take(&mut join.joined)
+                                    .into_iter()
+                                    .collect::<Option<Vec<_>>>(),
+                                std::mem::take(&mut join.pending)
+                                    .into_iter()
+                                    .collect::<Option<Vec<_>>>(),
+                            ) {
+                                joined_steps = joined;
+                                pending = continuations;
+                            }
                             let relation = RelationSlot::new(std::mem::take(&mut join.spans));
                             if relation.is_some() {
                                 values = std::mem::take(&mut join.values);
@@ -1210,8 +1214,8 @@ impl Binding<'_, '_> {
     /// every word the cue writes outside `subject_words` and the span itself;
     /// one index read per sense. A span that no claim joins is no key: its
     /// words, as a word mask, are values the cue presupposes, never a class;
-    /// a span among them that names senses is also a pending step of a
-    /// chain. Only a span joined to an operand is a chain's first step.
+    /// a span that names senses may continue a chain. A span joined to an
+    /// operand may also start it, using the senses found at the anchor.
     fn join(
         &self,
         matches: Vec<CueMatch<PredicateId>>,
@@ -1298,18 +1302,29 @@ impl Binding<'_, '_> {
             }
             match ends {
                 Some(ends) if !joined.is_empty() => {
+                    let joined: Vec<_> = joined.into_iter().collect();
+                    if anchored {
+                        join.joined.push(
+                            ChainStep::new(tokens.clone(), joined.clone(), ends)
+                                .map(|step| JoinedStep::new(step, reaches_entity))
+                                .and_then(|step| step.with_continuation(senses)),
+                        );
+                    } else {
+                        join.pending
+                            .push(ChainStep::new(tokens.clone(), senses, StepEnds::Either));
+                    }
                     join.spans.push(RelationSpan {
                         tokens,
-                        senses: joined.into_iter().collect(),
+                        senses: joined,
                         ends,
                     });
-                    join.reaches_entity.push(reaches_entity);
-                    join.anchored.push(anchored);
                 }
                 _ => {
                     join.unjoined |= mask(&tokens);
-                    join.pending
-                        .extend(ChainStep::new(tokens, senses, StepEnds::Either));
+                    if !senses.is_empty() {
+                        join.pending
+                            .push(ChainStep::new(tokens, senses, StepEnds::Either));
+                    }
                 }
             }
         }
@@ -1487,18 +1502,14 @@ enum Joined {
 struct Join {
     /// The joined spans, in cue order.
     spans: Vec<RelationSpan>,
-    /// Per joined span, whether a joining claim holds an entity opposite the
-    /// operand.
-    reaches_entity: Vec<bool>,
-    /// Per joined span, whether a live claim joins it to a bound operand
-    /// rather than only to an end the cue states.
-    anchored: Vec<bool>,
     /// The kinds of value the joining claims hold opposite the operands.
     values: BTreeSet<StoredValue>,
     /// The unjoined spans' words, as a word mask.
     unjoined: u64,
-    /// The unjoined spans that name senses, in cue order.
-    pending: Vec<ChainStep>,
+    /// Spans that can start a walk, with their continuation senses.
+    joined: Vec<Option<JoinedStep>>,
+    /// Spans that can only continue a walk.
+    pending: Vec<Option<ChainStep>>,
     /// Per bound operand, the ends it holds in the joining claims.
     operand_ends: Vec<(EntityId, StepEnds)>,
 }

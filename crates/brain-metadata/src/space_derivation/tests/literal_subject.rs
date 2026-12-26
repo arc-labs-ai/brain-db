@@ -70,7 +70,14 @@ fn a_subject_no_entity_is_bound_to_is_stored_and_searchable_but_never_a_claims_s
         "{embedded}"
     );
 
-    let evidence = memory_evidence(&read, scope(), first, 16).unwrap();
+    let evidence = memory_evidence(
+        &read,
+        scope(),
+        first,
+        crate::ReadInstant::at_unix_nanos(AT),
+        16,
+    )
+    .unwrap();
     let [claim] = evidence.claims() else {
         panic!("the statement is the memory's evidence: {evidence:?}");
     };
@@ -114,7 +121,14 @@ fn a_later_memory_naming_the_daughter_promotes_the_statement_to_her_entity() {
     assert!(called.literal_subject.is_none());
 
     let read = db.read_txn().unwrap();
-    let evidence = memory_evidence(&read, scope(), first, 16).unwrap();
+    let evidence = memory_evidence(
+        &read,
+        scope(),
+        first,
+        crate::ReadInstant::at_unix_nanos(AT),
+        16,
+    )
+    .unwrap();
     let [claim] = evidence.claims() else {
         panic!("the promoted statement is the memory's evidence: {evidence:?}");
     };
@@ -170,7 +184,14 @@ mod property {
 
     fn the_claim(db: &crate::MetadataDb, memory: MemoryId) -> ClaimBinding {
         let read = db.read_txn().unwrap();
-        let evidence = memory_evidence(&read, scope(), memory, 16).unwrap();
+        let evidence = memory_evidence(
+            &read,
+            scope(),
+            memory,
+            crate::ReadInstant::at_unix_nanos(AT),
+            16,
+        )
+        .unwrap();
         let [claim] = evidence.claims() else {
             panic!("one statement is the memory's evidence: {evidence:?}");
         };

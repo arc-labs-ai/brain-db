@@ -5,14 +5,14 @@ use brain_core::{
 };
 
 use super::{
-    memory_evidence, BoundSubject, ClaimTime, ClaimValue, ExtractionState, Literal, Quantity,
-    SubjectKinds, UnboundReason,
+    memory_evidence, object_claims, BoundSubject, ClaimTime, ClaimValue, ExtractionState, Literal,
+    Quantity, SubjectKinds, UnboundReason,
 };
 use crate::entity::ops::{entity_put_named, entity_record_kind_evidence};
 use crate::schema::predicate::predicate_intern_or_get;
 use crate::statement::statement_create;
 use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
-use crate::{DeclScope, MetadataDb, RowScope};
+use crate::{DeclScope, MetadataDb, ReadInstant, RowScope};
 use redb::ReadableDatabase;
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -128,7 +128,49 @@ fn value(text: StatementValue) -> StatementObject {
 }
 
 fn evidence(md: &MetadataDb, memory: MemoryId) -> super::MemoryEvidence {
-    memory_evidence(&md.db().begin_read().unwrap(), scope(), memory, READS).unwrap()
+    memory_evidence(
+        &md.db().begin_read().unwrap(),
+        scope(),
+        memory,
+        ReadInstant::at_unix_nanos(T0),
+        READS,
+    )
+    .unwrap()
+}
+
+#[test]
+fn premise_evidence_reads_only_claims_in_force_at_the_read_instant() {
+    let (_dir, md) = open_db();
+    let memory = MemoryId::pack(1, 1, 1);
+    let subject = put_entity(md.db(), "Mira", Some("person"));
+    let object = put_entity(md.db(), "Cell Alpha", None);
+    let from = T0 + 1;
+    let until = from + 2;
+    let id = claim(
+        md.db(),
+        memory,
+        SubjectRef::Entity(subject),
+        StatementObject::Entity(object),
+        |statement| {
+            statement.valid_from_unix_nanos = Some(from);
+            statement.valid_to_unix_nanos = Some(until);
+        },
+    );
+    let txn = md.db().begin_read().unwrap();
+    for (at, holds) in [(T0, false), (from, true), (until - 1, true), (until, false)] {
+        let at = ReadInstant::at_unix_nanos(at);
+        let evidence = memory_evidence(&txn, scope(), memory, at, READS).unwrap();
+        let inverse = object_claims(&txn, scope(), object, at, READS).unwrap();
+        for claims in [evidence.claims(), inverse.as_slice()] {
+            assert_eq!(
+                claims
+                    .iter()
+                    .map(|claim| claim.statement())
+                    .collect::<Vec<_>>(),
+                holds.then_some(id).as_slice()
+            );
+        }
+    }
 }
 
 #[test]
