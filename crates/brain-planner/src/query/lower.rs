@@ -1,6 +1,6 @@
 use std::mem::discriminant;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
@@ -15,12 +15,12 @@ use crate::recall_limits::{
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan, RowPlan, RowPlanError};
-use super::super::stats::{LexicalState, SpacePlanContext, SpaceStats};
+use super::super::stats::{LexicalState, PinnedRowStats, SpacePlanContext, SpaceStats};
 use super::super::vector_access::{VectorAccess, VECTOR_CANDIDATES};
-use super::super::{QueryBudget, QueryBudgetError, RowPredicateSummary};
+use super::super::{QueryBudget, QueryBudgetError, RowLoweringError, RowPredicateSummary};
 use super::{
-    AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
-    QueryScope, UnaryOperator,
+    row_lower, AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan,
+    PhysicalPlanError, QueryScope, UnaryOperator,
 };
 
 const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
@@ -202,6 +202,18 @@ pub enum UnsupportedShape {
 }
 
 impl PhysicalPlan {
+    /// Lower a typed query without opening a storage read. Statistics only size alternatives.
+    pub fn lower_rows(
+        logical: &RowPlan,
+        stats: Option<PinnedRowStats<'_>>,
+        budget: QueryBudget,
+        deadline: Instant,
+    ) -> Result<Self, RowLoweringError> {
+        Ok(Self::Rows(Box::new(row_lower::lower(
+            logical, stats, budget, deadline,
+        )?)))
+    }
+
     /// Lowers ranked lanes into generation-scoped access leaves.
     pub fn lower_exact_recall(
         bound: &BoundQuery,

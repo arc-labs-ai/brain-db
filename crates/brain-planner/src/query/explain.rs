@@ -2,9 +2,10 @@ use std::fmt::{self, Write};
 use std::num::NonZeroUsize;
 
 use super::budget::{Estimate, OperatorBudget};
-use super::logical::{LogicalPlan, RowPlan};
+use super::logical::{Direction, LogicalPlan, RowOperator, RowPlan, SeekConstraint};
 use super::physical::{
-    AccessStrategy, ExactRecallPlan, PhysicalPlan, PhysicalRowPlan, UnaryOperator,
+    AccessStrategy, ExactRecallPlan, ExpansionAccess, InputSide, JoinAccess, PhysicalPlan,
+    PhysicalRowPlan, RowStrategy, UnaryOperator,
 };
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
@@ -16,6 +17,16 @@ impl LogicalPlan {
     pub fn explain(&self) -> String {
         let mut output = scope_header("LogicalPlan", self.scope());
         render_logical(&mut output, self, 1).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+impl PhysicalPlan {
+    /// Render the selected physical tree without inspecting any stored row.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let mut output = scope_header("PhysicalPlan", self.scope());
+        render_physical(&mut output, self, 1, false).expect("writing to a String cannot fail");
         output
     }
 }
@@ -217,11 +228,74 @@ fn render_physical(
 
 fn render_physical_rows(output: &mut String, plan: &PhysicalRowPlan, level: usize) -> fmt::Result {
     write!(output, "{}", plan.contract().name())?;
+    render_row_strategy(output, plan)?;
     render_accounting(output, plan.budget(), plan.estimate())?;
     let indent = (level + 1) * 2;
     for input in plan.inputs() {
         write!(output, "{:indent$}", "")?;
         render_physical_rows(output, input, level + 1)?;
+    }
+    Ok(())
+}
+
+fn render_row_strategy(output: &mut String, plan: &PhysicalRowPlan) -> fmt::Result {
+    let side = |side| match side {
+        InputSide::Left => "left",
+        InputSide::Right => "right",
+    };
+    match plan.strategy() {
+        RowStrategy::Direct => (),
+        RowStrategy::Access(access) => {
+            let kind = match access.seek() {
+                None => "scan",
+                Some(SeekConstraint::Empty) => "empty",
+                Some(SeekConstraint::Prefix(_)) => "prefix",
+                Some(SeekConstraint::Range { .. }) => "range",
+            };
+            write!(output, " access={kind} source={}", access.source().name())?;
+        }
+        RowStrategy::Join(join) => match join {
+            JoinAccess::NestedLoop { outer } => {
+                write!(output, " strategy=nested-loop outer={}", side(*outer))?
+            }
+            JoinAccess::Indexed { outer, lookup } => write!(
+                output,
+                " strategy=indexed-loop outer={} source={}",
+                side(*outer),
+                lookup.source().name()
+            )?,
+            JoinAccess::Merge => write!(output, " strategy=merge")?,
+            JoinAccess::Hash { build } => write!(output, " strategy=hash build={}", side(*build))?,
+        },
+        RowStrategy::Expand(access) => {
+            let RowOperator::Expand(expansion) = plan.operator() else {
+                return Err(fmt::Error);
+            };
+            let (from_seed, from_terminal) = match expansion.direction {
+                Direction::Forward => ("forward", "reverse"),
+                Direction::Reverse => ("reverse", "forward"),
+            };
+            match access {
+                ExpansionAccess::FromSeed { lookup: None } =>
+                    write!(output, " direction={from_seed} access=scan")?,
+                ExpansionAccess::FromSeed { lookup: Some(lookup) } =>
+                    write!(output, " direction={from_seed} source={}", lookup.source().name())?,
+                ExpansionAccess::FromTerminal { lookup, .. } =>
+                    write!(output, " direction={from_terminal} source={}", lookup.source().name())?,
+                ExpansionAccess::Split { seed, reverse, seed_depth, .. } =>
+                    write!(output, " direction=bidirectional seed_depth={seed_depth} seed_source={} terminal_source={}",
+                        seed.source().name(), reverse.source().name())?,
+            }
+        }
+    }
+    for (label, estimate) in [
+        ("work", plan.estimated_work()),
+        ("frontier_bytes", plan.estimated_frontier_bytes()),
+    ] {
+        match estimate {
+            Some(value) => write!(output, " {label}={value}")?,
+            None => write!(output, " {label}=unknown")?,
+        }
     }
     Ok(())
 }

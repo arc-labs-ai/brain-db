@@ -537,6 +537,7 @@ fn checked_bound(
 
 #[path = "rewrite.rs"]
 mod rewrite;
+pub use rewrite::SeekConditions;
 
 #[cfg(test)]
 #[path = "logical_tests.rs"]

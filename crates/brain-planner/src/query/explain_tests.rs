@@ -493,3 +493,49 @@ fn explain_shows_the_planned_vector_path_with_its_estimate_share_and_index_refus
         assert_eq!(line.split(" budget(").next().unwrap().trim_start(), expected);
     }
 }
+
+#[test]
+fn physical_row_explain_shows_the_seek_without_disclosing_its_key() {
+    use super::super::{
+        Field, NullOrder, QueryBudget, ReadSource, RelationOccurrence, RowOperator, RowShape,
+        Scalar, ScalarType, SortDirection, SortKey, Var,
+    };
+    let query = bound("cue", &[1.0]);
+    let scope = query.scope();
+    let var = Var(0);
+    let source = ReadSource::new(
+        "ordered_values",
+        RelationOccurrence(0),
+        RowShape::new(vec![Field::required(var, ScalarType::Text)]).unwrap(),
+        vec![SortKey {
+            var,
+            direction: SortDirection::Ascending,
+            nulls: NullOrder::Last,
+        }],
+    )
+    .unwrap();
+    let rows = RowPlan::new(
+        scope,
+        RowOperator::Seek {
+            source,
+            constraint: SeekConstraint::Prefix(Box::new([(
+                var,
+                Scalar::Text("private-key".into()),
+            )])),
+        },
+        vec![],
+    )
+    .unwrap();
+    let plan = PhysicalPlan::lower_rows(
+        &rows,
+        None,
+        QueryBudget::new(OperatorBudget::new(8, 8, 256, 0)),
+        query.deadline(),
+    )
+    .unwrap();
+    let rendered = plan.explain();
+    assert!(
+        rendered.contains("Seek access=prefix source=ordered_values work=unknown frontier_bytes=0")
+    );
+    assert!(!rendered.contains("private-key"));
+}

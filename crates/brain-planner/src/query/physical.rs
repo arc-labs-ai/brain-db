@@ -6,8 +6,8 @@ use brain_metadata::RecordStamp;
 
 use super::budget::{Estimate, OperatorBudget};
 use super::logical::{
-    BindingError, IdentityType, RelationOccurrence, RowContract, RowOperator, RowPlanError,
-    RowShape, Scalar, Var,
+    BindingError, IdentityType, ReadSource, RelationOccurrence, RowContract, RowOperator,
+    RowPlanError, RowShape, Scalar, SeekConstraint, Var,
 };
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
 use super::vector_access::VectorAccess;
@@ -67,6 +67,97 @@ pub struct PhysicalFuse {
     estimate: Estimate,
 }
 
+/// The execution choice keeps the logical operator's binding and witness contract.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub enum RowStrategy {
+    #[default]
+    Direct,
+    Access(RowAccess),
+    Join(JoinAccess),
+    Expand(ExpansionAccess),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RowAccess {
+    source: ReadSource,
+    seek: Option<SeekConstraint>,
+}
+
+impl RowAccess {
+    fn new(source: ReadSource, seek: Option<SeekConstraint>) -> Self {
+        Self { source, seek }
+    }
+
+    pub fn source(&self) -> &ReadSource {
+        &self.source
+    }
+
+    pub fn seek(&self) -> Option<&SeekConstraint> {
+        self.seek.as_ref()
+    }
+}
+
+/// A runtime prefix seek. Bound keys follow the static equalities in index order.
+/// The original input's constraints and predicates still apply to every candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowLookup {
+    source: ReadSource,
+    prefix: Box<[(Var, Scalar)]>,
+    keys: Box<[Var]>,
+}
+
+impl RowLookup {
+    fn new(source: ReadSource, prefix: Box<[(Var, Scalar)]>, keys: Box<[Var]>) -> Self {
+        Self {
+            source,
+            prefix,
+            keys,
+        }
+    }
+
+    pub fn source(&self) -> &ReadSource {
+        &self.source
+    }
+
+    pub fn prefix(&self) -> &[(Var, Scalar)] {
+        &self.prefix
+    }
+
+    pub fn keys(&self) -> &[Var] {
+        &self.keys
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum InputSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum JoinAccess {
+    NestedLoop { outer: InputSide },
+    Indexed { outer: InputSide, lookup: RowLookup },
+    Merge,
+    Hash { build: InputSide },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExpansionAccess {
+    /// Follow logical direction. With no lookup, replay the relation for each endpoint.
+    FromSeed { lookup: Option<RowLookup> },
+    /// Match the independently bound terminal against the original seed stream.
+    FromTerminal { terminal: Scalar, lookup: RowLookup },
+    /// Join the partial paths at a shared endpoint, preserving every witness prefix.
+    /// Simple paths must also be disjoint across the split except at that endpoint.
+    Split {
+        terminal: Scalar,
+        seed: RowLookup,
+        reverse: RowLookup,
+        seed_depth: usize,
+    },
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct PhysicalRowPlan {
     operator: RowOperator,
@@ -75,6 +166,9 @@ pub struct PhysicalRowPlan {
     budget: OperatorBudget,
     estimate: Estimate,
     fusion_k: Option<NonZeroU32>,
+    strategy: RowStrategy,
+    work: Option<u64>,
+    frontier_bytes: Option<u64>,
 }
 
 impl PhysicalRowPlan {
@@ -101,7 +195,34 @@ impl PhysicalRowPlan {
             budget,
             estimate,
             fusion_k,
+            strategy: RowStrategy::Direct,
+            work: None,
+            frontier_bytes: None,
         })
+    }
+
+    fn with_choice(
+        mut self,
+        strategy: RowStrategy,
+        work: Option<u64>,
+        frontier_bytes: Option<u64>,
+    ) -> Self {
+        self.strategy = strategy;
+        self.work = work;
+        self.frontier_bytes = frontier_bytes;
+        self
+    }
+
+    pub fn strategy(&self) -> &RowStrategy {
+        &self.strategy
+    }
+
+    pub fn estimated_work(&self) -> Option<u64> {
+        self.work
+    }
+
+    pub fn estimated_frontier_bytes(&self) -> Option<u64> {
+        self.frontier_bytes
     }
 
     pub fn operator(&self) -> &RowOperator {
@@ -420,3 +541,7 @@ pub use lower::{
     ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan, PlannedRecall,
     UnsupportedShape, EXACT_RECALL_BUDGET,
 };
+
+#[path = "row_lower.rs"]
+mod row_lower;
+pub use row_lower::RowLoweringError;

@@ -152,3 +152,186 @@ impl Rewriter {
 #[cfg(test)]
 #[path = "rewrite_tests.rs"]
 mod tests;
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+use super::{Comparison, Expr, Operand, ReadSource, Scalar, SeekConstraint, TimeRange, Var};
+
+#[derive(Clone, Default)]
+pub struct SeekConditions<'a> {
+    fields: BTreeMap<Var, FieldBounds<'a>>,
+    time: BTreeMap<Var, TimeRange>,
+}
+
+#[derive(Clone)]
+struct FieldBounds<'a> {
+    lower: Bound<&'a Scalar>,
+    upper: Bound<&'a Scalar>,
+}
+
+impl Default for FieldBounds<'_> {
+    fn default() -> Self {
+        Self {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+        }
+    }
+}
+
+impl<'a> SeekConditions<'a> {
+    /// Only predicates required to be true for every admitted row can restrict the seek.
+    pub fn require(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Contains(range, Operand::Field(var)) if range.bounds() != (None, None) => {
+                self.time.entry(*var).or_insert(*range);
+            }
+            Expr::And(terms) => {
+                for term in terms {
+                    self.require(term);
+                }
+            }
+            Expr::Compare(op, Operand::Field(var), Operand::Literal(value)) => {
+                self.compare(*var, *op, value)
+            }
+            Expr::Compare(op, Operand::Literal(value), Operand::Field(var)) => {
+                let reverse = match op {
+                    Comparison::Less => Comparison::Greater,
+                    Comparison::LessOrEqual => Comparison::GreaterOrEqual,
+                    Comparison::Greater => Comparison::Less,
+                    Comparison::GreaterOrEqual => Comparison::LessOrEqual,
+                    other => *other,
+                };
+                self.compare(*var, reverse, value);
+            }
+            _ => {}
+        }
+    }
+
+    fn compare(&mut self, var: Var, op: Comparison, value: &'a Scalar) {
+        if value.is_null() || !value.scalar_type().is_orderable() || op == Comparison::NotEqual {
+            return;
+        }
+        let field = self.fields.entry(var).or_default();
+        match op {
+            Comparison::Equal => field.restrict(Bound::Included(value), Bound::Included(value)),
+            Comparison::Less => field.restrict(Bound::Unbounded, Bound::Excluded(value)),
+            Comparison::LessOrEqual => field.restrict(Bound::Unbounded, Bound::Included(value)),
+            Comparison::Greater => field.restrict(Bound::Excluded(value), Bound::Unbounded),
+            Comparison::GreaterOrEqual => field.restrict(Bound::Included(value), Bound::Unbounded),
+            Comparison::NotEqual => unreachable!(),
+        }
+    }
+
+    pub fn include_seek(&mut self, seek: &'a SeekConstraint) {
+        match seek {
+            SeekConstraint::Empty => (),
+            SeekConstraint::Prefix(prefix) => self.include_prefix(prefix),
+            SeekConstraint::Range {
+                prefix,
+                field,
+                lower,
+                upper,
+            } => {
+                self.include_prefix(prefix);
+                self.fields
+                    .entry(*field)
+                    .or_default()
+                    .restrict(lower.as_ref(), upper.as_ref());
+            }
+        }
+    }
+
+    fn include_prefix(&mut self, prefix: &'a [(Var, Scalar)]) {
+        for (var, value) in prefix {
+            self.compare(*var, Comparison::Equal, value);
+        }
+    }
+
+    pub fn point(&self, var: Var) -> Option<&'a Scalar> {
+        self.fields.get(&var).and_then(FieldBounds::point)
+    }
+
+    pub fn seek(&self, source: &ReadSource) -> Option<SeekConstraint> {
+        if self.fields.values().any(FieldBounds::empty) {
+            return Some(SeekConstraint::Empty);
+        }
+        let mut prefix = Vec::new();
+        for key in source.order() {
+            let Some(bounds) = self.fields.get(&key.var) else {
+                if let Some(range) = self.time.get(&key.var) {
+                    let value = |instant| Scalar::Time(range.axis(), instant);
+                    let (start, end) = range.bounds();
+                    return Some(SeekConstraint::Range {
+                        prefix: prefix.into_boxed_slice(),
+                        field: key.var,
+                        lower: start
+                            .map_or(Bound::Unbounded, |start| Bound::Included(value(start))),
+                        upper: end.map_or(Bound::Unbounded, |end| Bound::Excluded(value(end))),
+                    });
+                }
+                break;
+            };
+            if let Some(value) = bounds.point() {
+                prefix.push((key.var, value.clone()));
+            } else {
+                return Some(SeekConstraint::Range {
+                    prefix: prefix.into_boxed_slice(),
+                    field: key.var,
+                    lower: bounds.lower.map(Scalar::clone),
+                    upper: bounds.upper.map(Scalar::clone),
+                });
+            }
+        }
+        (!prefix.is_empty()).then(|| SeekConstraint::Prefix(prefix.into_boxed_slice()))
+    }
+}
+
+impl<'a> FieldBounds<'a> {
+    fn restrict(&mut self, lower: Bound<&'a Scalar>, upper: Bound<&'a Scalar>) {
+        if Self::stronger(lower, self.lower, Ordering::Greater) {
+            self.lower = lower;
+        }
+        if Self::stronger(upper, self.upper, Ordering::Less) {
+            self.upper = upper;
+        }
+    }
+
+    fn stronger(new: Bound<&Scalar>, old: Bound<&Scalar>, stronger: Ordering) -> bool {
+        let (Bound::Included(next) | Bound::Excluded(next)) = new else {
+            return false;
+        };
+        let (Bound::Included(prior) | Bound::Excluded(prior)) = old else {
+            return true;
+        };
+        match next.compare(prior).ok().flatten() {
+            Some(Ordering::Equal) => matches!((new, old), (Bound::Excluded(_), Bound::Included(_))),
+            Some(order) => order == stronger,
+            None => false,
+        }
+    }
+
+    fn point(&self) -> Option<&'a Scalar> {
+        match (self.lower, self.upper) {
+            (Bound::Included(lower), Bound::Included(upper)) if lower == upper => Some(lower),
+            _ => None,
+        }
+    }
+
+    fn empty(&self) -> bool {
+        let (Bound::Included(lower) | Bound::Excluded(lower)) = self.lower else {
+            return false;
+        };
+        let (Bound::Included(upper) | Bound::Excluded(upper)) = self.upper else {
+            return false;
+        };
+        match lower.compare(upper).ok().flatten() {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Equal) => {
+                matches!(self.lower, Bound::Excluded(_)) || matches!(self.upper, Bound::Excluded(_))
+            }
+            _ => false,
+        }
+    }
+}

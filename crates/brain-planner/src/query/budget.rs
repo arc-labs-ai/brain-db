@@ -74,6 +74,10 @@ impl QueryBudget {
         Self { ceiling }
     }
 
+    pub const fn ceiling(self) -> OperatorBudget {
+        self.ceiling
+    }
+
     pub fn admit(&self, operators: &[OperatorBudget]) -> Result<(), QueryBudgetError> {
         let total = operators
             .iter()

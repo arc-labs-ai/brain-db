@@ -1289,3 +1289,305 @@ fn statement_postings_are_planned_only_for_populated_spaces() {
         assert_eq!(statement_budget, expected);
     }
 }
+
+mod costed_rows {
+    use super::*;
+    use brain_metadata::space_stats::PrefixCount;
+    use brain_metadata::RecordStamp;
+
+    const SEED: Var = Var(0);
+    const FROM: Var = Var(1);
+    const TO: Var = Var(2);
+    const OUT: Var = Var(3);
+
+    fn order(var: Var) -> SortKey {
+        SortKey {
+            var,
+            direction: SortDirection::Ascending,
+            nulls: NullOrder::Last,
+        }
+    }
+
+    fn source(name: &str, slot: u32, fields: &[Var], keys: &[Var]) -> ReadSource {
+        ReadSource::new(
+            name,
+            RelationOccurrence(slot),
+            RowShape::new(
+                fields
+                    .iter()
+                    .map(|&var| Field::required(var, ScalarType::Identity(IdentityType::Entity)))
+                    .collect(),
+            )
+            .unwrap(),
+            keys.iter().copied().map(order).collect(),
+        )
+        .unwrap()
+    }
+
+    fn point(id: u8) -> Scalar {
+        let mut key = [0; 16];
+        key[0] = id;
+        Scalar::Identity(IdentityType::Entity, key)
+    }
+
+    fn scan(scope: QueryScope, source: ReadSource) -> RowPlan {
+        RowPlan::new(scope, RowOperator::Scan(source), vec![]).unwrap()
+    }
+
+    fn same(var: Var, value: Scalar) -> Expr {
+        Expr::Compare(
+            Comparison::Equal,
+            Operand::Field(var),
+            Operand::Literal(value),
+        )
+    }
+
+    fn filter(scope: QueryScope, expr: Expr, input: RowPlan) -> RowPlan {
+        RowPlan::new(scope, RowOperator::Filter(expr), vec![input]).unwrap()
+    }
+
+    fn join(
+        scope: QueryScope,
+        left: RowPlan,
+        right: RowPlan,
+        left_key: Var,
+        right_key: Var,
+    ) -> RowPlan {
+        RowPlan::new(
+            scope,
+            RowOperator::Join {
+                kind: JoinKind::Inner,
+                keys: Box::new([JoinKey {
+                    left: left_key,
+                    right: right_key,
+                }]),
+                residual: None,
+            },
+            vec![left, right],
+        )
+        .unwrap()
+    }
+
+    struct Inventory {
+        scope: QueryScope,
+        record: RecordStamp,
+        indexes: [ReadSource; 2],
+        forward: u64,
+        reverse: u64,
+        edges_per_key: u64,
+    }
+
+    impl RowStatistics for Inventory {
+        fn scope(&self) -> QueryScope {
+            self.scope
+        }
+
+        fn publication(&self) -> Option<RecordStamp> {
+            Some(self.record)
+        }
+
+        fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
+            if source.name() == "edges" {
+                &self.indexes
+            } else {
+                &[]
+            }
+        }
+
+        fn prefix(
+            &self,
+            source: &ReadSource,
+            seek: Option<&SeekConstraint>,
+        ) -> Option<PrefixCount> {
+            let (postings, nonempty_children) = match (source.name(), seek) {
+                ("by-from", Some(SeekConstraint::Prefix(_))) => (self.forward, 0),
+                ("by-to", Some(SeekConstraint::Prefix(_))) => (self.reverse, 0),
+                ("edges" | "by-from" | "by-to", None) => (1000, 1000 / self.edges_per_key),
+                ("ids", Some(SeekConstraint::Prefix(_))) => (1, 0),
+                ("large", None) => (500, 500),
+                ("small", None) => (1, 1),
+                ("medium", None) => (20, 20),
+                _ => return None,
+            };
+            Some(PrefixCount {
+                postings,
+                nonempty_children,
+            })
+        }
+    }
+
+    fn inventory(scope: QueryScope, forward: u64, reverse: u64, edges_per_key: u64) -> Inventory {
+        Inventory {
+            scope,
+            record: RecordStamp::new(1, 1, 0),
+            indexes: [
+                source("by-from", 1, &[FROM, TO], &[FROM]),
+                source("by-to", 1, &[FROM, TO], &[TO]),
+            ],
+            forward,
+            reverse,
+            edges_per_key,
+        }
+    }
+
+    fn lower(logical: &RowPlan, inventory: &Inventory, budget: OperatorBudget) -> PhysicalRowPlan {
+        let PhysicalPlan::Rows(result) = PhysicalPlan::lower_rows(
+            logical,
+            Some(PinnedRowStats::new(inventory, inventory.record)),
+            QueryBudget::new(budget),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .unwrap() else {
+            panic!("expected rows")
+        };
+        *result
+    }
+
+    #[test]
+    fn biased_degrees_choose_the_cheaper_legal_direction() {
+        let scope = bound(3, None).scope();
+        let plan = |depth: usize, terminal: bool| {
+            let expansion = RowPlan::new(
+                scope,
+                RowOperator::Expand(Expansion {
+                    seed: SEED,
+                    from: FROM,
+                    to: TO,
+                    endpoint: OUT,
+                    direction: Direction::Forward,
+                    depth: Depth::new(depth, depth, NonZeroUsize::new(depth).unwrap()).unwrap(),
+                    paths: PathSemantics::Simple,
+                }),
+                vec![
+                    RowPlan::new(
+                        scope,
+                        RowOperator::Seek {
+                            source: source("ids", 0, &[SEED], &[SEED]),
+                            constraint: SeekConstraint::Prefix(Box::new([(SEED, point(1))])),
+                        },
+                        vec![],
+                    )
+                    .unwrap(),
+                    scan(scope, source("edges", 1, &[FROM, TO], &[])),
+                ],
+            )
+            .unwrap();
+            if terminal {
+                filter(scope, same(OUT, point(2)), expansion)
+            } else {
+                expansion
+            }
+        };
+        let budget = OperatorBudget::new(100_000, 500_000, 4_000_000, 100_000);
+        for (forward, reverse, use_terminal) in [(1, 90, false), (90, 1, true)] {
+            let physical = lower(
+                &plan(1, true),
+                &inventory(scope, forward, reverse, 10),
+                budget,
+            );
+            let child = &physical.inputs()[0];
+            assert_eq!(
+                child.contract().occurrences(),
+                &[RelationOccurrence(0), RelationOccurrence(1)]
+            );
+            assert!(
+                matches!(child.operator(), RowOperator::Expand(expansion) if expansion.direction == Direction::Forward)
+            );
+            match (use_terminal, child.strategy()) {
+                (true, RowStrategy::Expand(ExpansionAccess::FromTerminal { lookup, .. })) => {
+                    assert_eq!(lookup.source().name(), "by-to")
+                }
+                (
+                    false,
+                    RowStrategy::Expand(ExpansionAccess::FromSeed {
+                        lookup: Some(lookup),
+                    }),
+                ) => assert_eq!(lookup.source().name(), "by-from"),
+                (_, strategy) => panic!("unexpected strategy: {strategy:?}"),
+            }
+        }
+        let unbound = lower(&plan(1, false), &inventory(scope, 90, 1, 10), budget);
+        assert!(matches!(
+            unbound.strategy(),
+            RowStrategy::Expand(ExpansionAccess::FromSeed { .. })
+        ));
+
+        let long = plan(4, true);
+        let stats = inventory(scope, 3, 3, 10);
+        let split = lower(&long, &stats, budget);
+        assert!(matches!(
+            split.inputs()[0].strategy(),
+            RowStrategy::Expand(ExpansionAccess::Split { seed_depth: 2, .. })
+        ));
+        let streaming = lower(
+            &long,
+            &stats,
+            OperatorBudget::new(budget.rows(), budget.candidates(), 0, budget.fanout()),
+        );
+        assert!(!matches!(
+            streaming.inputs()[0].strategy(),
+            RowStrategy::Expand(ExpansionAccess::Split { .. })
+        ));
+
+        let lagging = PinnedRowStats::new(&stats, RecordStamp::new(2, 2, 0));
+        let logical = plan(1, false);
+        let PhysicalPlan::Rows(physical) = PhysicalPlan::lower_rows(
+            &logical,
+            Some(lagging),
+            QueryBudget::new(budget),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .unwrap() else {
+            panic!("expected rows")
+        };
+        assert_eq!(physical.estimate(), Estimate::Unknown);
+        assert_eq!(physical.contract().coverage(), CandidateCoverage::Exact);
+    }
+
+    #[test]
+    fn joins_choose_a_bounded_order_deterministically() {
+        let scope = bound(3, None).scope();
+        let make = |name, slot, key| scan(scope, source(name, slot, &[key], &[]));
+        let conjunction = join(
+            scope,
+            join(
+                scope,
+                make("large", 0, SEED),
+                make("medium", 1, FROM),
+                SEED,
+                FROM,
+            ),
+            make("small", 2, TO),
+            FROM,
+            TO,
+        );
+        let stats = inventory(scope, 80, 3, 10);
+        let budget = OperatorBudget::new(50_000, 100_000, 100_000, 0);
+        let reordered = lower(&conjunction, &stats, budget);
+        assert_eq!(reordered, lower(&conjunction, &stats, budget));
+        assert_eq!(reordered.contract(), conjunction.contract());
+        let first_join = &reordered.inputs()[0];
+        let first_leaf = &first_join.inputs()[0];
+        assert!(matches!(first_leaf.strategy(), RowStrategy::Access(access)
+            if access.source().name() == "small"));
+
+        let tight = lower(&conjunction, &stats, OperatorBudget::new(50_000, 0, 0, 0));
+        assert!(matches!(
+            tight.strategy(),
+            RowStrategy::Join(JoinAccess::NestedLoop {
+                outer: InputSide::Left
+            })
+        ));
+        assert!(matches!(
+            tight.inputs()[0].strategy(),
+            RowStrategy::Join(JoinAccess::NestedLoop {
+                outer: InputSide::Left
+            })
+        ));
+        assert_eq!(tight.contract(), conjunction.contract());
+
+        let empty_search =
+            PhysicalPlan::lower_rows(&conjunction, None, QueryBudget::new(budget), Instant::now());
+        assert_eq!(empty_search, Err(RowLoweringError::Deadline));
+    }
+}

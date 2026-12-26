@@ -23,13 +23,15 @@ pub use logical::*;
 pub use physical::UnsupportedShape;
 pub use physical::{
     AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
-    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalRow, PhysicalRowError,
-    PhysicalRowPlan, PhysicalUnary, PlannedRecall, ProvenanceHandle, RowIdentity, UnaryOperator,
-    VersionedRow, Witness, EXACT_RECALL_BUDGET,
+    ExpansionAccess, InputSide, JoinAccess, PhysicalAccess, PhysicalFuse, PhysicalPlan,
+    PhysicalPlanError, PhysicalRow, PhysicalRowError, PhysicalRowPlan, PhysicalUnary,
+    PlannedRecall, ProvenanceHandle, RowAccess, RowIdentity, RowLookup, RowLoweringError,
+    RowStrategy, UnaryOperator, VersionedRow, Witness, EXACT_RECALL_BUDGET,
 };
 pub use scope::*;
 pub use stats::{
-    LexicalState, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError, VectorResidency,
+    LexicalState, PinnedRowStats, RowStatistics, SpaceCounts, SpacePlanContext, SpaceStats,
+    SpaceStatsError, VectorResidency,
 };
 pub use vector_access::{
     lists_for_target, AdmittedRows, AnnRefusal, AnnRoom, AnnState, ByteCost, CacheTemperature,

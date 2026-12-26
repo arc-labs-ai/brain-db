@@ -3,14 +3,130 @@
 //! These are values only: the caller reads them from the space and passes them in, so
 //! planning performs no storage read.
 
-use brain_metadata::space_stats::{IndexEstimate, PublishedCount};
+use brain_metadata::space_stats::{IndexEstimate, PrefixCount, PublishedCount};
+use brain_metadata::RecordStamp;
 use brain_storage::wal::Lsn;
 
 use crate::config::PlannerConfig;
 use crate::recall_limits::LEXICAL_CANDIDATES;
 
-use super::budget::QueryBudget;
+use super::budget::{Estimate, QueryBudget};
 use super::vector_access::VectorAccessStats;
+use super::{QueryScope, ReadSource, SeekConstraint};
+
+/// Immutable access inventory and physical posting counts for a row snapshot.
+/// Each alternate source reads the same relation occurrence and has its own adapter name and keys.
+pub trait RowStatistics {
+    fn scope(&self) -> QueryScope;
+    fn publication(&self) -> Option<RecordStamp>;
+
+    fn indexes(&self, source: &ReadSource) -> &[ReadSource];
+
+    /// The root or seek's physical postings and the number of populated next-key prefixes.
+    fn prefix(&self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<PrefixCount>;
+}
+
+#[derive(Clone, Copy)]
+pub struct PinnedRowStats<'a> {
+    inventory: &'a dyn RowStatistics,
+    current: bool,
+}
+
+impl<'a> PinnedRowStats<'a> {
+    pub fn new(inventory: &'a dyn RowStatistics, requested: RecordStamp) -> Self {
+        Self {
+            inventory,
+            current: inventory.publication() == Some(requested),
+        }
+    }
+
+    pub fn scope(self) -> QueryScope {
+        self.inventory.scope()
+    }
+
+    pub fn indexes(self, source: &ReadSource) -> &'a [ReadSource] {
+        self.inventory.indexes(source)
+    }
+
+    pub fn prefix(self, source: &ReadSource, seek: Option<&SeekConstraint>) -> Option<PrefixCount> {
+        self.current
+            .then(|| self.inventory.prefix(source, seek))
+            .flatten()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Cardinality {
+    expected: Option<u64>,
+    upper: Option<u64>,
+}
+
+impl Cardinality {
+    pub const fn bounded(expected: u64, upper: u64) -> Self {
+        Self {
+            expected: Some(expected),
+            upper: Some(upper),
+        }
+    }
+
+    pub fn postings(count: Option<PrefixCount>) -> Self {
+        count.map_or_else(Self::default, |count| {
+            Self::bounded(count.postings, count.postings)
+        })
+    }
+
+    pub fn average(root: Option<PrefixCount>) -> Self {
+        root.map_or_else(Self::default, |root| {
+            let average = root.postings.div_ceil(root.nonempty_children.max(1));
+            Self::bounded(average, root.postings)
+        })
+    }
+
+    pub const fn expected(self) -> Option<u64> {
+        self.expected
+    }
+
+    pub const fn upper(self) -> Option<u64> {
+        self.upper
+    }
+
+    pub fn estimate(self) -> Estimate {
+        self.expected.map_or(Estimate::Unknown, Estimate::Estimated)
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            expected: self
+                .expected
+                .zip(other.expected)
+                .map(|(a, b)| a.saturating_add(b)),
+            upper: self
+                .upper
+                .zip(other.upper)
+                .and_then(|(a, b)| a.checked_add(b)),
+        }
+    }
+
+    pub fn product(self, other: Self) -> Self {
+        Self {
+            expected: self
+                .expected
+                .zip(other.expected)
+                .map(|(a, b)| a.saturating_mul(b)),
+            upper: self
+                .upper
+                .zip(other.upper)
+                .and_then(|(a, b)| a.checked_mul(b)),
+        }
+    }
+
+    pub fn cap(self, rows: u64) -> Self {
+        Self {
+            expected: self.expected.map(|count| count.min(rows)),
+            upper: Some(self.upper.map_or(rows, |count| count.min(rows))),
+        }
+    }
+}
 
 /// Whether the space's lexical postings can answer a cue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
