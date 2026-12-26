@@ -169,12 +169,16 @@ memory-vector record on the space's background lane:
    appended to the space's vector frames under its key domain, and the frame
    segment is fsynced **before** any pointer to it commits.
 4. **Pointers.** In one redb transaction: the vector pointer and placement of
-   each stored row, its `MEMORY_IVF_LIST` entry when the generation has a disk
-   index, the queue settlement and the space's next LSN.
-5. **Derived indexes.** After the commit, a RAM ANN that is building or ready
-   admits the stored vectors, and a ready disk index assigns each to its list's
-   tail ([`09.06 §5`](../09_indexing/06_persistence.md)). Neither has a WAL record
-   of its own: both are derived from the frames and rebuilt from them.
+   each stored row, the pending IVF placement order, the queue settlement and
+   the space's next LSN.
+5. **Derived indexes.** After commit, a RAM ANN that is building or ready
+   admits the stored vectors. Applied vector writes schedule a background
+   refresh of the disk index's resident tails. A disk probe can score the
+   pending suffix exactly within its backlog bound. Durable base publication
+   takes the generation writer and commits `MEMORY_IVF_LIST` with its applied
+   sequence after the manifest is durable. The generation reconciles that
+   sequence before offering the base to recalls. These indexes derive from
+   the frames and the records ([09.06](../09_indexing/06_persistence.md)).
 
 An unresolved append or a failed apply faults the space; replay reconciles the
 record.
@@ -293,7 +297,9 @@ Analogous to ENCODE:
 2. Construct a FORGET WAL record.
 3. Make its batch durable.
 4. Commit metadata (mark memory as tombstoned, set forgot_at).
-5. Retire the memory in the derived vector indexes: the RAM ANN tombstones it, and the disk index's list dead count rises.
+5. Retire the memory in the derived vector indexes. The RAM ANN tombstones
+   it and the records update removes its vector placement from active IVF
+   membership. The recall snapshot enforces liveness on any indexed candidate.
 6. Publish.
 7. For hard mode on a memory that has an arena slot: mark an occupied matching-version slot `TOMBSTONED | HARD_FORGOTTEN` and refresh its metadata CRC.
 
@@ -307,7 +313,16 @@ support for shared occurrences. An authorized restore within the undo grace
 uses the retained set and its scope checks in the same owner mutation.
 Hard erasure removes retained assertion payloads along with the sealed source.
 
-Hard mode promises the plaintext-derived embedding is no longer recoverable. Subject erasure destroys the subject's key, which makes its vector rows and disk-index codes unreadable at once ([`09.06 §4`](../09_indexing/06_persistence.md)). Step 7 runs at the shard boundary rather than inside the apply, because the apply layer holds only the redb transaction while the arena lives on the shard. It is guarded on occupancy and slot version: a memory encoded in the current run has no arena slot to zero (its at-rest homes are redb and the lexical index, purged in step 5), and if a newer memory has reclaimed the slot index, the version mismatch leaves that memory's vector alone.
+Hard mode promises the plaintext-derived embedding is no longer recoverable.
+Subject erasure destroys the subject's key and checkpoints affected IVF
+lists under an advanced erasure epoch. An IVF chunk whose domain is erased
+returns a typed `Erased` outcome. The generation evicts resident codes for the
+erased domain, re-centres and re-encodes the surviving members of affected
+lists, and publishes the replacement under the generation writer. Subject
+erasure completes after the older disk publications drain and retire durably
+([09.06 §4](../09_indexing/06_persistence.md#4-key-domains-and-erasure)).
+
+Step 7 runs at the shard boundary rather than inside the apply, because the apply layer holds only the redb transaction while the arena lives on the shard. It is guarded on occupancy and slot version: a memory encoded in the current run has no arena slot to zero (its at-rest homes are redb and the lexical index, purged in step 5), and if a newer memory has reclaimed the slot index, the version mismatch leaves that memory's vector alone.
 
 A hard FORGET inside a transaction is buffered until `COMMIT_TXN`; rollback
 must not publish its marker. Recovery applies the hard-forgotten metadata
