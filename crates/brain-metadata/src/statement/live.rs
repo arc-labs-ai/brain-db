@@ -1,4 +1,7 @@
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::MemoryId;
+
+use crate::{Snapshot, VersionWindow};
 
 use crate::tables::{memory::MemoryMetadata, scope::RowScope, statement::StatementMetadata};
 
@@ -95,17 +98,22 @@ impl StatementEligibility {
         scope: RowScope,
         effective_record_time: u64,
     ) -> Option<Self> {
-        if statement.namespace_id != scope.namespace_id
-            || statement.space_id_bytes != scope.space_id_bytes
-            || statement.extracted_at_unix_nanos > effective_record_time
+        let recorded_until = statement.record_invalidated_at_unix_nanos;
+        if statement.scope() != scope || (recorded_until.is_none() && !has_no_withdrawal(statement))
         {
             return None;
         }
-        let eligible = match statement.record_invalidated_at_unix_nanos {
-            Some(invalidated_at) => invalidated_at > effective_record_time,
-            None => has_no_withdrawal(statement),
-        };
-        eligible.then_some(Self(()))
+        let version = VersionWindow::new(
+            statement.extracted_at_unix_nanos,
+            recorded_until,
+            ValidityInterval::stored(
+                statement.valid_from_unix_nanos,
+                statement.valid_to_unix_nanos,
+            ),
+        );
+        Snapshot::recorded_at(effective_record_time)
+            .sees(version)
+            .then_some(Self(()))
     }
 
     /// Embedding maintenance requires a non-withdrawn statement with exactly one
