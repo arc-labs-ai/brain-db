@@ -284,8 +284,9 @@ pub struct Lab {
     other_stream: Option<Subscription>,
     hints: Hints,
     sessions: Vec<u64>,
-    _data: tempfile::TempDir,
-    _turn: OwnedSemaphorePermit,
+    data: tempfile::TempDir,
+    turn: OwnedSemaphorePermit,
+    setup: Setup,
 }
 
 impl Lab {
@@ -299,29 +300,7 @@ impl Lab {
         let composer = Composer::start().await;
         let embedder = Arc::new(MeaningEmbedder::new(&setup.synonyms, setup.measured));
         let hints: Hints = Arc::default();
-        let detector = setup.hints.then(|| Arc::new(NameHints(Arc::clone(&hints))));
-        let attempts = setup.compose_attempts;
-        let server = support_harness::start_with_statement_vectors_and_provider(
-            data.path(),
-            embedder.clone(),
-            &[ProviderKey {
-                namespace: NAMESPACE,
-                provider: "openai",
-                base_url: &composer.base_url,
-                model: "scenario-chat",
-                api_key: "sk-scenario-fixture",
-            }],
-            move |cfg: &mut config::Config| {
-                cfg.retrieval.query_embed_hedge_ms = 0;
-                cfg.workers.extractor.interval_ms = 50;
-                cfg.workers.extractor.max_apply_attempts_per_memory = attempts;
-            },
-            move |spawn| match &detector {
-                Some(detector) => spawn.with_fixture_classifier(detector.clone()),
-                None => spawn,
-            },
-        )
-        .await;
+        let server = start(data.path(), &setup, &composer, &embedder, &hints).await;
         let mut client = Client::connect(&server, &[NAMESPACE]).await;
         client.create_space(SPACE, SUBJECT).await;
         let stream = Subscription::open(&server, SPACE).await;
@@ -334,9 +313,19 @@ impl Lab {
             other_stream: None,
             hints,
             sessions: vec![0],
-            _data: data,
-            _turn: turn,
+            data,
+            turn,
+            setup,
         }
+    }
+
+    pub async fn declare_schema(&self, space: Space, document: &str) {
+        crate::support_derived::declare_schema(&self.server, space, SUBJECT, document).await;
+    }
+
+    pub async fn space_client(&self, space: Space, permissions: u32) -> Client {
+        let token = self.server.mint(space.namespace, space.id(), permissions);
+        Client::connect_with_token(&self.server, &token).await
     }
 
     /// Creates the second space of the namespace and watches its stages.
@@ -666,16 +655,154 @@ impl Lab {
     }
 
     pub async fn stop(self) {
+        self.pause().await;
+    }
+
+    /// Release the shard's records and custody handles while preserving its data and fixture.
+    pub async fn pause(self) -> PausedLab {
         let unscripted = self.composer.unscripted();
         assert!(
             unscripted.is_empty(),
             "compose calls for memories the scenario never recorded: {unscripted:?}"
         );
+        let other_exists = self.other_stream.is_some();
         drop(self.client);
         drop(self.stream);
         drop(self.other_stream);
         self.server.stop().await;
+        PausedLab {
+            data: self.data,
+            turn: self.turn,
+            setup: self.setup,
+            embedder: self.embedder,
+            composer: self.composer,
+            hints: self.hints,
+            sessions: self.sessions,
+            other_exists,
+        }
     }
+}
+
+pub struct PausedLab {
+    data: tempfile::TempDir,
+    turn: OwnedSemaphorePermit,
+    setup: Setup,
+    embedder: Arc<MeaningEmbedder>,
+    composer: Composer,
+    hints: Hints,
+    sessions: Vec<u64>,
+    other_exists: bool,
+}
+
+impl PausedLab {
+    pub async fn reopen(self) -> Lab {
+        let server = start(
+            self.data.path(),
+            &self.setup,
+            &self.composer,
+            &self.embedder,
+            &self.hints,
+        )
+        .await;
+        let client = Client::connect(&server, &[NAMESPACE]).await;
+        let stream = Subscription::open(&server, SPACE).await;
+        let other_stream = if self.other_exists {
+            Some(Subscription::open(&server, OTHER).await)
+        } else {
+            None
+        };
+        Lab {
+            client,
+            embedder: self.embedder,
+            composer: self.composer,
+            server,
+            stream,
+            other_stream,
+            hints: self.hints,
+            sessions: self.sessions,
+            data: self.data,
+            turn: self.turn,
+            setup: self.setup,
+        }
+    }
+
+    /// Open the settled generation and its existing custody on the same read pin.
+    pub fn with_records<T>(
+        &self,
+        space: Space,
+        namespace: brain_core::NamespaceId,
+        apply: impl FnOnce(
+            brain_storage::SpaceIdentity,
+            brain_metadata::RowScope,
+            &redb::ReadTransaction,
+            &dyn brain_metadata::EntityKeys,
+        ) -> T,
+    ) -> T {
+        use brain_metadata::{GenerationKeyState, GenerationRootKeys, MetadataDb, RowScope};
+
+        let data = self.data.path();
+        let paths = crate::support_derived::namespace_paths(data, space.namespace, None);
+        let (identity, records) = crate::support_derived::active_records(data, space, None);
+        let custody = brain_server::shard::keys::open(
+            &config::KeystoreConfig {
+                dir: Some(data.join("keystore")),
+                replica_dir: Some(data.join("destruction-log")),
+                signing_seed: None,
+            },
+            data,
+            None,
+        )
+        .expect("scenario custody opens");
+        let (_, mut keystore, ring) = custody
+            .open_generation_custody_existing(&paths)
+            .expect("scenario generation custody opens")
+            .into_parts();
+        let root = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
+        let GenerationKeyState::Live(snapshot) = root.lookup_existing().unwrap() else {
+            panic!("the scenario generation has live custody");
+        };
+        let keys = root.entity_keys(snapshot.binding()).unwrap();
+        let db = MetadataDb::open(records).expect("settled scenario records open");
+        let txn = db.read_txn().unwrap();
+        apply(
+            identity,
+            RowScope::new(namespace, identity.space()),
+            &txn,
+            &keys,
+        )
+    }
+}
+
+async fn start(
+    data: &std::path::Path,
+    setup: &Setup,
+    composer: &Composer,
+    embedder: &Arc<MeaningEmbedder>,
+    hints: &Hints,
+) -> Server {
+    let detector = setup.hints.then(|| Arc::new(NameHints(Arc::clone(hints))));
+    let attempts = setup.compose_attempts;
+    support_harness::start_with_statement_vectors_and_provider(
+        data,
+        embedder.clone(),
+        &[ProviderKey {
+            namespace: NAMESPACE,
+            provider: "openai",
+            base_url: &composer.base_url,
+            model: "scenario-chat",
+            api_key: "sk-scenario-fixture",
+        }],
+        move |cfg: &mut config::Config| {
+            cfg.retrieval.query_embed_hedge_ms = 0;
+            cfg.workers.extractor.interval_ms = 50;
+            cfg.workers.extractor.max_apply_attempts_per_memory = attempts;
+        },
+        move |spawn| match &detector {
+            Some(detector) => spawn.with_fixture_classifier(detector.clone()),
+            None => spawn,
+        },
+    )
+    .await
 }
 
 /// ENCODE of `memory` into `space` over `client`, acknowledged once the

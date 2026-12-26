@@ -24,7 +24,11 @@ use brain_metadata::{StepEnd, StepFar};
 use brain_planner::executor::claim_text::{
     claim_modality, claim_object_display, ClaimLabels, MatchedStatement, RelationClass, StatedClaim,
 };
-use brain_planner::executor::{RecallEvidence, RecalledWalk, WalkCompletion, WalkPath, WalkStop};
+use brain_planner::executor::{
+    ExactRecallMetrics, RecallEvidence, RecalledWalk, WalkCompletion, WalkPath, WalkStop,
+};
+use brain_planner::resolution::CellReading;
+use brain_protocol::envelope::response::{RecallResponseFrame, RecallTraceStatementSource};
 use brain_protocol::ops::memory::{
     Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
     ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims, PathAnchorWire,
@@ -32,6 +36,51 @@ use brain_protocol::ops::memory::{
     Paths, PropertyCardinalityWire, RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath,
     RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire, MAX_PATHS,
 };
+
+/// Fills each returned claim's evidence from the memories the cell cites.
+/// Appends claim source pairs after lane pairs up to the trace bound, keeping the first occurrence.
+pub fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading) {
+    let mut sourced = frame
+        .trace
+        .as_mut()
+        .map(|trace| &mut trace.assembly.statement_sourced);
+    for view in &mut frame.claims {
+        let Some(cell_claim) = reading
+            .claims
+            .iter()
+            .chain(&reading.contesting)
+            .find(|claim| claim.statement.id.to_bytes() == view.statement_id)
+        else {
+            continue;
+        };
+        view.evidence = cell_claim.cites.iter().map(|id| id.raw()).collect();
+        let Some(sourced) = sourced.as_deref_mut() else {
+            continue;
+        };
+        if sourced.len() >= ExactRecallMetrics::STATEMENT_TRACE_LIMIT {
+            continue;
+        }
+        let surfaced = view.evidence.iter().find_map(|cited| {
+            frame
+                .memories
+                .iter()
+                .position(|memory| memory.memory_id == *cited)
+        });
+        if let Some(rank) = surfaced {
+            let memory = &frame.memories[rank];
+            if !sourced.iter().any(|pair| {
+                pair.memory_id == memory.memory_id && pair.statement_id == view.statement_id
+            }) {
+                sourced.push(RecallTraceStatementSource {
+                    memory_id: memory.memory_id,
+                    statement_id: view.statement_id,
+                    fused_rank: u32::try_from(rank).unwrap_or(u32::MAX),
+                    fused_score: memory.fused_score,
+                });
+            }
+        }
+    }
+}
 
 /// The claims of one hit: each matched statement the executor described, in
 /// match order, at most [`brain_protocol::ops::memory::MAX_HIT_CLAIMS`].
@@ -44,8 +93,11 @@ pub fn hit_claims(evidence: &RecallEvidence, matched: Vec<MatchedStatement>) -> 
 
 /// The frame's graph paths, complete before partial and by descending score,
 /// the walk's trace, and whether the walk stopped at the request deadline.
-/// A recall that walked no chain sends none.
-pub fn frame_paths(evidence: &RecallEvidence) -> (Paths, Option<RecallTraceWalk>, bool) {
+/// The trace describes only paths encoded into the response.
+pub fn frame_paths(
+    evidence: &RecallEvidence,
+    trace_requested: bool,
+) -> (Paths, Option<RecallTraceWalk>, bool) {
     let Some(walk) = evidence.walk() else {
         return (Paths::default(), None, false);
     };
@@ -57,7 +109,9 @@ pub fn frame_paths(evidence: &RecallEvidence) -> (Paths, Option<RecallTraceWalk>
                 if views.try_push(view).is_err() {
                     break;
                 }
-                sent.push(at);
+                if trace_requested {
+                    sent.push(at);
+                }
             }
             Some(Err(error)) => {
                 tracing::warn!(error = %error, "recall path exceeds the wire bounds; path omitted");
@@ -67,9 +121,14 @@ pub fn frame_paths(evidence: &RecallEvidence) -> (Paths, Option<RecallTraceWalk>
     }
     let paths = Paths::new(views).unwrap_or_else(|error| {
         tracing::warn!(error = %error, "recall paths out of order; paths omitted");
+        sent.clear();
         Paths::default()
     });
     let report = walk.report();
+    let deadline = matches!(report.stop(), Some((WalkStop::Deadline, _)));
+    if !trace_requested {
+        return (paths, None, deadline);
+    }
     let answer = report.paths().iter().position(WalkPath::is_complete);
     let refused = report.refused();
     let trace = RecallTraceWalk {
@@ -117,7 +176,6 @@ pub fn frame_paths(evidence: &RecallEvidence) -> (Paths, Option<RecallTraceWalk>
             })
             .collect(),
     };
-    let deadline = matches!(report.stop(), Some((WalkStop::Deadline, _)));
     (paths, Some(trace), deadline)
 }
 

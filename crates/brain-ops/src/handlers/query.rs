@@ -24,7 +24,8 @@ pub fn handle_query_explain(
     req: QueryExplainRequest,
     resident: &brain_planner::executor::ResidentSpaceRead,
     memory: Option<crate::handlers::recall::MemoryVectorAccess<'_>>,
-    deadline: std::time::Instant,
+    deadline: &brain_planner::executor::QueryDeadline,
+    config: &brain_planner::PlannerConfig,
 ) -> Result<QueryExplainResponse, OpError> {
     let query = req.query;
     if let RetrieverSelectionWire::Explicit(lanes) = &query.retrievers {
@@ -77,16 +78,5 @@ pub fn handle_query_explain(
         event_operator: None,
         time_window: None,
     };
-    crate::handlers::recall::explain_resident_recall_with_stats(
-        recall,
-        resident.identity(),
-        deadline,
-        |cue| {
-            let stats = crate::handlers::recall::resident_recall_stats(resident, cue)?;
-            Ok(match memory {
-                Some(memory) => stats.with_vector_access(memory.stats(deadline)),
-                None => stats,
-            })
-        },
-    )
+    crate::handlers::recall::inspect_resident_recall(recall, resident, memory, deadline, config)
 }

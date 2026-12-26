@@ -4,6 +4,8 @@
 //! buffered writes on that generation.
 
 #[cfg(test)]
+use brain_planner::query::VectorAccessStats;
+#[cfg(test)]
 use brain_protocol::{Known, MemoryPipelineWire, UnknownReason};
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -33,14 +35,15 @@ use brain_planner::executor::{
     StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome, WeighingAccount,
 };
 use brain_planner::plan::recall::{
-    EventDistinctProjection, EventOperand, EventOperation, EventOperator, SaidAtWindow,
+    EventDistinctProjection, EventOperand, EventOperation, EventOperator, ReadInstant,
+    RecallTimeConstraint, SaidAtWindow, SlotRequest,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
     GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
     OperatorMetrics, PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan,
-    SpacePlanContext, SpaceStats, VectorAccess, VectorAccessStats, VectorPath, VectorRegime,
-    EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    SpacePlanContext, SpaceStats, VectorAccess, VectorPath, VectorRegime, EXACT_RECALL_BUDGET,
+    GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -768,6 +771,67 @@ enum SemanticInput {
     Deferred,
 }
 
+struct RecallPlanningInput<'a> {
+    request: &'a RecallRequest,
+    claim: Option<&'a ClaimRequest>,
+    config: &'a PlannerConfig,
+    slots: Option<(ReadInstant, Option<Duration>)>,
+}
+
+impl RecallPlanningInput<'_> {
+    fn lower(
+        &self,
+        semantic: SemanticInput,
+        identity: brain_storage::SpaceIdentity,
+        deadline: Instant,
+        stats: SpaceStats,
+    ) -> Result<PlannedRecall, OpError> {
+        let req = self.request;
+        let (bound, logical, lookup) =
+            resident_recall_binding(req, self.claim, semantic, identity, deadline)?;
+        let context = recall_plan_context(self.config, stats);
+        match self.slots {
+            Some((reference, estimate)) => {
+                let slots = SlotRequest::new(bound.scope(), req.cue_text.clone(), reference)
+                    .with_subject_hint(req.subject_name.clone())
+                    .with_time(RecallTimeConstraint {
+                        event_from_unix_nanos: req.age_bound_unix_nanos,
+                        record_as_of_unix_nanos: req.as_of_record_time_unix_nanos,
+                    });
+                Ok(PhysicalPlan::lower_exact_recall_planned_with_slots(
+                    &bound,
+                    &logical,
+                    lookup.as_ref(),
+                    &context,
+                    slots,
+                    estimate,
+                )?)
+            }
+            None => lower_resident_recall(&bound, &logical, lookup.as_ref(), &context),
+        }
+    }
+
+    fn explain(
+        &self,
+        identity: brain_storage::SpaceIdentity,
+        deadline: Instant,
+        stats: SpaceStats,
+    ) -> Result<(PlannedRecall, brain_protocol::QueryExplainResponse), OpError> {
+        let known = self.lower(SemanticInput::Absent, identity, deadline, stats)?;
+        let deferred = if self.request.cue_text.is_empty() {
+            None
+        } else {
+            Some(self.lower(SemanticInput::Deferred, identity, deadline, stats)?)
+        };
+        let response = brain_protocol::QueryExplainResponse {
+            plan_text: known.explain_planned(deferred.as_ref(), &stats),
+            estimated_cost_ms: known.estimated_cost_ms(),
+        };
+        Ok((deferred.unwrap_or(known), response))
+    }
+}
+
+#[cfg(test)]
 fn exact_resident_recall_plan(
     req: &RecallRequest,
     claim: Option<&ClaimRequest>,
@@ -776,12 +840,14 @@ fn exact_resident_recall_plan(
     context: &SpacePlanContext<'_>,
     deadline: Instant,
 ) -> Result<(std::num::NonZeroUsize, PlannedRecall), OpError> {
-    let (bound, logical, lookup) =
-        resident_recall_binding(req, claim, semantic, identity, deadline)?;
-    Ok((
-        bound.limit(),
-        lower_resident_recall(&bound, &logical, lookup.as_ref(), context)?,
-    ))
+    let planned = RecallPlanningInput {
+        request: req,
+        claim,
+        config: context.config(),
+        slots: None,
+    }
+    .lower(semantic, identity, deadline, *context.stats())?;
+    Ok((planned.bound().limit(), planned))
 }
 
 fn resident_recall_binding(
@@ -835,24 +901,56 @@ impl<'a> MemoryVectorAccess<'a> {
             ..self
         }
     }
-
-    /// The lane's planning statistics now: the index state pinned at this call, the
-    /// measured costs and the time left before `deadline`.
-    #[must_use]
-    pub fn stats(self, deadline: Instant) -> VectorAccessStats {
-        self.costs.access_stats(
-            self.vectors,
-            self.vectors.memory_ann().pin().state(),
-            deadline.saturating_duration_since(Instant::now()),
-            self.ivf,
-        )
-    }
 }
 
-/// Inspect exact passage RECALL against the generation's statistics: the plan shows
-/// row estimates and its cost, and a plan RECALL would refuse as over budget is
-/// refused here with the same error.
-pub fn explain_resident_recall(
+/// Inspect the supported RECALL subset with the same planning statistics and
+/// vector pin used to choose an executable recall plan.
+pub fn inspect_resident_recall(
+    mut req: RecallRequest,
+    resident: &ResidentSpaceRead,
+    memory: Option<MemoryVectorAccess<'_>>,
+    deadline: &QueryDeadline,
+    config: &PlannerConfig,
+) -> Result<brain_protocol::QueryExplainResponse, OpError> {
+    let claim = refuse_unsupported_resident_recall(&mut req)?;
+    let identity = resident.identity();
+    let planning = RecallPlanningInput {
+        request: &req,
+        claim: claim.as_ref(),
+        config,
+        slots: Some((
+            ReadInstant::at_unix_nanos(crate::clock::now_unix_nanos()),
+            memory.and_then(|access| access.costs.bind_estimate()),
+        )),
+    };
+    let mut inputs = ExactRecallInputs::new(&req.cue_text, None, req.confidence_threshold);
+    if let Some(memory) = memory {
+        inputs = inputs.with_memory_access(memory.vectors, memory.costs);
+        if let Some(offer) = memory.ivf {
+            inputs = inputs.with_ivf_offer(offer);
+        }
+    }
+    if let Some(facet) = vector_match_facet(&req, resident, false) {
+        inputs = inputs.with_vector_match_facet(facet);
+    }
+    let mut response = None;
+    resident.plan_recall(
+        deadline,
+        &inputs,
+        (
+            |stats| {
+                let (plan, explained) = planning.explain(identity, deadline.expires_at(), stats)?;
+                response = Some(explained);
+                Ok(plan)
+            },
+            |error| resident_recall_execution_error(identity, error),
+        ),
+    )?;
+    Ok(response.expect("successful planning returns an explanation"))
+}
+
+#[cfg(test)]
+fn explain_resident_recall(
     req: RecallRequest,
     identity: brain_storage::SpaceIdentity,
     stats: SpaceStats,
@@ -861,7 +959,8 @@ pub fn explain_resident_recall(
     explain_resident_recall_with_stats(req, identity, deadline, |_| Ok(stats))
 }
 
-pub fn explain_resident_recall_with_stats(
+#[cfg(test)]
+fn explain_resident_recall_with_stats(
     mut req: RecallRequest,
     identity: brain_storage::SpaceIdentity,
     deadline: Instant,
@@ -869,44 +968,18 @@ pub fn explain_resident_recall_with_stats(
 ) -> Result<brain_protocol::QueryExplainResponse, OpError> {
     let claim = refuse_unsupported_resident_recall(&mut req)?;
     let stats = planning_stats(&req.cue_text)?;
-    let config = PlannerConfig::default();
-    let context = recall_plan_context(&config, stats);
-    let (limit, known) = exact_resident_recall_plan(
-        &req,
-        claim.as_ref(),
-        SemanticInput::Absent,
-        identity,
-        &context,
-        deadline,
-    )?;
-    let if_embedded = if req.cue_text.is_empty() {
-        None
-    } else {
-        let (_, plan) = exact_resident_recall_plan(
-            &req,
-            claim.as_ref(),
-            SemanticInput::Deferred,
-            identity,
-            &context,
-            deadline,
-        )?;
-        Some(plan)
-    };
-    let if_embedded = if_embedded.as_ref().map(PlannedRecall::plan);
-    Ok(brain_protocol::QueryExplainResponse {
-        plan_text: known.plan().explain(limit, if_embedded, &stats),
-        estimated_cost_ms: known.estimated_cost_ms(),
-    })
+    RecallPlanningInput {
+        request: &req,
+        claim: claim.as_ref(),
+        config: &PlannerConfig::default(),
+        slots: None,
+    }
+    .explain(identity, deadline, stats)
+    .map(|(_, response)| response)
 }
 
-/// The statistics RECALL plans with and EXPLAIN shows: the admitted generation's
-/// published counts and the cue's document-frequency bound at its index
-/// frontier. A missing or lagging summary leaves the lexical lane priced by
-/// the records bound. Reads no store.
-pub fn resident_recall_stats(
-    resident: &ResidentSpaceRead,
-    cue: &str,
-) -> Result<SpaceStats, OpError> {
+#[cfg(test)]
+fn resident_recall_stats(resident: &ResidentSpaceRead, cue: &str) -> Result<SpaceStats, OpError> {
     resident
         .planning_stats(cue)
         .map_err(|cause| OpError::space_records(cause, OpError::RecallRecords))
@@ -998,6 +1071,62 @@ fn resident_recall_execution_error(
             OpError::space_records(cause, OpError::RecallRecords)
         }
     }
+}
+
+/// The counted facet that bounds the vector predicate: the whole predicate when it is
+/// the request's only filter, otherwise one conjunct of it.
+fn vector_match_facet(
+    req: &RecallRequest,
+    resident: &ResidentSpaceRead,
+    in_transaction: bool,
+) -> Option<FacetPredicate> {
+    let kinds = || {
+        MatchFacet::Kinds(
+            req.kinds
+                .iter()
+                .copied()
+                .map(brain_core::MemoryKind::from)
+                .collect(),
+        )
+    };
+    if req.state == MemoryListStateWire::Forgotten {
+        return Some(FacetPredicate::OtherState(MatchFacet::Forgotten));
+    }
+    if req.state != MemoryListStateWire::Current {
+        return (!req.kinds.is_empty()).then(|| FacetPredicate::OtherState(kinds()));
+    }
+    let speaker = req
+        .speaker
+        .as_deref()
+        .and_then(|name| resident.speaker_match_facet(name));
+    let session = match req.session_filter.as_deref() {
+        Some([session]) => Some(MatchFacet::Session(brain_core::SessionId(*session))),
+        _ => None,
+    };
+    let facet = speaker
+        .or(session)
+        .or_else(|| (!req.kinds.is_empty()).then(kinds))
+        .or_else(|| {
+            req.entity
+                .map(|id| MatchFacet::Entity(brain_core::EntityId::from_bytes(id)))
+        })?;
+    let filters = [
+        req.speaker.is_some(),
+        req.session_filter.is_some(),
+        !req.kinds.is_empty(),
+        req.entity.is_some(),
+        req.age_bound_unix_nanos.is_some(),
+        req.as_of_record_time_unix_nanos.is_some(),
+        req.salience_floor > 0.0,
+        in_transaction,
+    ];
+    Some(
+        if filters.into_iter().filter(|present| *present).count() == 1 {
+            FacetPredicate::Whole(facet)
+        } else {
+            FacetPredicate::CurrentConjunct(facet)
+        },
+    )
 }
 
 impl ResidentRecall {
@@ -1192,28 +1321,20 @@ impl ResidentRecall {
         } else {
             SemanticInput::Absent
         };
-        let (bound, logical, lookup) = resident_recall_binding(
-            &self.request,
-            self.claim.as_ref(),
-            semantic,
-            identity,
-            deadline.expires_at(),
-        )?;
-        let context = recall_plan_context(&self.planner_config, stats);
-        let planned = if self.occurrence_names.is_some() {
-            PhysicalPlan::lower_exact_recall_planned_with_slots(
-                &bound,
-                &logical,
-                lookup.as_ref(),
-                &context,
-                self.slot_request(bound.scope()),
-                self.memory_access
-                    .as_ref()
-                    .and_then(|(_, costs)| costs.bind_estimate()),
-            )?
-        } else {
-            lower_resident_recall(&bound, &logical, lookup.as_ref(), &context)?
-        };
+        let planned = RecallPlanningInput {
+            request: &self.request,
+            claim: self.claim.as_ref(),
+            config: &self.planner_config,
+            slots: self.occurrence_names.as_ref().map(|_| {
+                (
+                    ReadInstant::at_unix_nanos(crate::clock::now_unix_nanos()),
+                    self.memory_access
+                        .as_ref()
+                        .and_then(|(_, costs)| costs.bind_estimate()),
+                )
+            }),
+        }
+        .lower(semantic, identity, deadline.expires_at(), stats)?;
         let estimates = RecallEstimates::read(&ResidentRecallStats(&stats));
         let lexical_estimate = stats.lexical_estimate();
         let lexical_estimate_source = match lexical_estimate {
@@ -1269,63 +1390,6 @@ impl ResidentRecall {
         inputs
     }
 
-    /// The counted facet that bounds the vector predicate: the whole predicate when it is
-    /// the request's only filter, otherwise one conjunct of it.
-    fn vector_match_facet(
-        &self,
-        resident: &ResidentSpaceRead,
-        in_transaction: bool,
-    ) -> Option<FacetPredicate> {
-        let req = &self.request;
-        let kinds = || {
-            MatchFacet::Kinds(
-                req.kinds
-                    .iter()
-                    .copied()
-                    .map(brain_core::MemoryKind::from)
-                    .collect(),
-            )
-        };
-        if req.state == MemoryListStateWire::Forgotten {
-            return Some(FacetPredicate::OtherState(MatchFacet::Forgotten));
-        }
-        if req.state != MemoryListStateWire::Current {
-            return (!req.kinds.is_empty()).then(|| FacetPredicate::OtherState(kinds()));
-        }
-        let speaker = req
-            .speaker
-            .as_deref()
-            .and_then(|name| resident.speaker_match_facet(name));
-        let session = match req.session_filter.as_deref() {
-            Some([session]) => Some(MatchFacet::Session(brain_core::SessionId(*session))),
-            _ => None,
-        };
-        let facet = speaker
-            .or(session)
-            .or_else(|| (!req.kinds.is_empty()).then(kinds))
-            .or_else(|| {
-                req.entity
-                    .map(|id| MatchFacet::Entity(brain_core::EntityId::from_bytes(id)))
-            })?;
-        let filters = [
-            req.speaker.is_some(),
-            req.session_filter.is_some(),
-            !req.kinds.is_empty(),
-            req.entity.is_some(),
-            req.age_bound_unix_nanos.is_some(),
-            req.as_of_record_time_unix_nanos.is_some(),
-            req.salience_floor > 0.0,
-            in_transaction,
-        ];
-        Some(
-            if filters.into_iter().filter(|present| *present).count() == 1 {
-                FacetPredicate::Whole(facet)
-            } else {
-                FacetPredicate::CurrentConjunct(facet)
-            },
-        )
-    }
-
     /// Choose the recall plan before opening the records snapshot.
     pub fn plan(
         self,
@@ -1345,7 +1409,7 @@ impl ResidentRecall {
             ));
         }
         let mut fusion_k = None;
-        let facet = self.vector_match_facet(resident, txn_context.is_some());
+        let facet = vector_match_facet(&self.request, resident, txn_context.is_some());
         let planned = resident.plan_recall(
             deadline,
             &self.recall_inputs(facet),
@@ -1873,7 +1937,7 @@ impl PlannedResidentRecall {
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
-        let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence);
+        let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence, req.trace);
         frame.paths = paths;
         frame.degraded = recall_degraded(
             recall.cue_embed.semantic_unavailable,
@@ -1885,7 +1949,7 @@ impl PlannedResidentRecall {
             trace.walk = walk;
         }
         if let Some(outcome) = &claim_outcome {
-            attach_claim_evidence(&mut frame, outcome.reading());
+            wire_evidence::attach_claim_evidence(&mut frame, outcome.reading());
         }
         // The sets fill what the payload has left, so they are attached last.
         let (sets, omitted) = wire_evidence::frame_sets(&evidence, &frame);
@@ -2114,51 +2178,6 @@ fn page_claims(
             .map(|last| ClaimCursor::new(identity.generation(), last.id.to_bytes()).encode());
     }
     brain_planner::resolution::narrow_evidence(answer, reading);
-}
-
-/// Fills each returned claim's evidence from the memories the cell cites.
-/// Appends claim source pairs after lane pairs up to the trace bound, keeping the first occurrence.
-fn attach_claim_evidence(frame: &mut RecallResponseFrame, reading: &CellReading) {
-    let mut sourced = frame
-        .trace
-        .as_mut()
-        .map(|trace| &mut trace.assembly.statement_sourced);
-    for view in &mut frame.claims {
-        let Some(cell_claim) = reading
-            .claims
-            .iter()
-            .chain(&reading.contesting)
-            .find(|claim| claim.statement.id.to_bytes() == view.statement_id)
-        else {
-            continue;
-        };
-        view.evidence = cell_claim.cites.iter().map(|id| id.raw()).collect();
-        let Some(sourced) = sourced.as_deref_mut() else {
-            continue;
-        };
-        if sourced.len() >= ExactRecallMetrics::STATEMENT_TRACE_LIMIT {
-            continue;
-        }
-        let surfaced = view.evidence.iter().find_map(|cited| {
-            frame
-                .memories
-                .iter()
-                .position(|memory| memory.memory_id == *cited)
-        });
-        if let Some(rank) = surfaced {
-            let memory = &frame.memories[rank];
-            if !sourced.iter().any(|pair| {
-                pair.memory_id == memory.memory_id && pair.statement_id == view.statement_id
-            }) {
-                sourced.push(RecallTraceStatementSource {
-                    memory_id: memory.memory_id,
-                    statement_id: view.statement_id,
-                    fused_rank: u32::try_from(rank).unwrap_or(u32::MAX),
-                    fused_score: memory.fused_score,
-                });
-            }
-        }
-    }
 }
 
 struct ResidentTraceLane<'a> {
@@ -4335,7 +4354,7 @@ pub mod tests {
     }
 
     #[test]
-    fn exact_recall_explain_uses_shared_lowering() {
+    fn recall_and_explain_share_the_same_planner() {
         let identity = recall_test_identity();
         let stats = observed_stats(1_000);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -5159,7 +5178,8 @@ pub mod tests {
             explain_request("needle"),
             &permit,
             None,
-            deadline.expires_at(),
+            &deadline,
+            &PlannerConfig::default(),
         )
         .unwrap();
         assert_eq!(explained.estimated_cost_ms, needle.estimated_cost_ms());
@@ -5491,6 +5511,20 @@ pub mod tests {
             .expect("set resolves");
         page_claims(&mut answer, reading, after, page_identity(), 1);
         answer
+    }
+
+    #[test]
+    fn existing_recall_fields_carry_visible_provenance() {
+        let reading = two_claim_cell();
+        let candidates = [brain_index::RankedItemId::Memory(
+            brain_core::MemoryId::from_raw(1),
+        )];
+        let answer = paged_answer(&reading, None, &candidates);
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        wire_evidence::attach_claim_evidence(&mut frame, &reading);
+        assert_eq!(frame.claims.len(), 1);
+        assert_eq!(frame.claims[0].evidence, [1]);
+        assert!(!frame.claims_next_cursor.is_empty());
     }
 
     #[test]

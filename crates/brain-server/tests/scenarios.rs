@@ -36,6 +36,8 @@ mod indexes;
 mod ladder;
 #[path = "scenarios/premise.rs"]
 mod premise;
+#[path = "scenarios/query_engine.rs"]
+mod query_engine;
 #[path = "scenarios/recall.rs"]
 mod recall;
 #[path = "scenarios/references.rs"]

@@ -1,10 +1,11 @@
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Instant;
 
 use brain_metadata::query_access::ScopedReadError;
 
 use super::{
-    BindingError, CandidateCoverage, Expr, FrontierReservation, IncompleteReason,
+    BindingError, CandidateCoverage, Estimate, Expr, FrontierReservation, IncompleteReason,
     IncompleteReasons, PhysicalRow, PhysicalRowError, PhysicalRowPlan, QueryStop,
     RelationOccurrence, RowContract, RowIdentity, RowOperator, Scalar, Truth, Var, Witness,
     WorkBudget,
@@ -25,7 +26,7 @@ mod seek;
 pub use adjacency::{entity_occurrences, EventAdjacency};
 pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
-pub use runner::{execute_rows, ReadRequest, RowSource};
+pub use runner::{execute_rows, OperatorTrace, ReadRequest, RowSource};
 
 pub use seek::{read_error, AdmittedRow, ReadGrant, ScopedSeek};
 
@@ -275,6 +276,8 @@ pub struct RowCursor<'a, P> {
     budget: &'a mut WorkBudget,
     state: CursorState,
     _memory: FrontierReservation,
+    summary: Option<ExecutionSummary>,
+    prior_trace: Option<Option<Box<[OperatorTrace]>>>,
 }
 
 impl<'a, P: RowPull> RowCursor<'a, P> {
@@ -287,6 +290,8 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
             budget,
             state: CursorState::Active,
             _memory: memory,
+            summary: None,
+            prior_trace: None,
         })
     }
 
@@ -318,7 +323,12 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
                 Ok(step)
             });
         match step {
-            Ok(row @ RowStep::Row(_)) => Ok(row),
+            Ok(row @ RowStep::Row(_)) => {
+                if let Some(summary) = &mut self.summary {
+                    summary.emitted = summary.emitted.saturating_add(1);
+                }
+                Ok(row)
+            }
             Ok(RowStep::Exhausted) => {
                 self.input = None;
                 self.state = CursorState::Exhausted;
@@ -340,17 +350,7 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
     }
 
     pub fn completion(&self) -> Completion {
-        if matches!(self.state, CursorState::Faulted(_)) {
-            return Completion::Faulted;
-        }
-        let incomplete = self.budget.incomplete();
-        if !incomplete.is_empty() {
-            return Completion::Incomplete(incomplete);
-        }
-        match self.state {
-            CursorState::Exhausted => Completion::Complete,
-            _ => Completion::Pending,
-        }
+        cursor_completion(&self.state, self.budget)
     }
 
     /// Reports whether citation evidence was omitted independently of row completeness.
@@ -373,6 +373,93 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
 
     pub fn budget(&self) -> &WorkBudget {
         self.budget
+    }
+}
+
+/// The counters of one execution, including storage probes and downstream work.
+struct ExecutionSummary {
+    root: &'static str,
+    estimate: Estimate,
+    work_estimate: Option<u64>,
+    frontier_estimate: Option<u64>,
+    started: Instant,
+    rows_before: usize,
+    work_before: usize,
+    emitted: usize,
+}
+
+impl ExecutionSummary {
+    fn new(plan: &PhysicalRowPlan, budget: &WorkBudget) -> Self {
+        Self {
+            root: plan.contract().name(),
+            estimate: plan.estimate(),
+            work_estimate: plan.estimated_work(),
+            frontier_estimate: plan.estimated_frontier_bytes(),
+            started: Instant::now(),
+            rows_before: budget.remaining_rows(),
+            work_before: budget.remaining_work(),
+            emitted: 0,
+        }
+    }
+
+    fn emit(&self, budget: &WorkBudget, completion: Completion) {
+        let (precision, estimated_rows) = match self.estimate {
+            Estimate::Exact(rows) => ("exact", Some(rows)),
+            Estimate::Estimated(rows) => ("estimated", Some(rows)),
+            Estimate::Unknown => ("unknown", None),
+        };
+        let status = match completion {
+            Completion::Pending => "consumer_stopped",
+            Completion::Complete => "exhausted",
+            Completion::Faulted => "fault",
+            Completion::Incomplete(_) => "incomplete",
+        };
+        tracing::debug!(
+            operator_position = 0u64,
+            operator = self.root,
+            precision,
+            estimated_rows,
+            estimated_work = self.work_estimate,
+            estimated_frontier_bytes = self.frontier_estimate,
+            rows_visited = self.rows_before - budget.remaining_rows(),
+            work = self.work_before - budget.remaining_work(),
+            rows_emitted = self.emitted,
+            frontier_peak_bytes = budget.peak_frontier_bytes(),
+            elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            status,
+            incomplete_reasons = budget.incomplete().bits(),
+            "row query executed"
+        );
+    }
+}
+
+impl<P> Drop for RowCursor<'_, P> {
+    fn drop(&mut self) {
+        if let Some(summary) = &self.summary {
+            let completion = cursor_completion(&self.state, self.budget);
+            summary.emit(self.budget, completion);
+        }
+        if let Some(prior) = self.prior_trace.take() {
+            if let Some(operators) = self.budget.replace_operator_trace(prior) {
+                for operator in operators.iter() {
+                    operator.emit();
+                }
+            }
+        }
+    }
+}
+
+fn cursor_completion(state: &CursorState, budget: &WorkBudget) -> Completion {
+    if matches!(state, CursorState::Faulted(_)) {
+        return Completion::Faulted;
+    }
+    let incomplete = budget.incomplete();
+    if !incomplete.is_empty() {
+        return Completion::Incomplete(incomplete);
+    }
+    match state {
+        CursorState::Exhausted => Completion::Complete,
+        _ => Completion::Pending,
     }
 }
 

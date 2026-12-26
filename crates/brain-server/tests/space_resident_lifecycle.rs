@@ -2000,11 +2000,12 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     event_operator: None,
                     time_window: None,
                 };
-                let explain = brain_ops::handlers::recall::explain_resident_recall(
+                let explain = brain_ops::handlers::recall::inspect_resident_recall(
                     request,
-                    identity,
-                    brain_planner::query::SpaceStats::unknown(),
-                    recall_fixture_deadline(),
+                    &resident.try_read(identity).unwrap(),
+                    None,
+                    &QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    &Default::default(),
                 )
                 .unwrap()
                 .plan_text;

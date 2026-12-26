@@ -7,7 +7,7 @@ pub use brain_metadata::query_access::CursorStop as QueryStop;
 
 use crate::executor::{QueryDeadline, QueryInterrupted};
 
-use super::execute::EvidenceMemory;
+use super::execute::{EvidenceMemory, OperatorTrace};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OperatorBudget {
@@ -145,16 +145,25 @@ pub struct WorkBudget {
     next_provenance: u32,
     deadline: QueryDeadline,
     frontier: Rc<Frontier>,
+    operator_trace: Option<Box<[OperatorTrace]>>,
 }
 
 #[derive(Debug)]
 struct Frontier {
     available: Cell<usize>,
+    lowest_available: Cell<usize>,
+    capacity: usize,
     incomplete: Cell<IncompleteReasons>,
     evidence: Rc<EvidenceMemory>,
 }
 
 impl Frontier {
+    fn reserve_to(&self, available: usize) {
+        self.available.set(available);
+        self.lowest_available
+            .set(self.lowest_available.get().min(available));
+    }
+
     fn mark_incomplete(&self, reason: IncompleteReason) {
         let mut reasons = self.incomplete.get();
         reasons.insert(reason);
@@ -186,13 +195,27 @@ impl WorkBudget {
             rows,
             work,
             next_provenance: 0,
+            operator_trace: None,
             deadline,
             frontier: Rc::new(Frontier {
                 available: Cell::new(available),
+                lowest_available: Cell::new(available),
+                capacity: frontier_bytes,
                 incomplete: Cell::default(),
                 evidence: Rc::default(),
             }),
         })
+    }
+
+    pub fn replace_operator_trace(
+        &mut self,
+        trace: Option<Box<[OperatorTrace]>>,
+    ) -> Option<Box<[OperatorTrace]>> {
+        std::mem::replace(&mut self.operator_trace, trace)
+    }
+
+    pub fn operator_trace(&mut self, position: usize) -> Option<&mut OperatorTrace> {
+        self.operator_trace.as_mut()?.get_mut(position)
     }
 
     pub fn check(&self) -> Result<(), QueryStop> {
@@ -248,6 +271,11 @@ impl WorkBudget {
         self.frontier.available.get()
     }
 
+    /// Largest live grant used, including bookkeeping and retained evidence.
+    pub fn peak_frontier_bytes(&self) -> usize {
+        self.frontier.capacity - self.frontier.lowest_available.get()
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<FrontierReservation, QueryStop> {
         let mut reservation = FrontierReservation {
             frontier: Rc::clone(&self.frontier),
@@ -259,7 +287,7 @@ impl WorkBudget {
 
     pub fn try_reserve(&self, bytes: usize) -> Option<FrontierReservation> {
         let available = self.frontier.available.get().checked_sub(bytes)?;
-        self.frontier.available.set(available);
+        self.frontier.reserve_to(available);
         Some(FrontierReservation {
             frontier: Rc::clone(&self.frontier),
             bytes,
@@ -308,7 +336,7 @@ impl FrontierReservation {
             .checked_sub(bytes)
             .ok_or_else(|| self.frontier.record_stop(QueryStop::Frontier))?;
         self.bytes += bytes;
-        self.frontier.available.set(available);
+        self.frontier.reserve_to(available);
         Ok(())
     }
 }
@@ -356,6 +384,10 @@ impl IncompleteReasons {
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    pub fn bits(self) -> u8 {
+        self.0
     }
 }
 

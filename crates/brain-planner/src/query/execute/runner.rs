@@ -1,4 +1,6 @@
 use std::mem::size_of_val;
+use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use crate::query::{
     EvidenceProjection, QueryScope, ReadSource, RowLookup, RowStrategy, SeekConstraint, Var,
@@ -6,10 +8,10 @@ use crate::query::{
 
 use super::scratch::Scratch;
 use super::{
-    expand, join, order, rank, reduce, seek, BindingError, CandidateCoverage, Expr,
-    FrontierReservation, IncompleteReason, PhysicalRow, PhysicalRowPlan, ProjectedRow, PullError,
-    QueryFault, QueryStop, RowContract, RowCursor, RowOperator, RowPull, RowStep, Scalar, Truth,
-    WorkBudget,
+    expand, join, order, rank, reduce, seek, BindingError, CandidateCoverage, ExecutionSummary,
+    Expr, FrontierReservation, IncompleteReason, PhysicalRow, PhysicalRowPlan, ProjectedRow,
+    PullError, QueryFault, QueryStop, RowContract, RowCursor, RowOperator, RowPull, RowStep,
+    Scalar, Truth, WorkBudget,
 };
 
 /// Opens a scoped candidate stream. Indexed probes carry a typed equality prefix in index order.
@@ -72,8 +74,13 @@ pub fn execute_rows<'a>(
         return Err(QueryFault::ScopeMismatch.into());
     }
     let mut input = None;
-    let engine = Engine { source };
-    Ok(RowCursor::new(
+    let engine = Engine {
+        source,
+        traced_plan: tracing::enabled!(tracing::Level::TRACE).then_some(plan),
+    };
+    let summary =
+        tracing::enabled!(tracing::Level::DEBUG).then(|| ExecutionSummary::new(plan, budget));
+    let mut cursor = RowCursor::new(
         move |budget: &mut WorkBudget| {
             if input.is_none() {
                 input = Some(engine.open(plan, budget)?);
@@ -81,17 +88,28 @@ pub fn execute_rows<'a>(
             input.as_mut().expect("root pull is open").pull(budget)
         },
         budget,
-    )?)
+    )?;
+    cursor.summary = summary;
+    if let Some(plan) = engine.traced_plan {
+        cursor.prior_trace = Some(
+            cursor
+                .budget
+                .replace_operator_trace(Some(OperatorTrace::for_plan(plan))),
+        );
+    }
+    Ok(cursor)
 }
 
 #[derive(Clone, Copy)]
 pub struct Engine<'a> {
     source: &'a dyn RowSource,
+    traced_plan: Option<&'a PhysicalRowPlan>,
 }
 
 pub struct Pull<'a> {
     input: Option<(Box<dyn RowPull + 'a>, FrontierReservation)>,
     stop: Option<QueryStop>,
+    operator: Option<NonZeroUsize>,
 }
 
 impl<'a> Pull<'a> {
@@ -100,6 +118,7 @@ impl<'a> Pull<'a> {
         Ok(Self {
             input: Some((Box::new(input), memory)),
             stop: None,
+            operator: None,
         })
     }
 }
@@ -109,7 +128,19 @@ impl RowPull for Pull<'_> {
         let Some((input, _)) = &mut self.input else {
             return Ok(self.stop.map_or(RowStep::Exhausted, RowStep::Stopped));
         };
-        match input.pull(budget)? {
+        let measured = self
+            .operator
+            .map(|position| (position.get() - 1, PullMeasure::start(budget)));
+        let step = input.pull(budget);
+        if let Some((position, before)) = measured {
+            let rows = before.rows - budget.remaining_rows();
+            let work = before.work - budget.remaining_work();
+            let peak = budget.peak_frontier_bytes();
+            if let Some(trace) = budget.operator_trace(position) {
+                trace.record(rows, work, peak, before.started.elapsed(), &step);
+            }
+        }
+        match step? {
             row @ RowStep::Row(_) => Ok(row),
             RowStep::Exhausted => {
                 self.input = None;
@@ -122,6 +153,117 @@ impl RowPull for Pull<'_> {
                 Ok(RowStep::Stopped(stop))
             }
         }
+    }
+}
+
+fn operator_position(
+    root: &PhysicalRowPlan,
+    target: &PhysicalRowPlan,
+    next: &mut usize,
+) -> Option<usize> {
+    let position = *next;
+    *next += 1;
+    if std::ptr::eq(root, target) {
+        return Some(position);
+    }
+    root.inputs()
+        .iter()
+        .find_map(|input| operator_position(input, target, next))
+}
+
+struct PullMeasure {
+    started: Instant,
+    rows: usize,
+    work: usize,
+}
+
+impl PullMeasure {
+    fn start(budget: &WorkBudget) -> Self {
+        Self {
+            started: Instant::now(),
+            rows: budget.remaining_rows(),
+            work: budget.remaining_work(),
+        }
+    }
+}
+
+/// A replayed read keeps its logical plan position and reports inclusive costs.
+pub struct OperatorTrace {
+    position: usize,
+    name: &'static str,
+    estimated_work: Option<u64>,
+    estimated_frontier: Option<u64>,
+    rows: usize,
+    work: usize,
+    emitted: usize,
+    peak: usize,
+    elapsed: Duration,
+    status: &'static str,
+}
+
+impl OperatorTrace {
+    fn for_plan(root: &PhysicalRowPlan) -> Box<[Self]> {
+        fn enroll(plan: &PhysicalRowPlan, traces: &mut Vec<OperatorTrace>) {
+            traces.push(OperatorTrace {
+                position: traces.len(),
+                name: plan.contract().name(),
+                estimated_work: plan.estimated_work(),
+                estimated_frontier: plan.estimated_frontier_bytes(),
+                rows: 0,
+                work: 0,
+                emitted: 0,
+                peak: 0,
+                elapsed: Duration::ZERO,
+                status: "unvisited",
+            });
+            for input in plan.inputs() {
+                enroll(input, traces);
+            }
+        }
+        let mut traces = Vec::new();
+        enroll(root, &mut traces);
+        traces.into_boxed_slice()
+    }
+
+    fn record(
+        &mut self,
+        rows: usize,
+        work: usize,
+        peak: usize,
+        elapsed: Duration,
+        step: &Result<RowStep, PullError>,
+    ) {
+        self.elapsed += elapsed;
+        self.rows += rows;
+        self.work += work;
+        self.peak = self.peak.max(peak);
+        self.status = match step {
+            Ok(RowStep::Row(_)) => {
+                self.emitted += 1;
+                "consumer_stopped"
+            }
+            Ok(RowStep::Exhausted) => "exhausted",
+            Ok(RowStep::Stopped(_)) | Err(PullError::Stopped(_)) => "incomplete",
+            Err(PullError::Fault(_)) => "fault",
+        };
+    }
+}
+
+impl OperatorTrace {
+    pub fn emit(&self) {
+        tracing::trace!(
+            operator_position = self.position,
+            operator = self.name,
+            estimated_work = self.estimated_work,
+            estimated_frontier_bytes = self.estimated_frontier,
+            rows_visited = self.rows,
+            work = self.work,
+            rows_emitted = self.emitted,
+            plan_frontier_peak_bytes = self.peak,
+            elapsed_us = u64::try_from(self.elapsed.as_micros()).unwrap_or(u64::MAX),
+            status = self.status,
+            "row operator executed"
+        );
     }
 }
 
@@ -212,21 +354,24 @@ impl<'a> Engine<'a> {
         if contract.coverage() == CandidateCoverage::Approximate {
             budget.mark_incomplete(IncompleteReason::ApproximateSource);
         }
-        let input = self.open_operator(plan, probe, budget)?;
-        if !self.source.observes(plan) {
-            return Ok(input);
+        let mut input = self.open_operator(plan, probe, budget)?;
+        if self.source.observes(plan) {
+            input = Pull::new(
+                move |budget: &mut WorkBudget| {
+                    let step = input.pull(budget)?;
+                    if let RowStep::Row(row) = &step {
+                        self.source.observe(plan.operator(), row, budget)?;
+                    }
+                    Ok(step)
+                },
+                budget,
+            )?;
         }
-        let mut input = input;
-        Pull::new(
-            move |budget: &mut WorkBudget| {
-                let step = input.pull(budget)?;
-                if let RowStep::Row(row) = &step {
-                    self.source.observe(plan.operator(), row, budget)?;
-                }
-                Ok(step)
-            },
-            budget,
-        )
+        input.operator = self.traced_plan.and_then(|root| {
+            operator_position(root, plan, &mut 0)
+                .and_then(|position| NonZeroUsize::new(position + 1))
+        });
+        Ok(input)
     }
 
     fn open_operator(

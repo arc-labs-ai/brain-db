@@ -470,6 +470,26 @@ impl Lab {
             .unwrap_or_default()
     }
 
+    pub async fn retract_claim(&mut self, claim: [u8; 16]) {
+        let permissions =
+            brain_metadata::api_keys::bits::FULL | brain_metadata::api_keys::bits::RESOLVE;
+        let mut client = self.space_client(SPACE, permissions).await;
+        let (_, response) = client
+            .call(RequestBody::StatementRetract(
+                brain_protocol::StatementRetractRequest {
+                    statement_id: claim,
+                    reason: brain_core::TombstoneReason::UserRequest.as_u8(),
+                    reason_message: String::new(),
+                    act_as: None,
+                },
+            ))
+            .await;
+        assert!(
+            matches!(response, ResponseBody::StatementRetract(_)),
+            "{response:?}"
+        );
+    }
+
     /// A traced recall of `cue` in the scenario's space.
     pub async fn recall(&mut self, cue: &str) -> Recalled {
         self.recall_with(recall_request(SPACE, cue)).await

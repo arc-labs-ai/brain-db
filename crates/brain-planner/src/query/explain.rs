@@ -5,7 +5,7 @@ use super::budget::{Estimate, OperatorBudget};
 use super::logical::{Direction, LogicalPlan, RowOperator, RowPlan, SeekConstraint};
 use super::physical::{
     AccessStrategy, ExactRecallPlan, ExpansionAccess, InputSide, JoinAccess, PhysicalPlan,
-    PhysicalRowPlan, RowStrategy, UnaryOperator,
+    PhysicalRowPlan, PlannedRecall, RowStrategy, UnaryOperator,
 };
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
@@ -28,6 +28,24 @@ impl PhysicalPlan {
         let mut output = scope_header("PhysicalPlan", self.scope());
         render_physical(&mut output, self, 1, false).expect("writing to a String cannot fail");
         output
+    }
+}
+
+impl PhysicalRowPlan {
+    #[must_use]
+    pub fn explain_row_plan(&self) -> String {
+        let mut output = scope_header("PhysicalPlan", self.contract().scope());
+        output.push_str("  ");
+        render_physical_rows(&mut output, self, 1).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+impl PlannedRecall {
+    /// The inspected cost and choices come from the same planned recall.
+    pub fn explain_planned(&self, if_embedded: Option<&Self>, stats: &SpaceStats) -> String {
+        self.plan()
+            .explain(self.bound().limit(), if_embedded.map(Self::plan), stats)
     }
 }
 

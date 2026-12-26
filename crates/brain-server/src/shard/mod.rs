@@ -8520,6 +8520,7 @@ async fn shard_main_loop(
                                     .explain(
                                         caller,
                                         request,
+                                        authorized_ops.planner_ctx.config,
                                         deadline.expires_at(),
                                     )
                                     .await

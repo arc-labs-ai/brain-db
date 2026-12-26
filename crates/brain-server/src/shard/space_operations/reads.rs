@@ -602,6 +602,7 @@ impl SpaceOperations {
         self: Arc<Self>,
         caller: RequestCaller,
         request: QueryExplainRequest,
+        config: brain_planner::PlannerConfig,
         deadline_at: std::time::Instant,
     ) -> Result<QueryExplainResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "QUERY_EXPLAIN")?;
@@ -636,7 +637,8 @@ impl SpaceOperations {
                     request,
                     read.records(),
                     Some(access),
-                    deadline_at,
+                    &deadline,
+                    &config,
                 );
                 deadline.check().map_err(OpError::RecallInterrupted)?;
                 result
