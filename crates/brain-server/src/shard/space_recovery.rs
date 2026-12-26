@@ -5134,10 +5134,11 @@ mod tests {
     #[test]
     fn claim_replay_refuses_pending_repair_receipt_mismatches() {
         let digest = [0x34; 32];
+        let replay_lsn = Lsn(CLAIM_LSN.raw() + 1);
         let cases: [(&str, bool, [u8; 32], Lsn); 3] = [
-            ("request digest differs", false, digest, CLAIM_LSN),
-            ("statement id differs", true, CLAIM_DIGEST, CLAIM_LSN),
-            ("receipt lsn differs", false, CLAIM_DIGEST, Lsn(1)),
+            ("request digest differs", false, digest, replay_lsn),
+            ("statement id differs", true, CLAIM_DIGEST, replay_lsn),
+            ("receipt lsn differs", false, CLAIM_DIGEST, CLAIM_LSN),
         ];
         for (case, other_statement, committed_digest, committed_lsn) in cases {
             let fixture = Fixture::new();
@@ -5155,17 +5156,21 @@ mod tests {
             let (db, pin) = seed_claim_target(&fixture, &encode);
             commit_claim(&db, &fixture, &committed, committed_lsn);
             drop((db, pin));
-            fixture.write_wal(vec![encode.wal_record(), wal_claim.wal_record()]);
+            fixture.write_wal(vec![
+                encode.wal_record(),
+                preceding_abort(),
+                wal_claim.wal_record(),
+            ]);
             let expected = format!(
                 "pending repair requires exact committed claim evidence in generation {} at lsn {}",
                 identity.generation(),
-                CLAIM_LSN.raw()
+                replay_lsn.raw()
             );
             assert_pending_transaction_refused(
                 &fixture,
                 case,
-                CLAIM_LSN,
-                CLAIM_LSN,
+                replay_lsn,
+                replay_lsn,
                 PendingFailure::ScopeMismatch(&expected),
             );
         }

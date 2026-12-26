@@ -852,6 +852,11 @@ impl ClaimWrite {
         let checked = records
             .check_claim(&claim, ctx.keys())
             .map_err(claim_error)?;
+        admit_payload_key(
+            ctx,
+            Some(writer.asserted_by().map(SubjectId::from_bytes)),
+            request_id,
+        )?;
         Ok(Stage::Append {
             record: payload.wal_record(),
             pending: PendingClaim {

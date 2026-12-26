@@ -932,8 +932,11 @@ impl MetadataDb {
                 // retired it can outlive the row it names.
                 match statement_tombstone(wtxn, id, reason, b.at_unix_nanos) {
                     Ok(()) => {
-                        let t = wtxn.open_statement_rows().map_err(transient)?;
-                        let after = t.get(&id.to_bytes()).map_err(transient)?.map(|g| g.value());
+                        let after = {
+                            let rows = wtxn.open_statement_rows().map_err(transient)?;
+                            let row = rows.get(&id.to_bytes()).map_err(transient)?;
+                            row.map(|g| g.value())
+                        };
                         if before != after {
                             phase.publish(wtxn, self)?;
                         }
