@@ -226,6 +226,31 @@ impl SpaceOperations {
         subject: SubjectId,
         request_id: RequestId,
     ) -> Result<SpaceSubjectEraseOutcome, OpError> {
+        let started = Instant::now();
+        match self
+            .sweep_space_subject(namespace, space, subject, request_id)
+            .await?
+        {
+            SpaceSubjectEraseOutcome::Erased(mut erasure) => {
+                let key = SlotKey::new(namespace, space)?;
+                self.retire_disk_ivf_erasure(key, erasure.identity())
+                    .await?;
+                erasure.erase_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                erasure.log();
+                Ok(SpaceSubjectEraseOutcome::Erased(erasure))
+            }
+            SpaceSubjectEraseOutcome::NotFound => Ok(SpaceSubjectEraseOutcome::NotFound),
+        }
+    }
+
+    /// Apply the WAL sweep. The operator reply also waits for IVF retirement.
+    pub async fn sweep_space_subject(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        space: SpaceId,
+        subject: SubjectId,
+        request_id: RequestId,
+    ) -> Result<SpaceSubjectEraseOutcome, OpError> {
         if subject.is_knowledge_base() {
             return Err(OpError::InvalidRequest(
                 "the knowledge-base subject is outside every erasure".into(),
@@ -324,11 +349,10 @@ impl PendingSubjectErase {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space subject erase", request_id, error),
         };
-        let started = Instant::now();
         let mut erased = Vec::new();
         let sweep = SubjectErasure::new(&self.payload, &self.signer, lsn).run_with_eviction(
             ctx,
-            &mut erased,
+            |memories| erased.extend_from_slice(memories),
             |identity, subject| {
                 let domain = KeyDomain::Subject(subject);
                 self.vector_budget.forget_domain(identity, domain);
@@ -336,10 +360,8 @@ impl PendingSubjectErase {
             },
         );
         match sweep {
-            Ok(mut erasure) => {
+            Ok(erasure) => {
                 ctx.records().discard_term_summary("erasure");
-                erasure.erase_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                erasure.log();
                 let space = erasure.identity.space();
                 let lexical = erased
                     .into_iter()
@@ -454,19 +476,17 @@ impl<'a> SubjectErasure<'a> {
     }
 
     /// Destroy the subject's keys, clear its cached ring and sweep its rows.
-    /// `erased` collects every memory a committed step forgot.
     pub fn run(
         &self,
         generation: &impl ErasedGeneration,
-        erased: &mut Vec<brain_core::MemoryId>,
     ) -> Result<SpaceSubjectErasure, SubjectEraseError> {
-        self.run_with_eviction(generation, erased, |_, _| {})
+        self.run_with_eviction(generation, |_| {}, |_, _| {})
     }
 
     fn run_with_eviction(
         &self,
         generation: &impl ErasedGeneration,
-        erased: &mut Vec<brain_core::MemoryId>,
+        mut forgot: impl FnMut(&[brain_core::MemoryId]),
         evict: impl FnOnce(SpaceIdentity, SubjectId),
     ) -> Result<SpaceSubjectErasure, SubjectEraseError> {
         let identity = self.payload.identity();
@@ -511,7 +531,7 @@ impl<'a> SubjectErasure<'a> {
             erasure.steps += 1;
             erasure.memories += step.memories().len() as u64;
             erasure.edges_unlinked += step.edges_unlinked() as u64;
-            erased.extend_from_slice(step.memories());
+            forgot(step.memories());
             generation.forget_entity_vectors(identity, step.entity_vectors_dropped());
             if let Some(live) = step.live_store() {
                 absorb(&mut erasure.counts, live);

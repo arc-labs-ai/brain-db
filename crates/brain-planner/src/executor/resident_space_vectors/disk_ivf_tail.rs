@@ -140,6 +140,16 @@ pub trait PendingRows {
         &self,
         rows: &[PendingVectorRow],
     ) -> Result<Vec<[f32; VECTOR_DIM]>, Self::Error>;
+
+    /// Read the exact suffix in input order. A confirmed erased row has no
+    /// vector and still consumes its place in the scanned prefix.
+    fn read_exact_vectors(
+        &self,
+        rows: &[PendingVectorRow],
+    ) -> Result<Vec<Option<[f32; VECTOR_DIM]>>, Self::Error> {
+        self.read_vectors(rows)
+            .map(|vectors| vectors.into_iter().map(Some).collect())
+    }
 }
 
 /// The most L0 codes that fit the measured probe estimate.
@@ -554,20 +564,33 @@ impl DiskIvfTails {
                 rows_left,
             },
         };
-        let vectors = read_vectors(pending, &batch.rows)?;
         let mut candidates = Vec::with_capacity(batch.rows.len());
-        for (row, vector) in batch.rows.into_iter().zip(&vectors) {
-            let squared_distance = squared_distance(query, vector);
-            if !squared_distance.is_finite() {
-                return Err(TailError::NonFiniteDistance {
-                    memory: row.memory(),
+        if !batch.rows.is_empty() {
+            let vectors = pending
+                .read_exact_vectors(&batch.rows)
+                .map_err(TailError::Vectors)?;
+            if vectors.len() != batch.rows.len() {
+                return Err(TailError::VectorCount {
+                    expected: batch.rows.len(),
+                    actual: vectors.len(),
                 });
             }
-            candidates.push(BacklogCandidate {
-                row,
-                squared_distance,
-                similarity: crate::vsa::cosine(&query[..], &vector[..]),
-            });
+            for (row, vector) in batch.rows.into_iter().zip(&vectors) {
+                let Some(vector) = vector else {
+                    continue;
+                };
+                let squared_distance = squared_distance(query, vector);
+                if !squared_distance.is_finite() {
+                    return Err(TailError::NonFiniteDistance {
+                        memory: row.memory(),
+                    });
+                }
+                candidates.push(BacklogCandidate {
+                    row,
+                    squared_distance,
+                    similarity: crate::vsa::cosine(&query[..], &vector[..]),
+                });
+            }
         }
         Ok(BacklogScan {
             candidates,

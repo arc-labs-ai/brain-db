@@ -12,7 +12,8 @@
 //! is applied. Each space's erasure runs in that space's generation and its
 //! lane consults the hold again: a hold that arrives mid-run preserves the
 //! space it covers, which is reported and left out of the receipt. The
-//! receipt carries the full not-reached column.
+//! receipt carries the full not-reached column. A space reaches the receipt
+//! after its subject sweep and durable retirement of its derived IVF files.
 //! `phase2_deadline_hours` is required and never defaulted. `set_by` is
 //! attribution supplied by the operator, not authentication.
 //!

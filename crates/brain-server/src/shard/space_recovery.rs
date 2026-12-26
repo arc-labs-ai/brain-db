@@ -446,12 +446,20 @@ pub enum StartupRecordsError {
     Journal(#[from] SpaceRepairJournalError),
     #[error("records namespace differs from the catalog address")]
     Namespace,
+    #[error("disk IVF erasure recovery: {0}")]
+    Ivf(#[source] brain_ops::OpError),
     #[error(transparent)]
     Custody(#[from] Box<CustodyOpenError>),
     #[error(transparent)]
     Binding(#[from] brain_crypto::GenerationInputError),
     #[error(transparent)]
     Key(#[from] brain_metadata::GenerationKeyError),
+}
+
+fn unavailable_ivf(error: impl std::fmt::Display) -> brain_ops::OpError {
+    brain_ops::OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
 }
 
 pub enum StartupRecords {
@@ -488,8 +496,16 @@ impl StartupRecordsRecovery<'_> {
         let analyzer = ProcessLexicalAnalyzer;
         match pin.probe_lexical_corpus(cache_bytes, analyzer.fingerprint()) {
             Ok(current) => {
-                if !current {
-                    let (db, _pin) = pin
+                let frame_paths = pin
+                    .generation()
+                    .frame_paths()
+                    .map_err(brain_metadata::SpaceRecordsError::from)?;
+                let ivf = frame_paths
+                    .memory_ivf()
+                    .try_exists()
+                    .map_err(|error| StartupRecordsError::Ivf(unavailable_ivf(error)))?;
+                if !current || ivf {
+                    let (db, pin) = pin
                         .with_checkpoint_durability(self.checkpoint.clone())
                         .open_clean_pinned(cache_bytes)?;
                     if let Some(intent) = pending {
@@ -499,8 +515,12 @@ impl StartupRecordsRecovery<'_> {
                         )
                         .map_err(Box::new)?;
                     }
-                    self.refile_pinned(&db, namespace, placement, &analyzer, cache_bytes)?;
-                    drop(db);
+                    if !current {
+                        self.refile_pinned(&db, namespace, placement, &analyzer, cache_bytes)?;
+                    }
+                    if ivf {
+                        self.resume_ivf_erasure(&db, &pin, namespace, placement)?;
+                    }
                 }
                 Ok(if pending.is_some() {
                     StartupRecords::PendingRepair
@@ -521,6 +541,7 @@ impl StartupRecordsRecovery<'_> {
                 )
                 .map_err(Box::new)?;
                 self.refile_pinned(&db, namespace, placement, &analyzer, cache_bytes)?;
+                self.resume_ivf_erasure(&db, &pin, namespace, placement)?;
                 drop(db);
                 pin.probe_clean(cache_bytes)?;
                 Ok(if repaired {
@@ -531,6 +552,30 @@ impl StartupRecordsRecovery<'_> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn resume_ivf_erasure(
+        &self,
+        db: &MetadataDb,
+        pin: &PublishedSpaceRecords,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+    ) -> Result<(), StartupRecordsError> {
+        let identity = pin.identity();
+        let paths = self
+            .catalog
+            .lookup(namespace)
+            .filter(|paths| paths.uuid() == identity.namespace())
+            .ok_or(StartupRecordsError::Namespace)?;
+        let custody = self.custody.existing(namespace, &paths).map_err(Box::new)?;
+        let PlacementState::Active(active) = placement.state() else {
+            return Err(brain_metadata::SpaceRecordsError::InactivePlacement.into());
+        };
+        let binding = GenerationBindingId::from_bytes(active.key_binding())?;
+        let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+        let keys = custody.read_keys(identity, binding, bounds.read_keys())?;
+        super::space_operations::SpaceOperations::resume_disk_ivf_erasure(db, pin, namespace, &keys)
+            .map_err(StartupRecordsError::Ivf)
     }
 
     fn refile_pinned(
@@ -1044,9 +1089,8 @@ impl SpaceRecovery {
             .ok_or_else(|| scope("no key custody holds destruction records"))?
             .signer()
             .map_err(unavailable)?;
-        let mut erased = Vec::new();
         let erasure = SubjectErasure::new(record, &signer, lsn)
-            .run(&*owner, &mut erased)
+            .run(&*owner)
             .map_err(|error| erase_refusal(lsn, error))?;
         debug!(
             wal_lsn = lsn.raw(),

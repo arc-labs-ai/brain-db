@@ -10,14 +10,17 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_core::bounds::SlotStoreBounds;
-use brain_core::MemoryId;
+use brain_core::{MemoryId, NamespaceId};
 use brain_index::ivf::chunk::{ChunkError, DecodedChunk};
 use brain_metadata::memory_frames::GenerationFrameReader;
-use brain_metadata::memory_ivf::MemoryIvfError;
+use brain_metadata::memory_ivf::{publish_with_membership, reconcile_at_load, MemoryIvfError};
 use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch, PlacementCommit};
 use brain_metadata::tables::memory_ivf_pending::{PendingIndexError, PendingReader};
 use brain_metadata::tables::vector_pointer::PlacementReader;
-use brain_metadata::{RowScope, SubjectDataKeys, SubjectKeyState};
+use brain_metadata::{
+    GenerationSubjectErased, MetadataDb, PublishedSpaceRecords, RowScope, SpaceSubjectErasureError,
+    SubjectDataKeys, SubjectKeyState,
+};
 use brain_ops::handlers::recall::DEFAULT_RECALL_RESULTS;
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
@@ -33,6 +36,7 @@ use brain_storage::layout::SpacePaths;
 use brain_storage::vector_index::{
     ChunkPointer, IndexBinding, Manifest, SealedChunk, VectorIndexError, VectorIndexStore,
 };
+use brain_storage::SpaceIdentity;
 use tracing::Instrument;
 
 use super::errors::unavailable;
@@ -59,6 +63,10 @@ enum BuildFailure {
     View(#[from] ViewLoadError),
     #[error(transparent)]
     Recovery(#[from] MemoryIvfError<RecoveryChunkError>),
+    #[error(transparent)]
+    Erasure(#[from] SpaceSubjectErasureError),
+    #[error("disk IVF erasure records: {0}")]
+    ErasureRecords(#[from] redb::Error),
     #[error("the space payload key is unavailable")]
     NoSpaceKey,
     #[error("the generation left residency during IVF publication")]
@@ -159,22 +167,69 @@ impl BuildOutcome {
 }
 
 impl SpaceOperations {
-    /// Finish one generation's current erasure replacement and drain its
-    /// predecessor. The build seat spans preparation through file retirement.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "erasure receipt completion is wired separately")
-    )]
-    pub async fn retire_disk_ivf_erasure(self: &Arc<Self>, key: SlotKey) -> Result<u64, OpError> {
+    /// Finish the swept generation's IVF erasure even if the request
+    /// waiting on the result disconnects.
+    pub async fn retire_disk_ivf_erasure(
+        self: &Arc<Self>,
+        key: SlotKey,
+        identity: SpaceIdentity,
+    ) -> Result<u64, OpError> {
+        let owner = Arc::clone(self);
+        let (finished, answer) = flume::bounded(1);
+        glommio::spawn_local(async move {
+            let result = owner.finish_disk_ivf_erasure(key, identity).await;
+            let _ = finished.send(result);
+        })
+        .detach();
+        answer.recv_async().await.map_err(unavailable)?
+    }
+
+    async fn finish_disk_ivf_erasure(
+        self: &Arc<Self>,
+        key: SlotKey,
+        identity: SpaceIdentity,
+    ) -> Result<u64, OpError> {
         let _seat = self
             .disk_ivf_build_seat
             .acquire()
             .await
             .map_err(unavailable)?;
         let published = self.published(key, JobClass::Background, None).await?;
-        self.replace_erased_geometry(key, &published)
+        if published.identity() != identity {
+            return Err(unavailable(BuildFailure::Withdrawn));
+        }
+        let epoch = self
+            .replace_erased_geometry(key, &published)
             .await
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.disk_ivf_publication_hook {
+            hook.pause(PublicationPoint::RetirementSynced).await;
+        }
+        let (reply, answer) = LaneReply::channel();
+        let step = DiskIvfPublication {
+            generation: Arc::downgrade(published.vectors()),
+            action: PublicationAction::Retirement { epoch, reply },
+            span: tracing::Span::current(),
+        };
+        self.enqueue(key, LaneJob::DiskIvf(step), JobClass::Background, None)
+            .await?
+            .answer(answer)
+            .await
+            .map_err(unavailable)??
+            .map_err(unavailable)?;
+        Ok(epoch)
+    }
+
+    /// Resume derived-state erasure after WAL replay while startup has
+    /// exclusive use of this generation's records and files.
+    pub fn resume_disk_ivf_erasure(
+        db: &MetadataDb,
+        pin: &PublishedSpaceRecords,
+        namespace: NamespaceId,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<(), OpError> {
+        resume_erasure(db, pin, namespace, keys).map_err(unavailable)
     }
 
     async fn replace_erased_geometry(
@@ -187,9 +242,14 @@ impl SpaceOperations {
         loop {
             let source = disk.pin();
             let read = published.read().map_err(OpError::from)?;
+            let lease = read.clone();
             let budget = Arc::clone(&self.vector_budget);
             let prepared =
-                brain_blocking::spawn(move || prepare_erasure_index(&read, &budget)).await?;
+                match brain_blocking::spawn(move || prepare_erasure_index(&read, &budget)).await {
+                    Ok(prepared) => prepared,
+                    Err(BuildFailure::Build(BuildError::ChangedSnapshot)) => continue,
+                    Err(error) => return Err(error),
+                };
             let (view, paths) = match prepared {
                 ErasureIndex::Absent { paths, epoch } => {
                     drop(source);
@@ -198,10 +258,8 @@ impl SpaceOperations {
                     }
                     release_ivf_files(published.identity(), u64::MAX).await;
                     brain_blocking::spawn(move || {
-                        if paths.memory_ivf().try_exists()? {
-                            VectorIndexStore::discard(&paths)?;
-                        }
-                        Ok::<_, std::io::Error>(())
+                        let _lease = lease;
+                        VectorIndexStore::discard(&paths)
                     })
                     .await?;
                     disk.acknowledge_retired_publications(u64::MAX);
@@ -261,6 +319,7 @@ impl SpaceOperations {
             }
             release_ivf_files(published.identity(), sequence).await;
             brain_blocking::spawn(move || {
+                let _lease = lease;
                 VectorIndexStore::open_retaining_history(paths, binding)?.retire_history()
             })
             .await?;
@@ -661,6 +720,53 @@ pub mod tail_refresh_fixture {
     }
 }
 
+fn resume_erasure(
+    db: &MetadataDb,
+    pin: &PublishedSpaceRecords,
+    namespace: NamespaceId,
+    keys: &dyn SubjectDataKeys,
+) -> Result<(), BuildFailure> {
+    let records = db.read_txn().map_err(redb::Error::from)?;
+    let epoch = erasure_epoch(&records).map_err(BuildError::from)?;
+    if GenerationSubjectErased::ivf_retired_epoch(&records)? >= epoch {
+        return Ok(());
+    }
+    drop(records);
+    let identity = pin.identity();
+    let paths = pin
+        .generation()
+        .frame_paths()
+        .map_err(brain_metadata::SpaceRecordsError::from)
+        .map_err(ResidentSpaceRecordsError::from)?;
+    if let Some(mut store) =
+        VectorIndexStore::open_for_erasure(paths.clone(), identity, pin.file_identity())?
+    {
+        let ivf_keys = SpaceIvfKeys::new(keys, identity);
+        let view = load_view(&store, &ivf_keys)?;
+        reconcile_at_load(&store, db, |pointer, chunk| {
+            recover_chunk(&view, &ivf_keys, pointer, chunk)
+        })?;
+        let budget =
+            VectorBudget::new(brain_core::bounds::active().space_graph_cache_bytes_per_store);
+        let records = db.read_txn().map_err(redb::Error::from)?;
+        let scope = RowScope::new(namespace, identity.space());
+        let staged = with_erasure_snapshot(&view, &paths, scope, &records, keys, |snapshot| {
+            snapshot.stage_erasure_recentre(&view, &mut store, &ivf_keys, budget.as_ref())
+        })?;
+        if let Some(staged) = staged {
+            let (manifest, membership, _reservation) = staged.into_parts();
+            publish_with_membership(&mut store, manifest, db, &membership, epoch)?;
+        }
+        store.retire_history()?;
+    } else {
+        VectorIndexStore::discard(&paths)?;
+    }
+    let txn = db.write_txn().map_err(redb::Error::from)?;
+    GenerationSubjectErased::record_ivf_retirement(&txn, epoch)?;
+    txn.commit().map_err(redb::Error::from)?;
+    Ok(())
+}
+
 enum ErasureIndex {
     Absent {
         paths: SpacePaths,
@@ -790,10 +896,20 @@ enum PreparedPublication {
 
 type PublishedView = Result<(DiskIvfView, Option<BaseSummary>), BuildFailure>;
 
+enum PublicationAction {
+    View {
+        prepared: Box<PreparedPublication>,
+        reply: LaneReply<PublishedView>,
+    },
+    Retirement {
+        epoch: u64,
+        reply: LaneReply<Result<(), BuildFailure>>,
+    },
+}
+
 pub struct DiskIvfPublication {
     generation: Weak<ResidentSpaceVectors>,
-    prepared: Box<PreparedPublication>,
-    reply: LaneReply<PublishedView>,
+    action: PublicationAction,
     span: tracing::Span,
 }
 
@@ -806,8 +922,7 @@ async fn publish_on_lane(
     let (reply, answer) = LaneReply::channel();
     let step = DiskIvfPublication {
         generation,
-        prepared,
-        reply,
+        action: PublicationAction::View { prepared, reply },
         span: tracing::Span::current(),
     };
     owner
@@ -825,6 +940,7 @@ pub enum PublicationPoint {
     Prepared,
     Publishing,
     Retiring,
+    RetirementSynced,
 }
 
 #[cfg(test)]
@@ -860,19 +976,55 @@ impl DiskIvfPublication {
     pub async fn run(self, owner: Arc<SpaceOperations>, slot: Arc<Slot<LaneJob>>) {
         let Self {
             generation,
-            prepared,
-            reply,
+            action,
             span,
         } = self;
-        let result = publish_prepared(&owner, &slot, generation, *prepared)
-            .instrument(span)
-            .await;
-        reply.send(Ok(result));
+        match action {
+            PublicationAction::View { prepared, reply } => {
+                let result = publish_prepared(&owner, &slot, generation, *prepared)
+                    .instrument(span)
+                    .await;
+                reply.send(Ok(result));
+            }
+            PublicationAction::Retirement { epoch, reply } => {
+                let result = record_retirement(&slot, generation, epoch)
+                    .instrument(span)
+                    .await;
+                reply.send(Ok(result));
+            }
+        }
     }
 
     pub fn refuse(self, error: OpError) {
-        self.reply.send(Err(error));
+        match self.action {
+            PublicationAction::View { reply, .. } => reply.send(Err(error)),
+            PublicationAction::Retirement { reply, .. } => reply.send(Err(error)),
+        }
     }
+}
+
+async fn record_retirement(
+    slot: &Slot<LaneJob>,
+    generation: Weak<ResidentSpaceVectors>,
+    epoch: u64,
+) -> Result<(), BuildFailure> {
+    let published = slot
+        .published()
+        .filter(|published| std::ptr::eq(generation.as_ptr(), Arc::as_ptr(published.vectors())))
+        .ok_or(BuildFailure::Withdrawn)?;
+    let writer = published.records().try_write(published.identity())?;
+    brain_blocking::spawn(move || {
+        writer.resident().commit_with_records(
+            published.placement(),
+            BuildFailure::from,
+            |_, txn| {
+                GenerationSubjectErased::record_ivf_retirement(&txn, epoch)?;
+                txn.commit().map_err(redb::Error::from)?;
+                Ok(())
+            },
+        )
+    })
+    .await
 }
 
 async fn publish_prepared(

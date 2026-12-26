@@ -329,7 +329,7 @@ fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
             async move { recall(&owner, &fixture, &ctx, traced_request()).await }
         });
         observe(&probe.planned).await;
-        let erasure = super::subject_erase::erase(
+        let erasure = super::subject_erase::sweep(
             &fixture,
             &owner,
             &drain,
@@ -781,7 +781,7 @@ fn disk_ivf_erasure_removes_resident_tails_and_refuses_a_refresh_of_the_old_pref
         });
         observe(&probe.planned).await;
 
-        let erasure = super::subject_erase::erase(
+        let erasure = super::subject_erase::sweep(
             &fixture,
             &owner,
             &drain,
@@ -838,7 +838,17 @@ fn disk_ivf_erasure_removes_resident_tails_and_refuses_a_refresh_of_the_old_pref
         observe(&refresh.prepared).await;
         let before_pending_erase = vectors.disk_ivf().pin().unwrap();
         assert_eq!(before_pending_erase.tails().len(), 2);
-        let erasure = super::subject_erase::erase(
+        let probe = probe_fixture::observe();
+        let exact_suffix = glommio::spawn_local({
+            let (owner, fixture, ctx) = (
+                Arc::clone(&owner),
+                Arc::clone(&fixture),
+                std::rc::Rc::clone(&ctx),
+            );
+            async move { recall(&owner, &fixture, &ctx, traced_request()).await }
+        });
+        observe(&probe.planned).await;
+        let erasure = super::subject_erase::sweep(
             &fixture,
             &owner,
             &drain,
@@ -860,6 +870,16 @@ fn disk_ivf_erasure_removes_resident_tails_and_refuses_a_refresh_of_the_old_pref
             after_pending_erase.tails().watermark(),
             before_pending_erase.tails().watermark()
         );
+        probe.resume.send(()).unwrap();
+        let exact_suffix = exact_suffix.await;
+        assert_eq!(planned(&exact_suffix).path, RecallTraceVectorPath::Ivf);
+        let returned = ranked(&exact_suffix);
+        assert!(returned
+            .iter()
+            .any(|(id, _)| *id == fixture.memory(suffix).raw()));
+        assert!(returned
+            .iter()
+            .all(|(id, _)| *id != fixture.memory(pending_slot).raw()));
         finish_refresh(&refresh).await;
 
         drop((old, filtered, after_stale_refresh, vectors));

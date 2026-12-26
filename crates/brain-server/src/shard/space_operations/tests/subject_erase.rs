@@ -98,6 +98,50 @@ pub async fn erase(
         subject,
         request,
     ));
+    finish_erase_wal(fixture, owner, drain, identity, subject, lsn).await;
+    erase_answer(task.await.unwrap(), identity)
+}
+
+/// Apply just the sweep in fixtures that hold a pre-erasure reader open.
+pub async fn sweep(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    identity: SpaceIdentity,
+    subject: SubjectId,
+    lsn: u64,
+) -> SpaceSubjectErasure {
+    let request = RequestId::from([lsn as u8; 16]);
+    let task = glommio::spawn_local({
+        let owner = Arc::clone(owner);
+        let namespace = fixture.namespace;
+        async move {
+            owner
+                .sweep_space_subject(namespace, identity.space(), subject, request)
+                .await
+        }
+    });
+    finish_erase_wal(fixture, owner, drain, identity, subject, lsn).await;
+    erase_answer(task.await.unwrap(), identity)
+}
+
+fn erase_answer(outcome: SpaceSubjectEraseOutcome, identity: SpaceIdentity) -> SpaceSubjectErasure {
+    let SpaceSubjectEraseOutcome::Erased(erasure) = outcome else {
+        panic!("a held space answers its erasure");
+    };
+    assert_eq!(erasure.identity(), identity);
+    erasure
+}
+
+pub async fn finish_erase_wal(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    identity: SpaceIdentity,
+    subject: SubjectId,
+    lsn: u64,
+) {
+    let request = RequestId::from([lsn as u8; 16]);
     let message = drain.recv_async().await.unwrap();
     let [record] = message.records.as_slice() else {
         panic!("a subject erasure issues one WAL record");
@@ -110,11 +154,6 @@ pub async fn erase(
     assert_eq!(payload.request_id(), request);
     assert_eq!(payload.limit(), MAX_SPACE_SUBJECT_ERASE_LIMIT);
     deliver(message, owner, Lsn(lsn));
-    let SpaceSubjectEraseOutcome::Erased(erasure) = task.await.unwrap() else {
-        panic!("a held space answers its erasure");
-    };
-    assert_eq!(erasure.identity(), identity);
-    erasure
 }
 
 /// The published read keys of `identity`'s space, as every reader holds them.

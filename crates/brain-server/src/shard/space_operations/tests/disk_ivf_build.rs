@@ -481,7 +481,7 @@ fn a_disk_ivf_build_started_before_erasure_cannot_publish() {
         owner.start_disk_ivf_build(key, published.vectors(), calibration);
         prepared.recv_async().await.unwrap();
 
-        let erasure = super::subject_erase::erase(
+        let erasure = super::subject_erase::sweep(
             &fixture,
             &owner,
             &drain,
@@ -694,7 +694,7 @@ fn disk_ivf_replacement_keeps_the_predecessor_until_its_last_pin() {
             .0;
         let old_manifest = paths.memory_ivf_manifest(old.sequence());
         let old_segment = paths.memory_ivf_chunk_segment(erased.segment());
-        super::subject_erase::erase(
+        super::subject_erase::sweep(
             &fixture,
             &owner,
             &drain,
@@ -703,11 +703,13 @@ fn disk_ivf_replacement_keeps_the_predecessor_until_its_last_pin() {
             MEMORIES + 1,
         )
         .await;
+        let identity = fixture.first;
         let (done, answer) = flume::bounded(1);
         let task = glommio::spawn_local({
             let owner = Arc::clone(&owner);
             async move {
-                done.send(owner.retire_disk_ivf_erasure(key).await).unwrap();
+                done.send(owner.retire_disk_ivf_erasure(key, identity).await)
+                    .unwrap();
             }
         });
         retiring.recv_async().await.unwrap();
@@ -744,4 +746,228 @@ fn disk_ivf_replacement_keeps_the_predecessor_until_its_last_pin() {
         drop((new, snapshot, read, published));
         owner.close().await;
     });
+}
+
+#[test]
+fn disk_ivf_erasure_replies_only_after_durable_retirement() {
+    use super::super::disk_ivf_build::{PublicationHook, PublicationPoint};
+    use brain_metadata::GenerationSubjectErased;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let (reached, retirement_synced) = flume::bounded(1);
+        let (resume, wait) = flume::bounded(1);
+        let mut owner = SpaceOperations::new(
+            fixture.stores.clone(),
+            Some(Arc::clone(&fixture.keys)),
+            wal,
+            RedbCommittedWatermark::new(),
+        )
+        .unwrap()
+        .with_vector_budget(u64::MAX);
+        owner.disk_ivf_publication_hook = Some(PublicationHook::new(
+            PublicationPoint::RetirementSynced,
+            reached,
+            wait,
+        ));
+        let owner = Arc::new(owner);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let namespace = fixture.namespace;
+        let identity = fixture.first;
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        owner.start_disk_ivf_build(key, published.vectors(), erasure_calibration());
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { .. }
+        ));
+        let paths = published.read().unwrap().records().frame_paths().unwrap();
+        let old_segments: Vec<_> = {
+            let old = published.vectors().disk_ivf().pin().unwrap();
+            old.directory()
+                .iter()
+                .filter(|(_, entry)| entry.domain() == KeyDomain::Subject(SUBJECT))
+                .map(|(pointer, _)| paths.memory_ivf_chunk_segment(pointer.segment()))
+                .collect()
+        };
+        let lsn = MEMORIES + 1;
+        let (done, answer) = flume::bounded(1);
+        let task = glommio::spawn_local({
+            let owner = Arc::clone(&owner);
+            async move {
+                let result = owner
+                    .erase_space_subject(
+                        namespace,
+                        identity.space(),
+                        SUBJECT,
+                        RequestId::from([lsn as u8; 16]),
+                    )
+                    .await;
+                done.send(result).unwrap();
+            }
+        });
+        super::subject_erase::finish_erase_wal(&fixture, &owner, &drain, identity, SUBJECT, lsn)
+            .await;
+        retirement_synced.recv_async().await.unwrap();
+        assert!(answer.is_empty());
+        assert!(!paths.memory_ivf_manifest(1).exists());
+        assert!(old_segments.iter().all(|segment| !segment.exists()));
+        let read = published.read().unwrap();
+        let check_epoch = || {
+            let pinned = read.records().pin_snapshot().unwrap();
+            GenerationSubjectErased::ivf_retired_epoch(pinned.phase().transaction()).unwrap()
+        };
+        assert_eq!(check_epoch(), 0);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            answer.recv_async().await.unwrap().unwrap(),
+            SpaceSubjectEraseOutcome::Erased(erasure) if erasure.memories() == MEMORIES / 2
+        ));
+        assert_eq!(check_epoch(), 1);
+        drop((read, published));
+        task.await;
+        owner.close().await;
+    });
+}
+
+#[test]
+fn disk_ivf_erasure_recovery_finishes_a_published_replacement_after_interruption() {
+    use brain_metadata::tables::memory_ivf_list::{applied, pending_erasure_lists};
+    use brain_metadata::GenerationSubjectErased;
+    use brain_planner::executor::{with_vector_snapshot_on, BuildError};
+    use brain_storage::vector_index::VectorIndexStore;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_vector_budget(u64::MAX),
+        );
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        owner.start_disk_ivf_build(key, published.vectors(), erasure_calibration());
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { .. }
+        ));
+        super::subject_erase::sweep(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            SUBJECT,
+            MEMORIES + 1,
+        )
+        .await;
+        let old = published.vectors().disk_ivf().pin().unwrap();
+        let read = published.read().unwrap();
+        let (paths, binding, new_sequence) = brain_blocking::spawn(move || {
+            let records = read.records();
+            let paths = records.frame_paths().unwrap();
+            let binding = *old.binding();
+            let snapshot = records.pin_snapshot().unwrap();
+            let phase = snapshot.phase();
+            let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+            let mut store =
+                VectorIndexStore::open_retaining_history(paths.clone(), binding).unwrap();
+            let budget = brain_planner::executor::VectorBudget::new(u64::MAX);
+            let staged = with_vector_snapshot_on::<_, BuildError>(
+                records,
+                &phase,
+                read.keys(),
+                |snapshot| snapshot.stage_erasure_recentre(&old, &mut store, &keys, &budget),
+            )
+            .unwrap()
+            .unwrap();
+            let (manifest, _, _) = staged.into_parts();
+            let sequence = manifest.sequence();
+            store.publish_retaining_history(manifest).unwrap();
+            assert_eq!(applied(phase.transaction()).unwrap(), old.sequence());
+            (paths, binding, sequence)
+        })
+        .await;
+        assert!(paths.memory_ivf_manifest(1).exists());
+        drop(published);
+        owner.close().await;
+
+        brain_blocking::spawn(move || {
+            let control = fixture.stores.get(fixture.namespace).unwrap();
+            let (_, mut keystore, ring) = fixture
+                .keys
+                .open_generation_custody_existing(&fixture.paths)
+                .unwrap()
+                .into_parts();
+            let selected = select_active_space(
+                &control,
+                fixture.stores.catalog(),
+                fixture.namespace,
+                fixture.first.space(),
+                &mut keystore,
+                &ring,
+                NonZeroU64::MIN,
+            )
+            .unwrap();
+            let PlacementState::Active(active) = selected.placement().state() else {
+                panic!("active generation");
+            };
+            let root_binding = GenerationBindingId::from_bytes(active.key_binding()).unwrap();
+            let (db, pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+            let paths = pin.generation().frame_paths().unwrap();
+            let root = GenerationRootKeys::new(fixture.first, &mut keystore, &ring).unwrap();
+            let keys = root.entity_keys(root_binding).unwrap();
+            for _ in 0..2 {
+                SpaceOperations::resume_disk_ivf_erasure(&db, &pin, fixture.namespace, &keys)
+                    .unwrap();
+            }
+            let txn = db.read_txn().unwrap();
+            assert_eq!(GenerationSubjectErased::ivf_retired_epoch(&txn).unwrap(), 1);
+            assert_eq!(applied(&txn).unwrap(), new_sequence);
+            assert!(pending_erasure_lists(&txn, None, 1).unwrap().is_empty());
+            assert!(!paths.memory_ivf_manifest(1).exists());
+            let store = VectorIndexStore::open_retaining_history(paths, binding).unwrap();
+            let view = brain_planner::executor::DiskIvfView::load(
+                store
+                    .chain()
+                    .unwrap()
+                    .manifests()
+                    .map(|manifest| (manifest.sequence(), manifest.as_bytes().to_vec()))
+                    .collect(),
+                &binding,
+                &SpaceIvfKeys::new(&keys, fixture.first),
+            )
+            .unwrap();
+            assert_eq!(view.codes(), MEMORIES / 2);
+            assert!(view
+                .directory()
+                .iter()
+                .all(|(_, entry)| entry.domain() == KeyDomain::Space));
+        })
+        .await;
+    });
+}
+
+fn erasure_calibration() -> IvfCalibration {
+    IvfCalibration::new(
+        RecallTarget::new(0.95).unwrap(),
+        NonZeroUsize::new(10).unwrap(),
+    )
 }

@@ -38,7 +38,7 @@ use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::cascade::CascadeHistory;
 use crate::db::MetadataDb;
@@ -54,7 +54,8 @@ use crate::tables::edge::ScopedEdgeWriter;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::memory_ivf_list::{
-    advance_erasure_epoch, checkpoint_erasure_lists, MemoryIvfListError,
+    advance_erasure_epoch, checkpoint_erasure_lists, clear_erasure_lists_through,
+    erasure_epoch_for_write, MemoryIvfListError,
 };
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::scope::RowScope;
@@ -62,6 +63,9 @@ use crate::tables::vector_pointer::{mark_reclaim_identity_changed, VectorPointer
 
 const NEXT_ERASURE_STEP: TableDefinition<u64, u32> =
     TableDefinition::new("__space_subject_erasure_next_step");
+
+const IVF_ERASURE_RETIRED: TableDefinition<(), u64> =
+    TableDefinition::new("__space_subject_erasure_ivf_retired");
 
 /// The most memories one step withdraws.
 pub const MAX_SUBJECT_SWEEP_MEMORIES: usize = 1024;
@@ -99,6 +103,8 @@ pub enum SpaceSubjectErasureError {
     Progress(#[source] redb::Error),
     #[error("disk IVF erasure checkpoint: {0}")]
     IvfCheckpoint(#[from] MemoryIvfListError),
+    #[error("retired erasure epoch {retired} is ahead of the sweep epoch {current}")]
+    RetirementAhead { retired: u64, current: u64 },
     #[error("memory rows: {0}")]
     Store(#[from] redb::Error),
     #[error("vector reclaim watch: {0}")]
@@ -137,6 +143,48 @@ pub struct GenerationSubjectErased {
 }
 
 impl GenerationSubjectErased {
+    /// The latest sweep epoch with durable IVF file retirement.
+    pub fn ivf_retired_epoch(txn: &ReadTransaction) -> Result<u64, SpaceSubjectErasureError> {
+        let table = match txn.open_table(IVF_ERASURE_RETIRED) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(error) => return Err(SpaceSubjectErasureError::Progress(error.into())),
+        };
+        let retired = table
+            .get(())
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+        Ok(retired.map_or(0, |value| value.value()))
+    }
+
+    /// Complete retirement after the manifest and segment directories are
+    /// synced. The sweep WAL cursor advances independently.
+    pub fn record_ivf_retirement(
+        txn: &WriteTransaction,
+        epoch: u64,
+    ) -> Result<(), SpaceSubjectErasureError> {
+        let current = erasure_epoch_for_write(txn)?;
+        if epoch > current {
+            return Err(SpaceSubjectErasureError::RetirementAhead {
+                retired: epoch,
+                current,
+            });
+        }
+        let mut retired = txn
+            .open_table(IVF_ERASURE_RETIRED)
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+        let previous = retired
+            .get(())
+            .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?
+            .map_or(0, |value| value.value());
+        if epoch > previous {
+            clear_erasure_lists_through(txn, epoch)?;
+            retired
+                .insert((), epoch)
+                .map_err(|error| SpaceSubjectErasureError::Progress(error.into()))?;
+        }
+        Ok(())
+    }
+
     /// Accepts `data_key` only when it names `subject`'s payload key in
     /// `identity`'s generation.
     pub fn new(

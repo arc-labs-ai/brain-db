@@ -10,7 +10,7 @@ use brain_metadata::tables::memory_ivf_pending::{
 };
 use brain_metadata::{
     memory_vector_pointer_get, MemoryPayloadError, RowScope, SealedUnder, SubjectDataKeys,
-    VectorPointerOpError,
+    SubjectKeyState, VectorPointerOpError,
 };
 use redb::{ReadTransaction, ReadableTable};
 
@@ -135,6 +135,34 @@ impl PendingRows for SnapshotPendingRows<'_, '_, '_> {
                     .read(&metadata, self.keys)
                     .map_err(|source| SnapshotPendingError::Payload { memory, source })?
                     .ok_or(SnapshotPendingError::MissingVector { memory })
+            })
+            .collect()
+    }
+
+    fn read_exact_vectors(
+        &self,
+        rows: &[PendingVectorRow],
+    ) -> Result<Vec<Option<[f32; VECTOR_DIM]>>, Self::Error> {
+        let table = self.txn.open_table(MEMORIES_TABLE)?;
+        let mut frames = self.frames.borrow_mut();
+        rows.iter()
+            .map(|row| {
+                let memory = row.memory();
+                let metadata = self.memory(&table, memory)?;
+                let erased = || {
+                    metadata.subject().is_some_and(|subject| {
+                        self.keys.subject_key_state(subject) == SubjectKeyState::Erased
+                    })
+                };
+                if erased() {
+                    return Ok(None);
+                }
+                match frames.read(&metadata, self.keys) {
+                    Ok(Some(vector)) => Ok(Some(vector)),
+                    Ok(None) => Err(SnapshotPendingError::MissingVector { memory }),
+                    Err(MemoryPayloadError::NoSubjectKey) if erased() => Ok(None),
+                    Err(source) => Err(SnapshotPendingError::Payload { memory, source }),
+                }
             })
             .collect()
     }
