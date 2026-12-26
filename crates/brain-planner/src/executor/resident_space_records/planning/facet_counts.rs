@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem::size_of;
 
+use brain_core::EntityId;
 use brain_metadata::tables::lexical_postings::LexicalTermKey;
 
 use super::{MatchFacet, SpeakerFacet};
@@ -38,6 +39,7 @@ pub struct FacetSet {
     speakers: Option<FacetCounts<[u8; 32]>>,
     sessions: Option<FacetCounts<u64>>,
     days: Option<FacetCounts<u32>>,
+    entities: EntityCounts,
     speaker_key: Option<LexicalTermKey>,
     other_speaker_postings: u64,
     rebuild: bool,
@@ -57,12 +59,13 @@ impl CurrentFacets {
 
 impl FacetSet {
     pub fn new(budget: usize, speaker_key: Option<LexicalTermKey>) -> Self {
-        // Speaker, session and day receive equal shares of one facet set.
-        let share = budget.saturating_sub(size_of::<Self>()) / 3;
+        // Speaker, session, day and entity receive equal shares of one facet set.
+        let share = budget.saturating_sub(size_of::<Self>()) / 4;
         Self {
             speakers: Some(FacetCounts::new(share)),
             sessions: Some(FacetCounts::new(share)),
             days: Some(FacetCounts::new(share)),
+            entities: EntityCounts::new(share),
             speaker_key,
             other_speaker_postings: 0,
             rebuild: false,
@@ -108,6 +111,14 @@ impl FacetSet {
         }
     }
 
+    pub fn set_entity_total(&mut self, entity: EntityId, total: u64) {
+        self.entities.set_total(entity, total);
+    }
+
+    pub fn entity_matches(&self, entity: EntityId) -> PredicateMatches {
+        self.entities.matches(entity)
+    }
+
     pub fn speaker_change(&mut self, digest: [u8; 32], current: bool, add: bool) {
         if current {
             if let Some(counts) = &mut self.speakers {
@@ -144,6 +155,45 @@ impl FacetSet {
 
     pub fn installable(&self) -> bool {
         self.speakers.is_some() || self.sessions.is_some() || self.days.is_some()
+    }
+}
+
+struct EntityCounts {
+    exact: HashMap<EntityId, u64>,
+    exact_cap: usize,
+    uncached_upper: u64,
+}
+
+impl EntityCounts {
+    fn new(bytes: usize) -> Self {
+        let usable = bytes.saturating_sub(2 * CONTROL_GROUP_BYTES);
+        Self {
+            exact: HashMap::new(),
+            exact_cap: usable / (BUCKETS_PER_ENTRY * exact_entry_bytes::<EntityId>()),
+            uncached_upper: 0,
+        }
+    }
+
+    fn set_total(&mut self, entity: EntityId, total: u64) {
+        if total == 0 {
+            self.exact.remove(&entity);
+        } else if let Some(held) = self.exact.get_mut(&entity) {
+            *held = total;
+        } else if self.exact.len() < self.exact_cap {
+            self.exact.insert(entity, total);
+        } else {
+            self.uncached_upper = self.uncached_upper.max(total);
+        }
+    }
+
+    fn matches(&self, entity: EntityId) -> PredicateMatches {
+        // Archived citations count toward the durable total and bound Current.
+        PredicateMatches::at_most(
+            self.exact
+                .get(&entity)
+                .copied()
+                .unwrap_or(self.uncached_upper),
+        )
     }
 }
 

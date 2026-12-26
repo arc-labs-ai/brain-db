@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-use brain_core::{MemoryKind, SessionId};
+use brain_core::{EntityId, MemoryKind, SessionId};
 use brain_metadata::tables::lexical_postings::{LexicalTermKey, TermDigest, LEXICAL_KEY_ID_LEN};
 use brain_metadata::{LexicalAnalyzer, MissedPostings, PostingsTotals, TermSummary};
 use brain_storage::wal::Lsn;
@@ -456,6 +456,21 @@ impl SpacePlanning {
             .as_ref()?
             .1
             .speaker_facet(normalized)
+    }
+
+    /// Upper bound on Current memories that cite this exact entity ID.
+    pub fn entity_matches(&self, entity: EntityId) -> PredicateMatches {
+        let counts = self.counts.read();
+        if counts.is_stale() {
+            return PredicateMatches::unknown();
+        }
+        self.facets
+            .read()
+            .served
+            .as_ref()
+            .map_or_else(PredicateMatches::unknown, |(_, facets)| {
+                facets.entity_matches(entity)
+            })
     }
 
     pub fn facets_wanted(&self) -> bool {

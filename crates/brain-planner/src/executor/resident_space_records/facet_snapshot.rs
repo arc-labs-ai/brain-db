@@ -1,15 +1,16 @@
 //! Snapshot adapter for the resident facet summaries.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 
-use brain_core::MemoryId;
+use brain_core::{EntityId, MemoryId};
 use brain_metadata::db::StoreRead;
 use brain_metadata::space_stats::{
     facet_change_position, read_lifecycle_count, visit_facet_changes, FacetChange,
     MemoryLifecycleState, RedbSpaceStats, StatsDimension,
 };
+use brain_metadata::tables::entity_mention::EntityFacetTotals;
 use brain_metadata::tables::lexical_postings::{
     lexical_key_id, speaker_postings_total, SpeakerPostings, LEXICAL_KEY_ID_LEN,
 };
@@ -90,6 +91,7 @@ struct Changes {
     snapshot: SnapshotFacets,
     rows: Vec<RowChange>,
     speakers: Vec<SpeakerChange>,
+    entities: Vec<(EntityId, u64)>,
 }
 
 impl Changes {
@@ -100,28 +102,37 @@ impl Changes {
         from: u64,
     ) -> Result<Option<Self>> {
         let snapshot = SnapshotFacets::read(after, scope)?;
-        let mut seen = HashSet::new();
-        let mut ids = Vec::new();
-        if !visit_facet_changes(after, scope, from, snapshot.position, |change| {
-            let FacetChange::Memory(id) = change else {
-                return;
-            };
-            if seen.insert(id) {
-                ids.push(id);
-            }
-        })? {
+        let mut seen_memories = HashSet::new();
+        let mut memories = Vec::new();
+        let mut dirty_entities = BTreeSet::new();
+        if !visit_facet_changes(
+            after,
+            scope,
+            from,
+            snapshot.position,
+            |change| match change {
+                FacetChange::Memory(id) => {
+                    if seen_memories.insert(id) {
+                        memories.push(id);
+                    }
+                }
+                FacetChange::Entity(id) => {
+                    dirty_entities.insert(id);
+                }
+            },
+        )? {
             return Ok(None);
         }
-        let mut rows = Vec::with_capacity(ids.len());
+        let mut rows = Vec::with_capacity(memories.len());
         let mut speakers = Vec::new();
-        if !ids.is_empty() {
+        if !memories.is_empty() {
             let old_rows = before.open_table(MEMORIES_TABLE)?;
             let new_rows = after.open_table(MEMORIES_TABLE)?;
             let old_speakers = SpeakerPostings::open(before)?;
             let new_speakers = SpeakerPostings::open(after)?;
             let mut removed = Vec::new();
             let mut added = Vec::new();
-            for id in ids {
+            for id in memories {
                 let image = |rows: &redb::ReadOnlyTable<_, MemoryMetadata>| -> Result<_> {
                     let mut image = Contribution::default();
                     let row = rows.get(id.to_be_bytes())?;
@@ -166,10 +177,18 @@ impl Changes {
                 }
             }
         }
+        let mut entities = Vec::with_capacity(dirty_entities.len());
+        if !dirty_entities.is_empty() {
+            let totals = EntityFacetTotals::open(after, scope)?;
+            for id in dirty_entities {
+                entities.push((id, totals.total(id)?));
+            }
+        }
         Ok(Some(Self {
             snapshot,
             rows,
             speakers,
+            entities,
         }))
     }
 
@@ -179,6 +198,9 @@ impl Changes {
         }
         for speaker in self.speakers {
             counts.speaker_change(speaker.digest, speaker.current, speaker.added);
+        }
+        for (entity, total) in self.entities {
+            counts.set_entity_total(entity, total);
         }
         self.snapshot.validate(counts);
     }
@@ -228,8 +250,13 @@ pub struct FacetBuildJob {
     ticket: FacetBuildTicket,
     counts: FacetSet,
     position: u64,
-    after: Option<[u8; 16]>,
-    complete: bool,
+    cursor: BuildCursor,
+}
+
+enum BuildCursor {
+    Memories(Option<[u8; 16]>),
+    Entities(Option<EntityId>),
+    Complete,
 }
 
 impl FacetBuildJob {
@@ -237,16 +264,27 @@ impl FacetBuildJob {
         self.ticket
     }
 
-    /// Visit at most one batch of memory rows. True means the snapshot is exhausted.
+    /// Visit at most one batch of rows or entity totals. True means both are exhausted.
     pub fn step(&mut self, rows: NonZeroUsize) -> Result<bool> {
+        match self.cursor {
+            BuildCursor::Memories(after) => {
+                self.step_memories(after, rows)?;
+                Ok(false)
+            }
+            BuildCursor::Entities(after) => self.step_entities(after, rows),
+            BuildCursor::Complete => Ok(true),
+        }
+    }
+
+    fn step_memories(&mut self, after: Option<[u8; 16]>, rows: NonZeroUsize) -> Result<()> {
         let table = self.snapshot.open_table(MEMORIES_TABLE)?;
         let speakers = SpeakerPostings::open(&self.snapshot)?;
-        let lower = self.after.map_or(Bound::Unbounded, Bound::Excluded);
+        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut iter = table.range((lower, Bound::Unbounded))?;
         for _ in 0..rows.get() {
             let Some(entry) = iter.next() else {
-                self.complete = true;
-                return Ok(true);
+                self.cursor = BuildCursor::Entities(None);
+                break;
             };
             let (key, row) = entry?;
             let mut current = Contribution::default();
@@ -256,7 +294,22 @@ impl FacetBuildJob {
                 self.counts
                     .speaker_change(digest, current.current.is_some(), true);
             })?;
-            self.after = Some(key.value());
+            self.cursor = BuildCursor::Memories(Some(key.value()));
+        }
+        Ok(())
+    }
+
+    fn step_entities(&mut self, after: Option<EntityId>, rows: NonZeroUsize) -> Result<bool> {
+        let totals = EntityFacetTotals::open(&self.snapshot, self.scope)?;
+        let mut iter = totals.totals_after(after)?;
+        for _ in 0..rows.get() {
+            let Some(entry) = iter.next() else {
+                self.cursor = BuildCursor::Complete;
+                return Ok(true);
+            };
+            let (entity, total) = entry?;
+            self.counts.set_entity_total(entity, total);
+            self.cursor = BuildCursor::Entities(Some(entity));
         }
         Ok(false)
     }
@@ -286,15 +339,14 @@ impl ResidentSpaceWrite {
             ticket,
             counts: FacetSet::new(records.planning.facet_budget_bytes(), key),
             position,
-            after: None,
-            complete: false,
+            cursor: BuildCursor::Memories(None),
         }))
     }
 
     pub fn install_facet_build(&self, mut job: FacetBuildJob) -> Result<bool> {
         let planning = &self.resident.records.planning;
         let result = (|| {
-            if !job.complete {
+            if !matches!(job.cursor, BuildCursor::Complete) {
                 return Ok(false);
             }
             let records = &self.resident.records;
@@ -322,5 +374,136 @@ impl ResidentSpaceWrite {
 impl super::ResidentSpaceRecords {
     pub fn facet_counts_wanted(&self) -> bool {
         self.records.planning.facets_wanted()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::planning::predicate_matches_tests::{resident_with_facets, soft_forget};
+    use super::super::ResidentSpaceRecords;
+    use super::*;
+    use crate::executor::resident_space_vectors::fixture::{
+        axis, entity, id, keys, Memory, NAMESPACE,
+    };
+    use crate::query::PredicateMatches;
+    use brain_core::{MemoryKind, SessionId};
+    use brain_metadata::space_stats::purge_space_stats;
+    use brain_metadata::tables::entity_mention::{
+        put_mention_and_citation, remove_citation, EntityMentionRow, MentionAad, MentionCitation,
+        MentionCitationKey, MentionCitationRow, MentionIdentity, MentionPayload, MentionSequence,
+    };
+    use brain_metadata::SpacePlacement;
+
+    fn cite(
+        records: &ResidentSpaceRecords,
+        placement: SpacePlacement,
+        entity: EntityId,
+        memory: Memory,
+    ) -> MentionCitationKey {
+        let identity = records.identity();
+        let scope = RowScope::new(NAMESPACE, identity.space());
+        let keys = keys();
+        let mention =
+            || MentionIdentity::new(scope, entity, memory.at, MentionSequence::FIRST, None);
+        let cited = || MentionCitation::new(id(memory.slot), SessionId(memory.session), memory.at);
+        let aad = MentionAad::stable(scope, entity, None, memory.at, MentionSequence::FIRST);
+        let spelling = MentionPayload::named("entity").encode();
+        let spelling =
+            EntityMentionRow::new(mention(), keys.seal_mention(None, &aad, &spelling).unwrap());
+        let aad = MentionAad::citation(mention(), cited());
+        let attributes = MentionPayload::named("").encode();
+        let citation = MentionCitationRow::new(
+            &spelling,
+            cited(),
+            keys.seal_mention(None, &aad, &attributes).unwrap(),
+        );
+        records
+            .try_write(identity)
+            .unwrap()
+            .resident()
+            .commit_with_records(placement, std::convert::identity, |_, txn| {
+                put_mention_and_citation(&txn, scope, Some(identity), &spelling, &citation)
+                    .unwrap();
+                txn.commit().unwrap();
+                Ok(citation.key())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn resident_entity_counts_follow_the_durable_facet_frontier() {
+        let [first, second] = [1, 2].map(|slot| Memory::new(slot, axis(1)));
+        let (records, _dir, placement) = resident_with_facets(
+            &[
+                (first, MemoryKind::Episodic),
+                (second, MemoryKind::Episodic),
+            ],
+            "fixture",
+        );
+        let identity = records.identity();
+        let scope = RowScope::new(NAMESPACE, identity.space());
+        let planning = &records.records.planning;
+        let (selected, unmodified) = (entity(1), entity(2));
+        let first_citation = cite(&records, placement, selected, first);
+        cite(&records, placement, unmodified, first);
+        assert_eq!(
+            planning.entity_matches(selected),
+            PredicateMatches::unknown()
+        );
+
+        let mut job = records
+            .try_write(identity)
+            .unwrap()
+            .begin_facet_build(&keys())
+            .unwrap()
+            .unwrap();
+        let second_citation = cite(&records, placement, selected, second);
+        while !job.step(NonZeroUsize::MIN).unwrap() {}
+        assert!(records
+            .try_write(identity)
+            .unwrap()
+            .install_facet_build(job)
+            .unwrap());
+        let check = |entity, upper| {
+            assert_eq!(
+                planning.entity_matches(entity),
+                PredicateMatches::at_most(upper)
+            );
+        };
+        check(selected, 2);
+        check(unmodified, 1);
+        check(entity(3), 0);
+
+        soft_forget(&records, placement, id(second.slot), second.at + 1);
+        check(selected, 2);
+        for (citation, remaining) in [(first_citation, 1), (second_citation, 0)] {
+            records
+                .try_write(identity)
+                .unwrap()
+                .resident()
+                .commit_with_records(placement, std::convert::identity, |_, txn| {
+                    remove_citation(&txn, scope, Some(identity), citation).unwrap();
+                    txn.commit().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            check(selected, remaining);
+        }
+        check(unmodified, 1);
+
+        records
+            .try_write(identity)
+            .unwrap()
+            .resident()
+            .commit_with_records(placement, std::convert::identity, |_, txn| {
+                purge_space_stats(&txn, scope).unwrap();
+                txn.commit().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            planning.entity_matches(unmodified),
+            PredicateMatches::unknown()
+        );
     }
 }

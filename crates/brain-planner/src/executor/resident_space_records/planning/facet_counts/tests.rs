@@ -45,6 +45,32 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn entity_counts_bound_current_matches_at_every_budget(
+        updates in prop::collection::vec((0_u8..16, 0_u64..1024), 32..256),
+        capacity in 0_usize..8,
+    ) {
+        let budget = 2 * CONTROL_GROUP_BYTES
+            + capacity * BUCKETS_PER_ENTRY * exact_entry_bytes::<EntityId>();
+        let mut counts = EntityCounts::new(budget);
+        let mut durable = HashMap::new();
+        prop_assert_eq!(counts.exact_cap, capacity);
+        for (key, total) in updates {
+            let entity = EntityId::from_bytes([key; 16]);
+            durable.insert(entity, total);
+            counts.set_total(entity, total);
+            prop_assert!(counts.exact.len() <= capacity);
+            for (&entity, &total) in &durable {
+                let answer = counts.matches(entity);
+                prop_assert!(answer.upper().unwrap() >= total);
+                prop_assert!(!answer.is_exact());
+                if counts.exact.contains_key(&entity) {
+                    prop_assert_eq!(answer, PredicateMatches::at_most(total));
+                }
+            }
+        }
+    }
 }
 
 #[test]
