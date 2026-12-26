@@ -247,7 +247,7 @@ proptest! {
                 let stats = planning.stats(&repeated, &analyzer).unwrap();
                 prop_assert_eq!(analyzer.calls.load(Ordering::Relaxed), 1);
                 prop_assert_eq!(
-                    stats.counts().unwrap().lexical_postings_estimate(),
+                    stats.lexical_estimate().current_rows(),
                     Some(expected)
                 );
                 prop_assert_eq!(stats.rows(), Some(rows));

@@ -55,7 +55,9 @@ fn stats(
     };
     let mut counts = SpaceCounts::new(rows, rows, edges, claims).unwrap();
     if let Some(postings) = estimate {
-        counts = counts.with_lexical_postings_estimate(postings);
+        counts = counts.with_lexical_postings_estimate(
+            brain_metadata::space_stats::PublishedCount::new(postings, Lsn(1)),
+        );
     }
     SpaceStats::observed(counts, lexical, VectorResidency::OnDisk, Lsn(1), 1).unwrap()
 }

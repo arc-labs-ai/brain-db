@@ -517,8 +517,13 @@ fn lower_lane(
             if bound.vector_dimension() != Some(node.vector_dimension().get()) {
                 return Err(ExactRecallLoweringError::VectorDimensionMismatch);
             }
-            let rows = stats.vector_rows();
-            let access = match (rows, stats.vector_access()) {
+            let rows = stats.vector_scan_rows();
+            let access = match (
+                rows,
+                stats
+                    .vector_access()
+                    .filter(|_| stats.vector_rows().is_some()),
+            ) {
                 (Some(rows), Some(vector_stats)) => {
                     // Current reads plan over the index's rows. Filtered and non-Current
                     // reads plan by the caller's counted matches and scan without a count.

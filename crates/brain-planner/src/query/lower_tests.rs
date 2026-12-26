@@ -2,6 +2,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use brain_core::SpaceId;
+use brain_metadata::space_stats::PublishedCount;
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
@@ -984,6 +985,58 @@ fn a_vector_lane_without_known_rows_is_unplanned() {
     );
 }
 
+#[test]
+fn lowering_estimates_preserve_the_index_publication_frontier() {
+    let bound = bound_with(3, Some(384), RowPredicateSummary::Unfiltered);
+    let limited = LogicalPlan::Limit(Limit::new(seeds(&bound), bound.limit().get()).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let rows = 100;
+    let disk = SpaceCounts::new(rows, rows, 0, 0).unwrap();
+    let retired = Lsn(4);
+    let applied = Lsn(5);
+    let access = VectorAccessStats::new(
+        AnnState::Ready {
+            nodes: rows,
+            tombstoned: 0,
+        },
+        VectorCosts::new(
+            Some(Duration::from_micros(1)),
+            Some(Duration::from_nanos(1)),
+            None,
+        ),
+        Duration::from_secs(1),
+        NonZeroUsize::MIN,
+    );
+    let stats = |through| {
+        SpaceStats::observed(
+            disk.with_lexical_postings_estimate(PublishedCount::new(0, through)),
+            LexicalState::Ready,
+            VectorResidency::Resident {
+                rows: 0,
+                applied_lsn: through,
+            },
+            applied,
+            0,
+        )
+        .unwrap()
+        .with_vector_access(access)
+    };
+    let lagging = planned(&bound, &logical, None, stats(retired)).unwrap();
+    let lagging = lagging.pipeline().unwrap();
+    assert_eq!(
+        vector_leaf(lagging),
+        (VectorAccess::unplanned(), Estimate::Estimated(rows))
+    );
+    assert!(leaf_estimates(lagging).contains(&(
+        AccessStrategy::GenerationPostings,
+        Estimate::Estimated(rows)
+    )));
+
+    let current = planned(&bound, &logical, None, stats(applied)).unwrap();
+    assert!(leaf_estimates(current.pipeline().unwrap())
+        .contains(&(AccessStrategy::GenerationPostings, Estimate::Estimated(0))));
+}
+
 fn vector_leaf(plan: &PhysicalPlan) -> (VectorAccess, Estimate) {
     let vectors: Vec<_> = leaf_estimates(plan)
         .into_iter()
@@ -1189,9 +1242,15 @@ fn planned_lexical_leaf_estimates_document_frequency() {
     let counts = SpaceCounts::new(100_000, 0, 0, 0).unwrap();
     for (counts, expected) in [
         (counts, LEXICAL_CANDIDATES),
-        (counts.with_lexical_postings_estimate(40), 40),
         (
-            counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1),
+            counts.with_lexical_postings_estimate(PublishedCount::new(40, Lsn(1))),
+            40,
+        ),
+        (
+            counts.with_lexical_postings_estimate(PublishedCount::new(
+                LEXICAL_CANDIDATES + 1,
+                Lsn(1),
+            )),
             LEXICAL_CANDIDATES,
         ),
     ] {

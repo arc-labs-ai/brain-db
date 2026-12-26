@@ -43,8 +43,8 @@ pub use image::{
 };
 pub use index_prefix::{
     materialize as materialize_index_counts, ordered_time, purge as purge_index_counts,
-    require_layout as require_index_count_layout, IndexCounts, IndexPrefix, PostingEnd,
-    PrefixCount, PrefixWriter, TimeIndex,
+    require_layout as require_index_count_layout, IndexCounts, IndexEstimate, IndexPrefix,
+    PostingEnd, PrefixCount, PrefixWriter, PublishedCount, TimeIndex,
 };
 #[cfg(test)]
 pub use lifecycle::purge_fixture as lifecycle_purge_fixture;

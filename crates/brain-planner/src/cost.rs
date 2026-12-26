@@ -1051,7 +1051,10 @@ mod tests {
             let every_row = cost_space_recall(&plan, &on_disk(rows), true);
             let counts = SpaceCounts::new(rows, rows, 0, 0)
                 .unwrap()
-                .with_lexical_postings_estimate(40);
+                .with_lexical_postings_estimate(brain_metadata::space_stats::PublishedCount::new(
+                    40,
+                    Lsn(1),
+                ));
             let stats = SpaceStats::observed(
                 counts,
                 LexicalState::Ready,

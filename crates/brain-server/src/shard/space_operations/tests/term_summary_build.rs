@@ -100,13 +100,13 @@ fn a_wanted_term_summary_is_built_in_the_background_and_serves_planning() {
             TermSummaryState::Wanted
         );
         assert_eq!(before.lexical_postings(), Some(3));
-        assert_eq!(before.counts().unwrap().lexical_postings_estimate(), None);
+        assert_eq!(before.lexical_estimate().current_rows(), None);
 
         owner.start_term_summary_build(key);
         ready(&owner, &read).await;
         let after = read.records().planning_stats("Springfield").unwrap();
         assert_eq!(after.lexical_postings(), Some(2));
-        assert_eq!(after.counts().unwrap().lexical_postings_estimate(), Some(2));
+        assert_eq!(after.lexical_estimate().current_rows(), Some(2));
         drop(read);
         owner.close().await;
     });
@@ -143,14 +143,7 @@ fn a_write_between_build_start_and_install_is_covered_by_slack() {
         );
         let estimate = read.records().planning_stats("orchards").unwrap();
         assert!(estimate.lexical_postings().unwrap() >= 1);
-        assert!(
-            estimate
-                .counts()
-                .unwrap()
-                .lexical_postings_estimate()
-                .unwrap()
-                >= 1
-        );
+        assert!(estimate.lexical_estimate().current_rows().unwrap() >= 1);
         drop(records);
         drop(read);
         owner.close().await;
@@ -194,7 +187,7 @@ fn an_erased_subject_leaves_no_term_count_behind() {
         let after = read.records().planning_stats("orchards").unwrap();
         assert_eq!(read.records().planning_counts().documents(), 1);
         assert_eq!(after.lexical_postings(), Some(0));
-        assert_eq!(after.counts().unwrap().lexical_postings_estimate(), Some(0));
+        assert_eq!(after.lexical_estimate().current_rows(), Some(0));
         drop(read);
         owner.close().await;
     });

@@ -3,6 +3,7 @@
 //! These are values only: the caller reads them from the space and passes them in, so
 //! planning performs no storage read.
 
+use brain_metadata::space_stats::{IndexEstimate, PublishedCount};
 use brain_storage::wal::Lsn;
 
 use crate::config::PlannerConfig;
@@ -36,7 +37,7 @@ pub struct SpaceCounts {
     vector_rows: u64,
     edges: u64,
     claims: u64,
-    lexical_postings_estimate: Option<u64>,
+    lexical_postings_estimate: Option<PublishedCount<Lsn>>,
 }
 
 impl SpaceCounts {
@@ -62,7 +63,7 @@ impl SpaceCounts {
     /// their document frequencies. The sum bounds the distinct memories the cue
     /// matches from above.
     #[must_use]
-    pub const fn with_lexical_postings_estimate(self, postings: u64) -> Self {
+    pub const fn with_lexical_postings_estimate(self, postings: PublishedCount<Lsn>) -> Self {
         Self {
             lexical_postings_estimate: Some(postings),
             ..self
@@ -90,7 +91,7 @@ impl SpaceCounts {
     }
 
     #[must_use]
-    pub const fn lexical_postings_estimate(self) -> Option<u64> {
+    pub const fn lexical_postings_estimate(self) -> Option<PublishedCount<Lsn>> {
         self.lexical_postings_estimate
     }
 }
@@ -129,14 +130,20 @@ impl SpaceStats {
         epoch: u64,
     ) -> Result<Self, SpaceStatsError> {
         if let VectorResidency::Resident {
+            rows,
             applied_lsn: resident,
-            ..
         } = vectors
         {
             if resident > applied_lsn {
                 return Err(SpaceStatsError::ResidentAheadOfSpace {
                     resident: resident.0,
                     applied: applied_lsn.0,
+                });
+            }
+            if resident == applied_lsn && rows > counts.vector_rows() {
+                return Err(SpaceStatsError::VectorRowsExceedRows {
+                    vector_rows: rows,
+                    rows: counts.vector_rows(),
                 });
             }
         }
@@ -188,7 +195,40 @@ impl SpaceStats {
 
     #[must_use]
     pub fn vector_rows(&self) -> Option<u64> {
+        self.vector_estimate().current_rows()
+    }
+
+    /// The bound for scanning authoritative vector records when an accelerator
+    /// lacks coverage for the records observation.
+    #[must_use]
+    pub fn vector_scan_rows(&self) -> Option<u64> {
         self.counts().map(SpaceCounts::vector_rows)
+    }
+
+    /// The physical vector publication, with its coverage relative to the
+    /// records observation. On-disk scans have a row-based upper bound.
+    #[must_use]
+    pub fn vector_estimate(&self) -> IndexEstimate<Lsn> {
+        let Some(observed) = self.observed else {
+            return IndexEstimate::Unknown;
+        };
+        self.vector_estimate_at(observed.applied_lsn)
+    }
+
+    #[must_use]
+    pub fn vector_estimate_at(&self, requested: Lsn) -> IndexEstimate<Lsn> {
+        let Some(observed) = self.observed else {
+            return IndexEstimate::Unknown;
+        };
+        let count = match observed.vectors {
+            VectorResidency::OnDisk => {
+                PublishedCount::new(observed.counts.vector_rows(), observed.applied_lsn)
+            }
+            VectorResidency::Resident { rows, applied_lsn } => {
+                PublishedCount::new(rows, applied_lsn)
+            }
+        };
+        count.at(requested)
     }
 
     #[must_use]
@@ -201,10 +241,31 @@ impl SpaceStats {
         self.counts().map(SpaceCounts::claims)
     }
 
-    /// Memories one lexical lane is estimated to match, unknown unless the space's
-    /// postings are ready: the sum of the cue terms' document frequencies when known,
-    /// otherwise every row. Never more than the space's rows, nor
-    /// `LEXICAL_CANDIDATES`.
+    /// The cue's document-frequency bound with its own publication frontier.
+    #[must_use]
+    pub fn lexical_estimate(&self) -> IndexEstimate<Lsn> {
+        let Some(observed) = self.observed else {
+            return IndexEstimate::Unknown;
+        };
+        self.lexical_estimate_at(observed.applied_lsn)
+    }
+
+    #[must_use]
+    pub fn lexical_estimate_at(&self, requested: Lsn) -> IndexEstimate<Lsn> {
+        let Some(observed) = self
+            .observed
+            .filter(|space| space.lexical == LexicalState::Ready)
+        else {
+            return IndexEstimate::Unknown;
+        };
+        observed
+            .counts
+            .lexical_postings_estimate()
+            .map_or(IndexEstimate::Unknown, |count| count.at(requested))
+    }
+
+    /// Sizing bound for a lexical lane. Without DF at the observed publication,
+    /// charge up to the observed row count and the lane's candidate budget.
     #[must_use]
     pub fn lexical_postings(&self) -> Option<u64> {
         let observed = self.observed?;
@@ -212,8 +273,9 @@ impl SpaceStats {
             return None;
         }
         let counts = observed.counts;
-        let postings = counts
-            .lexical_postings_estimate
+        let postings = self
+            .lexical_estimate()
+            .current_rows()
             .map_or(counts.rows, |sum| sum.min(counts.rows));
         Some(postings.min(LEXICAL_CANDIDATES))
     }
@@ -337,12 +399,65 @@ mod tests {
     }
 
     #[test]
-    fn lexical_postings_estimate_is_unknown_until_supplied() {
-        let counts = SpaceCounts::new(10, 0, 0, 0).unwrap();
-        assert_eq!(counts.lexical_postings_estimate(), None);
-        let counts = counts.with_lexical_postings_estimate(3);
-        assert_eq!(counts.rows(), 10);
-        assert_eq!(counts.lexical_postings_estimate(), Some(3));
+    fn estimates_preserve_the_index_publication_frontier() {
+        let applied = Lsn(5);
+        let counts = SpaceCounts::new(10, 8, 0, 0).unwrap();
+        let zero_before = PublishedCount::new(0, Lsn(4));
+        let zero_now = PublishedCount::new(0, applied);
+        let zero_after = PublishedCount::new(0, Lsn(6));
+
+        let observe = |counts, lexical, vectors| {
+            SpaceStats::observed(counts, lexical, vectors, applied, 0).unwrap()
+        };
+        let stats = observe(
+            counts.with_lexical_postings_estimate(zero_before),
+            LexicalState::Ready,
+            VectorResidency::Resident {
+                rows: 0,
+                applied_lsn: Lsn(4),
+            },
+        );
+        assert_eq!(
+            stats.lexical_estimate(),
+            IndexEstimate::Lagging(zero_before)
+        );
+        assert_eq!(stats.vector_estimate(), IndexEstimate::Lagging(zero_before));
+        assert_eq!(stats.lexical_postings(), Some(10));
+        assert_eq!(stats.vector_rows(), None);
+        assert_eq!(stats.vector_scan_rows(), Some(8));
+
+        let stats = observe(
+            counts.with_lexical_postings_estimate(zero_now),
+            LexicalState::Ready,
+            VectorResidency::Resident {
+                rows: 0,
+                applied_lsn: applied,
+            },
+        );
+        assert_eq!(stats.lexical_estimate(), IndexEstimate::Current(zero_now));
+        assert_eq!(stats.vector_estimate(), IndexEstimate::Current(zero_now));
+        assert_eq!(stats.lexical_postings(), Some(0));
+        assert_eq!(stats.vector_rows(), Some(0));
+
+        let stats = observe(
+            counts.with_lexical_postings_estimate(zero_after),
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+        );
+        assert_eq!(stats.lexical_estimate(), IndexEstimate::Ahead(zero_after));
+        assert_eq!(stats.lexical_postings(), Some(10));
+        assert_eq!(
+            stats.vector_estimate(),
+            IndexEstimate::Current(PublishedCount::new(8, applied))
+        );
+        assert_eq!(
+            observe(counts, LexicalState::Ready, VectorResidency::OnDisk).lexical_estimate(),
+            IndexEstimate::Unknown
+        );
+        assert_eq!(
+            SpaceStats::unknown().vector_estimate(),
+            IndexEstimate::Unknown
+        );
     }
 
     #[test]
@@ -355,7 +470,7 @@ mod tests {
             stats(counts, LexicalState::Ready).lexical_postings(),
             Some(1_000)
         );
-        let with_df = counts.with_lexical_postings_estimate(7);
+        let with_df = counts.with_lexical_postings_estimate(PublishedCount::new(7, Lsn(1)));
         assert_eq!(
             stats(with_df, LexicalState::Ready).lexical_postings(),
             Some(7)
@@ -364,18 +479,20 @@ mod tests {
             stats(with_df, LexicalState::Absent).lexical_postings(),
             None
         );
-        let over = counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
+        let over = counts
+            .with_lexical_postings_estimate(PublishedCount::new(LEXICAL_CANDIDATES + 1, Lsn(1)));
         assert_eq!(
             stats(over, LexicalState::Ready).lexical_postings(),
             Some(1_000)
         );
         let large = SpaceCounts::new(LEXICAL_CANDIDATES * 2, 0, 0, 0).unwrap();
-        let over = large.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
+        let over = large
+            .with_lexical_postings_estimate(PublishedCount::new(LEXICAL_CANDIDATES + 1, Lsn(1)));
         assert_eq!(
             stats(over, LexicalState::Ready).lexical_postings(),
             Some(LEXICAL_CANDIDATES)
         );
-        let absent_terms = counts.with_lexical_postings_estimate(0);
+        let absent_terms = counts.with_lexical_postings_estimate(PublishedCount::new(0, Lsn(1)));
         assert_eq!(
             stats(absent_terms, LexicalState::Ready).lexical_postings(),
             Some(0)
@@ -387,7 +504,7 @@ mod tests {
         let counts = SpaceCounts::new(3, 3, 0, 0).unwrap();
         let stats = |sum| {
             SpaceStats::observed(
-                counts.with_lexical_postings_estimate(sum),
+                counts.with_lexical_postings_estimate(PublishedCount::new(sum, Lsn(1))),
                 LexicalState::Ready,
                 VectorResidency::OnDisk,
                 Lsn(1),

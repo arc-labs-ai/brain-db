@@ -277,7 +277,7 @@ fn planning_counts_follow_every_commit() {
     assert_eq!(counts.totals().restored(), 0);
     assert_eq!(counts.totals().tokens(), 3);
     let stats = planning.stats("river river", &Words).unwrap();
-    assert_eq!(stats.counts().unwrap().lexical_postings_estimate(), Some(2));
+    assert_eq!(stats.lexical_estimate().current_rows(), Some(2));
     let stats = planning.stats("", &Words).unwrap();
     assert_eq!(stats.lexical_postings(), Some(0));
 

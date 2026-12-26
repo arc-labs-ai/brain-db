@@ -185,6 +185,72 @@ pub struct PrefixCount {
     pub nonempty_children: u64,
 }
 
+/// An index count or upper bound at its own publication position.
+/// Counts size work. Row admission and scan completion come from the reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedCount<Position> {
+    rows: u64,
+    through: Position,
+}
+
+impl<Position: Copy + Ord> PublishedCount<Position> {
+    pub const fn new(rows: u64, through: Position) -> Self {
+        Self { rows, through }
+    }
+
+    pub const fn rows(self) -> u64 {
+        self.rows
+    }
+
+    pub const fn through(self) -> Position {
+        self.through
+    }
+
+    pub fn at(self, requested: Position) -> IndexEstimate<Position> {
+        match self.through.cmp(&requested) {
+            std::cmp::Ordering::Equal => IndexEstimate::Current(self),
+            std::cmp::Ordering::Less => IndexEstimate::Lagging(self),
+            std::cmp::Ordering::Greater => IndexEstimate::Ahead(self),
+        }
+    }
+}
+
+/// Coverage of a cardinality estimate relative to the requested snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexEstimate<Position> {
+    Unknown,
+    Current(PublishedCount<Position>),
+    Lagging(PublishedCount<Position>),
+    Ahead(PublishedCount<Position>),
+}
+
+impl<Position: Copy + Ord> IndexEstimate<Position> {
+    pub const fn current_rows(self) -> Option<u64> {
+        match self {
+            Self::Current(count) => Some(count.rows()),
+            Self::Unknown | Self::Lagging(_) | Self::Ahead(_) => None,
+        }
+    }
+
+    pub const fn through(self) -> Option<Position> {
+        match self {
+            Self::Unknown => None,
+            Self::Current(count) | Self::Lagging(count) | Self::Ahead(count) => {
+                Some(count.through())
+            }
+        }
+    }
+
+    pub const fn coverage(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Current(_) => "current",
+            Self::Lagging(_) => "lagging",
+            Self::Ahead(_) => "ahead",
+        }
+    }
+}
+
 /// Counts and the scoped logical publication position of the same read pin.
 pub struct IndexCounts {
     scope: RowScope,
@@ -215,6 +281,18 @@ impl IndexCounts {
             postings,
             nonempty_children,
         })
+    }
+
+    /// Size a prefix seek at a record position using this pin's publication.
+    pub fn estimate(
+        &self,
+        prefix: IndexPrefix,
+        requested: crate::RecordStamp,
+    ) -> Result<IndexEstimate<crate::RecordStamp>, StorageError> {
+        let Some(through) = self.record else {
+            return Ok(IndexEstimate::Unknown);
+        };
+        Ok(PublishedCount::new(self.count(prefix)?.postings, through).at(requested))
     }
 
     /// The physical count of starts in an ordered half-open key range.
@@ -407,9 +485,11 @@ mod tests {
         let sibling = RowScope::new(NamespaceId(8), space);
         let kind = EntityTypeId::from(3);
         let tag = [9; NAME_TAG_LEN];
+        let publication = crate::RecordStamp::new(10, 1, 0);
         let names = IndexPrefix::EntityName(Some((kind, Some(tag))));
         let aliases = IndexPrefix::EntityAlias(Some((kind, Some(tag))));
         let write = db.write_txn().unwrap();
+        crate::snapshot::publish_record(&write, scope, publication, 0).unwrap();
         {
             let mut bindings = write.open_table(ENTITY_BY_NAME_TAG_TABLE).unwrap();
             let key = (scope.namespace_id, scope.space_id_bytes, kind.raw(), tag);
@@ -437,6 +517,22 @@ mod tests {
         let counts = IndexCounts::open(&read, scope).unwrap();
         assert_eq!(counts.count(names).unwrap().postings, 1);
         assert_eq!(counts.count(aliases).unwrap().postings, 2);
+        assert_eq!(
+            counts.estimate(aliases, publication).unwrap(),
+            IndexEstimate::Current(PublishedCount::new(2, publication))
+        );
+        let later = crate::RecordStamp::new(11, 2, 0);
+        assert_eq!(
+            counts.estimate(aliases, later).unwrap(),
+            IndexEstimate::Lagging(PublishedCount::new(2, publication))
+        );
+        assert_eq!(
+            IndexCounts::open(&read, sibling)
+                .unwrap()
+                .estimate(aliases, publication)
+                .unwrap(),
+            IndexEstimate::Unknown
+        );
         assert_eq!(
             counts
                 .count(IndexPrefix::EntityAlias(None))

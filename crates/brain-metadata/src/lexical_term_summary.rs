@@ -7,13 +7,16 @@ use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use brain_storage::wal::Lsn;
 use parking_lot::RwLock;
 use redb::{ReadTransaction, ReadableMultimapTable, ReadableTableMetadata};
 
+use crate::space_stats::PublishedCount;
 use crate::tables::lexical_postings::{
     indexed_documents, lexical_key_id, postings_totals, LexicalPostingsError, LexicalTermKey,
     PostingsTotals, TermDigest, LEXICAL_KEY_ID_LEN, LEXICAL_POSTINGS_TABLE,
 };
+use crate::LexicalAnalyzer;
 
 /// Space-Saving (Metwally, Agrawal and El Abbadi, ICDT 2005) over keyed term
 /// digests. Each tracked prefix count bounds its true count from above.
@@ -28,6 +31,30 @@ pub struct TermSummary {
 }
 
 impl TermSummary {
+    /// Bound the number of documents matching any distinct cue term at the
+    /// publication for which the owner verified the summary's filing coverage.
+    pub fn document_frequency_bound(
+        &self,
+        cue: &str,
+        analyzer: &dyn LexicalAnalyzer,
+        through: Lsn,
+    ) -> PublishedCount<Lsn> {
+        let mut terms = Vec::new();
+        analyzer.terms(cue, &mut terms);
+        terms.sort_unstable();
+        terms.dedup();
+
+        let state = self.state.read();
+        let rows = terms.iter().fold(0u64, |sum, term| {
+            let digest = self.digest(term);
+            let frequency = state
+                .estimate(prefix(digest.as_bytes()))
+                .saturating_add(self.slack);
+            sum.saturating_add(frequency)
+        });
+        PublishedCount::new(rows, through)
+    }
+
     /// Bounds the term's DF in snapshots committed before this read, provided
     /// the caller applies filings before commit, covers build races with
     /// slack, and discards the summary on a bypass or restore.

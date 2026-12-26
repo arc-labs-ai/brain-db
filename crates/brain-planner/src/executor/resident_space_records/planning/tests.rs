@@ -23,6 +23,10 @@ fn a_failed_count_refresh_marks_counts_stale_and_keeps_the_previous_values() {
     let stale = planning.counts();
     assert!(stale.is_stale());
     assert_eq!(stale, previous.into_stale());
+    let stats = planning.stats("cue", &UnusedAnalyzer).unwrap();
+    assert!(!stats.is_known());
+    assert_eq!(stats.lexical_estimate().coverage(), "unknown");
+    assert_eq!(stats.vector_estimate().coverage(), "unknown");
 
     planning.publish(Ok::<_, &str>(previous));
     assert!(!planning.counts().is_stale());

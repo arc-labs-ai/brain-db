@@ -15,6 +15,7 @@ use brain_core::time::TimePoint;
 use brain_core::{nodes::EventDistinctKey, StatementObject};
 use brain_index::{RankedItemId, StatementTail};
 use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::space_stats::IndexEstimate;
 use brain_metadata::tables::lexical_postings::{
     MemoryCandidateQuery, MemoryCandidateQueryError, MemoryCandidateReader,
 };
@@ -37,8 +38,8 @@ use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
     GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
     OperatorMetrics, PhysicalPlan, PlannedRecall, QueryScope, RowPredicateSummary, ScopeScan,
-    SpaceCounts, SpacePlanContext, SpaceStats, VectorAccess, VectorAccessStats, VectorPath,
-    VectorRegime, EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
+    SpacePlanContext, SpaceStats, VectorAccess, VectorAccessStats, VectorPath, VectorRegime,
+    EXACT_RECALL_BUDGET, GRAPH_DEPTH, GRAPH_FANOUT,
 };
 use brain_planner::retrieval::fusion::FusedItem;
 use brain_planner::retrieval::router::Retriever;
@@ -890,8 +891,9 @@ pub fn explain_resident_recall_with_stats(
 }
 
 /// The statistics RECALL plans with and EXPLAIN shows: the admitted generation's
-/// published counts and, once the space's term summary is built, the summed term
-/// estimate of `cue`; until then the lexical estimate is the row bound. Reads no store.
+/// published counts and the cue's document-frequency bound at its index
+/// frontier. A missing or lagging summary leaves the lexical lane priced by
+/// the records bound. Reads no store.
 pub fn resident_recall_stats(
     resident: &ResidentSpaceRead,
     cue: &str,
@@ -1204,15 +1206,13 @@ impl ResidentRecall {
             lower_resident_recall(&bound, &logical, lookup.as_ref(), &context)?
         };
         let estimates = RecallEstimates::read(&ResidentRecallStats(&stats));
-        let lexical_estimate_source = if stats
-            .counts()
-            .and_then(SpaceCounts::lexical_postings_estimate)
-            .is_some()
-        {
-            "summary"
-        } else {
-            "rows_bound"
+        let lexical_estimate = stats.lexical_estimate();
+        let lexical_estimate_source = match lexical_estimate {
+            IndexEstimate::Current(_) => "summary",
+            _ if estimates.lexical_postings().value().is_some() => "rows_bound",
+            _ => "unknown",
         };
+        let vector_estimate = stats.vector_estimate();
         tracing::debug!(
             estimated_cost_ms = planned.estimated_cost_ms(),
             rows = estimates.rows().value(),
@@ -1220,6 +1220,11 @@ impl ResidentRecall {
             lexical_postings = estimates.lexical_postings().value(),
             lexical_postings_precision = estimates.lexical_postings().label(),
             lexical_estimate_source,
+            lexical_coverage = lexical_estimate.coverage(),
+            lexical_through = lexical_estimate.through().map(|lsn| lsn.raw()),
+            vector_rows = vector_estimate.current_rows(),
+            vector_coverage = vector_estimate.coverage(),
+            vector_through = vector_estimate.through().map(|lsn| lsn.raw()),
             vector_regime = planned
                 .plan()
                 .pipeline()
@@ -2888,6 +2893,7 @@ pub mod tests {
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::{BuildStep, InMemoryEntityKeys};
     use brain_planner::executor::{ResidentSpaceRecords, TermSummaryInstall, TermSummaryState};
+    use brain_planner::query::SpaceCounts;
     use brain_planner::query::{LexicalState, VectorResidency};
     use brain_planner::retrieval::router::Retriever;
     use brain_storage::wal::Lsn;
@@ -4934,7 +4940,7 @@ pub mod tests {
 
         let stats = resident_recall_stats(&permit, "needle").unwrap();
         assert_eq!(stats.lexical_postings(), Some(1_000));
-        assert_eq!(stats.counts().unwrap().lexical_postings_estimate(), None);
+        assert_eq!(stats.lexical_estimate(), IndexEstimate::Unknown);
         assert_eq!(permit.term_summary_state(), TermSummaryState::Wanted);
 
         let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
@@ -4963,10 +4969,9 @@ pub mod tests {
         assert_eq!(permit.term_summary_state(), TermSummaryState::Ready);
         let stats = resident_recall_stats(&permit, "needle").unwrap();
         assert_eq!(stats.lexical_postings(), Some(10));
-        assert_eq!(
-            stats.counts().unwrap().lexical_postings_estimate(),
-            Some(10)
-        );
+        let estimate = stats.lexical_estimate();
+        assert_eq!(estimate.current_rows(), Some(10));
+        assert_eq!(estimate.through(), stats.applied_lsn());
         assert_eq!(
             resident_recall_stats(&permit, "absent")
                 .unwrap()

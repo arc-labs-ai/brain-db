@@ -2,6 +2,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use brain_core::{EntityId, MemoryKind, SessionId};
+use brain_metadata::space_stats::PublishedCount;
 use brain_metadata::tables::lexical_postings::{LexicalTermKey, TermDigest, LEXICAL_KEY_ID_LEN};
 use brain_metadata::{LexicalAnalyzer, MissedPostings, PostingsTotals, TermSummary};
 use brain_storage::wal::Lsn;
@@ -263,7 +264,13 @@ impl PlanningCounts {
     }
 
     /// Observed counts for an on-disk vector lane, with an optional cue estimate.
-    pub fn space_stats(&self, estimate: Option<u64>) -> Result<SpaceStats, SpaceStatsError> {
+    pub fn space_stats(
+        &self,
+        estimate: Option<PublishedCount<Lsn>>,
+    ) -> Result<SpaceStats, SpaceStatsError> {
+        if self.is_stale() {
+            return Ok(SpaceStats::unknown());
+        }
         let mut counts = SpaceCounts::new(self.rows(), self.rows(), self.edges(), self.claims())?;
         if let Some(postings) = estimate {
             counts = counts.with_lexical_postings_estimate(postings);
@@ -543,26 +550,21 @@ impl SpacePlanning {
         cue: &str,
         analyzer: &dyn LexicalAnalyzer,
     ) -> Result<SpaceStats, SpaceStatsError> {
-        let counts = self.counts();
-        let summary = {
+        let (counts, summary) = {
             let mut state = self.slot.lock();
+            let counts = self.counts();
             if matches!(state.slot, TermSummarySlot::Absent) {
                 state.slot = TermSummarySlot::Wanted;
             }
-            state
+            let summary = state
                 .slot
                 .served()
-                .filter(|_| counts.lexical() == LexicalState::Ready)
-                .map(|served| Arc::clone(&served.summary))
+                .filter(|_| !counts.is_stale() && counts.lexical() == LexicalState::Ready)
+                .map(|served| Arc::clone(&served.summary));
+            (counts, summary)
         };
         let estimate = summary.map(|summary| {
-            let mut terms = Vec::new();
-            analyzer.terms(cue, &mut terms);
-            terms.sort_unstable();
-            terms.dedup();
-            terms.iter().fold(0u64, |sum, term| {
-                sum.saturating_add(summary.estimate(&summary.digest(term)))
-            })
+            summary.document_frequency_bound(cue, analyzer, Lsn(counts.applied_lsn()))
         });
         counts.space_stats(estimate)
     }
