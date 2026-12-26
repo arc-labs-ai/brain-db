@@ -6,9 +6,10 @@ use crate::query::{
 
 use super::scratch::Scratch;
 use super::{
-    expand, join, order, reduce, seek, BindingError, CandidateCoverage, Expr, FrontierReservation,
-    IncompleteReason, PhysicalRow, PhysicalRowPlan, ProjectedRow, PullError, QueryFault, QueryStop,
-    RowContract, RowCursor, RowOperator, RowPull, RowStep, Scalar, Truth, WorkBudget,
+    expand, join, order, rank, reduce, seek, BindingError, CandidateCoverage, Expr,
+    FrontierReservation, IncompleteReason, PhysicalRow, PhysicalRowPlan, ProjectedRow, PullError,
+    QueryFault, QueryStop, RowContract, RowCursor, RowOperator, RowPull, RowStep, Scalar, Truth,
+    WorkBudget,
 };
 
 /// Opens a scoped candidate stream. Indexed probes carry a typed equality prefix in index order.
@@ -41,6 +42,19 @@ impl<'plan, 'probe> ReadRequest<'plan, 'probe> {
 /// The reader owns one authorized pin and charges physical candidate visits before admission.
 pub trait RowSource {
     fn scope(&self) -> QueryScope;
+
+    fn observes(&self, _plan: &PhysicalRowPlan) -> bool {
+        false
+    }
+
+    fn observe(
+        &self,
+        _operator: &RowOperator,
+        _row: &super::PulledRow,
+        _budget: &mut WorkBudget,
+    ) -> Result<(), PullError> {
+        Ok(())
+    }
 
     fn open<'a>(
         &'a self,
@@ -198,6 +212,30 @@ impl<'a> Engine<'a> {
         if contract.coverage() == CandidateCoverage::Approximate {
             budget.mark_incomplete(IncompleteReason::ApproximateSource);
         }
+        let input = self.open_operator(plan, probe, budget)?;
+        if !self.source.observes(plan) {
+            return Ok(input);
+        }
+        let mut input = input;
+        Pull::new(
+            move |budget: &mut WorkBudget| {
+                let step = input.pull(budget)?;
+                if let RowStep::Row(row) = &step {
+                    self.source.observe(plan.operator(), row, budget)?;
+                }
+                Ok(step)
+            },
+            budget,
+        )
+    }
+
+    fn open_operator(
+        self,
+        plan: &'a PhysicalRowPlan,
+        probe: Option<Probe<'a>>,
+        budget: &mut WorkBudget,
+    ) -> Result<Pull<'a>, PullError> {
+        let contract = plan.contract();
         match plan.operator() {
             RowOperator::Scan(source) => self.leaf(plan, source, None, probe, budget),
             RowOperator::Seek { source, constraint } => {
@@ -233,7 +271,13 @@ impl<'a> Engine<'a> {
                     RowOperator::Aggregate { group, values } => {
                         reduce::aggregate(self, plan, group, values, budget)
                     }
-                    RowOperator::Order(keys) => order::open(self, plan, keys, None, budget),
+                    RowOperator::Fuse {
+                        rrf_k,
+                        candidate_limit,
+                    } => rank::fuse(self, plan, rrf_k.get(), candidate_limit.get(), budget),
+                    RowOperator::Rank { keys, .. } | RowOperator::Order(keys) => {
+                        order::open(self, plan, keys, None, budget)
+                    }
                     RowOperator::TopK { keys, limit, .. } => {
                         order::open(self, plan, keys, Some(limit.get()), budget)
                     }
@@ -258,6 +302,7 @@ impl<'a> Engine<'a> {
                                 }
                                 let mut projected =
                                     projected.copy_identity(row.row().identity())?;
+                                projected.rank_score = row.rank_score();
                                 if let EvidenceProjection::Occurrences(occurrences) =
                                     &projection.evidence
                                 {

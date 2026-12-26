@@ -18,7 +18,9 @@ use crate::tables::memory::{decode_memory_row, MemoryMetadata, MemoryVersion, RA
 use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::{StatementVersion, StatementVersionError};
 use crate::tables::{ArchiveBytes, StoredRowDecodeError};
-use crate::{RecordStamp, RowScope, RowVisibility, VersionRead, VersionRow, VersionStoreError};
+use crate::{
+    RecordStamp, RowScope, RowVisibility, VersionId, VersionRead, VersionRow, VersionStoreError,
+};
 
 mod claims;
 mod cursor;
@@ -336,6 +338,20 @@ impl<'pin> ScopedRead<'pin> {
             }
         }
         Ok((newest.into_values().rev().collect(), total))
+    }
+
+    /// Resolve the stored version of a source already admitted at this pin.
+    pub fn admitted_source_version(
+        &self,
+        id: MemoryId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<VersionId>, ScopedReadError> {
+        budget.lookup()?;
+        Ok(self
+            .memory
+            .versions
+            .visible(VersionRow::Memory(id), None)?
+            .map(|image| image.header().id()))
     }
 
     /// Sources share the claim's record pin. Custody and exclusions apply at every cutoff.

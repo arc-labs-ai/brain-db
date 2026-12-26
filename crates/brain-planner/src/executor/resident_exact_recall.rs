@@ -53,15 +53,16 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, RankedRecallPlan, RankedRecallWork, RecallSlotInput,
-    RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution, SlotStop,
-    StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, CueProjection, RankedRecallPlan, RankedRecallWork,
+    RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution,
+    SlotStop, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
-    AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget,
-    OperatorMetrics, PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope,
-    RowPredicateSummary, UnaryOperator, VectorAccess, VectorAccessStats, VectorPath, VectorRegime,
-    EXACT_RECALL_BUDGET, VECTOR_CANDIDATES,
+    fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
+    OperatorBudget, OperatorMetrics, PhysicalPlan, PlannedRecall, PullError, QueryBudget,
+    QueryBudgetError, QueryScope, QueryStop, RankedFusion, RowPredicateSummary, UnaryOperator,
+    VectorAccess, VectorAccessStats, VectorPath, VectorRegime, EXACT_RECALL_BUDGET,
+    VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
     CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
@@ -71,9 +72,9 @@ use crate::recall_limits::{
 use crate::resolution::cell::read_scoped_cell;
 use crate::resolution::{CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::filters::read_source_context;
-use crate::retrieval::fusion::{
-    fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
-};
+#[cfg(test)]
+use crate::retrieval::fusion::fuse_recall_rrf;
+use crate::retrieval::fusion::FusedItem;
 use crate::retrieval::router::Retriever;
 
 use super::postings::{
@@ -102,6 +103,8 @@ mod hop;
 mod lexical;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
+#[path = "resident_exact_recall_paths.rs"]
+mod paths;
 #[path = "resident_exact_recall_premise.rs"]
 mod premise;
 #[path = "resident_exact_recall_relevance.rs"]
@@ -121,10 +124,6 @@ mod succession;
 #[cfg(test)]
 #[path = "resident_exact_recall_vector_paths_tests.rs"]
 mod vector_paths_tests;
-#[path = "resident_exact_recall_walk.rs"]
-mod walk;
-#[path = "resident_exact_recall_walk_read.rs"]
-mod walk_read;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
@@ -141,6 +140,7 @@ use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
+pub use paths::{PathEdge, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop};
 pub use relevance::Relevance;
 use relevance::{
     HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, StatementVectorReads,
@@ -153,7 +153,6 @@ use statements::{
     StatementMatchRead, StatementProjection, StatementRanking,
 };
 pub use statements::{EvidenceOmissions, RecallEvidence, RecalledWalk};
-pub use walk::{PathEdge, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads, WeighingDrops};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -1667,15 +1666,6 @@ impl<'a> RecallWeigher<'a> {
             contested,
         ))
     }
-}
-
-fn step_fault(error: brain_metadata::StepError) -> QueryExecutionError {
-    match error {
-        brain_metadata::StepError::Table(error) => ResidentSpaceRecordsError::from(error),
-        brain_metadata::StepError::Storage(error) => ResidentSpaceRecordsError::from(error),
-        brain_metadata::StepError::Read(error) => ResidentSpaceRecordsError::from(error),
-    }
-    .into()
 }
 
 fn usage_fault(error: SpaceUsageError) -> QueryExecutionError {
@@ -3739,12 +3729,11 @@ impl ResidentSpaceUse {
                     context.check()?;
                     let statements = statement_ranking.into_ranked();
                     let lanes = [
-                        &semantic[..],
-                        &lexical[..],
-                        &statements[..],
-                        &reverse_ranked[..],
+                        (Retriever::Semantic, &semantic[..]),
+                        (Retriever::Lexical, &lexical[..]),
+                        (Retriever::Statement, &statements[..]),
+                        (Retriever::Statement, &reverse_ranked[..]),
                     ];
-                    admit_fusion(context, &lanes, pipeline.fusion.candidates())?;
                     if let Some(trace) = trace.as_mut() {
                         for (lane, items) in [
                             (RecallTraceLane::Semantic, &semantic[..]),
@@ -3753,16 +3742,21 @@ impl ResidentSpaceUse {
                             record_raw_ranks(trace, lane, items, None);
                         }
                     }
-                    let mut ranks = fuse_recall_rrf(
-                        &semantic,
-                        &lexical,
-                        &statements,
-                        &reverse_ranked,
-                        pipeline.rrf_k,
-                    );
+                    let fusion = RankedFusion::new(pipeline.rrf_k, pipeline.fusion.candidates() as usize);
+                    let mut ranks = fuse_admitted(&lanes, fusion, || {
+                        context.check().map_err(|error| match error {
+                            crate::executor::QueryInterrupted::Cancelled => QueryStop::Cancelled,
+                            crate::executor::QueryInterrupted::Deadline(_) => QueryStop::Deadline,
+                        })
+                    }).map_err(|error| match error {
+                        PullError::Stopped(QueryStop::Rows) => QueryBudgetError::CeilingExceeded.into(),
+                        PullError::Stopped(QueryStop::Cancelled) => crate::executor::QueryInterrupted::Cancelled.into(),
+                        PullError::Stopped(QueryStop::Deadline) => context.check().expect_err("execution deadline elapsed").into(),
+                        _ => QueryExecutionError::InvalidRecallPlan,
+                    })?;
                     context.check()?;
                     let graph_start = metrics.is_some().then(Instant::now);
-                    let occurrences = occurrences::occurrence_walk(
+                    let occurrences = occurrences::execute_adjacency(
                         OccurrenceRead::new(
                             self,
                             read,
@@ -3771,7 +3765,9 @@ impl ResidentSpaceUse {
                             &visible,
                             occurrence_deadline,
                             pipeline.graph_budget,
-                        ),
+                        ).with_bound_path(matches!(
+                            pipeline.work.map(|work| work.rows().cue()), Some(CueProjection::Paths(_))
+                        )),
                         &ranks,
                         &by_memory,
                         &weigher,
@@ -3831,29 +3827,29 @@ impl ResidentSpaceUse {
                         });
                     }
                     let walk_start = metrics.is_some().then(Instant::now);
-                    let mut walked = match (admitted, slots.chain(), pipeline.graph_budget) {
-                        (Some(recall_read), Some(chain), Some(budget))
-                            if recall_read.graph_enabled() =>
+                    let mut walked = match (
+                        admitted,
+                        pipeline.work.map(|work| work.rows().cue()),
+                        pipeline.graph_budget,
+                    ) {
+                        (Some(recall), Some(CueProjection::Paths(plans)), Some(budget))
+                            if recall.graph_enabled() =>
                         {
-                            let rows = budget.rows().saturating_sub(occurrence.visited as u64);
-                            let limits = walk::WalkLimits {
-                                rows: u32::try_from(rows).unwrap_or(u32::MAX),
-                                event_from_unix_nanos: slots
-                                    .time()
-                                    .resolved()
-                                    .and_then(|time| time.event_from_unix_nanos),
-                                first_reserve: occurrences::DEADLINE_RESERVE,
-                                max_paths: brain_protocol::ops::memory::MAX_PATHS,
-                            };
-                            let mut graph = walk_read::WalkRead::new(recall_read, &visible);
-                            Some(walk::walk(&mut graph, chain, limits).map_err(step_fault)?)
+                            let rows = budget.rows().min(inputs.limits.graph_edge_entries as u64)
+                                .saturating_sub(occurrence.visited as u64);
+                            let grant = OperatorBudget::new(
+                                rows,
+                                EXACT_RECALL_BUDGET.ceiling().candidates(),
+                                pipeline.hydration.bytes(),
+                                budget.fanout(),
+                            );
+                            Some(paths::execute_paths(recall, &read, &visible, inputs, slots, plans, grant)?)
                         }
                         _ => None,
                     };
-                    if let Some(answer) = walked
-                        .as_ref()
-                        .filter(|_| slots.has_unbound_chain_step())
-                        .and_then(walk::WalkReport::answer)
+                    if let Some(answer) = walked.as_ref()
+                        .filter(|_| slots.needs_path_evidence())
+                        .and_then(WalkReport::answer)
                     {
                         reservation = reservation.with_walk(answer.reserved_memories());
                         reservation.admit_walk(&mut ranks);
@@ -4009,7 +4005,7 @@ impl ResidentSpaceUse {
                             .saturating_sub(graph_elapsed);
                         let rank_inputs = lanes
                             .iter()
-                            .fold(0_u64, |sum, lane| sum.saturating_add(lane.len() as u64))
+                            .fold(0_u64, |sum, (_, lane)| sum.saturating_add(lane.len() as u64))
                             .saturating_add(
                                 metrics
                                     .graph
@@ -5156,29 +5152,6 @@ fn read_successions(
         evidence.hold(memory, claim);
     }
     Ok(succession::Successions::new(evidence.pairs(), history))
-}
-
-fn admit_fusion(
-    context: &ExecutionContext<'_>,
-    lanes: &[&[RankedItem]],
-    ceiling: u64,
-) -> RecallResult<()> {
-    if lanes.iter().map(|lane| lane.len()).sum::<usize>() as u64 <= ceiling {
-        return Ok(());
-    }
-
-    let mut distinct = HashSet::new();
-    for (offset, item) in lanes.iter().flat_map(|lane| lane.iter()).enumerate() {
-        if offset % CHECKPOINT_INTERVAL == 0 {
-            context.check()?;
-        }
-        if distinct.len() as u64 == ceiling && !distinct.contains(&item.id) {
-            return Err(QueryBudgetError::CeilingExceeded.into());
-        }
-        distinct.insert(item.id);
-    }
-    context.check()?;
-    Ok(())
 }
 
 /// Orders weighed hits by weighted score, highest first; ties keep their

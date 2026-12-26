@@ -384,9 +384,56 @@ async fn temporal_recall_finds_the_event_of_the_asked_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_hop_recall_finds_where_the_colleague_lives() {
     let (mut lab, written) = ladder().await;
-    let recalled = lab.recall("Where does Priya's colleague live?").await;
-    assert_eq!(recalled.relevance(), RecallRelevanceWire::Matched);
-    recalled.assert_within(written[COLLEAGUE].memory, 3);
+    let natural = lab.recall("Where does Priya's colleague live?").await;
+    assert_eq!(natural.relevance(), RecallRelevanceWire::Matched);
+    natural.assert_within(written[COLLEAGUE].memory, 3);
+
+    use crate::harness::{Composition, Fact, Kind, Memory, Role};
+    let first = "Node Rhea connects Node Sagan";
+    let second = "Node Sagan occupies Sector Vega";
+    let composition = Composition::new()
+        .fact(
+            Fact::new(first, "connect", "provide a connection")
+                .subject(Role::named("Node Rhea", Kind::Thing))
+                .object(Role::named("Node Sagan", Kind::Thing)),
+        )
+        .fact(
+            Fact::new(second, "occupy", "be positioned within an area")
+                .subject(Role::named("Node Sagan", Kind::Thing))
+                .object(Role::named("Sector Vega", Kind::Place)),
+        )
+        .name("Node Rhea", Kind::Thing)
+        .name("Node Sagan", Kind::Thing)
+        .name("Sector Vega", Kind::Place);
+    let source = lab
+        .write(&Memory::new(&format!("{first}. {second}.")), &composition)
+        .await
+        .settled();
+    let mut request =
+        crate::harness::reads::recall_request(crate::harness::SPACE, "Node Rhea connect occupy");
+    request.include_graph = true;
+    let recalled = lab.recall_with(request).await;
+    let cited_path = recalled.frame.paths.iter().find(|path| {
+        path.is_complete()
+            && path.edges().len() == 2
+            && path.edges().iter().all(|edge| {
+                edge.memories
+                    .iter()
+                    .any(|citation| citation.memory_id == source.memory)
+            })
+    });
+    let trace = recalled.frame.trace.as_ref().expect("recall trace");
+    assert!(
+        cited_path.is_some(),
+        "paths={:?}, walk={:?}, slots={:?}",
+        recalled.frame.paths,
+        trace.walk,
+        trace
+            .diagnostics
+            .multihop
+            .as_ref()
+            .and_then(|detail| detail.slots.as_ref()),
+    );
     lab.stop().await;
 }
 

@@ -27,6 +27,11 @@ impl QueryDeadline {
         self.deadline
     }
 
+    /// Run an execution phase against an earlier cutoff with the same cancellation.
+    pub fn with_cutoff(&self, until: Instant) -> Self {
+        Self::new(self.deadline.min(until), Arc::clone(&self.cancel))
+    }
+
     /// The request deadline this query runs under.
     #[must_use]
     pub fn request(&self) -> RequestDeadline {

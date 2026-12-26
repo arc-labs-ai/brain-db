@@ -7,7 +7,7 @@ use brain_metadata::tables::entity_mention::{
 };
 use brain_metadata::{
     event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
-    EventProjection, EventWitness, OccurrenceProjection, SpaceAssertionTable,
+    EventProjection, EventWitness, SpaceAssertionTable,
 };
 use brain_metadata::{EntityKeys, MentionPayload, MAX_OCCURRENCE_LOOKUP};
 use brain_protocol::ops::memory::{
@@ -18,6 +18,9 @@ use brain_protocol::ops::memory::{
 
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::RecallSlots;
+use crate::query::{
+    attach_reach, entity_occurrences, EventAdjacency, OccurrenceAccess, Reach, ReachAdmission,
+};
 use crate::recall_limits::{GRAPH_DEPTH, HOP_SEEDS};
 use crate::retrieval::filters::{assertion_time_matches, posted_time_matches};
 
@@ -122,36 +125,6 @@ struct Reached {
     path: Option<usize>,
 }
 
-/// Where a memory only graph reach found is placed: strictly below the
-/// lowest lane candidate, so it can never reorder lane evidence.
-#[derive(Clone, Copy)]
-struct LanePlacement {
-    floor: f64,
-    top: f64,
-}
-
-impl LanePlacement {
-    fn of(ranks: &[FusedItem]) -> Self {
-        let unranked = 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0);
-        let scores = ranks.iter().map(|item| item.fused_score);
-        Self {
-            floor: scores.clone().reduce(f64::min).unwrap_or(unranked),
-            top: scores.reduce(f64::max).unwrap_or(unranked),
-        }
-    }
-
-    /// `reach` as a share of the strongest lane score, placed in the band
-    /// below the floor.
-    fn below_lanes(self, reach: f64) -> f64 {
-        let share = if self.top > 0.0 {
-            (reach / self.top).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.floor.next_down() * share
-    }
-}
-
 impl OccurrenceWalk {
     pub fn visited(&self) -> usize {
         self.trace.visited
@@ -203,62 +176,43 @@ impl OccurrenceWalk {
             entry.path.get_or_insert(at);
         }
         let mut admitted = vec![false; hop.paths().len()];
-        if !reached.is_empty() {
-            let mut reached: Vec<_> = reached.into_iter().collect();
-            reached.sort_unstable_by(|(left_id, left), (right_id, right)| {
-                right
-                    .score
-                    .total_cmp(&left.score)
-                    .then_with(|| left_id.cmp(right_id))
-            });
-            let mut lane_found: HashMap<MemoryId, usize> = ranks
-                .iter()
-                .enumerate()
-                .filter_map(|(at, item)| match item.id {
-                    RankedItemId::Memory(id) => Some((id, at)),
-                    _ => None,
-                })
-                .collect();
-            let placement = LanePlacement::of(ranks);
-            let mut capacity = candidate_limit
-                .saturating_sub(ranks.len())
-                .min(OCCURRENCE_CANDIDATES);
-            self.trace.reached = reached.len();
-            for (index, (id, reach)) in reached.into_iter().enumerate() {
-                let contribution = RetrieverContribution {
-                    retriever: Retriever::Graph,
-                    rank: index as u32 + 1,
-                    raw_score: reach.score as f32,
-                };
-                if let Some(&at) = lane_found.get(&id) {
-                    ranks[at].contributing.push(contribution);
-                } else if capacity == 0 {
-                    self.stop(OccurrenceRecallCap::Candidates);
-                    record_vote(trace.as_deref_mut(), LANE, Err(VoteRefusal::WorkLimit));
-                    continue;
-                } else {
-                    capacity -= 1;
-                    self.trace.admissions += 1;
-                    if let Some(at) = reach.path {
-                        admitted[at] = true;
+        self.trace.reached = reached.len();
+        let reached = reached
+            .into_iter()
+            .map(|(id, reach)| Reach {
+                id,
+                score: reach.score,
+                proof: (id, reach.vote, reach.path),
+            })
+            .collect();
+        attach_reach(
+            ranks,
+            reached,
+            candidate_limit,
+            OCCURRENCE_CANDIDATES,
+            |(id, vote, path), admission| {
+                match admission {
+                    ReachAdmission::Annotated => {}
+                    ReachAdmission::Added => {
+                        self.trace.admissions += 1;
+                        if let Some(at) = path {
+                            admitted[at] = true;
+                        }
                     }
-                    lane_found.insert(id, ranks.len());
-                    ranks.push(FusedItem {
-                        id: RankedItemId::Memory(id),
-                        fused_score: placement.below_lanes(reach.score),
-                        contributing: vec![contribution],
-                        rerank_score: None,
-                    });
+                    ReachAdmission::AtCapacity => {
+                        self.stop(OccurrenceRecallCap::Candidates);
+                        record_vote(trace.as_deref_mut(), LANE, Err(VoteRefusal::WorkLimit));
+                        return;
+                    }
                 }
-                if let Some(vote) = reach.vote {
+                if let Some(vote) = vote {
                     vote.passage.record(trace.as_deref_mut(), LANE);
                     if let Some(promotion) = vote.promotion {
                         self.lexical_promotions.insert(id, promotion);
                     }
                 }
-            }
-            sort_by_fused_score(ranks);
-        }
+            },
+        );
         self.trace.hop = RecallTraceHop {
             reads: hop.reads(),
             hubs_skipped: hop.hubs_skipped(),
@@ -614,37 +568,24 @@ impl Walker<'_, '_, '_> {
         lookup: EventLookup,
         mut visit: impl FnMut(&mut Self, EventPosting) -> RecallResult<bool>,
     ) -> RecallResult<()> {
-        let mut resume = None;
-        while self.ready()? {
-            if self.walk.entry_limit - self.walk.trace.visited < 2 {
+        let mut input = EventAdjacency::new(self.read.snapshot.txn, lookup);
+        while !input.exhausted() && self.ready()? {
+            if self.walk.entry_limit - self.walk.trace.visited < EventAdjacency::VISITS_PER_PULL {
                 self.walk.stop(OccurrenceRecallCap::Visited);
                 break;
             }
-            let page = event_postings(
-                self.read.snapshot.txn,
-                &lookup,
-                EventProjection::Event,
-                None,
-                resume
-                    .as_ref()
-                    .map_or(EventPostingStart::First, EventPostingStart::Resume),
-                2,
-            )
-            .map_err(storage)?;
+            let Some(page) = input.pull().map_err(storage)? else {
+                break;
+            };
             self.charge(page.visited);
             for posting in page.postings {
                 if !visit(self, posting)? {
                     return Ok(());
                 }
             }
-            if page.complete {
-                break;
-            }
-            let Some(next) = page.resume else {
+            if !page.complete && input.exhausted() {
                 self.walk.stop(OccurrenceRecallCap::Visited);
-                break;
-            };
-            resume = Some(next);
+            }
         }
         Ok(())
     }
@@ -740,12 +681,19 @@ impl Walker<'_, '_, '_> {
         if !matches!(self.mode, WalkMode::RelevanceOnly(_)) || !self.ready()? {
             return Ok(());
         }
-        let limit = peers_left.min(self.walk.entry_limit - self.walk.trace.visited);
-        let rows = OccurrenceProjection::lookup(self.read.snapshot.txn, self.scope, entity, limit)
-            .map_err(storage)?;
+        let remaining = self.walk.entry_limit - self.walk.trace.visited;
+        let page = entity_occurrences(
+            self.read.snapshot.txn,
+            self.scope,
+            entity,
+            peers_left,
+            remaining,
+        )
+        .map_err(storage)?;
+        self.charge(page.visited);
         let mut seen = HashSet::new();
-        for (id, _) in rows {
-            if !self.ready()? || !self.charge(1) {
+        for (id, _) in page.rows {
+            if !self.ready()? {
                 break;
             }
             if !seen.insert(id) {
@@ -945,6 +893,7 @@ pub struct OccurrenceRead<'a, 'snapshot> {
     slots: &'a RecallSlots,
     deadline: Instant,
     graph_budget: Option<OperatorBudget>,
+    has_bound_path: bool,
 }
 
 impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
@@ -969,11 +918,17 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
             slots,
             deadline,
             graph_budget,
+            has_bound_path: false,
         }
+    }
+
+    pub fn with_bound_path(mut self, value: bool) -> Self {
+        self.has_bound_path = value;
+        self
     }
 }
 
-pub fn occurrence_walk<K, F>(
+pub fn execute_adjacency<K, F>(
     input: OccurrenceRead<'_, '_>,
     seeds: &[FusedItem],
     matched_facts: &HashMap<MemoryId, Vec<StatementId>>,
@@ -1016,7 +971,17 @@ where
         }
         WalkMode::RelevanceOnly(input.cue.clone())
     };
-    let fanout = limits.as_ref().map_or(0, |limits| limits.fanout.min(PEERS));
+    let access = limits.as_ref().zip(graph_budget).map_or(
+        OccurrenceAccess::Witnesses,
+        |(limits, budget)| OccurrenceAccess::Adjacency {
+            fanout: limits.fanout.min(PEERS),
+            candidates: (budget.candidates() as usize).min(OCCURRENCE_CANDIDATES),
+        },
+    );
+    let (fanout, candidate_limit) = match access {
+        OccurrenceAccess::Witnesses => (0, 0),
+        OccurrenceAccess::Adjacency { fanout, candidates } => (fanout, candidates),
+    };
     if (graph_budget.is_some() && fanout == 0) || walk.entry_limit < 2 {
         walk.stop(if fanout == 0 {
             OccurrenceRecallCap::Peers
@@ -1049,14 +1014,12 @@ where
         deadline: input.deadline,
         at,
         fanout,
-        candidate_limit: graph_budget.map_or(0, |budget| {
-            (budget.candidates() as usize).min(OCCURRENCE_CANDIDATES)
-        }),
+        candidate_limit,
         walk,
         bytes: 0,
         diagnostics: trace,
     };
-    if graph_budget.is_none() {
+    if matches!(access, OccurrenceAccess::Witnesses) {
         for item in seeds {
             if !walker.ready()? {
                 break;
@@ -1146,7 +1109,7 @@ where
         weigher,
     };
     // A cue with a relation chain is answered by the chain walk instead.
-    if input.slots.chain().is_none() {
+    if !input.has_bound_path {
         walker.walk.hop = hop(&mut graph, &hop_seeds, &cue_entities)?;
     }
     Ok(walker.walk)
@@ -1316,14 +1279,17 @@ where
                 found.push(row.memory_id());
             }
         }
-        let occurrences = OccurrenceProjection::lookup(
+        let remaining = self.walker.walk.entry_limit - self.walker.walk.trace.visited;
+        let occurrences = entity_occurrences(
             self.txn(),
             self.walker.scope,
             entity,
-            MAX_OCCURRENCE_LOOKUP,
+            limit - found.len(),
+            remaining.min(MAX_OCCURRENCE_LOOKUP),
         )
         .map_err(storage)?;
-        for (assertion, _) in occurrences {
+        self.walker.charge(occurrences.visited);
+        for (assertion, _) in occurrences.rows {
             if found.len() == limit {
                 break;
             }

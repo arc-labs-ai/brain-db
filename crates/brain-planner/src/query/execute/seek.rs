@@ -32,7 +32,7 @@ pub enum AdmittedRow<'a> {
 }
 
 impl AdmittedRow<'_> {
-    fn identity(self, scope: QueryScope) -> Result<RowIdentity, QueryFault> {
+    pub fn identity(self, scope: QueryScope) -> Result<RowIdentity, QueryFault> {
         let (version, kind, id): (VersionId, _, _) = match self {
             Self::Claim(claim) => match claim.id().row() {
                 VersionRow::Statement(id) => (claim.id(), IdentityType::Claim, id.to_bytes()),
@@ -66,10 +66,22 @@ impl<'pin> ScopedSeek<'pin> {
             valid_at,
             admission,
         )?;
-        Ok(Self {
+        Ok(Self::new(
             read,
-            scope: QueryScope::from_authorized(phase.identity()),
-        })
+            QueryScope::from_authorized(phase.identity()),
+        ))
+    }
+
+    pub fn new(read: ScopedRead<'pin>, scope: QueryScope) -> Self {
+        Self { read, scope }
+    }
+
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    pub fn read(&self) -> &ScopedRead<'pin> {
+        &self.read
     }
 
     /// The selected key covers the source constraint. The row binding supplies
@@ -92,7 +104,7 @@ impl<'pin> ScopedSeek<'pin> {
             _ => return Err(QueryFault::UnsupportedOperator(contract.name()).into()),
         };
         let mut source = self.pull_source(key, contract, constraint, move |admitted, row, _| {
-            project(admitted, row)
+            project(admitted, row).map(|()| true)
         });
 
         Ok(RowCursor::new(
@@ -105,7 +117,7 @@ impl<'pin> ScopedSeek<'pin> {
     pub fn source<'a>(
         &'a self,
         key: impl for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError> + 'a,
-        project: impl Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>
+        project: impl Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>
             + 'a,
     ) -> impl RowSource + 'a {
         ScopedSource {
@@ -115,12 +127,16 @@ impl<'pin> ScopedSeek<'pin> {
         }
     }
 
-    fn pull_source<'a>(
+    pub fn pull_source<'a>(
         &'a self,
         key: IndexKey,
         contract: &'a RowContract,
         constraint: Option<&'a SeekConstraint>,
-        mut project: impl FnMut(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>
+        mut project: impl FnMut(
+                AdmittedRow<'_>,
+                &mut ProjectedRow<'_>,
+                &mut WorkBudget,
+            ) -> Result<bool, PullError>
             + 'a,
     ) -> impl RowPull + 'a {
         let mut storage = None;
@@ -146,7 +162,9 @@ impl<'pin> ScopedSeek<'pin> {
                 };
                 grant.work.charge(contract.shape().fields().len())?;
                 let mut projected = ProjectedRow::new(contract, grant.work)?;
-                project(admitted, &mut projected, grant.work)?;
+                if !project(admitted, &mut projected, grant.work)? {
+                    continue;
+                }
                 let projected = projected.finish(admitted.identity(self.scope)?)?;
                 if let Some(constraint) = constraint {
                     if !matches_constraint(constraint, projected.row(), grant.work)? {
@@ -168,7 +186,7 @@ struct ScopedSource<'a, 'pin, K, P> {
 impl<K, P> RowSource for ScopedSource<'_, '_, K, P>
 where
     K: for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError>,
-    P: Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>,
+    P: Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>,
 {
     fn scope(&self) -> QueryScope {
         self.read.scope
@@ -237,13 +255,13 @@ fn within(
     Ok(relation == Some(direction) || (inclusive && relation == Some(Ordering::Equal)))
 }
 
-struct SeekWork<'a> {
+pub struct SeekWork<'a> {
     work: &'a mut WorkBudget,
     retained: FrontierReservation,
 }
 
 impl<'a> SeekWork<'a> {
-    fn new(work: &'a mut WorkBudget) -> Result<Self, QueryStop> {
+    pub fn new(work: &'a mut WorkBudget) -> Result<Self, QueryStop> {
         let retained = work.reserve(0)?;
         Ok(Self { work, retained })
     }
@@ -271,7 +289,7 @@ impl ReadBudget for SeekWork<'_> {
     }
 }
 
-fn read_error(error: ScopedReadError) -> PullError {
+pub fn read_error(error: ScopedReadError) -> PullError {
     match error {
         ScopedReadError::Stopped(stop) => stop.into(),
         fault => QueryFault::from(fault).into(),

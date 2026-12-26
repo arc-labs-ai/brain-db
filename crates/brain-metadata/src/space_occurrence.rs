@@ -208,8 +208,19 @@ impl<'a> OccurrenceProjection<'a> {
         entity: EntityId,
         limit: usize,
     ) -> StorageResult<Vec<(AssertionId, OccurrenceWitness)>> {
+        Self::lookup_bounded(txn, scope, entity, limit, usize::MAX).map(|page| page.rows)
+    }
+
+    /// Visit at most `visits` scoped postings, including rejected source rows.
+    pub fn lookup_bounded(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        entity: EntityId,
+        limit: usize,
+        visits: usize,
+    ) -> StorageResult<OccurrencePage> {
         let limit = limit.min(MAX_OCCURRENCE_LOOKUP);
-        let mut result = Vec::new();
+        let mut result = OccurrencePage::default();
         if limit == 0 {
             return Ok(result);
         }
@@ -226,7 +237,8 @@ impl<'a> OccurrenceProjection<'a> {
         let id = entity.to_bytes();
         let first = (owner, id, ([0; 16], 0, 0), 0);
         let last = (owner, id, ([255; 16], u64::MAX, u32::MAX), u32::MAX);
-        for row in by_entity.range(first..=last)? {
+        for row in by_entity.range(first..=last)?.take(visits) {
+            result.visited += 1;
             let (key, value) = row?;
             let (_, _, (memory, generation, ordinal), _) = key.value();
             let memory = MemoryId::from_be_bytes(memory);
@@ -237,13 +249,21 @@ impl<'a> OccurrenceProjection<'a> {
                 .and_then(|generation| DerivationKey::new(memory, generation))
                 .map_err(|_| corruption())?
                 .assertion_id(ordinal);
-            result.push((origin, decode_occurrence(entity, value.value())?));
-            if result.len() == limit {
+            result
+                .rows
+                .push((origin, decode_occurrence(entity, value.value())?));
+            if result.rows.len() == limit {
                 break;
             }
         }
         Ok(result)
     }
+}
+
+#[derive(Default)]
+pub struct OccurrencePage {
+    pub rows: Vec<(AssertionId, OccurrenceWitness)>,
+    pub visited: usize,
 }
 
 /// A grounded entity occurrence. Attribution witnesses have no structural slot.

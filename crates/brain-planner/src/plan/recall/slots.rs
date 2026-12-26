@@ -12,7 +12,6 @@ use brain_metadata::tables::entity_mention::{
 };
 
 use super::bind::{BoundSpan, EndpointRole};
-use super::chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
 use crate::query::{BoundQuery, QueryScope, RowPlanError, RowPredicateSummary};
 
 pub use brain_metadata::relation::traversal::TraversalDirection;
@@ -176,6 +175,29 @@ impl SubjectOperand {
 pub struct RecallTimeConstraint {
     pub event_from_unix_nanos: Option<u64>,
     pub record_as_of_unix_nanos: Option<u64>,
+}
+
+/// Where the walking entity sits in a step's claims.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StepEnds {
+    /// The walking entity is each claim's subject; the step reaches objects.
+    Subject,
+    /// The walking entity is each claim's object; the step reaches subjects.
+    Object,
+    /// Either end; the step is read both ways.
+    Either,
+}
+
+impl StepEnds {
+    /// The ends that hold an entity under both `self` and `other`'s claims.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::Either
+        }
+    }
 }
 
 /// One cue span that names a relation the space links to what the cue
@@ -409,7 +431,6 @@ pub struct RecallSlots {
     status: RecallSlotStatus,
     probes: usize,
     value_terms: Vec<String>,
-    chain: Option<RelationChain>,
     binding_spans: Vec<BoundSpan>,
     binding_scope: Option<QueryScope>,
 }
@@ -432,10 +453,16 @@ impl RecallSlots {
             status: RecallSlotStatus::Unbound,
             probes: 0,
             value_terms: Vec::new(),
-            chain: None,
             binding_spans: Vec::new(),
             binding_scope: None,
         }
+    }
+
+    /// A path can ground relations absent from the directly joined cue spans.
+    pub fn needs_path_evidence(&self) -> bool {
+        self.relation
+            .as_ref()
+            .is_some_and(|relation| self.binding_spans.len() > relation.spans.len())
     }
 
     pub fn binding_spans(&self, scope: QueryScope) -> Result<&[BoundSpan], RowPlanError> {
@@ -443,23 +470,6 @@ impl RecallSlots {
             return Err(RowPlanError::ScopeMismatch);
         }
         Ok(&self.binding_spans)
-    }
-
-    /// The relations the cue chains from its bound subjects; `None` unless a
-    /// span joins a subject through a claim reaching an entity and another
-    /// span names relations no claim joins to a subject.
-    #[must_use]
-    pub fn chain(&self) -> Option<&RelationChain> {
-        self.chain.as_ref()
-    }
-
-    /// Whether a path can supply evidence for a relation without a direct binding.
-    #[must_use]
-    pub fn has_unbound_chain_step(&self) -> bool {
-        self.chain
-            .as_ref()
-            .zip(self.relation.as_ref())
-            .is_some_and(|(chain, relation)| chain.depth() > relation.spans().len())
     }
 
     #[must_use]
@@ -924,14 +934,6 @@ impl<'a> RecallSlotInput<'a> {
             return Ok(slots);
         };
         slots.value_terms = cue.terms_outside(resolved.bound);
-        slots.chain = resolved.relation.as_ref().and_then(|_| {
-            RelationChain::plan(
-                chain_anchors(&resolved.subjects),
-                resolved.joined,
-                resolved.pending,
-                ChainAnswer::of(&resolved.class),
-            )
-        });
         slots.binding_spans = resolved.binding_spans;
         slots.binding_scope = Some(self.scope);
         slots.subjects = resolved.subjects;
@@ -973,7 +975,6 @@ impl<'a> RecallSlotInput<'a> {
                 .as_ref()
                 .map_or(0, |relation| relation.senses.len()) as u64,
             answer_values = slots.answer.values.len() as u64,
-            chain_steps = slots.chain.as_ref().map_or(0, RelationChain::depth) as u64,
             "recall slots bound"
         );
         Ok(slots)
@@ -1059,8 +1060,6 @@ impl Binding<'_, '_> {
         let subject_words = occupied;
         let mut values = BTreeSet::new();
         let mut unjoined = 0;
-        let mut joined_steps = Vec::new();
-        let mut pending = Vec::new();
         let mut roles = Join::default();
         let mut binding_spans = Vec::new();
         let relation = match stopped {
@@ -1077,17 +1076,6 @@ impl Binding<'_, '_> {
                         Joined::Spans(mut join) => {
                             unjoined = join.unjoined;
                             binding_spans = std::mem::take(&mut join.binding_spans);
-                            if let (Some(joined), Some(continuations)) = (
-                                std::mem::take(&mut join.joined)
-                                    .into_iter()
-                                    .collect::<Option<Vec<_>>>(),
-                                std::mem::take(&mut join.pending)
-                                    .into_iter()
-                                    .collect::<Option<Vec<_>>>(),
-                            ) {
-                                joined_steps = joined;
-                                pending = continuations;
-                            }
                             let relation = RelationSlot::new(std::mem::take(&mut join.spans));
                             if relation.is_some() {
                                 values = std::mem::take(&mut join.values);
@@ -1175,8 +1163,6 @@ impl Binding<'_, '_> {
         Ok(Some(ResolvedSpans {
             subjects,
             relation,
-            joined: joined_steps,
-            pending,
             binding_spans,
             values: values.into_iter().collect(),
             head,
@@ -1253,7 +1239,6 @@ impl Binding<'_, '_> {
             let mut stated_texts = Vec::new();
             let mut unresolved_text = false;
             let mut ends: Option<StepEnds> = None;
-            let mut reaches_entity = false;
             for &operand in operands {
                 if senses.is_empty() {
                     break;
@@ -1281,7 +1266,6 @@ impl Binding<'_, '_> {
                             .values()
                             .iter()
                             .any(|value| matches!(value, StoredValue::Entity(_)));
-                        reaches_entity |= entity_endpoint;
                         endpoint_roles.push(EndpointRole::new(
                             operand,
                             link.predicate(),
@@ -1326,10 +1310,6 @@ impl Binding<'_, '_> {
                             LinkEnd::Object => StepEnds::Object,
                         };
                         ends = Some(ends.map_or(end, |ends| ends.union(end)));
-                        reaches_entity |= link
-                            .values()
-                            .iter()
-                            .any(|value| matches!(value, StoredValue::Entity(_)));
                         join.values.extend(link.values().iter().cloned());
                     }
                 }
@@ -1346,16 +1326,6 @@ impl Binding<'_, '_> {
             match ends {
                 Some(ends) if !joined.is_empty() => {
                     let joined: Vec<_> = joined.into_iter().collect();
-                    if anchored {
-                        join.joined.push(
-                            ChainStep::new(tokens.clone(), joined.clone(), ends)
-                                .map(|step| JoinedStep::new(step, reaches_entity))
-                                .and_then(|step| step.with_continuation(senses)),
-                        );
-                    } else {
-                        join.pending
-                            .push(ChainStep::new(tokens.clone(), senses, StepEnds::Either));
-                    }
                     join.spans.push(RelationSpan {
                         tokens,
                         senses: joined,
@@ -1364,10 +1334,6 @@ impl Binding<'_, '_> {
                 }
                 _ => {
                     join.unjoined |= mask(&tokens);
-                    if !senses.is_empty() {
-                        join.pending
-                            .push(ChainStep::new(tokens, senses, StepEnds::Either));
-                    }
                 }
             }
         }
@@ -1550,10 +1516,6 @@ struct Join {
     values: BTreeSet<StoredValue>,
     /// The unjoined spans' words, as a word mask.
     unjoined: u64,
-    /// Spans that can start a walk, with their continuation senses.
-    joined: Vec<Option<JoinedStep>>,
-    /// Spans that can only continue a walk.
-    pending: Vec<Option<ChainStep>>,
     /// Per bound operand, the ends it holds in the joining claims.
     operand_ends: Vec<(EntityId, StepEnds)>,
 }
@@ -1588,8 +1550,6 @@ impl Join {
 struct ResolvedSpans {
     subjects: Vec<SubjectOperand>,
     relation: Option<RelationSlot>,
-    joined: Vec<JoinedStep>,
-    pending: Vec<ChainStep>,
     binding_spans: Vec<BoundSpan>,
     values: Vec<StoredValue>,
     head: Option<Range<usize>>,
@@ -1758,29 +1718,6 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
         1 => SlotResolution::Resolved(values.into_iter().next().expect("one exact slot value")),
         _ => SlotResolution::Ambiguous(values.into_iter().collect()),
     }
-}
-
-/// A walk start per bound subject operand: one for a resolved subject, one
-/// per alternative of an ambiguous one, each with the operand's cue words.
-fn chain_anchors(subjects: &[SubjectOperand]) -> Vec<(ChainAnchor, Option<Range<usize>>)> {
-    subjects
-        .iter()
-        .enumerate()
-        .flat_map(|(operand, subject)| {
-            let entities: &[EntityId] = match &subject.entity {
-                SlotResolution::Unknown => &[],
-                SlotResolution::Resolved(entity) => std::slice::from_ref(entity),
-                SlotResolution::Ambiguous(entities) => entities,
-            };
-            let alternatives = u8::try_from(entities.len()).unwrap_or(u8::MAX);
-            entities.iter().map(move |entity| {
-                (
-                    ChainAnchor::new(*entity, operand, alternatives),
-                    subject.tokens.clone(),
-                )
-            })
-        })
-        .collect()
 }
 
 fn into_slot<T>(found: InventoryMatch<T>) -> SlotResolution<T> {

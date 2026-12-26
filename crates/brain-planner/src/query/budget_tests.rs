@@ -246,17 +246,18 @@ fn truncation_survives_downstream_exhaustion() {
     let mut grant = frontier(1, 32, &cancel);
     grant.mark_incomplete(IncompleteReason::ApproximateSource);
     grant.mark_incomplete(IncompleteReason::IncompleteSource);
+    let free = grant.remaining_frontier();
     let mut cursor = seek
         .execute(&filter, IndexKey::Entities, project_entity, &mut grant)
         .unwrap();
-    let free = cursor.budget().remaining_frontier();
     assert!(matches!(cursor.next().unwrap(), RowStep::Exhausted));
     let Completion::Incomplete(reasons) = cursor.completion() else {
         panic!("coverage loss lost")
     };
     assert!(reasons.contains(IncompleteReason::ApproximateSource));
     assert!(reasons.contains(IncompleteReason::IncompleteSource));
-    assert_eq!(cursor.budget().remaining_frontier(), free);
+    drop(cursor);
+    assert_eq!(grant.remaining_frontier(), free);
 
     let mut grant = frontier(1, 32, &cancel);
     let plan = leaf();

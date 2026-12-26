@@ -8,10 +8,10 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 
 use crate::executor::QueryDeadline;
 use crate::query::{
-    execute_rows, AggregateExpr, Completion, Depth, Direction, Expansion, Field, IncompleteReason,
-    JoinKey, JoinKind, NullOrder, PathSemantics, ProjectedRow, PullError, QueryStop, ReadRequest,
-    RowPull, RowSource, RowStep, ScalarType, SortDirection, SortKey, TimeAxis, TimeRange,
-    TopKScope, WorkBudget,
+    execute_rows, AggregateExpr, CandidateCoverage, Completion, Depth, Direction, Expansion, Expr,
+    Field, IncompleteReason, JoinKey, JoinKind, NullOrder, PathSemantics, ProjectedRow, PullError,
+    QueryStop, ReadRequest, RowPull, RowSource, RowStep, ScalarType, SortDirection, SortKey,
+    TimeAxis, TimeRange, TopKScope, WorkBudget,
 };
 
 use super::*;
@@ -655,4 +655,100 @@ fn group_keys_preserve_typed_identity() {
     assert_ne!(actual[0].identity, actual[1].identity);
     assert_ne!(actual[0].identity, actual[2].identity);
     assert_ne!(actual[1].identity, actual[2].identity);
+}
+
+#[test]
+fn truncation_survives_downstream_exhaustion() {
+    let mut fixture = Fixture::new(vec![
+        vec![row(1, vec![entity(1)])],
+        vec![row(10, vec![entity(1), entity(2)])],
+    ]);
+    fixture.incomplete = true;
+    let seeds = fixture.scan("seeds", 0, vec![Field::required(SEED, ENTITY)], vec![]);
+    let edges = fixture.scan(
+        "edges",
+        1,
+        vec![Field::required(FROM, ENTITY), Field::required(TO, ENTITY)],
+        vec![],
+    );
+    let expand = fixture.node(
+        RowOperator::Expand(Expansion {
+            seed: SEED,
+            from: FROM,
+            to: TO,
+            endpoint: END,
+            direction: Direction::Forward,
+            depth: Depth::new(1, 1, NonZeroUsize::MIN).unwrap(),
+            paths: PathSemantics::Simple,
+        }),
+        vec![seeds, edges],
+    );
+    let filter = fixture.node(
+        RowOperator::Filter(Expr::Compare(
+            crate::query::Comparison::Equal,
+            crate::query::Operand::Field(END),
+            crate::query::Operand::Literal(entity(3)),
+        )),
+        vec![expand],
+    );
+    let mut work = budget(100, 1_000, 1 << 20);
+    let mut cursor = execute_rows(&filter, &fixture, &mut work).unwrap();
+    assert!(matches!(cursor.next().unwrap(), RowStep::Exhausted));
+    assert!(
+        matches!(cursor.completion(), Completion::Incomplete(reasons)
+        if reasons.contains(IncompleteReason::IncompleteSource))
+    );
+}
+
+#[test]
+fn fusion_preserves_admitted_rank_and_provenance() {
+    let fixture = Fixture::new(vec![
+        vec![
+            row(10, vec![entity(1), Scalar::Unsigned(1)]),
+            row(11, vec![entity(2), Scalar::Unsigned(2)]),
+        ],
+        vec![
+            row(12, vec![entity(3), Scalar::Unsigned(1)]),
+            row(13, vec![entity(2), Scalar::Unsigned(2)]),
+        ],
+    ]);
+    let mut inputs = Vec::new();
+    for occurrence in 0..2 {
+        let scan = fixture.scan(
+            "candidates",
+            occurrence,
+            vec![
+                Field::required(SEED, ENTITY),
+                Field::required(OTHER, ScalarType::Unsigned),
+            ],
+            vec![ascending(OTHER)],
+        );
+        inputs.push(fixture.node(
+            RowOperator::Rank {
+                keys: Box::new([ascending(OTHER)]),
+                identity: Box::new([SEED]),
+                coverage: CandidateCoverage::Exact,
+            },
+            vec![scan],
+        ));
+    }
+    let plan = fixture.node(
+        RowOperator::Fuse {
+            rrf_k: std::num::NonZeroU32::MIN,
+            candidate_limit: NonZeroUsize::MIN,
+        },
+        inputs,
+    );
+    let mut work = budget(100, 1_000, 1 << 20);
+    let mut cursor = execute_rows(&plan, &fixture, &mut work).unwrap();
+    let RowStep::Row(row) = cursor.next().unwrap() else {
+        panic!("expected a ranked row");
+    };
+    assert_eq!(row.row().value(SEED), Some(&entity(2)));
+    assert_eq!(row.rank_score(), Some(2.0 / 3.0));
+    let mut witnesses = Vec::new();
+    assert!(!cursor.visit_witnesses(&row, |witness| witnesses.push(witness.row().id[0])));
+    assert_eq!(witnesses, [11, 13]);
+    assert!(matches!(cursor.next().unwrap(), RowStep::Exhausted));
+    assert_eq!(cursor.completion(), Completion::Complete);
 }

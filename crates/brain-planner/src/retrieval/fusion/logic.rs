@@ -13,8 +13,8 @@
 //!
 //! A lane's own score magnitude is discarded: only its rank enters the sum.
 
+use crate::query::{fuse_admitted, RankedFusion};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use brain_index::{RankedItem, RankedItemId};
 
@@ -113,53 +113,15 @@ pub fn fuse_recall_rrf(
     reverse: &[RankedItem],
     k: u32,
 ) -> Vec<FusedItem> {
-    fuse_ranked(
-        [
-            (Retriever::Semantic, semantic),
-            (Retriever::Lexical, lexical),
-            (Retriever::Statement, statements),
-            (Retriever::Statement, reverse),
-        ],
-        k,
-    )
-}
-
-fn fuse_ranked<'a>(
-    outputs: impl IntoIterator<Item = (Retriever, &'a [RankedItem])>,
-    k: u32,
-) -> Vec<FusedItem> {
-    let k_f = f64::from(k);
-    let mut accum: HashMap<RankedItemId, FusedItem> = HashMap::new();
-
-    for (retriever, items) in outputs {
-        for item in items {
-            let contribution = 1.0 / (k_f + f64::from(item.rank));
-            let entry = accum.entry(item.id).or_insert_with(|| FusedItem {
-                id: item.id,
-                fused_score: 0.0,
-                contributing: Vec::new(),
-                rerank_score: None,
-            });
-            if retriever == Retriever::Lexical
-                && entry
-                    .contributing
-                    .iter()
-                    .any(|vote| vote.retriever == retriever)
-            {
-                continue;
-            }
-            entry.fused_score += contribution;
-            entry.contributing.push(RetrieverContribution {
-                retriever,
-                rank: item.rank,
-                raw_score: item.score,
-            });
-        }
-    }
-
-    let mut out: Vec<FusedItem> = accum.into_values().collect();
-    sort_by_fused_score(&mut out);
-    out
+    let lanes = [
+        (Retriever::Semantic, semantic),
+        (Retriever::Lexical, lexical),
+        (Retriever::Statement, statements),
+        (Retriever::Statement, reverse),
+    ];
+    let candidates = lanes.iter().map(|(_, lane)| lane.len()).sum();
+    fuse_admitted(&lanes, RankedFusion::new(k, candidates), || Ok(()))
+        .expect("the input lengths bound the fused identities")
 }
 
 /// Sort a fused list into [`RecallRank`] order on `fused_score`. A

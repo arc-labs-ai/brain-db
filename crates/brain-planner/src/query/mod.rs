@@ -16,17 +16,18 @@ pub use budget::{
     OperatorMetrics, QueryBudget, QueryBudgetError, QueryStop, WorkBudget,
 };
 pub use execute::{
-    execute_rows, AdmittedRow, Completion, ProjectedRow, PullError, PulledRow, QueryFault,
-    ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek,
+    attach_reach, entity_occurrences, execute_rows, fuse_admitted, read_error, AdmittedRow,
+    Completion, EventAdjacency, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
+    ReachAdmission, ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek, SeekWork,
 };
 pub use logical::*;
 pub use physical::UnsupportedShape;
 pub use physical::{
     AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
-    ExpansionAccess, InputSide, JoinAccess, PhysicalAccess, PhysicalFuse, PhysicalPlan,
-    PhysicalPlanError, PhysicalRow, PhysicalRowError, PhysicalRowPlan, PhysicalUnary,
-    PlannedRecall, ProvenanceHandle, RowAccess, RowIdentity, RowLookup, RowLoweringError,
-    RowStrategy, UnaryOperator, VersionedRow, Witness, EXACT_RECALL_BUDGET,
+    ExpansionAccess, InputSide, JoinAccess, OccurrenceAccess, PhysicalAccess, PhysicalFuse,
+    PhysicalPlan, PhysicalPlanError, PhysicalRow, PhysicalRowError, PhysicalRowPlan, PhysicalUnary,
+    PlannedRecall, ProvenanceHandle, RankedFusion, RowAccess, RowIdentity, RowLookup,
+    RowLoweringError, RowStrategy, UnaryOperator, VersionedRow, Witness, EXACT_RECALL_BUDGET,
 };
 pub use scope::*;
 pub use stats::{

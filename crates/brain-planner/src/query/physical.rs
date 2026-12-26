@@ -67,6 +67,36 @@ pub struct PhysicalFuse {
     estimate: Estimate,
 }
 
+/// Bounded ranked source fusion over already admitted lane streams.
+#[derive(Clone, Copy)]
+pub struct RankedFusion {
+    k: u32,
+    candidates: usize,
+}
+
+impl RankedFusion {
+    pub const fn new(k: u32, candidates: usize) -> Self {
+        Self { k, candidates }
+    }
+
+    pub const fn smoothing(self) -> u32 {
+        self.k
+    }
+
+    pub const fn candidates(self) -> usize {
+        self.candidates
+    }
+}
+
+/// Runtime access accepted by the occurrence projection.
+#[derive(Clone, Copy)]
+pub enum OccurrenceAccess {
+    /// Read witnesses of the ranked seeds.
+    Witnesses,
+    /// Probe adjacency of bound operands and ranked seeds.
+    Adjacency { fanout: usize, candidates: usize },
+}
+
 /// The execution choice keeps the logical operator's binding and witness contract.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub enum RowStrategy {
@@ -270,8 +300,7 @@ pub struct ProvenanceHandle(pub u32);
 pub struct Witness {
     occurrence: RelationOccurrence,
     row: VersionedRow,
-    source: VersionedRow,
-    span: Span,
+    citation: Option<(VersionedRow, Option<Span>)>,
 }
 
 impl Witness {
@@ -280,6 +309,23 @@ impl Witness {
         row: VersionedRow,
         source: VersionedRow,
         span: Span,
+    ) -> Result<Self, PhysicalRowError> {
+        Self::cited(occurrence, row, source, Some(span))
+    }
+
+    pub fn stored(occurrence: RelationOccurrence, row: VersionedRow) -> Self {
+        Self {
+            occurrence,
+            row,
+            citation: None,
+        }
+    }
+
+    pub fn cited(
+        occurrence: RelationOccurrence,
+        row: VersionedRow,
+        source: VersionedRow,
+        span: Option<Span>,
     ) -> Result<Self, PhysicalRowError> {
         if row.scope != source.scope {
             return Err(PhysicalRowError::ScopeMismatch);
@@ -290,8 +336,7 @@ impl Witness {
         Ok(Self {
             occurrence,
             row,
-            source,
-            span,
+            citation: Some((source, span)),
         })
     }
 
@@ -303,12 +348,12 @@ impl Witness {
         self.row
     }
 
-    pub fn source(self) -> VersionedRow {
-        self.source
+    pub fn source(self) -> Option<VersionedRow> {
+        self.citation.map(|(source, _)| source)
     }
 
-    pub fn span(self) -> Span {
-        self.span
+    pub fn span(self) -> Option<Span> {
+        self.citation.and_then(|(_, span)| span)
     }
 }
 

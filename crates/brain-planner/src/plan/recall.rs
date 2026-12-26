@@ -14,19 +14,17 @@ use super::common::{FilterRule, FilterStage, ShardId, SortKey};
 
 mod aggregate;
 mod bind;
-mod chain;
 mod said_at_window;
 mod slots;
 pub use aggregate::AggregateOperator;
 pub use bind::{bind_cell, BoundRecall, CueProjection};
-pub use chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
     text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, ReadInstant, RecallSlotInput,
     RecallSlotStatus, RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
     ScopedRecallInventory, SlotBindingPlan, SlotInventory, SlotRequest, SlotResolution, SlotStage,
-    SlotStop, SpelledRelation, StoredEntityClass, StoredValue, SubjectOperand, TraversalDirection,
-    MAX_RELATION_SENSES,
+    SlotStop, SpelledRelation, StepEnds, StoredEntityClass, StoredValue, SubjectOperand,
+    TraversalDirection, MAX_RELATION_SENSES,
 };
 
 pub use crate::recall_limits::{

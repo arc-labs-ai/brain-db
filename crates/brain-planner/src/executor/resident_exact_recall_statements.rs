@@ -12,7 +12,7 @@ use crate::executor::{recall_sets, RecallSets, ResidentRecallRead};
 use brain_metadata::StepFar;
 use brain_protocol::ops::memory::OccurrenceQuote;
 
-use super::walk::WalkReport;
+use super::paths::WalkReport;
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 use brain_core::nodes::PropertyValues;

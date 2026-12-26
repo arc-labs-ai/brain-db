@@ -10,20 +10,24 @@ use super::{
     WorkBudget,
 };
 
+mod adjacency;
 mod expand;
 mod identity;
 mod join;
 mod order;
 mod provenance;
+mod rank;
 mod reduce;
 mod runner;
 mod scratch;
 mod seek;
 
+pub use adjacency::{entity_occurrences, EventAdjacency};
 pub use provenance::EvidenceMemory;
+pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, ReadRequest, RowSource};
 
-pub use seek::{AdmittedRow, ScopedSeek};
+pub use seek::{read_error, AdmittedRow, ScopedSeek, SeekWork};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryFault {
@@ -67,12 +71,17 @@ pub struct PulledRow {
     row: PhysicalRow,
     _memory: FrontierReservation,
     proof: provenance::Proof,
+    rank_score: Option<f64>,
     selected: Option<(Box<[RelationOccurrence]>, FrontierReservation)>,
 }
 
 impl PulledRow {
     pub fn row(&self) -> &PhysicalRow {
         &self.row
+    }
+
+    pub fn rank_score(&self) -> Option<f64> {
+        self.rank_score
     }
 
     /// Reports whether citation evidence was omitted independently of row completeness.
@@ -109,6 +118,10 @@ impl<'a> ProjectedRow<'a> {
             memory,
             proof: provenance::Proof::default(),
         })
+    }
+
+    pub fn contract(&self) -> &RowContract {
+        self.contract
     }
 
     pub fn push(&mut self, value: &Scalar) -> Result<(), PullError> {
@@ -208,6 +221,7 @@ impl<'a> ProjectedRow<'a> {
             row,
             _memory: self.memory,
             proof: self.proof,
+            rank_score: None,
             selected: None,
         })
     }

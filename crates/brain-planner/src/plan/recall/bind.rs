@@ -469,13 +469,18 @@ impl Binder {
                 Field::required(member, ENTITY),
                 Field::required(kind, ScalarType::Unsigned),
             ])?,
-            Vec::new(),
+            vec![order(kind), order(member)],
         )?;
-        let classes = RowPlan::new(self.scope, RowOperator::Scan(source), Vec::new())?;
-        let classes = filter(
+        let classes = RowPlan::new(
             self.scope,
-            equal(kind, Scalar::Unsigned(u64::from(class.raw()))),
-            classes,
+            RowOperator::Seek {
+                source,
+                constraint: SeekConstraint::Prefix(Box::new([(
+                    kind,
+                    Scalar::Unsigned(u64::from(class.raw())),
+                )])),
+            },
+            Vec::new(),
         )?;
         RowPlan::new(
             self.scope,
@@ -679,5 +684,5 @@ fn project(scope: QueryScope, input: RowPlan, values: Vec<Var>) -> Result<RowPla
 }
 
 #[cfg(test)]
-#[path = "chain_tests.rs"]
+#[path = "bind_tests.rs"]
 mod tests;
