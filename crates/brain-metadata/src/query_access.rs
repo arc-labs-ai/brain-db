@@ -9,9 +9,9 @@ use brain_core::{
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::claim_version_postings::ClaimPostings;
-use crate::tables::entity::{ENTITIES_TABLE, EntityMetadata};
+use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use crate::tables::entity_mention::{EntityKeys, NameTag};
-use crate::tables::memory::{MemoryMetadata, MemoryVersion, RAW_MEMORIES_TABLE, decode_memory_row};
+use crate::tables::memory::{decode_memory_row, MemoryMetadata, MemoryVersion, RAW_MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::StatementVersionError;
 use crate::tables::{ArchiveBytes, StoredRowDecodeError};

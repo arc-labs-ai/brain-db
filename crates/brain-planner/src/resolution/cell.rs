@@ -21,7 +21,7 @@
 
 use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
 use brain_metadata::query_access::{
-    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedRead, ScopedReadError,
+    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ReadWork, ScopedRead, ScopedReadError,
 };
 use brain_metadata::statement::statements_contesting;
 use brain_metadata::{

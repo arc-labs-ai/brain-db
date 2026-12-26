@@ -10,8 +10,8 @@ use super::cursor::{Candidate, CandidateRefusal};
 use super::{ClaimEnd, CursorItem, IndexKey, ReadBudget, ScopedRead, ScopedReadError};
 use crate::tables::entity_mention::MentionKeyError;
 use crate::tables::statement::{
-    StatementMetadata, StatementVersion, StatementVersionError, decode_object,
-    statement_from_metadata, subject_from_bytes,
+    decode_object, statement_from_metadata, subject_from_bytes, StatementMetadata,
+    StatementVersion, StatementVersionError,
 };
 use crate::{RecordStamp, VersionId, VersionRow};
 
