@@ -51,6 +51,7 @@ mod disk_ivf_build;
 pub mod disk_ivf_fixture;
 mod disk_ivf_keys;
 mod disk_ivf_pending;
+mod disk_ivf_recentre;
 mod disk_ivf_rows;
 mod disk_ivf_tail;
 mod hype;

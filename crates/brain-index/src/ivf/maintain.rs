@@ -48,46 +48,74 @@ pub struct Recentred {
 
 impl Recentred {
     fn around<'a>(centroid: [f32; D], vectors: impl Iterator<Item = &'a [f32; D]>) -> Self {
-        let radius_squared = vectors
-            .map(|vector| {
-                vector
-                    .iter()
-                    .zip(&centroid)
-                    .map(|(&x, &y)| {
-                        let delta = f64::from(x) - f64::from(y);
-                        delta * delta
-                    })
-                    .sum::<f64>()
-            })
-            .fold(0.0, f64::max);
-        Self {
-            centroid,
-            radius: radius_squared.sqrt() as f32,
+        let mut radius = ListRadius::new(&centroid);
+        for vector in vectors {
+            radius.add(vector);
         }
+        let radius = radius.finish();
+        Self { centroid, radius }
     }
 }
 
-struct Mean {
+/// Accumulates a list's exact member radius around its published f32 centre.
+pub struct ListRadius<'a> {
+    centroid: &'a [f32; D],
+    squared: f64,
+}
+
+impl<'a> ListRadius<'a> {
+    pub fn new(centroid: &'a [f32; D]) -> Self {
+        Self {
+            centroid,
+            squared: 0.0,
+        }
+    }
+
+    pub fn add(&mut self, vector: &[f32; D]) {
+        let squared = vector
+            .iter()
+            .zip(self.centroid)
+            .map(|(&x, &y)| {
+                let delta = f64::from(x) - f64::from(y);
+                delta * delta
+            })
+            .sum::<f64>();
+        self.squared = self.squared.max(squared);
+    }
+
+    pub fn finish(self) -> f32 {
+        self.squared.sqrt() as f32
+    }
+}
+
+/// Accumulates a centroid without retaining the list's member vectors.
+pub struct ListMean {
     sums: [f64; D],
     rows: usize,
 }
 
-impl Mean {
-    fn new() -> Self {
+impl Default for ListMean {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListMean {
+    pub fn new() -> Self {
         Self {
             sums: [0.0; D],
             rows: 0,
         }
     }
 
-    fn push(&mut self, vector: &[f32; D]) {
+    pub fn push(&mut self, vector: &[f32; D]) {
         for (sum, &lane) in self.sums.iter_mut().zip(vector) {
             *sum += f64::from(lane);
         }
         self.rows += 1;
     }
 
-    fn finish(self) -> Option<[f32; D]> {
+    pub fn finish(self) -> Option<[f32; D]> {
         if self.rows == 0 {
             return None;
         }
@@ -96,7 +124,7 @@ impl Mean {
 }
 
 fn summarise<'a>(vectors: impl Iterator<Item = &'a [f32; D]> + Clone) -> Option<Recentred> {
-    let mut mean = Mean::new();
+    let mut mean = ListMean::new();
     for vector in vectors.clone() {
         mean.push(vector);
     }
@@ -168,7 +196,7 @@ fn two_means<K>(
         })
         .collect();
     loop {
-        let [mut kept, mut added] = [Mean::new(), Mean::new()];
+        let [mut kept, mut added] = [ListMean::new(), ListMean::new()];
         for (&(_, vector), &is_added) in members.iter().zip(&sides) {
             let mean = if is_added { &mut added } else { &mut kept };
             mean.push(vector);

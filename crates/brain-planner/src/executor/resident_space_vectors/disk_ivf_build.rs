@@ -14,6 +14,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use brain_core::{MemoryId, SubjectId, VECTOR_DIM};
 use brain_index::ivf::chunk::{self, ChunkError as LayoutError, ChunkRow};
+use brain_index::ivf::maintain::{ListMean, ListRadius};
 use brain_index::ivf::{squared_distance, Centroids, IvfError};
 use brain_index::rabitq::{CodeBits, RabitqEncoder, RabitqError, RotatedCentroid, Rotation};
 use brain_index::SeededStream;
@@ -57,6 +58,18 @@ pub enum BuildError {
     ChangedSnapshot,
     #[error(transparent)]
     Placement(#[from] VectorPointerOpError),
+    #[error("the index has no matching published view to re-centre")]
+    RecentreSource,
+    #[error("the build snapshot is ahead of the active list checkpoint")]
+    RecentreCheckpoint,
+    #[error("chunk {pointer:?} cannot be opened: {source}")]
+    ChunkOpen {
+        pointer: ChunkPointer,
+        #[source]
+        source: super::ChunkOpenRefused,
+    },
+    #[error("chunk {0:?} does not match its directory")]
+    ChunkDirectory(ChunkPointer),
     #[error("a list holds more codes than a chunk counts")]
     TooManyCodes,
     #[error(transparent)]
@@ -145,7 +158,9 @@ impl BuildWorkspace {
             2 * size_of::<Vector>() + size_of::<[f64; VECTOR_DIM]>() + 2 * size_of::<usize>();
         let truth = size_of::<CalibrationQuery>()
             .saturating_add(depth.saturating_mul(size_of::<Neighbour>()));
-        let assign_list = 3 * size_of::<Vector>() + size_of::<RotatedCentroid>();
+        let assign_list =
+            (3 * size_of::<Vector>() + size_of::<RotatedCentroid>() + size_of::<ListRadius<'_>>())
+                .max(size_of::<ListMean>() + 2 * size_of::<Vector>());
         // The reservoir is dropped before list rows and their manifest are serialized.
         let list_output = size_of::<ListRow>() + 6 * size_of::<Vector>();
         let sample_bytes = |rows: NonZeroUsize| {
@@ -454,19 +469,36 @@ pub fn build_base(
     {
         return Err(BuildError::ForeignGeneration);
     }
+    // The trained centres decide list membership. Published geometry is
+    // computed from precisely those memberships, including when training
+    // kept an empty centre or a sample row changed its tie-broken list.
+    let mut means: Vec<_> = (0..centroids.len()).map(|_| ListMean::new()).collect();
+    visit_vectors(snapshot, |_, _, model, vector| {
+        if model != rows.model {
+            return Err(BuildError::ChangedSnapshot);
+        }
+        means[centroids.nearest(&vector).get() as usize].push(&vector);
+        Ok(())
+    })?;
+    let geometry = Centroids::from_rows(
+        means
+            .into_iter()
+            .map(|mean| mean.finish().unwrap_or([0.0; VECTOR_DIM]))
+            .collect(),
+    )?;
     let queries = calibration.queries(sample);
     let mut truth = CalibrationTruth::new(&rows.reservoir, calibration, count, queries);
 
     let bits = CodeBits::new(DISK_IVF_CODE_BITS)?;
     let encoder = RabitqEncoder::new(Rotation::from_seed(seed), bits);
-    let centers = centroids
+    let centers = geometry
         .rows()
         .iter()
         .map(|centroid| RotatedCentroid::new(encoder.rotation(), centroid))
         .collect::<Result<Vec<_>, _>>()?;
     let mut list_codes = vec![0_u64; centroids.len()];
-    let mut radii = vec![0_f32; centroids.len()];
-    let mut commit = PlacementCommit::new(sequence);
+    let mut radii: Vec<_> = geometry.rows().iter().map(ListRadius::new).collect();
+    let mut commit = PlacementCommit::for_member_geometry(sequence);
     let mut writer = store.chunk_writer()?;
     let mut output = Chunks::new(rows.workspace.batch_rows, rows.workspace.directory_entries);
     let mut assigned = 0;
@@ -476,9 +508,8 @@ pub fn build_base(
         }
         assigned += 1;
         let list = centroids.nearest(&vector).get();
-        let centroid = &centroids.rows()[list as usize];
         let center = &centers[list as usize];
-        radii[list as usize] = radii[list as usize].max(squared_distance(&vector, centroid).sqrt());
+        radii[list as usize].add(&vector);
         list_codes[list as usize] += 1;
         truth.observe(&rows.reservoir, memory, list, &vector);
         commit.place(memory, list);
@@ -505,7 +536,7 @@ pub fn build_base(
     drop(writer);
     drop(centers);
 
-    let curve = truth.curve(&rows.reservoir, &centroids)?;
+    let curve = truth.curve(&rows.reservoir, &geometry)?;
     let lists = NonZeroU64::new(centroids.len() as u64).unwrap_or(NonZeroU64::MIN);
     let summary = BaseSummary {
         lists: lists.get(),
@@ -518,11 +549,11 @@ pub fn build_base(
         calibrated_depth: lists_for_target(curve.points(), calibration.target, lists),
     };
     drop(rows.reservoir);
-    let lists = centroids
+    let lists = geometry
         .rows()
         .iter()
-        .zip(radii.iter().zip(&list_codes))
-        .map(|(centroid, (&radius, &codes))| ListRow::new(*centroid, radius, codes, 0))
+        .zip(radii.into_iter().zip(&list_codes))
+        .map(|(centroid, (radius, &codes))| ListRow::new(*centroid, radius.finish(), codes, 0))
         .collect::<Result<Vec<_>, _>>()?;
     let payload = ManifestPayload::Base {
         erasure_epoch: rows.erasure_epoch,

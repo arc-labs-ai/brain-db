@@ -19,6 +19,9 @@ use super::vector_pointer::{VectorPointer, MEMORY_VECTOR_POINTERS_TABLE};
 /// Big-endian memory ID to IVF list and manifest sequence of placement.
 const MEMORY_IVF_LIST: TableDefinition<[u8; 16], (u32, u64)> =
     TableDefinition::new("__memory_ivf_list");
+/// Latest publication whose geometry comes exclusively from its list members.
+const MEMORY_IVF_MEMBER_GEOMETRY: TableDefinition<(), u64> =
+    TableDefinition::new("__memory_ivf_member_geometry");
 /// Singleton manifest sequence whose placements have been committed.
 const MEMORY_IVF_APPLIED: TableDefinition<(), u64> = TableDefinition::new("__memory_ivf_applied");
 /// IVF list to the number of codes removed from records since its last rewrite.
@@ -167,11 +170,58 @@ pub fn pending_erasure_lists(
         .collect()
 }
 
+/// Visit the durable list checkpoint without allocating a page of placements.
+pub fn visit_pending_erasure_lists(
+    rtxn: &ReadTransaction,
+    mut visit: impl FnMut(u32, u64),
+) -> Result<(), MemoryIvfListError> {
+    let table = rtxn.open_table(MEMORY_IVF_ERASURE_LISTS)?;
+    for row in table.iter()? {
+        let (list, epoch) = row?;
+        visit(list.value(), epoch.value());
+    }
+    Ok(())
+}
+
+/// Whether this publication's centroids were derived from their own lists.
+pub fn has_ivf_member_geometry(
+    rtxn: &ReadTransaction,
+    sequence: u64,
+) -> Result<bool, MemoryIvfListError> {
+    let table = match rtxn.open_table(MEMORY_IVF_MEMBER_GEOMETRY) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let certified = table.get(())?.is_some_and(|row| row.value() == sequence);
+    Ok(certified)
+}
+
+/// Clear the list work covered by a durably retired replacement. A later
+/// erasure can have touched the same list before that retirement completed.
+pub fn clear_erasure_lists_through(
+    wtxn: &WriteTransaction,
+    epoch: u64,
+) -> Result<(), MemoryIvfListError> {
+    let mut table = wtxn.open_table(MEMORY_IVF_ERASURE_LISTS)?;
+    for row in table.extract_if(.., |_, touched| touched <= epoch)? {
+        row?;
+    }
+    Ok(())
+}
+
 /// Placements and list rewrites belonging to one published manifest sequence.
 pub struct PlacementCommit {
     sequence: u64,
     placed: Vec<(MemoryId, u32)>,
     rewritten: Vec<u32>,
+    geometry: PublishedGeometry,
+}
+
+enum PublishedGeometry {
+    Uncertified,
+    Members,
+    Recentred { source: u64 },
 }
 
 impl PlacementCommit {
@@ -180,6 +230,30 @@ impl PlacementCommit {
             sequence,
             placed: Vec::new(),
             rewritten: Vec::new(),
+            geometry: PublishedGeometry::Uncertified,
+        }
+    }
+
+    /// A base whose geometric summaries were accumulated over its placements.
+    pub fn for_member_geometry(sequence: u64) -> Self {
+        Self {
+            geometry: PublishedGeometry::Members,
+            ..Self::new(sequence)
+        }
+    }
+
+    /// A standalone base that rewrites geometry and preserves list IDs.
+    pub fn recentered(sequence: u64, source: u64) -> Self {
+        Self {
+            geometry: PublishedGeometry::Recentred { source },
+            ..Self::new(sequence)
+        }
+    }
+
+    pub fn recentered_from(&self) -> Option<u64> {
+        match self.geometry {
+            PublishedGeometry::Recentred { source } => Some(source),
+            PublishedGeometry::Members | PublishedGeometry::Uncertified => None,
         }
     }
 
@@ -351,7 +425,7 @@ pub fn commit_manifest_placements(
     let result = write_placements(
         wtxn,
         commit.sequence,
-        replaces_base.then_some(commit.sequence),
+        (replaces_base && commit.recentered_from().is_none()).then_some(commit.sequence),
         |writer| {
             for &(memory, list) in &commit.placed {
                 writer.place(memory, list, commit.sequence)?;
@@ -364,6 +438,10 @@ pub fn commit_manifest_placements(
         for &list in &commit.rewritten {
             dead.remove(list)?;
         }
+    }
+    if !matches!(commit.geometry, PublishedGeometry::Uncertified) {
+        wtxn.open_table(MEMORY_IVF_MEMBER_GEOMETRY)?
+            .insert((), commit.sequence)?;
     }
     Ok(result)
 }
