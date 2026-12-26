@@ -2476,7 +2476,6 @@ mod tests {
     struct ForgetCase {
         id: MemoryId,
         hard: bool,
-        forget_lsn: u64,
         forget_ts: u64,
         forget_byte: u8,
     }
@@ -2582,8 +2581,8 @@ mod tests {
         }
     }
 
-    /// Reopening after encode and replaying grouped forgets in randomized
-    /// order preserves soft-forgotten payloads and purges hard-forgotten
+    /// Reopening after encode and replaying a WAL of randomized grouped
+    /// forgets preserves soft-forgotten payloads and purges hard-forgotten
     /// payloads. Repeating the same replay preserves the resulting state.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2617,8 +2616,6 @@ mod tests {
                     cases.push(ForgetCase {
                         id,
                         hard: rng.coin(),
-                        // Forget groups are stamped after the encode prefix.
-                        forget_lsn: (n as u64) + 1 + i as u64,
                         forget_ts: TS + 1_000 + i as u64,
                         // Offset well past the ENCODE request bytes so the
                         // FORGET idempotency rows never clobber ENCODE rows.
@@ -2628,8 +2625,8 @@ mod tests {
                 // db dropped here → crash before checkpoint.
             }
 
-            // Randomize FORGET replay order (Fisher-Yates) to prove the
-            // convergence is order-independent.
+            // Assign WAL positions after randomizing which memory each
+            // FORGET names.
             let mut order: Vec<usize> = (0..n).collect();
             for i in (1..n).rev() {
                 let j = rng.below(i + 1);
@@ -2643,8 +2640,9 @@ mod tests {
                 .open_for_replay(std::num::NonZeroUsize::new(1024 * 1024).unwrap())
                 .unwrap();
             let replay = |db: &MetadataDb| {
-                for &idx in &order {
+                for (position, &idx) in order.iter().enumerate() {
                     let c = &cases[idx];
+                    let forget_lsn = (n + position + 1) as u64;
                     let mode = if c.hard {
                         ForgetMode::Hard
                     } else {
@@ -2657,12 +2655,12 @@ mod tests {
                         c.forget_ts,
                     )
                     .unwrap();
-                    let group = lifecycle_group(&pin, c.forget_lsn, c.forget_ts, member);
+                    let group = lifecycle_group(&pin, forget_lsn, c.forget_ts, member);
                     pin.commit_space_transaction_without_keys(
                         db,
                         scope_of(1).0,
                         active,
-                        Lsn(c.forget_lsn),
+                        Lsn(forget_lsn),
                         &group,
                     )
                     .unwrap();

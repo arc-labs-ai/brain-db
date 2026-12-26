@@ -2182,10 +2182,11 @@ impl PublishedSpaceRecords {
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let commit_status = insert_space_txn_receipt(&txn, commit_receipt)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        let scope = RowScope::new(namespace, identity.space());
+        let already_published = txn.covers_replayed_phase(scope, lsn).map_err(transient)?;
         let mut receipts = Vec::with_capacity(transaction.operations().len());
-        if commit_status == SpaceTxnReceiptInsert::Inserted {
+        if commit_status == SpaceTxnReceiptInsert::Inserted && !already_published {
             let mut history = HashMap::<MemoryId, Vec<HistoryEvent>>::new();
-            let scope = RowScope::new(namespace, identity.space());
             for (ordinal, member) in (0u32..).zip(transaction.members()) {
                 txn.with_graph_versions(scope, transient, |txn| {
                     match member.payload() {
@@ -5928,12 +5929,13 @@ mod tests {
             .unwrap();
             let transaction =
                 SpaceTransactionPayload::decode(&transaction.encode_to_bytes()).unwrap();
-            pin.commit_space_transaction_without_keys(
+            pin.commit_space_transaction_with_keys(
                 &db,
                 NAMESPACE,
                 active,
                 Lsn(42),
                 &transaction,
+                &crate::tables::entity_mention::fixture_entity_keys(),
             )
             .unwrap();
 
@@ -6040,6 +6042,7 @@ mod tests {
                 AT + 2,
             )
             .unwrap();
+            let keys = fixture_entity_keys();
             for (position, tag, at, member) in [(42, 15, AT + 1, forget), (43, 17, AT + 2, restore)]
             {
                 let group = SpaceTransactionPayload::new_group(
@@ -6050,12 +6053,13 @@ mod tests {
                 )
                 .unwrap();
                 for _ in 0..2 {
-                    pin.commit_space_transaction_without_keys(
+                    pin.commit_space_transaction_with_keys(
                         &db,
                         NAMESPACE,
                         active,
                         Lsn(position),
                         &group,
+                        &keys,
                     )
                     .unwrap();
                 }

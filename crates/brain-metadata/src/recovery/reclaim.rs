@@ -1598,6 +1598,8 @@ mod tests {
             ("slot_versions", 1),
             // The recovery watermark occupies one row, rewritten in place.
             ("next_lsn", 0),
+            ("__space_record_publications", 1),
+            ("version_publications", 1),
             // The generation's count revision row, first written by the residual
             // link's counts and advanced in place by reclamation.
             ("memory_counts_records_revisions", 1),

@@ -1032,7 +1032,7 @@ mod tests {
         let ty = seed_prereqs(&db, &[1, 2], false);
         // Seed one live relation so the sidecar table exists.
         db.apply(
-            TS,
+            98,
             TS,
             &WalPayload::RelationLink(sample_relation_link(40, SessionId::from(31), ty)),
         )
@@ -1082,7 +1082,7 @@ mod tests {
             ));
         let ty = seed_prereqs(&db, &[1, 2], false);
         db.apply(
-            TS,
+            99,
             TS,
             &WalPayload::RelationLink(sample_relation_link(42, SessionId::from(31), ty)),
         )
@@ -1162,9 +1162,9 @@ mod tests {
         let mut retired = sample_relation_link(61, SessionId::from(31), ty);
         retired.to = NodeRef::Entity(entity_id(3));
         let (defended_id, retired_id) = (defended.relation_id, retired.relation_id);
-        db.apply(TS, TS, &WalPayload::RelationLink(defended))
+        db.apply(68, TS, &WalPayload::RelationLink(defended))
             .unwrap();
-        db.apply(TS + 1, TS + 1, &WalPayload::RelationLink(retired))
+        db.apply(69, TS + 1, &WalPayload::RelationLink(retired))
             .unwrap();
 
         let sibling = RowScope::from_bytes(NamespaceId::from(5).raw(), [9; 16]);
