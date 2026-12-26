@@ -545,3 +545,7 @@ pub use lower::{
 #[path = "row_lower.rs"]
 mod row_lower;
 pub use row_lower::RowLoweringError;
+
+#[cfg(test)]
+#[path = "execute/relational_tests.rs"]
+mod relational_execution_tests;

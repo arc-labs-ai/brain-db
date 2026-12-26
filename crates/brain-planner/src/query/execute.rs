@@ -5,11 +5,23 @@ use brain_metadata::query_access::ScopedReadError;
 
 use super::{
     BindingError, CandidateCoverage, Expr, FrontierReservation, IncompleteReason,
-    IncompleteReasons, PhysicalRow, PhysicalRowError, PhysicalRowPlan, QueryStop, RowContract,
-    RowIdentity, RowOperator, Scalar, Truth, WorkBudget,
+    IncompleteReasons, PhysicalRow, PhysicalRowError, PhysicalRowPlan, QueryStop,
+    RelationOccurrence, RowContract, RowIdentity, RowOperator, Scalar, Truth, Var, Witness,
+    WorkBudget,
 };
 
+mod expand;
+mod identity;
+mod join;
+mod order;
+mod provenance;
+mod reduce;
+mod runner;
+mod scratch;
 mod seek;
+
+pub use provenance::EvidenceMemory;
+pub use runner::{execute_rows, ReadRequest, RowSource};
 
 pub use seek::{AdmittedRow, ScopedSeek};
 
@@ -21,6 +33,12 @@ pub enum QueryFault {
     UnsupportedOperator(&'static str),
     #[error("admitted storage row does not match its version identity")]
     InvalidVersion,
+    #[error("source row differs from its declared shape or evidence occurrence")]
+    SourceContract,
+    #[error("physical strategy does not match its row operator")]
+    InvalidStrategy,
+    #[error("aggregate count exceeds the unsigned result type")]
+    CountOverflow,
     #[error(transparent)]
     Read(#[from] ScopedReadError),
     #[error(transparent)]
@@ -48,11 +66,24 @@ impl From<BindingError> for PullError {
 pub struct PulledRow {
     row: PhysicalRow,
     _memory: FrontierReservation,
+    proof: provenance::Proof,
+    selected: Option<(Box<[RelationOccurrence]>, FrontierReservation)>,
 }
 
 impl PulledRow {
     pub fn row(&self) -> &PhysicalRow {
         &self.row
+    }
+
+    /// Reports whether citation evidence was omitted independently of row completeness.
+    pub fn visit_witnesses(&self, budget: &mut WorkBudget, visitor: impl FnMut(Witness)) -> bool {
+        self.proof.visit(
+            self.selected
+                .as_ref()
+                .map(|(selected, _)| selected.as_ref()),
+            budget,
+            visitor,
+        )
     }
 }
 
@@ -61,10 +92,11 @@ pub struct ProjectedRow<'a> {
     contract: &'a RowContract,
     values: Vec<Scalar>,
     memory: FrontierReservation,
+    proof: provenance::Proof,
 }
 
 impl<'a> ProjectedRow<'a> {
-    fn new(contract: &'a RowContract, budget: &WorkBudget) -> Result<Self, QueryStop> {
+    pub fn new(contract: &'a RowContract, budget: &WorkBudget) -> Result<Self, QueryStop> {
         let arity = contract.shape().fields().len();
         let bytes = arity
             .checked_mul(size_of::<Scalar>())
@@ -75,6 +107,7 @@ impl<'a> ProjectedRow<'a> {
             contract,
             values: Vec::with_capacity(arity),
             memory,
+            proof: provenance::Proof::default(),
         })
     }
 
@@ -121,21 +154,70 @@ impl<'a> ProjectedRow<'a> {
         Ok(self.field()?.scalar_type().require(kind)?)
     }
 
-    fn finish(self, identity: RowIdentity) -> Result<PulledRow, QueryFault> {
+    pub fn witness(&mut self, witness: Witness, budget: &mut WorkBudget) -> Result<(), PullError> {
+        if witness.row().scope != self.contract.scope()
+            || !self.contract.occurrences().contains(&witness.occurrence())
+        {
+            return Err(QueryFault::SourceContract.into());
+        }
+        self.proof = std::mem::take(&mut self.proof)
+            .then(provenance::Proof::witness(witness, budget)?, budget)?;
+        Ok(())
+    }
+
+    pub fn mark_evidence_omitted(&mut self) {
+        self.proof.mark_omitted();
+    }
+
+    fn with_proof(mut self, proof: provenance::Proof) -> Self {
+        self.proof = proof;
+        self
+    }
+
+    fn derived(self, identity: &identity::Identity) -> Result<PulledRow, PullError> {
+        Ok(self.copy_identity_bytes(identity.bytes())?)
+    }
+
+    fn copy_identity_bytes(mut self, bytes: &[u8]) -> Result<PulledRow, PullError> {
+        self.memory.grow(bytes.len())?;
+        Ok(self.finish_reserved(RowIdentity::Derived(bytes.into()))?)
+    }
+
+    fn copy_identity(self, identity: &RowIdentity) -> Result<PulledRow, PullError> {
+        match identity {
+            RowIdentity::Stored(row) => Ok(self.finish_reserved(RowIdentity::Stored(*row))?),
+            RowIdentity::Derived(bytes) => self.copy_identity_bytes(bytes),
+        }
+    }
+
+    pub fn finish(mut self, identity: RowIdentity) -> Result<PulledRow, PullError> {
+        if let RowIdentity::Derived(bytes) = &identity {
+            self.memory.grow(bytes.len())?;
+        }
+        Ok(self.finish_reserved(identity)?)
+    }
+
+    fn finish_reserved(self, identity: RowIdentity) -> Result<PulledRow, QueryFault> {
         let row = PhysicalRow::new(
             self.contract,
             identity,
             self.values.into_boxed_slice(),
-            None,
+            self.proof.handle(),
         )?;
         Ok(PulledRow {
             row,
             _memory: self.memory,
+            proof: self.proof,
+            selected: None,
         })
     }
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "A row transfers its existing frontier reservation without a per-pull allocation."
+)]
 pub enum RowStep {
     Row(PulledRow),
     Exhausted,
@@ -163,7 +245,7 @@ enum CursorState {
 
 /// One consumer can pause after any row and continue against the same pin and grant.
 pub struct RowCursor<'a, P> {
-    input: P,
+    input: Option<P>,
     budget: &'a mut WorkBudget,
     state: CursorState,
     _memory: FrontierReservation,
@@ -175,7 +257,7 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
         let bytes = size_of::<Self>() + size_of::<QueryFault>() + 2 * size_of::<usize>();
         let memory = budget.reserve(bytes)?;
         Ok(Self {
-            input,
+            input: Some(input),
             budget,
             state: CursorState::Active,
             _memory: memory,
@@ -197,7 +279,12 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
             .budget
             .check()
             .map_err(PullError::from)
-            .and_then(|()| self.input.pull(self.budget))
+            .and_then(|()| {
+                self.input
+                    .as_mut()
+                    .expect("active cursor has an input")
+                    .pull(self.budget)
+            })
             .and_then(|step| {
                 if matches!(step, RowStep::Row(_) | RowStep::Exhausted) {
                     self.budget.check()?;
@@ -207,15 +294,18 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
         match step {
             Ok(row @ RowStep::Row(_)) => Ok(row),
             Ok(RowStep::Exhausted) => {
+                self.input = None;
                 self.state = CursorState::Exhausted;
                 Ok(RowStep::Exhausted)
             }
             Ok(RowStep::Stopped(stop)) | Err(PullError::Stopped(stop)) => {
                 self.budget.mark_incomplete(IncompleteReason::Stopped(stop));
+                self.input = None;
                 self.state = CursorState::Stopped(stop);
                 Ok(RowStep::Stopped(stop))
             }
             Err(PullError::Fault(fault)) => {
+                self.input = None;
                 let fault = Rc::new(fault);
                 self.state = CursorState::Faulted(Rc::clone(&fault));
                 Err(fault)
@@ -235,6 +325,11 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
             CursorState::Exhausted => Completion::Complete,
             _ => Completion::Pending,
         }
+    }
+
+    /// Reports whether citation evidence was omitted independently of row completeness.
+    pub fn visit_witnesses(&mut self, row: &PulledRow, visitor: impl FnMut(Witness)) -> bool {
+        row.visit_witnesses(self.budget, visitor)
     }
 
     pub fn budget(&self) -> &WorkBudget {

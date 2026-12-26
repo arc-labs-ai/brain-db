@@ -10,10 +10,13 @@ use brain_metadata::{VersionId, VersionRow};
 use crate::executor::RecordsPhaseSnapshot;
 use crate::query::{
     FrontierReservation, IdentityType, PhysicalRow, PhysicalRowPlan, QueryScope, QueryStop,
-    RowIdentity, RowOperator, Scalar, SeekConstraint, VersionedRow, WorkBudget,
+    RowContract, RowIdentity, RowOperator, Scalar, SeekConstraint, VersionedRow, WorkBudget,
 };
 
-use super::{Filters, ProjectedRow, PullError, QueryFault, RowCursor, RowPull, RowStep};
+use super::{
+    Filters, ProjectedRow, PullError, QueryFault, ReadRequest, RowCursor, RowPull, RowSource,
+    RowStep,
+};
 
 /// A scoped metadata adapter over the admitted generation's existing read transaction.
 pub struct ScopedSeek<'pin> {
@@ -88,8 +91,40 @@ impl<'pin> ScopedSeek<'pin> {
             RowOperator::Seek { constraint, .. } => Some(constraint),
             _ => return Err(QueryFault::UnsupportedOperator(contract.name()).into()),
         };
+        let mut source = self.pull_source(key, contract, constraint, move |admitted, row, _| {
+            project(admitted, row)
+        });
+
+        Ok(RowCursor::new(
+            move |budget: &mut WorkBudget| filters.pull(&mut source, budget),
+            budget,
+        )?)
+    }
+    /// Replayable reads for the physical executor. Binding translates selected
+    /// index names and typed probe values into scoped storage keys.
+    pub fn source<'a>(
+        &'a self,
+        key: impl for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError> + 'a,
+        project: impl Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>
+            + 'a,
+    ) -> impl RowSource + 'a {
+        ScopedSource {
+            read: self,
+            key,
+            project,
+        }
+    }
+
+    fn pull_source<'a>(
+        &'a self,
+        key: IndexKey,
+        contract: &'a RowContract,
+        constraint: Option<&'a SeekConstraint>,
+        mut project: impl FnMut(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>
+            + 'a,
+    ) -> impl RowPull + 'a {
         let mut storage = None;
-        let mut source = move |budget: &mut WorkBudget| {
+        move |budget: &mut WorkBudget| {
             if matches!(constraint, Some(SeekConstraint::Empty)) {
                 budget.charge(1)?;
                 return Ok(RowStep::Exhausted);
@@ -111,7 +146,7 @@ impl<'pin> ScopedSeek<'pin> {
                 };
                 grant.work.charge(contract.shape().fields().len())?;
                 let mut projected = ProjectedRow::new(contract, grant.work)?;
-                project(admitted, &mut projected)?;
+                project(admitted, &mut projected, grant.work)?;
                 let projected = projected.finish(admitted.identity(self.scope)?)?;
                 if let Some(constraint) = constraint {
                     if !matches_constraint(constraint, projected.row(), grant.work)? {
@@ -120,15 +155,42 @@ impl<'pin> ScopedSeek<'pin> {
                 }
                 return Ok(RowStep::Row(projected));
             }
-        };
-        Ok(RowCursor::new(
-            move |budget: &mut WorkBudget| filters.pull(&mut source, budget),
-            budget,
-        )?)
+        }
     }
 }
 
-fn matches_constraint(
+struct ScopedSource<'a, 'pin, K, P> {
+    read: &'a ScopedSeek<'pin>,
+    key: K,
+    project: P,
+}
+
+impl<K, P> RowSource for ScopedSource<'_, '_, K, P>
+where
+    K: for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError>,
+    P: Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<(), PullError>,
+{
+    fn scope(&self) -> QueryScope {
+        self.read.scope
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: ReadRequest<'a, '_>,
+        _: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        let contract = request.contract();
+        let key = (self.key)(request)?;
+        Ok(Box::new(self.read.pull_source(
+            key,
+            contract,
+            None,
+            &self.project,
+        )))
+    }
+}
+
+pub fn matches_constraint(
     constraint: &SeekConstraint,
     row: &PhysicalRow,
     budget: &mut WorkBudget,

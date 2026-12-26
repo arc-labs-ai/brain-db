@@ -16,8 +16,8 @@ pub use budget::{
     OperatorMetrics, QueryBudget, QueryBudgetError, QueryStop, WorkBudget,
 };
 pub use execute::{
-    AdmittedRow, Completion, ProjectedRow, PullError, PulledRow, QueryFault, RowCursor, RowPull,
-    RowStep, ScopedSeek,
+    execute_rows, AdmittedRow, Completion, ProjectedRow, PullError, PulledRow, QueryFault,
+    ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek,
 };
 pub use logical::*;
 pub use physical::UnsupportedShape;

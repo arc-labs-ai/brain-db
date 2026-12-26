@@ -7,6 +7,8 @@ pub use brain_metadata::query_access::CursorStop as QueryStop;
 
 use crate::executor::{QueryDeadline, QueryInterrupted};
 
+use super::execute::EvidenceMemory;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OperatorBudget {
     rows: u64,
@@ -140,6 +142,7 @@ pub enum Estimate {
 pub struct WorkBudget {
     rows: usize,
     work: usize,
+    next_provenance: u32,
     deadline: QueryDeadline,
     frontier: Rc<Frontier>,
 }
@@ -148,6 +151,7 @@ pub struct WorkBudget {
 struct Frontier {
     available: Cell<usize>,
     incomplete: Cell<IncompleteReasons>,
+    evidence: Rc<EvidenceMemory>,
 }
 
 impl Frontier {
@@ -171,17 +175,22 @@ impl WorkBudget {
         deadline: QueryDeadline,
     ) -> Result<Self, QueryStop> {
         // The ledger and the shared frontier cell with its two Rc counts.
-        let ledger_bytes = size_of::<Self>() + size_of::<Frontier>() + 2 * size_of::<usize>();
+        let ledger_bytes = size_of::<Self>()
+            + size_of::<Frontier>()
+            + size_of::<EvidenceMemory>()
+            + 4 * size_of::<usize>();
         let available = frontier_bytes
             .checked_sub(ledger_bytes)
             .ok_or(QueryStop::Frontier)?;
         Ok(Self {
             rows,
             work,
+            next_provenance: 0,
             deadline,
             frontier: Rc::new(Frontier {
                 available: Cell::new(available),
                 incomplete: Cell::default(),
+                evidence: Rc::default(),
             }),
         })
     }
@@ -203,6 +212,18 @@ impl WorkBudget {
             .checked_sub(units)
             .ok_or_else(|| self.frontier.record_stop(QueryStop::Work))?;
         Ok(())
+    }
+
+    /// Citation projection uses remaining work without changing relation completeness.
+    pub fn sample_work(&mut self, units: usize) -> bool {
+        if self.deadline.check().is_err() {
+            return false;
+        }
+        let Some(remaining) = self.work.checked_sub(units) else {
+            return false;
+        };
+        self.work = remaining;
+        true
     }
 
     /// Charge a physically visited candidate before admission or filtering.
@@ -236,6 +257,27 @@ impl WorkBudget {
         Ok(reservation)
     }
 
+    pub fn try_reserve(&self, bytes: usize) -> Option<FrontierReservation> {
+        let available = self.frontier.available.get().checked_sub(bytes)?;
+        self.frontier.available.set(available);
+        Some(FrontierReservation {
+            frontier: Rc::clone(&self.frontier),
+            bytes,
+        })
+    }
+
+    pub fn provenance_slot(&mut self) -> Result<super::ProvenanceHandle, QueryStop> {
+        let slot = self.next_provenance;
+        self.next_provenance = slot
+            .checked_add(1)
+            .ok_or_else(|| self.frontier.record_stop(QueryStop::Frontier))?;
+        Ok(super::ProvenanceHandle(slot))
+    }
+
+    pub fn evidence_memory(&self) -> Rc<EvidenceMemory> {
+        Rc::clone(&self.frontier.evidence)
+    }
+
     /// Coverage losses are retained independently of local operator exhaustion.
     pub fn mark_incomplete(&self, reason: IncompleteReason) {
         self.frontier.mark_incomplete(reason);
@@ -256,6 +298,9 @@ pub struct FrontierReservation {
 impl FrontierReservation {
     /// Extend the reservation before growing its allocation.
     pub fn grow(&mut self, bytes: usize) -> Result<(), QueryStop> {
+        if self.frontier.available.get() < bytes {
+            self.frontier.evidence.evict();
+        }
         let available = self
             .frontier
             .available
