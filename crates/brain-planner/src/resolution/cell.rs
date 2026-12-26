@@ -19,14 +19,19 @@
 //! excludes. [`CellReading::current`] applies `Statement::is_current(now)`,
 //! which is the authority [`CellReadout::current`] names.
 
-use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
-use brain_metadata::query_access::{
-    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ReadWork, ScopedRead, ScopedReadError,
+use crate::executor::QueryDeadline;
+use crate::query::{
+    execute_rows, read_error, AdmittedRow, IdentityType, PhysicalPlan, PullError, QueryFault,
+    QueryStop, ReadGrant, RelationOccurrence, RowPlan, RowStep, Scalar, ScopedSeek, VersionedRow,
+    Witness, WorkBudget, EXACT_RECALL_BUDGET,
 };
+use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
+use brain_metadata::query_access::{ClaimEnd, IndexKey, ScopedRead, ScopedReadError};
 use brain_metadata::statement::statements_contesting;
 use brain_metadata::{
     kind_behavior, read_evidence_ids, statement_cell_read, CellReadout, RowScope,
 };
+use brain_metadata::{VersionId, VersionRow};
 use redb::ReadTransaction;
 
 /// Hard cap on how many rows one cell read returns. A cell holding more than
@@ -121,6 +126,8 @@ impl CellReading {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CellReadError {
+    #[error(transparent)]
+    Scoped(#[from] ScopedReadError),
     #[error("cell index: {0}")]
     Index(String),
 }
@@ -175,42 +182,125 @@ pub fn read_cell(
 pub fn read_scoped_cell(
     read: &ScopedRead<'_>,
     cell: DeclaredCell,
-    budget: &mut CursorBudget,
-) -> Result<CellReading, ScopedReadError> {
+    logical: &RowPlan,
+    qname: &str,
+    deadline: &QueryDeadline,
+) -> Result<CellReading, CellReadError> {
+    use std::cell::RefCell;
+    let scope = logical.contract().scope();
+    let PhysicalPlan::Rows(plan) =
+        PhysicalPlan::lower_rows(logical, None, EXACT_RECALL_BUDGET, deadline.expires_at())
+            .map_err(|error| CellReadError::Index(error.to_string()))?
+    else {
+        unreachable!("row lowering produces a row plan");
+    };
+    let mut budget = WorkBudget::new(
+        CELL_ROW_CAP,
+        EXACT_RECALL_BUDGET.ceiling().candidates() as usize,
+        EXACT_RECALL_BUDGET.ceiling().bytes() as usize,
+        deadline.clone(),
+    )
+    .map_err(|error| CellReadError::Index(error.to_string()))?;
     let key = IndexKey::Endpoint {
         end: ClaimEnd::Subject,
         entity: cell.subject,
         predicate: Some(cell.predicate),
     };
+    let admitted = RefCell::new(None);
+    let source = ScopedSeek::recorded_source(
+        read,
+        scope,
+        |_| Ok(key),
+        |row, projected, budget| {
+            let AdmittedRow::Claim(claim) = row else {
+                return Err(QueryFault::SourceContract.into());
+            };
+            let statement = claim.statement().map_err(read_error)?;
+            let cites = claim.evidence().sample().to_vec();
+            let row = versioned(
+                scope,
+                claim.id(),
+                IdentityType::Claim,
+                statement.id.to_bytes(),
+            );
+            projected.push(&Scalar::Identity(IdentityType::Claim, row.id))?;
+            projected.push(&Scalar::Identity(
+                IdentityType::Entity,
+                cell.subject.to_bytes(),
+            ))?;
+            projected.text(qname)?;
+            for &memory in &cites {
+                let version = read
+                    .visible_version(VersionRow::Memory(memory), &mut ReadGrant::new(budget)?)
+                    .map_err(read_error)?;
+                if let Some(version) = version {
+                    let source =
+                        versioned(scope, version, IdentityType::Memory, memory.to_be_bytes());
+                    projected.witness(
+                        Witness::reference(RelationOccurrence(1), row, source)
+                            .map_err(QueryFault::from)?,
+                        budget,
+                    )?;
+                }
+            }
+            admitted.replace(Some(CellClaim { statement, cites }));
+            Ok(true)
+        },
+    );
     let mut reading = CellReading::absent(cell);
-    budget.charge()?;
-    let mut entries = read.claim_candidates(key)?;
-    for entry in entries.by_ref().take(CELL_ROW_CAP) {
-        budget.charge()?;
-        reading.index_rows_visited += 1;
-        let Candidate::Claim(id, stamp) = entry? else {
-            continue;
-        };
-        let CursorItem::Claim(claim) = read.recorded_claim(key, id, stamp, budget)? else {
-            continue;
-        };
-        let statement = claim.statement()?;
-        let cites = claim.evidence().sample().to_vec();
-        if cites.is_empty() {
-            continue;
+    let mut rows = match execute_rows(&plan, &source, &mut budget) {
+        Ok(rows) => rows,
+        Err(PullError::Stopped(stop)) => {
+            return Err(CellReadError::Scoped(ScopedReadError::Stopped(stop)))
         }
-        let claim = CellClaim { statement, cites };
-        if claim.statement.currency == brain_core::Currency::Contested {
-            reading.contesting.push(claim.clone());
+        Err(error) => return Err(CellReadError::Index(error.to_string())),
+    };
+    loop {
+        match rows
+            .next()
+            .map_err(|error| CellReadError::Index(error.to_string()))?
+        {
+            RowStep::Row(_) => {
+                let claim = admitted
+                    .take()
+                    .expect("each projected row carries an admitted claim");
+                if !claim.cites.is_empty() {
+                    if claim.statement.currency == brain_core::Currency::Contested {
+                        reading.contesting.push(claim.clone());
+                    }
+                    reading.claims.push(claim);
+                }
+            }
+            RowStep::Exhausted => break,
+            RowStep::Stopped(QueryStop::Rows | QueryStop::Work | QueryStop::Frontier) => {
+                reading.truncated = true;
+                break;
+            }
+            RowStep::Stopped(stop) => {
+                return Err(CellReadError::Scoped(ScopedReadError::Stopped(stop)))
+            }
         }
-        reading.claims.push(claim);
     }
-    reading.truncated = entries.next().transpose()?.is_some();
+    reading.index_rows_visited = CELL_ROW_CAP - rows.budget().remaining_rows();
     reading.cardinality = cardinality_from_kinds(
         read.transaction(),
         reading.claims.iter().map(|claim| claim.statement.kind),
     );
     Ok(reading)
+}
+
+fn versioned(
+    scope: crate::query::QueryScope,
+    version: VersionId,
+    kind: IdentityType,
+    id: [u8; 16],
+) -> VersionedRow {
+    VersionedRow {
+        scope,
+        kind,
+        id,
+        recorded_from: version.recorded_from(),
+    }
 }
 
 fn with_citations(

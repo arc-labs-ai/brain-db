@@ -139,26 +139,24 @@ fn view(
     memories: &[brain_protocol::ops::memory::MemoryResult],
 ) -> Result<SetView, EvidenceBoundError> {
     let labels = evidence.labels();
-    let unlabelled = set
-        .members()
-        .iter()
-        .filter(|member| relation(member.predicate, labels).is_none())
-        .count();
-    let total = set
-        .total()
-        .saturating_sub(u32::try_from(unlabelled).unwrap_or(u32::MAX));
-    let mut truncation = set.stopped().then_some(SetTruncationWire::Deadline);
-    let mut members = Vec::with_capacity(set.members().len() - unlabelled);
+    let total = set.total();
+    let mut members = Vec::with_capacity(set.members().len());
     for member in set.members() {
         let Some(claim) = member_claim(member, set.holder(), labels) else {
             continue;
         };
         let Some(evidence_wire) = member_evidence(member, evidence, memories) else {
-            truncation = Some(SetTruncationWire::Deadline);
             break;
         };
         members.push(member_wire(member, claim, evidence_wire, labels)?);
     }
+    let truncation = if set.stopped() {
+        Some(SetTruncationWire::Deadline)
+    } else if members.len() < total as usize {
+        Some(SetTruncationWire::Budget)
+    } else {
+        None
+    };
     SetView::new(
         entity_ref(set.holder(), labels),
         spans,

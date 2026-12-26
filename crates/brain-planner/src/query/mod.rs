@@ -18,7 +18,7 @@ pub use budget::{
 pub use execute::{
     attach_reach, entity_occurrences, execute_rows, fuse_admitted, read_error, AdmittedRow,
     Completion, EventAdjacency, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
-    ReachAdmission, ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek, SeekWork,
+    ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek,
 };
 pub use logical::*;
 pub use physical::UnsupportedShape;

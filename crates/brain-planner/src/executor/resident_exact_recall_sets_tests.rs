@@ -6,19 +6,23 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
     StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::sets::{MemoryOccurredTimes, OccurredTimeError, SetReading};
+use brain_metadata::sets::{SetReading, SetsReadError};
 use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
 };
-use brain_metadata::{MetadataDb, RowScope};
+use brain_metadata::{MetadataDb, RecordStamp, RowScope};
 use brain_protocol::ops::memory::MAX_OCCURRENCE_QUOTE_BYTES;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::{quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetScope};
+use super::{
+    quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetClaim, SetScope,
+};
+use crate::executor::QueryDeadline;
 use crate::plan::recall::{AggregateOperator, AnswerTypeCandidate, RecallSlotInput, SlotInventory};
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
+use crate::query::{PullError, QueryFault, WorkBudget};
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = 86_400 * 1_000_000_000;
@@ -227,34 +231,80 @@ impl Sources {
     }
 }
 
-impl MemoryOccurredTimes for Sources {
-    fn occurred_at(&mut self, _: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
-        Ok(None)
-    }
+struct FixtureSources<'a> {
+    txn: &'a redb::ReadTransaction,
+    sources: &'a mut Sources,
 }
 
-impl OccurrenceSources for Sources {
-    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError> {
-        Ok(self.texts.get(&memory).is_some_and(Option::is_some))
+impl OccurrenceSources for FixtureSources<'_> {
+    fn claim(
+        &self,
+        id: StatementId,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<SetClaim>, PullError> {
+        budget.charge(1)?;
+        let statement = brain_metadata::statement::statement_get(self.txn, id)
+            .map_err(SetsReadError::from)
+            .map_err(QueryFault::from)?;
+        let Some(statement) = statement else {
+            return Ok(None);
+        };
+        let EvidenceRef::Inline(evidence) = &statement.evidence else {
+            panic!("fixture claims use inline evidence");
+        };
+        let Some(witness) = evidence
+            .iter()
+            .map(|entry| entry.memory_id)
+            .find(|memory| self.sources.texts.get(memory).is_some_and(Option::is_some))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SetClaim {
+            statement,
+            stamp: RecordStamp::new(NOW, 1, 0),
+            witness,
+            witness_stamp: RecordStamp::new(NOW, 1, 0),
+        }))
+    }
+
+    fn said_at(
+        &self,
+        memory: MemoryId,
+        _: &mut WorkBudget,
+    ) -> Result<Option<Option<u64>>, PullError> {
+        Ok(self
+            .sources
+            .texts
+            .get(&memory)
+            .and_then(|text| text.as_ref())
+            .map(|_| None))
     }
 
     fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError> {
-        self.opened += 1;
-        Ok(self.texts.get(&memory).cloned().flatten())
+        self.sources.opened += 1;
+        Ok(self.sources.texts.get(&memory).cloned().flatten())
     }
 }
 
 fn read(store: &Store, cue: &str, deadline: Option<Instant>, sources: &mut Sources) -> RecallSets {
     let rtxn = store.db.read_txn().expect("read txn");
+    let deadline = QueryDeadline::new(
+        deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5)),
+        Default::default(),
+    );
     read_sets(
         SetScope {
             rtxn: &rtxn,
             scope: scope(),
+            query: query_scope(),
             now_unix_nanos: NOW,
         },
         &aggregate(cue),
-        deadline,
-        sources,
+        &deadline,
+        &mut FixtureSources {
+            txn: &rtxn,
+            sources,
+        },
     )
     .expect("sets read")
 }
@@ -298,7 +348,7 @@ fn owned_texts() -> Sources {
 }
 
 #[test]
-fn a_bound_holder_and_span_return_only_the_holders_members_with_one_quote_each() {
+fn distinct_members_precede_citation_budget() {
     let store = store(&owned(), &[]);
     let mut sources = owned_texts();
     let sets = read(&store, "Which apps does Atlas own?", None, &mut sources);
@@ -515,4 +565,93 @@ fn a_quote_starts_at_the_sentence_that_spells_its_value_and_fits_the_bound() {
     let prefix = quote_of(&"ü".repeat(200), None);
     assert!(prefix.as_str().len() <= MAX_OCCURRENCE_QUOTE_BYTES);
     assert!(prefix.as_str().chars().all(|ch| ch == 'ü'));
+}
+
+#[test]
+fn complete_member_totals_survive_payload_paging() {
+    use brain_protocol::{
+        encoded_len, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSources,
+        ClaimValueWire, EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire,
+        RelationClassWire, SetMemberWire, SetOccurrenceWire, SetReadingKindWire, SetReadingWire,
+        SetSpanWire, SetTruncationWire, SetView, Sets,
+    };
+
+    let store = store(&owned(), &[]);
+    let mut sources = owned_texts();
+    let recall = read(&store, "Which apps does Atlas own?", None, &mut sources);
+    let set = &recall.sets()[0];
+    assert_eq!(set.total(), 2);
+    assert!(!set.stopped());
+    let holder = EntityRefWire {
+        id: set.holder().to_bytes(),
+        name: None,
+        kind: None,
+    };
+    let spans = vec![SetSpanWire {
+        readings: vec![SetReadingWire {
+            label: "owns".into(),
+            kind: SetReadingKindWire::Relation,
+        }],
+        relaxed: false,
+        occurrences: None,
+    }];
+    let members = set
+        .members()
+        .iter()
+        .map(|member| {
+            let source = member.occurrences[0].memory;
+            let claim = HitClaim {
+                holder: Some(holder.clone()),
+                subject_text: "Atlas".into(),
+                relation: ClaimRelationWire {
+                    label: "owns".into(),
+                    class: RelationClassWire::Declared,
+                },
+                value: ClaimValueWire::Literal {
+                    text: format!("{:?}", member.value),
+                },
+                polarity: brain_core::nodes::Polarity::Positive,
+                modality: brain_core::nodes::Modality::Actual,
+                kind: ClaimKindWire::State,
+                currency: ClaimCurrencyWire::Current,
+                event_at_unix_nanos: None,
+                sources: ClaimSources::new(0, Capped::new(Vec::new()).unwrap()).unwrap(),
+            };
+            let occurrences: Vec<_> = member
+                .occurrences
+                .iter()
+                .map(|item| SetOccurrenceWire {
+                    memory_id: item.memory.raw(),
+                    session_ordinal: None,
+                    at_unix_nanos: item.at_unix_nanos,
+                })
+                .collect();
+            let total = occurrences.len() as u32;
+            SetMemberWire::new(
+                claim,
+                MemberRoleWire::Object,
+                occurrences,
+                total,
+                MemberEvidenceWire::Quote {
+                    memory_id: source.raw(),
+                    text: recall.quote(source).unwrap().clone(),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let skeleton = SetView::new(
+        holder.clone(),
+        spans.clone(),
+        vec![],
+        set.total(),
+        Some(SetTruncationWire::Budget),
+    )
+    .unwrap();
+    let whole = SetView::new(holder, spans, members, set.total(), None).unwrap();
+    let fitted = Sets::fitted(vec![whole], encoded_len(&Sets::new(vec![skeleton])));
+    assert_eq!(fitted.len(), 1);
+    assert!(fitted[0].members().is_empty());
+    assert_eq!(fitted[0].truncation(), Some(SetTruncationWire::Budget));
+    assert_eq!(fitted[0].total(), 2);
 }

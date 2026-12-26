@@ -1,4 +1,4 @@
-//! One holder's set read: every member listed, bounded only by the deadline.
+//! Scoped set posting range reads.
 //!
 //! - `relation/holder_5k`: a holder with 5 000 members under one relation.
 //! - `class/holder_5k`: the same holder's 5 000 claims about entities of one
@@ -8,10 +8,8 @@
 //!   that class: the cost follows the holder's members, not the space.
 //! - `relation/space_50k_entities`: the same holder's 20 members under the
 //!   relation key in the same space.
-//! - `conjunction/holder_5k`: the 5 000-member holder's relation set joined
-//!   with its class set.
 //!
-//! Every read spends one [`SetReadBudget`] with no deadline. After criterion,
+//! After criterion,
 //! each case is timed `SAMPLES` more times and its p50, p99, rows read and the
 //! store's bytes are printed as `set_read` lines.
 //!
@@ -24,10 +22,7 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
     SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::sets::{
-    read_set, MemoryOccurredTimes, OccurredTimeError, RelationSenses, SetQuery, SetReadBudget,
-    SetReading, SetSpan, SetView,
-};
+use brain_metadata::sets::{RelationSenses, SetPostings, SetReading, SetSpan};
 use brain_metadata::statement::write_statement_rows;
 use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::{MetadataDb, RowScope};
@@ -195,21 +190,23 @@ fn class() -> SetSpan {
 }
 
 /// Memories whose sources name no time.
-struct Undated;
-
-impl MemoryOccurredTimes for Undated {
-    fn occurred_at(&mut self, _: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
-        Ok(None)
-    }
-}
-
-/// One request's read of `store`'s holder under `spans`, and the rows it read.
-fn read(store: &Store, spans: &[SetSpan]) -> (SetView, u64) {
-    let rtxn = store.db.read_txn().expect("read txn");
-    let mut budget = SetReadBudget::new(None);
-    let query = SetQuery::new(store.holder, spans.to_vec()).expect("spans");
-    let view = read_set(&rtxn, scope(), &query, NOW, &mut budget, &mut Undated).expect("set");
-    (view, budget.rows_read())
+fn read(store: &Store, spans: &[SetSpan]) -> usize {
+    let txn = store.db.read_txn().expect("read txn");
+    let postings = SetPostings::open(&txn, scope()).expect("set posting tables");
+    spans
+        .iter()
+        .flat_map(SetSpan::readings)
+        .flat_map(SetReading::keys)
+        .map(|key| {
+            postings
+                .claims(store.holder, key)
+                .expect("range")
+                .inspect(|row| {
+                    row.as_ref().expect("posting");
+                })
+                .count()
+        })
+        .sum()
 }
 
 struct Case {
@@ -223,7 +220,6 @@ fn cases() -> Vec<Case> {
     let holder_class = holder_5k();
     let space = space_50k();
     let space_relation = space_50k();
-    let conjunction = holder_5k();
     vec![
         Case {
             name: "relation/holder_5k",
@@ -244,11 +240,6 @@ fn cases() -> Vec<Case> {
             name: "relation/space_50k_entities",
             store: space_relation,
             key: vec![relation()],
-        },
-        Case {
-            name: "conjunction/holder_5k",
-            store: conjunction,
-            key: vec![relation(), class()],
         },
     ]
 }
@@ -294,17 +285,13 @@ fn report(cases: &[Case]) {
             last = Some(read);
         }
         times.sort_unstable();
-        let (view, rows_read) = last.expect("one sample");
+        let rows_read = last.expect("one sample");
         println!(
-            "set_read case={} p50_us={:.1} p99_us={:.1} max_us={:.1} listed={} total={} \
-             stopped={} rows_read={} stored_bytes={}",
+            "set_read case={} p50_us={:.1} p99_us={:.1} max_us={:.1} rows_read={} stored_bytes={}",
             case.name,
             percentile(&times, 0.50).as_secs_f64() * 1e6,
             percentile(&times, 0.99).as_secs_f64() * 1e6,
             times[times.len() - 1].as_secs_f64() * 1e6,
-            view.members().len(),
-            view.total(),
-            view.stopped(),
             rows_read,
             case.store.bytes,
         );

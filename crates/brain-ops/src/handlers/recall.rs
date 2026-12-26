@@ -24,16 +24,17 @@ use brain_planner::executor::statement_lanes::{
     statement_trace_lane, StatementExhaustion, StatementLane, StatementLanes, HYPE_LANE,
 };
 use brain_planner::executor::{
-    execute_event_operator, statement_vector_cue, EventDistinctProjection, EventIncompleteReason,
-    EventOperand, EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome,
-    ExactRecallInputs, ExactRecallMetrics, FacetPredicate, HypeAdmission, IvfOffer, MatchFacet,
-    PinnedRecordsSnapshot, PlannedSpaceRecall, PreparedVectorLane, QueryDeadline,
-    QueryExecutionError, RecallLaneMetrics, RecallPlanning, RecallSnapshot, ResidentHypeScorer,
-    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError, ResidentSpaceVectors,
-    ResidentStatementVectorScorer, StatementVectorAdmission, StatementVectorWidth,
-    VectorAccessCosts, VectorLaneOutcome, WeighingAccount,
+    execute_event_query, statement_vector_cue, EventIncompleteReason, EventOperatorError,
+    EventOperatorOutcome, ExactRecallInputs, ExactRecallMetrics, FacetPredicate, HypeAdmission,
+    IvfOffer, MatchFacet, PinnedRecordsSnapshot, PlannedSpaceRecall, PreparedVectorLane,
+    QueryDeadline, QueryExecutionError, RecallLaneMetrics, RecallPlanning, RecallSnapshot,
+    ResidentHypeScorer, ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecordsError,
+    ResidentSpaceVectors, ResidentStatementVectorScorer, StatementVectorAdmission,
+    StatementVectorWidth, VectorAccessCosts, VectorLaneOutcome, WeighingAccount,
 };
-use brain_planner::plan::recall::SaidAtWindow;
+use brain_planner::plan::recall::{
+    EventDistinctProjection, EventOperand, EventOperation, EventOperator, SaidAtWindow,
+};
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse,
     GraphExpand, Hydrate, LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget,
@@ -245,6 +246,7 @@ impl EventRecall {
     pub fn execute(
         self,
         pinned: &ResidentRecallRead<'_>,
+        scope: QueryScope,
         after: Option<&EventDistinctKey>,
         visible: impl FnMut(
             &brain_metadata::EventPosting,
@@ -259,8 +261,14 @@ impl EventRecall {
         let mut fill = PageBudget::for_response(self.page_size).start();
         let mut encoded = Vec::new();
         let mut projection_failure = None;
-        let outcome =
-            execute_event_operator(pinned, &self.operator, after, EVENT_WORK, visible, |row| {
+        let outcome = execute_event_query(
+            pinned,
+            scope,
+            &self.operator,
+            after,
+            EVENT_WORK,
+            visible,
+            |row| {
                 let projected = (|| {
                     let value = event_page_value(row.key().clone(), row.witnesses())?;
                     encoded.clear();
@@ -274,8 +282,9 @@ impl EventRecall {
                         false
                     }
                 }
-            })
-            .map_err(event_execution_error)?;
+            },
+        )
+        .map_err(event_execution_error)?;
         if let Some(error) = projection_failure {
             return Err(error);
         }
@@ -378,8 +387,8 @@ fn event_execution_error(error: EventOperatorError<OpError>) -> OpError {
             OpError::InvalidRequest("event cursor is invalid or stale".into())
         }
         EventOperatorError::Interrupted(cause) => OpError::RecallInterrupted(cause),
-        EventOperatorError::Records(cause) => OpError::Internal(format!("event records: {cause}")),
         EventOperatorError::Visibility(cause) => cause,
+        fault => OpError::Internal(format!("event query: {fault}")),
     }
 }
 
@@ -3632,6 +3641,94 @@ pub mod tests {
             event_operator: None,
             time_window: None,
         }
+    }
+
+    fn event_scope() -> QueryScope {
+        QueryScope::from_authorized(
+            brain_storage::SpaceIdentity::new(
+                brain_storage::NamespaceUuid::from_bytes([1; 16]),
+                brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+                uuid::Uuid::from_u128(2),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn structured_event_inputs_share_the_query_engine() {
+        use brain_planner::query::RowOperator;
+
+        let mut request = req_with_max(1);
+        let operand = EventOperandWire::new([EntityId::from_bytes([2; 16])], []).unwrap();
+        request.event_operator = Some(EventOperatorWire::Intersect {
+            operands: vec![operand.clone(), operand.clone()],
+            projection: EventProjectionWire::EventId {},
+            page_size: Some(1),
+            cursor: None,
+        });
+        let (event, _) = EventRecall::prepare(&request).unwrap().unwrap();
+        let plan = event.operator.bind(event_scope(), None).unwrap();
+        assert!(matches!(plan.operator(), RowOperator::Project(_)));
+        let join = &plan.inputs()[0];
+        assert!(matches!(join.operator(), RowOperator::Join { .. }));
+        for distinct in join.inputs() {
+            assert!(matches!(distinct.operator(), RowOperator::Distinct(_)));
+            assert!(matches!(
+                distinct.inputs()[0].operator(),
+                RowOperator::Filter(_)
+            ));
+            assert!(matches!(
+                distinct.inputs()[0].inputs()[0].operator(),
+                RowOperator::Seek { .. }
+            ));
+        }
+        request.event_operator = Some(EventOperatorWire::CountDistinct {
+            operand,
+            projection: EventProjectionWire::EventId {},
+        });
+        let (event, _) = EventRecall::prepare(&request).unwrap().unwrap();
+        let plan = event.operator.bind(event_scope(), None).unwrap();
+        assert!(matches!(
+            plan.inputs()[0].operator(),
+            RowOperator::Aggregate { .. }
+        ));
+    }
+
+    #[test]
+    fn existing_event_continuations_retain_their_scope() {
+        use brain_planner::query::{RowOperator, SeekConstraint};
+        let mut request = req_with_max(1);
+        let actor = EntityId::from_bytes([2; 16]);
+        let operation = |actor, page_size, cursor| EventOperatorWire::List {
+            operand: EventOperandWire::new([actor], []).unwrap(),
+            projection: EventProjectionWire::EventId {},
+            page_size: Some(page_size),
+            cursor,
+        };
+        request.event_operator = Some(operation(actor, 1, None));
+        let (first, _) = EventRecall::prepare(&request).unwrap().unwrap();
+        request.event_operator = Some(operation(actor, 2, Some(vec![42].into())));
+        let (resumed, cursor) = EventRecall::prepare(&request).unwrap().unwrap();
+        assert_eq!(cursor, Some(&[42][..]));
+        assert_eq!(first.digest(), resumed.digest());
+        let after = EventDistinctKey::EventId(brain_core::nodes::EventId::from_bytes([7; 16]));
+        let plan = resumed.operator.bind(event_scope(), Some(&after)).unwrap();
+        assert_eq!(plan.contract().scope(), event_scope());
+        let seek = &plan.inputs()[0].inputs()[0].inputs()[0];
+        let RowOperator::Seek {
+            constraint: SeekConstraint::Range { lower, .. },
+            ..
+        } = seek.operator()
+        else {
+            panic!("continuation has no seek range");
+        };
+        assert_eq!(
+            lower,
+            &std::ops::Bound::Excluded(brain_planner::query::Scalar::Bytes(Box::new([7; 16])))
+        );
+        request.event_operator = Some(operation(EntityId::from_bytes([3; 16]), 2, None));
+        let (changed, _) = EventRecall::prepare(&request).unwrap().unwrap();
+        assert_ne!(first.digest(), changed.digest());
     }
 
     #[test]

@@ -2,9 +2,11 @@ use super::*;
 use crate::attribution::{holds_claims, HoldingClaim};
 use crate::tables::entity_class::ClassTagWriter;
 use brain_core::{
-    ExtractorId, Polarity, SessionId, SourceGroup, StatementValue, SubjectRef, TrustTier,
-    WriterChannel,
+    EvidenceEntry, EvidenceRef, ExtractorId, Polarity, SessionId, SourceGroup, StatementValue,
+    SubjectRef, TrustTier, WriterChannel,
 };
+use std::collections::HashMap;
+use std::time::Instant;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = NANOS_PER_DAY;
@@ -812,6 +814,8 @@ mod properties {
     use proptest::prelude::*;
 
     use super::*;
+    use std::collections::HashMap;
+    use std::time::Instant;
 
     /// Holders, relations, values and classes small enough to collide often.
     const HOLDERS: std::ops::Range<u8> = 1..4;

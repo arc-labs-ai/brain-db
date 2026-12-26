@@ -155,6 +155,7 @@ pub struct RowCursor<'read, 'pin, I> {
     candidates: I,
     finished: Option<CursorStop>,
     exhausted: bool,
+    recorded: bool,
 }
 
 impl<'pin> ScopedRead<'pin> {
@@ -185,11 +186,17 @@ impl<'pin> ScopedRead<'pin> {
             candidates,
             finished: None,
             exhausted: false,
+            recorded: false,
         })
     }
 }
 
 impl<I: Iterator<Item = CandidateResult>> RowCursor<'_, '_, I> {
+    pub fn recorded(mut self) -> Self {
+        self.recorded = true;
+        self
+    }
+
     pub fn next(&mut self, budget: &mut impl ReadBudget) -> Result<CursorItem, ScopedReadError> {
         if let Some(stop) = self.finished {
             return Ok(CursorItem::Stopped(stop));
@@ -217,6 +224,9 @@ impl<I: Iterator<Item = CandidateResult>> RowCursor<'_, '_, I> {
         };
         budget.candidate()?;
         match candidate {
+            Candidate::Claim(id, version) if self.recorded => {
+                self.read.recorded_claim(self.key, id, version, budget)
+            }
             Candidate::Claim(id, version) => self.read.claim(self.key, id, version, budget),
             Candidate::Entity(row) => self.read.entity(self.key, row, budget),
         }

@@ -281,6 +281,10 @@ impl SetEntry {
 
     /// The member a stored tail names under `key`; `None` for bytes no entry
     /// under `key` writes.
+    pub fn decode_member(key: SetKey, tail: &SetTail) -> Result<SetMember, SetReadError> {
+        Self::member_of(key, tail).ok_or_else(|| CorruptSetRow { key }.into())
+    }
+
     fn member_of(key: SetKey, tail: &SetTail) -> Option<SetMember> {
         let (prefix, len) = key.prefix();
         if tail[..len] != prefix[..len] {

@@ -47,7 +47,7 @@ pub enum ScalarType {
 
 impl ScalarType {
     pub fn is_orderable(self) -> bool {
-        !matches!(self, Self::Bytes | Self::Interval(_))
+        !matches!(self, Self::Interval(_))
     }
 }
 
@@ -152,6 +152,7 @@ impl Scalar {
             (Self::Unsigned(left), Self::Unsigned(right)) => Some(left.cmp(right)),
             (Self::Float(left), Self::Float(right)) => Some(left.get().total_cmp(&right.get())),
             (Self::Text(left), Self::Text(right)) => Some(left.cmp(right)),
+            (Self::Bytes(left), Self::Bytes(right)) => Some(left.cmp(right)),
             (Self::Identity(_, left), Self::Identity(_, right)) => Some(left.cmp(right)),
             (Self::Time(_, left), Self::Time(_, right)) => Some(left.cmp(right)),
             _ => None,

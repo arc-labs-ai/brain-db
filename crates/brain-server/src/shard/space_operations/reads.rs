@@ -706,9 +706,14 @@ impl SpaceOperations {
                             .records()
                             .recall_read(&view.pinned().phase(), policy)
                             .map_err(OpError::RecallRecords)?;
-                        event.execute(&pinned, view.after(), |posting, time_source| {
-                            view.posting_visible(posting, time_source)
-                        })
+                        event.execute(
+                            &pinned,
+                            brain_planner::query::QueryScope::from_authorized(
+                                view.pinned().phase().identity(),
+                            ),
+                            view.after(),
+                            |posting, time_source| view.posting_visible(posting, time_source),
+                        )
                     })
                 })
             })

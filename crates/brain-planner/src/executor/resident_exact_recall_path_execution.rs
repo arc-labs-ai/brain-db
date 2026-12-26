@@ -18,9 +18,9 @@ use super::{PathAnchor, PathEdge, WalkCompletion, WalkPath, WalkReport, WalkStop
 use crate::query::{
     execute_rows, read_error, AdmittedRow, Completion, IdentityType, IncompleteReason, JoinKind,
     NullOrder, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
-    QueryStop, ReadRequest, ReadSource, RelationOccurrence, RowIdentity, RowLoweringError,
-    RowOperator, RowPlan, RowPull, RowSource, RowStatistics, RowStep, Scalar, ScalarType,
-    ScopedSeek, SeekConstraint, SeekWork, SortDirection, SortKey, TimeAxis, Var, VersionedRow,
+    QueryStop, ReadGrant, ReadRequest, ReadSource, RelationOccurrence, RowIdentity,
+    RowLoweringError, RowOperator, RowPlan, RowPull, RowSource, RowStatistics, RowStep, Scalar,
+    ScalarType, ScopedSeek, SeekConstraint, SortDirection, SortKey, TimeAxis, Var, VersionedRow,
     Witness, WorkBudget,
 };
 
@@ -508,7 +508,7 @@ impl RowSource for PathRead<'_, '_> {
                     IndexKey::Claim(id),
                     id,
                     Some(version.recorded_from),
-                    &mut SeekWork::new(budget)?,
+                    &mut ReadGrant::new(budget)?,
                 )
                 .map_err(read_error)?
             else {
@@ -660,7 +660,7 @@ impl PathRead<'_, '_> {
             let source = self
                 .read
                 .read()
-                .admitted_source_version(id, &mut SeekWork::new(budget)?)
+                .admitted_source_version(id, &mut ReadGrant::new(budget)?)
                 .map_err(read_error)?
                 .ok_or(QueryFault::InvalidVersion)?;
             let source = VersionedRow {

@@ -27,7 +27,7 @@ pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, ReadRequest, RowSource};
 
-pub use seek::{read_error, AdmittedRow, ScopedSeek, SeekWork};
+pub use seek::{read_error, AdmittedRow, ReadGrant, ScopedSeek};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueryFault {
@@ -41,6 +41,12 @@ pub enum QueryFault {
     SourceContract,
     #[error("physical strategy does not match its row operator")]
     InvalidStrategy,
+    #[error(transparent)]
+    EventStorage(Box<brain_metadata::SpaceDerivationError>),
+    #[error(transparent)]
+    SetStorage(Box<brain_metadata::sets::SetsReadError>),
+    #[error("required storage input could not be read")]
+    SourceRead,
     #[error("aggregate count exceeds the unsigned result type")]
     CountOverflow,
     #[error(transparent)]
@@ -49,6 +55,12 @@ pub enum QueryFault {
     Row(#[from] PhysicalRowError),
     #[error(transparent)]
     Binding(#[from] BindingError),
+}
+
+impl From<brain_metadata::sets::SetsReadError> for QueryFault {
+    fn from(error: brain_metadata::sets::SetsReadError) -> Self {
+        Self::SetStorage(Box::new(error))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -344,6 +356,19 @@ impl<'a, P: RowPull> RowCursor<'a, P> {
     /// Reports whether citation evidence was omitted independently of row completeness.
     pub fn visit_witnesses(&mut self, row: &PulledRow, visitor: impl FnMut(Witness)) -> bool {
         row.visit_witnesses(self.budget, visitor)
+    }
+
+    pub fn visit_group_witnesses(
+        &mut self,
+        row: &PulledRow,
+        limit: usize,
+        visitor: impl FnMut(Witness),
+    ) -> bool {
+        row.proof.visit_groups(limit, self.budget, visitor)
+    }
+
+    pub fn visit_required_witnesses(&mut self, row: &PulledRow, visitor: impl FnMut(Witness)) {
+        row.proof.visit_required(self.budget, visitor);
     }
 
     pub fn budget(&self) -> &WorkBudget {

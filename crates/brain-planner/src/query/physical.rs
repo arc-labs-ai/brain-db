@@ -321,6 +321,14 @@ impl Witness {
         }
     }
 
+    pub fn reference(
+        occurrence: RelationOccurrence,
+        row: VersionedRow,
+        source: VersionedRow,
+    ) -> Result<Self, PhysicalRowError> {
+        Self::cited(occurrence, row, source, None)
+    }
+
     pub fn cited(
         occurrence: RelationOccurrence,
         row: VersionedRow,

@@ -391,6 +391,14 @@ impl From<EvidenceSpan> for EventWitness {
 }
 
 impl EventWitness {
+    pub const fn from_span(memory: MemoryId, span: brain_core::time::Span) -> Self {
+        Self {
+            memory,
+            start: span.start(),
+            end: span.end(),
+        }
+    }
+
     pub const fn memory(self) -> MemoryId {
         self.memory
     }
@@ -774,6 +782,48 @@ pub enum EventProjection {
 }
 
 impl EventProjection {
+    /// A key in the same total order as the posting ranges.
+    pub fn order_key(key: &EventDistinctKey) -> Vec<u8> {
+        distinct_order(key).1
+    }
+
+    pub fn key_from_order(self, bytes: &[u8]) -> Option<EventDistinctKey> {
+        if self == Self::Event {
+            return Some(EventDistinctKey::EventId(EventId::from_bytes(
+                bytes.try_into().ok()?,
+            )));
+        }
+        let (&tag, bytes) = bytes.split_first()?;
+        let object = match tag {
+            0 => StatementObject::Entity(EntityId::from_bytes(bytes.try_into().ok()?)),
+            tag => StatementObject::Value(match tag {
+                1 => StatementValue::Text(std::str::from_utf8(bytes).ok()?.to_owned()),
+                2 => StatementValue::Integer(
+                    (u64::from_be_bytes(bytes.try_into().ok()?) ^ (1 << 63)).cast_signed(),
+                ),
+                3 => {
+                    let bits = u64::from_be_bytes(bytes.try_into().ok()?);
+                    let mask = if bits >> 63 == 0 { u64::MAX } else { 1 << 63 };
+                    StatementValue::Float(f64::from_bits(bits ^ mask))
+                }
+                4 => StatementValue::Bool(match bytes {
+                    [0] => false,
+                    [1] => true,
+                    _ => return None,
+                }),
+                5 => StatementValue::UnixNanos(u64::from_be_bytes(bytes.try_into().ok()?)),
+                6 => StatementValue::Blob(bytes.to_vec()),
+                7 => StatementValue::Time(brain_core::nodes::statement::StatedTime::parse(
+                    std::str::from_utf8(bytes).ok()?,
+                )?),
+                _ => return None,
+            }),
+        };
+        Some(EventDistinctKey::Value(
+            FactObjectKey::try_from(&object).ok()?,
+        ))
+    }
+
     fn tag(self) -> u8 {
         match self {
             Self::Event => 0,

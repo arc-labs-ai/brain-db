@@ -28,6 +28,7 @@ enum Kind {
     Sample {
         first: Proof,
         more: Rc<SampleBuffer>,
+        missing_groups: bool,
     },
 }
 
@@ -114,6 +115,98 @@ impl Proof {
         self.omitted = true;
     }
 
+    fn first_witness(&self, budget: &mut WorkBudget) -> Option<Witness> {
+        let mut proof = self;
+        loop {
+            if !budget.sample_work(1) {
+                return None;
+            }
+            proof = match &proof.root.as_deref()?.kind {
+                Kind::Edge(witness) => return Some(*witness),
+                Kind::Pair(first, _) | Kind::Sample { first, .. } => first,
+                Kind::Empty => return None,
+            };
+        }
+    }
+
+    /// Visit one witness per contributing binding in reduction input order.
+    pub fn visit_groups(
+        &self,
+        limit: usize,
+        budget: &mut WorkBudget,
+        mut visitor: impl FnMut(Witness),
+    ) -> bool {
+        let Some(node) = self.root.as_deref() else {
+            return self.omitted;
+        };
+        if limit == 0 {
+            return true;
+        }
+        let Kind::Sample {
+            first,
+            more,
+            missing_groups,
+        } = &node.kind
+        else {
+            return match self.first_witness(budget) {
+                Some(witness) => {
+                    visitor(witness);
+                    self.omitted
+                }
+                None => true,
+            };
+        };
+        let Some(first) = first.first_witness(budget) else {
+            return true;
+        };
+        visitor(first);
+        let Some(len) = more.len() else {
+            return true;
+        };
+        for index in 0..len.min(limit - 1) {
+            let Some(witness) = more
+                .get(index)
+                .and_then(|sample| sample.first_witness(budget))
+            else {
+                return true;
+            };
+            visitor(witness);
+        }
+        *missing_groups || len >= limit
+    }
+
+    /// Visit one proof from each required branch before visiting optional samples.
+    pub fn visit_required(&self, budget: &mut WorkBudget, mut visitor: impl FnMut(Witness)) {
+        let mut pending = Scratch::default();
+        if !pending.sample(self.clone(), budget) {
+            return;
+        }
+        while let Some(proof) = pending.pop() {
+            if !budget.sample_work(1) {
+                return;
+            }
+            let Some(node) = proof.root.as_deref() else {
+                continue;
+            };
+            match &node.kind {
+                Kind::Empty => {}
+                Kind::Edge(edge) => visitor(*edge),
+                Kind::Pair(left, right) => {
+                    if !pending.sample(right.clone(), budget)
+                        || !pending.sample(left.clone(), budget)
+                    {
+                        return;
+                    }
+                }
+                Kind::Sample { first, .. } => {
+                    if !pending.sample(first.clone(), budget) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn visit(
         &self,
         occurrences: Option<&[RelationOccurrence]>,
@@ -155,7 +248,7 @@ impl Proof {
                         return true;
                     }
                 }
-                Kind::Sample { first, more } => {
+                Kind::Sample { first, more, .. } => {
                     if let Some(len) = more.len() {
                         if !budget.sample_work(len) {
                             return true;
@@ -256,6 +349,7 @@ pub struct Samples {
     more: Rc<SampleBuffer>,
     node: FrontierReservation,
     omitted: bool,
+    missing_groups: bool,
 }
 
 impl Samples {
@@ -275,12 +369,14 @@ impl Samples {
             more,
             node,
             omitted: false,
+            missing_groups: false,
         })
     }
 
     pub fn add(&mut self, proof: &Proof, budget: &WorkBudget) {
         self.omitted |= proof.omitted;
         if proof.root.is_none() {
+            self.missing_groups |= proof.omitted;
             return;
         }
         if self.first.is_none() {
@@ -296,22 +392,24 @@ impl Samples {
                 self.more.owner.attach(&self.more);
             }
             self.omitted |= !sampled;
+            self.missing_groups |= !sampled;
         }
     }
 
-    pub fn finish(self, budget: &mut WorkBudget) -> Result<Proof, QueryStop> {
+    pub fn finish(self, grouped: bool, budget: &mut WorkBudget) -> Result<Proof, QueryStop> {
         let mut first = self.first.unwrap_or_default();
         first.omitted |= self.omitted;
         match self.more.len() {
-            Some(0) => Ok(first),
-            None => {
+            Some(0) if !grouped || first.root.is_none() => Ok(first),
+            None if !grouped => {
                 first.mark_omitted();
                 Ok(first)
             }
-            Some(_) => Proof::node(
+            _ => Proof::node(
                 Kind::Sample {
                     first,
                     more: self.more,
+                    missing_groups: self.missing_groups,
                 },
                 self.omitted,
                 self.node,

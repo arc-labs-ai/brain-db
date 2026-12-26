@@ -531,31 +531,24 @@ fn binding_requires_evidence_for_endpoint_roles_in_direct_and_declared_cells() {
 
     let cell = ClaimCell::new(entity(1).to_bytes(), "catalog:registered_under").unwrap();
     let plan = bind_cell(scope(), &cell).unwrap();
-    let expr = predicate_of(&plan.inputs()[0]);
+    let RowOperator::Seek {
+        constraint: SeekConstraint::Prefix(prefix),
+        ..
+    } = plan.inputs()[0].operator()
+    else {
+        panic!("a declared cell must seek its own prefix");
+    };
     let fields = ClaimFields::at(0);
-    let exact_name = Scalar::Text("catalog:registered_under".into());
-    let other_name = Scalar::Text("another:registered_under".into());
-    let exact_subject = entity_value(entity(1));
-    let other_subject = entity_value(entity(2));
-    for (subject, label, expected) in [
-        (&exact_subject, &exact_name, Truth::True),
-        (&exact_subject, &other_name, Truth::False),
-        (&other_subject, &exact_name, Truth::False),
-    ] {
-        assert_eq!(
-            expr.evaluate(|field| {
-                if field == fields.subject {
-                    Some(subject)
-                } else if field == fields.label {
-                    Some(label)
-                } else {
-                    None
-                }
-            })
-            .unwrap(),
-            expected
-        );
-    }
+    assert_eq!(
+        prefix.as_ref(),
+        &[
+            (fields.subject, entity_value(entity(1))),
+            (
+                fields.label,
+                Scalar::Text("catalog:registered_under".into())
+            ),
+        ]
+    );
 }
 
 #[test]

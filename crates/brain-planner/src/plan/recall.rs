@@ -17,7 +17,11 @@ mod bind;
 mod said_at_window;
 mod slots;
 pub use aggregate::AggregateOperator;
-pub use bind::{bind_cell, BoundRecall, CueProjection};
+pub use bind::{
+    bind_cell, bind_members, event_fields, member_field, BoundRecall, CueProjection,
+    EventDistinctProjection, EventOperand, EventOperation, EventOperator, EVENT_COUNT,
+    MEMBER_TOTAL,
+};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
     text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, ReadInstant, RecallSlotInput,

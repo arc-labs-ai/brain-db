@@ -150,6 +150,11 @@ impl<'g> ExecutionContext<'g> {
     }
 
     #[must_use]
+    pub fn deadline(&self) -> &QueryDeadline {
+        &self.deadline
+    }
+
+    #[must_use]
     pub fn scope(&self) -> QueryScope {
         self.scope
     }

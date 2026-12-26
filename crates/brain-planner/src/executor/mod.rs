@@ -17,7 +17,7 @@ mod query_context;
 pub mod reason;
 mod reasoning_read;
 mod recall_trace;
-mod resident_event_operators;
+mod resident_event_query;
 mod resident_exact_recall_sets;
 mod resident_hype_scorer;
 mod resident_question_subject_scorer;
@@ -47,9 +47,9 @@ pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, Qu
 pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, reason_stream};
 pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
 pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
-pub use resident_event_operators::{
-    execute_event_operator, EventDistinctProjection, EventIncompleteReason, EventOperand,
-    EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome, EventPageValue,
+pub use resident_event_query::{
+    execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
+    EventPageValue,
 };
 pub use resident_exact_recall_sets::{recall_sets, RecallSets, RecallSetsError, RecalledSet};
 pub use resident_hype_scorer::ResidentHypeScorer;

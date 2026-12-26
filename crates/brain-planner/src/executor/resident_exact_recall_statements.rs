@@ -1942,7 +1942,7 @@ impl RecallEvidence {
     /// claims a fault left unreadable is left out whole.
     pub fn read<'h>(
         read: &ResidentRecallRead<'_>,
-        work: Option<&RankedRecallWork>,
+        work: Option<(&RankedRecallWork, crate::query::QueryScope)>,
         hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
         walk: Option<RecalledWalk>,
     ) -> Self {
@@ -1953,7 +1953,7 @@ impl RecallEvidence {
                 tracing::warn!(error = %error, "recall evidence unreadable; claims and sets omitted");
                 evidence.omitted = EvidenceOmissions {
                     claims: true,
-                    sets: work.is_some_and(|work| work.aggregate().is_some()),
+                    sets: work.is_some_and(|(work, _)| work.aggregate().is_some()),
                 };
                 return evidence;
             }
@@ -1963,8 +1963,8 @@ impl RecallEvidence {
             evidence.claims.clear();
             evidence.omitted.claims = true;
         }
-        if let Some(work) = work {
-            match recall_sets(read, work)
+        if let Some((work, scope)) = work {
+            match recall_sets(read, scope, work)
                 .map_err(|error| QueryExecutionError::from(index_error(error)))
                 .and_then(|sets| reader.set_labels(&sets).map(|()| sets))
             {

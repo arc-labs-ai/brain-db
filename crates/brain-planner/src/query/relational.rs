@@ -552,6 +552,29 @@ fn combine_coverage(left: &RowContract, right: &RowContract) -> Coverage {
     }
 }
 
+pub fn compatible_join_order(keys: &[JoinKey], left: &RowContract, right: &RowContract) -> bool {
+    let len = keys.len();
+    if left.order().len() < len || right.order().len() < len {
+        return false;
+    }
+    left.order()[..len]
+        .iter()
+        .zip(&right.order()[..len])
+        .all(|(left, right)| {
+            let SortKey {
+                var,
+                direction,
+                nulls,
+            } = *left;
+            direction == right.direction
+                && nulls == right.nulls
+                && keys.contains(&JoinKey {
+                    left: var,
+                    right: right.var,
+                })
+        })
+}
+
 fn join(
     left: &RowContract,
     right: &RowContract,
@@ -595,6 +618,9 @@ fn join(
         expr.check(&joined)?;
     }
     let (shape, order) = match kind {
+        JoinKind::Inner if compatible_join_order(keys, left, right) => {
+            (Arc::new(joined), Arc::clone(&left.order))
+        }
         JoinKind::Inner => (Arc::new(joined), Arc::from([])),
         JoinKind::Semi => (Arc::clone(&left.shape), Arc::clone(&left.order)),
     };

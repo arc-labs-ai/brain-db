@@ -121,7 +121,9 @@ impl<'pin> ScopedSeek<'pin> {
             + 'a,
     ) -> impl RowSource + 'a {
         ScopedSource {
-            read: self,
+            read: &self.read,
+            scope: self.scope,
+            visibility: SeekVisibility::Effective,
             key,
             project,
         }
@@ -132,53 +134,98 @@ impl<'pin> ScopedSeek<'pin> {
         key: IndexKey,
         contract: &'a RowContract,
         constraint: Option<&'a SeekConstraint>,
-        mut project: impl FnMut(
+        project: impl FnMut(
                 AdmittedRow<'_>,
                 &mut ProjectedRow<'_>,
                 &mut WorkBudget,
             ) -> Result<bool, PullError>
             + 'a,
     ) -> impl RowPull + 'a {
-        let mut storage = None;
-        move |budget: &mut WorkBudget| {
-            if matches!(constraint, Some(SeekConstraint::Empty)) {
-                budget.charge(1)?;
-                return Ok(RowStep::Exhausted);
+        pull_source(
+            (&self.read, self.scope, SeekVisibility::Effective),
+            key,
+            contract,
+            constraint,
+            project,
+        )
+    }
+
+    pub fn recorded_source<'a>(
+        read: &'a ScopedRead<'_>,
+        scope: QueryScope,
+        key: impl for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError> + 'a,
+        project: impl Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>
+            + 'a,
+    ) -> impl RowSource + 'a {
+        ScopedSource {
+            read,
+            scope,
+            visibility: SeekVisibility::Recorded,
+            key,
+            project,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SeekVisibility {
+    Effective,
+    Recorded,
+}
+
+fn pull_source<'a>(
+    (read, scope, visibility): (&'a ScopedRead<'_>, QueryScope, SeekVisibility),
+    key: IndexKey,
+    contract: &'a RowContract,
+    constraint: Option<&'a SeekConstraint>,
+    mut project: impl FnMut(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>
+        + 'a,
+) -> impl RowPull + 'a {
+    let mut storage = None;
+    move |budget: &mut WorkBudget| {
+        if matches!(constraint, Some(SeekConstraint::Empty)) {
+            budget.charge(1)?;
+            return Ok(RowStep::Exhausted);
+        }
+        if storage.is_none() {
+            let mut grant = ReadGrant::new(budget)?;
+            let cursor = read.cursor(key, &mut grant).map_err(read_error)?;
+            storage = Some(match visibility {
+                SeekVisibility::Effective => cursor,
+                SeekVisibility::Recorded => cursor.recorded(),
+            });
+        }
+        let storage = storage.as_mut().expect("the scoped cursor is open");
+        loop {
+            let mut grant = ReadGrant::new(budget)?;
+            let item = storage.next(&mut grant).map_err(read_error)?;
+            let admitted = match &item {
+                CursorItem::Claim(row) => AdmittedRow::Claim(row),
+                CursorItem::Entity(row) => AdmittedRow::Entity(row),
+                CursorItem::Refused(_) => continue,
+                CursorItem::Exhausted => return Ok(RowStep::Exhausted),
+                CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(*stop)),
+            };
+            grant.work.charge(contract.shape().fields().len())?;
+            let mut projected = ProjectedRow::new(contract, grant.work)?;
+            if !project(admitted, &mut projected, grant.work)? {
+                continue;
             }
-            if storage.is_none() {
-                let mut grant = SeekWork::new(budget)?;
-                storage = Some(self.read.cursor(key, &mut grant).map_err(read_error)?);
-            }
-            let storage = storage.as_mut().expect("the scoped cursor is open");
-            loop {
-                let mut grant = SeekWork::new(budget)?;
-                let item = storage.next(&mut grant).map_err(read_error)?;
-                let admitted = match &item {
-                    CursorItem::Claim(row) => AdmittedRow::Claim(row),
-                    CursorItem::Entity(row) => AdmittedRow::Entity(row),
-                    CursorItem::Refused(_) => continue,
-                    CursorItem::Exhausted => return Ok(RowStep::Exhausted),
-                    CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(*stop)),
-                };
-                grant.work.charge(contract.shape().fields().len())?;
-                let mut projected = ProjectedRow::new(contract, grant.work)?;
-                if !project(admitted, &mut projected, grant.work)? {
+            let projected = projected.finish(admitted.identity(scope)?)?;
+            if let Some(constraint) = constraint {
+                if !matches_constraint(constraint, projected.row(), grant.work)? {
                     continue;
                 }
-                let projected = projected.finish(admitted.identity(self.scope)?)?;
-                if let Some(constraint) = constraint {
-                    if !matches_constraint(constraint, projected.row(), grant.work)? {
-                        continue;
-                    }
-                }
-                return Ok(RowStep::Row(projected));
             }
+            return Ok(RowStep::Row(projected));
         }
     }
 }
 
 struct ScopedSource<'a, 'pin, K, P> {
-    read: &'a ScopedSeek<'pin>,
+    read: &'a ScopedRead<'pin>,
+    scope: QueryScope,
+    visibility: SeekVisibility,
     key: K,
     project: P,
 }
@@ -189,7 +236,7 @@ where
     P: Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>,
 {
     fn scope(&self) -> QueryScope {
-        self.read.scope
+        self.scope
     }
 
     fn open<'a>(
@@ -199,7 +246,8 @@ where
     ) -> Result<Box<dyn RowPull + 'a>, PullError> {
         let contract = request.contract();
         let key = (self.key)(request)?;
-        Ok(Box::new(self.read.pull_source(
+        Ok(Box::new(pull_source(
+            (self.read, self.scope, self.visibility),
             key,
             contract,
             None,
@@ -255,25 +303,25 @@ fn within(
     Ok(relation == Some(direction) || (inclusive && relation == Some(Ordering::Equal)))
 }
 
-pub struct SeekWork<'a> {
+pub struct ReadGrant<'a> {
     work: &'a mut WorkBudget,
     retained: FrontierReservation,
 }
 
-impl<'a> SeekWork<'a> {
+impl<'a> ReadGrant<'a> {
     pub fn new(work: &'a mut WorkBudget) -> Result<Self, QueryStop> {
         let retained = work.reserve(0)?;
         Ok(Self { work, retained })
     }
 }
 
-impl ReadWork for SeekWork<'_> {
+impl ReadWork for ReadGrant<'_> {
     fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError> {
         self.work.charge(units).map_err(Into::into)
     }
 }
 
-impl ReadBudget for SeekWork<'_> {
+impl ReadBudget for ReadGrant<'_> {
     type Scratch = FrontierReservation;
 
     fn candidate(&mut self) -> Result<(), ScopedReadError> {

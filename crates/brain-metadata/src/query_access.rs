@@ -244,6 +244,24 @@ impl<'pin> ScopedRead<'pin> {
         self.memory.versions.record()
     }
 
+    /// Resolve a posting's witness coordinates after admission on this pin.
+    pub fn visible_version(
+        &self,
+        row: VersionRow,
+        budget: &mut impl ReadWork,
+    ) -> Result<Option<VersionId>, ScopedReadError> {
+        budget.charge()?;
+        Ok(self
+            .memory
+            .versions
+            .admitted_header(
+                row,
+                crate::RowVisibility::Visible,
+                brain_core::nodes::relation::ValidityFilter::Any,
+            )?
+            .map(|header| header.id()))
+    }
+
     /// Bound cached admission decisions to the calling read's grant.
     #[must_use]
     pub fn with_source_cache(mut self, capacity: usize) -> Self {

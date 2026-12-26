@@ -298,7 +298,9 @@ impl Group {
         contract: &RowContract,
         budget: &mut WorkBudget,
     ) -> Result<RowStep, PullError> {
-        let proof = self.evidence.finish(budget)?;
+        let proof = self
+            .evidence
+            .finish(matches!(reduction, Reduction::Aggregate { .. }), budget)?;
         let mut projected = ProjectedRow::new(contract, budget)?.with_proof(proof);
         let domain = match reduction {
             Reduction::Distinct(_) => IdentityDomain::Distinct,

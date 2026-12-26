@@ -1134,6 +1134,10 @@ impl<'a> ResidentRecallRead<'a> {
         self.txn
     }
 
+    pub fn record_cutoff(&self) -> Option<u64> {
+        self.policy.record_as_of
+    }
+
     pub fn read_at(&self) -> u64 {
         self.policy.read_at
     }

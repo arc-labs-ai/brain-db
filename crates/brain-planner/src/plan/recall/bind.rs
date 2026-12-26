@@ -4,6 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
+#[path = "bind_event.rs"]
+mod event;
+pub use event::{
+    event_fields, EventDistinctProjection, EventOperand, EventOperation, EventOperator, EVENT_COUNT,
+};
+
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
 use super::{
@@ -11,9 +17,9 @@ use super::{
     SaidAtWindow, SlotResolution,
 };
 use crate::query::{
-    CandidateCoverage, ClaimCell, Comparison, Depth, Direction, EvidenceProjection, Expansion,
-    Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, Operand, PathSemantics, Projection,
-    QueryScope, ReadSource, RelationOccurrence, RowOperator, RowPlan, RowPlanError,
+    AggregateExpr, CandidateCoverage, ClaimCell, Comparison, Depth, Direction, EvidenceProjection,
+    Expansion, Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, Operand, PathSemantics,
+    Projection, QueryScope, ReadSource, RelationOccurrence, RowOperator, RowPlan, RowPlanError,
     RowPredicateSummary, RowShape, Scalar, ScalarType, SeekConstraint, SortDirection, SortKey,
     TimeAxis, TimeRange, Var,
 };
@@ -164,19 +170,112 @@ impl RecallInputs<'_> {
 /// A declared cell supplies both keys independently of any cue or inventory result.
 pub fn bind_cell(scope: QueryScope, cell: &ClaimCell) -> Result<RowPlan, RowPlanError> {
     let fields = ClaimFields::at(0);
-    let claims = fields.scan(scope)?;
-    let claims = filter(
-        scope,
-        Expr::And(Box::new([
-            equal(
-                fields.subject,
-                Scalar::Identity(IdentityType::Entity, *cell.subject()),
-            ),
-            equal(fields.label, Scalar::Text(cell.predicate().into())),
-        ])),
-        claims,
+    let source = ReadSource::new(
+        "claim cell",
+        fields.occurrence,
+        RowShape::new(vec![
+            Field::required(fields.claim, ScalarType::Identity(IdentityType::Claim)),
+            Field::required(fields.subject, ENTITY),
+            Field::required(fields.label, ScalarType::Text),
+        ])?,
+        vec![order(fields.subject), order(fields.label)],
     )?;
-    project(scope, claims, vec![fields.claim])
+    let seek = RowPlan::new(
+        scope,
+        RowOperator::Seek {
+            source,
+            constraint: SeekConstraint::Prefix(Box::new([
+                (
+                    fields.subject,
+                    Scalar::Identity(IdentityType::Entity, *cell.subject()),
+                ),
+                (fields.label, Scalar::Text(cell.predicate().into())),
+            ])),
+        },
+        vec![],
+    )?;
+    project(scope, seek, vec![fields.claim])
+}
+
+pub const MEMBER_TOTAL: Var = Var(u32::MAX);
+
+pub fn member_field(span: usize) -> Var {
+    Var(span as u32)
+}
+
+pub fn bind_members(
+    scope: QueryScope,
+    ranged: &[usize],
+    member_ordered: bool,
+    count: bool,
+) -> Result<RowPlan, RowPlanError> {
+    let first = member_field(ranged[0]);
+    let mut input = None;
+    for &span in ranged {
+        let member = member_field(span);
+        let source = ReadSource::new(
+            "member claims",
+            RelationOccurrence(span as u32),
+            RowShape::new(vec![Field::required(member, ScalarType::Bytes)])?,
+            if member_ordered {
+                vec![order(member)]
+            } else {
+                vec![]
+            },
+        )?;
+        let access = if member_ordered {
+            RowOperator::Seek {
+                source,
+                constraint: SeekConstraint::Range {
+                    prefix: Box::new([]),
+                    field: member,
+                    lower: std::ops::Bound::Included(Scalar::Bytes(Box::new([]))),
+                    upper: std::ops::Bound::Unbounded,
+                },
+            }
+        } else {
+            RowOperator::Scan(source)
+        };
+        let scan = RowPlan::new(scope, access, vec![])?;
+        let mut span = RowPlan::new(scope, RowOperator::Distinct(Box::new([member])), vec![scan])?;
+        if !member_ordered && ranged.len() > 1 {
+            span = RowPlan::new(
+                scope,
+                RowOperator::Order(Box::new([order(member)])),
+                vec![span],
+            )?;
+        }
+        input = Some(if let Some(left) = input {
+            RowPlan::new(
+                scope,
+                RowOperator::Join {
+                    kind: JoinKind::Inner,
+                    keys: Box::new([JoinKey {
+                        left: first,
+                        right: member,
+                    }]),
+                    residual: None,
+                },
+                vec![left, span],
+            )?
+        } else {
+            span
+        });
+    }
+    let input = input.expect("a member query has a ranged span");
+    if count {
+        let aggregate = RowPlan::new(
+            scope,
+            RowOperator::Aggregate {
+                group: Box::new([]),
+                values: Box::new([(MEMBER_TOTAL, AggregateExpr::Count { value: None })]),
+            },
+            vec![input],
+        )?;
+        project(scope, aggregate, vec![MEMBER_TOTAL])
+    } else {
+        project(scope, input, vec![first])
+    }
 }
 
 #[derive(Clone, Copy)]

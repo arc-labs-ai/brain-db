@@ -2705,7 +2705,8 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
 }
 
 /// The claim lane of a plan: one declared cell, read by lookup within the claim row limit.
-struct ClaimReadPlan {
+struct ClaimReadPlan<'a> {
+    rows: &'a crate::query::RowPlan,
     subject: EntityId,
     qname: String,
     namespace: String,
@@ -2713,8 +2714,8 @@ struct ClaimReadPlan {
     budget: OperatorBudget,
 }
 
-impl ClaimReadPlan {
-    fn validate(lane: &ClaimLane, envelope: QueryBudget) -> RecallResult<Self> {
+impl<'a> ClaimReadPlan<'a> {
+    fn validate(lane: &'a ClaimLane, envelope: QueryBudget) -> RecallResult<Self> {
         let invalid = QueryExecutionError::InvalidRecallPlan;
         let PhysicalPlan::Access(access) = lane.leaf() else {
             return Err(invalid);
@@ -2730,6 +2731,7 @@ impl ClaimReadPlan {
             .split_once(':')
             .ok_or(QueryExecutionError::InvalidRecallPlan)?;
         Ok(Self {
+            rows: lane.rows(),
             subject: EntityId::from(*cell.subject()),
             qname: cell.predicate().to_owned(),
             namespace: namespace.to_owned(),
@@ -2743,7 +2745,7 @@ impl ClaimReadPlan {
 /// a predicate table, holds no claim in the cell.
 fn claim_predicate(
     txn: &redb::ReadTransaction,
-    lane: &ClaimReadPlan,
+    lane: &ClaimReadPlan<'_>,
     scope: RowScope,
 ) -> RecallResult<Option<PredicateId>> {
     match predicate_lookup_by_qname(
@@ -3099,7 +3101,7 @@ impl ResidentSpaceRead {
                 let walk = output.walk.take();
                 output.evidence = RecallEvidence::read(
                     read,
-                    work.as_ref(),
+                    work.as_ref().map(|work| (work, context.scope())),
                     output
                         .hits
                         .iter()
@@ -4315,7 +4317,7 @@ impl ResidentSpaceUse {
     fn read_claim_lane<K: SubjectDataKeys>(
         &self,
         context: &ExecutionContext<'_>,
-        lane: &ClaimReadPlan,
+        lane: &ClaimReadPlan<'_>,
         (inputs, admitted): (&ExactRecallInputs<'_>, Option<&ResidentRecallRead<'_>>),
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         metrics: Option<&mut ExactRecallMetrics>,
@@ -4347,13 +4349,19 @@ impl ResidentSpaceUse {
                     .map_err(ResidentSpaceRecordsError::from)?;
                 &scoped
             };
-            let mut budget = CursorBudget::new(CLAIM_ROWS, usize::MAX, Some(context.expires_at()));
             let reading = read_scoped_cell(
                 read,
                 DeclaredCell::new(lane.subject, predicate),
-                &mut budget,
+                lane.rows,
+                &lane.qname,
+                context.deadline(),
             )
-            .map_err(ResidentSpaceRecordsError::from)?;
+            .map_err(|error| match error {
+                crate::resolution::cell::CellReadError::Scoped(cause) => {
+                    ResidentSpaceRecordsError::from(cause)
+                }
+                fault => ResidentSpaceRecordsError::SearchIndex(fault.to_string()),
+            })?;
             context.check()?;
             if reading.truncated {
                 return Err(ResidentSpaceRecordsError::SearchBudget {

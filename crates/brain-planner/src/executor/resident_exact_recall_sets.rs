@@ -1,48 +1,35 @@
-//! Recall sets — the aggregate a recall planned, executed past the ranked
-//! page.
-//!
-//! A recall whose slots bind a holder and a span carries an
-//! [`AggregateOperator`]; every other recall carries none and gets no sets.
-//! Each planned read is one [`read_set`] of one holder under its spans, and
-//! every read of one request spends one [`SetReadBudget`] bounded by the
-//! request deadline. A read the deadline stopped is returned marked, and no
-//! read starts after the deadline.
-//!
-//! Sets never touch the ranked page: they are read beside it from the set
-//! index and returned as their own output, and no member memory is admitted
-//! as a hit. Each member carries one quote of at most
-//! [`MAX_OCCURRENCE_QUOTE_BYTES`] from the first memory telling it that the
-//! reader is admitted to; how many members and occurrences a response carries
-//! is the response's byte budget, applied where it is encoded.
-//!
-//! An occurrence of a member with no event time is dated by when its memory
-//! was said: the said-at instant its row carries, from the source's
-//! `created_at` (a calendar time shifted by its written UTC offset, read as UTC
-//! without one). A memory whose source names no time leaves its occurrence
-//! undated; when it was ingested is never used.
-//!
-//! An occurrence is listed only when the reader is admitted to its memory; a
-//! member none of whose occurrences the reader is admitted to is neither
-//! listed nor counted. A set is returned when, after that, it lists a member
-//! and has at least [`SET_SHAPE_MEMBERS`] members or occurrences: what one
-//! claim told once is already the claim lane's answer, not a collection.
+//! Scoped member queries and recall evidence projection.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::mem::{size_of, size_of_val};
+use std::rc::Rc;
 use std::time::Instant;
 
-use brain_core::{EntityId, MemoryId, StatementObject, StatementValue};
-use brain_metadata::sets::{
-    mark_shared, read_set, HoldsPredicate, ListedMember, MemoryOccurredTimes, OccurredTimeError,
-    OccurrenceCounts, SetQuery, SetReadBudget, SetReading, SetSpan, SetView, SetsReadError,
-    SET_SHAPE_MEMBERS,
+use brain_core::{
+    EntityId, EvidenceRef, MemoryId, Statement, StatementId, StatementObject, StatementValue,
 };
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{PredicateOpError, RowScope, TextReader};
+use brain_metadata::query_access::{ClaimEnd, CursorItem, IndexKey, ScopedRead, VisibleClaim};
+use brain_metadata::sets::{
+    dated_at, occurrences_of, same_names, DatedCitation, HoldsPredicate, ListedMember,
+    MemberCurrency, MemberRole, Occurrence, OccurrenceCounts, SetPostings, SetQuery, SetReading,
+    SetSpan, SetsReadError, SET_SHAPE_MEMBERS,
+};
+use brain_metadata::tables::set_members::{SetKey, SetMember};
+use brain_metadata::{PredicateOpError, RecordStamp, RowScope, TextReader, VersionRow};
 use brain_protocol::ops::memory::{OccurrenceQuote, MAX_OCCURRENCE_QUOTE_BYTES};
-use redb::{ReadTransaction, ReadableTable};
+use redb::ReadTransaction;
 
-use crate::executor::{ResidentRecallRead, ResidentSpaceRecordsError};
-use crate::plan::recall::{AggregateOperator, RankedRecallWork};
+use crate::executor::{QueryDeadline, ResidentRecallRead, ResidentSpaceRecordsError};
+use crate::plan::recall::{
+    bind_members, member_field, AggregateOperator, RankedRecallWork, MEMBER_TOTAL,
+};
+use crate::query::{
+    execute_rows, read_error, Completion, FrontierReservation, IdentityType, PhysicalPlan,
+    ProjectedRow, PullError, PulledRow, QueryFault, QueryScope, QueryStop, ReadGrant, ReadRequest,
+    RelationOccurrence, RowContract, RowIdentity, RowLoweringError, RowPlanError, RowPull,
+    RowSource, RowStep, Scalar, VersionedRow, Witness, WorkBudget, EXACT_RECALL_BUDGET,
+};
 
 /// The sets of one recall, in plan order, with the quote of each member.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -136,7 +123,6 @@ impl RecalledSet {
     }
 }
 
-/// A set read failed on storage.
 #[derive(Debug, thiserror::Error)]
 pub enum RecallSetsError {
     #[error(transparent)]
@@ -145,35 +131,47 @@ pub enum RecallSetsError {
     Holds(#[from] PredicateOpError),
     #[error(transparent)]
     Records(#[from] ResidentSpaceRecordsError),
+    #[error(transparent)]
+    Plan(#[from] RowPlanError),
+    #[error(transparent)]
+    Lower(#[from] RowLoweringError),
+    #[error(transparent)]
+    Fault(Rc<QueryFault>),
+    #[error(transparent)]
+    Stopped(#[from] QueryStop),
 }
 
-/// Execute the aggregate `work` planned, within the recall's deadline. A
-/// recall that planned none gets no sets and reads nothing.
+impl From<PullError> for RecallSetsError {
+    fn from(error: PullError) -> Self {
+        match error {
+            PullError::Fault(fault) => Self::Fault(Rc::new(fault)),
+            PullError::Stopped(stop) => Self::Stopped(stop),
+        }
+    }
+}
+
 pub fn recall_sets(
     read: &ResidentRecallRead<'_>,
+    scope: QueryScope,
     work: &RankedRecallWork,
 ) -> Result<RecallSets, RecallSetsError> {
     let Some(aggregate) = work.aggregate() else {
         return Ok(RecallSets::default());
     };
-    let deadline = read.deadline().expires_at();
     let mut sources = AdmittedSources::open(read)?;
     read_sets(
         SetScope {
             rtxn: read.transaction(),
             scope: read.scope(),
+            query: scope,
             now_unix_nanos: read.read_at(),
         },
         aggregate,
-        Some(deadline),
+        read.deadline(),
         &mut sources,
     )
 }
 
-/// The quote of each of `memories` the reader is admitted to, each read once,
-/// cut as a member's quote is around the spelling it is paired with; none
-/// for a memory the reader may not read, and none read once `deadline` has
-/// passed.
 pub fn admitted_quotes<'s>(
     read: &ResidentRecallRead<'_>,
     memories: impl IntoIterator<Item = (MemoryId, Option<&'s str>)>,
@@ -195,27 +193,43 @@ pub fn admitted_quotes<'s>(
     Ok(quotes)
 }
 
-/// The snapshot one request's sets are read from.
 #[derive(Clone, Copy)]
 struct SetScope<'a> {
     rtxn: &'a ReadTransaction,
     scope: RowScope,
+    query: QueryScope,
     now_unix_nanos: u64,
 }
 
-/// The memories occurrences cite, as the recall's reader may read them.
-trait OccurrenceSources: MemoryOccurredTimes {
-    /// Whether the reader is admitted to `memory`.
-    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError>;
+struct SetClaim {
+    statement: Statement,
+    stamp: RecordStamp,
+    witness: MemoryId,
+    witness_stamp: RecordStamp,
+}
 
-    /// The text of `memory`, or `None` when the reader is not admitted to it
-    /// or it is gone. An admitted memory without text reads as empty.
+trait OccurrenceSources {
+    fn historical(&self) -> Option<&ScopedRead<'_>> {
+        None
+    }
+
+    fn claim(
+        &self,
+        id: StatementId,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<SetClaim>, PullError>;
+
+    fn said_at(
+        &self,
+        memory: MemoryId,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<Option<u64>>, PullError>;
+
     fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError>;
 }
 
 struct AdmittedSources<'r, 'a> {
     read: &'r ResidentRecallRead<'a>,
-    memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
     text: TextReader<'a>,
 }
 
@@ -223,129 +237,771 @@ impl<'r, 'a> AdmittedSources<'r, 'a> {
     fn open(read: &'r ResidentRecallRead<'a>) -> Result<Self, ResidentSpaceRecordsError> {
         Ok(Self {
             read,
-            memories: read.transaction().open_table(MEMORIES_TABLE)?,
             text: read.source_text_reader()?,
         })
     }
 }
 
-impl AdmittedSources<'_, '_> {
-    /// The row of `memory`, when the reader is admitted to it.
-    fn admitted_row(&self, memory: MemoryId) -> Result<Option<MemoryMetadata>, redb::StorageError> {
-        let key = memory.to_be_bytes();
-        Ok(self
-            .memories
-            .get(key)?
-            .map(|row| row.value())
-            .filter(|row| row.memory_id_bytes == key && self.read.admits_source(row)))
-    }
-}
-
 impl OccurrenceSources for AdmittedSources<'_, '_> {
-    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError> {
-        Ok(self
-            .admitted_row(memory)
-            .map_err(ResidentSpaceRecordsError::from)?
-            .is_some())
+    fn historical(&self) -> Option<&ScopedRead<'_>> {
+        self.read.record_cutoff().map(|_| self.read.scoped())
     }
 
-    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError> {
-        let Some(row) = self
-            .admitted_row(memory)
-            .map_err(ResidentSpaceRecordsError::from)?
+    fn claim(
+        &self,
+        id: StatementId,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<SetClaim>, PullError> {
+        let read = self.read.scoped();
+        let mut grant = ReadGrant::new(budget)?;
+        let CursorItem::Claim(claim) = read
+            .recorded_claim(IndexKey::Claim(id), id, None, &mut grant)
+            .map_err(read_error)?
         else {
             return Ok(None);
         };
-        let text = self
-            .text
-            .get_string_of_row(&row)
+        admitted_claim(read, &claim, &mut grant)
+    }
+
+    fn said_at(
+        &self,
+        memory: MemoryId,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<Option<u64>>, PullError> {
+        Ok(self
+            .read
+            .scoped()
+            .source(memory, &mut ReadGrant::new(budget)?)
+            .map_err(read_error)?
+            .map(|row| {
+                row.said_at_unix_nanos()
+                    .and_then(|nanos| u64::try_from(nanos).ok())
+            }))
+    }
+
+    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError> {
+        let row = self
+            .read
+            .scoped()
+            .source(memory, &mut self.read.cursor_budget(0, usize::MAX))
             .map_err(ResidentSpaceRecordsError::from)?;
-        Ok(Some(text.unwrap_or_default()))
+        row.map(|row| {
+            self.text
+                .get_string_of_row(&row)
+                .map(Option::unwrap_or_default)
+                .map_err(ResidentSpaceRecordsError::from)
+        })
+        .transpose()
+        .map_err(Into::into)
     }
 }
 
-impl MemoryOccurredTimes for AdmittedSources<'_, '_> {
-    /// The memory's said-at instant as its row carries it; `None` when its
-    /// source names no time or one before the Unix epoch.
-    fn occurred_at(&mut self, memory: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
-        let Some(row) = self.admitted_row(memory).map_err(OccurredTimeError::new)? else {
-            return Ok(None);
+fn admitted_claim(
+    read: &ScopedRead<'_>,
+    claim: &VisibleClaim,
+    grant: &mut ReadGrant<'_>,
+) -> Result<Option<SetClaim>, PullError> {
+    let Some(&witness) = claim.evidence().sample().first() else {
+        return Ok(None);
+    };
+    let Some(source) = read
+        .visible_version(VersionRow::Memory(witness), grant)
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SetClaim {
+        statement: claim.statement().map_err(read_error)?,
+        stamp: claim.id().recorded_from(),
+        witness,
+        witness_stamp: source.recorded_from(),
+    }))
+}
+
+struct MemberSource<'a> {
+    at: SetScope<'a>,
+    query: &'a SetQuery,
+    store: &'a SetPostings,
+    sources: &'a dyn OccurrenceSources,
+    checked: Vec<usize>,
+    refused: Cell<bool>,
+}
+
+impl RowSource for MemberSource<'_> {
+    fn scope(&self) -> QueryScope {
+        self.at.query
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: ReadRequest<'a, '_>,
+        budget: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        let occurrence = request.source().occurrence();
+        let span = &self.query.spans()[occurrence.0 as usize];
+        let holder = self.query.holder();
+        let mut keys: Vec<_> = span.readings().iter().flat_map(SetReading::keys).collect();
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|&key| seen.insert(key));
+        if let Some(read) = self.sources.historical() {
+            return self.historical_members(
+                read,
+                (holder, occurrence, request.contract()),
+                keys,
+                budget,
+            );
+        }
+        let mut prefixes = Vec::with_capacity(keys.len());
+        for key in keys {
+            budget.charge(1)?;
+            let rows = self.store.claims(holder, key).map_err(QueryFault::from)?;
+            prefixes.push((key, rows, None, false));
+        }
+        let memory = budget.reserve(size_of_val(prefixes.as_slice()))?;
+        let contract = request.contract();
+        Ok(Box::new(move |budget: &mut WorkBudget| loop {
+            let _keep = &memory;
+            budget.charge(prefixes.len())?;
+            for (_, rows, head, exhausted) in &mut prefixes {
+                if head.is_none() && !*exhausted {
+                    budget.charge(1)?;
+                    *head = rows.next().transpose().map_err(QueryFault::from)?;
+                    if head.is_some() {
+                        budget.candidate()?;
+                    }
+                    *exhausted = head.is_none();
+                }
+            }
+            let Some(index) = prefixes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, _, head, _))| head.map(|head| (index, head)))
+                .min_by_key(|&(_, head)| head)
+                .map(|(index, _)| index)
+            else {
+                return Ok(RowStep::Exhausted);
+            };
+            let (key, _, head, _) = &mut prefixes[index];
+            let (member, id) = head.take().expect("selected prefix has a head");
+            if !self.check_classes(member, budget)? {
+                continue;
+            }
+            let Some(claim) = self.sources.claim(id, budget)? else {
+                self.refused.set(true);
+                continue;
+            };
+            if !admitted_member(&claim.statement, self.at.now_unix_nanos)
+                || claim_member(&claim.statement, holder, *key) != Some(member)
+            {
+                continue;
+            }
+            return self.project_row(contract, occurrence, member, claim, budget);
+        }))
+    }
+}
+
+impl MemberSource<'_> {
+    fn historical_members<'a>(
+        &'a self,
+        read: &'a ScopedRead<'_>,
+        (holder, occurrence, contract): (EntityId, RelationOccurrence, &'a RowContract),
+        keys: Vec<SetKey>,
+        budget: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        let mut bounds = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (end, predicate) = match key {
+                SetKey::Relation(predicate) => (ClaimEnd::Subject, Some(predicate)),
+                SetKey::RelationOf(predicate) => (ClaimEnd::Object, Some(predicate)),
+                SetKey::Class(_) => (ClaimEnd::Subject, None),
+                _ => return Err(QueryFault::SourceContract.into()),
+            };
+            let cursor = read
+                .cursor(
+                    IndexKey::Endpoint {
+                        end,
+                        entity: holder,
+                        predicate,
+                    },
+                    &mut ReadGrant::new(budget)?,
+                )
+                .map_err(read_error)?
+                .recorded();
+            bounds.push((key, cursor));
+        }
+        let memory = budget.reserve(size_of_val(bounds.as_slice()))?;
+        let mut bounds = bounds.into_iter().peekable();
+        Ok(Box::new(move |budget: &mut WorkBudget| loop {
+            let _keep = &memory;
+            let Some((key, cursor)) = bounds.peek_mut() else {
+                return Ok(RowStep::Exhausted);
+            };
+            let mut grant = ReadGrant::new(budget)?;
+            let claim = match cursor.next(&mut grant).map_err(read_error)? {
+                CursorItem::Claim(claim) => claim,
+                CursorItem::Refused(_) => continue,
+                CursorItem::Exhausted => {
+                    bounds.next();
+                    continue;
+                }
+                CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(stop)),
+                CursorItem::Entity(_) => return Err(QueryFault::SourceContract.into()),
+            };
+            let Some(claim) = admitted_claim(read, &claim, &mut grant)? else {
+                continue;
+            };
+            let Some(member) = claim_member(&claim.statement, holder, *key) else {
+                continue;
+            };
+            if !admitted_member(&claim.statement, self.at.now_unix_nanos)
+                || !self.check_classes(member, budget)?
+            {
+                continue;
+            }
+            if let SetKey::Class(class) = *key {
+                let SetMember::Entity(entity) = member else {
+                    continue;
+                };
+                budget.charge(1)?;
+                if !self
+                    .store
+                    .classed(entity, class)
+                    .map_err(QueryFault::from)?
+                {
+                    continue;
+                }
+            }
+            return self.project_row(contract, occurrence, member, claim, budget);
+        }))
+    }
+
+    fn project_row(
+        &self,
+        contract: &RowContract,
+        occurrence: RelationOccurrence,
+        member: SetMember,
+        claim: SetClaim,
+        budget: &mut WorkBudget,
+    ) -> Result<RowStep, PullError> {
+        let row = VersionedRow {
+            scope: self.at.query,
+            kind: IdentityType::Claim,
+            id: claim.statement.id.to_bytes(),
+            recorded_from: claim.stamp,
         };
-        Ok(row
-            .said_at_unix_nanos()
-            .and_then(|nanos| u64::try_from(nanos).ok()))
+        let source = VersionedRow {
+            scope: self.at.query,
+            kind: IdentityType::Memory,
+            id: claim.witness.to_be_bytes(),
+            recorded_from: claim.witness_stamp,
+        };
+        let mut projected = ProjectedRow::new(contract, budget)?;
+        projected.bytes(&member_key(member).ok_or(QueryFault::SourceContract)?)?;
+        projected.witness(
+            Witness::reference(occurrence, row, source).map_err(QueryFault::from)?,
+            budget,
+        )?;
+        Ok(RowStep::Row(projected.finish(RowIdentity::Stored(row))?))
+    }
+
+    fn check_classes(&self, member: SetMember, budget: &mut WorkBudget) -> Result<bool, PullError> {
+        if self.checked.is_empty() {
+            return Ok(true);
+        }
+        let SetMember::Entity(entity) = member else {
+            return Ok(false);
+        };
+        for &index in &self.checked {
+            let mut matched = false;
+            for reading in self.query.spans()[index].readings() {
+                let SetReading::Class(class) = reading else {
+                    continue;
+                };
+                budget.charge(1)?;
+                if self
+                    .store
+                    .classed(entity, *class)
+                    .map_err(QueryFault::from)?
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
-/// Read every planned set from `at` until `deadline`, then keep what the
-/// reader may see and quote each member's first occurrence.
+fn member_key(member: SetMember) -> Option<[u8; 17]> {
+    let (tag, id) = match member {
+        SetMember::Entity(id) => (0, id.to_bytes()),
+        SetMember::Value(id) => (1, id.to_bytes()),
+        _ => return None,
+    };
+    let mut key = [tag; 17];
+    key[1..].copy_from_slice(&id);
+    Some(key)
+}
+
+fn claim_member(statement: &Statement, holder: EntityId, key: SetKey) -> Option<SetMember> {
+    match key {
+        SetKey::RelationOf(predicate)
+            if statement.predicate == predicate && statement.object.as_entity() == Some(holder) =>
+        {
+            statement.subject.as_entity().map(SetMember::Entity)
+        }
+        SetKey::Relation(predicate) if statement.predicate != predicate => None,
+        _ if statement.subject.as_entity() == Some(holder) => {
+            Some(SetMember::of_object(&statement.object))
+        }
+        _ => None,
+    }
+}
+
+fn admitted_member(statement: &Statement, now: u64) -> bool {
+    !statement.polarity.is_denied()
+        && statement.modality.is_asserted()
+        && MemberCurrency::of(statement, now).is_some()
+}
+
+fn member_grant(deadline: &QueryDeadline) -> Result<WorkBudget, QueryStop> {
+    let grant = EXACT_RECALL_BUDGET.ceiling();
+    WorkBudget::new(
+        grant.rows() as usize,
+        grant.candidates() as usize,
+        grant.bytes() as usize,
+        deadline.clone(),
+    )
+}
+
+enum Members {
+    Count(u64),
+    Rows(Vec<PulledRow>, bool, FrontierReservation),
+}
+
+struct MemberRead<'a> {
+    at: SetScope<'a>,
+    query: &'a SetQuery,
+    store: &'a SetPostings,
+    sources: &'a dyn OccurrenceSources,
+    deadline: &'a QueryDeadline,
+    refused: Cell<bool>,
+}
+
+impl MemberRead<'_> {
+    fn execute(
+        &self,
+        spans: &[usize],
+        count: bool,
+        budget: &mut WorkBudget,
+    ) -> Result<Members, RecallSetsError> {
+        let (mut checked, mut ranged): (Vec<_>, Vec<_>) = spans
+            .iter()
+            .copied()
+            .partition(|&index| self.query.spans()[index].classes_only());
+        if ranged.is_empty() {
+            ranged.push(checked.remove(0));
+        }
+        let plan = bind_members(
+            self.at.query,
+            &ranged,
+            self.sources.historical().is_none(),
+            count,
+        )?;
+        let physical =
+            PhysicalPlan::lower_rows(&plan, None, EXACT_RECALL_BUDGET, self.deadline.expires_at())?;
+        let PhysicalPlan::Rows(plan) = physical else {
+            unreachable!("row lowering produces a row plan");
+        };
+        let source = MemberSource {
+            at: self.at,
+            query: self.query,
+            store: self.store,
+            sources: self.sources,
+            checked,
+            refused: Cell::new(false),
+        };
+        let mut reservation = budget.reserve(0)?;
+        let mut cursor = execute_rows(&plan, &source, budget)?;
+        let mut result = Vec::new();
+        let mut total = None;
+        loop {
+            let step = cursor.next().map_err(RecallSetsError::Fault)?;
+            match step {
+                RowStep::Row(row) => {
+                    if count {
+                        let Some(Scalar::Unsigned(value)) = row.row().value(MEMBER_TOTAL) else {
+                            return Err(PullError::from(QueryFault::SourceContract).into());
+                        };
+                        total = Some(*value);
+                    } else {
+                        if result.len() == result.capacity() {
+                            let grow = result.capacity().max(1);
+                            if reservation.grow(grow * size_of::<PulledRow>()).is_err() {
+                                break;
+                            }
+                            result.reserve_exact(grow);
+                        }
+                        result.push(row);
+                    }
+                }
+                RowStep::Exhausted => break,
+                RowStep::Stopped(stop) if count => return Err(stop.into()),
+                RowStep::Stopped(_) => break,
+            }
+        }
+        self.refused.set(self.refused.get() || source.refused.get());
+        if count {
+            total.map(Members::Count).ok_or(QueryStop::Work.into())
+        } else {
+            Ok(Members::Rows(
+                result,
+                cursor.completion() != Completion::Complete,
+                reservation,
+            ))
+        }
+    }
+
+    fn relaxation(&self, budget: &mut WorkBudget) -> Result<Vec<usize>, RecallSetsError> {
+        let all: Vec<usize> = (0..self.query.spans().len()).collect();
+        if all.len() == 1 {
+            return Ok(all);
+        }
+        for len in (1..=all.len()).rev() {
+            let mut best = None;
+            let mut subset: Vec<_> = (0..len).collect();
+            loop {
+                let Members::Count(count) = self.execute(&subset, true, budget)? else {
+                    unreachable!("count plan produces a scalar");
+                };
+                if count >= u64::from(SET_SHAPE_MEMBERS)
+                    && best.as_ref().is_none_or(|(least, _)| count < *least)
+                {
+                    best = Some((count, subset.clone()));
+                }
+                if !next_subset(&mut subset, all.len()) {
+                    break;
+                }
+            }
+            if let Some((_, kept)) = best {
+                return Ok(kept);
+            }
+        }
+        Ok(all)
+    }
+}
+
+fn next_subset(subset: &mut [usize], len: usize) -> bool {
+    for index in (0..subset.len()).rev() {
+        if subset[index] < len - subset.len() + index {
+            subset[index] += 1;
+            for following in index + 1..subset.len() {
+                subset[following] = subset[following - 1] + 1;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn read_sets(
     at: SetScope<'_>,
     aggregate: &AggregateOperator,
-    deadline: Option<Instant>,
+    deadline: &QueryDeadline,
     sources: &mut dyn OccurrenceSources,
 ) -> Result<RecallSets, RecallSetsError> {
     let holds = HoldsPredicate::resolve(at.rtxn)?;
-    let mut budget = SetReadBudget::new(deadline);
-    let mut views: Vec<SetView> = Vec::with_capacity(aggregate.reads().len());
+    let store = SetPostings::open(at.rtxn, at.scope)?;
+    let mut budget = member_grant(deadline)?;
+    let mut sets = Vec::new();
+    let mut response_memory = budget.reserve(0)?;
     for planned in aggregate.reads() {
-        if budget.stopped() {
-            break;
-        }
-        views.push(read_set(
-            at.rtxn,
-            at.scope,
-            &with_holds(planned, holds),
-            at.now_unix_nanos,
-            &mut budget,
-            &mut *sources,
-        )?);
-    }
-    mark_shared_pairs(&mut views);
-
-    let mut admitted = Admitted {
-        sources,
-        deadline,
-        seen: HashMap::new(),
-        stopped: false,
-    };
-    let mut sets = Vec::with_capacity(views.len());
-    for view in views {
-        let set = admitted.set(view)?;
-        let shaped =
-            set.total >= SET_SHAPE_MEMBERS || set.occurrences() >= SET_SHAPE_MEMBERS as usize;
-        if set.members.is_empty() || !shaped {
+        let query = with_holds(planned, holds);
+        let reader = MemberRead {
+            at,
+            query: &query,
+            store: &store,
+            sources,
+            deadline,
+            refused: Cell::new(false),
+        };
+        let kept = match reader.relaxation(&mut budget) {
+            Ok(kept) => kept,
+            Err(
+                RecallSetsError::Stopped(_) | RecallSetsError::Lower(RowLoweringError::Deadline),
+            ) => break,
+            Err(error) => return Err(error),
+        };
+        let (rows, stopped, _memory) = match reader.execute(&kept, false, &mut budget) {
+            Ok(Members::Rows(rows, stopped, memory)) => (rows, stopped, memory),
+            Ok(Members::Count(_)) => unreachable!("member plan produces rows"),
+            Err(
+                RecallSetsError::Stopped(_) | RecallSetsError::Lower(RowLoweringError::Deadline),
+            ) => break,
+            Err(error) => return Err(error),
+        };
+        let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        if total == 0 {
             continue;
         }
-        sets.push(set);
-    }
-
-    let mut quotes = HashMap::new();
-    for set in &sets {
-        for member in &set.members {
-            let Some(first) = member.occurrences.first() else {
-                continue;
-            };
-            if quotes.contains_key(&first.memory) || admitted.past_deadline() {
-                continue;
-            }
-            if let Some(text) = admitted.sources.admitted_text(first.memory)? {
-                quotes.insert(first.memory, quote_of(&text, value_anchor(&member.value)));
+        let binding = kept
+            .iter()
+            .copied()
+            .find(|&index| !query.spans()[index].classes_only())
+            .unwrap_or(kept[0]);
+        let mut members = Vec::new();
+        let mut refused = reader.refused.get();
+        for row in rows {
+            match project_member(&reader, row, binding, &mut budget, &mut response_memory) {
+                Ok((member, withheld)) => {
+                    refused |= withheld;
+                    if let Some(member) = member {
+                        members.push(member);
+                    }
+                }
+                Err(PullError::Stopped(_)) => {
+                    refused = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
             }
         }
+        let occurrences = if refused || stopped || sources.historical().is_some() {
+            vec![None; query.spans().len()]
+        } else {
+            query
+                .spans()
+                .iter()
+                .map(|span| span_counts(&store, &query, span, &mut budget))
+                .collect::<Result<Vec<_>, _>>()
+                .or_else(|error| match error {
+                    PullError::Stopped(_) => Ok(vec![None; query.spans().len()]),
+                    error => Err(error),
+                })?
+        };
+        let set = RecalledSet {
+            total,
+            stopped,
+            members,
+            occurrences,
+            relaxed: (0..query.spans().len())
+                .filter(|index| !kept.contains(index))
+                .collect(),
+            query,
+        };
+        if set.total >= SET_SHAPE_MEMBERS || set.occurrences() >= SET_SHAPE_MEMBERS as usize {
+            sets.push(set);
+        }
     }
-    tracing::debug!(
-        planned = aggregate.reads().len() as u64,
-        returned = sets.len() as u64,
-        rows_read = budget.rows_read(),
-        stopped = budget.stopped(),
-        "recall sets read"
-    );
+    mark_shared_pairs(&mut sets);
+    let mut quotes = HashMap::new();
+    for member in sets.iter().flat_map(|set| &set.members) {
+        let Some(first) = member.occurrences.first() else {
+            continue;
+        };
+        if quotes.contains_key(&first.memory) || deadline.check().is_err() {
+            continue;
+        }
+        if let Some(text) = sources.admitted_text(first.memory)? {
+            let quote = quote_of(&text, value_anchor(&member.value));
+            if response_memory
+                .grow(size_of::<OccurrenceQuote>() + MAX_OCCURRENCE_QUOTE_BYTES)
+                .is_err()
+            {
+                break;
+            }
+            quotes.insert(first.memory, quote);
+        }
+    }
     Ok(RecallSets { sets, quotes })
 }
 
-/// `planned` with every relation reading bound to the holds predicate alone
-/// read as the holder's holdings.
+fn span_counts(
+    store: &SetPostings,
+    query: &SetQuery,
+    span: &SetSpan,
+    budget: &mut WorkBudget,
+) -> Result<Option<OccurrenceCounts>, PullError> {
+    let mut counts = OccurrenceCounts::default();
+    let mut keys = Vec::new();
+    for key in span.readings().iter().flat_map(SetReading::occurrence_keys) {
+        if keys.contains(&key) {
+            continue;
+        }
+        keys.push(key);
+        budget.charge(1)?;
+        let mut rows = store
+            .members(query.holder(), key)
+            .map_err(QueryFault::from)?;
+        loop {
+            budget.charge(1)?;
+            let Some(row) = rows
+                .peek()
+                .map_err(SetsReadError::from)
+                .map_err(QueryFault::from)?
+            else {
+                break;
+            };
+            budget.candidate()?;
+            let tally = match row.member {
+                SetMember::Event(_) => &mut counts.occurrences,
+                SetMember::OpenEnded(_) => &mut counts.open_ended,
+                SetMember::PossiblyRestated(_) => &mut counts.possibly_restated,
+                _ => return Err(QueryFault::SourceContract.into()),
+            };
+            *tally = tally.saturating_add(1);
+            rows.advance();
+        }
+    }
+    Ok((!counts.is_empty()).then_some(counts))
+}
+
+fn project_member(
+    reader: &MemberRead<'_>,
+    row: PulledRow,
+    binding: usize,
+    budget: &mut WorkBudget,
+    retained: &mut FrontierReservation,
+) -> Result<(Option<ListedMember>, bool), PullError> {
+    let Some(Scalar::Bytes(key)) = row.row().value(member_field(binding)) else {
+        return Err(QueryFault::SourceContract.into());
+    };
+    let mut claims = Vec::new();
+    let mut scratch = budget.reserve(0)?;
+    let mut scratch_exhausted = false;
+    let omitted = row.visit_witnesses(budget, |witness| {
+        let id = StatementId::from_bytes(witness.row().id);
+        if !claims.contains(&id) {
+            if scratch.grow(size_of::<StatementId>()).is_ok() {
+                claims.push(id);
+            } else {
+                scratch_exhausted = true;
+            }
+        }
+    });
+    let mut listed: Option<ListedMember> = None;
+    let mut occurrences = BTreeMap::<MemoryId, Occurrence>::new();
+    let mut withheld = omitted || scratch_exhausted;
+    for id in claims {
+        let Some(claim) = reader.sources.claim(id, budget)? else {
+            withheld = true;
+            continue;
+        };
+        let statement = claim.statement;
+        let Some(currency) = MemberCurrency::of(&statement, reader.at.now_unix_nanos) else {
+            continue;
+        };
+        let (role, value) = if statement.subject.as_entity() == Some(reader.query.holder())
+            && member_key(SetMember::of_object(&statement.object))
+                .is_some_and(|member| member.as_slice() == key.as_ref())
+        {
+            (MemberRole::Object, statement.object.clone())
+        } else {
+            let Some(entity) = statement.subject.as_entity() else {
+                continue;
+            };
+            (MemberRole::Subject, StatementObject::Entity(entity))
+        };
+        let event_at_unix_nanos = dated_at(&statement);
+        let overflow;
+        let evidence = match &statement.evidence {
+            EvidenceRef::Inline(evidence) => evidence.as_slice(),
+            EvidenceRef::Overflow(id) => {
+                budget.charge(1)?;
+                overflow = brain_metadata::statement::evidence_overflow_load(
+                    reader.at.rtxn,
+                    reader.at.scope,
+                    *id,
+                )
+                .map_err(SetsReadError::from)
+                .map_err(QueryFault::from)?
+                .unwrap_or_default();
+                &overflow
+            }
+        };
+        let mut citations = Vec::new();
+        for entry in evidence {
+            let said_at = reader.sources.said_at(entry.memory_id, budget)?;
+            let Some(said_at) = said_at else {
+                withheld = true;
+                continue;
+            };
+            scratch.grow(size_of::<(u64, DatedCitation)>())?;
+            citations.push((
+                entry.timestamp_unix_nanos,
+                DatedCitation {
+                    memory: entry.memory_id,
+                    at_unix_nanos: said_at,
+                },
+            ));
+        }
+        citations.sort_unstable_by_key(|&(recorded, source)| (recorded, source.memory));
+        let mut citations: Vec<_> = citations.into_iter().map(|(_, source)| source).collect();
+        let mut stopped = None;
+        occurrences_of(&mut citations, event_at_unix_nanos, &mut |told| {
+            if stopped.is_some() {
+                return;
+            }
+            if let Some(existing) = occurrences.get_mut(&told.memory) {
+                if let Some(at) = told.at_unix_nanos {
+                    existing.at_unix_nanos =
+                        Some(existing.at_unix_nanos.map_or(at, |current| current.min(at)));
+                }
+                existing.citations = existing.citations.max(told.citations);
+            } else if let Err(stop) = retained.grow(size_of::<Occurrence>()) {
+                stopped = Some(stop);
+            } else {
+                occurrences.insert(told.memory, told);
+            }
+        });
+        if let Some(stop) = stopped {
+            return Err(stop.into());
+        }
+        if citations.is_empty() {
+            continue;
+        }
+        retained.grow(size_of::<StatementId>())?;
+        if let Some(member) = &mut listed {
+            if currency.rank() <= member.currency.rank() {
+                member.claims.push(id);
+                continue;
+            }
+        } else {
+            retained.grow(size_of::<ListedMember>())?;
+        }
+        retained.grow(brain_metadata::tables::statement::encode_object(&value).len())?;
+        let mut ordered = listed.take().map_or_else(Vec::new, |member| member.claims);
+        ordered.insert(0, id);
+        listed = Some(ListedMember {
+            statement: id,
+            claims: ordered,
+            predicate: statement.predicate,
+            value,
+            role,
+            kind: statement.kind,
+            modality: statement.modality,
+            currency,
+            event_at_unix_nanos,
+            occurrences: Vec::new(),
+            shared: false,
+        });
+    }
+    if let Some(member) = &mut listed {
+        member.occurrences = occurrences.into_values().collect();
+        member.occurrences.sort_unstable_by_key(|item| {
+            (
+                item.at_unix_nanos.is_none(),
+                item.at_unix_nanos,
+                item.memory,
+            )
+        });
+    }
+    Ok((listed, withheld))
+}
+
 fn with_holds(planned: &SetQuery, holds: Option<HoldsPredicate>) -> SetQuery {
     let Some(holds) = holds else {
         return planned.clone();
@@ -370,94 +1026,31 @@ fn with_holds(planned: &SetQuery, holds: Option<HoldsPredicate>) -> SetQuery {
     SetQuery::new(planned.holder(), spans).unwrap_or_else(|_| planned.clone())
 }
 
-/// Mark the members two holders' sets under the same spans share.
-fn mark_shared_pairs(views: &mut [SetView]) {
-    for split in 1..views.len() {
-        let (earlier, later) = views.split_at_mut(split);
+fn mark_shared_pairs(sets: &mut [RecalledSet]) {
+    for split in 1..sets.len() {
+        let (earlier, later) = sets.split_at_mut(split);
         let current = &mut later[0];
         for other in earlier {
-            mark_shared(other, current);
-        }
-    }
-}
-
-/// The occurrence memories one request has checked, and whether the deadline
-/// stopped it from checking more.
-struct Admitted<'s> {
-    sources: &'s mut dyn OccurrenceSources,
-    deadline: Option<Instant>,
-    seen: HashMap<MemoryId, bool>,
-    stopped: bool,
-}
-
-impl Admitted<'_> {
-    fn past_deadline(&mut self) -> bool {
-        if !self.stopped && self.deadline.is_some_and(|at| Instant::now() >= at) {
-            self.stopped = true;
-        }
-        self.stopped
-    }
-
-    /// `view` without the occurrences the reader is refused, or could not be
-    /// checked before the deadline, and without the members left with none.
-    fn set(&mut self, view: SetView) -> Result<RecalledSet, RecallSetsError> {
-        let mut members = Vec::with_capacity(view.members().len());
-        let mut refused = 0u32;
-        let mut unverified = false;
-        let mut any_refused = false;
-        for member in view.members() {
-            let mut kept = member.clone();
-            kept.occurrences.clear();
-            let mut refused_here = 0usize;
-            for occurrence in &member.occurrences {
-                match self.admits(occurrence.memory)? {
-                    Some(true) => kept.occurrences.push(*occurrence),
-                    Some(false) => refused_here += 1,
-                    None => unverified = true,
-                }
-            }
-            any_refused |= refused_here > 0;
-            if kept.occurrences.is_empty() {
-                if refused_here > 0 && refused_here == member.occurrences.len() {
-                    refused += 1;
-                } else {
-                    unverified = true;
-                }
+            if other.holder() == current.holder() || !same_names(other.spans(), current.spans()) {
                 continue;
             }
-            members.push(kept);
+            let mut positions = HashMap::new();
+            for (index, member) in other.members.iter().enumerate() {
+                if let Some(id) = member.value.as_entity() {
+                    positions.insert((id, member.role == MemberRole::Subject), index);
+                }
+            }
+            for member in &mut current.members {
+                if let Some(&index) = member
+                    .value
+                    .as_entity()
+                    .and_then(|id| positions.get(&(id, member.role == MemberRole::Subject)))
+                {
+                    member.shared = true;
+                    other.members[index].shared = true;
+                }
+            }
         }
-        let total = view
-            .total()
-            .saturating_sub(refused)
-            .max(u32::try_from(members.len()).unwrap_or(u32::MAX));
-        let withheld = any_refused || unverified;
-        Ok(RecalledSet {
-            stopped: view.stopped() || unverified,
-            relaxed: view.relaxed().to_vec(),
-            occurrences: view
-                .occurrences()
-                .iter()
-                .map(|counts| counts.filter(|_| !withheld))
-                .collect(),
-            query: view.query().clone(),
-            members,
-            total,
-        })
-    }
-
-    /// Whether the reader is admitted to `memory`; `None` once the deadline
-    /// stopped further checks.
-    fn admits(&mut self, memory: MemoryId) -> Result<Option<bool>, RecallSetsError> {
-        if let Some(admitted) = self.seen.get(&memory) {
-            return Ok(Some(*admitted));
-        }
-        if self.past_deadline() {
-            return Ok(None);
-        }
-        let admitted = self.sources.admits(memory)?;
-        self.seen.insert(memory, admitted);
-        Ok(Some(admitted))
     }
 }
 

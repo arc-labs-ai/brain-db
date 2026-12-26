@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use super::super::stats::Cardinality;
 use super::super::{
-    Direction, Estimate, Expansion, ExpansionAccess, InputSide, JoinAccess, JoinKey, JoinKind,
-    OperatorBudget, PhysicalRow, PhysicalRowPlan, PinnedRowStats, QueryBudget, QueryScope,
-    ReadSource, RowAccess, RowContract, RowLookup, RowOperator, RowPlan, RowPlanError, RowStrategy,
-    Scalar, ScalarType, SeekConditions, SeekConstraint, SortKey, Var, Witness,
+    compatible_join_order, Direction, Estimate, Expansion, ExpansionAccess, InputSide, JoinAccess,
+    JoinKey, JoinKind, OperatorBudget, PhysicalRow, PhysicalRowPlan, PinnedRowStats, QueryBudget,
+    QueryScope, ReadSource, RowAccess, RowContract, RowLookup, RowOperator, RowPlan, RowPlanError,
+    RowStrategy, Scalar, ScalarType, SeekConditions, SeekConstraint, Var, Witness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -516,13 +516,22 @@ impl Planner<'_> {
             )
         };
         let mut best = nested(InputSide::Left, left, right);
-        if kind == JoinKind::Inner && self.alternative()? {
+        let keep_left_order =
+            compatible_join_order(keys, left.plan.contract(), right.plan.contract());
+        if kind == JoinKind::Inner && !keep_left_order && self.alternative()? {
             best.consider(nested(InputSide::Right, right, left), self.ceiling);
         }
         let input_cost = left.cost.plus(right.cost);
-        if self.alternative()?
-            && compatible_order(keys, left.plan.contract(), right.plan.contract())
-        {
+        if keep_left_order && self.alternative()? {
+            // A distinct right input has at most one row per matching run.
+            // Its variable-sized payload is metered by the executor.
+            if logical[1].is_some_and(|plan| unique_join_run(plan, keys)) {
+                return Ok(PlanChoice::new(
+                    RowStrategy::Join(JoinAccess::Merge),
+                    rows,
+                    input_cost.plus(Cost::streaming(Some(0), pairs.expected())),
+                ));
+            }
             // Buffer the right equal-key run while emitting left rows in their declared order.
             if let Some(bytes) = row_storage(right.plan.contract(), right.rows.upper()) {
                 if self.frontier_fits(input_cost, bytes) {
@@ -544,7 +553,7 @@ impl Planner<'_> {
                 }
             }
         }
-        let sides: &[_] = if kind == JoinKind::Semi {
+        let sides: &[_] = if kind == JoinKind::Semi || keep_left_order {
             &[InputSide::Left]
         } else {
             &[InputSide::Left, InputSide::Right]
@@ -630,27 +639,14 @@ impl Planner<'_> {
     }
 }
 
-fn compatible_order(keys: &[JoinKey], left: &RowContract, right: &RowContract) -> bool {
-    let len = keys.len();
-    if left.order().len() < len || right.order().len() < len {
-        return false;
+fn unique_join_run(plan: &RowPlan, keys: &[JoinKey]) -> bool {
+    match plan.operator() {
+        RowOperator::Distinct(distinct) => distinct
+            .iter()
+            .all(|var| keys.iter().any(|key| key.right == *var)),
+        RowOperator::Order(_) | RowOperator::Filter(_) => unique_join_run(&plan.inputs()[0], keys),
+        _ => false,
     }
-    left.order()[..len]
-        .iter()
-        .zip(&right.order()[..len])
-        .all(|(left, right)| {
-            let SortKey {
-                var,
-                direction,
-                nulls,
-            } = *left;
-            direction == right.direction
-                && nulls == right.nulls
-                && keys.contains(&JoinKey {
-                    left: var,
-                    right: right.var,
-                })
-        })
 }
 
 fn degree<'a>(
