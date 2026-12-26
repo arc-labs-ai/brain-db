@@ -1083,6 +1083,8 @@ pub fn validate_space_records_transaction(
     if file != Some(owner_record.file.as_bytes()) {
         return Err(SpaceRecordsError::RecordsFileMismatch);
     }
+    crate::tables::entity_mention::validate_entity_facet_tables(txn)
+        .map_err(MetadataDbError::from)?;
     Ok(())
 }
 
@@ -1377,6 +1379,26 @@ mod space_encode_commit {
     const LSN: Lsn = Lsn(41);
     const CREATED: u64 = 217;
     const CACHE: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+
+    #[test]
+    fn records_admission_refuses_missing_entity_facet_tables() {
+        for table in ["entity_facet_members", "entity_facet_totals"] {
+            let Fixture { db, pin, _root, .. } = Fixture::new();
+            let txn = db.write_txn().unwrap();
+            assert!(txn
+                .delete_table(TableDefinition::<(), ()>::new(table))
+                .unwrap());
+            txn.commit().unwrap();
+            drop(db);
+
+            assert!(matches!(
+                pin.open_clean(CACHE),
+                Err(SpaceRecordsError::Metadata(MetadataDbError::Table(
+                    redb::TableError::TableDoesNotExist(ref name)
+                ))) if name == table
+            ));
+        }
+    }
 
     #[test]
     fn memories_history_retention_reaches_writers() {

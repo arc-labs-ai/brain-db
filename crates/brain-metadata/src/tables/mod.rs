@@ -306,6 +306,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    entity_mention::materialize_entity_facets(wtxn)?;
     let _ = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;

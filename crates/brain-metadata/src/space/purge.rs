@@ -68,9 +68,9 @@ use crate::tables::entity::{
 };
 use crate::tables::entity_class::{CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE};
 use crate::tables::entity_mention::{
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
-    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
-    RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
+    purge_entity_facets, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
+    ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE, SUBJECTS_BY_RELATION_TABLE,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -1168,6 +1168,7 @@ fn purge_scoped_indexes(
         (ns, sp, [0u8; 16], [0u8; 16], 0u64, [0u8; 16]),
         (ns, sp, [0xFFu8; 16], [0xFFu8; 16], u64::MAX, [0xFFu8; 16])
     );
+    purge_entity_facets(wtxn, scope)?;
     purge_range!(
         wtxn,
         RELATIONS_BY_SUBJECT_TABLE,
@@ -2548,10 +2549,25 @@ mod tests {
 
     #[test]
     fn purge_removes_only_the_exact_spaces_stable_mentions_and_citations() {
+        use crate::tables::entity_mention::EntityFacetReader;
+
         let (_dir, db) = open_db();
         let doomed = seed(&db, "acme", "mentions-doomed");
         let sibling = seed(&db, "acme", "mentions-sibling");
 
+        let members = |seeded: &Seeded| {
+            let scope = RowScope::from_bytes(seeded.namespace_id, seeded.space);
+            let txn = db.read_txn().expect("read txn");
+            let facet =
+                EntityFacetReader::open(&txn, scope, EntityId::from(seeded.entities[0])).unwrap();
+            let rows = facet
+                .members_after(None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(facet.total().unwrap(), rows.len() as u64);
+            rows
+        };
         let count_scope = |namespace_id: u32, space: [u8; 16]| {
             let rtxn = db.read_txn().expect("read txn");
             let stable = rtxn
@@ -2638,8 +2654,13 @@ mod tests {
             .iter()
             .all(|count| *count > 0));
 
+        assert!(!members(&doomed).is_empty());
+        let sibling_members = members(&sibling);
+        assert!(!sibling_members.is_empty());
         purge(&db, doomed.namespace_id, doomed.space);
 
+        assert!(members(&doomed).is_empty());
+        assert_eq!(members(&sibling), sibling_members);
         assert_eq!(count_scope(doomed.namespace_id, doomed.space), [0; 5]);
         assert!(count_scope(sibling.namespace_id, sibling.space)
             .iter()

@@ -71,14 +71,16 @@
 //!   collected.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::ops::Bound::{Excluded, Included};
 
 use brain_core::derivation_order::ClaimOrigin;
 use brain_core::{EntityId, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
 use brain_storage::SpaceIdentity;
 use redb::{
-    ReadableTable, ReadableTableMetadata, Table, TableDefinition, TableError, TableHandle,
-    WriteTransaction,
+    ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, StorageError, Table,
+    TableDefinition, TableError, TableHandle, WriteTransaction,
 };
 use zeroize::Zeroizing;
 
@@ -1202,6 +1204,89 @@ pub type MentionByMemoryKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16])
 pub const ENTITY_MENTIONS_BY_MEMORY_TABLE: TableDefinition<'static, MentionByMemoryKey, ()> =
     TableDefinition::new("entity_mentions_by_memory");
 
+type EntityFacetKey = (u32, [u8; 16], [u8; 16]);
+type EntityFacetMemberKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+const ENTITY_FACET_TOTALS: TableDefinition<EntityFacetKey, u64> =
+    TableDefinition::new("entity_facet_totals");
+const ENTITY_FACET_MEMBERS: TableDefinition<EntityFacetMemberKey, ()> =
+    TableDefinition::new("entity_facet_members");
+
+pub fn materialize_entity_facets(txn: &WriteTransaction) -> Result<(), TableError> {
+    txn.open_table(ENTITY_FACET_TOTALS)?;
+    txn.open_table(ENTITY_FACET_MEMBERS)?;
+    Ok(())
+}
+
+pub fn validate_entity_facet_tables(txn: &ReadTransaction) -> Result<(), TableError> {
+    txn.open_table(ENTITY_FACET_TOTALS)?;
+    txn.open_table(ENTITY_FACET_MEMBERS)?;
+    Ok(())
+}
+
+pub fn purge_entity_facets(txn: &WriteTransaction, scope: RowScope) -> Result<(), TableError> {
+    let ns = scope.namespace_id;
+    let space = scope.space_id_bytes;
+    let mut totals = txn.open_table(ENTITY_FACET_TOTALS)?;
+    let total_keys = (ns, space, [0; 16])..=(ns, space, [u8::MAX; 16]);
+    for entry in totals.extract_if(total_keys, |_, _| true)? {
+        entry?;
+    }
+    let mut members = txn.open_table(ENTITY_FACET_MEMBERS)?;
+    for entry in members.extract_if(
+        (ns, space, [0; 16], [0; 16])..=(ns, space, [u8::MAX; 16], [u8::MAX; 16]),
+        |_, _| true,
+    )? {
+        entry?;
+    }
+    Ok(())
+}
+
+/// Distinct memories citing one exact entity in the records snapshot.
+/// Archived citations remain members; memory lifecycle is filtered separately.
+pub struct EntityFacetReader<'txn> {
+    key: EntityFacetKey,
+    totals: ReadOnlyTable<EntityFacetKey, u64>,
+    members: ReadOnlyTable<EntityFacetMemberKey, ()>,
+    snapshot: PhantomData<&'txn ReadTransaction>,
+}
+
+impl<'txn> EntityFacetReader<'txn> {
+    pub fn open(
+        txn: &'txn ReadTransaction,
+        scope: RowScope,
+        entity: EntityId,
+    ) -> Result<Self, TableError> {
+        Ok(Self {
+            key: (scope.namespace_id, scope.space_id_bytes, entity.to_bytes()),
+            totals: txn.open_table(ENTITY_FACET_TOTALS)?,
+            members: txn.open_table(ENTITY_FACET_MEMBERS)?,
+            snapshot: PhantomData,
+        })
+    }
+
+    pub fn total(&self) -> Result<u64, StorageError> {
+        Ok(self.totals.get(self.key)?.map_or(0, |row| row.value()))
+    }
+
+    /// Stream distinct members in ascending order, strictly past the cursor.
+    pub fn members_after(
+        &self,
+        after: Option<MemoryId>,
+    ) -> Result<impl Iterator<Item = Result<MemoryId, StorageError>> + '_, StorageError> {
+        let (ns, space, entity) = self.key;
+        let first = match after {
+            Some(memory) => Excluded((ns, space, entity, memory.to_be_bytes())),
+            None => Included((ns, space, entity, [0; 16])),
+        };
+        let last = Included((ns, space, entity, [u8::MAX; 16]));
+        Ok(self.members.range((first, last))?.map(|entry| {
+            let (key, _) = entry?;
+            Ok(MemoryId::from_be_bytes(key.value().3))
+        }))
+    }
+}
+
 /// `(namespace, space, session, entity, first_seen, sequence, memory)` → `()`.
 pub type MentionBySessionKey = (u32, [u8; 16], u64, [u8; 16], u64, [u8; 16], [u8; 16]);
 
@@ -1288,7 +1373,7 @@ pub fn put_mention_and_citation(
             count_citation_transition(wtxn, scope, identity, citation, 1)?;
         }
         let mut by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
-        record_entity_facet_change(wtxn, &by_memory, citation)?;
+        apply_entity_facet_change(wtxn, &by_memory, citation, EntityFacetChange::Added)?;
         by_memory.insert(&postings.memory, &())?;
     }
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
@@ -1394,7 +1479,7 @@ pub fn remove_citation(
     {
         let mut by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
         by_memory.remove(&postings.memory)?;
-        record_entity_facet_change(wtxn, &by_memory, &citation)?;
+        apply_entity_facet_change(wtxn, &by_memory, &citation, EntityFacetChange::Removed)?;
     }
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
         .remove(&postings.session)?;
@@ -1438,23 +1523,57 @@ fn has_entity_citation(
     Ok(by_memory.range(low..=high)?.next().transpose()?.is_some())
 }
 
-// The memory index excludes the transitioning citation. The entity filter's
-// membership changes at the first or last citation, regardless of archive state.
-fn record_entity_facet_change(
+enum EntityFacetChange {
+    Added,
+    Removed,
+}
+
+// The memory index excludes the transitioning citation. Only the first and
+// last citation change the distinct membership, regardless of archive state.
+fn apply_entity_facet_change(
     wtxn: &WriteTransaction,
     by_memory: &impl ReadableTable<MentionByMemoryKey, ()>,
     citation: &MentionCitationRow,
+    change: EntityFacetChange,
 ) -> Result<(), MentionStorageError> {
     let scope = citation.scope();
     let memory = citation.memory_id();
-    if !memory.is_null() && !has_entity_citation(by_memory, scope, memory, citation.entity_id())? {
-        record_facet_change(wtxn, scope, memory).map_err(|error| match error {
-            SpaceStatsError::Storage(error) => error.into(),
-            SpaceStatsError::Table(error) => error.into(),
-            other => MentionStorageError::FacetChange(other),
-        })?;
+    let entity = citation.entity_id();
+    if memory.is_null() || has_entity_citation(by_memory, scope, memory, entity)? {
+        return Ok(());
     }
-    Ok(())
+
+    let key = (scope.namespace_id, scope.space_id_bytes, entity.to_bytes());
+    let member = (key.0, key.1, key.2, memory.to_be_bytes());
+    let mut totals = wtxn.open_table(ENTITY_FACET_TOTALS)?;
+    let mut members = wtxn.open_table(ENTITY_FACET_MEMBERS)?;
+    let total = totals.get(key)?.map_or(0, |row| row.value());
+    let next = match change {
+        EntityFacetChange::Added => {
+            if members.insert(member, ())?.is_some() {
+                return Err(StorageError::Corrupted("duplicate entity facet member".into()).into());
+            }
+            total.checked_add(1)
+        }
+        EntityFacetChange::Removed => {
+            if members.remove(member)?.is_none() {
+                return Err(StorageError::Corrupted("missing entity facet member".into()).into());
+            }
+            total.checked_sub(1)
+        }
+    }
+    .ok_or_else(|| StorageError::Corrupted("entity facet total out of range".into()))?;
+    if next == 0 {
+        totals.remove(key)?;
+    } else {
+        totals.insert(key, next)?;
+    }
+
+    record_facet_change(wtxn, scope, memory).map_err(|error| match error {
+        SpaceStatsError::Storage(error) => error.into(),
+        SpaceStatsError::Table(error) => error.into(),
+        other => MentionStorageError::FacetChange(other),
+    })
 }
 
 // The memory index excludes the transitioning citation in both directions.
@@ -2605,6 +2724,7 @@ pub fn relations_of_subject_bounds(
 mod tests {
     use super::*;
     use brain_core::NamespaceId;
+    use proptest::prelude::*;
     use redb::ReadableTable;
 
     fn scope() -> RowScope {
@@ -2650,6 +2770,131 @@ mod tests {
         let mut changed = Vec::new();
         assert!(visit_facet_changes(snapshot, scope, from, head, |id| changed.push(id)).unwrap());
         changed
+    }
+
+    #[test]
+    fn entity_facet_total_and_ordered_members_follow_committed_citations() {
+        use crate::statement::evidence::EntityEvidenceReader;
+        use redb::ReadableDatabase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.redb");
+        let db = redb::Database::create(&path).unwrap();
+        let scope = scope();
+        let sibling = RowScope::from_bytes(scope.namespace_id, [0xCD; 16]);
+        let entity = EntityId::new();
+        let other_entity = EntityId::new();
+        let [a, b, c, uncited] =
+            [1, 5, 9, 20].map(|slot| MemoryId::pack(scope.namespace_id, slot, 1));
+        let assert_members = |snapshot: &ReadTransaction, scope, entity, expected: &[MemoryId]| {
+            let facet = EntityFacetReader::open(snapshot, scope, entity).unwrap();
+            let scan = EntityEvidenceReader::open(snapshot, scope, entity).unwrap();
+            let expected_from_citations: Vec<_> = [a, b, c, uncited]
+                .into_iter()
+                .filter(|&id| scan.contains(id).unwrap())
+                .collect();
+            assert_eq!(expected_from_citations, expected);
+            assert_eq!(facet.total().unwrap(), expected.len() as u64);
+            let members = facet
+                .members_after(None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(members, expected);
+            for cursor in [a, b, c, uncited] {
+                let next = facet
+                    .members_after(Some(cursor))
+                    .unwrap()
+                    .next()
+                    .transpose()
+                    .unwrap();
+                assert_eq!(next, expected.iter().copied().find(|&id| id > cursor));
+            }
+        };
+
+        let write = db.begin_write().unwrap();
+        crate::tables::materialize_all_tables(&write).unwrap();
+        write.commit().unwrap();
+        let empty = db.begin_read().unwrap();
+        let write = db.begin_write().unwrap();
+        entity_facet_citation(&write, scope, entity, c, 10);
+        let first = entity_facet_citation(&write, scope, entity, a, 10);
+        assert_eq!(entity_facet_citation(&write, scope, entity, a, 10), first);
+        let last = entity_facet_citation(&write, scope, entity, a, 20);
+        set_citation_archived(&write, last, true).unwrap();
+        entity_facet_citation(&write, scope, entity, b, 10);
+        entity_facet_citation(&write, scope, other_entity, a, 10);
+        entity_facet_citation(&write, sibling, entity, a, 10);
+        entity_facet_citation(&write, scope, entity, MemoryId::NULL, 10);
+        write.commit().unwrap();
+        assert_members(&empty, scope, entity, &[]);
+        let all = db.begin_read().unwrap();
+        assert_members(&all, scope, entity, &[a, b, c]);
+
+        let write = db.begin_write().unwrap();
+        remove_citation(&write, scope, None, first).unwrap();
+        write.commit().unwrap();
+        assert_members(&db.begin_read().unwrap(), scope, entity, &[a, b, c]);
+
+        let write = db.begin_write().unwrap();
+        remove_citation(&write, scope, None, last).unwrap();
+        write.abort().unwrap();
+        assert_members(&db.begin_read().unwrap(), scope, entity, &[a, b, c]);
+
+        let write = db.begin_write().unwrap();
+        remove_citation(&write, scope, None, last).unwrap();
+        write.commit().unwrap();
+        assert_members(&all, scope, entity, &[a, b, c]);
+        drop((empty, all, db));
+
+        let reopened = redb::Database::open(path).unwrap();
+        let snapshot = reopened.begin_read().unwrap();
+        assert_members(&snapshot, scope, entity, &[b, c]);
+        assert_members(&snapshot, scope, other_entity, &[a]);
+        assert_members(&snapshot, sibling, entity, &[a]);
+    }
+
+    proptest! {
+        #[test]
+        fn entity_facet_member_pages_resume_after_the_cursor(
+            operations in prop::collection::vec((0..8u16, any::<bool>()), 0..32),
+            page_size in 1..8usize,
+        ) {
+            use redb::ReadableDatabase;
+
+            let db = redb::Database::builder()
+                .create_with_backend(redb::backends::InMemoryBackend::new())
+                .unwrap();
+            let scope = scope();
+            let entity = EntityId::new();
+            let write = db.begin_write().unwrap();
+            materialize_entity_facets(&write).unwrap();
+            let mut expected = BTreeMap::new();
+            for (slot, add) in operations {
+                let memory = MemoryId::pack(scope.namespace_id, u64::from(slot), 1);
+                if add {
+                    let key = entity_facet_citation(&write, scope, entity, memory, 10);
+                    expected.insert(memory, key);
+                } else if let Some(key) = expected.remove(&memory) {
+                    remove_citation(&write, scope, None, key).unwrap();
+                }
+            }
+            write.commit().unwrap();
+
+            let snapshot = db.begin_read().unwrap();
+            let facet = EntityFacetReader::open(&snapshot, scope, entity).unwrap();
+            prop_assert_eq!(facet.total().unwrap(), expected.len() as u64);
+            let expected: Vec<_> = expected.into_keys().collect();
+            let mut cursor = None;
+            for page in expected.chunks(page_size) {
+                let members = facet.members_after(cursor).unwrap()
+                    .take(page_size)
+                    .collect::<Result<Vec<_>, _>>().unwrap();
+                prop_assert_eq!(members, page);
+                cursor = page.last().copied();
+            }
+            prop_assert!(facet.members_after(cursor).unwrap().next().is_none());
+        }
     }
 
     #[test]
