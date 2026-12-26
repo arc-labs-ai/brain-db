@@ -10,6 +10,7 @@ description = "Metadata store (redb) and graph storage for Brain."
 
 [features]
 lexical-projection-work = []
+test-hooks = []
 
 [dependencies]
 ciborium.workspace = true

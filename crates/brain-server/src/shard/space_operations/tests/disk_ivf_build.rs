@@ -5,12 +5,14 @@
 
 use std::collections::BTreeMap;
 
+use brain_metadata::memory_ivf::PublicationInterruption;
 use brain_metadata::tables::memory_ivf_list::placement;
 use brain_planner::executor::{
     base_lists, open_chunk, ChunkOpen, DiskIvfState, IvfCalibration, KeyDomain,
     ResidentSpaceVectors, SpaceIvfKeys,
 };
 use brain_planner::query::RecallTarget;
+use brain_storage::vector_index::ChunkPointer;
 
 use super::*;
 
@@ -369,6 +371,317 @@ fn a_reopened_base_repairs_membership_once_from_its_sealed_chunks() {
         drop((store, writer, pin, read, vectors, published));
         reopened.close().await;
     });
+}
+
+#[test]
+fn a_durable_manifest_is_rolled_forward_whole_after_an_interrupted_publication() {
+    publication_interruption(PublicationInterruption::BeforeRecordsCommit);
+}
+
+#[test]
+fn an_interruption_before_the_manifest_link_preserves_the_previous_view() {
+    publication_interruption(PublicationInterruption::BeforeManifestPublication);
+}
+
+fn publication_interruption(point: PublicationInterruption) {
+    use brain_metadata::memory_ivf::MemoryIvfError;
+
+    const ROWS: u64 = 8;
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let open_owner = || {
+            let (wal, drain) = channel_wal_sink();
+            let owner = SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_vector_budget(u64::MAX);
+            (Arc::new(owner), drain)
+        };
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let calibration = erasure_calibration();
+        let (owner, drain) = open_owner();
+        for slot in 1..=ROWS {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let memories: Vec<_> = (1..=ROWS).map(|slot| fixture.memory(slot)).collect();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { codes: ROWS, .. }
+        ));
+        let baseline = served_publication(&published);
+        let baseline_membership = publication_membership(&published, &memories);
+        assert_eq!(baseline_membership.0, baseline.0);
+
+        let paths = published.read().unwrap().records().frame_paths().unwrap();
+        let attempted_sequence = baseline.0 + 1;
+        let (attempted_chunks, result) =
+            publish_base_from_snapshot(&published, calibration, attempted_sequence, Some(point))
+                .await;
+        assert!(matches!(
+            result,
+            Err(MemoryIvfError::InjectedPublicationInterruption { point: reached })
+                if reached == point
+        ));
+        let attempted = (attempted_sequence, attempted_chunks);
+        assert!(!attempted.1.is_empty());
+        assert!(attempted.1.iter().all(|pointer| {
+            paths.memory_ivf_chunk_segment(pointer.segment()).is_file()
+                && baseline
+                    .1
+                    .iter()
+                    .all(|old| old.segment() != pointer.segment())
+        }));
+        let durable = point == PublicationInterruption::BeforeRecordsCommit;
+        assert_eq!(
+            paths.memory_ivf_manifest(attempted_sequence).is_file(),
+            durable
+        );
+        drop((published, drain));
+        owner.close().await;
+
+        let (reopened, drain) = open_owner();
+        let published = reopened
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            publication_membership(&published, &memories),
+            baseline_membership,
+            "the records transaction must still have the baseline membership before recovery"
+        );
+        reopened.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&reopened, published.vectors()).await,
+            DiskIvfState::Ready { codes: ROWS, .. }
+        ));
+        if !durable {
+            assert_served_publication(&published, &baseline, &memories);
+            assert_eq!(
+                publication_membership(&published, &memories),
+                baseline_membership
+            );
+            assert!(paths.memory_ivf_manifest(baseline.0).is_file());
+            assert_publication_retired(&paths, &attempted);
+            drop((published, drain));
+            reopened.close().await;
+            return;
+        }
+
+        assert_served_publication(&published, &attempted, &memories);
+        assert_publication_retired(&paths, &baseline);
+
+        let successor_sequence = attempted_sequence + 1;
+        let (successor_chunks, successor) =
+            publish_base_from_snapshot(&published, calibration, successor_sequence, None).await;
+        let disk = published.vectors().disk_ivf();
+        let predecessor = disk.pin().unwrap();
+        assert!(disk.install_recentered(
+            &predecessor,
+            successor.unwrap(),
+            &*reopened.vector_budget
+        ));
+        let successor = (successor_sequence, successor_chunks);
+        assert_served_publication(&published, &successor, &memories);
+        let successor_membership = publication_membership(&published, &memories);
+        drop((predecessor, published, drain));
+        reopened.close().await;
+
+        let (reopened, drain) = open_owner();
+        let published = reopened
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        reopened.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&reopened, published.vectors()).await,
+            DiskIvfState::Ready { codes: ROWS, .. }
+        ));
+        assert_served_publication(&published, &successor, &memories);
+        assert_eq!(
+            publication_membership(&published, &memories),
+            successor_membership
+        );
+        drop((published, drain));
+        reopened.close().await;
+    });
+}
+
+fn publication_membership(
+    published: &PublishedRead,
+    memories: &[MemoryId],
+) -> (u64, Vec<brain_metadata::tables::memory_ivf_list::Placement>) {
+    use brain_metadata::tables::memory_ivf_list::applied;
+
+    published
+        .read()
+        .unwrap()
+        .records()
+        .with_scoped_snapshot(
+            |error| panic!("snapshot: {error}"),
+            |txn, _| {
+                let rows = memories
+                    .iter()
+                    .map(|memory| placement(txn, *memory).unwrap().unwrap())
+                    .collect();
+                Ok::<_, ()>((applied(txn).unwrap(), rows))
+            },
+        )
+        .unwrap()
+}
+
+fn served_publication(published: &PublishedRead) -> (u64, Vec<ChunkPointer>) {
+    let view = published.vectors().disk_ivf().pin().unwrap();
+    (
+        view.sequence(),
+        view.directory()
+            .iter()
+            .map(|(pointer, _)| *pointer)
+            .collect(),
+    )
+}
+
+fn assert_served_publication(
+    published: &PublishedRead,
+    expected: &(u64, Vec<ChunkPointer>),
+    memories: &[MemoryId],
+) {
+    let (sequence, pointers) = served_publication(published);
+    assert_eq!(
+        sequence, expected.0,
+        "the served manifest must be the durable publication"
+    );
+    assert_eq!(
+        pointers, expected.1,
+        "the served chunk directory must exactly match the manifest"
+    );
+
+    let view = published.vectors().disk_ivf().pin().unwrap();
+    let read = published.read().unwrap();
+    let records = read.records();
+    let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+    let paths = records.frame_paths().unwrap();
+    let mut coded = BTreeMap::new();
+    for (pointer, entry) in view.directory() {
+        let segment = std::fs::read(paths.memory_ivf_chunk_segment(pointer.segment())).unwrap();
+        let framed = &segment[pointer.offset() as usize..pointer.end().unwrap() as usize];
+        let ChunkOpen::Codes(chunk) = open_chunk(&keys, *pointer, entry, framed).unwrap() else {
+            panic!("the served chunk must open under its live key");
+        };
+        let brain_planner::executor::ChunkLevel::L1 { list } = *entry.level() else {
+            panic!("the served base must contain only L1 chunks");
+        };
+        for row in 0..chunk.rows() {
+            let memory = MemoryId::from_be_bytes(*chunk.key(row));
+            assert_eq!(
+                coded.insert(memory, list),
+                None,
+                "each memory must be coded once"
+            );
+        }
+    }
+    assert_eq!(coded.keys().copied().collect::<Vec<_>>(), memories);
+    let (applied, placements) = publication_membership(published, memories);
+    for (memory, placement) in memories.iter().zip(placements) {
+        assert_eq!(
+            (placement.list(), placement.placed_seq()),
+            (coded[memory], sequence),
+            "every memory's placement must belong to the served base"
+        );
+    }
+    assert_eq!(
+        applied, sequence,
+        "the applied sequence must match the served manifest"
+    );
+}
+
+fn assert_publication_retired(
+    paths: &brain_storage::layout::SpacePaths,
+    (sequence, pointers): &(u64, Vec<ChunkPointer>),
+) {
+    assert!(!paths.memory_ivf_manifest(*sequence).try_exists().unwrap());
+    for pointer in pointers {
+        assert!(!paths
+            .memory_ivf_chunk_segment(pointer.segment())
+            .try_exists()
+            .unwrap());
+    }
+}
+
+async fn publish_base_from_snapshot(
+    published: &PublishedRead,
+    calibration: IvfCalibration,
+    sequence: u64,
+    interruption: Option<PublicationInterruption>,
+) -> (
+    Vec<ChunkPointer>,
+    Result<brain_planner::executor::DiskIvfView, brain_metadata::memory_ivf::MemoryIvfError>,
+) {
+    use brain_metadata::memory_ivf::interrupt_publication;
+    use brain_metadata::tables::memory_ivf_list::erasure_epoch;
+    use brain_planner::executor::{
+        build_base, with_vector_snapshot_on, BaseRows, BuildError, DiskIvfView, VectorBudget,
+    };
+    use brain_storage::vector_index::{IndexBinding, VectorIndexStore};
+
+    let read = published.read().unwrap();
+    let writer = published.records().try_write(published.identity()).unwrap();
+    brain_blocking::spawn(move || {
+        let records = read.records();
+        let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+        let budget = VectorBudget::new(u64::MAX);
+        let snapshot = records.pin_snapshot().unwrap();
+        let phase = snapshot.phase();
+        let epoch = erasure_epoch(phase.transaction()).unwrap();
+        let rows =
+            with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
+                BaseRows::read(snapshot, &budget, calibration)
+            })
+            .unwrap();
+        let binding = IndexBinding::new(
+            records.identity(),
+            records.records_file_identity(),
+            rows.model_fingerprint(),
+        );
+        let paths = records.frame_paths().unwrap();
+        let mut store = VectorIndexStore::open_retaining_history(paths, binding).unwrap();
+        let trained = rows.train().unwrap();
+        let base =
+            with_vector_snapshot_on::<_, BuildError>(records, &phase, read.keys(), |snapshot| {
+                build_base(trained, snapshot, &mut store, &keys, sequence, calibration)
+            })
+            .unwrap();
+        let (manifest, commit, _, _workspace) = base.into_parts();
+        let staged_chunks = manifest.added().to_vec();
+        let publish = || writer.publish_disk_ivf(&mut store, manifest, &commit, epoch);
+        let result = match interruption {
+            Some(point) => interrupt_publication(point, publish),
+            None => publish(),
+        };
+        let view = result.map(|_| {
+            DiskIvfView::load(
+                store
+                    .chain()
+                    .unwrap()
+                    .manifests()
+                    .map(|manifest| (manifest.sequence(), manifest.as_bytes().to_vec()))
+                    .collect(),
+                &binding,
+                &keys,
+            )
+            .unwrap()
+        });
+        (staged_chunks, view)
+    })
+    .await
 }
 
 #[test]

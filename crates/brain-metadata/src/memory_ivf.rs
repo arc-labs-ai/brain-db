@@ -41,6 +41,9 @@ pub enum MemoryIvfError<E = Infallible> {
         #[source]
         source: MembershipCommitError,
     },
+    #[cfg(feature = "test-hooks")]
+    #[error("injected IVF publication interruption at {point:?}")]
+    InjectedPublicationInterruption { point: PublicationInterruption },
     #[error("could not commit reconciled membership: {0}")]
     ReconciliationCommit(#[from] MembershipCommitError),
     #[error("could not open IVF chunk at byte {} in segment {}: {source}", pointer.offset(), pointer.segment())]
@@ -73,6 +76,47 @@ pub enum Reconciled {
     },
 }
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationInterruption {
+    BeforeManifestPublication,
+    BeforeRecordsCommit,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static INTERRUPT_PUBLICATION: std::cell::Cell<Option<PublicationInterruption>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Interrupt publication on the thread that executes the publisher.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn interrupt_publication<T>(point: PublicationInterruption, publish: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PublicationInterruption>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INTERRUPT_PUBLICATION.set(self.0);
+        }
+    }
+
+    let _restore = Restore(INTERRUPT_PUBLICATION.replace(Some(point)));
+    publish()
+}
+
+#[cfg(feature = "test-hooks")]
+impl PublicationInterruption {
+    fn checkpoint(self) -> Result<(), MemoryIvfError> {
+        if INTERRUPT_PUBLICATION.get() == Some(self) {
+            INTERRUPT_PUBLICATION.set(None);
+            return Err(MemoryIvfError::InjectedPublicationInterruption { point: self });
+        }
+        Ok(())
+    }
+}
+
 /// Sync the added chunks and publish the manifest before committing its
 /// placements and applied sequence in one records-store transaction.
 ///
@@ -103,6 +147,9 @@ pub fn publish_with_membership(
         });
     }
 
+    #[cfg(feature = "test-hooks")]
+    PublicationInterruption::BeforeManifestPublication.checkpoint()?;
+
     let replaces_base = manifest.kind() == ManifestKind::Base;
     if let Some(expected) = commit.recentered_from() {
         let published = store.chain().map(|chain| chain.sequence());
@@ -125,6 +172,8 @@ pub fn publish_with_membership(
     };
     let committed = commit_manifest_placements(&wtxn, commit, replaces_base)
         .map_err(|error| behind(error.into()))?;
+    #[cfg(feature = "test-hooks")]
+    PublicationInterruption::BeforeRecordsCommit.checkpoint()?;
     wtxn.commit().map_err(|error| behind(error.into()))?;
     Ok(committed)
 }

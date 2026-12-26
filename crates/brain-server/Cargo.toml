@@ -114,7 +114,7 @@ proptest.workspace = true
 # Connection layer integration tests need to drive a TLS client over the
 # wire protocol directly.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-brain-metadata = { path = "../brain-metadata", features = ["lexical-projection-work"] }
+brain-metadata = { path = "../brain-metadata", features = ["lexical-projection-work", "test-hooks"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
