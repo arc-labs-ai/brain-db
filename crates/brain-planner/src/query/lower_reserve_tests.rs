@@ -41,6 +41,7 @@ fn lexical_candidates(plan: &PhysicalPlan) -> Option<u64> {
             .then(|| plan.budget().candidates()),
         PhysicalPlan::Unary(node) => lexical_candidates(node.input()),
         PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(lexical_candidates),
+        PhysicalPlan::Rows(_) => None,
     }
 }
 

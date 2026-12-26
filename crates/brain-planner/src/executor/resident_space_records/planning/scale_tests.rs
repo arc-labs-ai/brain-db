@@ -134,6 +134,7 @@ fn shape(plan: &PhysicalPlan, out: &mut Vec<String>) {
                 shape(input, out);
             }
         }
+        PhysicalPlan::Rows(node) => out.push(node.contract().name().to_owned()),
     }
 }
 

@@ -1,0 +1,455 @@
+use std::cmp::Ordering;
+
+/// A variable slot assigned by the binder.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Var(pub u32);
+
+/// A relation occurrence in a plan, independent of the stored relation identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RelationOccurrence(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TimeAxis {
+    Record,
+    Valid,
+    Event,
+    SaidAt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum IdentityType {
+    Entity,
+    Relation,
+    Claim,
+    Memory,
+    Occurrence,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ScalarType {
+    Bool,
+    Integer,
+    Unsigned,
+    Float,
+    Text,
+    Bytes,
+    Identity(IdentityType),
+    Time(TimeAxis),
+    Interval(TimeAxis),
+}
+
+impl ScalarType {
+    pub fn is_orderable(self) -> bool {
+        !matches!(self, Self::Bytes | Self::Interval(_))
+    }
+}
+
+/// Finite numbers use numeric equality, with one representation of zero.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FiniteFloat(u64);
+
+impl FiniteFloat {
+    pub fn new(value: f64) -> Result<Self, BindingError> {
+        if !value.is_finite() {
+            return Err(BindingError::NonFinite);
+        }
+        Ok(Self(if value == 0.0 { 0 } else { value.to_bits() }))
+    }
+
+    pub fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+/// A half-open interval on a named time axis. Either endpoint can be unbounded.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TimeRange {
+    axis: TimeAxis,
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+impl TimeRange {
+    pub fn new(axis: TimeAxis, start: Option<u64>, end: Option<u64>) -> Result<Self, BindingError> {
+        if start.zip(end).is_some_and(|(start, end)| start >= end) {
+            return Err(BindingError::InvalidRange);
+        }
+        Ok(Self { axis, start, end })
+    }
+
+    pub fn axis(self) -> TimeAxis {
+        self.axis
+    }
+
+    pub fn bounds(self) -> (Option<u64>, Option<u64>) {
+        (self.start, self.end)
+    }
+
+    fn contains(self, point: u64) -> bool {
+        self.start.is_none_or(|start| start <= point) && self.end.is_none_or(|end| point < end)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.start
+            .zip(other.end)
+            .is_none_or(|(start, end)| start < end)
+            && other
+                .start
+                .zip(self.end)
+                .is_none_or(|(start, end)| start < end)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Scalar {
+    Null(ScalarType),
+    Bool(bool),
+    Integer(i64),
+    Unsigned(u64),
+    Float(FiniteFloat),
+    Text(Box<str>),
+    Bytes(Box<[u8]>),
+    Identity(IdentityType, [u8; 16]),
+    Time(TimeAxis, u64),
+    Interval(TimeRange),
+}
+
+impl Scalar {
+    pub fn scalar_type(&self) -> ScalarType {
+        match self {
+            Self::Null(kind) => *kind,
+            Self::Bool(_) => ScalarType::Bool,
+            Self::Integer(_) => ScalarType::Integer,
+            Self::Unsigned(_) => ScalarType::Unsigned,
+            Self::Float(_) => ScalarType::Float,
+            Self::Text(_) => ScalarType::Text,
+            Self::Bytes(_) => ScalarType::Bytes,
+            Self::Identity(kind, _) => ScalarType::Identity(*kind),
+            Self::Time(axis, _) => ScalarType::Time(*axis),
+            Self::Interval(range) => ScalarType::Interval(range.axis()),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null(_))
+    }
+
+    /// Compare non-null values of the same orderable type.
+    pub fn compare(&self, other: &Self) -> Result<Option<Ordering>, BindingError> {
+        let kind = self.scalar_type();
+        kind.require(other.scalar_type())?;
+        kind.require_orderable()?;
+        Ok(match (self, other) {
+            (Self::Bool(left), Self::Bool(right)) => Some(left.cmp(right)),
+            (Self::Integer(left), Self::Integer(right)) => Some(left.cmp(right)),
+            (Self::Unsigned(left), Self::Unsigned(right)) => Some(left.cmp(right)),
+            (Self::Float(left), Self::Float(right)) => Some(left.get().total_cmp(&right.get())),
+            (Self::Text(left), Self::Text(right)) => Some(left.cmp(right)),
+            (Self::Identity(_, left), Self::Identity(_, right)) => Some(left.cmp(right)),
+            (Self::Time(_, left), Self::Time(_, right)) => Some(left.cmp(right)),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Field {
+    var: Var,
+    kind: ScalarType,
+    nullable: bool,
+}
+
+impl Field {
+    pub fn required(var: Var, kind: ScalarType) -> Self {
+        Self {
+            var,
+            kind,
+            nullable: false,
+        }
+    }
+
+    pub fn optional(var: Var, kind: ScalarType) -> Self {
+        Self {
+            var,
+            kind,
+            nullable: true,
+        }
+    }
+
+    pub fn var(self) -> Var {
+        self.var
+    }
+
+    pub fn scalar_type(self) -> ScalarType {
+        self.kind
+    }
+
+    pub fn nullable(self) -> bool {
+        self.nullable
+    }
+
+    pub fn check(self, value: &Scalar) -> Result<(), BindingError> {
+        self.kind.require(value.scalar_type())?;
+        if !self.nullable && value.is_null() {
+            return Err(BindingError::NullBinding(self.var));
+        }
+        Ok(())
+    }
+}
+
+/// Fields are unique and stored in variable-slot order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowShape(Box<[Field]>);
+
+impl RowShape {
+    pub fn new(mut fields: Vec<Field>) -> Result<Self, BindingError> {
+        fields.sort_unstable_by_key(|field| field.var);
+        if let Some(pair) = fields.windows(2).find(|pair| pair[0].var == pair[1].var) {
+            return Err(BindingError::DuplicateBinding(pair[0].var));
+        }
+        Ok(Self(fields.into_boxed_slice()))
+    }
+
+    pub fn fields(&self) -> &[Field] {
+        &self.0
+    }
+
+    pub fn position(&self, var: Var) -> Result<usize, BindingError> {
+        self.0
+            .binary_search_by_key(&var, |field| field.var)
+            .map_err(|_| BindingError::Unbound(var))
+    }
+
+    pub fn field(&self, var: Var) -> Result<Field, BindingError> {
+        self.position(var).map(|slot| self.0[slot])
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Operand {
+    Field(Var),
+    Literal(Scalar),
+}
+
+impl Operand {
+    fn scalar_type(&self, shape: &RowShape) -> Result<ScalarType, BindingError> {
+        match self {
+            Self::Field(var) => Ok(shape.field(*var)?.scalar_type()),
+            Self::Literal(value) => Ok(value.scalar_type()),
+        }
+    }
+
+    fn value<'a>(
+        &'a self,
+        lookup: impl Fn(Var) -> Option<&'a Scalar>,
+    ) -> Result<&'a Scalar, BindingError> {
+        match self {
+            Self::Field(var) => lookup(*var).ok_or(BindingError::Unbound(*var)),
+            Self::Literal(value) => Ok(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    fn check(self, left: ScalarType, right: ScalarType) -> Result<(), BindingError> {
+        left.require(right)?;
+        if !matches!(self, Self::Equal | Self::NotEqual) {
+            left.require_orderable()?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(self, left: &Scalar, right: &Scalar) -> Result<Truth, BindingError> {
+        self.check(left.scalar_type(), right.scalar_type())?;
+        if left.is_null() || right.is_null() {
+            return Ok(Truth::Unknown);
+        }
+        let result = match self {
+            Self::Equal => left == right,
+            Self::NotEqual => left != right,
+            ordering => {
+                let compared = left.compare(right)?;
+                match ordering {
+                    Self::Less => compared == Some(Ordering::Less),
+                    Self::LessOrEqual => compared.is_some_and(Ordering::is_le),
+                    Self::Greater => compared == Some(Ordering::Greater),
+                    Self::GreaterOrEqual => compared.is_some_and(Ordering::is_ge),
+                    Self::Equal | Self::NotEqual => unreachable!("equality is handled directly"),
+                }
+            }
+        };
+        Ok(Truth::from(result))
+    }
+}
+
+/// Positive assertions accept only True.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Truth {
+    False,
+    Unknown,
+    True,
+}
+
+impl From<bool> for Truth {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::True
+        } else {
+            Self::False
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Expr {
+    Test(Operand),
+    Compare(Comparison, Operand, Operand),
+    IsNull(Operand),
+    Contains(TimeRange, Operand),
+    Overlaps(TimeRange, Operand),
+    Not(Box<Self>),
+    And(Box<[Self]>),
+    Or(Box<[Self]>),
+}
+
+impl Expr {
+    pub fn check(&self, shape: &RowShape) -> Result<(), BindingError> {
+        match self {
+            Self::Test(value) => ScalarType::Bool.require(value.scalar_type(shape)?),
+            Self::Compare(op, left, right) => {
+                op.check(left.scalar_type(shape)?, right.scalar_type(shape)?)
+            }
+            Self::IsNull(value) => value.scalar_type(shape).map(|_| ()),
+            Self::Contains(range, value) => {
+                ScalarType::Time(range.axis()).require(value.scalar_type(shape)?)
+            }
+            Self::Overlaps(range, value) => {
+                ScalarType::Interval(range.axis()).require(value.scalar_type(shape)?)
+            }
+            Self::Not(expr) => expr.check(shape),
+            Self::And(exprs) | Self::Or(exprs) => {
+                exprs.iter().try_for_each(|expr| expr.check(shape))
+            }
+        }
+    }
+
+    pub fn evaluate<'a>(
+        &'a self,
+        lookup: impl Fn(Var) -> Option<&'a Scalar>,
+    ) -> Result<Truth, BindingError> {
+        self.eval(&lookup)
+    }
+
+    fn eval<'a>(
+        &'a self,
+        lookup: &impl Fn(Var) -> Option<&'a Scalar>,
+    ) -> Result<Truth, BindingError> {
+        use Truth::{False, True, Unknown};
+
+        match self {
+            Self::Test(operand) => {
+                let value = operand.value(lookup)?;
+                ScalarType::Bool.require(value.scalar_type())?;
+                Ok(match value {
+                    Scalar::Bool(value) => Truth::from(*value),
+                    _ => Unknown,
+                })
+            }
+            Self::Compare(op, left, right) => {
+                op.evaluate(left.value(lookup)?, right.value(lookup)?)
+            }
+            Self::IsNull(operand) => Ok(Truth::from(operand.value(lookup)?.is_null())),
+            Self::Contains(range, operand) => {
+                let value = operand.value(lookup)?;
+                ScalarType::Time(range.axis()).require(value.scalar_type())?;
+                Ok(match value {
+                    Scalar::Time(_, point) => Truth::from(range.contains(*point)),
+                    _ => Unknown,
+                })
+            }
+            Self::Overlaps(range, operand) => {
+                let value = operand.value(lookup)?;
+                ScalarType::Interval(range.axis()).require(value.scalar_type())?;
+                Ok(match value {
+                    Scalar::Interval(other) => Truth::from(range.overlaps(*other)),
+                    _ => Unknown,
+                })
+            }
+            Self::Not(expr) => Ok(match expr.eval(lookup)? {
+                False => True,
+                True => False,
+                Unknown => Unknown,
+            }),
+            Self::And(exprs) => Self::fold(exprs, lookup, False, True),
+            Self::Or(exprs) => Self::fold(exprs, lookup, True, False),
+        }
+    }
+
+    fn fold<'a>(
+        exprs: &'a [Self],
+        lookup: &impl Fn(Var) -> Option<&'a Scalar>,
+        decisive: Truth,
+        mut result: Truth,
+    ) -> Result<Truth, BindingError> {
+        for expr in exprs {
+            let value = expr.eval(lookup)?;
+            if value == decisive {
+                return Ok(decisive);
+            }
+            if value == Truth::Unknown {
+                result = value;
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl ScalarType {
+    pub fn require(self, actual: Self) -> Result<(), BindingError> {
+        if self != actual {
+            return Err(BindingError::TypeMismatch {
+                expected: self,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn require_orderable(self) -> Result<(), BindingError> {
+        if !self.is_orderable() {
+            return Err(BindingError::Unorderable(self));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum BindingError {
+    #[error("variable {0:?} is unbound")]
+    Unbound(Var),
+    #[error("variable {0:?} has more than one binding")]
+    DuplicateBinding(Var),
+    #[error("variable {0:?} requires a non-null value")]
+    NullBinding(Var),
+    #[error("expected {expected:?}, found {actual:?}")]
+    TypeMismatch {
+        expected: ScalarType,
+        actual: ScalarType,
+    },
+    #[error("{0:?} is not orderable")]
+    Unorderable(ScalarType),
+    #[error("interval start must precede its end")]
+    InvalidRange,
+    #[error("floating-point bindings must be finite")]
+    NonFinite,
+}

@@ -368,7 +368,7 @@ fn lower_ranked(
             UnaryOperator::TxnOverlay,
             OperatorBudget::new(TXN_OVERLAY_ENTRIES as u64, TXN_OVERLAY_ENTRIES as u64, 0, 0),
             Estimate::Unknown,
-        )
+        )?
     } else {
         ranked
     };
@@ -377,7 +377,7 @@ fn lower_ranked(
         UnaryOperator::Limit(limit.limit()),
         OperatorBudget::new(0, candidates, 0, 0),
         returned,
-    );
+    )?;
     Ok(Some(PhysicalPlan::unary(
         limited,
         UnaryOperator::Hydrate {
@@ -385,7 +385,7 @@ fn lower_ranked(
         },
         OperatorBudget::new(candidates, candidates, TEXT_BYTES, RETURNED_EDGES),
         returned,
-    )))
+    )?))
 }
 
 fn lower_fusion(
@@ -458,9 +458,11 @@ fn lower_fusion(
     }
     context.budget().admit(&retrieval)?;
     if lowered.len() == 1 {
-        return Ok(lowered
+        return lowered
             .pop()
-            .map(|lane| rank_single_lane(lane, reverse.candidates())));
+            .map(|lane| rank_single_lane(lane, reverse.candidates()))
+            .transpose()
+            .map_err(Into::into);
     }
     let fusion_candidates = VECTOR_CANDIDATES + LEXICAL_CANDIDATES + statement_candidates;
     Ok(Some(PhysicalPlan::fuse(
@@ -473,30 +475,15 @@ fn lower_fusion(
 
 fn invalid_shape(logical: &LogicalPlan, cause: UnsupportedShape) -> ExactRecallLoweringError {
     ExactRecallLoweringError::InvalidShape {
-        operator: operator_name(logical),
+        operator: logical.operator_name(),
         cause,
     }
 }
 
-fn operator_name(plan: &LogicalPlan) -> &'static str {
-    match plan {
-        LogicalPlan::Empty(_) => "Empty",
-        LogicalPlan::ScopeScan(_) => "ScopeScan",
-        LogicalPlan::Filter(_) => "Filter",
-        LogicalPlan::AnnTopK(_) => "AnnTopK",
-        LogicalPlan::LexicalTopK(_) => "LexicalTopK",
-        LogicalPlan::GraphExpand(_) => "GraphExpand",
-        LogicalPlan::ClaimLookup(_) => "ClaimLookup",
-        LogicalPlan::Fuse(_) => "Fuse",
-        LogicalPlan::TxnOverlay(_) => "TxnOverlay",
-        LogicalPlan::Rerank(_) => "Rerank",
-        LogicalPlan::Diversify(_) => "Diversify",
-        LogicalPlan::Hydrate(_) => "Hydrate",
-        LogicalPlan::Limit(_) => "Limit",
-    }
-}
-
-fn rank_single_lane(lane: PhysicalPlan, reverse_candidates: u64) -> PhysicalPlan {
+fn rank_single_lane(
+    lane: PhysicalPlan,
+    reverse_candidates: u64,
+) -> Result<PhysicalPlan, PhysicalPlanError> {
     let budget = OperatorBudget::new(0, lane.budget().candidates() + reverse_candidates, 0, 0);
     PhysicalPlan::unary(
         lane,
@@ -591,7 +578,7 @@ fn lower_lane(
             UnaryOperator::Filter(predicate),
             budget,
             Estimate::Unknown,
-        ),
+        )?,
         None => leaf,
     };
     Ok((lane, strategy))

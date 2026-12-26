@@ -3,6 +3,53 @@ use std::num::NonZeroUsize;
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
 use crate::recall_limits;
 
+pub use super::expressions::*;
+
+#[path = "relational.rs"]
+mod relational;
+pub use relational::*;
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RowPlan {
+    operator: RowOperator,
+    inputs: Box<[Self]>,
+    contract: RowContract,
+}
+
+impl RowPlan {
+    pub fn new(
+        scope: QueryScope,
+        operator: RowOperator,
+        inputs: Vec<Self>,
+    ) -> Result<Self, RowPlanError> {
+        let contract = operator.contract(
+            scope,
+            &inputs.iter().map(Self::contract).collect::<Vec<_>>(),
+        )?;
+        Ok(Self {
+            operator,
+            inputs: inputs.into_boxed_slice(),
+            contract,
+        })
+    }
+
+    pub fn operator(&self) -> &RowOperator {
+        &self.operator
+    }
+
+    pub fn inputs(&self) -> &[Self] {
+        &self.inputs
+    }
+
+    pub fn contract(&self) -> &RowContract {
+        &self.contract
+    }
+
+    pub fn into_parts(self) -> (RowOperator, Box<[Self]>) {
+        (self.operator, self.inputs)
+    }
+}
+
 /// Logical operators for a generation-scoped query.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LogicalPlan {
@@ -19,6 +66,7 @@ pub enum LogicalPlan {
     Diversify(Diversify),
     Hydrate(Hydrate),
     Limit(Limit),
+    Rows(Box<RowPlan>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -179,42 +227,48 @@ enum OutputShape {
     Ranked,
     Claims,
     Hydrated,
+    Typed,
 }
 
 impl LogicalPlan {
     pub fn scope(&self) -> QueryScope {
-        match self {
-            Self::Empty(node) => node.scope,
-            Self::ScopeScan(node) => node.scope,
-            Self::Filter(node) => node.input.scope(),
-            Self::AnnTopK(node) => node.scope,
-            Self::LexicalTopK(node) => node.scope,
-            Self::GraphExpand(node) => node.input.scope(),
-            Self::ClaimLookup(node) => node.scope,
-            Self::Fuse(node) => node.scope,
-            Self::TxnOverlay(node) => node.input.scope(),
-            Self::Rerank(node) => node.input.scope(),
-            Self::Diversify(node) => node.input.scope(),
-            Self::Hydrate(node) => node.input.scope(),
-            Self::Limit(node) => node.input.scope(),
-        }
+        self.properties().0
+    }
+
+    pub fn operator_name(&self) -> &'static str {
+        self.properties().2
     }
 
     fn output_shape(&self) -> OutputShape {
+        self.properties().1
+    }
+
+    fn properties(&self) -> (QueryScope, OutputShape, &'static str) {
+        use OutputShape::{Claims, Hydrated, Ranked, Rows, Typed};
         match self {
-            Self::Empty(_) => OutputShape::Empty,
-            Self::ScopeScan(_) => OutputShape::Rows,
-            Self::Filter(node) => node.input.output_shape(),
-            Self::TxnOverlay(node) => node.input.output_shape(),
-            Self::AnnTopK(_)
-            | Self::LexicalTopK(_)
-            | Self::GraphExpand(_)
-            | Self::Fuse(_)
-            | Self::Rerank(_)
-            | Self::Diversify(_) => OutputShape::Ranked,
-            Self::ClaimLookup(_) => OutputShape::Claims,
-            Self::Hydrate(_) => OutputShape::Hydrated,
-            Self::Limit(node) => node.input.output_shape(),
+            Self::Empty(node) => (node.scope, OutputShape::Empty, "Empty"),
+            Self::ScopeScan(node) => (node.scope, Rows, "ScopeScan"),
+            Self::Filter(node) => {
+                let (scope, shape, _) = node.input.properties();
+                (scope, shape, "Filter")
+            }
+            Self::AnnTopK(node) => (node.scope, Ranked, "AnnTopK"),
+            Self::LexicalTopK(node) => (node.scope, Ranked, "LexicalTopK"),
+            Self::GraphExpand(node) => (node.input.scope(), Ranked, "GraphExpand"),
+            Self::ClaimLookup(node) => (node.scope, Claims, "ClaimLookup"),
+            Self::Fuse(node) => (node.scope, Ranked, "Fuse"),
+            Self::TxnOverlay(node) => {
+                let (scope, shape, _) = node.input.properties();
+                (scope, shape, "TxnOverlay")
+            }
+            Self::Rerank(node) => (node.input.scope(), Ranked, "Rerank"),
+            Self::Diversify(node) => (node.input.scope(), Ranked, "Diversify"),
+            Self::Hydrate(node) => (node.input.scope(), Hydrated, "Hydrate"),
+            Self::Limit(node) => {
+                let (scope, shape, _) = node.input.properties();
+                (scope, shape, "Limit")
+            }
+            Self::Rows(node) => (node.contract().scope(), Typed, node.contract().name()),
         }
     }
 
@@ -242,7 +296,7 @@ impl Filter {
     ) -> Result<Self, LogicalPlanError> {
         if matches!(
             input.output_shape(),
-            OutputShape::Hydrated | OutputShape::Claims
+            OutputShape::Hydrated | OutputShape::Claims | OutputShape::Typed
         ) {
             return Err(LogicalPlanError::IncompatibleInput { operator: "Filter" });
         }

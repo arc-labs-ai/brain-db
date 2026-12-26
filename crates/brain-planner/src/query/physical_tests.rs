@@ -144,7 +144,8 @@ fn physical_fuse_txn_overlay_keeps_scope() {
         Estimate::Unknown,
     )
     .expect("three same-scope lanes");
-    let overlaid = PhysicalPlan::unary(fused, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
+    let overlaid =
+        PhysicalPlan::unary(fused, UnaryOperator::TxnOverlay, budget, Estimate::Unknown).unwrap();
     assert_eq!(overlaid.scope(), authorized);
 }
 

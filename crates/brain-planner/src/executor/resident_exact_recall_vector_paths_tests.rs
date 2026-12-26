@@ -1748,13 +1748,15 @@ fn recall_plan(bound: &BoundQuery, scope: QueryScope, access: VectorAccess) -> P
         },
         budget,
         Estimate::Unknown,
-    );
+    )
+    .unwrap();
     let limited = PhysicalPlan::unary(
         ranked,
         UnaryOperator::Limit(NonZeroUsize::new(8).unwrap()),
         budget,
         Estimate::Unknown,
-    );
+    )
+    .unwrap();
     PhysicalPlan::unary(
         limited,
         UnaryOperator::Hydrate {
@@ -1763,6 +1765,7 @@ fn recall_plan(bound: &BoundQuery, scope: QueryScope, access: VectorAccess) -> P
         budget,
         Estimate::Unknown,
     )
+    .unwrap()
 }
 
 /// Before the shard has timed a probe, the plan prices each row the probe re-scores at the

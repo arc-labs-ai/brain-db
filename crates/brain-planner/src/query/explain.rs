@@ -1,9 +1,11 @@
 use std::fmt::{self, Write};
 use std::num::NonZeroUsize;
 
-use super::budget::Estimate;
-use super::logical::LogicalPlan;
-use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
+use super::budget::{Estimate, OperatorBudget};
+use super::logical::{LogicalPlan, RowPlan};
+use super::physical::{
+    AccessStrategy, ExactRecallPlan, PhysicalPlan, PhysicalRowPlan, UnaryOperator,
+};
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
 use super::vector_access::{IndexRequest, IvfProbePlan, VectorAccess, VectorPath, VectorRegime};
@@ -79,10 +81,21 @@ fn predicate_name(predicate: RowPredicateSummary) -> &'static str {
     }
 }
 
+fn render_rows(output: &mut String, plan: &RowPlan, level: usize) -> fmt::Result {
+    writeln!(output, "{} estimate=unknown", plan.contract().name())?;
+    let indent = (level + 1) * 2;
+    for input in plan.inputs() {
+        write!(output, "{:indent$}", "")?;
+        render_rows(output, input, level + 1)?;
+    }
+    Ok(())
+}
+
 fn render_logical(output: &mut String, plan: &LogicalPlan, level: usize) -> fmt::Result {
     let indent = level * 2;
     write!(output, "{:indent$}", "")?;
     let inputs: &[LogicalPlan] = match plan {
+        LogicalPlan::Rows(node) => return render_rows(output, node, level),
         LogicalPlan::Empty(_) => {
             return writeln!(output, "Empty estimate=exact(0)");
         }
@@ -159,23 +172,33 @@ fn render_physical(
 ) -> fmt::Result {
     let indent = level * 2;
     write!(output, "{:indent$}", "")?;
-    match plan {
-        PhysicalPlan::Access(node) => render_access(output, node.strategy())?,
-        PhysicalPlan::Unary(node) => match node.operator() {
-            UnaryOperator::Filter(predicate) => {
-                write!(output, "Filter predicate={}", predicate_name(predicate))?;
+    let inputs: &[PhysicalPlan] = match plan {
+        PhysicalPlan::Access(node) => {
+            render_access(output, node.strategy())?;
+            &[]
+        }
+        PhysicalPlan::Unary(node) => {
+            match node.operator() {
+                UnaryOperator::Filter(predicate) => {
+                    write!(output, "Filter predicate={}", predicate_name(predicate))?;
+                }
+                UnaryOperator::SingleLaneRrf { rrf_k } => {
+                    write!(output, "SingleLaneRrf rrf_k={rrf_k}")?;
+                }
+                UnaryOperator::Limit(limit) => write!(output, "Limit limit={limit}")?,
+                UnaryOperator::Hydrate { include_edges } => {
+                    write!(output, "Hydrate include_edges={include_edges}")?;
+                }
+                UnaryOperator::TxnOverlay => write!(output, "TxnOverlay")?,
             }
-            UnaryOperator::SingleLaneRrf { rrf_k } => {
-                write!(output, "SingleLaneRrf rrf_k={rrf_k}")?;
-            }
-            UnaryOperator::Limit(limit) => write!(output, "Limit limit={limit}")?,
-            UnaryOperator::Hydrate { include_edges } => {
-                write!(output, "Hydrate include_edges={include_edges}")?;
-            }
-            UnaryOperator::TxnOverlay => write!(output, "TxnOverlay")?,
-        },
-        PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
-    }
+            std::slice::from_ref(node.input())
+        }
+        PhysicalPlan::Fuse(node) => {
+            write!(output, "Fuse rrf_k={}", node.rrf_k())?;
+            node.inputs()
+        }
+        PhysicalPlan::Rows(node) => return render_physical_rows(output, node, level),
+    };
 
     if embedding_deferred
         && (matches!(plan, PhysicalPlan::Fuse(_))
@@ -185,7 +208,29 @@ fn render_physical(
         write!(output, " choice=estimated/deferred")?;
     }
 
-    let budget = plan.budget();
+    render_accounting(output, plan.budget(), plan.estimate())?;
+    for input in inputs {
+        render_physical(output, input, level + 1, embedding_deferred)?;
+    }
+    Ok(())
+}
+
+fn render_physical_rows(output: &mut String, plan: &PhysicalRowPlan, level: usize) -> fmt::Result {
+    write!(output, "{}", plan.contract().name())?;
+    render_accounting(output, plan.budget(), plan.estimate())?;
+    let indent = (level + 1) * 2;
+    for input in plan.inputs() {
+        write!(output, "{:indent$}", "")?;
+        render_physical_rows(output, input, level + 1)?;
+    }
+    Ok(())
+}
+
+fn render_accounting(
+    output: &mut String,
+    budget: OperatorBudget,
+    estimate: Estimate,
+) -> fmt::Result {
     write!(output, " budget(rows=")?;
     if budget.rows() == u64::MAX {
         write!(output, "uncapped")?;
@@ -199,24 +244,11 @@ fn render_physical(
         budget.bytes(),
         budget.fanout(),
     )?;
-    match plan.estimate() {
-        Estimate::Exact(value) => writeln!(output, "exact({value})")?,
-        Estimate::Estimated(value) => writeln!(output, "estimated({value})")?,
-        Estimate::Unknown => writeln!(output, "unknown")?,
+    match estimate {
+        Estimate::Exact(value) => writeln!(output, "exact({value})"),
+        Estimate::Estimated(value) => writeln!(output, "estimated({value})"),
+        Estimate::Unknown => writeln!(output, "unknown"),
     }
-
-    match plan {
-        PhysicalPlan::Access(_) => {}
-        PhysicalPlan::Unary(node) => {
-            render_physical(output, node.input(), level + 1, embedding_deferred)?;
-        }
-        PhysicalPlan::Fuse(node) => {
-            for input in node.inputs() {
-                render_physical(output, input, level + 1, embedding_deferred)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {

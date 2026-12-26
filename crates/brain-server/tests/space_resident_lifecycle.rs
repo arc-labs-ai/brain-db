@@ -4787,19 +4787,24 @@ fn exact_recall_rejects_undersized_unary_ranking_before_keys() {
             budget.fanout(),
         ),
         ranked.estimate(),
-    );
+    )
+    .unwrap();
     let limited = PhysicalPlan::unary(
         undersized,
         limit.operator(),
         limited.budget(),
         limited.estimate(),
+    )
+    .unwrap();
+    let malformed = ExactRecallPlan::Pipeline(
+        PhysicalPlan::unary(
+            limited,
+            hydrate.operator(),
+            hydrated.budget(),
+            hydrated.estimate(),
+        )
+        .unwrap(),
     );
-    let malformed = ExactRecallPlan::Pipeline(PhysicalPlan::unary(
-        limited,
-        hydrate.operator(),
-        hydrated.budget(),
-        hydrated.estimate(),
-    ));
 
     assert!(matches!(
         query.execute(
@@ -4899,15 +4904,19 @@ fn exact_recall_interrupts_without_partial_results() {
             UnaryOperator::Limit(bound.limit()),
             OperatorBudget::new(0, 4, 0, 0),
             Estimate::Unknown,
-        );
-        ExactRecallPlan::Pipeline(PhysicalPlan::unary(
-            limited,
-            UnaryOperator::Hydrate {
-                include_edges: false,
-            },
-            OperatorBudget::new(4, 4, text_bytes, 0),
-            Estimate::Unknown,
-        ))
+        )
+        .unwrap();
+        ExactRecallPlan::Pipeline(
+            PhysicalPlan::unary(
+                limited,
+                UnaryOperator::Hydrate {
+                    include_edges: false,
+                },
+                OperatorBudget::new(4, 4, text_bytes, 0),
+                Estimate::Unknown,
+            )
+            .unwrap(),
+        )
     };
     assert!(matches!(
         execute_preflight(&through_hydrate(leaf(), 0), future()),
@@ -4922,6 +4931,7 @@ fn exact_recall_interrupts_without_partial_results() {
             OperatorBudget::new(0, 65_536, 0, 0),
             Estimate::Unknown,
         )
+        .unwrap()
     };
     let oversized = through_hydrate(ranked(), 8 * 1024 * 1024 + 1);
     assert!(matches!(
@@ -7048,13 +7058,17 @@ fn with_graph_rows(
         limit.operator(),
         limited.budget(),
         limited.estimate(),
-    );
-    ExactRecallPlan::Pipeline(PhysicalPlan::unary(
-        limited,
-        hydrate.operator(),
-        hydrated.budget(),
-        hydrated.estimate(),
-    ))
+    )
+    .unwrap();
+    ExactRecallPlan::Pipeline(
+        PhysicalPlan::unary(
+            limited,
+            hydrate.operator(),
+            hydrated.budget(),
+            hydrated.estimate(),
+        )
+        .unwrap(),
+    )
 }
 
 fn seed_recall_reference_peers(fixture: &Fixture, published: &Published, peers: u64) -> MemoryId {

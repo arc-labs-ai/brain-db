@@ -1,6 +1,14 @@
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
+
+use brain_core::time::Span;
+use brain_metadata::RecordStamp;
 
 use super::budget::{Estimate, OperatorBudget};
+use super::logical::{
+    BindingError, IdentityType, RelationOccurrence, RowContract, RowOperator, RowPlanError,
+    RowShape, Scalar, Var,
+};
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
 use super::vector_access::VectorAccess;
 
@@ -20,6 +28,7 @@ pub enum PhysicalPlan {
     Access(PhysicalAccess),
     Unary(PhysicalUnary),
     Fuse(PhysicalFuse),
+    Rows(Box<PhysicalRowPlan>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -41,6 +50,8 @@ pub enum UnaryOperator {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct PhysicalUnary {
+    scope: QueryScope,
+    fusion_k: Option<NonZeroU32>,
     input: Box<PhysicalPlan>,
     operator: UnaryOperator,
     budget: OperatorBudget,
@@ -49,10 +60,209 @@ pub struct PhysicalUnary {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct PhysicalFuse {
+    scope: QueryScope,
     inputs: Box<[PhysicalPlan]>,
     rrf_k: NonZeroU32,
     budget: OperatorBudget,
     estimate: Estimate,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct PhysicalRowPlan {
+    operator: RowOperator,
+    inputs: Box<[Self]>,
+    contract: RowContract,
+    budget: OperatorBudget,
+    estimate: Estimate,
+    fusion_k: Option<NonZeroU32>,
+}
+
+impl PhysicalRowPlan {
+    pub fn new(
+        scope: QueryScope,
+        operator: RowOperator,
+        inputs: Vec<Self>,
+        budget: OperatorBudget,
+        estimate: Estimate,
+    ) -> Result<Self, RowPlanError> {
+        let contract = operator.contract(
+            scope,
+            &inputs.iter().map(Self::contract).collect::<Vec<_>>(),
+        )?;
+        let fusion_k = if let RowOperator::Fuse { rrf_k, .. } = &operator {
+            Some(*rrf_k)
+        } else {
+            inputs.iter().find_map(|input| input.fusion_k)
+        };
+        Ok(Self {
+            operator,
+            inputs: inputs.into_boxed_slice(),
+            contract,
+            budget,
+            estimate,
+            fusion_k,
+        })
+    }
+
+    pub fn operator(&self) -> &RowOperator {
+        &self.operator
+    }
+
+    pub fn inputs(&self) -> &[Self] {
+        &self.inputs
+    }
+
+    pub fn contract(&self) -> &RowContract {
+        &self.contract
+    }
+
+    pub fn budget(&self) -> OperatorBudget {
+        self.budget
+    }
+
+    pub fn estimate(&self) -> Estimate {
+        self.estimate
+    }
+}
+
+/// The scoped row image that supplied a binding or a witness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VersionedRow {
+    pub scope: QueryScope,
+    pub kind: IdentityType,
+    pub id: [u8; 16],
+    pub recorded_from: RecordStamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RowIdentity {
+    Stored(VersionedRow),
+    /// Canonical identity of a composite, reduced or synthetic row within this scope.
+    Derived(Box<[u8]>),
+}
+
+/// An arena-local handle to evidence for the physical row's scope.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProvenanceHandle(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Witness {
+    occurrence: RelationOccurrence,
+    row: VersionedRow,
+    source: VersionedRow,
+    span: Span,
+}
+
+impl Witness {
+    pub fn new(
+        occurrence: RelationOccurrence,
+        row: VersionedRow,
+        source: VersionedRow,
+        span: Span,
+    ) -> Result<Self, PhysicalRowError> {
+        if row.scope != source.scope {
+            return Err(PhysicalRowError::ScopeMismatch);
+        }
+        if source.kind != IdentityType::Memory {
+            return Err(PhysicalRowError::InvalidSource);
+        }
+        Ok(Self {
+            occurrence,
+            row,
+            source,
+            span,
+        })
+    }
+
+    pub fn occurrence(self) -> RelationOccurrence {
+        self.occurrence
+    }
+
+    pub fn row(self) -> VersionedRow {
+        self.row
+    }
+
+    pub fn source(self) -> VersionedRow {
+        self.source
+    }
+
+    pub fn span(self) -> Span {
+        self.span
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct PhysicalRow {
+    scope: QueryScope,
+    identity: RowIdentity,
+    shape: Arc<RowShape>,
+    values: Box<[Scalar]>,
+    provenance: Option<ProvenanceHandle>,
+}
+
+impl PhysicalRow {
+    /// The adapter supplies exact values in the contract's variable-slot order.
+    pub fn new(
+        contract: &RowContract,
+        identity: RowIdentity,
+        values: Box<[Scalar]>,
+        provenance: Option<ProvenanceHandle>,
+    ) -> Result<Self, PhysicalRowError> {
+        let scope = contract.scope();
+        if matches!(&identity, RowIdentity::Stored(row) if row.scope != scope) {
+            return Err(PhysicalRowError::ScopeMismatch);
+        }
+        let shape = contract.shape();
+        if shape.fields().len() != values.len() {
+            return Err(PhysicalRowError::Arity);
+        }
+        for (field, value) in shape.fields().iter().zip(&values) {
+            field.check(value)?;
+        }
+        Ok(Self {
+            scope,
+            identity,
+            shape: Arc::clone(shape),
+            values,
+            provenance,
+        })
+    }
+
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    pub fn identity(&self) -> &RowIdentity {
+        &self.identity
+    }
+
+    pub fn shape(&self) -> &RowShape {
+        &self.shape
+    }
+
+    pub fn values(&self) -> &[Scalar] {
+        &self.values
+    }
+
+    pub fn value(&self, var: Var) -> Option<&Scalar> {
+        self.shape.position(var).ok().map(|slot| &self.values[slot])
+    }
+
+    pub fn provenance(&self) -> Option<ProvenanceHandle> {
+        self.provenance
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PhysicalRowError {
+    #[error(transparent)]
+    Binding(#[from] BindingError),
+    #[error("row image and source must belong to the same space generation")]
+    ScopeMismatch,
+    #[error("evidence must refer to a version of a source memory")]
+    InvalidSource,
+    #[error("row width differs from its plan contract")]
+    Arity,
 }
 
 impl PhysicalPlan {
@@ -74,19 +284,28 @@ impl PhysicalPlan {
         }))
     }
 
-    #[must_use]
     pub fn unary(
         input: Self,
         operator: UnaryOperator,
         budget: OperatorBudget,
         estimate: Estimate,
-    ) -> Self {
-        Self::Unary(PhysicalUnary {
+    ) -> Result<Self, PhysicalPlanError> {
+        if matches!(input, Self::Rows(_)) {
+            return Err(PhysicalPlanError::IncompatibleInput);
+        }
+        let (scope, input_fusion, _, _) = input.properties();
+        let fusion_k = match operator {
+            UnaryOperator::SingleLaneRrf { rrf_k } => Some(rrf_k),
+            _ => input_fusion,
+        };
+        Ok(Self::Unary(PhysicalUnary {
+            scope,
+            fusion_k,
             input: Box::new(input),
             operator,
             budget,
             estimate,
-        })
+        }))
     }
 
     pub fn fuse(
@@ -98,11 +317,15 @@ impl PhysicalPlan {
         if !(2..=4).contains(&inputs.len()) {
             return Err(PhysicalPlanError::InvalidFuseInputCount);
         }
+        if inputs.iter().any(|input| matches!(input, Self::Rows(_))) {
+            return Err(PhysicalPlanError::IncompatibleInput);
+        }
         let scope = inputs[0].scope();
         if inputs.iter().any(|input| input.scope() != scope) {
             return Err(PhysicalPlanError::ScopeMismatch);
         }
         Ok(Self::Fuse(PhysicalFuse {
+            scope,
             inputs: inputs.into_boxed_slice(),
             rrf_k,
             budget,
@@ -112,43 +335,36 @@ impl PhysicalPlan {
 
     #[must_use]
     pub fn scope(&self) -> QueryScope {
-        match self {
-            Self::Access(node) => node.scope,
-            Self::Unary(node) => node.input.scope(),
-            Self::Fuse(node) => node.inputs[0].scope(),
-        }
+        self.properties().0
     }
 
-    /// The reciprocal-rank constant the plan fuses its lanes at: the first
-    /// fusion or single-lane rank below this node. `None` when nothing in the
-    /// plan ranks by fusion.
+    /// The first fusion or single-lane rank constant below this node.
     #[must_use]
     pub fn fusion_k(&self) -> Option<NonZeroU32> {
-        match self {
-            Self::Access(_) => None,
-            Self::Unary(node) => match node.operator {
-                UnaryOperator::SingleLaneRrf { rrf_k } => Some(rrf_k),
-                _ => node.input.fusion_k(),
-            },
-            Self::Fuse(node) => Some(node.rrf_k),
-        }
+        self.properties().1
     }
 
     #[must_use]
     pub fn budget(&self) -> OperatorBudget {
-        match self {
-            Self::Access(node) => node.budget,
-            Self::Unary(node) => node.budget,
-            Self::Fuse(node) => node.budget,
-        }
+        self.properties().2
     }
 
     #[must_use]
     pub fn estimate(&self) -> Estimate {
+        self.properties().3
+    }
+
+    fn properties(&self) -> (QueryScope, Option<NonZeroU32>, OperatorBudget, Estimate) {
         match self {
-            Self::Access(node) => node.estimate,
-            Self::Unary(node) => node.estimate,
-            Self::Fuse(node) => node.estimate,
+            Self::Access(node) => (node.scope, None, node.budget, node.estimate),
+            Self::Unary(node) => (node.scope, node.fusion_k, node.budget, node.estimate),
+            Self::Fuse(node) => (node.scope, Some(node.rrf_k), node.budget, node.estimate),
+            Self::Rows(node) => (
+                node.contract().scope(),
+                node.fusion_k,
+                node.budget(),
+                node.estimate(),
+            ),
         }
     }
 }
@@ -190,6 +406,8 @@ pub enum PhysicalPlanError {
     ScopeMismatch,
     #[error("physical fusion requires between two and four lanes")]
     InvalidFuseInputCount,
+    #[error("ranked recall operators require ranked recall inputs")]
+    IncompatibleInput,
 }
 
 #[cfg(test)]

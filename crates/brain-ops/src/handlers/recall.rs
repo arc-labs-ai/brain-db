@@ -1901,6 +1901,7 @@ fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
         },
         PhysicalPlan::Unary(node) => planned_vector_access(node.input()),
         PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(planned_vector_access),
+        PhysicalPlan::Rows(_) => None,
     }
 }
 

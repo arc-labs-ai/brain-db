@@ -2,6 +2,7 @@
 
 mod budget;
 mod explain;
+mod expressions;
 mod logical;
 mod physical;
 mod scope;
@@ -14,8 +15,9 @@ pub use logical::*;
 pub use physical::UnsupportedShape;
 pub use physical::{
     AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
-    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalUnary, PlannedRecall,
-    UnaryOperator, EXACT_RECALL_BUDGET,
+    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalRow, PhysicalRowError,
+    PhysicalRowPlan, PhysicalUnary, PlannedRecall, ProvenanceHandle, RowIdentity, UnaryOperator,
+    VersionedRow, Witness, EXACT_RECALL_BUDGET,
 };
 pub use scope::*;
 pub use stats::{

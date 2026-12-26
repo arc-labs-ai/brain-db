@@ -80,7 +80,7 @@ impl Rewriter {
             Diversify(super::Diversify { input, k }) => self.unary(*input, lane_k, |input| {
                 Diversify(super::Diversify { input, k })
             }),
-            Empty(_) | ScopeScan(_) | ClaimLookup(_) | TxnOverlay(_) => plan,
+            Empty(_) | ScopeScan(_) | ClaimLookup(_) | TxnOverlay(_) | Rows(_) => plan,
         }
     }
 

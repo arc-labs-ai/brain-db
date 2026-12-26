@@ -105,7 +105,7 @@ fn unary_budget(plan: &PhysicalPlan, operator: UnaryOperator) -> OperatorBudget 
 fn visit(plan: &PhysicalPlan, check: &mut impl FnMut(&PhysicalPlan)) {
     check(plan);
     match plan {
-        PhysicalPlan::Access(_) => {}
+        PhysicalPlan::Access(_) | PhysicalPlan::Rows(_) => {}
         PhysicalPlan::Unary(node) => visit(node.input(), check),
         PhysicalPlan::Fuse(node) => {
             for input in node.inputs() {

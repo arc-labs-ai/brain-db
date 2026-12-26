@@ -463,6 +463,7 @@ impl RecallWork {
                     self.visit(input);
                 }
             }
+            PhysicalPlan::Rows(_) => {}
         }
     }
 }
@@ -895,6 +896,7 @@ mod tests {
                     },
                     PhysicalPlan::Unary(node) => find(node.input()),
                     PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(find),
+                    PhysicalPlan::Rows(_) => None,
                 }
             }
             find(plan.pipeline().unwrap()).expect("the plan reads vectors")

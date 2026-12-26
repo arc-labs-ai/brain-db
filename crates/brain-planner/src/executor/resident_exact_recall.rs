@@ -2129,6 +2129,7 @@ impl ExactRecallMetrics {
                 }
                 ObservedOperator::Fuse
             }
+            PhysicalPlan::Rows(_) => return,
         };
         self.observations[slot as usize] = Some((plan.estimate(), None));
     }
@@ -2587,7 +2588,7 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                 }
                 (vec![node.input()], rrf_k.get())
             }
-            PhysicalPlan::Access(_) => return Err(invalid),
+            PhysicalPlan::Access(_) | PhysicalPlan::Rows(_) => return Err(invalid),
         };
         let fusion = ranked.budget();
 
@@ -2906,6 +2907,7 @@ fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
         },
         PhysicalPlan::Unary(node) => planned_vector_access(node.input()),
         PhysicalPlan::Fuse(node) => node.inputs().iter().find_map(planned_vector_access),
+        PhysicalPlan::Rows(_) => None,
     }
 }
 
@@ -5724,7 +5726,8 @@ mod tests {
             UnaryOperator::Limit(NonZeroUsize::new(8).unwrap()),
             budget,
             crate::query::Estimate::Unknown,
-        );
+        )
+        .unwrap();
         PhysicalPlan::unary(
             limited,
             UnaryOperator::Hydrate {
@@ -5733,6 +5736,7 @@ mod tests {
             budget,
             crate::query::Estimate::Unknown,
         )
+        .unwrap()
     }
 
     fn recall_inputs() -> ExactRecallInputs<'static> {
@@ -6169,12 +6173,15 @@ mod tests {
             .expect("two lane fuse")
         };
         let committed_plan = production_shape(ranked());
-        let overlaid_plan = production_shape(PhysicalPlan::unary(
-            ranked(),
-            UnaryOperator::TxnOverlay,
-            budget,
-            crate::query::Estimate::Unknown,
-        ));
+        let overlaid_plan = production_shape(
+            PhysicalPlan::unary(
+                ranked(),
+                UnaryOperator::TxnOverlay,
+                budget,
+                crate::query::Estimate::Unknown,
+            )
+            .unwrap(),
+        );
 
         let committed_inputs = recall_inputs();
         let committed = RecallPipeline::validate(
@@ -6208,7 +6215,8 @@ mod tests {
             },
             budget,
             crate::query::Estimate::Unknown,
-        );
+        )
+        .unwrap();
         assert!(matches!(
             RecallPipeline::validate(
                 &production_shape(graph_only),
@@ -6265,13 +6273,15 @@ mod tests {
             },
             budget,
             crate::query::Estimate::Unknown,
-        );
+        )
+        .unwrap();
         let overlaid = PhysicalPlan::unary(
             single,
             UnaryOperator::TxnOverlay,
             budget,
             crate::query::Estimate::Unknown,
-        );
+        )
+        .unwrap();
         let plan = production_shape(overlaid);
         assert!(matches!(
             RecallPipeline::validate(

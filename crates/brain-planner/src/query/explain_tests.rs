@@ -54,6 +54,7 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
         budget,
         Estimate::Unknown,
     )
+    .unwrap()
 }
 
 #[test]
@@ -246,7 +247,8 @@ fn explain_renders_txn_overlay() {
         Estimate::Unknown,
     )
     .unwrap();
-    let plan = PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
+    let plan =
+        PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown).unwrap();
 
     let rendered =
         ExactRecallPlan::Pipeline(plan).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
