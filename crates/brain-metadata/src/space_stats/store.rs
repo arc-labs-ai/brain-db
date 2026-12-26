@@ -4,6 +4,7 @@
 //! flag. Container keys hold the high 32 bits of a packed slot, and their
 //! bitmaps hold the low 16 bits.
 
+use brain_core::MemoryId;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 use roaring::RoaringBitmap;
@@ -470,9 +471,17 @@ pub fn record_transition(
     }
     if let Some(image) = before.or(after) {
         if let Some(new) = after.filter(|new| new.memory_id() != image.memory_id()) {
-            super::facet_changes::record(wtxn, new.scope(), new.memory_id())?;
+            super::record_facet_change(
+                wtxn,
+                new.scope(),
+                MemoryId::from_be_bytes(new.memory_id()),
+            )?;
         }
-        super::facet_changes::record(wtxn, image.scope(), image.memory_id())?;
+        super::record_facet_change(
+            wtxn,
+            image.scope(),
+            MemoryId::from_be_bytes(image.memory_id()),
+        )?;
         super::reclaim_due::record(wtxn, before.as_ref(), after.as_ref())?;
         lifecycle::record(
             wtxn,

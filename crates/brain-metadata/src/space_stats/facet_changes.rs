@@ -19,10 +19,11 @@ fn key(scope: RowScope, position: u64) -> ChangeKey {
     (scope.namespace_id, scope.space_id_bytes, slot)
 }
 
-pub fn record(
+/// Mark a memory's facet membership dirty in the same transaction as its change.
+pub fn record_facet_change(
     txn: &WriteTransaction,
     scope: RowScope,
-    id: [u8; 16],
+    id: MemoryId,
 ) -> Result<(), SpaceStatsError> {
     let mut heads = txn.open_table(HEADS)?;
     let scope_key = (scope.namespace_id, scope.space_id_bytes);
@@ -32,7 +33,7 @@ pub fn record(
         .checked_add(1)
         .ok_or(SpaceStatsError::CorruptJournal)?;
     txn.open_table(CHANGES)?
-        .insert(key(scope, next), (next, id))?;
+        .insert(key(scope, next), (next, id.to_be_bytes()))?;
     heads.insert(scope_key, next)?;
     Ok(())
 }
@@ -116,14 +117,14 @@ mod tests {
         let id = MemoryId::pack(1, 3, 1);
         let before = db.begin_read().unwrap();
         let write = db.begin_write().unwrap();
-        record(&write, scope, id.to_be_bytes()).unwrap();
+        record_facet_change(&write, scope, id).unwrap();
         write.abort().unwrap();
         assert_eq!(
             facet_change_position(&db.begin_read().unwrap(), scope).unwrap(),
             0
         );
         let write = db.begin_write().unwrap();
-        record(&write, scope, id.to_be_bytes()).unwrap();
+        record_facet_change(&write, scope, id).unwrap();
         write.commit().unwrap();
         assert_eq!(facet_change_position(&before, scope).unwrap(), 0);
         let snapshot = db.begin_read().unwrap();

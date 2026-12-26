@@ -84,6 +84,7 @@ use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
 use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
+use crate::space_stats::{record_facet_change, SpaceStatsError};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::memory_counts::{apply_memory_count_delta, MemoryCountDelta, MemoryCountError};
@@ -1282,11 +1283,14 @@ pub fn put_mention_and_citation(
     }
     citations.insert(&citation_key, citation)?;
     drop(citations);
-    if let (Some(identity), None) = (identity, previous) {
-        count_citation_transition(wtxn, scope, identity, citation, 1)?;
+    if previous.is_none() {
+        if let Some(identity) = identity {
+            count_citation_transition(wtxn, scope, identity, citation, 1)?;
+        }
+        let mut by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        record_entity_facet_change(wtxn, &by_memory, citation)?;
+        by_memory.insert(&postings.memory, &())?;
     }
-    wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .insert(&postings.memory, &())?;
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
         .insert(&postings.session, &())?;
     Ok(())
@@ -1387,8 +1391,11 @@ pub fn remove_citation(
     postings.require_citation(wtxn)?;
     citations.remove(&key)?;
     drop(citations);
-    wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?
-        .remove(&postings.memory)?;
+    {
+        let mut by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        by_memory.remove(&postings.memory)?;
+        record_entity_facet_change(wtxn, &by_memory, &citation)?;
+    }
     wtxn.open_table(ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE)?
         .remove(&postings.session)?;
 
@@ -1419,6 +1426,37 @@ pub fn remove_citation(
     })
 }
 
+fn has_entity_citation(
+    by_memory: &impl ReadableTable<MentionByMemoryKey, ()>,
+    scope: RowScope,
+    memory: MemoryId,
+    entity: EntityId,
+) -> Result<bool, MentionStorageError> {
+    let (mut low, mut high) = mentions_of_memory_bounds(scope, memory);
+    low.3 = entity.to_bytes();
+    high.3 = low.3;
+    Ok(by_memory.range(low..=high)?.next().transpose()?.is_some())
+}
+
+// The memory index excludes the transitioning citation. The entity filter's
+// membership changes at the first or last citation, regardless of archive state.
+fn record_entity_facet_change(
+    wtxn: &WriteTransaction,
+    by_memory: &impl ReadableTable<MentionByMemoryKey, ()>,
+    citation: &MentionCitationRow,
+) -> Result<(), MentionStorageError> {
+    let scope = citation.scope();
+    let memory = citation.memory_id();
+    if !memory.is_null() && !has_entity_citation(by_memory, scope, memory, citation.entity_id())? {
+        record_facet_change(wtxn, scope, memory).map_err(|error| match error {
+            SpaceStatsError::Storage(error) => error.into(),
+            SpaceStatsError::Table(error) => error.into(),
+            other => MentionStorageError::FacetChange(other),
+        })?;
+    }
+    Ok(())
+}
+
 // The memory index excludes the transitioning citation in both directions.
 fn count_citation_transition(
     wtxn: &WriteTransaction,
@@ -1442,12 +1480,7 @@ fn count_citation_transition(
 
     let survivor = citation_survivor(wtxn, citation.entity_id())?;
     let mentions = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
-    let cites = |entity: EntityId| -> Result<bool, MentionStorageError> {
-        let (mut low, mut high) = mentions_of_memory_bounds(scope, memory);
-        low.3 = entity.to_bytes();
-        high.3 = low.3;
-        Ok(mentions.range(low..=high)?.next().transpose()?.is_some())
-    };
+    let cites = |entity| has_entity_citation(&mentions, scope, memory, entity);
     if cites(survivor)? {
         return Ok(());
     }
@@ -1599,6 +1632,8 @@ pub enum MentionStorageError {
     OrphanCitation,
     #[error("citation metadata index is missing its {0} row")]
     MissingIndex(&'static str),
+    #[error("cannot record a change in entity facet membership")]
+    FacetChange(#[source] SpaceStatsError),
     #[error(transparent)]
     Storage(#[from] redb::StorageError),
     #[error(transparent)]
@@ -2578,6 +2613,136 @@ mod tests {
 
     fn ring() -> InMemoryEntityKeys {
         InMemoryEntityKeys::new([7u8; KEY_LEN])
+    }
+
+    fn entity_facet_citation(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        entity: EntityId,
+        memory: MemoryId,
+        at: u64,
+    ) -> MentionCitationKey {
+        let keys = ring();
+        let identity = || MentionIdentity::new(scope, entity, at, MentionSequence::FIRST, None);
+        let aad = MentionAad::stable(scope, entity, None, at, MentionSequence::FIRST);
+        let spelling = keys
+            .seal_mention(None, &aad, &MentionPayload::named(at.to_string()).encode())
+            .unwrap();
+        let spelling = EntityMentionRow::new(identity(), spelling);
+        let source = || MentionCitation::new(memory, brain_core::SessionId::from(1), at);
+        let aad = MentionAad::citation(identity(), source());
+        let attributes = keys
+            .seal_mention(None, &aad, &MentionPayload::named("").encode())
+            .unwrap();
+        let citation = MentionCitationRow::new(&spelling, source(), attributes);
+        put_mention_and_citation(txn, scope, None, &spelling, &citation).unwrap();
+        citation.key()
+    }
+
+    fn entity_facet_changes(
+        snapshot: &redb::ReadTransaction,
+        scope: RowScope,
+        from: u64,
+    ) -> Vec<MemoryId> {
+        use crate::space_stats::{facet_change_position, visit_facet_changes};
+
+        let head = facet_change_position(snapshot, scope).unwrap();
+        let mut changed = Vec::new();
+        assert!(visit_facet_changes(snapshot, scope, from, head, |id| changed.push(id)).unwrap());
+        changed
+    }
+
+    #[test]
+    fn entity_facet_feed_records_only_committed_membership_additions() {
+        use redb::ReadableDatabase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("records.redb")).unwrap();
+        let scope = scope();
+        let sibling = RowScope::from_bytes(scope.namespace_id, [0xCD; 16]);
+        let entity = EntityId::new();
+        let before = db.begin_read().unwrap();
+        let write = db.begin_write().unwrap();
+        let memory = MemoryId::pack(scope.namespace_id, 1, 1);
+        entity_facet_citation(&write, scope, entity, memory, 10);
+        write.abort().unwrap();
+        assert!(entity_facet_changes(&db.begin_read().unwrap(), scope, 0).is_empty());
+
+        let write = db.begin_write().unwrap();
+        let memories = [5, 2, 9].map(|slot| MemoryId::pack(scope.namespace_id, slot, 1));
+        entity_facet_citation(&write, scope, entity, MemoryId::NULL, 10);
+        for id in memories {
+            let key = entity_facet_citation(&write, scope, entity, id, 10);
+            assert_eq!(entity_facet_citation(&write, scope, entity, id, 10), key);
+            entity_facet_citation(&write, scope, entity, id, 20);
+            assert!(set_citation_archived(&write, key, true).unwrap());
+            assert!(set_citation_archived(&write, key, false).unwrap());
+        }
+        entity_facet_citation(&write, sibling, entity, memory, 10);
+        write.commit().unwrap();
+        assert!(entity_facet_changes(&before, scope, 0).is_empty());
+        let after = db.begin_read().unwrap();
+        assert_eq!(entity_facet_changes(&after, scope, 0), memories);
+        assert_eq!(entity_facet_changes(&after, sibling, 0), [memory]);
+    }
+
+    #[test]
+    fn entity_facet_feed_records_only_the_last_removed_citation_of_each_entity() {
+        use crate::space_stats::facet_change_position;
+        use crate::statement::evidence::EntityEvidenceReader;
+        use redb::ReadableDatabase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("records.redb")).unwrap();
+        let scope = scope();
+        let memory = MemoryId::pack(scope.namespace_id, 1, 1);
+        let entity = EntityId::new();
+        let other_entity = EntityId::new();
+        let write = db.begin_write().unwrap();
+        let first = entity_facet_citation(&write, scope, entity, memory, 10);
+        let last = entity_facet_citation(&write, scope, entity, memory, 20);
+        entity_facet_citation(&write, scope, other_entity, memory, 30);
+        assert!(set_citation_archived(&write, last, true).unwrap());
+        write.commit().unwrap();
+        let before = db.begin_read().unwrap();
+        let position = facet_change_position(&before, scope).unwrap();
+
+        let write = db.begin_write().unwrap();
+        assert!(
+            remove_citation(&write, scope, None, first)
+                .unwrap()
+                .citation_removed
+        );
+        write.commit().unwrap();
+        let after_first = db.begin_read().unwrap();
+        assert!(entity_facet_changes(&after_first, scope, position).is_empty());
+        assert!(EntityEvidenceReader::open(&after_first, scope, entity)
+            .unwrap()
+            .contains(memory)
+            .unwrap());
+
+        let write = db.begin_write().unwrap();
+        assert!(
+            remove_citation(&write, scope, None, last)
+                .unwrap()
+                .citation_removed
+        );
+        assert!(
+            !remove_citation(&write, scope, None, last)
+                .unwrap()
+                .citation_removed
+        );
+        write.commit().unwrap();
+        let after_last = db.begin_read().unwrap();
+        assert_eq!(entity_facet_changes(&after_last, scope, position), [memory]);
+        assert!(!EntityEvidenceReader::open(&after_last, scope, entity)
+            .unwrap()
+            .contains(memory)
+            .unwrap());
+        assert!(EntityEvidenceReader::open(&after_last, scope, other_entity)
+            .unwrap()
+            .contains(memory)
+            .unwrap());
     }
 
     #[test]
