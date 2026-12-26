@@ -1163,7 +1163,7 @@ pub mod fixture {
     };
     use brain_metadata::memory_frames::GenerationFrameReader;
     use brain_metadata::tables::memory::{
-        flags, space_timeline_key, MemoryMetadata, MemorySubject, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+        flags, set_timeline_posting, space_timeline_key, MemoryMetadata, MemorySubject,
         MEMORIES_TABLE,
     };
     use brain_metadata::{
@@ -1451,7 +1451,6 @@ pub mod fixture {
             let txn = self.db.write_txn().unwrap();
             {
                 let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
-                let mut timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
                 for m in memories {
                     let row = MemoryMetadata::new_active(
                         id(m.slot),
@@ -1476,7 +1475,7 @@ pub mod fixture {
                         m.session,
                         id(m.slot).to_be_bytes(),
                     );
-                    timeline.insert(key.as_slice(), ()).unwrap();
+                    set_timeline_posting(&txn, &key, true).unwrap();
                 }
             }
             for placement in placements {
