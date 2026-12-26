@@ -25,10 +25,9 @@ use crate::tables::scope::RowScope;
 #[cfg(all(test, not(miri)))]
 use crate::tables::statement::STATEMENTS_BY_OBJECT_ENTITY_TABLE;
 use crate::tables::statement::{
-    confidence_bucket, occurred_index_key_of, statement_from_metadata, tombstone_reason,
-    OpenStatementRows, StatementMetadata, STATEMENTS_BY_OCCURRED_TABLE,
-    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    confidence_bucket, statement_from_metadata, tombstone_reason, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
+    STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 /// Shared summary returned by every sweeper.
@@ -153,7 +152,7 @@ pub fn sweep_superseded_statements(
 /// `STATEMENTS_TABLE`, both `STATEMENTS_BY_SUBJECT_TABLE` current-bit
 /// keys, `STATEMENTS_BY_PREDICATE_TABLE`, `STATEMENTS_BY_OBJECT_ENTITY_TABLE`
 /// (object-Entity only), `STATEMENTS_BY_SESSION_TABLE`,
-/// `STATEMENTS_BY_OCCURRED_TABLE` (dated claims only),
+/// `crate::tables::statement::STATEMENTS_BY_OCCURRED_TABLE` (dated claims only),
 /// `STATEMENTS_BY_EVIDENCE_TABLE` (every evidence memory), and the
 /// `EVIDENCE_OVERFLOW_TABLE` row when evidence overflowed inline, and the
 /// statement question-vector table.
@@ -427,8 +426,7 @@ fn reclaim_one(
             id_bytes,
         ))?;
         // Immutable id-ordered pagination twin.
-        let mut t = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-        t.remove(&(ns, ag, row.predicate_id, id_bytes))?;
+        crate::statement::set_predicate_posting(wtxn, row, false)?;
     }
 
     // 3b. by_session — every statement carries an entry, session 0 included.
@@ -471,9 +469,7 @@ fn reclaim_one(
     }
 
     // 5. the occurred index.
-    if let Some(key) = occurred_index_key_of(row) {
-        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
-    }
+    crate::statement::set_occurred_posting(wtxn, row, false)?;
 
     // 7. chain — keep the entry for a mid-chain row (its version sits
     // inside a dense 1..=N range; removing it punches a hole). A chain
@@ -1514,7 +1510,9 @@ mod supersession_sweep_tests {
             "by_subject_id twin orphan for swept id"
         );
         // by_predicate id-ordered twin.
-        let byp_id = rtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE).unwrap();
+        let byp_id = rtxn
+            .open_table(crate::tables::statement::STATEMENTS_BY_PREDICATE_ID_TABLE)
+            .unwrap();
         assert!(
             byp_id
                 .get(&(sc.namespace_id, sc.space_id_bytes, p.raw(), f1_id))

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{corruption, StorageResult, MAX_OCCURRENCE_LOOKUP};
 use crate::set_members::{refile_occurrence, refile_occurrence_time, OccurrenceWitness};
+use crate::space_stats::{PrefixWriter, TimeIndex};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{decode_object, OpenStatementRows};
@@ -697,6 +698,10 @@ impl EventMember {
         }
     }
 
+    fn scope(&self) -> RowScope {
+        RowScope::from_bytes(self.body.namespace, self.body.space)
+    }
+
     fn refile_time(
         &self,
         txn: &WriteTransaction,
@@ -920,11 +925,12 @@ fn update_postings(
 
 fn update_time(
     txn: &WriteTransaction,
+    scope: RowScope,
     key: MemberKey,
     time: EventMemberTime,
     insert: bool,
 ) -> StorageResult<()> {
-    update_time_range(txn, key, time, insert)?;
+    update_time_range(txn, scope, key, time, insert)?;
     if let Some(resolution) = time.authored_resolution() {
         let mut sources = txn.open_table(TIME_SOURCES)?;
         update_time_sources(&mut sources, key, resolution.source, insert)?;
@@ -934,6 +940,7 @@ fn update_time(
 
 fn update_time_range(
     txn: &WriteTransaction,
+    scope: RowScope,
     key: MemberKey,
     time: EventMemberTime,
     insert: bool,
@@ -941,10 +948,13 @@ fn update_time_range(
     if let Some(interval) = time.indexed_interval()? {
         let range = (interval.start_unix_nanos(), key);
         let mut times = txn.open_table(TIMES)?;
-        if insert {
-            times.insert(range, interval.end_unix_nanos())?;
+        let existed = if insert {
+            times.insert(range, interval.end_unix_nanos())?.is_some()
         } else {
-            times.remove(range)?;
+            times.remove(range)?.is_some()
+        };
+        if existed != insert {
+            PrefixWriter::open(txn)?.change_time(scope, TimeIndex::EventStart, range.0, insert)?;
         }
     }
     Ok(())
@@ -1073,7 +1083,7 @@ fn publish_member(
             members.insert(key, encoded.as_slice())?;
             txn.open_table(FACTS)?.insert((fact, key), ())?;
             update_postings(txn, key, &member, true)?;
-            update_time(txn, key, member.time, true)?;
+            update_time(txn, member.scope(), key, member.time, true)?;
             refile_occurrence(txn, &member.occurrence(key), true)?;
         }
     }
@@ -1131,7 +1141,7 @@ pub fn withdraw_event_source(
             let (key, raw) = member?;
             let key = key.value();
             let member = EventMember::decode(raw.value())?;
-            update_time(txn, key, member.time, false)?;
+            update_time(txn, member.scope(), key, member.time, false)?;
             facts.remove((key.2, key))?;
         }
     }
@@ -1142,11 +1152,11 @@ pub fn withdraw_event_source(
         let member = EventMember::decode(raw.value())?;
         update_postings(txn, key, &member, false)?;
         if hard {
-            update_time(txn, key, member.time, false)?;
+            update_time(txn, member.scope(), key, member.time, false)?;
             facts.remove((key.2, key))?;
         } else {
             archive.insert(key, raw.value())?;
-            update_time_range(txn, key, member.time, false)?;
+            update_time_range(txn, member.scope(), key, member.time, false)?;
         }
         withdrawn.push((key, member));
     }
@@ -1181,7 +1191,7 @@ pub fn withdraw_event_source(
                 EventMemberTime::Authored(StoredTime::Resolved(_))
             );
         if was_timed {
-            update_time_range(txn, key, member.time, false)?;
+            update_time_range(txn, member.scope(), key, member.time, false)?;
             member.refile_time(txn, key, false)?;
         }
         let reason = resolution.source.withdrawn_reason(source);
@@ -1241,7 +1251,7 @@ pub fn restore_event_source(
                 })
         });
         if !current {
-            update_time(txn, key, member.time, false)?;
+            update_time(txn, member.scope(), key, member.time, false)?;
             txn.open_table(FACTS)?.remove((key.2, key))?;
             continue;
         }
@@ -1251,7 +1261,7 @@ pub fn restore_event_source(
         let encoded = member.encode()?;
         members.insert(key, encoded.as_slice())?;
         update_postings(txn, key, &member, true)?;
-        update_time_range(txn, key, member.time, true)?;
+        update_time_range(txn, member.scope(), key, member.time, true)?;
         refile_occurrence(txn, &member.occurrence(key), true)?;
     }
 
@@ -1279,7 +1289,7 @@ pub fn restore_event_source(
             let encoded = member.encode()?;
             members.insert(key, encoded.as_slice())?;
             if is_timed {
-                update_time_range(txn, key, time, true)?;
+                update_time_range(txn, member.scope(), key, time, true)?;
                 member.refile_time(txn, key, true)?;
             }
         }
@@ -1316,7 +1326,7 @@ pub fn forget_event_fact(
             let row = archive.remove(key)?.ok_or_else(corruption)?;
             EventMember::decode(row.value())?
         };
-        update_time(txn, key, member.time, false)?;
+        update_time(txn, member.scope(), key, member.time, false)?;
     }
     for (key, member) in &withdrawn {
         unfile_occurrence(txn, &members, &facts, *key, member)?;
@@ -1635,22 +1645,17 @@ pub fn event_time_postings(
     let mut page = EventTimePostingPage::default();
     let limit = max_visits.min(MAX_OCCURRENCE_LOOKUP);
     while page.visited < limit {
-        page.visited += 1;
         let Some((key, end)) = range.next().transpose()? else {
             page.complete = true;
             page.resume = None;
             break;
         };
         let (start, member) = key.value();
-        if end.value() <= window.start_unix_nanos() {
-            page.resume = Some(EventTimePostingCursor { start, member });
-            continue;
-        }
-        if page.visited == limit {
-            break;
-        }
         page.visited += 1;
         page.resume = Some(EventTimePostingCursor { start, member });
+        if end.value() <= window.start_unix_nanos() {
+            continue;
+        }
         let posting = EventPosting::load(&members, projection, member)?;
         if posting
             .member

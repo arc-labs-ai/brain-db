@@ -19,6 +19,7 @@ use brain_core::{EntityId, MemoryId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError};
 
 use crate::relation::ops::{assertion_source_is_live, relation_endpoint_is_live};
+use crate::space_stats::{IndexPrefix, PrefixWriter};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
@@ -154,7 +155,17 @@ impl<'a> OccurrenceProjection<'a> {
                 continue;
             }
             by_origin.insert((owner, origin, position), entity)?;
-            by_entity.insert((owner, entity, origin, position), value)?;
+            if by_entity
+                .insert((owner, entity, origin, position), value)?
+                .is_some()
+            {
+                return Err(corruption());
+            }
+            PrefixWriter::open(txn)?.change(
+                scope,
+                IndexPrefix::EntityOccurrence(Some(witness.entity)),
+                true,
+            )?;
         }
         Ok(())
     }
@@ -174,7 +185,18 @@ impl<'a> OccurrenceProjection<'a> {
         for row in by_origin.extract_if(first..=last, |_, _| true)? {
             let (key, entity) = row?;
             let (_, origin, position) = key.value();
-            by_entity.remove((owner, entity.value(), origin, position))?;
+            let entity = entity.value();
+            if by_entity
+                .remove((owner, entity, origin, position))?
+                .is_none()
+            {
+                return Err(corruption());
+            }
+            PrefixWriter::open(txn)?.change(
+                scope,
+                IndexPrefix::EntityOccurrence(Some(EntityId::from_bytes(entity))),
+                false,
+            )?;
         }
         Ok(())
     }

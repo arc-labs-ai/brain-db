@@ -56,7 +56,13 @@ pub fn record_entity_facet_change(
     txn: &WriteTransaction,
     scope: RowScope,
     id: EntityId,
+    inserted: bool,
 ) -> Result<(), SpaceStatsError> {
+    super::PrefixWriter::open(txn)?.change(
+        scope,
+        super::IndexPrefix::CitingMemory(Some(id)),
+        inserted,
+    )?;
     record(txn, scope, FacetChange::Entity(id))
 }
 
@@ -159,7 +165,7 @@ mod tests {
         let before = db.begin_read().unwrap();
         let write = db.begin_write().unwrap();
         record_facet_change(&write, scope, id).unwrap();
-        record_entity_facet_change(&write, scope, entity).unwrap();
+        record_entity_facet_change(&write, scope, entity, true).unwrap();
         write.abort().unwrap();
         assert_eq!(
             facet_change_position(&db.begin_read().unwrap(), scope).unwrap(),
@@ -167,7 +173,7 @@ mod tests {
         );
         let write = db.begin_write().unwrap();
         record_facet_change(&write, scope, id).unwrap();
-        record_entity_facet_change(&write, scope, entity).unwrap();
+        record_entity_facet_change(&write, scope, entity, true).unwrap();
         write.commit().unwrap();
         assert_eq!(facet_change_position(&before, scope).unwrap(), 0);
         let snapshot = db.begin_read().unwrap();

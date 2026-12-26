@@ -36,7 +36,7 @@ use crate::tables::lexical_postings::{
     GenerationTermRebuild, LexicalPostingsError, TermDigest,
 };
 use crate::tables::memory::{
-    memory_scope_upper, MemoryMetadata, MemoryScopeIndexError, MEMORIES_TABLE,
+    memory_scope_upper, MemoryMetadata, MemoryScopeIndexError, MemoryVersion, MEMORIES_TABLE,
 };
 use crate::tables::memory_payload::{MemoryPayloadError, TextReader};
 use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
@@ -639,6 +639,45 @@ impl<'a> GenerationRecords<'a> {
             .transpose()?)
     }
 
+    /// Read a retained memory at the pinned cutoff under current custody and admission.
+    pub fn memory_version(
+        &self,
+        memory: MemoryId,
+        recorded_at: Option<u64>,
+        keys: &dyn crate::tables::entity_mention::SubjectDataKeys,
+        admits: impl FnOnce(&MemoryMetadata) -> bool,
+    ) -> Result<Option<MemoryMetadata>, SpaceRecordsError> {
+        let rows = self
+            .txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(MetadataDbError::from)?;
+        let current = rows
+            .get(memory.to_be_bytes())
+            .map_err(MetadataDbError::from)?;
+        let Some(current) = current.map(|entry| entry.value()).filter(|row| {
+            row.memory_id() == memory
+                && self.scope.owns(row.namespace_id, row.space_id_bytes)
+                && !row.is_hard_forgotten()
+        }) else {
+            return Ok(None);
+        };
+        let read = crate::VersionRead::open(self.txn, self.scope, recorded_at)?;
+        let Some(image) = read.visible(crate::VersionRow::Memory(memory), None)? else {
+            return Ok(None);
+        };
+        let row = MemoryVersion::decode(&image)?;
+        if current.subject() != row.subject()
+            || !row.subject().map_or_else(
+                || keys.holds_space_payload_key(),
+                |id| keys.holds_subject(id),
+            )
+            || !admits(&row)
+        {
+            return Ok(None);
+        }
+        Ok(Some(row))
+    }
+
     /// The mention and source gates use the caller's authorization and overlay.
     #[must_use]
     pub fn recall_inventory(
@@ -1106,6 +1145,7 @@ pub fn validate_space_records_transaction(
     if file != Some(owner_record.file.as_bytes()) {
         return Err(SpaceRecordsError::RecordsFileMismatch);
     }
+    crate::space_stats::require_index_count_layout(txn).map_err(MetadataDbError::from)?;
     crate::tables::entity_mention::validate_entity_facet_tables(txn)
         .map_err(MetadataDbError::from)?;
     Ok(())
@@ -3862,6 +3902,65 @@ mod space_encode_commit {
             crate::tables::lexical_postings::require_lexical_key(&txn),
             Err(LexicalPostingsError::KeyAbsent)
         );
+    }
+
+    #[test]
+    fn forgetting_and_restoring_preserve_version_boundaries() {
+        let fixture = Fixture::new();
+        let encoded = fixture.body();
+        let memory = encoded.memory_id;
+        let encode = fixture.encode_group(90, &[encoded]);
+        let forget = fixture.forget_group(92, memory, ForgetMode::Soft);
+        let restore = fixture.restore_group(94, memory);
+        for (lsn, group) in [
+            (LSN, &encode),
+            (LSN.next(), &forget),
+            (LSN.next().next(), &restore),
+        ] {
+            fixture.commit_transaction(lsn, group).unwrap();
+            fixture.commit_transaction(lsn, group).unwrap();
+        }
+        let fixture = fixture.reopen();
+        let read = fixture.db.read_txn().unwrap();
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        let records = MetadataDb::generation_records(&read, scope);
+        let keys = fixture.db.subject_keys().unwrap();
+        let initial_at = encode.committed_at_unix_nanos();
+        let forgotten_at = forget.committed_at_unix_nanos();
+        let restored_at = restore.committed_at_unix_nanos();
+        for (cutoff, visible) in [
+            (initial_at - 1, false),
+            (initial_at, true),
+            (forgotten_at - 1, true),
+            (forgotten_at, false),
+            (restored_at - 1, false),
+            (restored_at, true),
+        ] {
+            assert_eq!(
+                records
+                    .memory_version(memory, Some(cutoff), keys, |_| true)
+                    .unwrap()
+                    .is_some(),
+                visible
+            );
+        }
+        let versions = crate::VersionRead::open(&read, scope, Some(forgotten_at)).unwrap();
+        let image = versions
+            .image(crate::VersionRow::Memory(memory))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            image.header().disposition(),
+            crate::VersionDisposition::Tombstone { .. }
+        ));
+        assert_eq!(
+            image.header().id().recorded_from().wal_order(),
+            (LSN.next().raw(), 0)
+        );
+        assert!(records
+            .memory_version(memory, Some(initial_at), keys, |_| false)
+            .unwrap()
+            .is_none());
     }
 
     /// Memory ids by session, each list in memory-id order.

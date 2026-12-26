@@ -427,6 +427,23 @@ impl GraphVersionEdits {
         Ok(())
     }
 
+    /// Physical erasure removes both retained and pending row images.
+    pub fn discard(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        row: VersionRow,
+    ) -> Result<(), VersionStoreError> {
+        let mut edits = txn.open_table(GRAPH_EDITS)?;
+        let key = Some(row.key());
+        if edits
+            .get(key)?
+            .is_some_and(|owner| owner.value() == scope_key(scope))
+        {
+            edits.remove(key)?;
+        }
+        Ok(())
+    }
+
     pub fn end(txn: &WriteTransaction) -> Result<(), VersionStoreError> {
         txn.open_table(GRAPH_EDITS)?.remove(None)?;
         Ok(())

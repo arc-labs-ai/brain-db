@@ -10,8 +10,7 @@ use redb::ReadableTable;
 
 use crate::evidence_reclaim::read_statement_evidence_entries_w;
 use crate::tables::statement::{
-    decode_object, occurred_index_key_of, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
+    decode_object, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 use super::crud::ObjectAdjacencyWriter;
@@ -103,9 +102,7 @@ pub fn statement_tombstone(
     row.currency = super::resolve::currency_to_byte(state);
     row.state_since_unix_nanos = now_unix_nanos;
     row.is_current = 0;
-    if let Some(key) = occurred_index_key_of(&row) {
-        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
-    }
+    super::set_occurred_posting(wtxn, &row, false)?;
 
     crate::space_occurrence::forget_event_fact(wtxn, id, None)
         .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
@@ -181,9 +178,7 @@ pub fn withdraw_reverse_coverage(
     {
         ObjectAdjacencyWriter::open(txn)?.remove(row, object)?;
     }
-    if let Some(key) = occurred_index_key_of(row) {
-        txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
-    }
+    super::set_occurred_posting(txn, row, false)?;
     Ok(())
 }
 

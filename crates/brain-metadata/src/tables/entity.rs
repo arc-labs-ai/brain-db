@@ -581,6 +581,9 @@ pub fn put_name_binding(
     entity: [u8; 16],
 ) -> Result<(), redb::StorageError> {
     let previous = table.insert(key, entity)?.map(|value| value.value());
+    if previous.is_none() {
+        update_binding_count(txn, key, false, true)?;
+    }
     if previous != Some(entity) {
         if let Some(previous) = previous {
             track_name_binding(txn, key, previous)?;
@@ -597,8 +600,25 @@ pub fn remove_name_binding(
 ) -> Result<(), redb::StorageError> {
     if let Some(previous) = table.remove(key)? {
         track_name_binding(txn, key, previous.value())?;
+        update_binding_count(txn, key, false, false)?;
     }
     Ok(())
+}
+
+fn update_binding_count(
+    txn: &redb::WriteTransaction,
+    (namespace, space, kind, tag): ByNameTagKey,
+    alias: bool,
+    insert: bool,
+) -> Result<(), redb::StorageError> {
+    use crate::space_stats::{IndexPrefix, PrefixWriter};
+    let binding = Some((EntityTypeId::from(kind), Some(tag)));
+    let prefix = if alias {
+        IndexPrefix::EntityAlias(binding)
+    } else {
+        IndexPrefix::EntityName(binding)
+    };
+    PrefixWriter::open(txn)?.change(RowScope::from_bytes(namespace, space), prefix, insert)
 }
 
 fn track_name_binding(
@@ -626,7 +646,7 @@ pub fn put_alias_binding(
         .open_table(ENTITY_ALIAS_TAGS_TABLE)
         .map_err(crate::snapshot::version_storage_error)?;
     if table.insert(key, ())?.is_none() {
-        track_alias_binding(txn, key)?;
+        track_alias_binding(txn, key, true)?;
     }
     Ok(())
 }
@@ -634,7 +654,9 @@ pub fn put_alias_binding(
 pub fn track_alias_binding(
     txn: &redb::WriteTransaction,
     (namespace, space, entity_type, name_tag, entity): AliasTagKey,
+    insert: bool,
 ) -> Result<(), redb::StorageError> {
+    update_binding_count(txn, (namespace, space, entity_type, name_tag), true, insert)?;
     crate::snapshot::GraphVersionEdits::track(
         txn,
         RowScope::from_bytes(namespace, space),

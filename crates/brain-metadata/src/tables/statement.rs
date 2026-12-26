@@ -321,6 +321,12 @@ pub fn statements_occurred_between(
     budget: std::num::NonZeroUsize,
 ) -> Result<OccurredScan, OccurredIndexError> {
     use redb::ReadableTable;
+    if until.is_some_and(|until| until <= from.unwrap_or(i64::MIN)) {
+        return Ok(OccurredScan {
+            statements: Vec::new(),
+            complete: true,
+        });
+    }
     let key = |at: u64, id: [u8; 16]| (scope.namespace_id, scope.space_id_bytes, at, id);
     let lower = key(ordered_instant(from.unwrap_or(i64::MIN)), [0; 16]);
     let table = txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?;

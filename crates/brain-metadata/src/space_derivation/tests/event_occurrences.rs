@@ -60,10 +60,7 @@ fn turn(db: &crate::MetadataDb, slot: u64, session: u64, minutes: u64) -> Memory
             session,
             id.to_be_bytes(),
         );
-        txn.open_table(crate::tables::memory::MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .unwrap()
-            .insert(key.as_slice(), ())
-            .unwrap();
+        crate::tables::memory::set_timeline_posting(&txn, &key, true).unwrap();
     }
     crate::tables::memory::memory_scope_index_put(
         &txn,

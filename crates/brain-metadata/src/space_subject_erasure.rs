@@ -52,7 +52,7 @@ use crate::space_history::{append_history_at, HistoryStoreError};
 use crate::space_link::{unlink_derived_memory_edges, SpaceLinkError};
 use crate::tables::edge::ScopedEdgeWriter;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
-use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+use crate::tables::memory::{MemoryVersion, MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::memory_ivf_list::{
     advance_erasure_epoch, checkpoint_erasure_lists, clear_erasure_lists_through,
     erasure_epoch_for_write, MemoryIvfListError,
@@ -99,6 +99,8 @@ pub enum SpaceSubjectErasureError {
     LiveStore(#[from] Phase1Error),
     #[error("subject erasure record {lsn} needs more than 65536 sweep steps")]
     Steps { lsn: Lsn },
+    #[error("subject erasure publication: {0}")]
+    Publication(#[source] redb::StorageError),
     #[error("subject erasure progress: {0}")]
     Progress(#[source] redb::Error),
     #[error("disk IVF erasure checkpoint: {0}")]
@@ -254,16 +256,29 @@ impl GenerationSubjectErased {
             advance_erasure_epoch(txn)?;
         }
         let ordinal = u16::try_from(next).map_err(|_| SpaceSubjectErasureError::Steps { lsn })?;
-        let swept = space_subject_sweep(
-            records,
-            txn,
-            root,
-            binding,
-            self,
-            namespace,
-            limit,
-            (lsn, ordinal),
-        )?;
+        let keys = root.entity_keys(binding)?;
+        let scope = RowScope::new(namespace, self.identity.space());
+        let swept =
+            txn.with_graph_versions(scope, SpaceSubjectErasureError::Publication, |txn| {
+                space_subject_sweep(
+                    records,
+                    txn,
+                    root,
+                    binding,
+                    self,
+                    namespace,
+                    limit,
+                    (lsn, ordinal),
+                )
+            })?;
+        txn.stage_statement_publication(
+            scope,
+            lsn,
+            u32::from(ordinal),
+            self.erased_at_unix_nanos,
+            Some(&keys),
+        )
+        .map_err(SpaceSubjectErasureError::Publication)?;
         match &swept {
             SubjectSweep::More(_) => {
                 progress
@@ -522,6 +537,7 @@ fn unname(
         let Some(mut row) = row else {
             continue;
         };
+        MemoryVersion::erase(txn, scope, *memory).map_err(redb::Error::from)?;
         row.subject_bytes = None;
         row.content_hash = None;
         rows.insert(&key, &row).map_err(redb::Error::from)?;
@@ -698,10 +714,8 @@ mod tests {
             rows.insert(&mem(slot).to_be_bytes(), &row).unwrap();
             row
         };
-        txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .unwrap()
-            .insert(timeline_key(&row).as_slice(), ())
-            .unwrap();
+        let key = timeline_key(&row).try_into().unwrap();
+        crate::tables::memory::set_timeline_posting(txn, &key, true).unwrap();
         txn.open_table(FINGERPRINTS_TABLE)
             .unwrap()
             .insert(
@@ -711,6 +725,72 @@ mod tests {
             .unwrap();
         refile_session_memory(txn, mem(slot)).unwrap();
         link_queue_enqueue(txn, mem(slot), AT).unwrap();
+    }
+
+    #[test]
+    fn subject_erasure_blocks_retained_memory_versions() {
+        let mut generation = Generation::new();
+        let write = generation.db.statement_write_txn().unwrap();
+        write
+            .with_graph_versions(
+                scope(),
+                |error| error,
+                |txn| {
+                    memory(txn, 1, Some(ALICE), 1);
+                    memory(txn, 2, Some(BOB), 1);
+                    let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                    for id in [mem(1), mem(2)] {
+                        let row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
+                        MemoryVersion::write_head(txn, &mut rows, &row)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        write
+            .stage_record_publication(scope(), Lsn(1), 0, AT)
+            .unwrap();
+        write.commit().unwrap();
+
+        let pinned = generation.db.read_txn().unwrap();
+        let retained = crate::MetadataDb::generation_records(&pinned, scope());
+        {
+            let root =
+                GenerationRootKeys::new(identity(), &mut generation.custody, &generation.ring)
+                    .unwrap();
+            let keys = root.entity_keys(generation.binding).unwrap();
+            assert!(retained
+                .memory_version(mem(1), Some(AT), &keys, |_| true)
+                .unwrap()
+                .is_some());
+        }
+        let destroyed = generation.destroy(ALICE);
+        let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
+        {
+            let root =
+                GenerationRootKeys::new(identity(), &mut generation.custody, &generation.ring)
+                    .unwrap();
+            let keys = root.entity_keys(generation.binding).unwrap();
+            assert!(retained
+                .memory_version(mem(1), Some(AT), &keys, |_| true)
+                .unwrap()
+                .is_none());
+            assert!(retained
+                .memory_version(mem(2), Some(AT), &keys, |_| true)
+                .unwrap()
+                .is_some());
+        }
+        generation.sweep(&erased, 2, (Lsn(2), 0)).unwrap();
+        let current = generation.db.read_txn().unwrap();
+        let versions = crate::VersionRead::open(&current, scope(), Some(AT)).unwrap();
+        assert!(versions
+            .image(crate::VersionRow::Memory(mem(1)))
+            .unwrap()
+            .is_none());
+        assert!(versions
+            .image(crate::VersionRow::Memory(mem(2)))
+            .unwrap()
+            .is_some());
     }
 
     fn derived(txn: &WriteTransaction, from: u64, kind: EdgeKind, to: u64) {

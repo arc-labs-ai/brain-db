@@ -20,18 +20,26 @@
 use std::num::NonZeroUsize;
 use std::ops::{Bound, ControlFlow};
 
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_storage::wal::payload::SEALED_PAYLOAD_MAX;
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableTable, StorageError, Table, TableDefinition, WriteTransaction,
+};
 
 use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
 use crate::recovery::memory::decode_sealed_payload;
+use crate::snapshot::{version_storage_error, GraphVersionEdits};
+use crate::space_stats::{ordered_time, PrefixWriter, TimeIndex};
 use crate::tables::entity_mention::SubjectId;
 use crate::tables::memory_payload::{
     open_source_context, MemoryKeying, MemoryPayload, MemoryPayloadError,
 };
 use crate::tables::scope::RowScope;
+use crate::{
+    RecordStamp, VersionDisposition, VersionImage, VersionRow, VersionStoreError, VersionWriter,
+};
 
 /// The first Unix nanosecond at which the tombstone is no longer restorable.
 pub const fn restore_deadline(tombstoned_at_unix_nanos: u64, grace_nanos: u64) -> u64 {
@@ -92,6 +100,31 @@ pub fn space_timeline_key(
     k[28..44].copy_from_slice(&memory_id_bytes);
     k[44..52].copy_from_slice(&session_id.to_be_bytes());
     k
+}
+
+/// File or remove an ingestion-time posting and its count together.
+pub fn set_timeline_posting(
+    txn: &WriteTransaction,
+    key: &[u8; SPACE_TIMELINE_KEY_LEN],
+    insert: bool,
+) -> Result<(), SaidAtIndexError> {
+    let mut timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let existed = if insert {
+        timeline.insert(key.as_slice(), ())?.is_some()
+    } else {
+        timeline.remove(key.as_slice())?.is_some()
+    };
+    if existed != insert {
+        let ns = u32::from_be_bytes(key[..4].try_into().expect("four namespace bytes"));
+        let space = key[4..20].try_into().expect("sixteen space bytes");
+        PrefixWriter::open(txn)?.change_time(
+            RowScope::from_bytes(ns, space),
+            TimeIndex::Ingested,
+            space_timeline_created_at(key),
+            insert,
+        )?;
+    }
+    Ok(())
 }
 
 /// Decode the creation timestamp in Unix nanoseconds.
@@ -259,8 +292,13 @@ impl SaidAtKey {
     /// # Errors
     /// The redb failure that stopped the write.
     pub fn put(&self, wtxn: &WriteTransaction) -> Result<(), SaidAtIndexError> {
-        wtxn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
-            .insert(self.0.as_slice(), ())?;
+        if wtxn
+            .open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
+            .insert(self.0.as_slice(), ())?
+            .is_none()
+        {
+            self.change_count(wtxn, true)?;
+        }
         Ok(())
     }
 
@@ -269,9 +307,25 @@ impl SaidAtKey {
     /// # Errors
     /// The redb failure that stopped the write.
     pub fn remove(&self, wtxn: &WriteTransaction) -> Result<(), SaidAtIndexError> {
-        wtxn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
-            .remove(self.0.as_slice())?;
+        if wtxn
+            .open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
+            .remove(self.0.as_slice())?
+            .is_some()
+        {
+            self.change_count(wtxn, false)?;
+        }
         Ok(())
+    }
+
+    fn change_count(&self, txn: &WriteTransaction, insert: bool) -> Result<(), StorageError> {
+        let ns = u32::from_be_bytes(self.0[..4].try_into().expect("four namespace bytes"));
+        let space = self.0[4..20].try_into().expect("sixteen space bytes");
+        PrefixWriter::open(txn)?.change_time(
+            RowScope::from_bytes(ns, space),
+            TimeIndex::Said,
+            ordered_time(self.said_at_unix_nanos()),
+            insert,
+        )
     }
 
     #[must_use]
@@ -323,6 +377,12 @@ pub fn memories_said_between(
     until: Option<i64>,
     budget: NonZeroUsize,
 ) -> Result<SaidAtScan, SaidAtIndexError> {
+    if until.is_some_and(|until| until <= from.unwrap_or(i64::MIN)) {
+        return Ok(SaidAtScan {
+            memories: Vec::new(),
+            complete: true,
+        });
+    }
     let prefix = said_at_scope_prefix(scope.namespace_id, scope.space_id_bytes);
     let bound = |instant: i64| {
         let mut key = [0u8; 28];
@@ -383,7 +443,7 @@ fn next_prefix(prefix: &[u8; 20]) -> Option<[u8; 20]> {
 
 /// Big-endian bytes that sort as the signed instant does.
 fn ordered_instant(instant: i64) -> [u8; 8] {
-    ((instant as u64) ^ (1 << 63)).to_be_bytes()
+    ordered_time(instant).to_be_bytes()
 }
 
 fn instant_of_ordered(bytes: [u8; 8]) -> i64 {
@@ -1363,6 +1423,71 @@ fn decode_memory(bytes: &[u8]) -> Result<MemoryMetadata, rkyv::rancor::Error> {
         return Err(Error::new(MemoryPayloadError::Unreadable));
     }
     rkyv::deserialize::<MemoryMetadata, Error>(archived)
+}
+
+/// Publishes logical memory images with the same codec as the primary row.
+pub struct MemoryVersion;
+
+impl MemoryVersion {
+    pub fn write_head(
+        txn: &WriteTransaction,
+        rows: &mut Table<'_, [u8; 16], MemoryMetadata>,
+        row: &MemoryMetadata,
+    ) -> Result<bool, StorageError> {
+        let scope = RowScope::new(row.namespace(), row.space_id());
+        GraphVersionEdits::track(txn, scope, VersionRow::Memory(row.memory_id()))
+            .map_err(version_storage_error)?;
+        Ok(rows.insert(row.memory_id_bytes, row)?.is_some())
+    }
+
+    pub fn publish(
+        writer: &mut VersionWriter<'_>,
+        record: RecordStamp,
+        row: &MemoryMetadata,
+    ) -> Result<(), VersionStoreError> {
+        let disposition = if !row.is_active() {
+            VersionDisposition::Tombstone {
+                reason: u8::from(row.is_hard_forgotten()),
+            }
+        } else if let Some(by) = row.superseded_by() {
+            VersionDisposition::Superseded {
+                by: VersionRow::Memory(by),
+            }
+        } else {
+            VersionDisposition::Value
+        };
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(row)
+            .map_err(|_| VersionStoreError::Corrupt("memory image cannot be encoded"))?;
+        writer.put_changed(
+            record,
+            VersionRow::Memory(row.memory_id()),
+            ValidityInterval::open_from(None),
+            disposition,
+            &payload,
+        )
+    }
+
+    pub fn decode(image: &VersionImage<'_>) -> Result<MemoryMetadata, VersionStoreError> {
+        let row = decode_memory(image.payload())
+            .map_err(|_| VersionStoreError::Corrupt("invalid memory image"))?;
+        let id = image.header().id();
+        if id.row() != VersionRow::Memory(row.memory_id())
+            || !id.scope().owns(row.namespace_id, row.space_id_bytes)
+        {
+            return Err(VersionStoreError::WrongScope);
+        }
+        Ok(row)
+    }
+
+    pub fn erase(
+        txn: &WriteTransaction,
+        scope: RowScope,
+        memory: MemoryId,
+    ) -> Result<(), StorageError> {
+        let row = VersionRow::Memory(memory);
+        GraphVersionEdits::discard(txn, scope, row).map_err(version_storage_error)?;
+        crate::snapshot::purge_row_versions(txn, scope, row).map_err(version_storage_error)
+    }
 }
 
 impl redb::Value for MemoryMetadata {

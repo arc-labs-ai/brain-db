@@ -20,7 +20,9 @@ use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
 };
-use crate::tables::memory::{memory_scope_index_remove, MemoryMetadata, SaidAtKey, MEMORIES_TABLE};
+use crate::tables::memory::{
+    memory_scope_index_remove, MemoryMetadata, MemoryVersion, SaidAtKey, MEMORIES_TABLE,
+};
 use crate::tables::memory_payload;
 use crate::tables::memory_source::purge_memory_source;
 use crate::tables::scope::RowScope;
@@ -108,12 +110,19 @@ fn reclaim_physical_rows(
         #[cfg(target_os = "linux")]
         purge_source_derivation(wtxn, row, p.at_unix_nanos)?;
 
+        crate::space_session_index::remove_session_memory(wtxn, row).map_err(transient)?;
         wtxn.open_table(MEMORIES_TABLE)
             .map_err(transient)?
             .remove(&key)
             .map_err(transient)?;
         let namespace_id = row.namespace_id;
         let space_id_bytes = row.space_id_bytes;
+        MemoryVersion::erase(
+            wtxn,
+            RowScope::from_bytes(namespace_id, space_id_bytes),
+            p.memory_id,
+        )
+        .map_err(transient)?;
         let was_active = row.is_active();
         let _work = record_transition(
             wtxn,

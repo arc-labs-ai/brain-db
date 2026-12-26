@@ -93,8 +93,9 @@ use crate::tables::fingerprint::{
 use crate::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 use crate::tables::lexical_postings;
 use crate::tables::memory::{
-    flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, SaidAtKey,
-    MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    flags, memory_scope_index_put, set_timeline_posting, space_timeline_key, MemoryMetadata,
+    MemoryVersion, SaidAtKey, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+    MEMORIES_TABLE,
 };
 use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
 use crate::tables::memory_payload::{
@@ -1967,7 +1968,7 @@ impl PublishedSpaceRecords {
         keys: &dyn SubjectDataKeys,
         lexical: Option<&LexicalIndexing<'_>>,
     ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
-        let txn = db.write_txn().map_err(transient)?;
+        let txn = db.statement_write_txn().map_err(transient)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         let receipt =
             self.write_space_encode_stored(db, &txn, namespace, lsn, record, keys, lexical)?;
@@ -1982,7 +1983,7 @@ impl PublishedSpaceRecords {
     pub fn write_space_encode_stored(
         &self,
         db: &MetadataDb,
-        txn: &redb::WriteTransaction,
+        txn: &StatementWriteTransaction,
         namespace: NamespaceId,
         lsn: Lsn,
         record: &SpaceEncodePayload,
@@ -2010,7 +2011,7 @@ impl PublishedSpaceRecords {
     pub fn write_space_encode(
         &self,
         db: &MetadataDb,
-        txn: &redb::WriteTransaction,
+        txn: &StatementWriteTransaction,
         namespace: NamespaceId,
         lsn: Lsn,
         record: &SpaceEncodePayload,
@@ -2056,25 +2057,31 @@ impl PublishedSpaceRecords {
                 ))
             }
         }
-        write_encode_source(txn, body, record.sealed_source(), keys)?;
-        admit_memory_write(
-            txn,
-            body.memory_id,
-            lsn,
-            0,
-            body.created_at_unix_nanos,
-            body.sealed_vector.is_empty(),
-        )
-        .map_err(transient)?;
-        db.apply_new_encode(
-            txn,
-            lsn.raw(),
-            body.created_at_unix_nanos,
-            body,
-            EncodeTarget::Published(self.generation(), keys, lexical),
-            None,
-        )?;
-        refile_session_memory(txn, body.memory_id).map_err(transient)?;
+        let scope = RowScope::new(namespace, identity.space());
+        txn.with_graph_versions(scope, transient, |txn| {
+            write_encode_source(txn, body, record.sealed_source(), keys)?;
+            admit_memory_write(
+                txn,
+                body.memory_id,
+                lsn,
+                0,
+                body.created_at_unix_nanos,
+                body.sealed_vector.is_empty(),
+            )
+            .map_err(transient)?;
+            db.apply_new_encode(
+                txn,
+                lsn.raw(),
+                body.created_at_unix_nanos,
+                body,
+                EncodeTarget::Published(self.generation(), keys, lexical),
+                None,
+            )?;
+            refile_session_memory(txn, body.memory_id).map_err(transient)?;
+            Ok(())
+        })?;
+        txn.stage_statement_publication(scope, lsn, 0, body.created_at_unix_nanos, Some(keys))
+            .map_err(transient)?;
         db.bump_next_lsn_in_txn(txn, lsn.raw())?;
         Ok(receipt)
     }
@@ -2178,366 +2185,398 @@ impl PublishedSpaceRecords {
         let mut receipts = Vec::with_capacity(transaction.operations().len());
         if commit_status == SpaceTxnReceiptInsert::Inserted {
             let mut history = HashMap::<MemoryId, Vec<HistoryEvent>>::new();
+            let scope = RowScope::new(namespace, identity.space());
             for (ordinal, member) in (0u32..).zip(transaction.members()) {
-                match member.payload() {
-                    SpaceTransactionOperationPayload::Encode(record) => {
-                        let keys = keys.ok_or_else(|| {
-                            MetadataSinkError::Corruption(
-                                "space transaction ENCODE is missing generation payload keys"
-                                    .into(),
-                            )
-                        })?;
-                        let body = record
-                            .body_for(identity, namespace)
-                            .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                        let receipt = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                        let status =
-                            insert_space_encode_receipt(&txn, identity, namespace, &receipt)
+                txn.with_graph_versions(scope, transient, |txn| {
+                    match member.payload() {
+                        SpaceTransactionOperationPayload::Encode(record) => {
+                            let keys = keys.ok_or_else(|| {
+                                MetadataSinkError::Corruption(
+                                    "space transaction ENCODE is missing generation payload keys"
+                                        .into(),
+                                )
+                            })?;
+                            let body = record.body_for(identity, namespace).map_err(|error| {
+                                MetadataSinkError::ScopeMismatch(error.to_string())
+                            })?;
+                            let receipt = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
                                 .map_err(|error| {
                                     MetadataSinkError::Corruption(error.to_string())
                                 })?;
-                        let existing =
-                            classify_encode_source_replay(&txn, body.memory_id, |rows, row| {
-                                if row.memory_id_bytes != body.memory_id.to_be_bytes()
-                                    || row.namespace_id != namespace.raw()
-                                    || row.space_id_bytes != <[u8; 16]>::from(identity.space())
-                                    || row.encoded_at_lsn != lsn.raw()
-                                    || row.ingested_at != body.created_at_unix_nanos
-                                    || row.supersedes() != member.expected_predecessor()
+                            let status =
+                                insert_space_encode_receipt(txn, identity, namespace, &receipt)
+                                    .map_err(|error| {
+                                        MetadataSinkError::Corruption(error.to_string())
+                                    })?;
+                            let existing =
+                                classify_encode_source_replay(txn, body.memory_id, |rows, row| {
+                                    if row.memory_id_bytes != body.memory_id.to_be_bytes()
+                                        || row.namespace_id != namespace.raw()
+                                        || row.space_id_bytes != <[u8; 16]>::from(identity.space())
+                                        || row.encoded_at_lsn != lsn.raw()
+                                        || row.ingested_at != body.created_at_unix_nanos
+                                        || row.supersedes() != member.expected_predecessor()
+                                    {
+                                        return Err(MetadataSinkError::Corruption(
+                                            "space transaction found a conflicting memory row"
+                                                .into(),
+                                        ));
+                                    }
+                                    if let Some(predecessor) = member.expected_predecessor() {
+                                        require_successor(
+                                            rows,
+                                            RowScope::new(namespace, identity.space()),
+                                            predecessor,
+                                            body.memory_id,
+                                        )?;
+                                    }
+                                    Ok(())
+                                })?;
+                            match (status, existing) {
+                                (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
+                                    let source =
+                                        decode_encode_source(body, record.sealed_source())?;
+                                    check_encode_source_replay(
+                                        txn,
+                                        body.memory_id,
+                                        source,
+                                        replay,
+                                    )?;
+                                    receipts.push(receipt);
+                                }
+                                (SpaceEncodeReceiptInsert::ExactRepeat, None)
+                                    if slot_version_has_advanced(txn, body.memory_id)? =>
                                 {
+                                    receipts.push(receipt);
+                                }
+                                (SpaceEncodeReceiptInsert::Inserted, None) => {
+                                    write_encode_source(txn, body, record.sealed_source(), keys)?;
+                                    admit_memory_write(
+                                        txn,
+                                        body.memory_id,
+                                        lsn,
+                                        ordinal,
+                                        body.created_at_unix_nanos,
+                                        body.sealed_vector.is_empty(),
+                                    )
+                                    .map_err(transient)?;
+                                    db.apply_new_encode(
+                                        txn,
+                                        lsn.raw(),
+                                        body.created_at_unix_nanos,
+                                        body,
+                                        EncodeTarget::Published(self.generation(), keys, lexical),
+                                        member.expected_predecessor(),
+                                    )?;
+                                    if let Some(predecessor) = member.expected_predecessor() {
+                                        history.entry(predecessor).or_default().push(
+                                            HistoryEvent {
+                                                change: HistoryChange::Superseded,
+                                                by_memory: Some(body.memory_id),
+                                                actor: None,
+                                            },
+                                        );
+                                    }
+                                    refile_session_memory(txn, body.memory_id)
+                                        .map_err(transient)?;
+                                    history
+                                        .entry(body.memory_id)
+                                        .or_default()
+                                        .push(memory_history_event(HistoryChange::Stored));
+                                    receipts.push(receipt);
+                                }
+                                _ => {
                                     return Err(MetadataSinkError::Corruption(
-                                        "space transaction found a conflicting memory row".into(),
+                                        "space transaction receipt and memory row disagree".into(),
                                     ));
                                 }
-                                if let Some(predecessor) = member.expected_predecessor() {
-                                    require_successor(
-                                        rows,
-                                        RowScope::new(namespace, identity.space()),
-                                        predecessor,
-                                        body.memory_id,
-                                    )?;
-                                }
-                                Ok(())
-                            })?;
-                        match (status, existing) {
-                            (SpaceEncodeReceiptInsert::ExactRepeat, Some(replay)) => {
-                                let source = decode_encode_source(body, record.sealed_source())?;
-                                check_encode_source_replay(&txn, body.memory_id, source, replay)?;
-                                receipts.push(receipt);
-                            }
-                            (SpaceEncodeReceiptInsert::ExactRepeat, None)
-                                if slot_version_has_advanced(&txn, body.memory_id)? =>
-                            {
-                                receipts.push(receipt);
-                            }
-                            (SpaceEncodeReceiptInsert::Inserted, None) => {
-                                write_encode_source(&txn, body, record.sealed_source(), keys)?;
-                                admit_memory_write(
-                                    &txn,
-                                    body.memory_id,
-                                    lsn,
-                                    ordinal,
-                                    body.created_at_unix_nanos,
-                                    body.sealed_vector.is_empty(),
-                                )
-                                .map_err(transient)?;
-                                db.apply_new_encode(
-                                    &txn,
-                                    lsn.raw(),
-                                    body.created_at_unix_nanos,
-                                    body,
-                                    EncodeTarget::Published(self.generation(), keys, lexical),
-                                    member.expected_predecessor(),
-                                )?;
-                                if let Some(predecessor) = member.expected_predecessor() {
-                                    history.entry(predecessor).or_default().push(HistoryEvent {
-                                        change: HistoryChange::Superseded,
-                                        by_memory: Some(body.memory_id),
-                                        actor: None,
-                                    });
-                                }
-                                refile_session_memory(&txn, body.memory_id).map_err(transient)?;
-                                history
-                                    .entry(body.memory_id)
-                                    .or_default()
-                                    .push(memory_history_event(HistoryChange::Stored));
-                                receipts.push(receipt);
-                            }
-                            _ => {
-                                return Err(MetadataSinkError::Corruption(
-                                    "space transaction receipt and memory row disagree".into(),
-                                ));
                             }
                         }
-                    }
-                    SpaceTransactionOperationPayload::Forget(payload) => {
-                        let prior = db.apply_forget_in_txn(
-                            &txn,
-                            lsn.raw(),
-                            member.timestamp_ns(),
-                            payload,
-                        )?;
-                        let events = cascade_space_forget(
-                            &txn,
-                            payload,
-                            lsn.raw(),
-                            prior,
-                            member.timestamp_ns(),
-                            db.forget_grace(),
-                        )?;
-                        merge_cascade_history(&mut history, events);
-                    }
-                    SpaceTransactionOperationPayload::CreateSession {
-                        namespace_id,
-                        space_id,
-                        session_id,
-                        title,
-                    } => {
-                        let at = member.timestamp_ns();
-                        let row = crate::registry::create_generation_session(
-                            &txn,
-                            RowScope::new(*namespace_id, *space_id),
-                            session_id.raw(),
-                            at,
-                            title.clone(),
-                        )
-                        .map_err(transient)?;
-                        crate::registry::record_session_create(
-                            &txn,
-                            member.request_id(),
-                            member.request_hash(),
-                            at,
-                            &row,
-                        )
-                        .map_err(transient)?;
-                    }
-                    SpaceTransactionOperationPayload::DeleteSession {
-                        namespace_id,
-                        space_id,
-                        session_id,
-                        state,
-                    } => {
-                        crate::registry::record_session_delete(
-                            &txn,
-                            RowScope::new(*namespace_id, *space_id),
-                            *session_id,
-                            member,
-                            *state,
-                        )
-                        .map_err(transient)?;
-                    }
-                    SpaceTransactionOperationPayload::ForgetSession {
-                        namespace_id,
-                        space_id,
-                        session_id,
-                        mode,
-                        memories,
-                    } => {
-                        SessionForget {
-                            namespace_id: *namespace_id,
-                            space_id: *space_id,
-                            session_id: *session_id,
-                            mode: *mode,
-                            memories,
-                        }
-                        .apply(
-                            db,
-                            &txn,
-                            lsn.raw(),
-                            member,
-                            &mut history,
-                        )?;
-                    }
-                    SpaceTransactionOperationPayload::Restore(payload) => {
-                        if admin_receipt_already_applied(
-                            &txn,
-                            member.request_id(),
-                            SpaceAdminOperation::Restore,
-                            member.request_hash(),
-                        )
-                        .map_err(admin_receipt_error)?
-                        {
-                            continue;
-                        }
-                        let restored = MetadataDb::apply_restore_in_txn(
-                            &txn,
-                            lsn.raw(),
-                            member.timestamp_ns(),
-                            payload,
-                            true,
-                        )?;
-                        refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
-                        if restored {
-                            let scope = restore_scope(payload);
-                            history
-                                .entry(payload.memory_id)
-                                .or_default()
-                                .push(memory_history_event(HistoryChange::Restored));
-                            let reverted = revert_space_forget(
-                                &txn,
-                                scope,
-                                payload.memory_id,
+                        SpaceTransactionOperationPayload::Forget(payload) => {
+                            let prior = db.apply_forget_in_txn(
+                                txn,
+                                lsn.raw(),
                                 member.timestamp_ns(),
-                            )
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                            SourceEvidence::restore(
-                                &txn,
-                                scope,
-                                payload.memory_id,
+                                payload,
+                            )?;
+                            let events = cascade_space_forget(
+                                txn,
+                                payload,
+                                lsn.raw(),
+                                prior,
                                 member.timestamp_ns(),
-                            )
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                            track_lexical_change(
-                                &txn,
-                                PendingLexicalChange::new(
-                                    lsn,
-                                    LexicalSubject::Source(payload.memory_id),
-                                ),
-                            )
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                            crate::space_occurrence::restore_event_source(
-                                &txn,
-                                scope,
-                                payload.memory_id,
-                            )
-                            .map_err(source_cleanup_error)?;
-                            merge_cascade_history(&mut history, reverted.history_events);
+                                db.forget_grace(),
+                            )?;
+                            merge_cascade_history(&mut history, events);
                         }
-                        let response = if restored {
-                            Some(SpaceAdminResponse::Restored(payload.memory_id))
-                        } else {
-                            let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                            let active = rows
-                                .get(payload.memory_id.to_be_bytes())
-                                .map_err(transient)?
-                                .filter(|row| {
-                                    let row = row.value();
-                                    RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
-                                        == restore_scope(payload)
-                                        && row.flags & (flags::ACTIVE | flags::HARD_FORGOTTEN)
-                                            == flags::ACTIVE
-                                })
-                                .is_some();
-                            active.then_some(SpaceAdminResponse::AlreadyActive(payload.memory_id))
-                        };
-                        if let Some(response) = response {
-                            insert_space_admin_receipt(
-                                &txn,
-                                transaction.transaction_id(),
+                        SpaceTransactionOperationPayload::CreateSession {
+                            namespace_id,
+                            space_id,
+                            session_id,
+                            title,
+                        } => {
+                            let at = member.timestamp_ns();
+                            let row = crate::registry::create_generation_session(
+                                txn,
+                                RowScope::new(*namespace_id, *space_id),
+                                session_id.raw(),
+                                at,
+                                title.clone(),
+                            )
+                            .map_err(transient)?;
+                            crate::registry::record_session_create(
+                                txn,
                                 member.request_id(),
                                 member.request_hash(),
-                                response,
+                                at,
+                                &row,
                             )
-                            .map_err(admin_receipt_error)?;
+                            .map_err(transient)?;
                         }
-                    }
-                    SpaceTransactionOperationPayload::Backfill(payload) => {
-                        MetadataDb::apply_backfill(
-                            &txn,
-                            RowScope::new(namespace, identity.space()),
-                            payload,
-                            member.timestamp_ns(),
-                        )
-                        .map_err(transient)?;
-                    }
-                    SpaceTransactionOperationPayload::Reclaim(payload) => {
-                        let retirement = payload.retirement();
-                        let scope = RowScope::new(namespace, identity.space());
-                        if let Some(row) = super::reclaim::reclaim_row(&txn, retirement.memory_id)?
-                        {
-                            if row.namespace_id == scope.namespace_id
-                                && row.space_id_bytes == scope.space_id_bytes
-                                && row.tombstoned_at_unix_nanos
-                                    == Some(payload.tombstoned_at_unix_nanos())
+                        SpaceTransactionOperationPayload::DeleteSession {
+                            namespace_id,
+                            space_id,
+                            session_id,
+                            state,
+                        } => {
+                            crate::registry::record_session_delete(
+                                txn,
+                                RowScope::new(*namespace_id, *space_id),
+                                *session_id,
+                                member,
+                                *state,
+                            )
+                            .map_err(transient)?;
+                        }
+                        SpaceTransactionOperationPayload::ForgetSession {
+                            namespace_id,
+                            space_id,
+                            session_id,
+                            mode,
+                            memories,
+                        } => {
+                            SessionForget {
+                                namespace_id: *namespace_id,
+                                space_id: *space_id,
+                                session_id: *session_id,
+                                mode: *mode,
+                                memories,
+                            }
+                            .apply(
+                                db,
+                                txn,
+                                lsn.raw(),
+                                member,
+                                &mut history,
+                            )?;
+                        }
+                        SpaceTransactionOperationPayload::Restore(payload) => {
+                            if admin_receipt_already_applied(
+                                txn,
+                                member.request_id(),
+                                SpaceAdminOperation::Restore,
+                                member.request_hash(),
+                            )
+                            .map_err(admin_receipt_error)?
                             {
-                                super::reclaim::reclaim_in_txn(
-                                    &txn,
-                                    lsn.raw(),
-                                    retirement,
-                                    Some(&row),
-                                )?;
+                                return Ok(());
                             }
-                        }
-                    }
-                    SpaceTransactionOperationPayload::SchemaPage(page) => {
-                        apply_schema_page(&txn, page, member.timestamp_ns())
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-                    }
-                    SpaceTransactionOperationPayload::Requeue(payload) => {
-                        let scope = RowScope::new(namespace, identity.space());
-                        match payload.selector {
-                            DerivationRequeueSelector::Memory(memory) => {
-                                if admin_receipt_already_applied(
-                                    &txn,
+                            let restored = MetadataDb::apply_restore_in_txn(
+                                txn,
+                                lsn.raw(),
+                                member.timestamp_ns(),
+                                payload,
+                                true,
+                            )?;
+                            refile_session_memory(txn, payload.memory_id).map_err(transient)?;
+                            if restored {
+                                let scope = restore_scope(payload);
+                                history
+                                    .entry(payload.memory_id)
+                                    .or_default()
+                                    .push(memory_history_event(HistoryChange::Restored));
+                                let reverted = revert_space_forget(
+                                    txn,
+                                    scope,
+                                    payload.memory_id,
+                                    member.timestamp_ns(),
+                                )
+                                .map_err(|error| {
+                                    MetadataSinkError::Corruption(error.to_string())
+                                })?;
+                                SourceEvidence::restore(
+                                    txn,
+                                    scope,
+                                    payload.memory_id,
+                                    member.timestamp_ns(),
+                                )
+                                .map_err(|error| {
+                                    MetadataSinkError::Corruption(error.to_string())
+                                })?;
+                                track_lexical_change(
+                                    txn,
+                                    PendingLexicalChange::new(
+                                        lsn,
+                                        LexicalSubject::Source(payload.memory_id),
+                                    ),
+                                )
+                                .map_err(|error| {
+                                    MetadataSinkError::Corruption(error.to_string())
+                                })?;
+                                crate::space_occurrence::restore_event_source(
+                                    txn,
+                                    scope,
+                                    payload.memory_id,
+                                )
+                                .map_err(source_cleanup_error)?;
+                                merge_cascade_history(&mut history, reverted.history_events);
+                            }
+                            let response = if restored {
+                                Some(SpaceAdminResponse::Restored(payload.memory_id))
+                            } else {
+                                let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
+                                let active = rows
+                                    .get(payload.memory_id.to_be_bytes())
+                                    .map_err(transient)?
+                                    .filter(|row| {
+                                        let row = row.value();
+                                        RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
+                                            == restore_scope(payload)
+                                            && row.flags & (flags::ACTIVE | flags::HARD_FORGOTTEN)
+                                                == flags::ACTIVE
+                                    })
+                                    .is_some();
+                                active
+                                    .then_some(SpaceAdminResponse::AlreadyActive(payload.memory_id))
+                            };
+                            if let Some(response) = response {
+                                insert_space_admin_receipt(
+                                    txn,
+                                    transaction.transaction_id(),
                                     member.request_id(),
-                                    SpaceAdminOperation::Reextract,
                                     member.request_hash(),
+                                    response,
                                 )
-                                .map_err(admin_receipt_error)?
-                                {
-                                    continue;
-                                }
-                                let outcome = MetadataDb::apply_positioned_reextract(
-                                    &txn,
-                                    scope,
-                                    memory,
-                                    WriteKey::new(lsn.raw(), ordinal),
-                                    member.timestamp_ns(),
-                                )
-                                .map_err(transient)?;
-                                if let DerivationRequeueOutcome::Selected(selected) = outcome {
-                                    if let Some(response) = selected
-                                        .memory()
-                                        .and_then(|outcome| outcome.admin_response(memory))
-                                    {
-                                        insert_space_admin_receipt(
-                                            &txn,
-                                            transaction.transaction_id(),
-                                            member.request_id(),
-                                            member.request_hash(),
-                                            response,
-                                        )
-                                        .map_err(admin_receipt_error)?;
-                                    }
-                                    for queued in selected.newly_queued {
-                                        history
-                                            .entry(queued)
-                                            .or_default()
-                                            .push(memory_history_event(HistoryChange::Reextracted));
-                                    }
-                                }
-                            }
-                            DerivationRequeueSelector::All
-                            | DerivationRequeueSelector::CreatedSince { .. } => {
-                                apply_space_derivation_requeue(
-                                    &txn,
-                                    scope,
-                                    payload.selector,
-                                    member.timestamp_ns(),
-                                )
-                                .map_err(transient)?;
+                                .map_err(admin_receipt_error)?;
                             }
                         }
+                        SpaceTransactionOperationPayload::Backfill(payload) => {
+                            MetadataDb::apply_backfill(
+                                txn,
+                                RowScope::new(namespace, identity.space()),
+                                payload,
+                                member.timestamp_ns(),
+                            )
+                            .map_err(transient)?;
+                        }
+                        SpaceTransactionOperationPayload::Reclaim(payload) => {
+                            let retirement = payload.retirement();
+                            let scope = RowScope::new(namespace, identity.space());
+                            if let Some(row) =
+                                super::reclaim::reclaim_row(txn, retirement.memory_id)?
+                            {
+                                if row.namespace_id == scope.namespace_id
+                                    && row.space_id_bytes == scope.space_id_bytes
+                                    && row.tombstoned_at_unix_nanos
+                                        == Some(payload.tombstoned_at_unix_nanos())
+                                {
+                                    super::reclaim::reclaim_in_txn(
+                                        txn,
+                                        lsn.raw(),
+                                        retirement,
+                                        Some(&row),
+                                    )?;
+                                }
+                            }
+                        }
+                        SpaceTransactionOperationPayload::SchemaPage(page) => {
+                            apply_schema_page(txn, page, member.timestamp_ns()).map_err(
+                                |error| MetadataSinkError::Corruption(error.to_string()),
+                            )?;
+                        }
+                        SpaceTransactionOperationPayload::Requeue(payload) => {
+                            let scope = RowScope::new(namespace, identity.space());
+                            match payload.selector {
+                                DerivationRequeueSelector::Memory(memory) => {
+                                    if admin_receipt_already_applied(
+                                        txn,
+                                        member.request_id(),
+                                        SpaceAdminOperation::Reextract,
+                                        member.request_hash(),
+                                    )
+                                    .map_err(admin_receipt_error)?
+                                    {
+                                        return Ok(());
+                                    }
+                                    let outcome = MetadataDb::apply_positioned_reextract(
+                                        txn,
+                                        scope,
+                                        memory,
+                                        WriteKey::new(lsn.raw(), ordinal),
+                                        member.timestamp_ns(),
+                                    )
+                                    .map_err(transient)?;
+                                    if let DerivationRequeueOutcome::Selected(selected) = outcome {
+                                        if let Some(response) = selected
+                                            .memory()
+                                            .and_then(|outcome| outcome.admin_response(memory))
+                                        {
+                                            insert_space_admin_receipt(
+                                                txn,
+                                                transaction.transaction_id(),
+                                                member.request_id(),
+                                                member.request_hash(),
+                                                response,
+                                            )
+                                            .map_err(admin_receipt_error)?;
+                                        }
+                                        for queued in selected.newly_queued {
+                                            history.entry(queued).or_default().push(
+                                                memory_history_event(HistoryChange::Reextracted),
+                                            );
+                                        }
+                                    }
+                                }
+                                DerivationRequeueSelector::All
+                                | DerivationRequeueSelector::CreatedSince { .. } => {
+                                    apply_space_derivation_requeue(
+                                        txn,
+                                        scope,
+                                        payload.selector,
+                                        member.timestamp_ns(),
+                                    )
+                                    .map_err(transient)?;
+                                }
+                            }
+                        }
+                        SpaceTransactionOperationPayload::Link(payload) => {
+                            MetadataDb::apply_space_transaction_link(
+                                txn,
+                                identity,
+                                member.timestamp_ns(),
+                                payload,
+                                &mut history,
+                            )?;
+                        }
+                        SpaceTransactionOperationPayload::Unlink(payload) => {
+                            MetadataDb::apply_space_transaction_unlink(
+                                txn,
+                                identity,
+                                payload,
+                                &mut history,
+                            )?;
+                        }
                     }
-                    SpaceTransactionOperationPayload::Link(payload) => {
-                        MetadataDb::apply_space_transaction_link(
-                            &txn,
-                            identity,
-                            member.timestamp_ns(),
-                            payload,
-                            &mut history,
-                        )?;
-                    }
-                    SpaceTransactionOperationPayload::Unlink(payload) => {
-                        MetadataDb::apply_space_transaction_unlink(
-                            &txn,
-                            identity,
-                            payload,
-                            &mut history,
-                        )?;
-                    }
-                }
+                    Ok(())
+                })?;
+                txn.stage_statement_publication(
+                    scope,
+                    lsn,
+                    ordinal,
+                    transaction.committed_at_unix_nanos(),
+                    keys.or_else(|| db.subject_keys()),
+                )
+                .map_err(transient)?;
             }
             for (memory, events) in history {
                 append_history(
@@ -3063,12 +3102,12 @@ impl MetadataDb {
             .transpose()?
             .flatten();
         let mem = mem.with_said_at(source.as_ref());
-        if wtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(transient)?
-            .insert(&memory_id.to_be_bytes(), &mem)
-            .map_err(transient)?
-            .is_some()
+        if MemoryVersion::write_head(
+            wtxn,
+            &mut wtxn.open_table(MEMORIES_TABLE).map_err(transient)?,
+            &mem,
+        )
+        .map_err(transient)?
         {
             return Err(MetadataSinkError::Corruption(
                 "new ENCODE found an existing source revision".into(),
@@ -3187,10 +3226,7 @@ impl MetadataDb {
                 mem.session_id,
                 mem.memory_id_bytes,
             );
-            let mut t = wtxn
-                .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                .map_err(transient)?;
-            t.insert(key.as_slice(), ()).map_err(transient)?;
+            set_timeline_posting(wtxn, &key, true).map_err(transient)?;
         }
         if let Some(said_at) = SaidAtKey::of(&mem) {
             said_at.put(wtxn).map_err(transient)?;
@@ -3536,7 +3572,7 @@ impl MetadataDb {
                 };
                 let before = StatsImage::of(&mem);
                 transition.apply(&mut mem);
-                t.insert(&key, &mem).map_err(transient)?;
+                MemoryVersion::write_head(wtxn, &mut t, &mem).map_err(transient)?;
                 drop(t);
                 record_lifecycle_transition(wtxn, p.memory_id, before, was_active, &mem)?;
                 if was_active {
@@ -3576,9 +3612,6 @@ impl MetadataDb {
             // Drop the timeline-index entry — a tombstoned memory must not
             // surface as a temporal predecessor for future encodes.
             {
-                let mut t = wtxn
-                    .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                    .map_err(transient)?;
                 let tkey = space_timeline_key(
                     c.namespace_id,
                     c.space_id_bytes,
@@ -3586,7 +3619,7 @@ impl MetadataDb {
                     c.session_id,
                     c.memory_id_bytes,
                 );
-                let _ = t.remove(tkey.as_slice()).map_err(transient)?;
+                set_timeline_posting(wtxn, &tkey, false).map_err(transient)?;
             }
             if let Some(said_at) = c.said_at {
                 said_at.remove(wtxn).map_err(transient)?;
@@ -3822,7 +3855,7 @@ impl MetadataDb {
                         let before = StatsImage::of(&mem);
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
-                        t.insert(&key, &mem).map_err(transient)?;
+                        MemoryVersion::write_head(wtxn, &mut t, &mem).map_err(transient)?;
                         drop(t);
                         record_lifecycle_transition(wtxn, p.memory_id, before, was_active, &mem)?;
                         if !was_active {
@@ -3872,9 +3905,6 @@ impl MetadataDb {
                 // Re-insert the timeline-index entry so the restored memory
                 // is once again a temporal predecessor for future encodes.
                 {
-                    let mut t = wtxn
-                        .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                        .map_err(transient)?;
                     let tkey = space_timeline_key(
                         c.namespace_id,
                         c.space_id_bytes,
@@ -3882,7 +3912,7 @@ impl MetadataDb {
                         c.session_id,
                         c.memory_id_bytes,
                     );
-                    t.insert(tkey.as_slice(), ()).map_err(transient)?;
+                    set_timeline_posting(wtxn, &tkey, true).map_err(transient)?;
                 }
                 if let Some(said_at) = c.said_at {
                     said_at.put(wtxn).map_err(transient)?;
@@ -4019,8 +4049,7 @@ fn apply_replacement(
             },
         );
     }
-    rows.insert(id.to_be_bytes(), &predecessor)
-        .map_err(transient)?;
+    MemoryVersion::write_head(wtxn, &mut rows, &predecessor).map_err(transient)?;
     drop(rows);
     record_transition(
         wtxn,

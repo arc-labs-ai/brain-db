@@ -723,6 +723,8 @@ fn purge_memories(
             .map_err(purge_storage_error)?;
         memory_vector_pointer_remove(wtxn, memory)?;
         purge_memory_source(wtxn, memory).map_err(purge_storage_error)?;
+        crate::space_session_index::remove_session_memory(wtxn, &row)
+            .map_err(purge_storage_error)?;
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
         if let Some(said_at) = SaidAtKey::of(&row) {
             said_at.remove(wtxn).map_err(purge_storage_error)?;
@@ -957,6 +959,7 @@ fn purge_scoped_indexes(
     crate::space_history::purge_history(wtxn, scope)?;
     StatementWriteTransaction::purge_record_frontier(wtxn, scope)?;
     crate::snapshot::purge_versions(wtxn, scope).map_err(purge_storage_error)?;
+    crate::space_stats::purge_index_counts(wtxn, scope).map_err(purge_storage_error)?;
     crate::tables::session::purge_session_ordinals(wtxn, scope)?;
 
     // The contest index. Ranged by scope rather than walked per entity: a

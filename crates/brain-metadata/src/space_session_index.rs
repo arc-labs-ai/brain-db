@@ -14,7 +14,9 @@ use brain_core::{MemoryId, SessionId};
 use brain_storage::wal::payload::MAX_SPACE_TRANSACTION_OPS;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::tables::memory::MEMORIES_TABLE;
+use crate::space_stats::{IndexPrefix, PrefixWriter};
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::RowScope;
 
 const KEY_LEN: usize = 8 + 16;
 
@@ -41,31 +43,44 @@ pub fn materialize_space_session_index(wtxn: &WriteTransaction) -> Result<(), re
     Ok(())
 }
 
-fn insert(txn: &WriteTransaction, session: SessionId, memory: MemoryId) -> Result<(), redb::Error> {
-    txn.open_table(SPACE_MEMORIES_BY_SESSION)?
-        .insert(key(session, memory), ())?;
+fn set_membership(
+    txn: &WriteTransaction,
+    row: &MemoryMetadata,
+    insert: bool,
+) -> Result<(), redb::Error> {
+    let session = SessionId(row.session_id);
+    let scope = RowScope::new(row.namespace(), row.space_id());
+    let key = key(session, row.memory_id());
+    let mut members = txn.open_table(SPACE_MEMORIES_BY_SESSION)?;
+    let existed = if insert {
+        members.insert(key, ())?.is_some()
+    } else {
+        members.remove(key)?.is_some()
+    };
+    if existed != insert {
+        PrefixWriter::open(txn)?.change(scope, IndexPrefix::Session(Some(session)), insert)?;
+    }
     Ok(())
 }
 
-fn remove(txn: &WriteTransaction, session: SessionId, memory: MemoryId) -> Result<(), redb::Error> {
-    txn.open_table(SPACE_MEMORIES_BY_SESSION)?
-        .remove(key(session, memory))?;
-    Ok(())
+/// Drop a memory's session membership before removing its primary row.
+pub fn remove_session_memory(
+    txn: &WriteTransaction,
+    row: &MemoryMetadata,
+) -> Result<(), redb::Error> {
+    set_membership(txn, row, false)
 }
 
-/// Bring `memory`'s index entry in line with its row in this transaction:
-/// an active row is filed under its session; an inactive or absent row has
-/// no entry.
+/// Bring the exact generation's session posting in line with the memory row.
 pub fn refile_session_memory(txn: &WriteTransaction, memory: MemoryId) -> Result<(), redb::Error> {
     let row = txn
         .open_table(MEMORIES_TABLE)?
         .get(memory.to_be_bytes())?
         .map(|row| row.value());
-    match row {
-        Some(row) if row.is_active() => insert(txn, SessionId(row.session_id), memory),
-        Some(row) => remove(txn, SessionId(row.session_id), memory),
-        None => Ok(()),
+    if let Some(row) = row {
+        set_membership(txn, &row, row.is_active())?;
     }
+    Ok(())
 }
 
 /// A transaction the session index is read through.

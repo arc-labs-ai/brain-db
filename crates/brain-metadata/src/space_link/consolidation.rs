@@ -668,7 +668,7 @@ pub fn commit_space_consolidation(
     step: &SpaceConsolidation,
     lsn: Lsn,
     write_memory: impl FnOnce(
-        &WriteTransaction,
+        &StatementWriteTransaction,
         &SpaceEncodePayload,
     ) -> Result<MemoryWrite, SpaceConsolidationError>,
 ) -> Result<ConsolidationCommitted, SpaceConsolidationError> {

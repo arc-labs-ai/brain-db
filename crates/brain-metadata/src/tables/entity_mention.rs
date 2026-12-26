@@ -1613,7 +1613,13 @@ fn apply_entity_facet_change(
         totals.insert(key, next)?;
     }
 
-    record_entity_facet_change(wtxn, scope, entity).map_err(|error| match error {
+    record_entity_facet_change(
+        wtxn,
+        scope,
+        entity,
+        matches!(change, EntityFacetChange::Added),
+    )
+    .map_err(|error| match error {
         SpaceStatsError::Storage(error) => error.into(),
         SpaceStatsError::Table(error) => error.into(),
         other => MentionStorageError::FacetChange(other),

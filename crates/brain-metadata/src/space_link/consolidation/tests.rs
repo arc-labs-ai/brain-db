@@ -203,7 +203,7 @@ fn consolidate(
 fn write_row(
     calls: &std::cell::Cell<usize>,
 ) -> impl FnOnce(
-    &WriteTransaction,
+    &StatementWriteTransaction,
     &SpaceEncodePayload,
 ) -> Result<MemoryWrite, SpaceConsolidationError>
        + '_ {

@@ -4,12 +4,13 @@
 //! cap, overflow spill, and reverse-index population.
 
 use super::cell_log::CellOrder;
+use crate::space_stats::{IndexPrefix, PostingEnd, PrefixWriter, TimeIndex};
 use crate::StatementWriteTransaction;
 use brain_core::{
     EntityId, EntityTypeId, EvidenceOverflowId, PredicateId, StatementId, StatementKind,
 };
 use brain_core::{EvidenceEntry, EvidenceRef, Predicate, Statement, StatementObject, SubjectRef};
-use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, StorageError, Table, WriteTransaction};
 
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
@@ -434,8 +435,7 @@ pub fn write_statement_rows(
         // Immutable id-ordered twin (see the by_subject_id note above). Every
         // row is reachable here whatever its state, because a paging cursor
         // over ids must not skip a row that changed state mid-walk.
-        let mut t = wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
-        t.insert(&(ns, ag, m.predicate_id, m.statement_id_bytes), &())?;
+        set_predicate_posting(wtxn, &m, true)?;
     }
 
     // 4. by_session — every statement, session 0 included. A row with no
@@ -451,10 +451,7 @@ pub fn write_statement_rows(
     }
 
     // 6. the occurred index — only when the claim cites a resolved time.
-    if let Some(key) = occurred_index_key_of(&m) {
-        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?
-            .insert(key, ())?;
-    }
+    set_occurred_posting(wtxn, &m, true)?;
 
     // 7. by_evidence (one per memory).
     match &s.evidence {
@@ -691,15 +688,82 @@ pub fn add_to_predicate_index(
 // Statement adjacency indexes.
 // ---------------------------------------------------------------------------
 //
+/// Change the id-ordered predicate posting and its physical count.
+pub fn set_predicate_posting(
+    txn: &WriteTransaction,
+    row: &StatementMetadata,
+    insert: bool,
+) -> Result<(), StatementOpError> {
+    let scope = row.scope();
+    let key = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        row.predicate_id,
+        row.statement_id_bytes,
+    );
+    let mut table = txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+    let existed = if insert {
+        table.insert(key, ())?.is_some()
+    } else {
+        table.remove(key)?.is_some()
+    };
+    if existed != insert {
+        PrefixWriter::open(txn)?.change(
+            scope,
+            IndexPrefix::Predicate(Some(PredicateId::from(row.predicate_id))),
+            insert,
+        )?;
+    }
+    Ok(())
+}
+
+/// Change the physical occurred-start posting using its exact ordered key.
+pub fn set_occurred_posting(
+    txn: &WriteTransaction,
+    row: &StatementMetadata,
+    insert: bool,
+) -> Result<(), StatementOpError> {
+    let Some(key) = occurred_index_key_of(row) else {
+        return Ok(());
+    };
+    let mut table = txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?;
+    let existed = if insert {
+        table.insert(key, ())?.is_some()
+    } else {
+        table.remove(key)?.is_some()
+    };
+    if existed != insert {
+        PrefixWriter::open(txn)?.change_time(row.scope(), TimeIndex::Occurred, key.2, insert)?;
+    }
+    Ok(())
+}
+
+fn update_endpoint_count(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    end: PostingEnd,
+    endpoint: [u8; 16],
+    predicate: u32,
+    insert: bool,
+) -> Result<(), StorageError> {
+    PrefixWriter::open(txn)?.change(
+        scope,
+        IndexPrefix::Endpoint(end, Some((endpoint, Some(PredicateId::from(predicate))))),
+        insert,
+    )
+}
+
 /// Mutates the reverse adjacency within the statement write transaction.
 /// Every entry has the owning row's namespace, space, predicate and statement id.
 pub struct ObjectAdjacencyWriter<'txn> {
+    txn: &'txn WriteTransaction,
     rows: Table<'txn, ObjectIndexKey, [u8; 16]>,
 }
 
 impl<'txn> ObjectAdjacencyWriter<'txn> {
     pub fn open(txn: &'txn WriteTransaction) -> Result<Self, StatementOpError> {
         Ok(Self {
+            txn,
             rows: txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?,
         })
     }
@@ -720,10 +784,17 @@ impl<'txn> ObjectAdjacencyWriter<'txn> {
         row: &StatementMetadata,
         entity: EntityId,
     ) -> Result<(), StatementOpError> {
-        self.rows.insert(
-            object_index_key_of(row, entity.to_bytes()),
-            row.statement_id_bytes,
-        )?;
+        let key = object_index_key_of(row, entity.to_bytes());
+        if self.rows.insert(key, row.statement_id_bytes)?.is_none() {
+            update_endpoint_count(
+                self.txn,
+                row.scope(),
+                PostingEnd::Reverse,
+                key.2,
+                key.3,
+                true,
+            )?;
+        }
         Ok(())
     }
 
@@ -732,8 +803,17 @@ impl<'txn> ObjectAdjacencyWriter<'txn> {
         row: &StatementMetadata,
         entity: EntityId,
     ) -> Result<(), StatementOpError> {
-        self.rows
-            .remove(object_index_key_of(row, entity.to_bytes()))?;
+        let key = object_index_key_of(row, entity.to_bytes());
+        if self.rows.remove(key)?.is_some() {
+            update_endpoint_count(
+                self.txn,
+                row.scope(),
+                PostingEnd::Reverse,
+                key.2,
+                key.3,
+                false,
+            )?;
+        }
         Ok(())
     }
 
@@ -762,16 +842,23 @@ pub fn cell_index_insert(
     statement_id_bytes: &[u8; 16],
 ) -> Result<(), StatementOpError> {
     let mut t = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
-    t.insert(
-        &cell_index_key(
+    let key = cell_index_key(
+        scope,
+        subject_bytes,
+        predicate_id,
+        is_current,
+        *statement_id_bytes,
+    );
+    if t.insert(key, statement_id_bytes)?.is_none() {
+        update_endpoint_count(
+            wtxn,
             scope,
+            PostingEnd::Forward,
             subject_bytes,
             predicate_id,
-            is_current,
-            *statement_id_bytes,
-        ),
-        statement_id_bytes,
-    )?;
+            true,
+        )?;
+    }
     Ok(())
 }
 
@@ -790,13 +877,17 @@ pub fn cell_index_remove(
 ) -> Result<(), StatementOpError> {
     let mut t = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     for bit in [0u8, 1u8] {
-        t.remove(&cell_index_key(
-            scope,
-            subject_bytes,
-            predicate_id,
-            bit,
-            *statement_id_bytes,
-        ))?;
+        let key = cell_index_key(scope, subject_bytes, predicate_id, bit, *statement_id_bytes);
+        if t.remove(key)?.is_some() {
+            update_endpoint_count(
+                wtxn,
+                scope,
+                PostingEnd::Forward,
+                subject_bytes,
+                predicate_id,
+                false,
+            )?;
+        }
     }
     Ok(())
 }
@@ -816,23 +907,32 @@ pub fn cell_index_set_current(
 ) -> Result<(), StatementOpError> {
     let mut t = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     let other = u8::from(is_current == 0);
-    t.remove(&cell_index_key(
+    let from = cell_index_key(
         scope,
         subject_bytes,
         predicate_id,
         other,
         *statement_id_bytes,
-    ))?;
-    t.insert(
-        &cell_index_key(
+    );
+    let to = cell_index_key(
+        scope,
+        subject_bytes,
+        predicate_id,
+        is_current,
+        *statement_id_bytes,
+    );
+    let removed = t.remove(from)?.is_some();
+    let inserted = t.insert(to, statement_id_bytes)?.is_none();
+    if removed != inserted {
+        update_endpoint_count(
+            wtxn,
             scope,
+            PostingEnd::Forward,
             subject_bytes,
             predicate_id,
-            is_current,
-            *statement_id_bytes,
-        ),
-        statement_id_bytes,
-    )?;
+            inserted,
+        )?;
+    }
     Ok(())
 }
 
@@ -981,6 +1081,176 @@ mod tests {
     use brain_core::{Entity, EntityType, StatementValue, TombstoneReason, INLINE_EVIDENCE_CAP};
     use brain_core::{MemoryId, SessionId};
     use smallvec::SmallVec;
+
+    #[test]
+    fn prefix_counts_match_committed_postings() {
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let predicate = PredicateId::from(5);
+        let from = [1; 16];
+        let to = EntityId::from_bytes([2; 16]);
+        let rebound = EntityId::from_bytes([3; 16]);
+        let id = StatementId::from_bytes([4; 16]);
+        let mut row = crate::tables::statement::metadata_from_statement(
+            &fresh_fact(EntityId::from_bytes(from), predicate, to),
+            scope,
+        );
+        row.statement_id_bytes = id.to_bytes();
+        let endpoint = |end, bytes| IndexPrefix::Endpoint(end, Some((bytes, Some(predicate))));
+
+        let write = db.write_txn().unwrap();
+        for _ in 0..2 {
+            cell_index_insert(&write, scope, from, predicate.raw(), 1, &id.to_bytes()).unwrap();
+            ObjectAdjacencyWriter::open(&write)
+                .unwrap()
+                .insert(&row, to)
+                .unwrap();
+            set_predicate_posting(&write, &row, true).unwrap();
+        }
+        write.commit().unwrap();
+
+        let pinned = db.read_txn().unwrap();
+        let write = db.write_txn().unwrap();
+        ObjectAdjacencyWriter::open(&write)
+            .unwrap()
+            .rekey(&row, to, rebound)
+            .unwrap();
+        cell_index_resubject(
+            &write,
+            scope,
+            from,
+            rebound.to_bytes(),
+            predicate.raw(),
+            1,
+            &id.to_bytes(),
+        )
+        .unwrap();
+        cell_index_set_current(
+            &write,
+            scope,
+            rebound.to_bytes(),
+            predicate.raw(),
+            0,
+            &id.to_bytes(),
+        )
+        .unwrap();
+        write.commit().unwrap();
+
+        for (read, forward, reverse) in [
+            (&pinned, from, to),
+            (&db.read_txn().unwrap(), rebound.to_bytes(), rebound),
+        ] {
+            let counts = crate::space_stats::IndexCounts::open(read, scope).unwrap();
+            let cell = read.open_table(STATEMENTS_BY_CELL_TABLE).unwrap();
+            let (lo, hi) =
+                crate::tables::statement::cell_index_bounds(scope, forward, predicate.raw());
+            let forward_count = cell.range(lo..=hi).unwrap().count() as u64;
+            assert_eq!(forward_count, 1);
+            assert_eq!(
+                counts
+                    .count(endpoint(PostingEnd::Forward, forward))
+                    .unwrap()
+                    .postings,
+                forward_count
+            );
+            let objects = read.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE).unwrap();
+            let (lo, hi) = crate::tables::statement::object_index_bounds(
+                scope,
+                reverse.to_bytes(),
+                Some(predicate.raw()),
+            );
+            let reverse_count = objects.range(lo..=hi).unwrap().count() as u64;
+            assert_eq!(reverse_count, 1);
+            assert_eq!(
+                counts
+                    .count(endpoint(PostingEnd::Reverse, reverse.to_bytes()))
+                    .unwrap()
+                    .postings,
+                reverse_count
+            );
+            assert_eq!(
+                counts
+                    .count(IndexPrefix::Endpoint(PostingEnd::Forward, None))
+                    .unwrap()
+                    .nonempty_children,
+                1
+            );
+            assert_eq!(
+                counts
+                    .count(IndexPrefix::Predicate(Some(predicate)))
+                    .unwrap()
+                    .postings,
+                1
+            );
+        }
+        let read = db.read_txn().unwrap();
+        let counts = crate::space_stats::IndexCounts::open(&read, scope).unwrap();
+        assert_eq!(
+            counts.count(endpoint(PostingEnd::Forward, from)).unwrap(),
+            Default::default()
+        );
+        assert_eq!(
+            counts
+                .count(endpoint(PostingEnd::Reverse, to.to_bytes()))
+                .unwrap(),
+            Default::default()
+        );
+        let neighbor = RowScope::from_bytes(scope.namespace_id, [9; 16]);
+        let counts = crate::space_stats::IndexCounts::open(&read, neighbor).unwrap();
+        assert_eq!(
+            counts.count(IndexPrefix::Predicate(None)).unwrap(),
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn prefix_count_rollback_is_atomic() {
+        let (_dir, db) = open_db();
+        let scope = test_scope();
+        let subject = [4; 16];
+        let predicate = PredicateId::from(3);
+        let id = [8; 16];
+        let write = db.write_txn().unwrap();
+        cell_index_insert(&write, scope, subject, predicate.raw(), 1, &id).unwrap();
+        write.commit().unwrap();
+
+        let write = db.write_txn().unwrap();
+        cell_index_remove(&write, scope, subject, predicate.raw(), &id).unwrap();
+        cell_index_insert(&write, scope, [5; 16], predicate.raw(), 1, &id).unwrap();
+        write.abort().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let counts = crate::space_stats::IndexCounts::open(&read, scope).unwrap();
+        let rows = read.open_table(STATEMENTS_BY_CELL_TABLE).unwrap();
+        assert!(rows
+            .get(cell_index_key(scope, subject, predicate.raw(), 1, id))
+            .unwrap()
+            .is_some());
+        assert!(rows
+            .get(cell_index_key(scope, [5; 16], predicate.raw(), 1, id))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            counts
+                .count(IndexPrefix::Endpoint(
+                    PostingEnd::Forward,
+                    Some((subject, Some(predicate)))
+                ))
+                .unwrap()
+                .postings,
+            1
+        );
+        assert_eq!(
+            counts
+                .count(IndexPrefix::Endpoint(
+                    PostingEnd::Forward,
+                    Some(([5; 16], Some(predicate)))
+                ))
+                .unwrap()
+                .postings,
+            0
+        );
+    }
 
     const T0: u64 = 1_700_000_000_000_000_000;
 

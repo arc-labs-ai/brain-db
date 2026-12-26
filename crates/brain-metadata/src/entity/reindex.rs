@@ -428,7 +428,7 @@ fn drop_tags_of(wtxn: &WriteTransaction, row: &EntityMetadata) -> Result<(), Ent
     );
     for entry in t.extract_if(lo..=hi, |key, _| key.4 == row.entity_id_bytes)? {
         let (key, _) = entry?;
-        track_alias_binding(wtxn, key.value())?;
+        track_alias_binding(wtxn, key.value(), false)?;
     }
     Ok(())
 }

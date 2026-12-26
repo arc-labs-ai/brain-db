@@ -62,9 +62,9 @@ use crate::tables::relation::{
 };
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    evidence_overflow_key, occurred_index_key_of, tombstone_reason as stmt_tombstone_reason,
-    EvidenceEntryRow, EvidenceOverflow, OpenStatementRows, StatementMetadata,
-    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
+    evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
+    EvidenceOverflow, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
+    STATEMENTS_BY_EVIDENCE_TABLE,
 };
 
 mod restore;
@@ -1204,10 +1204,7 @@ fn revert_statement(
         } else if rejoined_contest {
             settle_contest_after_withdrawal(wtxn, &row, now_unix_nanos)?;
         }
-        if let Some(key) = occurred_index_key_of(&row) {
-            wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?
-                .insert(key, ())?;
-        }
+        crate::statement::set_occurred_posting(wtxn, &row, true)?;
         summary.statements_untombstoned += 1;
     } else if !was_tombstoned {
         // Row stayed live through the FORGET (evidence-dropped / kept-

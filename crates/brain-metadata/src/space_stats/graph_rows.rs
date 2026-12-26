@@ -4,7 +4,7 @@ use brain_core::{MemoryId, RelationId, SpaceId};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, StorageError, Table, Value, WriteTransaction};
 
-use super::{record_graph_transition, GraphCensus, SpaceStatsError};
+use super::{record_graph_transition, GraphCensus, IndexPrefix, PrefixWriter, SpaceStatsError};
 use crate::snapshot::{version_storage_error, GraphVersionEdits};
 use crate::tables::relation::{RelationMetadata, CURRENT_RELATIONS_BY_MEMORY};
 use crate::tables::space::{space_key, SPACES_TABLE};
@@ -137,16 +137,27 @@ impl RawGraphRow for RelationMetadata {
         ] {
             for &(namespace, space, evidence) in changes {
                 let membership = (namespace, space, evidence, *key);
-                if delta < 0 {
-                    members.remove(membership)?;
+                let scope = RowScope::from_bytes(namespace, space);
+                let memory = MemoryId::from_be_bytes(evidence);
+                let insert = delta > 0;
+                let present = if insert {
+                    members.insert(membership, ())?.is_some()
                 } else {
-                    members.insert(membership, ())?;
+                    members.remove(membership)?.is_some()
+                };
+                if present == insert {
+                    continue;
                 }
+                PrefixWriter::open(txn)?.change(
+                    scope,
+                    IndexPrefix::RelationEvidence(Some(memory)),
+                    insert,
+                )?;
                 apply_memory_count_delta(
                     txn,
-                    RowScope::from_bytes(namespace, space),
+                    scope,
                     identity,
-                    MemoryId::from_be_bytes(evidence),
+                    memory,
                     MemoryCountDelta::new(0, 0, delta, 0, 0),
                 )
                 .map_err(|error| StorageError::Io(std::io::Error::other(error)))?;

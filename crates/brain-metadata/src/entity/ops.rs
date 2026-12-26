@@ -3158,7 +3158,7 @@ pub fn teardown_resolver_indexes(
         }
         for v in victims {
             if t.remove(v)?.is_some() {
-                track_alias_binding(wtxn, v)?;
+                track_alias_binding(wtxn, v, false)?;
             }
         }
     }

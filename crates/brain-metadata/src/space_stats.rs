@@ -19,6 +19,7 @@ mod facet_changes;
 mod graph_rows;
 mod header;
 mod image;
+mod index_prefix;
 mod lifecycle;
 mod provider;
 mod reclaim_due;
@@ -39,6 +40,11 @@ pub use graph_rows::{
 pub use header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
 pub use image::{
     Entries, GraphCensus, IdentityChanged, StatsDelta, StatsDimension, StatsFacet, StatsImage,
+};
+pub use index_prefix::{
+    materialize as materialize_index_counts, ordered_time, purge as purge_index_counts,
+    require_layout as require_index_count_layout, IndexCounts, IndexPrefix, PostingEnd,
+    PrefixCount, PrefixWriter, TimeIndex,
 };
 #[cfg(test)]
 pub use lifecycle::purge_fixture as lifecycle_purge_fixture;

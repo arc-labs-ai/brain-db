@@ -6,6 +6,7 @@ use crate::snapshot::{version_storage_error, GraphVersionEdits};
 use crate::tables::entity::{
     EntityVersion, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
 };
+use crate::tables::memory::{MemoryVersion, MEMORIES_TABLE};
 use crate::tables::relation::{RelationVersion, RELATION_METADATA_TABLE};
 use crate::{
     RecordStamp, RowScope, VersionDisposition, VersionRow, VersionStoreError, VersionWriter,
@@ -37,6 +38,16 @@ pub fn publish_graph_versions(
     let missing = || version_storage_error(VersionStoreError::Corrupt("missing graph primary row"));
     GraphVersionEdits::publish(txn, scope, writer, |writer, key| {
         let disposition = match key {
+            VersionRow::Memory(id) => {
+                let rows = txn
+                    .open_table(MEMORIES_TABLE)
+                    .map_err(version_storage_error)?;
+                let row = rows.get(id.to_be_bytes())?.ok_or_else(missing)?.value();
+                if row.memory_id() != id || !scope.owns(row.namespace_id, row.space_id_bytes) {
+                    return Err(version_storage_error(VersionStoreError::WrongScope));
+                }
+                return MemoryVersion::publish(writer, record, &row).map_err(version_storage_error);
+            }
             VersionRow::Relation(id) => {
                 let row = relations.get(id.to_bytes())?.ok_or_else(missing)?.value();
                 if row.scope() != scope {
