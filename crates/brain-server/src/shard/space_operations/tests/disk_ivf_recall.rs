@@ -276,6 +276,8 @@ fn a_space_past_the_memory_index_budget_recalls_the_exact_answer_from_its_disk_i
 
 #[test]
 fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
+    use brain_planner::executor::{ChunkKey, KeyDomain};
+
     use super::super::ivf_files::probe_fixture;
 
     let fixture = Arc::new(Fixture::new());
@@ -306,6 +308,16 @@ fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
         assert_eq!(ranked(&before)[0].0, erased_id);
         let base = vectors.disk_ivf().pin().unwrap();
         assert_eq!(base.view().erasure_epoch(), 0);
+        let subject_chunks: Vec<_> = base
+            .directory()
+            .iter()
+            .filter(|(_, entry)| entry.domain() == KeyDomain::Subject(subject))
+            .map(|(pointer, entry)| ChunkKey::new(base.identity(), *pointer, entry.domain()))
+            .collect();
+        assert!(!subject_chunks.is_empty());
+        assert!(subject_chunks
+            .iter()
+            .any(|key| owner.vector_budget.chunk(key).is_some()));
 
         let probe = probe_fixture::observe();
         let in_flight = glommio::spawn_local({
@@ -327,6 +339,10 @@ fn erasing_a_subject_excludes_its_vectors_from_an_already_built_disk_index() {
         )
         .await;
         assert_eq!(erasure.memories(), 1);
+        assert!(subject_chunks
+            .iter()
+            .all(|key| owner.vector_budget.chunk(key).is_none()));
+
         probe.resume.send(()).unwrap();
 
         for after in [

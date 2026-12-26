@@ -33,6 +33,7 @@ use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::ResidentSpaceRecordsError;
+use brain_planner::executor::{KeyDomain, VectorBudget};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{SpaceSubjectErasePayload, MAX_SPACE_SUBJECT_ERASE_LIMIT};
 use brain_storage::wal::Lsn;
@@ -191,6 +192,7 @@ pub struct SubjectEraseWrite {
     subject: SubjectId,
     request_id: RequestId,
     sources: Arc<KeystoreKeySources>,
+    vector_budget: Arc<VectorBudget>,
 }
 
 /// A staged erasure waiting for its record's disposition, with the signer
@@ -198,6 +200,7 @@ pub struct SubjectEraseWrite {
 pub struct PendingSubjectErase {
     payload: SpaceSubjectErasePayload,
     signer: LogSigner,
+    vector_budget: Arc<VectorBudget>,
 }
 
 impl SlotJob for SubjectEraseWrite {
@@ -244,6 +247,7 @@ impl SpaceOperations {
             subject,
             request_id,
             sources,
+            vector_budget: Arc::clone(&self.vector_budget),
         };
         match self.submit(key, job, JobClass::Foreground, None).await {
             Ok(erasure) => Ok(SpaceSubjectEraseOutcome::Erased(erasure)),
@@ -295,7 +299,11 @@ impl SubjectEraseWrite {
         ctx.mark_entity_vectors()?;
         Ok(Stage::Append {
             record: payload.wal_record(),
-            pending: PendingSubjectErase { payload, signer },
+            pending: PendingSubjectErase {
+                payload,
+                signer,
+                vector_budget: self.vector_budget,
+            },
         })
     }
 }
@@ -318,7 +326,15 @@ impl PendingSubjectErase {
         };
         let started = Instant::now();
         let mut erased = Vec::new();
-        match SubjectErasure::new(&self.payload, &self.signer, lsn).run(ctx, &mut erased) {
+        let sweep = SubjectErasure::new(&self.payload, &self.signer, lsn).run_with_eviction(
+            ctx,
+            &mut erased,
+            |identity, subject| {
+                self.vector_budget
+                    .forget_domain(identity, KeyDomain::Subject(subject));
+            },
+        );
+        match sweep {
             Ok(mut erasure) => {
                 ctx.records().discard_term_summary("erasure");
                 erasure.erase_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -437,12 +453,21 @@ impl<'a> SubjectErasure<'a> {
         }
     }
 
-    /// Destroy the subject's keys, sweep its rows step by step, then drop its
-    /// cached ring. `erased` collects every memory a committed step forgot.
+    /// Destroy the subject's keys, clear its cached ring and sweep its rows.
+    /// `erased` collects every memory a committed step forgot.
     pub fn run(
         &self,
         generation: &impl ErasedGeneration,
         erased: &mut Vec<brain_core::MemoryId>,
+    ) -> Result<SpaceSubjectErasure, SubjectEraseError> {
+        self.run_with_eviction(generation, erased, |_, _| {})
+    }
+
+    fn run_with_eviction(
+        &self,
+        generation: &impl ErasedGeneration,
+        erased: &mut Vec<brain_core::MemoryId>,
+        evict: impl FnOnce(SpaceIdentity, SubjectId),
     ) -> Result<SpaceSubjectErasure, SubjectEraseError> {
         let identity = self.payload.identity();
         let subject = self.payload.subject();
@@ -462,6 +487,7 @@ impl<'a> SubjectErasure<'a> {
         generation.forget_subject(subject);
         let licence = GenerationSubjectErased::new(identity, subject, destroyed.data_key())
             .map_err(SubjectEraseError::Licence)?;
+        evict(identity, subject);
         let limit = SubjectSweepLimit::new(usize::from(self.payload.limit()))
             .map_err(SubjectEraseError::Licence)?;
         let wrappings = u64::try_from(destroyed.wrappings()).unwrap_or(u64::MAX);

@@ -1029,6 +1029,101 @@ fn a_probe_without_work_produces_no_cost_sample() {
 }
 
 #[test]
+fn disk_ivf_chunk_open_crossing_an_erasure_cannot_restore_the_decoded_cache() {
+    struct ErasingKeys<'a> {
+        fixture: &'a Fixture,
+        erased: Cell<bool>,
+    }
+
+    impl ChunkKeys for ErasingKeys<'_> {
+        fn state(&self, domain: KeyDomain) -> SubjectKeyState {
+            if self.erased.get() && domain == self.fixture.erased_domain {
+                SubjectKeyState::Erased
+            } else {
+                SubjectKeyState::Live
+            }
+        }
+
+        fn open(
+            &self,
+            domain: KeyDomain,
+            _: ChunkPointer,
+            chunk: SealedChunk<'_>,
+        ) -> Result<Vec<u8>, ChunkOpenRefused> {
+            let decoded = chunk.sealed().to_vec();
+            if domain == self.fixture.erased_domain {
+                self.erased.set(true);
+                self.fixture
+                    .budget
+                    .forget_domain(self.fixture.identity, domain);
+            }
+            Ok(decoded)
+        }
+    }
+
+    let fixture = Fixture::new();
+    let domain = fixture.erased_domain;
+    let &(pointer, _) = fixture
+        .view
+        .directory()
+        .iter()
+        .find(|(_, entry)| entry.domain() == domain)
+        .unwrap();
+    let erased = ChunkKey::new(fixture.identity, pointer, domain);
+    let sibling = SpaceIdentity::new(
+        fixture.identity.namespace(),
+        fixture.identity.space(),
+        Uuid::new_v4(),
+    )
+    .unwrap();
+    let sibling = ChunkKey::new(sibling, pointer, domain);
+    let ChunkOpen::Codes(chunk) = open_chunk(
+        &Keys::default(),
+        pointer,
+        entry(&fixture.view, pointer),
+        &fixture.frames[&pointer],
+    )
+    .unwrap() else {
+        panic!("live chunk should open");
+    };
+    let sibling_chunk = fixture
+        .budget
+        .begin_chunk_load()
+        .admit(sibling, chunk, SHARE);
+
+    let plan = fixture.plan();
+    assert!(plan
+        .chunk_reads()
+        .iter()
+        .any(|read| read.pointer() == pointer));
+    let pages = fixture.chunk_pages(&plan);
+    let tails = empty_tails(&fixture.view, &fixture.rows, &fixture.budget);
+    let keys = ErasingKeys {
+        fixture: &fixture,
+        erased: Cell::new(false),
+    };
+    plan.read_lists(
+        &pages,
+        empty_tier(&tails, &fixture.rows, &fixture.query),
+        &keys,
+        &fixture.rows,
+        &fixture.budget,
+        timing(),
+    )
+    .unwrap();
+
+    assert!(keys.erased.get());
+    assert!(
+        fixture.budget.chunk(&erased).is_none(),
+        "a stale open restored the erased chunk"
+    );
+    assert!(Arc::ptr_eq(
+        &fixture.budget.chunk(&sibling).unwrap(),
+        &sibling_chunk
+    ));
+}
+
+#[test]
 fn probe_samples_become_ivf_unit_costs_in_access_stats() {
     let fixture = Fixture::new();
     let keys = Keys::default();
@@ -1040,8 +1135,8 @@ fn probe_samples_become_ivf_unit_costs_in_access_stats() {
     else {
         panic!("live chunk should open");
     };
-    fixture.budget.insert_chunk(
-        ChunkKey::new(pointer, entry.domain()),
+    fixture.budget.begin_chunk_load().admit(
+        ChunkKey::new(fixture.identity, pointer, entry.domain()),
         chunk,
         Duration::ZERO,
     );

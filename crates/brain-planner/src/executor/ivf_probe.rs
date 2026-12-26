@@ -348,7 +348,7 @@ impl Planned {
         let mut cached_time = Duration::ZERO;
         let mut cached_bytes = 0_u64;
         for pointer in pointers {
-            let key = ChunkKey::new(pointer, entry(&view, pointer).domain());
+            let key = ChunkKey::new(view.identity(), pointer, entry(&view, pointer).domain());
             let started = Instant::now();
             if let Some(chunk) = budget.chunk(&key) {
                 cached_time += started.elapsed();
@@ -456,6 +456,7 @@ impl Planned {
         for (read, page) in reads.into_iter().zip(pages) {
             let pointer = read.pointer;
             let entry = entry(&view, pointer);
+            let load = budget.begin_chunk_load();
             let started = Instant::now();
             match open_chunk(keys, pointer, entry, page)? {
                 ChunkOpen::Erased => outcome.chunks_erased += 1,
@@ -464,8 +465,11 @@ impl Planned {
                     open_time += elapsed;
                     opened += 1;
                     check_chunk_rows(pointer, entry, &chunk)?;
-                    let chunk =
-                        budget.insert_chunk(ChunkKey::new(pointer, entry.domain()), chunk, elapsed);
+                    let chunk = load.admit(
+                        ChunkKey::new(view.identity(), pointer, entry.domain()),
+                        chunk,
+                        elapsed,
+                    );
                     check_chunk_rows(pointer, entry, &chunk)?;
                     scorer.score_chunk(entry, &chunk)?;
                 }

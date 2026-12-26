@@ -9,6 +9,7 @@ use brain_core::VECTOR_DIM;
 use brain_storage::vector_index::{
     ChunkPointer, IndexBinding, Manifest, ManifestChain, ManifestError,
 };
+use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use brain_index::rabitq::CodeBits;
@@ -101,6 +102,7 @@ impl DiskIvfList {
 
 /// Immutable decoded metadata for the effective manifest chain.
 pub struct DiskIvfView {
+    identity: SpaceIdentity,
     seq: u64,
     erasure_epoch: u64,
     rotation_seed: u64,
@@ -141,7 +143,11 @@ impl DiskIvfView {
             let payload = payload.map_err(|source| ViewLoadError::Payload { sequence, source })?;
             view.apply(manifest, payload)?;
         }
-        view.finish(&chain)
+        view.finish(&chain, binding.identity())
+    }
+
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
     }
 
     pub fn sequence(&self) -> u64 {
@@ -378,7 +384,11 @@ impl ViewBuilder {
         }
     }
 
-    fn finish(mut self, chain: &ManifestChain) -> Result<DiskIvfView, ViewLoadError> {
+    fn finish(
+        mut self,
+        chain: &ManifestChain,
+        identity: SpaceIdentity,
+    ) -> Result<DiskIvfView, ViewLoadError> {
         let seq = chain.sequence();
         let (mut live_lists, mut codes, mut dead) = (0, 0_u64, 0);
         for list in self.lists.iter().filter(|list| !list.removed()) {
@@ -441,8 +451,10 @@ impl ViewBuilder {
             + size_of_val(self.calibration.points())
             + size_of_val(&l1_cost)
             + size_of_val(&l0_cost)
-            + size_of_val(&l0_codes);
+            + size_of_val(&l0_codes)
+            + size_of_val(&identity);
         Ok(DiskIvfView {
+            identity,
             seq,
             erasure_epoch: self.erasure_epoch,
             rotation_seed: self.rotation_seed,

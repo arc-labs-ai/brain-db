@@ -9,21 +9,27 @@ use std::time::{Duration, Instant};
 
 use brain_index::{ivf::chunk::DecodedChunk, CompactHnsw};
 use brain_storage::vector_index::ChunkPointer;
+use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use super::resident_space_vectors::{AnnGraph, KeyDomain, PinnedBytes, ViewBudget};
 
-/// The chunk's stored extent and the key domain that owns its plaintext.
+/// The generation, stored extent and key domain that identify a decoded chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkKey {
+    identity: SpaceIdentity,
     pointer: ChunkPointer,
     domain: KeyDomain,
 }
 
 impl ChunkKey {
     #[must_use]
-    pub fn new(pointer: ChunkPointer, domain: KeyDomain) -> Self {
-        Self { pointer, domain }
+    pub fn new(identity: SpaceIdentity, pointer: ChunkPointer, domain: KeyDomain) -> Self {
+        Self {
+            identity,
+            pointer,
+            domain,
+        }
     }
 }
 
@@ -159,6 +165,7 @@ pub struct VectorBudget {
     reserved: AtomicU64,
     pinned: AtomicU64,
     cached: AtomicU64,
+    erasures: AtomicU64,
     epoch: Instant,
     cache: Mutex<Gdsf>,
     weak: Weak<Self>,
@@ -175,6 +182,7 @@ impl VectorBudget {
             reserved: AtomicU64::default(),
             pinned: AtomicU64::default(),
             cached: AtomicU64::default(),
+            erasures: AtomicU64::default(),
             epoch: Instant::now(),
             cache: Mutex::default(),
             weak: weak.clone(),
@@ -300,10 +308,17 @@ impl VectorBudget {
         self.cache.lock().chunk(*key, self.now())
     }
 
-    /// Cache a decoded chunk if it fits. A concurrent insertion wins for the
-    /// same key. On refusal, the returned chunk is usable without caching it.
-    pub fn insert_chunk(
+    /// Capture the cache fence before checking custody and opening the chunk.
+    pub fn begin_chunk_load(&self) -> ChunkLoad<'_> {
+        ChunkLoad {
+            budget: self,
+            erasures: self.erasures.load(Ordering::Acquire),
+        }
+    }
+
+    fn insert_chunk(
         &self,
+        load: ChunkLoad<'_>,
         key: ChunkKey,
         chunk: DecodedChunk,
         reload_cost: Duration,
@@ -311,6 +326,9 @@ impl VectorBudget {
         // Charge the decoded handle and the plaintext buffer it owns.
         let bytes = (chunk.byte_len() + size_of::<DecodedChunk>()) as u64;
         let mut cache = self.cache.lock();
+        if !load.can_admit() {
+            return Arc::new(chunk);
+        }
         if let Some(cached) = cache.chunk(key, self.now()) {
             return cached;
         }
@@ -320,6 +338,9 @@ impl VectorBudget {
             drop(cache);
             self.make_room(bytes, None);
             cache = self.cache.lock();
+            if !load.can_admit() {
+                return Arc::new(chunk);
+            }
             if let Some(cached) = cache.chunk(key, self.now()) {
                 return cached;
             }
@@ -344,11 +365,13 @@ impl VectorBudget {
         chunk
     }
 
-    /// Remove the domain's cached chunks and return the bytes released.
-    /// Erasure can scan all entries in O(n), and probes keep their existing Arcs.
-    pub fn forget_domain(&self, domain: KeyDomain) -> u64 {
+    /// After custody destroys a subject's key, fence outstanding loads and
+    /// evict its decoded chunks in this generation. Existing readers keep
+    /// their Arcs. Returns the bytes released from the cache.
+    pub fn forget_domain(&self, identity: SpaceIdentity, domain: KeyDomain) -> u64 {
         let mut cache = self.cache.lock();
-        let in_domain = |key| matches!(key, EntryKey::Chunk(chunk) if chunk.domain == domain);
+        self.erasures.fetch_add(1, Ordering::Release);
+        let in_domain = |key| matches!(key, EntryKey::Chunk(chunk) if chunk.identity == identity && chunk.domain == domain);
         cache.order.retain(|_, key| !in_domain(*key));
         let mut released = 0;
         cache.entries.retain(|&key, entry| {
@@ -366,6 +389,30 @@ impl VectorBudget {
     fn release_cached(&self, bytes: u64) {
         self.cached.fetch_sub(bytes, Ordering::AcqRel);
         self.release(bytes);
+    }
+}
+
+/// A load under the cache fence current before the chunk was opened.
+pub struct ChunkLoad<'a> {
+    budget: &'a VectorBudget,
+    erasures: u64,
+}
+
+impl ChunkLoad<'_> {
+    /// Cache the chunk if it fits and no erasure crossed the load.
+    /// A concurrent insertion wins for the same key. A refused admission
+    /// returns the decoded chunk for the caller's probe.
+    pub fn admit(
+        self,
+        key: ChunkKey,
+        chunk: DecodedChunk,
+        reload_cost: Duration,
+    ) -> Arc<DecodedChunk> {
+        self.budget.insert_chunk(self, key, chunk, reload_cost)
+    }
+
+    fn can_admit(&self) -> bool {
+        self.budget.erasures.load(Ordering::Acquire) == self.erasures
     }
 }
 
@@ -542,7 +589,7 @@ mod tests {
         // Model distinct segment ids in the first field of the pointer layout.
         let mut pointer = [0; CHUNK_POINTER_BYTES];
         pointer[..size_of::<u64>()].copy_from_slice(&segment.to_le_bytes());
-        ChunkKey::new(ChunkPointer::from_bytes(&pointer), domain)
+        ChunkKey::new(identity(1), ChunkPointer::from_bytes(&pointer), domain)
     }
 
     fn decoded(count: usize) -> DecodedChunk {
@@ -573,13 +620,18 @@ mod tests {
         let budget = VectorBudget::new(bytes + bytes);
         let pin = budget.pin(bytes).unwrap();
         let cached_key = key(0, KeyDomain::Space);
-        let cached = budget.insert_chunk(cached_key, first, RELOAD);
-        let duplicate = budget.insert_chunk(cached_key, decoded(cached.rows()), RELOAD);
+        let cached = budget.begin_chunk_load().admit(cached_key, first, RELOAD);
+        let duplicate = budget
+            .begin_chunk_load()
+            .admit(cached_key, decoded(cached.rows()), RELOAD);
         assert!(Arc::ptr_eq(&cached, &duplicate));
 
         // A probe holding the only cache entry forces the next chunk to stay uncached.
         let overflow_key = key(1, KeyDomain::Space);
-        let overflow = budget.insert_chunk(overflow_key, decoded(cached.rows()), RELOAD);
+        let overflow =
+            budget
+                .begin_chunk_load()
+                .admit(overflow_key, decoded(cached.rows()), RELOAD);
         assert_eq!(overflow.rows(), cached.rows());
         assert!(budget.chunk(&overflow_key).is_none());
         drop((cached, duplicate));
@@ -638,7 +690,7 @@ mod tests {
                     }
                     Op::DropPin(_) => {}
                     Op::Insert(id, subject, rows, cost) => {
-                        budget.insert_chunk(
+                        budget.begin_chunk_load().admit(
                             key(u64::from(id), domain(subject)),
                             decoded(rows),
                             Duration::from_nanos(u64::from(cost)),
@@ -649,7 +701,7 @@ mod tests {
                     }
                     Op::Forget(subject) => {
                         let before = budget.cached_bytes();
-                        let released = budget.forget_domain(domain(subject));
+                        let released = budget.forget_domain(identity(1), domain(subject));
                         prop_assert_eq!(before - budget.cached_bytes(), released);
                     }
                 }
@@ -680,7 +732,9 @@ mod tests {
         assert_eq!(step, AnnBuildStep::Ready);
 
         for key in keys {
-            budget.insert_chunk(key, decoded(chunk.rows()), RELOAD);
+            budget
+                .begin_chunk_load()
+                .admit(key, decoded(chunk.rows()), RELOAD);
             // Visit each chunk once for every possible probe start in a code block.
             for _ in 0..BLOCK_CODES {
                 assert!(budget.chunk(&key).is_some());
