@@ -778,8 +778,6 @@ pub struct StatementMetadata {
     pub extracted_at_unix_nanos: u64,
     pub valid_from_unix_nanos: Option<u64>,
     pub valid_to_unix_nanos: Option<u64>,
-    #[rkyv(with = rkyv::with::MapNiche<rkyv::with::AsBox>)]
-    displaced_end: Option<DisplacedEnd>,
     /// Required for Event kind; `None` otherwise.
     pub event_at_unix_nanos: Option<u64>,
     /// The event's time as its source states it, in its single
@@ -851,6 +849,9 @@ pub struct StatementMetadata {
     /// the other scope columns, so the claims an erasure would have to find
     /// can be found. `None` on a claim with no contributing end user.
     pub asserted_by_bytes: Option<[u8; 16]>,
+    /// The prior validity end and the bound that displaced it.
+    #[rkyv(with = rkyv::with::MapNiche<rkyv::with::AsBox>)]
+    displaced_end: Option<DisplacedEnd>,
 }
 
 /// Bit flags written to [`StatementMetadata::flags`].
