@@ -10,11 +10,11 @@ use redb::ReadableTable;
 
 use crate::evidence_reclaim::read_statement_evidence_entries_w;
 use crate::tables::statement::{
-    decode_object, object_index_key_of, occurred_index_key_of, OpenStatementRows,
-    StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_OCCURRED_TABLE,
+    decode_object, occurred_index_key_of, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
 };
 
+use super::crud::ObjectAdjacencyWriter;
 use super::resolve::settle_contest_after_withdrawal;
 use super::{RecordView, StatementOpError};
 
@@ -179,8 +179,7 @@ pub fn withdraw_reverse_coverage(
     if let StatementObject::Entity(object) =
         decode_object(&row.object_blob).ok_or(StatementOpError::DecodeFailed)?
     {
-        txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
-            .remove(object_index_key_of(row, object.to_bytes()))?;
+        ObjectAdjacencyWriter::open(txn)?.remove(row, object)?;
     }
     if let Some(key) = occurred_index_key_of(row) {
         txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;

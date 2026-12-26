@@ -62,6 +62,7 @@ use super::wtxn_rows::mention_records_identity;
 use crate::relation::ops::{
     relation_settle_merged_slots, relation_settlement_restore, RelationOpError,
 };
+use crate::statement::crud::ObjectAdjacencyWriter;
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
 use crate::tables::entity_class::ClassTagWriter;
@@ -78,9 +79,9 @@ use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::relation_type::RELATION_TYPES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    cell_index_bounds, encode_object, object_index_bounds, object_index_key_of, OpenStatementRows,
-    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    cell_index_bounds, encode_object, object_index_bounds, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
+    STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
@@ -801,7 +802,7 @@ fn reroute_statements(
     let mut st = wtxn.open_statement_rows_mut()?;
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
-    let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+    let mut byo = ObjectAdjacencyWriter::open(wtxn)?;
     for (subj, obj, mut m) in rows {
         let old_version = m.version;
         let mut record = chain_moves
@@ -818,11 +819,7 @@ fn reroute_statements(
         record.object_changed = u8::from(obj);
 
         if obj {
-            byo.remove(&object_index_key_of(&m, merged_b))?;
-            byo.insert(
-                &object_index_key_of(&m, survivor_bytes),
-                &m.statement_id_bytes,
-            )?;
+            byo.rekey(&m, merged, survivor)?;
             m.object_blob = encode_object(&StatementObject::Entity(survivor));
             // object_discriminant stays Entity (== 1).
         }
@@ -1090,7 +1087,7 @@ fn reverse_statement_reroutes(
     let mut st = wtxn.open_statement_rows_mut()?;
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
-    let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+    let mut byo = ObjectAdjacencyWriter::open(wtxn)?;
     let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     let mut nested_keys = BTreeMap::new();
     let recorded_ids: BTreeSet<_> = records
@@ -1146,16 +1143,14 @@ fn reverse_statement_reroutes(
             continue;
         };
 
-        let current_object_key = object_index_key_of(&m, survivor_b);
-        let move_object = r.object_changed != 0 && byo.get(&current_object_key)?.is_some();
+        let move_object = r.object_changed != 0 && byo.contains(&m, survivor)?;
         let move_subject = r.subject_changed != 0 && m.subject_entity_bytes == survivor_b;
         if !move_object && !move_subject && restored_version.is_none() {
             continue;
         }
 
         if move_object {
-            byo.remove(&current_object_key)?;
-            byo.insert(&object_index_key_of(&m, merged_b), &m.statement_id_bytes)?;
+            byo.rekey(&m, survivor, merged)?;
             m.object_blob = encode_object(&StatementObject::Entity(merged));
         }
 

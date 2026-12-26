@@ -9,16 +9,17 @@ use brain_core::{
     EntityId, EntityTypeId, EvidenceOverflowId, PredicateId, StatementId, StatementKind,
 };
 use brain_core::{EvidenceEntry, EvidenceRef, Predicate, Statement, StatementObject, SubjectRef};
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, Table, WriteTransaction};
 
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
     object_index_key_of, occurred_index_key_of, statement_from_metadata, tombstone_reason,
-    EvidenceOverflow, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
-    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    EvidenceOverflow, ObjectIndexKey, OpenStatementRows, StatementMetadata,
+    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_OCCURRED_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
 use super::resolve::CellEnding;
@@ -446,11 +447,7 @@ pub fn write_statement_rows(
 
     // 5. the object index — only if object is Entity.
     if let StatementObject::Entity(eid) = &s.object {
-        let mut t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-        t.insert(
-            &object_index_key_of(&m, eid.to_bytes()),
-            &m.statement_id_bytes,
-        )?;
+        ObjectAdjacencyWriter::open(wtxn)?.insert(&m, *eid)?;
     }
 
     // 6. the occurred index — only when the claim cites a resolved time.
@@ -691,9 +688,66 @@ pub fn add_to_predicate_index(
 }
 
 // ---------------------------------------------------------------------------
-// The cell index.
+// Statement adjacency indexes.
 // ---------------------------------------------------------------------------
 //
+/// Mutates the reverse adjacency within the statement write transaction.
+/// Every entry has the owning row's namespace, space, predicate and statement id.
+pub struct ObjectAdjacencyWriter<'txn> {
+    rows: Table<'txn, ObjectIndexKey, [u8; 16]>,
+}
+
+impl<'txn> ObjectAdjacencyWriter<'txn> {
+    pub fn open(txn: &'txn WriteTransaction) -> Result<Self, StatementOpError> {
+        Ok(Self {
+            rows: txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?,
+        })
+    }
+
+    pub fn contains(
+        &self,
+        row: &StatementMetadata,
+        entity: EntityId,
+    ) -> Result<bool, StatementOpError> {
+        Ok(self
+            .rows
+            .get(object_index_key_of(row, entity.to_bytes()))?
+            .is_some())
+    }
+
+    pub fn insert(
+        &mut self,
+        row: &StatementMetadata,
+        entity: EntityId,
+    ) -> Result<(), StatementOpError> {
+        self.rows.insert(
+            object_index_key_of(row, entity.to_bytes()),
+            row.statement_id_bytes,
+        )?;
+        Ok(())
+    }
+
+    pub fn remove(
+        &mut self,
+        row: &StatementMetadata,
+        entity: EntityId,
+    ) -> Result<(), StatementOpError> {
+        self.rows
+            .remove(object_index_key_of(row, entity.to_bytes()))?;
+        Ok(())
+    }
+
+    pub fn rekey(
+        &mut self,
+        row: &StatementMetadata,
+        from: EntityId,
+        to: EntityId,
+    ) -> Result<(), StatementOpError> {
+        self.remove(row, from)?;
+        self.insert(row, to)
+    }
+}
+
 // A cell is one `(subject, predicate)`. Four operations keep the index
 // truthful, and every write path that moves a statement's subject,
 // predicate, currency or existence owes one of them.

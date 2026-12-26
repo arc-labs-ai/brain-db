@@ -11,6 +11,7 @@ use redb::{ReadableTable, WriteTransaction};
 
 use brain_core::{StatementId, StatementKind, StatementObject, TombstoneReason};
 
+use crate::statement::crud::ObjectAdjacencyWriter;
 use crate::statement::evidence::reclaim_evidence_overflow;
 use crate::statement::remove_from_session_index;
 use crate::statement::statement_tombstone;
@@ -21,10 +22,12 @@ use crate::tables::audit::{
 };
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
+#[cfg(all(test, not(miri)))]
+use crate::tables::statement::STATEMENTS_BY_OBJECT_ENTITY_TABLE;
 use crate::tables::statement::{
-    confidence_bucket, object_index_key_of, occurred_index_key_of, statement_from_metadata,
-    tombstone_reason, OpenStatementRows, StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_OCCURRED_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    confidence_bucket, occurred_index_key_of, statement_from_metadata, tombstone_reason,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_OCCURRED_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
     STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
@@ -442,8 +445,7 @@ fn reclaim_one(
     // All three need the decoded brain-core view of the row.
     if let Some(stmt) = statement_from_metadata(row) {
         if let StatementObject::Entity(eid) = &stmt.object {
-            let mut t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-            t.remove(&object_index_key_of(row, eid.to_bytes()))?;
+            ObjectAdjacencyWriter::open(wtxn)?.remove(row, *eid)?;
         }
 
         // Collect every evidence memory id (inline entries directly,
