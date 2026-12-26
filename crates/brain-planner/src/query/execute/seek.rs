@@ -1,0 +1,224 @@
+use std::cmp::Ordering;
+use std::ops::Bound;
+
+use brain_metadata::query_access::{
+    CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork, ScopedRead, ScopedReadError,
+    VisibleClaim, VisibleEntity,
+};
+use brain_metadata::{VersionId, VersionRow};
+
+use crate::executor::RecordsPhaseSnapshot;
+use crate::query::{
+    FrontierReservation, IdentityType, PhysicalRow, PhysicalRowPlan, QueryScope, QueryStop,
+    RowIdentity, RowOperator, Scalar, SeekConstraint, VersionedRow, WorkBudget,
+};
+
+use super::{Filters, ProjectedRow, PullError, QueryFault, RowCursor, RowPull, RowStep};
+
+/// A scoped metadata adapter over the admitted generation's existing read transaction.
+pub struct ScopedSeek<'pin> {
+    read: ScopedRead<'pin>,
+    scope: QueryScope,
+}
+
+/// A primary version and its admitted evidence, available to the binding adapter.
+#[derive(Clone, Copy)]
+pub enum AdmittedRow<'a> {
+    Claim(&'a VisibleClaim),
+    Entity(&'a VisibleEntity),
+}
+
+impl AdmittedRow<'_> {
+    fn identity(self, scope: QueryScope) -> Result<RowIdentity, QueryFault> {
+        let (version, kind, id): (VersionId, _, _) = match self {
+            Self::Claim(claim) => match claim.id().row() {
+                VersionRow::Statement(id) => (claim.id(), IdentityType::Claim, id.to_bytes()),
+                _ => return Err(QueryFault::InvalidVersion),
+            },
+            Self::Entity(entity) => match entity.id().row() {
+                VersionRow::Entity(id) => (entity.id(), IdentityType::Entity, id.to_bytes()),
+                _ => return Err(QueryFault::InvalidVersion),
+            },
+        };
+        Ok(RowIdentity::Stored(VersionedRow {
+            scope,
+            kind,
+            id,
+            recorded_from: version.recorded_from(),
+        }))
+    }
+}
+
+impl<'pin> ScopedSeek<'pin> {
+    pub fn open(
+        phase: &'pin RecordsPhaseSnapshot<'_>,
+        recorded_at: Option<u64>,
+        valid_at: Option<u64>,
+        admission: ReadAdmission<'pin>,
+    ) -> Result<Self, QueryFault> {
+        let read = ScopedRead::open(
+            phase.transaction(),
+            phase.scope(),
+            recorded_at,
+            valid_at,
+            admission,
+        )?;
+        Ok(Self {
+            read,
+            scope: QueryScope::from_authorized(phase.identity()),
+        })
+    }
+
+    /// The selected key covers the source constraint. The row binding supplies
+    /// the source's typed fields in slot order. The cursor rechecks seek bounds.
+    pub fn execute<'a>(
+        &'a self,
+        plan: &'a PhysicalRowPlan,
+        key: IndexKey,
+        mut project: impl FnMut(AdmittedRow<'_>, &mut ProjectedRow<'_>) -> Result<(), PullError> + 'a,
+        budget: &'a mut WorkBudget,
+    ) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
+        if plan.contract().scope() != self.scope {
+            return Err(QueryFault::ScopeMismatch.into());
+        }
+        let filters = Filters::new(plan, budget)?;
+        let contract = filters.source.contract();
+        let constraint = match filters.source.operator() {
+            RowOperator::Scan(_) => None,
+            RowOperator::Seek { constraint, .. } => Some(constraint),
+            _ => return Err(QueryFault::UnsupportedOperator(contract.name()).into()),
+        };
+        let mut storage = None;
+        let mut source = move |budget: &mut WorkBudget| {
+            if matches!(constraint, Some(SeekConstraint::Empty)) {
+                budget.charge(1)?;
+                return Ok(RowStep::Exhausted);
+            }
+            if storage.is_none() {
+                let mut grant = SeekWork::new(budget)?;
+                storage = Some(self.read.cursor(key, &mut grant).map_err(read_error)?);
+            }
+            let storage = storage.as_mut().expect("the scoped cursor is open");
+            loop {
+                let mut grant = SeekWork::new(budget)?;
+                let item = storage.next(&mut grant).map_err(read_error)?;
+                let admitted = match &item {
+                    CursorItem::Claim(row) => AdmittedRow::Claim(row),
+                    CursorItem::Entity(row) => AdmittedRow::Entity(row),
+                    CursorItem::Refused(_) => continue,
+                    CursorItem::Exhausted => return Ok(RowStep::Exhausted),
+                    CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(*stop)),
+                };
+                grant.work.charge(contract.shape().fields().len())?;
+                let mut projected = ProjectedRow::new(contract, grant.work)?;
+                project(admitted, &mut projected)?;
+                let projected = projected.finish(admitted.identity(self.scope)?)?;
+                if let Some(constraint) = constraint {
+                    if !matches_constraint(constraint, projected.row(), grant.work)? {
+                        continue;
+                    }
+                }
+                return Ok(RowStep::Row(projected));
+            }
+        };
+        Ok(RowCursor::new(
+            move |budget: &mut WorkBudget| filters.pull(&mut source, budget),
+            budget,
+        )?)
+    }
+}
+
+fn matches_constraint(
+    constraint: &SeekConstraint,
+    row: &PhysicalRow,
+    budget: &mut WorkBudget,
+) -> Result<bool, PullError> {
+    let prefix = match constraint {
+        SeekConstraint::Empty => return Ok(false),
+        SeekConstraint::Prefix(prefix) | SeekConstraint::Range { prefix, .. } => prefix,
+    };
+    for (var, value) in prefix {
+        budget.charge(1)?;
+        if row.value(*var) != Some(value) {
+            return Ok(false);
+        }
+    }
+    let SeekConstraint::Range {
+        field,
+        lower,
+        upper,
+        ..
+    } = constraint
+    else {
+        return Ok(true);
+    };
+    let Some(value) = row.value(*field).filter(|value| !value.is_null()) else {
+        return Ok(false);
+    };
+    Ok(within(value, lower, Ordering::Greater, budget)?
+        && within(value, upper, Ordering::Less, budget)?)
+}
+
+fn within(
+    value: &Scalar,
+    bound: &Bound<Scalar>,
+    direction: Ordering,
+    budget: &mut WorkBudget,
+) -> Result<bool, PullError> {
+    let (bound, inclusive) = match bound {
+        Bound::Included(bound) => (bound, true),
+        Bound::Excluded(bound) => (bound, false),
+        Bound::Unbounded => return Ok(true),
+    };
+    budget.charge(1)?;
+    let relation = value.compare(bound)?;
+    Ok(relation == Some(direction) || (inclusive && relation == Some(Ordering::Equal)))
+}
+
+struct SeekWork<'a> {
+    work: &'a mut WorkBudget,
+    retained: FrontierReservation,
+}
+
+impl<'a> SeekWork<'a> {
+    fn new(work: &'a mut WorkBudget) -> Result<Self, QueryStop> {
+        let retained = work.reserve(0)?;
+        Ok(Self { work, retained })
+    }
+}
+
+impl ReadWork for SeekWork<'_> {
+    fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError> {
+        self.work.charge(units).map_err(Into::into)
+    }
+}
+
+impl ReadBudget for SeekWork<'_> {
+    type Scratch = FrontierReservation;
+
+    fn candidate(&mut self) -> Result<(), ScopedReadError> {
+        self.work.candidate().map_err(Into::into)
+    }
+
+    fn reserve_scratch(&mut self, bytes: usize) -> Result<Self::Scratch, ScopedReadError> {
+        self.work.reserve(bytes).map_err(Into::into)
+    }
+
+    fn retain_bytes(&mut self, bytes: usize) -> Result<(), ScopedReadError> {
+        self.retained.grow(bytes).map_err(Into::into)
+    }
+}
+
+fn read_error(error: ScopedReadError) -> PullError {
+    match error {
+        ScopedReadError::Stopped(stop) => stop.into(),
+        fault => QueryFault::from(fault).into(),
+    }
+}
+
+#[cfg(test)]
+impl<'pin> ScopedSeek<'pin> {
+    pub fn fixture(read: ScopedRead<'pin>, scope: QueryScope) -> Self {
+        Self { read, scope }
+    }
+}

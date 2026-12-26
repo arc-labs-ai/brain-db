@@ -800,6 +800,10 @@ impl PinnedRecordsSnapshot {
 }
 
 impl RecordsPhaseSnapshot<'_> {
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
     pub fn transaction(&self) -> &redb::ReadTransaction {
         self.txn
     }

@@ -2,15 +2,17 @@ use brain_core::{EntityId, MemoryId, SessionId};
 use redb::{ReadableTable, StorageError};
 
 use super::cursor::{Candidate, CandidateRefusal};
-use super::{CursorBudget, CursorItem, EntityBinding, IndexKey, ScopedRead, ScopedReadError};
+use super::{
+    archive_table, CursorItem, EntityBinding, IndexKey, ReadBudget, ScopedRead, ScopedReadError,
+};
 use crate::entity::{
     ops::{fold_name, normalize_name, MERGE_REDIRECT_MAX_HOPS},
     subject_names::subject_name_tag_normalized,
 };
 use crate::tables::entity::{EntityMetadata, EntityVersion};
 use crate::tables::entity_mention::{
-    citations_for_mention_bounds, mentions_of_entity_bounds, MentionKeyError, MentionPayload,
-    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    citations_for_mention_bounds, mentions_of_entity_bounds, EntityMentionRow, MentionKeyError,
+    MentionPayload, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::{VersionDisposition, VersionId, VersionRow, VersionStoreError};
 
@@ -59,7 +61,7 @@ impl ScopedRead<'_> {
         &self,
         key: IndexKey,
         candidate: VersionRow,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         let (entity, binding) = match (key, candidate) {
             (IndexKey::Entity(_) | IndexKey::Entities, VersionRow::Entity(id)) => (id, None),
@@ -113,15 +115,20 @@ impl ScopedRead<'_> {
     fn entity_image(
         &self,
         id: EntityId,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<(VersionId, EntityMetadata)>, ScopedReadError> {
         budget.lookup()?;
-        if !self.entities.get(id.to_bytes())?.is_some_and(|entry| {
-            let row = entry.value();
-            row.entity_id() == id && row.scope() == self.scope && !row.is_orphaned()
-        }) {
+        let Some(current) = self.entities.get(id.to_bytes())? else {
+            return Ok(None);
+        };
+        let bytes = current.value();
+        let current_grant = budget.reserve_scratch(bytes.len().saturating_mul(2))?;
+        let current = decode_archive::<EntityMetadata>(bytes)?;
+        if current.entity_id() != id || current.scope() != self.scope || current.is_orphaned() {
             return Ok(None);
         }
+        drop(current);
+        drop(current_grant);
         budget.lookup()?;
         let Some(image) = self
             .memory
@@ -130,6 +137,7 @@ impl ScopedRead<'_> {
         else {
             return Ok(None);
         };
+        budget.retain_bytes(image.payload().len().saturating_mul(2))?;
         Ok(Some((image.header().id(), EntityVersion::open(&image)?)))
     }
 
@@ -137,7 +145,7 @@ impl ScopedRead<'_> {
         &self,
         mut id: VersionId,
         mut row: EntityMetadata,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<(VersionId, EntityMetadata)>, ScopedReadError> {
         for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
             let Some(target) = row.merged_into() else {
@@ -168,9 +176,9 @@ impl ScopedRead<'_> {
         &self,
         entity: &EntityMetadata,
         binding: Option<EntityBinding>,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<bool, ScopedReadError> {
-        let mentions = self.txn.open_table(ENTITY_MENTIONS_TABLE)?;
+        let mentions = self.txn.open_table(archive_table(&ENTITY_MENTIONS_TABLE))?;
         let citations = self.txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
         let (lo, hi) = mentions_of_entity_bounds(self.scope, entity.entity_id());
         budget.charge()?;
@@ -184,7 +192,11 @@ impl ScopedRead<'_> {
                     && self.admission.holds_key(None)
                     && (self.admission.contributor)(None, SessionId::NONE));
             };
-            let spelling = spelling.value();
+            let bytes = spelling.value();
+            // The aligned archive, decoded ciphertext, opened spelling and its
+            // decoded payload are scoped to a single mention.
+            let _spelling_grant = budget.reserve_scratch(bytes.len().saturating_mul(4))?;
+            let spelling = decode_archive::<EntityMentionRow>(bytes)?;
             let subject = spelling.subject();
             if spelling.key() != key.value() || !self.admission.holds_key(subject) {
                 continue;
@@ -245,4 +257,16 @@ impl ScopedRead<'_> {
             }
         }
     }
+}
+
+fn decode_archive<T>(bytes: &[u8]) -> Result<T, VersionStoreError>
+where
+    T: rkyv::Archive,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
+        .map_err(|error| crate::snapshot::version_storage_error(error).into())
 }

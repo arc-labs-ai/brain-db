@@ -1,4 +1,11 @@
+use std::cell::Cell;
+use std::mem::size_of;
+use std::rc::Rc;
 use std::time::Duration;
+
+pub use brain_metadata::query_access::CursorStop as QueryStop;
+
+use crate::executor::{QueryDeadline, QueryInterrupted};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OperatorBudget {
@@ -123,6 +130,184 @@ pub enum Estimate {
     Exact(u64),
     Estimated(u64),
     Unknown,
+}
+
+/// The grant consumed by a single pull execution.
+pub struct WorkBudget {
+    rows: usize,
+    work: usize,
+    deadline: QueryDeadline,
+    frontier: Rc<Frontier>,
+}
+
+#[derive(Debug)]
+struct Frontier {
+    available: Cell<usize>,
+    incomplete: Cell<IncompleteReasons>,
+}
+
+impl Frontier {
+    fn mark_incomplete(&self, reason: IncompleteReason) {
+        let mut reasons = self.incomplete.get();
+        reasons.insert(reason);
+        self.incomplete.set(reasons);
+    }
+
+    fn record_stop(&self, stop: QueryStop) -> QueryStop {
+        self.mark_incomplete(IncompleteReason::Stopped(stop));
+        stop
+    }
+}
+
+impl WorkBudget {
+    pub fn new(
+        rows: usize,
+        work: usize,
+        frontier_bytes: usize,
+        deadline: QueryDeadline,
+    ) -> Result<Self, QueryStop> {
+        // The ledger and the shared frontier cell with its two Rc counts.
+        let ledger_bytes = size_of::<Self>() + size_of::<Frontier>() + 2 * size_of::<usize>();
+        let available = frontier_bytes
+            .checked_sub(ledger_bytes)
+            .ok_or(QueryStop::Frontier)?;
+        Ok(Self {
+            rows,
+            work,
+            deadline,
+            frontier: Rc::new(Frontier {
+                available: Cell::new(available),
+                incomplete: Cell::default(),
+            }),
+        })
+    }
+
+    pub fn check(&self) -> Result<(), QueryStop> {
+        self.deadline.check().map_err(|stop| {
+            self.frontier.record_stop(match stop {
+                QueryInterrupted::Deadline(_) => QueryStop::Deadline,
+                QueryInterrupted::Cancelled => QueryStop::Cancelled,
+            })
+        })
+    }
+
+    /// Charge before starting work, including probes that find no row.
+    pub fn charge(&mut self, units: usize) -> Result<(), QueryStop> {
+        self.check()?;
+        self.work = self
+            .work
+            .checked_sub(units)
+            .ok_or_else(|| self.frontier.record_stop(QueryStop::Work))?;
+        Ok(())
+    }
+
+    /// Charge a physically visited candidate before admission or filtering.
+    pub fn candidate(&mut self) -> Result<(), QueryStop> {
+        self.check()?;
+        self.rows = self
+            .rows
+            .checked_sub(1)
+            .ok_or_else(|| self.frontier.record_stop(QueryStop::Rows))?;
+        Ok(())
+    }
+
+    pub fn remaining_work(&self) -> usize {
+        self.work
+    }
+
+    pub fn remaining_rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn remaining_frontier(&self) -> usize {
+        self.frontier.available.get()
+    }
+
+    pub fn reserve(&self, bytes: usize) -> Result<FrontierReservation, QueryStop> {
+        let mut reservation = FrontierReservation {
+            frontier: Rc::clone(&self.frontier),
+            bytes: 0,
+        };
+        reservation.grow(bytes)?;
+        Ok(reservation)
+    }
+
+    /// Coverage losses are retained independently of local operator exhaustion.
+    pub fn mark_incomplete(&self, reason: IncompleteReason) {
+        self.frontier.mark_incomplete(reason);
+    }
+
+    pub fn incomplete(&self) -> IncompleteReasons {
+        self.frontier.incomplete.get()
+    }
+}
+
+/// Live query scratch or a retained row returns its bytes on drop.
+#[derive(Debug)]
+pub struct FrontierReservation {
+    frontier: Rc<Frontier>,
+    bytes: usize,
+}
+
+impl FrontierReservation {
+    /// Extend the reservation before growing its allocation.
+    pub fn grow(&mut self, bytes: usize) -> Result<(), QueryStop> {
+        let available = self
+            .frontier
+            .available
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| self.frontier.record_stop(QueryStop::Frontier))?;
+        self.bytes += bytes;
+        self.frontier.available.set(available);
+        Ok(())
+    }
+}
+
+impl Drop for FrontierReservation {
+    fn drop(&mut self) {
+        let available = &self.frontier.available;
+        available.set(available.get() + self.bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncompleteReason {
+    Stopped(QueryStop),
+    ApproximateSource,
+    IncompleteSource,
+}
+
+impl IncompleteReason {
+    fn mask(self) -> u8 {
+        let bit = match self {
+            Self::Stopped(QueryStop::Rows) => 0,
+            Self::Stopped(QueryStop::Work) => 1,
+            Self::Stopped(QueryStop::Frontier) => 2,
+            Self::Stopped(QueryStop::Deadline) => 3,
+            Self::Stopped(QueryStop::Cancelled) => 4,
+            Self::ApproximateSource => 5,
+            Self::IncompleteSource => 6,
+        };
+        1 << bit
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IncompleteReasons(u8);
+
+impl IncompleteReasons {
+    fn insert(&mut self, reason: IncompleteReason) {
+        self.0 |= reason.mask();
+    }
+
+    pub fn contains(self, reason: IncompleteReason) -> bool {
+        self.0 & reason.mask() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[cfg(test)]

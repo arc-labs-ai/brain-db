@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::mem::size_of;
 
 use brain_core::{
     MemoryId, PredicateId, Statement, StatementId, StatementObject, SubjectId, SubjectRef,
@@ -7,11 +7,11 @@ use redb::StorageError;
 use smallvec::SmallVec;
 
 use super::cursor::{Candidate, CandidateRefusal};
-use super::{ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedRead, ScopedReadError};
+use super::{ClaimEnd, CursorItem, IndexKey, ReadBudget, ScopedRead, ScopedReadError};
 use crate::tables::entity_mention::MentionKeyError;
 use crate::tables::statement::{
-    decode_object, statement_from_metadata, subject_from_bytes, StatementMetadata,
-    StatementVersion, StatementVersionError,
+    StatementMetadata, StatementVersion, StatementVersionError, decode_object,
+    statement_from_metadata, subject_from_bytes,
 };
 use crate::{RecordStamp, VersionId, VersionRow};
 
@@ -98,7 +98,7 @@ impl ScopedRead<'_> {
         key: IndexKey,
         statement: StatementId,
         posted: Option<RecordStamp>,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         self.select_claim(key, statement, posted, self.valid_at, false, budget)
     }
@@ -109,7 +109,7 @@ impl ScopedRead<'_> {
         key: IndexKey,
         statement: StatementId,
         posted: Option<RecordStamp>,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         self.select_claim(key, statement, posted, None, false, budget)
     }
@@ -120,7 +120,7 @@ impl ScopedRead<'_> {
         key: IndexKey,
         statement: StatementId,
         posted: Option<RecordStamp>,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         self.select_claim(key, statement, posted, None, true, budget)
     }
@@ -132,7 +132,7 @@ impl ScopedRead<'_> {
         posted: Option<RecordStamp>,
         valid_at: Option<u64>,
         inspect: bool,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<CursorItem, ScopedReadError> {
         use CandidateRefusal::{DifferentVersion, Invisible, NotAdmitted};
 
@@ -151,14 +151,17 @@ impl ScopedRead<'_> {
             match versions.select(row, posted, valid_at)? {
                 crate::snapshot::VersionSelection::Visible(image) => image,
                 crate::snapshot::VersionSelection::Invisible => {
-                    return Ok(CursorItem::Refused(Invisible))
+                    return Ok(CursorItem::Refused(Invisible));
                 }
                 crate::snapshot::VersionSelection::Different => {
-                    return Ok(CursorItem::Refused(DifferentVersion))
+                    return Ok(CursorItem::Refused(DifferentVersion));
                 }
             }
         };
 
+        // The aligned archive, ciphertext, plaintext, decoded image and decoded
+        // object may each occupy up to one archive-sized buffer.
+        budget.retain_bytes(image.payload().len().saturating_mul(5))?;
         let version = match StatementVersion::open(&image, self.admission.keys) {
             Ok(version) => version,
             Err(StatementVersionError::Key(
@@ -178,7 +181,15 @@ impl ScopedRead<'_> {
             IndexKey::Claim(id) => id == statement,
             IndexKey::Claims => true,
             IndexKey::Source(memory) => {
-                version.sources().any(|id| id == memory) && self.admits_source(memory, budget)?
+                let mut cited = false;
+                for id in version.sources() {
+                    budget.charge()?;
+                    if id == memory {
+                        cited = true;
+                        break;
+                    }
+                }
+                cited && self.admits_source(memory, budget)?
             }
             IndexKey::Predicate(sense) => sense == predicate,
             IndexKey::Endpoint {
@@ -216,29 +227,46 @@ impl ScopedRead<'_> {
     fn claim_evidence(
         &self,
         version: &StatementVersion,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<ClaimEvidence>, ScopedReadError> {
         let mut evidence = ClaimEvidence {
             count: 0,
             sample: SmallVec::new(),
         };
-        let mut distinct_inline = SmallVec::<[MemoryId; brain_core::INLINE_EVIDENCE_CAP]>::new();
-        let mut distinct_overflow = version.overflow().map(|_| HashSet::new());
-        let mut has_citations = false;
-        for memory in version.sources() {
+        let count = version
+            .row()
+            .evidence_inline
+            .len()
+            .saturating_add(version.overflow().map_or(0, |row| row.memory_ids.len()));
+        let sample_capacity = count.min(self.admission.evidence_limit);
+        if sample_capacity > brain_core::INLINE_EVIDENCE_CAP {
+            budget.retain_bytes(sample_capacity.saturating_mul(size_of::<MemoryId>()))?;
+            evidence.sample = SmallVec::with_capacity(sample_capacity);
+        }
+
+        // One ordinal per citation preserves first-seen evidence order after deduplication.
+        let _distinct = if count > brain_core::INLINE_EVIDENCE_CAP {
+            Some(budget.reserve_scratch(count.saturating_mul(size_of::<(MemoryId, usize)>()))?)
+        } else {
+            None
+        };
+        let mut cited =
+            SmallVec::<[(MemoryId, usize); brain_core::INLINE_EVIDENCE_CAP]>::with_capacity(count);
+        for (ordinal, memory) in version.sources().enumerate() {
             budget.charge()?;
-            has_citations = true;
-            let fresh = if let Some(distinct) = &mut distinct_overflow {
-                distinct.insert(memory)
-            } else if distinct_inline.contains(&memory) {
-                false
-            } else {
-                distinct_inline.push(memory);
-                true
-            };
-            if !fresh {
-                continue;
-            }
+            cited.push((memory, ordinal));
+        }
+        if count > 1 {
+            // Both in-place sorts are charged one row per binary level.
+            let sort_work = count.saturating_mul((count - 1).ilog2() as usize + 1);
+            budget.charge_many(sort_work)?;
+            cited.sort_unstable_by_key(|&(memory, ordinal)| (memory.to_be_bytes(), ordinal));
+            cited.dedup_by_key(|entry| entry.0);
+            budget.charge_many(sort_work)?;
+            cited.sort_unstable_by_key(|entry| entry.1);
+        }
+        for (memory, _) in cited {
+            budget.charge()?;
             if self.admits_source(memory, budget)? {
                 evidence.count = evidence.count.saturating_add(1);
                 if evidence.sample.len() < self.admission.evidence_limit {
@@ -246,6 +274,6 @@ impl ScopedRead<'_> {
                 }
             }
         }
-        Ok((!has_citations || evidence.count > 0).then_some(evidence))
+        Ok((count == 0 || evidence.count > 0).then_some(evidence))
     }
 }

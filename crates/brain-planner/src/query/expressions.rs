@@ -354,15 +354,25 @@ impl Expr {
         &'a self,
         lookup: impl Fn(Var) -> Option<&'a Scalar>,
     ) -> Result<Truth, BindingError> {
-        self.eval(&lookup)
+        self.evaluate_metered(lookup, || Ok(()))
     }
 
-    fn eval<'a>(
+    pub fn evaluate_metered<'a, E: From<BindingError>>(
+        &'a self,
+        lookup: impl Fn(Var) -> Option<&'a Scalar>,
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Truth, E> {
+        self.eval(&lookup, &mut charge)
+    }
+
+    fn eval<'a, E: From<BindingError>>(
         &'a self,
         lookup: &impl Fn(Var) -> Option<&'a Scalar>,
-    ) -> Result<Truth, BindingError> {
+        charge: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Truth, E> {
         use Truth::{False, True, Unknown};
 
+        charge()?;
         match self {
             Self::Test(operand) => {
                 let value = operand.value(lookup)?;
@@ -373,7 +383,7 @@ impl Expr {
                 })
             }
             Self::Compare(op, left, right) => {
-                op.evaluate(left.value(lookup)?, right.value(lookup)?)
+                Ok(op.evaluate(left.value(lookup)?, right.value(lookup)?)?)
             }
             Self::IsNull(operand) => Ok(Truth::from(operand.value(lookup)?.is_null())),
             Self::Contains(range, operand) => {
@@ -392,24 +402,25 @@ impl Expr {
                     _ => Unknown,
                 })
             }
-            Self::Not(expr) => Ok(match expr.eval(lookup)? {
+            Self::Not(expr) => Ok(match expr.eval(lookup, charge)? {
                 False => True,
                 True => False,
                 Unknown => Unknown,
             }),
-            Self::And(exprs) => Self::fold(exprs, lookup, False, True),
-            Self::Or(exprs) => Self::fold(exprs, lookup, True, False),
+            Self::And(exprs) => Self::fold(exprs, lookup, charge, False, True),
+            Self::Or(exprs) => Self::fold(exprs, lookup, charge, True, False),
         }
     }
 
-    fn fold<'a>(
+    fn fold<'a, E: From<BindingError>>(
         exprs: &'a [Self],
         lookup: &impl Fn(Var) -> Option<&'a Scalar>,
+        charge: &mut impl FnMut() -> Result<(), E>,
         decisive: Truth,
         mut result: Truth,
-    ) -> Result<Truth, BindingError> {
+    ) -> Result<Truth, E> {
         for expr in exprs {
-            let value = expr.eval(lookup)?;
+            let value = expr.eval(lookup, charge)?;
             if value == decisive {
                 return Ok(decisive);
             }

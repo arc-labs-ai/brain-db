@@ -1,6 +1,7 @@
 //! Query planning values for one authorized space generation.
 
 mod budget;
+mod execute;
 mod explain;
 mod expressions;
 mod logical;
@@ -10,7 +11,14 @@ mod stats;
 mod vector_access;
 
 pub use crate::recall_limits::{GRAPH_DEPTH, GRAPH_FANOUT, MAX_RECALL_RESULTS};
-pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
+pub use budget::{
+    Estimate, FrontierReservation, IncompleteReason, IncompleteReasons, OperatorBudget,
+    OperatorMetrics, QueryBudget, QueryBudgetError, QueryStop, WorkBudget,
+};
+pub use execute::{
+    AdmittedRow, Completion, ProjectedRow, PullError, PulledRow, QueryFault, RowCursor, RowPull,
+    RowStep, ScopedSeek,
+};
 pub use logical::*;
 pub use physical::UnsupportedShape;
 pub use physical::{

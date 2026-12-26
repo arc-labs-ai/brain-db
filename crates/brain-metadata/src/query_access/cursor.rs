@@ -6,11 +6,42 @@ use redb::StorageError;
 use super::{IndexKey, ScopedRead, ScopedReadError, VisibleClaim, VisibleEntity};
 use crate::{RecordStamp, VersionRow};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CursorStop {
+    #[error("query candidate row grant exhausted")]
     Rows,
+    #[error("query work grant exhausted")]
     Work,
+    #[error("query deadline elapsed")]
     Deadline,
+    #[error("query frontier byte grant exhausted")]
+    Frontier,
+    #[error("query cancelled")]
+    Cancelled,
+}
+
+/// Work charged before an index seek or an iterator advance.
+pub trait ReadWork {
+    fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError>;
+
+    fn charge(&mut self) -> Result<(), ScopedReadError> {
+        self.charge_many(1)
+    }
+}
+
+/// Accounting supplied by the caller of one scoped read.
+pub trait ReadBudget: ReadWork {
+    type Scratch;
+
+    fn candidate(&mut self) -> Result<(), ScopedReadError>;
+    fn reserve_scratch(&mut self, bytes: usize) -> Result<Self::Scratch, ScopedReadError>;
+
+    /// Keep decoded row storage charged through the caller's admission and projection.
+    fn retain_bytes(&mut self, bytes: usize) -> Result<(), ScopedReadError>;
+
+    fn lookup(&mut self) -> Result<(), ScopedReadError> {
+        self.charge()
+    }
 }
 
 /// Grants cover the seek, physical entries (including lookahead) and row probes.
@@ -50,22 +81,45 @@ impl CursorBudget {
     pub const fn spent(&self) -> usize {
         self.spent
     }
+}
 
-    pub fn charge(&mut self) -> Result<(), ScopedReadError> {
+impl ReadWork for CursorBudget {
+    fn charge_many(&mut self, units: usize) -> Result<(), ScopedReadError> {
         if self.deadline.is_some_and(|time| Instant::now() >= time) {
             return Err(ScopedReadError::Stopped(CursorStop::Deadline));
         }
         self.work = self
             .work
-            .checked_sub(1)
+            .checked_sub(units)
             .ok_or(ScopedReadError::Stopped(CursorStop::Work))?;
-        self.spent += 1;
+        self.spent += units;
+        Ok(())
+    }
+}
+
+impl ReadBudget for CursorBudget {
+    type Scratch = ();
+
+    fn lookup(&mut self) -> Result<(), ScopedReadError> {
+        self.charge()?;
+        self.lookups += 1;
         Ok(())
     }
 
-    pub fn lookup(&mut self) -> Result<(), ScopedReadError> {
-        self.charge()?;
-        self.lookups += 1;
+    fn candidate(&mut self) -> Result<(), ScopedReadError> {
+        self.rows = self
+            .rows
+            .checked_sub(1)
+            .ok_or(ScopedReadError::Stopped(CursorStop::Rows))?;
+        self.visited += 1;
+        Ok(())
+    }
+
+    fn reserve_scratch(&mut self, _bytes: usize) -> Result<Self::Scratch, ScopedReadError> {
+        Ok(())
+    }
+
+    fn retain_bytes(&mut self, _bytes: usize) -> Result<(), ScopedReadError> {
         Ok(())
     }
 }
@@ -104,12 +158,14 @@ pub struct RowCursor<'read, 'pin, I> {
 }
 
 impl<'pin> ScopedRead<'pin> {
-    pub fn cursor(
-        &self,
+    pub fn cursor<'read>(
+        &'read self,
         key: IndexKey,
-        budget: &mut CursorBudget,
-    ) -> Result<RowCursor<'_, 'pin, impl Iterator<Item = CandidateResult> + '_>, ScopedReadError>
-    {
+        budget: &mut dyn ReadWork,
+    ) -> Result<
+        RowCursor<'read, 'pin, impl Iterator<Item = CandidateResult> + 'read>,
+        ScopedReadError,
+    > {
         budget.charge()?;
         let claim_range = self.claim_candidates(key)?;
         let entity_range = self.entity_candidates(key)?;
@@ -134,7 +190,7 @@ impl<'pin> ScopedRead<'pin> {
 }
 
 impl<I: Iterator<Item = CandidateResult>> RowCursor<'_, '_, I> {
-    pub fn next(&mut self, budget: &mut CursorBudget) -> Result<CursorItem, ScopedReadError> {
+    pub fn next(&mut self, budget: &mut impl ReadBudget) -> Result<CursorItem, ScopedReadError> {
         if let Some(stop) = self.finished {
             return Ok(CursorItem::Stopped(stop));
         }
@@ -150,17 +206,16 @@ impl<I: Iterator<Item = CandidateResult>> RowCursor<'_, '_, I> {
         }
     }
 
-    fn read_candidate(&mut self, budget: &mut CursorBudget) -> Result<CursorItem, ScopedReadError> {
+    fn read_candidate(
+        &mut self,
+        budget: &mut impl ReadBudget,
+    ) -> Result<CursorItem, ScopedReadError> {
         budget.charge()?;
         let Some(candidate) = self.candidates.next().transpose()? else {
             self.exhausted = true;
             return Ok(CursorItem::Exhausted);
         };
-        budget.rows = budget
-            .rows
-            .checked_sub(1)
-            .ok_or(ScopedReadError::Stopped(CursorStop::Rows))?;
-        budget.visited += 1;
+        budget.candidate()?;
         match candidate {
             Candidate::Claim(id, version) => self.read.claim(self.key, id, version, budget),
             Candidate::Entity(row) => self.read.entity(self.key, row, budget),

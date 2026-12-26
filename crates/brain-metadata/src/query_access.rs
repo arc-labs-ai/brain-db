@@ -6,14 +6,15 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{
     EntityId, EntityTypeId, MemoryId, PredicateId, RelationId, SessionId, StatementId, SubjectId,
 };
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::claim_version_postings::ClaimPostings;
-use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use crate::tables::entity::{ENTITIES_TABLE, EntityMetadata};
 use crate::tables::entity_mention::{EntityKeys, NameTag};
-use crate::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
+use crate::tables::memory::{MemoryMetadata, MemoryVersion, RAW_MEMORIES_TABLE, decode_memory_row};
 use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::StatementVersionError;
+use crate::tables::{ArchiveBytes, StoredRowDecodeError};
 use crate::{RecordStamp, RowScope, VersionRead, VersionRow, VersionStoreError};
 
 mod claims;
@@ -21,7 +22,10 @@ mod cursor;
 mod entities;
 
 pub use claims::{ClaimEvidence, VisibleClaim};
-pub use cursor::{Candidate, CandidateRefusal, CursorBudget, CursorItem, CursorStop, RowCursor};
+pub use cursor::{
+    Candidate, CandidateRefusal, CursorBudget, CursorItem, CursorStop, ReadBudget, ReadWork,
+    RowCursor,
+};
 pub use entities::VisibleEntity;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,11 +66,13 @@ pub enum ScopedReadError {
     #[error(transparent)]
     Version(#[from] VersionStoreError),
     #[error(transparent)]
+    Row(#[from] StoredRowDecodeError),
+    #[error(transparent)]
     Claim(#[from] StatementVersionError),
     #[error(transparent)]
     MentionKey(#[from] crate::tables::entity_mention::MentionKeyError),
-    #[error("scoped read stopped: {0:?}")]
-    Stopped(CursorStop),
+    #[error(transparent)]
+    Stopped(#[from] CursorStop),
 }
 
 /// Current custody and request authorization are applied to all recorded coordinates.
@@ -142,7 +148,7 @@ pub struct ScopedRead<'pin> {
     memory: MemoryRead<'pin>,
     admission: ReadAdmission<'pin>,
     claim_postings: ClaimPostings,
-    entities: ReadOnlyTable<[u8; 16], EntityMetadata>,
+    entities: ReadOnlyTable<[u8; 16], ArchiveBytes<EntityMetadata>>,
     source_cache: Option<SourceCache>,
 }
 
@@ -162,7 +168,7 @@ impl<'pin> ScopedRead<'pin> {
             memory: MemoryRead::open(txn, scope, recorded_at)?,
             admission,
             claim_postings: ClaimPostings::open(txn)?,
-            entities: txn.open_table(ENTITIES_TABLE)?,
+            entities: txn.open_table(archive_table(&ENTITIES_TABLE))?,
             source_cache: None,
         })
     }
@@ -195,7 +201,7 @@ impl<'pin> ScopedRead<'pin> {
     fn admits_source(
         &self,
         id: MemoryId,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<bool, ScopedReadError> {
         let Some(cache) = &self.source_cache else {
             return Ok(self.source(id, budget)?.is_some());
@@ -239,17 +245,18 @@ impl<'pin> ScopedRead<'pin> {
     pub fn source(
         &self,
         id: MemoryId,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        budget.lookup()?;
-        budget.lookup()?;
-        Ok(self.memory.source(id, false)?.filter(|row| {
-            let subject = row.subject();
-            !self.admission.excluded.is_some_and(|ids| ids.contains(&id))
-                && self.admission.holds_key(subject)
-                && (self.admission.contributor)(subject, SessionId::from(row.session_id))
-                && (self.admission.source)(row)
-        }))
+        Ok(self
+            .memory
+            .source_with_budget(id, false, budget)?
+            .filter(|row| {
+                let subject = row.subject();
+                !self.admission.excluded.is_some_and(|ids| ids.contains(&id))
+                    && self.admission.holds_key(subject)
+                    && (self.admission.contributor)(subject, SessionId::from(row.session_id))
+                    && (self.admission.source)(row)
+            }))
     }
 }
 
@@ -258,7 +265,7 @@ pub struct MemoryRead<'pin> {
     scope: RowScope,
     recorded_at: Option<u64>,
     versions: VersionRead<'pin>,
-    rows: ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    rows: ReadOnlyTable<[u8; 16], ArchiveBytes<MemoryMetadata>>,
 }
 
 impl<'pin> MemoryRead<'pin> {
@@ -271,7 +278,7 @@ impl<'pin> MemoryRead<'pin> {
             scope,
             recorded_at,
             versions: VersionRead::open(txn, scope, recorded_at)?,
-            rows: txn.open_table(MEMORIES_TABLE)?,
+            rows: txn.open_table(RAW_MEMORIES_TABLE)?,
         })
     }
 
@@ -280,10 +287,32 @@ impl<'pin> MemoryRead<'pin> {
         id: MemoryId,
         include_restorable: bool,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        let Some(row) = self.rows.get(id.to_be_bytes())? else {
+        self.source_with_budget(
+            id,
+            include_restorable,
+            &mut CursorBudget::new(0, usize::MAX, None),
+        )
+    }
+
+    fn source_with_budget(
+        &self,
+        id: MemoryId,
+        include_restorable: bool,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
+        if id.namespace() != self.scope.namespace() {
+            return Ok(None);
+        }
+        budget.lookup()?;
+        let key = id.to_be_bytes();
+        let Some(row) = self.rows.get(key)? else {
             return Ok(None);
         };
-        self.recheck(id, &row.value(), include_restorable)
+        let bytes = row.value();
+        // The aligned archive and decoded row can coexist.
+        let _current_grant = budget.reserve_scratch(bytes.len().saturating_mul(2))?;
+        let current = decode_memory_row(key, bytes)?;
+        self.recheck_with_budget(id, &current, include_restorable, budget)
     }
 
     pub fn recheck(
@@ -292,9 +321,25 @@ impl<'pin> MemoryRead<'pin> {
         current: &MemoryMetadata,
         include_restorable: bool,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
+        self.recheck_with_budget(
+            id,
+            current,
+            include_restorable,
+            &mut CursorBudget::new(0, usize::MAX, None),
+        )
+    }
+
+    fn recheck_with_budget(
+        &self,
+        id: MemoryId,
+        current: &MemoryMetadata,
+        include_restorable: bool,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
         if !self.owns(id, current) || current.is_hard_forgotten() {
             return Ok(None);
         }
+        budget.lookup()?;
         let row = VersionRow::Memory(id);
         let image = if include_restorable {
             self.versions.image(row)?
@@ -304,6 +349,7 @@ impl<'pin> MemoryRead<'pin> {
         let Some(image) = image else {
             return Ok(None);
         };
+        let _version_grant = budget.reserve_scratch(image.payload().len().saturating_mul(2))?;
         let memory = MemoryVersion::decode(&image)?;
         Ok(
             (memory.subject() == current.subject() && !memory.is_hard_forgotten())
@@ -330,4 +376,12 @@ impl<'pin> MemoryRead<'pin> {
 struct SourceCache {
     capacity: usize,
     entries: RefCell<HashMap<MemoryId, bool>>,
+}
+
+fn archive_table<'a, K: redb::Key + 'static, V: redb::Value + 'static>(
+    table: &'a TableDefinition<'_, K, V>,
+) -> TableDefinition<'a, K, ArchiveBytes<V>> {
+    use redb::TableHandle;
+
+    TableDefinition::new(table.name())
 }
