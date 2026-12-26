@@ -56,7 +56,7 @@ thread_local! {
 #[derive(Clone)]
 struct GenerationFiles {
     owner: Weak<ResidentSpaceVectors>,
-    chunks: SegmentRegistry,
+    chunks: Rc<RefCell<HashMap<u64, SegmentRegistry>>>,
     frames: SegmentRegistry,
 }
 
@@ -80,14 +80,20 @@ fn generation_files(
             .entry(identity)
             .or_insert_with(|| GenerationFiles {
                 owner: Arc::downgrade(vectors),
-                chunks: SegmentRegistry::new(),
+                chunks: Rc::default(),
                 frames: SegmentRegistry::new(),
             })
             .clone();
         (files, evicted)
     });
     for files in evicted {
-        let queues = [files.chunks.release_queue(), files.frames.release_queue()];
+        let queues: Vec<_> = files
+            .chunks
+            .borrow()
+            .values()
+            .map(SegmentRegistry::release_queue)
+            .chain(std::iter::once(files.frames.release_queue()))
+            .collect();
         drop(files);
         glommio::spawn_local(close_released(queues)).detach();
     }
@@ -96,7 +102,7 @@ fn generation_files(
 
 /// Close every released descriptor on the executor. Removing a retired chunk segment's
 /// file belongs to the build seat that retires it; no probe retires one.
-async fn close_released(queues: [SegmentReleaseQueue; 2]) {
+async fn close_released(queues: impl IntoIterator<Item = SegmentReleaseQueue>) {
     for queue in queues {
         for released in queue.take_released() {
             match released.close().await {
@@ -109,6 +115,27 @@ async fn close_released(queues: [SegmentReleaseQueue; 2]) {
             }
         }
     }
+}
+
+/// Close the file registry of an older view after its last recall pin.
+pub async fn release_ivf_files(identity: SpaceIdentity, before: u64) {
+    let queues = SHARD_FILES.with(|shard| {
+        let shard = shard.borrow();
+        let Some(files) = shard.get(&identity) else {
+            return Vec::new();
+        };
+        let mut queues = Vec::new();
+        files.chunks.borrow_mut().retain(|sequence, registry| {
+            if *sequence < before {
+                queues.push(registry.release_queue());
+                false
+            } else {
+                true
+            }
+        });
+        queues
+    });
+    close_released(queues).await;
 }
 
 /// What a recall reads on its blocking steps: the generation, its keys and costs, and the
@@ -393,8 +420,13 @@ async fn probe(
             .map(|read| (read.pointer().segment(), read.extent()))
             .collect();
         let started = Instant::now();
-        let set = files
+        let chunks = files
             .chunks
+            .borrow_mut()
+            .entry(pin.sequence())
+            .or_default()
+            .clone();
+        let set = chunks
             .pin(segments(&reads).map(|segment| (segment, paths.memory_ivf_chunk_segment(segment))))
             .await
             .map_err(unavailable)?;

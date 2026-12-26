@@ -641,3 +641,107 @@ fn a_vector_write_during_ivf_publication_is_committed_once_after_the_base() {
         owner.close().await;
     });
 }
+
+#[test]
+fn disk_ivf_replacement_keeps_the_predecessor_until_its_last_pin() {
+    use super::super::disk_ivf_build::{PublicationHook, PublicationPoint};
+    use brain_metadata::tables::memory_ivf_list::applied;
+
+    let fixture = Fixture::new();
+    run_until_complete(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let (reached, retiring) = flume::bounded(1);
+        let (resume, wait) = flume::bounded(1);
+        let mut owner = SpaceOperations::new(
+            fixture.stores.clone(),
+            Some(Arc::clone(&fixture.keys)),
+            wal,
+            RedbCommittedWatermark::new(),
+        )
+        .unwrap()
+        .with_vector_budget(u64::MAX);
+        owner.disk_ivf_publication_hook = Some(PublicationHook::new(
+            PublicationPoint::Retiring,
+            reached,
+            wait,
+        ));
+        let owner = Arc::new(owner);
+        for slot in 1..=MEMORIES {
+            encode_distinct(&fixture, &owner, &drain, slot).await;
+        }
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let calibration = IvfCalibration::new(
+            RecallTarget::new(0.95).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        owner.start_disk_ivf_build(key, published.vectors(), calibration);
+        assert!(matches!(
+            settled(&owner, published.vectors()).await,
+            DiskIvfState::Ready { .. }
+        ));
+        let old = published.vectors().disk_ivf().pin().unwrap();
+        let read = published.read().unwrap();
+        let paths = read.records().frame_paths().unwrap();
+        let erased = old
+            .directory()
+            .iter()
+            .find(|(_, entry)| entry.domain() == KeyDomain::Subject(SUBJECT))
+            .unwrap()
+            .0;
+        let old_manifest = paths.memory_ivf_manifest(old.sequence());
+        let old_segment = paths.memory_ivf_chunk_segment(erased.segment());
+        super::subject_erase::erase(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            SUBJECT,
+            MEMORIES + 1,
+        )
+        .await;
+        let (done, answer) = flume::bounded(1);
+        let task = glommio::spawn_local({
+            let owner = Arc::clone(&owner);
+            async move {
+                done.send(owner.retire_disk_ivf_erasure(key).await).unwrap();
+            }
+        });
+        retiring.recv_async().await.unwrap();
+        let new = published.vectors().disk_ivf().pin().unwrap();
+        assert!(new.sequence() > old.sequence());
+        assert_eq!(new.erasure_epoch(), 1);
+        assert_eq!(new.codes(), MEMORIES / 2);
+        let snapshot = read.records().pin_snapshot().unwrap();
+        assert_eq!(
+            applied(snapshot.phase().transaction()).unwrap(),
+            new.sequence()
+        );
+        assert!(old_manifest.exists() && old_segment.exists());
+        resume.send(()).unwrap();
+        // The publisher is now waiting for this pin, with no write permit held.
+        let finished = futures_lite::future::or(
+            async {
+                let _ = answer.recv_async().await.unwrap();
+                true
+            },
+            async {
+                glommio::timer::sleep(Duration::from_millis(100)).await;
+                false
+            },
+        )
+        .await;
+        assert!(!finished, "a live predecessor pin must delay retirement");
+        assert!(old_manifest.exists() && old_segment.exists());
+        assert!(published.records().try_write(published.identity()).is_ok());
+        drop(old);
+        assert_eq!(answer.recv_async().await.unwrap().unwrap(), 1);
+        assert!(!old_manifest.exists() && !old_segment.exists());
+        task.await;
+        drop((new, snapshot, read, published));
+        owner.close().await;
+    });
+}

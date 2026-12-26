@@ -17,6 +17,12 @@ use crate::MetadataDb;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryIvfError<E = Infallible> {
+    #[error("cannot replace IVF view {expected}; current manifest {published:?}, applied membership {applied}")]
+    RecentreSource {
+        expected: u64,
+        published: Option<u64>,
+        applied: u64,
+    },
     #[error("placement sequence {placements} does not match manifest sequence {manifest}")]
     SequenceMismatch { manifest: u64, placements: u64 },
     #[error("vector index operation failed: {0}")]
@@ -98,7 +104,21 @@ pub fn publish_with_membership(
     }
 
     let replaces_base = manifest.kind() == ManifestKind::Base;
-    store.publish(manifest)?;
+    if let Some(expected) = commit.recentered_from() {
+        let published = store.chain().map(|chain| chain.sequence());
+        let snapshot = db.read_txn()?;
+        let applied = applied(&snapshot)?;
+        if !replaces_base || published != Some(expected) || applied != expected {
+            return Err(MemoryIvfError::RecentreSource {
+                expected,
+                published,
+                applied,
+            });
+        }
+        store.publish_retaining_history(manifest)?;
+    } else {
+        store.publish(manifest)?;
+    }
     let behind = |source| MemoryIvfError::MembershipBehind {
         published: sequence,
         source,

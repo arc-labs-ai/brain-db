@@ -102,7 +102,7 @@ impl DiskIvfList {
 
 /// Immutable decoded metadata for the effective manifest chain.
 pub struct DiskIvfView {
-    identity: SpaceIdentity,
+    binding: IndexBinding,
     seq: u64,
     erasure_epoch: u64,
     rotation_seed: u64,
@@ -121,6 +121,7 @@ pub struct DiskIvfView {
     resident_bytes: u64,
     // A retired view keeps its reservation until its last probe releases it.
     reservation: Option<PinnedBytes>,
+    retired: (flume::Sender<()>, flume::Receiver<()>),
 }
 
 impl DiskIvfView {
@@ -143,11 +144,20 @@ impl DiskIvfView {
             let payload = payload.map_err(|source| ViewLoadError::Payload { sequence, source })?;
             view.apply(manifest, payload)?;
         }
-        view.finish(&chain, binding.identity())
+        view.finish(&chain, *binding)
     }
 
     pub fn identity(&self) -> SpaceIdentity {
-        self.identity
+        self.binding.identity()
+    }
+
+    pub fn binding(&self) -> &IndexBinding {
+        &self.binding
+    }
+
+    /// Disconnects when the final pin to this publication drops.
+    pub fn retirement(&self) -> flume::Receiver<()> {
+        self.retired.1.clone()
     }
 
     pub fn sequence(&self) -> u64 {
@@ -387,7 +397,7 @@ impl ViewBuilder {
     fn finish(
         mut self,
         chain: &ManifestChain,
-        identity: SpaceIdentity,
+        binding: IndexBinding,
     ) -> Result<DiskIvfView, ViewLoadError> {
         let seq = chain.sequence();
         let (mut live_lists, mut codes, mut dead) = (0, 0_u64, 0);
@@ -452,9 +462,9 @@ impl ViewBuilder {
             + size_of_val(&l1_cost)
             + size_of_val(&l0_cost)
             + size_of_val(&l0_codes)
-            + size_of_val(&identity);
+            + size_of_val(&binding);
         Ok(DiskIvfView {
-            identity,
+            binding,
             seq,
             erasure_epoch: self.erasure_epoch,
             rotation_seed: self.rotation_seed,
@@ -472,6 +482,7 @@ impl ViewBuilder {
             l0_codes,
             resident_bytes: resident_bytes as u64,
             reservation: None,
+            retired: flume::bounded(0),
         })
     }
 }
@@ -671,9 +682,16 @@ struct Slot {
     refresh: TailRefresh,
     tail_lag: u64,
     lag_drained: Option<TailLagSignal>,
+    publications: Vec<(u64, flume::Receiver<()>)>,
 }
 
 impl Slot {
+    fn record_publication(&mut self, pin: &PinnedIvf) {
+        self.publications
+            .retain(|(_, watch)| !watch.is_disconnected());
+        self.publications.push((pin.sequence(), pin.retirement()));
+    }
+
     fn accepts(&self, ticket: &LoadTicket, loaded_seq: u64) -> bool {
         let Some(attempt) = &self.attempt else {
             return false;
@@ -721,6 +739,7 @@ impl DiskIvf {
                 refresh: TailRefresh::Idle,
                 tail_lag: 0,
                 lag_drained: None,
+                publications: Vec::new(),
             }),
         }
     }
@@ -825,9 +844,63 @@ impl DiskIvf {
         // Publication or invalidation can race with the budget grant.
         let mut slot = self.slot.lock();
         if slot.accepts(&ticket, seq) {
+            if let State::Ready(pin) = &next {
+                slot.record_publication(pin);
+            }
             slot.state = next;
         }
         slot.state.snapshot()
+    }
+
+    /// Replace the live view in one slot operation. The new geometry starts
+    /// with an empty tail watermark; pending rows remain eligible for recall.
+    pub fn install_recentered(
+        &self,
+        source: &PinnedIvf,
+        mut view: DiskIvfView,
+        budget: &dyn ViewBudget,
+    ) -> bool {
+        if view.identity() != source.identity() || view.sequence() <= source.sequence() {
+            return false;
+        }
+        let Some(reservation) = budget.pin(view.resident_bytes()) else {
+            return false;
+        };
+        let tails = Arc::new(DiskIvfTails::empty(&view, view_code_bits()));
+        view.reservation = Some(reservation);
+        let previous = {
+            let mut slot = self.slot.lock();
+            if !matches!(&slot.state, State::Ready(pin) if Arc::ptr_eq(pin.view(), source.view())) {
+                return false;
+            }
+            let next = PinnedIvf {
+                view: Arc::new(view),
+                tails,
+                tail_erasure: 0,
+            };
+            slot.record_publication(&next);
+            slot.withdraw_view(State::Ready(next))
+        };
+        drop(previous);
+        true
+    }
+
+    /// Pins that can still use publications older than the replacement.
+    pub fn older_publications(&self, sequence: u64) -> Vec<(u64, flume::Receiver<()>)> {
+        self.slot
+            .lock()
+            .publications
+            .iter()
+            .filter(|(seq, _)| *seq < sequence)
+            .cloned()
+            .collect()
+    }
+
+    pub fn acknowledge_retired_publications(&self, sequence: u64) {
+        self.slot
+            .lock()
+            .publications
+            .retain(|(seq, _)| *seq >= sequence);
     }
 
     pub fn pin(&self) -> Option<PinnedIvf> {

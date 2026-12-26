@@ -9,29 +9,34 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use brain_core::bounds::SlotStoreBounds;
 use brain_core::MemoryId;
 use brain_index::ivf::chunk::{ChunkError, DecodedChunk};
+use brain_metadata::memory_frames::GenerationFrameReader;
 use brain_metadata::memory_ivf::MemoryIvfError;
-use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch};
+use brain_metadata::tables::memory_ivf_list::{applied, erasure_epoch, PlacementCommit};
 use brain_metadata::tables::memory_ivf_pending::{PendingIndexError, PendingReader};
 use brain_metadata::tables::vector_pointer::PlacementReader;
-use brain_metadata::SubjectKeyState;
+use brain_metadata::{RowScope, SubjectDataKeys, SubjectKeyState};
 use brain_ops::handlers::recall::DEFAULT_RECALL_RESULTS;
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
     build_base, with_vector_snapshot_on, BacklogBound, BaseRows, BaseSummary, BuildError,
     BuiltBase, ChunkKeys, ChunkLevel, ChunkOpenRefused, DiskIvfState, DiskIvfTails, DiskIvfView,
     IvfCalibration, IvfOffer, KeyDomain, PinnedIvf, ResidentSpaceRead, ResidentSpaceRecordsError,
-    ResidentSpaceVectors, SnapshotPendingError, SpaceIvfKeys, SpaceVectorsError, TailError,
-    VectorAccessCosts, VectorBudget, ViewLoadError,
+    ResidentSpaceVectors, SnapshotPendingError, SpaceIvfKeys, SpaceVectorSnapshot,
+    SpaceVectorsError, TailError, VectorAccessCosts, VectorBudget, ViewLoadError,
 };
 use brain_planner::query::{AnnState, VectorAccess, VectorPath};
+use brain_storage::frames::{SegmentHandles, FRAME_MAX_ROWS, ROW_PLAINTEXT_BYTES};
 use brain_storage::layout::SpacePaths;
 use brain_storage::vector_index::{
-    ChunkPointer, IndexBinding, SealedChunk, VectorIndexError, VectorIndexStore,
+    ChunkPointer, IndexBinding, Manifest, SealedChunk, VectorIndexError, VectorIndexStore,
 };
 use tracing::Instrument;
 
+use super::errors::unavailable;
+use super::ivf_files::release_ivf_files;
 use super::memory_ann_build::next_step_read;
 use super::registry::{JobClass, Slot, SlotKey};
 use super::writes::LaneReply;
@@ -154,6 +159,116 @@ impl BuildOutcome {
 }
 
 impl SpaceOperations {
+    /// Finish one generation's current erasure replacement and drain its
+    /// predecessor. The build seat spans preparation through file retirement.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "erasure receipt completion is wired separately")
+    )]
+    pub async fn retire_disk_ivf_erasure(self: &Arc<Self>, key: SlotKey) -> Result<u64, OpError> {
+        let _seat = self
+            .disk_ivf_build_seat
+            .acquire()
+            .await
+            .map_err(unavailable)?;
+        let published = self.published(key, JobClass::Background, None).await?;
+        self.replace_erased_geometry(key, &published)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn replace_erased_geometry(
+        self: &Arc<Self>,
+        key: SlotKey,
+        published: &Arc<super::PublishedRead>,
+    ) -> Result<u64, BuildFailure> {
+        let vectors = published.vectors();
+        let disk = vectors.disk_ivf();
+        loop {
+            let source = disk.pin();
+            let read = published.read().map_err(OpError::from)?;
+            let budget = Arc::clone(&self.vector_budget);
+            let prepared =
+                brain_blocking::spawn(move || prepare_erasure_index(&read, &budget)).await?;
+            let (view, paths) = match prepared {
+                ErasureIndex::Absent { paths, epoch } => {
+                    drop(source);
+                    for (_, drained) in disk.older_publications(u64::MAX) {
+                        let _ = drained.recv_async().await;
+                    }
+                    release_ivf_files(published.identity(), u64::MAX).await;
+                    brain_blocking::spawn(move || {
+                        if paths.memory_ivf().try_exists()? {
+                            VectorIndexStore::discard(&paths)?;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await?;
+                    disk.acknowledge_retired_publications(u64::MAX);
+                    return Ok(epoch);
+                }
+                ErasureIndex::Current { store, view } => (view, store.paths().clone()),
+                ErasureIndex::Repair { store, view } => {
+                    publish_on_lane(
+                        self,
+                        key,
+                        Arc::downgrade(vectors),
+                        Box::new(PreparedPublication::Recover { store, view }),
+                    )
+                    .await?;
+                    continue;
+                }
+                ErasureIndex::Replacement { paths, prepared } => {
+                    #[cfg(test)]
+                    if let Some(hook) = &self.disk_ivf_publication_hook {
+                        hook.pause(PublicationPoint::Prepared).await;
+                    }
+                    match publish_on_lane(self, key, Arc::downgrade(vectors), prepared).await {
+                        Ok((view, _)) => (view, paths),
+                        Err(BuildFailure::Publish(MemoryIvfError::ErasureEpochChanged {
+                            ..
+                        })) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            let sequence = view.sequence();
+            let epoch = view.erasure_epoch();
+            let binding = *view.binding();
+            if let Some(source) = source {
+                if source.sequence() < sequence
+                    && !disk.install_recentered(&source, view, &*self.vector_budget)
+                {
+                    return Err(BuildError::OverBudget.into());
+                }
+            } else {
+                disk.published(sequence);
+                let ticket = disk.begin_load().ok_or(BuildFailure::Withdrawn)?;
+                if !matches!(
+                    disk.finish_load(ticket, Ok(view), &*self.vector_budget),
+                    DiskIvfState::Ready { .. }
+                ) {
+                    return Err(BuildError::OverBudget.into());
+                }
+            }
+            #[cfg(test)]
+            if let Some(hook) = &self.disk_ivf_publication_hook {
+                hook.pause(PublicationPoint::Retiring).await;
+            }
+            self.start_disk_ivf_tail_refresh(key, vectors);
+            for (_, drained) in disk.older_publications(sequence) {
+                let _ = drained.recv_async().await;
+            }
+            release_ivf_files(published.identity(), sequence).await;
+            brain_blocking::spawn(move || {
+                VectorIndexStore::open_retaining_history(paths, binding)?.retire_history()
+            })
+            .await?;
+            disk.acknowledge_retired_publications(sequence);
+            return Ok(epoch);
+        }
+    }
+
     /// Start the disk IVF build of `vectors`' generation in the background
     /// when no build of it runs yet and no view is published, calibrating
     /// its probe depth for `calibration`.
@@ -197,6 +312,14 @@ async fn build_disk_ivf(
     budget: Arc<VectorBudget>,
     calibration: IvfCalibration,
 ) {
+    if let Some(generation) = vectors.upgrade() {
+        let disk = generation.disk_ivf();
+        for (_, drained) in disk.older_publications(u64::MAX) {
+            let _ = drained.recv_async().await;
+        }
+        release_ivf_files(generation.identity(), u64::MAX).await;
+        disk.acknowledge_retired_publications(u64::MAX);
+    }
     let started = Instant::now();
     let outcome = run_build(&owner, key, &vectors, &budget, calibration).await;
     if let Some(generation) = vectors.upgrade() {
@@ -538,6 +661,109 @@ pub mod tail_refresh_fixture {
     }
 }
 
+enum ErasureIndex {
+    Absent {
+        paths: SpacePaths,
+        epoch: u64,
+    },
+    Current {
+        store: VectorIndexStore,
+        view: DiskIvfView,
+    },
+    Repair {
+        store: VectorIndexStore,
+        view: DiskIvfView,
+    },
+    Replacement {
+        paths: SpacePaths,
+        prepared: Box<PreparedPublication>,
+    },
+}
+
+fn with_erasure_snapshot<T>(
+    view: &DiskIvfView,
+    paths: &SpacePaths,
+    scope: RowScope,
+    txn: &redb::ReadTransaction,
+    keys: &dyn SubjectDataKeys,
+    stage: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> T,
+) -> T {
+    let bounds = SlotStoreBounds::for_machine(brain_core::bounds::active());
+    // Re-centring reads alongside recall with a frame cache of its own.
+    let mut handles = SegmentHandles::new(
+        paths.clone(),
+        view.identity().space(),
+        bounds.segment_handles().get(),
+        bounds.segment_index_bytes().get(),
+    );
+    let mut scan = handles.scan();
+    let mut frames =
+        GenerationFrameReader::new(&mut scan, txn, scope, FRAME_MAX_ROWS * ROW_PLAINTEXT_BYTES);
+    let mut vectors = SpaceVectorSnapshot::new(
+        view.identity(),
+        scope.namespace(),
+        txn,
+        &mut frames,
+        paths,
+        keys,
+    );
+    stage(&mut vectors)
+}
+
+fn prepare_erasure_index(
+    read: &SlotRead,
+    budget: &VectorBudget,
+) -> Result<ErasureIndex, BuildFailure> {
+    let records = read.records();
+    let paths = records.frame_paths()?;
+    let pinned = records.pin_snapshot()?;
+    let phase = pinned.phase();
+    let epoch = erasure_epoch(phase.transaction()).map_err(BuildError::from)?;
+    let Some(mut store) = VectorIndexStore::open_for_erasure(
+        paths.clone(),
+        records.identity(),
+        records.records_file_identity(),
+    )?
+    else {
+        return Ok(ErasureIndex::Absent { paths, epoch });
+    };
+    let keys = SpaceIvfKeys::new(read.keys(), records.identity());
+    let view = load_view(&store, &keys)?;
+    let applied = applied(phase.transaction()).map_err(BuildError::from)?;
+    match applied.cmp(&view.sequence()) {
+        std::cmp::Ordering::Greater => {
+            return Err(BuildFailure::Publish(MemoryIvfError::AppliedAhead {
+                applied,
+                published: view.sequence(),
+            }))
+        }
+        std::cmp::Ordering::Less => return Ok(ErasureIndex::Repair { store, view }),
+        std::cmp::Ordering::Equal => {}
+    }
+    let staged = with_erasure_snapshot(
+        &view,
+        &paths,
+        phase.scope(),
+        phase.transaction(),
+        read.keys(),
+        |snapshot| snapshot.stage_erasure_recentre(&view, &mut store, &keys, budget),
+    )?;
+    let Some(staged) = staged else {
+        return Ok(ErasureIndex::Current { store, view });
+    };
+    let (manifest, commit, reservation) = staged.into_parts();
+    Ok(ErasureIndex::Replacement {
+        paths,
+        prepared: Box::new(PreparedPublication::Recentre {
+            store,
+            manifest,
+            commit,
+            epoch,
+            reservation: Box::new(reservation),
+        }),
+    })
+}
+
 enum PreparedIndex {
     Current(Box<DiskIvfView>),
     NeedsLane(Box<PreparedPublication>),
@@ -548,6 +774,13 @@ enum PreparedPublication {
         store: VectorIndexStore,
         base: BuiltBase,
         epoch: u64,
+    },
+    Recentre {
+        store: VectorIndexStore,
+        manifest: Manifest,
+        commit: PlacementCommit,
+        epoch: u64,
+        reservation: Box<dyn Send>,
     },
     Recover {
         store: VectorIndexStore,
@@ -591,6 +824,7 @@ async fn publish_on_lane(
 pub enum PublicationPoint {
     Prepared,
     Publishing,
+    Retiring,
 }
 
 #[cfg(test)]
@@ -670,6 +904,17 @@ async fn publish_prepared(
                     writer.publish_disk_ivf(&mut store, manifest, &commit, epoch)?;
                     drop((writer, commit, workspace));
                     Ok((load_view(&store, &keys)?, Some(summary)))
+                }
+                PreparedPublication::Recentre {
+                    mut store,
+                    manifest,
+                    commit,
+                    epoch,
+                    reservation,
+                } => {
+                    writer.publish_disk_ivf(&mut store, manifest, &commit, epoch)?;
+                    drop((writer, commit, reservation));
+                    Ok((load_view(&store, &keys)?, None))
                 }
                 PreparedPublication::Recover { store, view } => {
                     if let Err(error) = writer.reconcile_disk_ivf(&store, |pointer, chunk| {

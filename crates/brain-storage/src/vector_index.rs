@@ -175,6 +175,42 @@ impl VectorIndexStore {
     /// published extent, a missing or foreign segment, or a name the index
     /// never writes. The caller then discards the index and rebuilds it.
     pub fn open(paths: SpacePaths, binding: IndexBinding) -> Result<Self, VectorIndexError> {
+        Self::open_inner(paths, binding, true)
+    }
+
+    /// Open while readers can still hold an older publication.
+    pub fn open_retaining_history(
+        paths: SpacePaths,
+        binding: IndexBinding,
+    ) -> Result<Self, VectorIndexError> {
+        Self::open_inner(paths, binding, false)
+    }
+
+    /// Open the published index for retirement, including an index with
+    /// no live vector rows from which to resolve its model. The caller
+    /// authenticates the selected manifest before using its payload.
+    pub fn open_for_erasure(
+        paths: SpacePaths,
+        identity: crate::SpaceIdentity,
+        records: crate::GenerationFileIdentity,
+    ) -> Result<Option<Self>, VectorIndexError> {
+        let Some(sequence) = newest_manifest(&paths)? else {
+            return Ok(None);
+        };
+        // The clear header is magic, sequence, and five 16-byte binding IDs
+        // in order: namespace, space, generation, records and model.
+        let mut header = [0; MANIFEST_MAGIC.len() + size_of::<u64>() + 5 * 16];
+        let mut file = File::open(paths.memory_ivf_manifest(sequence))?;
+        std::io::Read::read_exact(&mut file, &mut header)?;
+        let model = *header.last_chunk::<16>().expect("binding model id");
+        Self::open_retaining_history(paths, IndexBinding::new(identity, records, model)).map(Some)
+    }
+
+    fn open_inner(
+        paths: SpacePaths,
+        binding: IndexBinding,
+        retire: bool,
+    ) -> Result<Self, VectorIndexError> {
         create_dir_durable(&paths.memory_ivf_chunks())?;
         let mut manifests = Vec::new();
         for entry in fs::read_dir(paths.memory_ivf())? {
@@ -192,12 +228,6 @@ impl VectorIndexStore {
         }
         manifests.sort_unstable();
         let chain = open_chain(&paths, &binding, &manifests)?;
-        if let Some(chain) = &chain {
-            let older = manifests.partition_point(|&sequence| sequence < chain.base().sequence());
-            for &sequence in manifests[..older].iter().rev() {
-                remove_if_present(&paths.memory_ivf_manifest(sequence))?;
-            }
-        }
 
         let published = chain
             .as_ref()
@@ -219,10 +249,10 @@ impl VectorIndexStore {
             if let Some(pointers) = published.get(&sequence) {
                 let file = chunks::open_segment(&paths, space, sequence, true)?;
                 let end = chunks::published_end(sequence, pointers, file.metadata()?.len())?;
-                chunks::truncate_to(&file, end)?;
+                if retire {
+                    chunks::truncate_to(&file, end)?;
+                }
                 segments.insert(sequence, file);
-            } else {
-                remove_if_present(&entry.path())?;
             }
         }
         if let Some(segment) = published
@@ -231,15 +261,37 @@ impl VectorIndexStore {
         {
             return Err(VectorIndexError::MissingSegment { segment: *segment });
         }
-        sync_directory(&paths.memory_ivf_chunks())?;
-        sync_directory(&paths.memory_ivf())?;
-        Ok(Self {
+        let mut store = Self {
             paths,
             binding,
             chain,
             segments,
             next_segment,
-        })
+        };
+        if retire {
+            store.retire_history()?;
+        }
+        Ok(store)
+    }
+
+    /// Unlink older manifests and unreachable segments after their readers
+    /// release them. A retry needs only the current chain.
+    pub fn retire_history(&mut self) -> Result<(), VectorIndexError> {
+        if let Some(chain) = &self.chain {
+            retire_manifests_before(&self.paths, chain.base().sequence())?;
+        }
+        sync_directory(&self.paths.memory_ivf())?;
+        for entry in fs::read_dir(self.paths.memory_ivf_chunks())? {
+            let entry = entry?;
+            let Some(segment) = memory_ivf_chunk_sequence(&entry.file_name()) else {
+                return Err(VectorIndexError::ForeignEntry { path: entry.path() });
+            };
+            if !self.segments.contains_key(&segment) {
+                remove_if_present(&entry.path())?;
+            }
+        }
+        sync_directory(&self.paths.memory_ivf_chunks())?;
+        Ok(())
     }
 
     /// Remove an index whole, so the next open starts empty.
@@ -248,10 +300,13 @@ impl VectorIndexStore {
     pub fn discard(paths: &SpacePaths) -> io::Result<()> {
         match fs::remove_dir_all(paths.memory_ivf()) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        sync_directory(&paths.derived())
+        match sync_directory(&paths.derived()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            outcome => outcome,
+        }
     }
 
     /// The published view, or `None` for an index never published.
@@ -341,12 +396,30 @@ impl VectorIndexStore {
     /// failure. After a failure the published view is the previous one or the
     /// new one; the next [`Self::open`] says which.
     pub fn publish(&mut self, manifest: Manifest) -> Result<(), VectorIndexError> {
-        self.publish_with(manifest, |_| Ok(()))
+        self.publish_inner(manifest, true, |_| Ok(()))
     }
 
+    /// Publish a replacement while its predecessor is still pinned.
+    pub fn publish_retaining_history(
+        &mut self,
+        manifest: Manifest,
+    ) -> Result<(), VectorIndexError> {
+        self.publish_inner(manifest, false, |_| Ok(()))
+    }
+
+    #[cfg(test)]
     fn publish_with(
         &mut self,
         manifest: Manifest,
+        reached: impl FnMut(PublishStep) -> io::Result<()>,
+    ) -> Result<(), VectorIndexError> {
+        self.publish_inner(manifest, true, reached)
+    }
+
+    fn publish_inner(
+        &mut self,
+        manifest: Manifest,
+        retire: bool,
         mut reached: impl FnMut(PublishStep) -> io::Result<()>,
     ) -> Result<(), VectorIndexError> {
         if !manifest.is_bound_to(&self.binding) {
@@ -395,7 +468,7 @@ impl VectorIndexStore {
         reached(PublishStep::DirectorySynced)?;
 
         remove_if_present(&staging)?;
-        if is_base {
+        if is_base && retire {
             retire_manifests_before(&self.paths, sequence)?;
         }
         sync_directory(&self.paths.memory_ivf())?;
@@ -523,6 +596,21 @@ fn by_segment(chunks: &[ChunkPointer]) -> HashMap<u64, Vec<ChunkPointer>> {
         groups.entry(pointer.segment()).or_default().push(*pointer);
     }
     groups
+}
+
+fn newest_manifest(paths: &SpacePaths) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(paths.memory_ivf()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut newest = None;
+    for entry in entries {
+        if let MemoryIvfEntry::Manifest(sequence) = memory_ivf_entry(&entry?.file_name()) {
+            newest = Some(newest.map_or(sequence, |older: u64| older.max(sequence)));
+        }
+    }
+    Ok(newest)
 }
 
 fn open_chain(
