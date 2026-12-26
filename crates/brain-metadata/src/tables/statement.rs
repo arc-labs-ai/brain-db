@@ -778,6 +778,7 @@ pub struct StatementMetadata {
     pub extracted_at_unix_nanos: u64,
     pub valid_from_unix_nanos: Option<u64>,
     pub valid_to_unix_nanos: Option<u64>,
+    #[rkyv(with = rkyv::with::MapNiche<rkyv::with::AsBox>)]
     displaced_end: Option<DisplacedEnd>,
     /// Required for Event kind; `None` otherwise.
     pub event_at_unix_nanos: Option<u64>,
