@@ -3305,6 +3305,70 @@ pub fn entity_get_inside_wtxn(
     Ok(Some(row.render(name.as_ref())))
 }
 
+/// The canonical name and normalized-distinct aliases visible in a write transaction.
+pub struct EntitySpellings {
+    canonical: String,
+    aliases: Vec<String>,
+}
+
+impl EntitySpellings {
+    #[must_use]
+    pub fn into_parts(self) -> (String, Vec<String>) {
+        (self.canonical, self.aliases)
+    }
+}
+
+/// Read spellings supported by live citations inside this transaction.
+pub fn entity_spellings_inside_wtxn(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<EntitySpellings>, EntityOpError> {
+    let Some(entity) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(None);
+    };
+    let scope = entity.scope();
+    let citations = WriteMentionCitations::open(wtxn)?;
+    let table = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let (lo, hi) = mentions_of_entity_bounds(scope, id);
+    let mut spellings = Vec::new();
+    for entry in table.range(lo..=hi)? {
+        let (_, value) = entry?;
+        let stable = value.value();
+        let mut live = false;
+        let mut stated = false;
+        for citation in citations.for_spelling(scope, &stable)? {
+            let citation = citation?;
+            if citation.is_archived() {
+                continue;
+            }
+            live = true;
+            // The remaining citations still undergo index validation.
+            stated = stated
+                || open_citation_payload(keys, &stable, &citation)
+                    .is_ok_and(|payload| payload.resolved_from().is_none());
+        }
+        if live {
+            if let Some(spelling) = NameSpelling::read(keys, &stable, stated) {
+                spellings.push(spelling);
+            }
+        }
+    }
+    spellings.sort_unstable_by(|left, right| left.order_key().cmp(&right.order_key()));
+    let mut spellings = spellings.into_iter();
+    let Some(first) = spellings.next() else {
+        return Ok(None);
+    };
+    let mut seen = HashSet::from([first.normalized]);
+    let aliases = spellings
+        .filter_map(|name| seen.insert(name.normalized).then_some(name.spelling))
+        .collect();
+    Ok(Some(EntitySpellings {
+        canonical: first.spelling,
+        aliases,
+    }))
+}
+
 /// Read the canonical name supported by live citations inside this transaction.
 pub fn entity_canonical_name_inside_wtxn(
     wtxn: &WriteTransaction,
@@ -4013,6 +4077,114 @@ mod tests {
             assert_count(&db, identity, MemoryId::from_raw(2), 0);
             assert_count(&db, identity, MEMORY, 1);
         }
+    }
+
+    #[test]
+    fn candidate_spellings_follow_readable_live_mention_order() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let id = put(&db, "Meridian Observatory");
+        let scope = test_scope();
+        let mut keys = fixture_entity_keys();
+        let other = SubjectId::from_bytes([0xC3; 16]);
+        keys.admit_subject(other, [0x33; 32]);
+        let wtxn = db.write_txn().unwrap();
+
+        let mut resolved = mention(2, NOW - 1, "Hilltop Pavilion");
+        resolved.payload = resolved
+            .payload
+            .with_resolved_from(brain_core::time::Span::new(0, 16).unwrap());
+        entity_mention_record(&wtxn, &keys, id, &resolved).unwrap();
+        entity_mention_record(&wtxn, &keys, id, &mention(3, NOW + 1, "Meridian Labs")).unwrap();
+        for (memory, spelling) in [(4, "meridian labs"), (5, "Archive Annex")] {
+            let duplicate = MentionWrite::named(
+                other,
+                SessionId::NONE,
+                MemoryId::from_raw(memory),
+                NOW + memory as u64,
+                spelling,
+            );
+            entity_mention_record(&wtxn, &keys, id, &duplicate).unwrap();
+        }
+
+        let assert_projection = |keys: &dyn EntityKeys, canonical: &str, aliases: &[&str]| {
+            let (name, spellings) = entity_spellings_inside_wtxn(&wtxn, keys, id)
+                .unwrap()
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                name, canonical,
+                "canonical name follows live stated precedence"
+            );
+            assert_eq!(spellings, aliases);
+            let full = entity_get_inside_wtxn(&wtxn, keys, id).unwrap().unwrap();
+            assert_eq!(full.canonical_name, Some(name));
+            assert_eq!(full.aliases, spellings);
+        };
+        assert_projection(
+            &keys,
+            "Meridian Observatory",
+            &["Meridian Labs", "Archive Annex", "Hilltop Pavilion"],
+        );
+
+        crate::entity::lifecycle::entity_forget_memory(&wtxn, &keys, scope, MemoryId::from_raw(5))
+            .unwrap();
+        assert_projection(
+            &keys,
+            "Meridian Observatory",
+            &["Meridian Labs", "Hilltop Pavilion"],
+        );
+
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        assert_projection(&keys, "meridian labs", &[]);
+        assert!(keys.destroy_subject(other));
+        assert!(entity_spellings_inside_wtxn(&wtxn, &keys, id)
+            .unwrap()
+            .is_none());
+        assert!(entity_spellings_inside_wtxn(&wtxn, &keys, EntityId::new())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn candidate_spellings_check_indexes_after_a_stated_citation() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let id = put(&db, "Meridian Observatory");
+        let keys = fixture_entity_keys();
+        let wtxn = db.write_txn().unwrap();
+        entity_mention_record(
+            &wtxn,
+            &keys,
+            id,
+            &mention(2, NOW + 1, "Meridian Observatory"),
+        )
+        .unwrap();
+        let missing = {
+            let spellings = entity_mentions_inside_wtxn(&wtxn, id).unwrap();
+            let citations = WriteMentionCitations::open(&wtxn).unwrap();
+            let entries = citations
+                .for_spelling(test_scope(), &spellings[0])
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(entries.len(), 2);
+            entries[1].by_memory_key()
+        };
+        assert!(wtxn
+            .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
+            .unwrap()
+            .remove(&missing)
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            entity_spellings_inside_wtxn(&wtxn, &keys, id),
+            Err(EntityOpError::MentionIndexCorrupt)
+        ));
+        assert!(matches!(
+            entity_get_inside_wtxn(&wtxn, &keys, id),
+            Err(EntityOpError::MentionIndexCorrupt)
+        ));
     }
 
     /// An active memory row for `memory` in the test scope.

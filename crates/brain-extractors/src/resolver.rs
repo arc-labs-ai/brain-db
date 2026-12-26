@@ -93,9 +93,10 @@ use brain_embed::Dispatcher;
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_index::VECTOR_DIM;
 use brain_metadata::entity::ops::{
-    entity_canonical_name_inside_wtxn, entity_get_inside_wtxn, entity_identity_get_inside_wtxn,
-    entity_mention_record, entity_put, entity_resolve_canonical_all_types_wtxn, entity_vector_put,
-    name_tag_of, normalize_name, EntityOpError, MentionWrite, MERGE_REDIRECT_MAX_HOPS,
+    entity_canonical_name_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
+    entity_put, entity_resolve_canonical_all_types_wtxn, entity_spellings_inside_wtxn,
+    entity_vector_put, name_tag_of, normalize_name, EntityOpError, MentionWrite,
+    MERGE_REDIRECT_MAX_HOPS,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
 use brain_metadata::entity::trigram::{
@@ -415,14 +416,12 @@ fn trigram_set_for_entity(
     ctx: &MentionContext<'_>,
     entity_id: EntityId,
 ) -> Result<HashSet<[u8; 3]>, ResolverError> {
-    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, entity_id)? else {
+    let Some(spellings) = entity_spellings_inside_wtxn(wtxn, ctx.keys, entity_id)? else {
         return Ok(HashSet::new());
     };
-    let Some(name) = e.canonical_name.as_deref() else {
-        return Ok(HashSet::new());
-    };
-    let mut out = trigrams::extract_trigrams(&normalize_name(name));
-    for alias in &e.aliases {
+    let (name, aliases) = spellings.into_parts();
+    let mut out = trigrams::extract_trigrams(&normalize_name(&name));
+    for alias in &aliases {
         out.extend(trigrams::extract_trigrams(&normalize_name(alias)));
     }
     Ok(out)
@@ -1825,16 +1824,14 @@ fn read_candidate_view(
     id: EntityId,
     entity_type_qname: &str,
 ) -> Result<Option<LlmCandidateView>, ResolverError> {
-    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, id)? else {
+    let Some(spellings) = entity_spellings_inside_wtxn(wtxn, ctx.keys, id)? else {
         return Ok(None);
     };
-    let Some(canonical_name) = e.canonical_name else {
-        return Ok(None);
-    };
+    let (canonical_name, aliases) = spellings.into_parts();
     Ok(Some(LlmCandidateView {
         entity_id: id,
         canonical_name,
-        aliases: e.aliases,
+        aliases,
         entity_type_name: qname_to_type_name(entity_type_qname).to_string(),
     }))
 }
@@ -1867,7 +1864,7 @@ mod tests {
     }
 
     use brain_core::EntityType;
-    use brain_metadata::entity::ops::entity_get;
+    use brain_metadata::entity::ops::{entity_get, entity_get_inside_wtxn};
     use brain_metadata::MetadataDb;
     use tempfile::TempDir;
 
