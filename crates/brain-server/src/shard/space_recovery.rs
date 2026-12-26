@@ -6735,7 +6735,7 @@ mod tests {
         };
         use brain_metadata::system_schema::system_declarations;
         use brain_metadata::{
-            apply_space_derivation_in_txn, AdmissionInput, DerivationSettlement, EntityKeys,
+            apply_space_derivation_in_txn, AdmissionInput, DerivationSettlement,
             SpaceDerivationOutcome, SpaceDerivationReceipt,
         };
         use brain_protocol::schema::{parse_schema, validator::validate_composed};
@@ -6766,7 +6766,7 @@ define predicate met {
         /// Runs `f` against the target generation's records and entity keys.
         fn with_generation<T>(
             fixture: &Fixture,
-            f: impl FnOnce(SpaceIdentity, &MetadataDb, &dyn EntityKeys) -> T,
+            f: impl FnOnce(SpaceIdentity, &MetadataDb, &GenerationReadKeys) -> T,
         ) -> T {
             let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
             let generation = fixture
@@ -6774,14 +6774,13 @@ define predicate met {
                 .open_generation_custody_existing(&fixture.paths)
                 .unwrap();
             let (_, mut generation, ring) = generation.into_parts();
-            let (keystore, ring) = (&mut generation, ring.as_ref());
             let selected = select_active_space(
                 &control,
                 &fixture.catalog,
                 fixture.namespace,
                 SpaceId::from([DIRTY_TARGET; 16]),
-                keystore,
-                ring,
+                &mut generation,
+                &ring,
                 LIMIT,
             )
             .unwrap();
@@ -6792,8 +6791,14 @@ define predicate met {
             let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
             let identity = placement.intent().identity();
             let (db, _pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
-            let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
-            let keys = root.entity_keys(binding).unwrap();
+            let keys = GenerationReadKeys::open(
+                identity,
+                binding,
+                ring,
+                Arc::new(generation),
+                NonZeroUsize::MIN,
+            )
+            .unwrap();
             f(identity, &db, &keys)
         }
 

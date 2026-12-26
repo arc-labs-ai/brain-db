@@ -894,3 +894,344 @@ fn merge_beyond_one_publication_is_refused_and_leaves_the_batch_unchanged() {
     assert_eq!(op_count(refused), 1);
     assert_eq!(op_count(batch), limit);
 }
+
+mod entity_name_pages {
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use brain_core::{
+        Entity, EntityId, EntityTypeId, EvidenceRef, ExtractorId, MemoryId, MemoryKind, Polarity,
+        PredicateId, SessionId, SourceGroup, Statement, StatementId, StatementKind,
+        StatementObject, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_crypto::{
+        generate_kek, GenerationBindingId, GenerationKeyNames, GenerationKeyReader,
+        GenerationKeystore, KeyRing, KeystoreError, LogSigner, MemoryReplica, NameTagMacKey,
+    };
+    use brain_metadata::entity::ops::{entity_put_named, entity_tombstone};
+    use brain_metadata::entity::types::entity_type_intern;
+    use brain_metadata::schema::predicate::predicate_intern_or_get;
+    use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::{
+        DeclScope, GenerationReadKeys, GenerationRootKeys, LexicalSubject, MetadataDb,
+    };
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use parking_lot::RwLock;
+    use tempfile::TempDir;
+
+    use super::super::{
+        page_entity_names, project_lexical_subject, project_lexical_subject_with_names,
+        scoped_entity_name, RowScope, ENTITY_NAME_MAX_BYTES,
+    };
+    use super::{home_space, NS};
+
+    struct Custody(RwLock<GenerationKeystore<Arc<MemoryReplica>>>);
+
+    impl GenerationKeyReader for Custody {
+        fn payload_ring(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+            subject: Option<&str>,
+        ) -> Result<KeyRing, KeystoreError> {
+            self.0.read().payload_ring(ring, names, binding, subject)
+        }
+
+        fn name_tag_mac_key(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<NameTagMacKey, KeystoreError> {
+            self.0.read().name_tag_mac_key(ring, names, binding)
+        }
+    }
+
+    struct Records {
+        db: MetadataDb,
+        keys: GenerationReadKeys,
+        custody: Arc<Custody>,
+        ring: Arc<KeyRing>,
+        signer: LogSigner,
+        entity_type: EntityTypeId,
+        predicate: PredicateId,
+        source: MemoryId,
+        _dir: TempDir,
+    }
+
+    impl Records {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+            let identity = SpaceIdentity::new(
+                NamespaceUuid::from_bytes([1; 16]),
+                home_space(),
+                brain_core::SpaceId::new().0,
+            )
+            .unwrap();
+            let ring = Arc::new(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+            let signer = LogSigner::generate().unwrap();
+            let mut custody = GenerationKeystore::create(
+                &dir.path().join("custody"),
+                Arc::new(MemoryReplica::new()),
+                signer.verifier(),
+            )
+            .unwrap();
+            let mut root = GenerationRootKeys::new(identity, &mut custody, &ring).unwrap();
+            let binding = root.mint_root().unwrap().binding();
+            for subject in [None, Some(FIXTURE_SUBJECT)] {
+                root.admit_payload_key(binding, subject).unwrap();
+            }
+            let custody = Arc::new(Custody(RwLock::new(custody)));
+            let keys = GenerationReadKeys::open(
+                identity,
+                binding,
+                ring.clone(),
+                custody.clone(),
+                NonZeroUsize::MIN,
+            )
+            .unwrap();
+            let source = MemoryId::pack(NS.raw(), 1, 1);
+            let text = b"evidence";
+            let row = MemoryMetadata::new_active(
+                source,
+                NS,
+                identity.space(),
+                SessionId::NONE,
+                1,
+                1,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                text.len() as u32,
+                1,
+            );
+            let txn = db.write_txn().unwrap();
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(source.to_be_bytes(), &row)
+                .unwrap();
+            brain_metadata::tables::memory_payload::put_text_self_scoped(
+                &txn,
+                Some(&keys),
+                source,
+                text,
+            )
+            .unwrap();
+            let predicate =
+                predicate_intern_or_get(&txn, DeclScope::base("fixture"), "tracks", 0, 0).unwrap();
+            let entity_type = entity_type_intern(
+                &txn,
+                brain_metadata::TypeScope::base(NS.raw()),
+                "fixture:Tracked",
+                Vec::new(),
+                0,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+
+            Self {
+                db,
+                keys,
+                custody,
+                ring,
+                signer,
+                entity_type,
+                predicate,
+                source,
+                _dir: dir,
+            }
+        }
+
+        fn scope(&self) -> RowScope {
+            RowScope::new(NS, self.keys.identity().space())
+        }
+
+        fn forget_subject(&self) {
+            let mut custody = self.custody.0.write();
+            let mut root =
+                GenerationRootKeys::new(self.keys.identity(), &mut custody, &self.ring).unwrap();
+            root.destroy_subject_payload(&self.signer, self.keys.binding(), FIXTURE_SUBJECT, 1)
+                .unwrap();
+            self.keys.forget_subject(FIXTURE_SUBJECT);
+        }
+
+        fn entity(&self, name: &str) -> EntityId {
+            let id = EntityId::new();
+            let row = Entity::new_active(id, self.entity_type, name.into(), name.into(), 0);
+            let txn = self.db.write_txn().unwrap();
+            entity_put_named(
+                &txn,
+                &self.keys,
+                self.scope(),
+                &row,
+                Some(FIXTURE_SUBJECT),
+                SessionId::NONE,
+                self.source,
+                1,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            id
+        }
+
+        fn cite_from(&self, facts: &[(EntityId, EntityId)]) -> MemoryId {
+            let txn = self.db.statement_write_txn().unwrap();
+            for &(subject, object) in facts {
+                let statement = Statement::new_root(
+                    StatementId::new(),
+                    StatementKind::Fact,
+                    SubjectRef::Entity(subject),
+                    self.predicate,
+                    StatementObject::Entity(object),
+                    Polarity::Affirmed,
+                    TrustTier::Asserted,
+                    WriterChannel::first_party(1),
+                    1.0,
+                    EvidenceRef::inline_from_slice(&[
+                        brain_core::nodes::statement::EvidenceEntry::from_parts(
+                            self.source,
+                            SourceGroup::from_group_id(1),
+                            1.0,
+                            1,
+                            ExtractorId::default(),
+                        ),
+                    ]),
+                    ExtractorId::default(),
+                    0,
+                    1,
+                );
+                txn.create_authored_fact(self.scope(), SessionId::NONE, &statement, &self.keys, 1)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+            self.source
+        }
+    }
+
+    #[test]
+    fn statement_page_reuses_both_name_roles_and_preserves_source_fanout() {
+        let records = Records::new();
+        let pivot = records.entity("anchor");
+        let leaves: Vec<_> = (0..8)
+            .map(|index| records.entity(&format!("leaf{index}")))
+            .collect();
+        let facts: Vec<_> = leaves
+            .iter()
+            .enumerate()
+            .map(|(index, &leaf)| {
+                if index % 2 == 0 {
+                    (pivot, leaf)
+                } else {
+                    (leaf, pivot)
+                }
+            })
+            .collect();
+        let source = LexicalSubject::Source(records.cite_from(&facts));
+        let txn = records.db.read_txn().unwrap();
+        let scope = records.scope();
+        let identity = records.keys.identity();
+        let pivot_reads = Cell::new(0);
+        let leaf_reads = Cell::new(0);
+        let name = page_entity_names(
+            1,
+            || records.keys.custody_revision(),
+            |entity| {
+                let count = if entity == pivot {
+                    &pivot_reads
+                } else {
+                    &leaf_reads
+                };
+                count.set(count.get() + 1);
+                scoped_entity_name(&txn, scope, &records.keys, entity)
+            },
+        );
+
+        let (expected, expected_count) =
+            project_lexical_subject(&txn, identity, scope, &records.keys, source).unwrap();
+        let (actual, count) =
+            project_lexical_subject_with_names(&txn, identity, scope, &records.keys, source, &name)
+                .unwrap();
+        assert_eq!(expected_count, facts.len() as u64);
+        assert_eq!(count, expected_count);
+        assert_eq!(actual.facts, expected.facts);
+        assert_eq!(actual.derived, expected.derived);
+        assert_eq!(actual.removed_sources, expected.removed_sources);
+        assert_eq!(actual.removed_facts, expected.removed_facts);
+        assert_eq!(pivot_reads.get(), 1, "both roles share one scoped name");
+        assert_eq!(leaf_reads.get(), leaves.len());
+
+        let before = leaf_reads.get();
+        for &leaf in &leaves {
+            assert!(name(leaf).unwrap().is_some());
+        }
+        assert_eq!(
+            leaf_reads.get() - before,
+            leaves.len() - 1,
+            "one pending source has two name slots"
+        );
+
+        let update = records.db.write_txn().unwrap();
+        entity_tombstone(&update, &records.keys, pivot).unwrap();
+        update.commit().unwrap();
+        let later = records.db.read_txn().unwrap();
+        let new_name = page_entity_names(
+            1,
+            || records.keys.custody_revision(),
+            |entity| scoped_entity_name(&later, scope, &records.keys, entity),
+        );
+        assert_eq!(name(pivot).unwrap().as_deref(), Some("anchor"));
+        assert_eq!(new_name(pivot).unwrap(), None);
+    }
+
+    #[test]
+    fn statement_page_drops_revoked_names_in_a_pinned_snapshot() {
+        let records = Records::new();
+        let entity = records.entity("anchored");
+        let txn = records.db.read_txn().unwrap();
+        let lookup = |entity| scoped_entity_name(&txn, records.scope(), &records.keys, entity);
+        let name = page_entity_names(1, || records.keys.custody_revision(), lookup);
+
+        assert_eq!(name(entity).unwrap().as_deref(), Some("anchored"));
+        // A lookup opened before the fence can finish, but must not retain its result.
+        let racing = page_entity_names(
+            1,
+            || records.keys.custody_revision(),
+            |entity| {
+                let before = lookup(entity)?;
+                if before.is_some() {
+                    records.forget_subject();
+                }
+                Ok(before)
+            },
+        );
+        assert_eq!(racing(entity).unwrap().as_deref(), Some("anchored"));
+        assert_eq!(lookup(entity).unwrap(), None);
+        assert_eq!(racing(entity).unwrap(), None);
+        assert_eq!(name(entity).unwrap(), None);
+    }
+
+    #[test]
+    fn statement_page_passes_through_names_over_the_retention_limit() {
+        let entity = EntityId::new();
+        let oversized = "x".repeat(ENTITY_NAME_MAX_BYTES + 1);
+        let reads = Cell::new(0);
+        let name = page_entity_names(
+            1,
+            || (),
+            |_| {
+                reads.set(reads.get() + 1);
+                Ok(Some(oversized.clone()))
+            },
+        );
+
+        assert_eq!(name(entity).unwrap().as_ref(), Some(&oversized));
+        assert_eq!(name(entity).unwrap().as_ref(), Some(&oversized));
+        assert_eq!(reads.get(), 2);
+    }
+}

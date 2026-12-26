@@ -830,6 +830,12 @@ impl GenerationReadKeys {
         Ok(cache.insert(key))
     }
 
+    /// A generation-local fence for scoped reads that retain decrypted values.
+    #[must_use]
+    pub fn custody_revision(&self) -> impl Copy + Eq {
+        self.payloads.lock().forgets
+    }
+
     /// Drop `subject`'s cached ring once its key is destroyed. Later lookups
     /// go to custody, which refuses a destroyed key, and a ring a lookup
     /// opened before this call is not cached. Readers already holding the

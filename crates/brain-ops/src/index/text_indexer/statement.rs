@@ -6,12 +6,13 @@
 //! document is only ever written to its own space's index.
 
 use redb::ReadableTable;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::{MemoryId, NamespaceId, SpaceId, Statement, StatementId, StatementKind};
+use brain_core::{EntityId, MemoryId, NamespaceId, SpaceId, Statement, StatementId, StatementKind};
 use brain_index::tantivy_shard::statements_schema;
 use brain_index::{
     schema_payload_json, IndexHandle, LexicalGenerationIdentity, SpaceAddress, StatementTail,
@@ -21,8 +22,8 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::tables::statement::{OpenStatementRows, StatementMetadata};
 use brain_metadata::{
     memory_evidenced_statements, pending_lexical_changes, DerivedDocumentKind,
-    DerivedSearchDocument, EntityKeys, LexicalSubject, SettlementError, SpaceStatementDocument,
-    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_STATEMENTS,
+    DerivedSearchDocument, EntityKeys, EntityOpError, GenerationReadKeys, LexicalSubject,
+    SettlementError, SpaceStatementDocument, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_STATEMENTS,
 };
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use flume::{bounded, Receiver, Sender};
@@ -35,6 +36,7 @@ use tracing::Instrument as _;
 use tracing::{error, warn};
 
 use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
+use crate::handlers::limits::ENTITY_NAME_MAX_BYTES;
 
 /// Per-shard event consumed by the statement text indexer.
 #[derive(Debug, Clone)]
@@ -1407,7 +1409,8 @@ pub fn statement_document(
     let memories = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|error| error.to_string())?;
-    let fact = project_fact_row(&rtxn, scope, keys, &memories, id, &row)
+    let name = |entity| scoped_entity_name(&rtxn, scope, keys, entity);
+    let fact = project_fact_row(&rtxn, scope, &name, &memories, id, &row)
         .map_err(|error| error.to_string())?;
     Ok(Some(fact.map_or_else(
         || StatementTextOp::Delete {
@@ -1448,18 +1451,30 @@ pub fn canonical_fact_document(
     keys: &dyn EntityKeys,
     id: StatementId,
 ) -> Result<Option<CanonicalFactDocument>, StatementProjectionError> {
+    let name = |entity| scoped_entity_name(rtxn, scope, keys, entity);
+    read_fact_document(rtxn, scope, &name, id)
+}
+
+type EntityName = Result<Option<String>, EntityOpError>;
+
+fn read_fact_document(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    name: &impl Fn(EntityId) -> EntityName,
+    id: StatementId,
+) -> Result<Option<CanonicalFactDocument>, StatementProjectionError> {
     let table = rtxn.open_statement_rows()?;
     let Some(row) = table.get(id.to_bytes())? else {
         return Ok(None);
     };
     let memories = rtxn.open_table(MEMORIES_TABLE)?;
-    project_fact_row(rtxn, scope, keys, &memories, id, &row.value())
+    project_fact_row(rtxn, scope, name, &memories, id, &row.value())
 }
 
 fn project_fact_row(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
-    keys: &dyn EntityKeys,
+    name: &impl Fn(EntityId) -> EntityName,
     memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
     id: StatementId,
     row: &StatementMetadata,
@@ -1490,11 +1505,8 @@ fn project_fact_row(
 
     let statement = brain_metadata::tables::statement::statement_from_metadata(row)
         .ok_or(StatementProjectionError::InvalidFact)?;
-    let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
-        &statement,
-        |entity| scoped_entity_name(rtxn, scope, keys, entity),
-        |entity| scoped_entity_name(rtxn, scope, keys, entity),
-    )?
+    let Some((subject_name, object_text)) =
+        SpaceStatementDocument::project_text(&statement, name, name)?
     else {
         return Ok(None);
     };
@@ -1522,14 +1534,43 @@ fn scoped_entity_name(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     keys: &dyn EntityKeys,
-    id: brain_core::EntityId,
-) -> Result<Option<String>, brain_metadata::EntityOpError> {
+    id: EntityId,
+) -> EntityName {
     let entity = brain_metadata::entity::ops::entity_identity_get(rtxn, id)?;
     if !entity.is_some_and(|row| row.scope() == scope && !row.is_tombstoned()) {
         return Ok(None);
     }
     brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
         .map(|name| name.map(|name| name.canonical_name))
+}
+
+/// Reuse admitted names only within the snapshot page captured by `lookup`.
+fn page_entity_names<R: Copy + Eq>(
+    pending: usize,
+    revision: impl Fn() -> R,
+    lookup: impl Fn(EntityId) -> EntityName,
+) -> impl Fn(EntityId) -> EntityName {
+    // A fact names at most one subject and one object.
+    let capacity = pending.saturating_mul(2);
+    let current = Cell::new(revision());
+    let names = RefCell::new(HashMap::<EntityId, String>::new());
+    move |id| {
+        let before = revision();
+        let mut names = names.borrow_mut();
+        if current.replace(before) != before {
+            names.clear();
+        }
+        if let Some(name) = names.get(&id) {
+            return Ok(Some(name.clone()));
+        }
+        let name = lookup(id)?;
+        if let Some(admitted) = name.as_ref().filter(|name| {
+            names.len() < capacity && name.len() <= ENTITY_NAME_MAX_BYTES && revision() == before
+        }) {
+            names.insert(id, admitted.clone());
+        }
+        Ok(name)
+    }
 }
 
 fn scoped_live_memory(
@@ -1603,6 +1644,18 @@ pub fn project_lexical_subject(
     keys: &dyn EntityKeys,
     subject: LexicalSubject,
 ) -> Result<(StatementTextBatch, u64), StatementPublicationError> {
+    let name = |entity| scoped_entity_name(txn, scope, keys, entity);
+    project_lexical_subject_with_names(txn, identity, scope, keys, subject, &name)
+}
+
+fn project_lexical_subject_with_names(
+    txn: &redb::ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    subject: LexicalSubject,
+    name: &impl Fn(EntityId) -> EntityName,
+) -> Result<(StatementTextBatch, u64), StatementPublicationError> {
     let (sources, statements) = match subject {
         LexicalSubject::Source(memory) => (
             vec![memory],
@@ -1614,7 +1667,7 @@ pub fn project_lexical_subject(
     let mut facts = Vec::new();
     let mut removed = Vec::new();
     for id in statements {
-        match canonical_fact_document(txn, scope, keys, id)? {
+        match read_fact_document(txn, scope, name, id)? {
             Some(document) => facts.push(document),
             None => removed.push(id),
         }
@@ -1656,7 +1709,7 @@ pub fn read_statement_tail(
     txn: &redb::ReadTransaction,
     identity: SpaceIdentity,
     scope: RowScope,
-    keys: &dyn EntityKeys,
+    keys: &GenerationReadKeys,
 ) -> Result<StatementTail, StatementTailError> {
     // One page holds as many changes as one statement publication can write facts.
     const PAGE: usize = MAX_DERIVATIONS_PER_RECORD * MAX_DERIVED_STATEMENTS;
@@ -1682,6 +1735,11 @@ pub fn read_statement_tail(
     let mut documents = Vec::new();
     loop {
         let after = pending.last().copied();
+        let name = page_entity_names(
+            pending.len(),
+            || keys.custody_revision(),
+            |entity| scoped_entity_name(txn, scope, keys, entity),
+        );
         for change in pending {
             let subject = change.subject();
             let first = match subject {
@@ -1691,7 +1749,8 @@ pub fn read_statement_tail(
             if !first {
                 continue;
             }
-            let (batch, _) = project_lexical_subject(txn, identity, scope, keys, subject)?;
+            let (batch, _) =
+                project_lexical_subject_with_names(txn, identity, scope, keys, subject, &name)?;
             sources.extend(batch.removed_sources);
             facts.extend(batch.removed_facts);
             for fact in batch.facts {
@@ -1782,10 +1841,11 @@ pub fn visit_statement_documents(
     let memories = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(StatementProjectionError::from)?;
+    let name = |entity| scoped_entity_name(rtxn, scope, keys, entity);
     for entry in table.iter().map_err(StatementProjectionError::from)? {
         let (id, row) = entry.map_err(StatementProjectionError::from)?;
         let id = StatementId::from_bytes(id.value());
-        if let Some(document) = project_fact_row(rtxn, scope, keys, &memories, id, &row.value())? {
+        if let Some(document) = project_fact_row(rtxn, scope, &name, &memories, id, &row.value())? {
             visit(StatementTextOp::UpsertFact(document))?;
         }
     }
