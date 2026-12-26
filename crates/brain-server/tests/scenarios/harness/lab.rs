@@ -111,6 +111,7 @@ pub struct Setup {
     hints: bool,
     compose_attempts: u32,
     measured: bool,
+    similarity_links: bool,
 }
 
 impl Default for Setup {
@@ -120,6 +121,7 @@ impl Default for Setup {
             hints: true,
             compose_attempts: 3,
             measured: false,
+            similarity_links: true,
         }
     }
 }
@@ -147,6 +149,11 @@ impl Setup {
     /// Times the extractor applies one memory before it fails the stage.
     pub fn compose_attempts(mut self, attempts: u32) -> Self {
         self.compose_attempts = attempts;
+        self
+    }
+
+    pub fn without_similarity_links(mut self) -> Self {
+        self.similarity_links = false;
         self
     }
 }
@@ -317,10 +324,6 @@ impl Lab {
             turn,
             setup,
         }
-    }
-
-    pub async fn declare_schema(&self, space: Space, document: &str) {
-        crate::support_derived::declare_schema(&self.server, space, SUBJECT, document).await;
     }
 
     pub async fn space_client(&self, space: Space, permissions: u32) -> Client {
@@ -782,6 +785,7 @@ async fn start(
 ) -> Server {
     let detector = setup.hints.then(|| Arc::new(NameHints(Arc::clone(hints))));
     let attempts = setup.compose_attempts;
+    let similarity_links = setup.similarity_links;
     support_harness::start_with_statement_vectors_and_provider(
         data,
         embedder.clone(),
@@ -796,6 +800,9 @@ async fn start(
             cfg.retrieval.query_embed_hedge_ms = 0;
             cfg.workers.extractor.interval_ms = 50;
             cfg.workers.extractor.max_apply_attempts_per_memory = attempts;
+            if !similarity_links {
+                cfg.workers.auto_edge.enabled = false;
+            }
         },
         move |spawn| match &detector {
             Some(detector) => spawn.with_fixture_classifier(detector.clone()),

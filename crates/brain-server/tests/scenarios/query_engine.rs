@@ -24,7 +24,7 @@ use brain_planner::query::{
 };
 use brain_protocol::{
     EvidenceRefWire, RequestBody, ResolvedCell, ResponseBody, StatementCreateRequest,
-    StatementKindWire, StatementObjectWire, WantWire,
+    StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -47,7 +47,7 @@ const ENTITY: ScalarType = ScalarType::Identity(IdentityType::Entity);
 const SUBJECT: &str = "claims-by-subject";
 const OBJECT: &str = "claims-by-object";
 const CLAIMS: &str = "claims";
-const CORROBORATED: &str = "corroborated_link";
+const CORROBORATED: &str = "corroborated_preference";
 const NAMES: [&str; 7] = ["Aster", "Birch", "Cedar", "Dahlia", "Elm", "Fir", "Ginkgo"];
 
 #[derive(Clone, Copy, Debug)]
@@ -797,15 +797,6 @@ async fn generated_large_plans_respect_work_and_visibility() {
                 .map(move |predicate| (from, to, predicate))
         })
     }));
-    let lab = Lab::boot(Setup::default()).await;
-    lab.declare_schema(
-        SPACE,
-        &format!(
-            "namespace {}\ndefine predicate {CORROBORATED} {{ kind: Fact object: Any }}",
-            SPACE.namespace
-        ),
-    )
-    .await;
     let Fixture {
         mut lab,
         names,
@@ -813,7 +804,12 @@ async fn generated_large_plans_respect_work_and_visibility() {
         namespace,
         old,
         ..
-    } = populate(lab, &workload, true).await;
+    } = populate(
+        Lab::boot(Setup::default().without_similarity_links()).await,
+        &workload,
+        true,
+    )
+    .await;
     let mut overflow_sources = Vec::new();
     for batch in (0..MEMORIES).step_by(BATCH) {
         let memories: Vec<_> = (batch..(batch + BATCH).min(MEMORIES))
@@ -835,7 +831,7 @@ async fn generated_large_plans_respect_work_and_visibility() {
     }
     let from = crate::harness::noon_nanos("2025-01-01");
     let until = crate::harness::noon_nanos("2025-01-02");
-    let overflow = extend_evidence(&lab, names[5], names[6], from, until, &overflow_sources).await;
+    let overflow = extend_evidence(&lab, names[5], from, until, &overflow_sources).await;
     native_cell(&mut lab, old.0, &old.1, None).await;
     let walk = Walk {
         seed: names[0],
@@ -970,8 +966,7 @@ async fn generated_large_plans_respect_work_and_visibility() {
 
 async fn extend_evidence(
     lab: &Lab,
-    from: Key,
-    to: Key,
+    subject: Key,
     valid_from: u64,
     valid_until: u64,
     sources: &[u128],
@@ -983,9 +978,9 @@ async fn extend_evidence(
     for chunk in sources.chunks(brain_core::nodes::statement::INLINE_EVIDENCE_CAP) {
         let (_, response) = writer
             .call(RequestBody::StatementCreate(StatementCreateRequest {
-                subject: from,
-                object: StatementObjectWire::EntityRef(to),
-                kind: StatementKindWire::Fact,
+                subject,
+                object: StatementObjectWire::Value(StatementValueWire::Text("Birch".into())),
+                kind: StatementKindWire::Preference,
                 predicate: format!("{}:{CORROBORATED}", SPACE.namespace),
                 confidence: 1.0,
                 evidence: EvidenceRefWire::Inline(
@@ -1001,7 +996,7 @@ async fn extend_evidence(
             }))
             .await;
         let ResponseBody::StatementCreate(created) = response else {
-            panic!("citing another source must publish the edge: {response:?}");
+            panic!("citing another source must publish the claim: {response:?}");
         };
         assert!(claim.is_none_or(|prior| prior == created.statement_id));
         claim = Some(created.statement_id);

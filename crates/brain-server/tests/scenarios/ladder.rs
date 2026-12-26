@@ -406,7 +406,7 @@ async fn multi_hop_recall_finds_where_the_colleague_lives() {
         .name("Node Sagan", Kind::Thing)
         .name("Sector Vega", Kind::Place);
     let source = lab
-        .write(&Memory::new(&format!("{first}. {second}.")), &composition)
+        .write(&Memory::new(format!("{first}. {second}.")), &composition)
         .await
         .settled();
     let mut request =
