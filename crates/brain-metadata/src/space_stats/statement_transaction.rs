@@ -57,6 +57,8 @@ struct RecordPublication {
 enum RecordPublicationError {
     #[error("record publication transaction spans more than one space")]
     MixedScope,
+    #[error("physical maintenance cannot publish a logical record")]
+    PhysicalMaintenance,
     #[error(
         "record publication at WAL position {lsn}:{ordinal} does not advance the space frontier"
     )]
@@ -216,10 +218,28 @@ impl MetadataDb {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePurpose {
+    Publication,
+    PhysicalMaintenance,
+}
+
+struct WritePurposeGuard<'a> {
+    purpose: &'a Cell<WritePurpose>,
+    previous: WritePurpose,
+}
+
+impl Drop for WritePurposeGuard<'_> {
+    fn drop(&mut self) {
+        self.purpose.set(self.previous);
+    }
+}
+
 pub struct StatementWriteTransaction {
     txn: WriteTransaction,
     commit_mode: CommitMode,
     publication: Cell<Option<RecordPublication>>,
+    purpose: Cell<WritePurpose>,
     history_retention: HistoryRetention,
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
@@ -252,6 +272,7 @@ impl StatementWriteTransaction {
             txn: commit_mode.begin(db)?,
             commit_mode: commit_mode.clone(),
             publication: Cell::new(None),
+            purpose: Cell::new(WritePurpose::Publication),
             history_retention,
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
@@ -296,6 +317,36 @@ impl StatementWriteTransaction {
         self.history_retention
     }
 
+    /// Reclaim and retention work may rewrite physical rows and indexes
+    /// without creating logical versions.
+    pub fn with_physical_maintenance<T>(&self, apply: impl FnOnce(&Self) -> T) -> T {
+        let _restore = WritePurposeGuard {
+            purpose: &self.purpose,
+            previous: self.purpose.replace(WritePurpose::PhysicalMaintenance),
+        };
+        apply(self)
+    }
+
+    fn stored_publication(
+        &self,
+        scope: RowScope,
+    ) -> Result<Option<PublicationPosition>, StorageError> {
+        let table = self
+            .txn
+            .open_table(RECORD_PUBLICATIONS)
+            .map_err(storage_error)?;
+        let key = space_key(scope.namespace_id, scope.space_id_bytes);
+        let stored = table.get(key)?;
+        Ok(stored.map(|value| value.value()))
+    }
+
+    /// A replayed single-operation phase is covered by the committed frontier.
+    pub fn covers_replayed_phase(&self, scope: RowScope, lsn: Lsn) -> Result<bool, StorageError> {
+        Ok(self
+            .stored_publication(scope)?
+            .is_some_and(|(_, wal, _)| wal >= lsn.raw()))
+    }
+
     /// Stage one applied member at its prepared WAL coordinate. Returns the
     /// effective recorded instant for history published by that record.
     pub fn stage_record_publication(
@@ -306,18 +357,13 @@ impl StatementWriteTransaction {
         prepared_at: u64,
     ) -> Result<u64, StorageError> {
         let result = (|| {
+            if self.purpose.get() == WritePurpose::PhysicalMaintenance {
+                return Err(storage_error(RecordPublicationError::PhysicalMaintenance));
+            }
             let previous = match self.publication.get() {
                 Some(staged) if staged.scope == scope => Some(staged.position),
                 Some(_) => return Err(storage_error(RecordPublicationError::MixedScope)),
-                None => {
-                    let table = self
-                        .txn
-                        .open_table(RECORD_PUBLICATIONS)
-                        .map_err(storage_error)?;
-                    let key = space_key(scope.namespace_id, scope.space_id_bytes);
-                    let stored = table.get(key)?;
-                    stored.map(|value| value.value())
-                }
+                None => self.stored_publication(scope)?,
             };
             let lsn = lsn.raw();
             let incoming = RecordStamp::new(prepared_at, lsn, ordinal);

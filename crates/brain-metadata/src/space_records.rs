@@ -671,7 +671,9 @@ impl PublishedSpaceRecords {
         budget: NonZeroUsize,
     ) -> Result<usize, SpaceRecordsError> {
         Self::read_records_owner(&txn)?.ok_or(SpaceRecordsError::MissingOwnerRecord)?;
-        let removed = crate::prune_history(&txn, txn.history_retention(), now, budget)?;
+        let removed = txn.with_physical_maintenance(|txn| {
+            crate::prune_history(txn, txn.history_retention(), now, budget)
+        })?;
         if removed != 0 {
             txn.commit().map_err(SpaceRecordsError::HistoryCommit)?;
         }

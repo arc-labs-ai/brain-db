@@ -93,6 +93,15 @@ pub fn reclaim_in_txn(
     p: &ReclaimPayload,
     row: Option<&MemoryMetadata>,
 ) -> Result<(), MetadataSinkError> {
+    wtxn.with_physical_maintenance(|wtxn| reclaim_physical_rows(wtxn, lsn, p, row))
+}
+
+fn reclaim_physical_rows(
+    wtxn: &StatementWriteTransaction,
+    lsn: u64,
+    p: &ReclaimPayload,
+    row: Option<&MemoryMetadata>,
+) -> Result<(), MetadataSinkError> {
     let key = p.memory_id.to_be_bytes();
     memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
     if let Some(row) = row {
@@ -1053,6 +1062,11 @@ mod tests {
         let entries = evidence_entries(1);
         let victim = entries[0].memory_id;
         let before = seed_evidence_claim(&db, entries);
+        let scope = before.scope();
+        let txn = db.statement_write_txn().unwrap();
+        txn.stage_record_publication(scope, brain_storage::wal::Lsn(1), 0, TS)
+            .unwrap();
+        txn.commit().unwrap();
         let payload = WalPayload::Reclaim(ReclaimPayload {
             slot_id: victim.slot(),
             old_version: victim.version(),
@@ -1060,7 +1074,7 @@ mod tests {
             memory_id: victim,
             at_unix_nanos: TS + 1,
         });
-        db.apply(1, TS + 1_000_000_000, &payload).unwrap();
+        db.apply(2, TS + 1_000_000_000, &payload).unwrap();
         let after = {
             let rtxn = db.read_txn().unwrap();
             let table = rtxn.open_statement_rows().unwrap();
@@ -1072,8 +1086,13 @@ mod tests {
         assert_eq!(after.state_since_unix_nanos, TS + 1);
         assert_eq!(after.record_invalidated_at_unix_nanos, Some(TS + 1));
         assert_eq!(after.confidence, 0.0);
-        db.apply(1, TS + 2_000_000_000, &payload).unwrap();
+        db.apply(2, TS + 2_000_000_000, &payload).unwrap();
         let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            StatementWriteTransaction::published_record(&rtxn, scope).unwrap(),
+            Some((TS, 1, 0)),
+            "reclaim must leave the logical publication frontier intact"
+        );
         let table = rtxn.open_statement_rows().unwrap();
         assert_eq!(
             table

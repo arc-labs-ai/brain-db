@@ -18,7 +18,7 @@
 use crate::StatementWriteTransaction;
 use brain_core::{EntityId, StatementId, TombstoneReason};
 use brain_storage::recovery::MetadataSinkError;
-use brain_storage::wal::payload::PhaseBodyRecord;
+use brain_storage::wal::{payload::PhaseBodyRecord, Lsn};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::db::MetadataDb;
@@ -114,6 +114,36 @@ fn replay_schema_update(
     }
     schema_upload_with_mode(wtxn, &validated, b.space, b.created_at_unix_nanos, mode)?;
     Ok(())
+}
+
+struct ReplayedStatementPhase {
+    scope: RowScope,
+    lsn: Lsn,
+    prepared_at: u64,
+}
+
+impl ReplayedStatementPhase {
+    fn new(scope: RowScope, lsn: u64, prepared_at: u64) -> Self {
+        Self {
+            scope,
+            lsn: Lsn(lsn),
+            prepared_at,
+        }
+    }
+
+    fn already_published(
+        &self,
+        txn: &StatementWriteTransaction,
+    ) -> Result<bool, MetadataSinkError> {
+        txn.covers_replayed_phase(self.scope, self.lsn)
+            .map_err(transient)
+    }
+
+    fn publish(&self, txn: &StatementWriteTransaction) -> Result<(), MetadataSinkError> {
+        txn.stage_record_publication(self.scope, self.lsn, 0, self.prepared_at)
+            .map_err(transient)?;
+        Ok(())
+    }
 }
 
 impl MetadataDb {
@@ -575,7 +605,12 @@ impl MetadataDb {
     /// writes the overflow evidence row the statement cites, then
     /// `statement_create`s the row and stamps `IMPLICIT_PREDICATE` —
     /// mirroring the live apply path.
-    fn apply_statement_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_statement_create(
+        &self,
+        lsn: u64,
+        prepared_at: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_create decode: {e}")))?;
         let overflow = b
@@ -590,6 +625,10 @@ impl MetadataDb {
         // carries the owning scope verbatim.
         let scope = b.meta.scope();
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(scope, lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
             // The overflow row goes in BEFORE the create and OUTSIDE the
             // already-present guard. Before, because `statement_create`
@@ -677,6 +716,7 @@ impl MetadataDb {
                         if b.predicate_intern_hint.is_some() {
                             stamp_implicit_predicate(&wtxn, id)?;
                         }
+                        phase.publish(&wtxn)?;
                     }
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         // Every rejection the write path can itself produce is
@@ -709,7 +749,12 @@ impl MetadataDb {
 
     /// Replay a `StatementSupersede` body: flip the old row's chain and
     /// write the new statement, via `statement_supersede`.
-    fn apply_statement_supersede(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_statement_supersede(
+        &self,
+        lsn: u64,
+        prepared_at: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_supersede(body).map_err(|e| {
             MetadataSinkError::Corruption(format!("statement_supersede decode: {e}"))
         })?;
@@ -723,6 +768,10 @@ impl MetadataDb {
         })?;
         let old_id = StatementId::from(b.old_id);
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(b.new.scope(), lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
             // The replacement's overflow evidence, on the same terms as a
             // create's: `statement_supersede` inserts the new row through
@@ -767,7 +816,7 @@ impl MetadataDb {
                         wtxn.attach_authored_citations(scope, id, &citations)
                     });
                 match updated {
-                    Ok(_) => {}
+                    Ok(()) => phase.publish(&wtxn)?,
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -798,21 +847,29 @@ impl MetadataDb {
     /// the write path refused it — the row it names stays current — and a
     /// tombstone naming no row writes nothing. Either way one warning names
     /// the LSN and the statement id, and the boot completes.
-    fn apply_statement_tombstone(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_statement_tombstone(
+        &self,
+        lsn: u64,
+        prepared_at: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_tombstone(body).map_err(|e| {
             MetadataSinkError::Corruption(format!("statement_tombstone decode: {e}"))
         })?;
         let id = StatementId::from(b.id);
         let reason = TombstoneReason::from_u8(b.reason).unwrap_or(TombstoneReason::UserRequest);
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(b.scope(), lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
-            let owner = {
+            let before = {
                 let t = wtxn.open_statement_rows().map_err(transient)?;
-                let row: Option<StatementMetadata> =
-                    t.get(&id.to_bytes()).map_err(transient)?.map(|g| g.value());
-                row.map(|row| row.scope())
+                let row = t.get(&id.to_bytes()).map_err(transient)?;
+                row.map(|g| g.value())
             };
-            if names_another_tenants_row(owner, b.scope()) {
+            if names_another_tenants_row(before.as_ref().map(StatementMetadata::scope), b.scope()) {
                 tracing::warn!(
                     target: "brain_metadata::recovery",
                     lsn,
@@ -824,7 +881,13 @@ impl MetadataDb {
                 // A retracted row is physically reclaimed, so the record that
                 // retired it can outlive the row it names.
                 match statement_tombstone(&wtxn, id, reason, b.at_unix_nanos) {
-                    Ok(_) => {}
+                    Ok(()) => {
+                        let t = wtxn.open_statement_rows().map_err(transient)?;
+                        let after = t.get(&id.to_bytes()).map_err(transient)?.map(|g| g.value());
+                        if before != after {
+                            phase.publish(&wtxn)?;
+                        }
+                    }
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -883,6 +946,7 @@ impl MetadataDb {
     fn apply_statement_resolve_conflict(
         &self,
         lsn: u64,
+        prepared_at: u64,
         body: &[u8],
     ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_resolve_conflict(body).map_err(|e| {
@@ -892,6 +956,10 @@ impl MetadataDb {
         let predicate = brain_core::PredicateId(b.predicate_id);
         let survivor = StatementId::from(b.survivor);
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(b.scope(), lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
             let outcome = {
                 let t = wtxn
@@ -913,7 +981,7 @@ impl MetadataDb {
                         survivor,
                         b.at_unix_nanos,
                     ) {
-                        Ok(()) => {}
+                        Ok(()) => phase.publish(&wtxn)?,
                         Err(e) if statement_rejection_is_replayable(&e) => {
                             tracing::warn!(
                                 target: "brain_metadata::recovery",
@@ -962,11 +1030,20 @@ impl MetadataDb {
     /// A record whose target is already voided writes nothing — which is
     /// what makes a second replay indistinguishable from the first, and in
     /// particular keeps the reverts from running twice.
-    fn apply_statement_void(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_statement_void(
+        &self,
+        lsn: u64,
+        prepared_at: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_void(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_void decode: {e}")))?;
         let id = StatementId::from(b.id);
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(b.scope(), lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
             match void_statement(
                 &wtxn,
@@ -976,7 +1053,8 @@ impl MetadataDb {
                 &b.displaced,
                 b.at_unix_nanos,
             ) {
-                Ok(VoidOutcome::Voided { .. }) | Ok(VoidOutcome::AlreadyVoided) => {}
+                Ok(VoidOutcome::Voided { .. }) => phase.publish(&wtxn)?,
+                Ok(VoidOutcome::AlreadyVoided) => {}
                 Err(e) if statement_rejection_is_replayable(&e) => {
                     tracing::warn!(
                         target: "brain_metadata::recovery",
@@ -1009,7 +1087,12 @@ impl MetadataDb {
     ///
     /// A row already at the record's tier is left alone, so replaying the
     /// record twice is indistinguishable from replaying it once.
-    fn apply_statement_retier(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
+    fn apply_statement_retier(
+        &self,
+        lsn: u64,
+        prepared_at: u64,
+        body: &[u8],
+    ) -> Result<(), MetadataSinkError> {
         let b = decode_statement_retier(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_retier decode: {e}")))?;
         let id = StatementId::from(b.id);
@@ -1020,9 +1103,14 @@ impl MetadataDb {
             ))
         })?;
         let wtxn = self.statement_write_txn().map_err(transient)?;
+        let phase = ReplayedStatementPhase::new(b.scope(), lsn, prepared_at);
+        if phase.already_published(&wtxn)? {
+            return Ok(());
+        }
         {
             match retier_statement(&wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
-                Ok(RetierOutcome::Retiered { .. }) | Ok(RetierOutcome::AlreadyAtTier(_)) => {}
+                Ok(RetierOutcome::Retiered { .. }) => phase.publish(&wtxn)?,
+                Ok(RetierOutcome::AlreadyAtTier(_)) => {}
                 Err(e) if statement_rejection_is_replayable(&e) => {
                     tracing::warn!(
                         target: "brain_metadata::recovery",
@@ -1331,18 +1419,28 @@ impl super::PhaseReplay for MetadataDb {
             WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, &record.body),
             WalRecordKind::EntityUnmerge => self.apply_entity_unmerge(lsn, &record.body),
             WalRecordKind::EntityTombstone => self.apply_entity_tombstone(lsn, &record.body),
-            WalRecordKind::StatementCreate => self.apply_statement_create(lsn, &record.body),
-            WalRecordKind::StatementSupersede => self.apply_statement_supersede(lsn, &record.body),
-            WalRecordKind::StatementTombstone => self.apply_statement_tombstone(lsn, &record.body),
+            WalRecordKind::StatementCreate => {
+                self.apply_statement_create(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::StatementSupersede => {
+                self.apply_statement_supersede(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::StatementTombstone => {
+                self.apply_statement_tombstone(lsn, timestamp_ns, &record.body)
+            }
             WalRecordKind::SchemaUpdate => self.apply_schema_update(lsn, &record.body),
             WalRecordKind::SpaceCreate => self.apply_space_create(lsn, &record.body),
             WalRecordKind::SpaceDelete => self.apply_space_delete(lsn, timestamp_ns, &record.body),
             // The three currency-moving operations (§6c).
             WalRecordKind::StatementResolveConflict => {
-                self.apply_statement_resolve_conflict(lsn, &record.body)
+                self.apply_statement_resolve_conflict(lsn, timestamp_ns, &record.body)
             }
-            WalRecordKind::StatementVoid => self.apply_statement_void(lsn, &record.body),
-            WalRecordKind::StatementRetier => self.apply_statement_retier(lsn, &record.body),
+            WalRecordKind::StatementVoid => {
+                self.apply_statement_void(lsn, timestamp_ns, &record.body)
+            }
+            WalRecordKind::StatementRetier => {
+                self.apply_statement_retier(lsn, timestamp_ns, &record.body)
+            }
             // `Audit`, an extractor/resolution audit entry, carries no
             // durable state and is the only phase body this sink
             // advances past.
@@ -4321,7 +4419,7 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(182, &body)
+        db.apply_statement_create(182, NOW, &body)
             .expect("a statement about a skipped subject must be skipped, not abort the shard");
 
         let rtxn = db.read_txn().unwrap();
@@ -4350,9 +4448,9 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(20, &body).unwrap();
+        db.apply_statement_create(20, NOW, &body).unwrap();
         // Re-replay must be idempotent (skip-if-present), not error.
-        db.apply_statement_create(20, &body).unwrap();
+        db.apply_statement_create(20, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let got = statement_get(&rtxn, sid)
@@ -4400,7 +4498,7 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(31, &stmt_body).unwrap();
+        db.apply_statement_create(31, NOW, &stmt_body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
 
@@ -4714,7 +4812,7 @@ define predicate admires {
                     predicate_intern_hint: Some(("app".into(), name.into())),
                     evidence_overflow: Vec::new(),
                 });
-                replay.apply_statement_create(lsn, &body).unwrap();
+                replay.apply_statement_create(lsn, NOW, &body).unwrap();
             }
             replay
                 .apply_entity_merge(
@@ -4773,7 +4871,7 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(41, &stmt_body).unwrap();
+        db.apply_statement_create(41, NOW, &stmt_body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let filter = StatementListFilter::default();
@@ -4793,6 +4891,110 @@ define predicate admires {
     }
 
     #[test]
+    fn replay_preserves_the_original_record_stamp() {
+        use super::StatementWriteTransaction;
+        use crate::recovery::phase_bodies::{
+            encode_statement_create, encode_statement_retier, StatementCreateBody,
+            StatementRetierBody,
+        };
+        use crate::statement::resolve::tier_to_byte;
+        use crate::tables::statement::{
+            metadata_from_statement, tombstone_reason, OpenStatementRows,
+        };
+        use brain_core::TrustTier;
+        use brain_storage::{
+            recovery::MetadataSink,
+            wal::{
+                kinds::WalRecordKind,
+                payload::{PhaseBodyRecord, WalPayload},
+            },
+        };
+
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let scope = test_scope();
+        let claim = schemaless_statement(put_subject(&db));
+        let phase =
+            |kind, body| WalPayload::PhaseBody(PhaseBodyRecord::new(kind, scope.space(), body));
+        let create = phase(
+            WalRecordKind::StatementCreate,
+            encode_statement_create(&StatementCreateBody {
+                meta: metadata_from_statement(&claim, scope),
+                predicate_intern_hint: Some(("app".into(), "property".into())),
+                evidence_overflow: Vec::new(),
+            }),
+        );
+        let retier = |tier| {
+            phase(
+                WalRecordKind::StatementRetier,
+                encode_statement_retier(&StatementRetierBody {
+                    namespace_id: scope.namespace_id,
+                    space_id: scope.space_id_bytes,
+                    id: claim.id.to_bytes(),
+                    new_tier: tier_to_byte(tier),
+                    at_unix_nanos: NOW + 2,
+                }),
+            )
+        };
+        let frontier = |db: &MetadataDb, scope| {
+            StatementWriteTransaction::published_record(&db.read_txn().unwrap(), scope).unwrap()
+        };
+        db.apply(20, NOW + 10, &create).unwrap();
+        assert_eq!(
+            frontier(&db, scope),
+            Some((NOW + 10, 20, 0)),
+            "publication uses the prepared frame clock"
+        );
+        let first = retier(TrustTier::Asserted);
+        db.apply(21, NOW + 11, &first).unwrap();
+        db.apply(22, NOW + 9, &retier(TrustTier::Reported)).unwrap();
+        drop(db);
+
+        let db = fresh_db(&dir);
+        db.apply(21, NOW + 100, &first).unwrap();
+        let snapshot = db.read_txn().unwrap();
+        let table = snapshot.open_statement_rows().unwrap();
+        assert_eq!(
+            table
+                .get(claim.id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value()
+                .tier,
+            tier_to_byte(TrustTier::Reported),
+        );
+        assert_eq!(frontier(&db, scope), Some((NOW + 11, 22, 0)));
+        drop(table);
+        drop(snapshot);
+
+        let retire = |issuer, id| {
+            phase(
+                WalRecordKind::StatementTombstone,
+                statement_tombstone_from(issuer, id, tombstone_reason::USER_REQUEST, NOW + 4),
+            )
+        };
+        db.apply(23, NOW + 101, &retire(sibling_space_scope(), claim.id))
+            .unwrap();
+        db.apply(
+            24,
+            NOW + 102,
+            &retire(scope, brain_core::StatementId::new()),
+        )
+        .unwrap();
+        assert_eq!(frontier(&db, sibling_space_scope()), None);
+        assert_eq!(frontier(&db, scope), Some((NOW + 11, 22, 0)));
+
+        let retire = retire(scope, claim.id);
+        db.apply(25, NOW + 8, &retire).unwrap();
+        db.apply(25, NOW + 103, &retire).unwrap();
+        assert_eq!(frontier(&db, scope), Some((NOW + 11, 25, 0)));
+        let snapshot = db.read_txn().unwrap();
+        let table = snapshot.open_statement_rows().unwrap();
+        let retired = table.get(claim.id.to_bytes()).unwrap().unwrap().value();
+        assert_eq!(retired.tombstoned_at_unix_nanos, Some(NOW + 4));
+    }
+
+    #[test]
     fn statement_tombstone_replays_and_is_idempotent() {
         use crate::recovery::phase_bodies::{encode_statement_create, StatementCreateBody};
         use crate::tables::statement::{
@@ -4809,13 +5011,13 @@ define predicate admires {
             predicate_intern_hint: Some(("app".into(), "knows".into())),
             evidence_overflow: Vec::new(),
         });
-        db.apply_statement_create(20, &create).unwrap();
+        db.apply_statement_create(20, NOW, &create).unwrap();
 
         let body = own_statement_tombstone(sid, tombstone_reason::USER_REQUEST, NOW + 5);
-        db.apply_statement_tombstone(21, &body).unwrap();
+        db.apply_statement_tombstone(21, NOW, &body).unwrap();
         // Re-replay: statement_tombstone short-circuits on an already-
         // tombstoned row, so this is a no-op.
-        db.apply_statement_tombstone(21, &body).unwrap();
+        db.apply_statement_tombstone(21, NOW, &body).unwrap();
 
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_statement_rows().unwrap();
@@ -4878,7 +5080,7 @@ define predicate admires {
             evidence_overflow: Vec::new(),
         });
 
-        db.apply_statement_create(40, &record)
+        db.apply_statement_create(40, NOW, &record)
             .expect("a create the write path refused must not fail recovery");
 
         let rtxn = db.read_txn().unwrap();
@@ -4911,6 +5113,7 @@ define predicate admires {
         let sid = s.id;
         db.apply_statement_create(
             30,
+            NOW,
             &encode_statement_create(&StatementCreateBody {
                 meta: metadata_from_statement(&s, test_scope()),
                 predicate_intern_hint: Some(("app".into(), "knows".into())),
@@ -4920,7 +5123,7 @@ define predicate admires {
         .unwrap();
 
         let retire = own_statement_tombstone(sid, tombstone_reason::RETRACT, NOW + 5);
-        db.apply_statement_tombstone(31, &retire).unwrap();
+        db.apply_statement_tombstone(31, NOW, &retire).unwrap();
 
         // The reclaim sweep removes a retracted row outright.
         {
@@ -4933,7 +5136,7 @@ define predicate admires {
         }
 
         // Recovery replays the retire record against a row that is gone.
-        db.apply_statement_tombstone(31, &retire)
+        db.apply_statement_tombstone(31, NOW, &retire)
             .expect("a tombstone whose row was reclaimed must not fail recovery");
 
         let rtxn = db.read_txn().unwrap();
@@ -4964,6 +5167,7 @@ define predicate admires {
         for (lsn, s) in [(20u64, &defended), (21, &retired)] {
             db.apply_statement_create(
                 lsn,
+                NOW,
                 &encode_statement_create(&StatementCreateBody {
                     meta: metadata_from_statement(s, test_scope()),
                     predicate_intern_hint: Some(("app".into(), "knows".into())),
@@ -4976,6 +5180,7 @@ define predicate admires {
         let (outcome, events) = crate::recovery::log_capture::capture(|| {
             db.apply_statement_tombstone(
                 30,
+                NOW,
                 &statement_tombstone_from(
                     sibling_space_scope(),
                     defended_id,
@@ -4985,6 +5190,7 @@ define predicate admires {
             )?;
             db.apply_statement_tombstone(
                 31,
+                NOW,
                 &own_statement_tombstone(retired_id, tombstone_reason::USER_REQUEST, NOW + 6),
             )
         });
@@ -5040,6 +5246,7 @@ define predicate admires {
         let sid = s.id;
         db.apply_statement_create(
             20,
+            NOW,
             &encode_statement_create(&StatementCreateBody {
                 meta: metadata_from_statement(&s, test_scope()),
                 predicate_intern_hint: Some(("app".into(), "knows".into())),
@@ -5058,6 +5265,7 @@ define predicate admires {
             let (outcome, events) = crate::recovery::log_capture::capture(|| {
                 db.apply_statement_tombstone(
                     lsn,
+                    NOW,
                     &statement_tombstone_from(issuer, sid, tombstone_reason::USER_REQUEST, NOW + 5),
                 )
             });
