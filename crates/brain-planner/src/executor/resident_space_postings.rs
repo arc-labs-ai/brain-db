@@ -308,7 +308,10 @@ impl ResidentSpaceUse {
     pub fn lexical_candidates_checked<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>(
         &self,
         source: &redb::ReadTransaction,
-        memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        (memories, mut memory): (
+            &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+            impl FnMut(MemoryId) -> Result<Option<MemoryMetadata>, E>,
+        ),
         terms: &HashSet<String>,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -478,7 +481,7 @@ impl ResidentSpaceUse {
                 {
                     continue;
                 }
-                let Some(row) = self.read_memory_from(memories, id)? else {
+                let Some(row) = memory(id)? else {
                     continue;
                 };
                 let accepted = match counters.as_deref_mut() {

@@ -20,6 +20,9 @@
 //! which is the authority [`CellReadout::current`] names.
 
 use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
+use brain_metadata::query_access::{
+    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedRead, ScopedReadError,
+};
 use brain_metadata::statement::statements_contesting;
 use brain_metadata::{
     kind_behavior, read_evidence_ids, statement_cell_read, CellReadout, RowScope,
@@ -169,6 +172,47 @@ pub fn read_cell(
     })
 }
 
+pub fn read_scoped_cell(
+    read: &ScopedRead<'_>,
+    cell: DeclaredCell,
+    budget: &mut CursorBudget,
+) -> Result<CellReading, ScopedReadError> {
+    let key = IndexKey::Endpoint {
+        end: ClaimEnd::Subject,
+        entity: cell.subject,
+        predicate: Some(cell.predicate),
+    };
+    let mut reading = CellReading::absent(cell);
+    budget.charge()?;
+    let mut entries = read.claim_candidates(key)?;
+    for entry in entries.by_ref().take(CELL_ROW_CAP) {
+        budget.charge()?;
+        reading.index_rows_visited += 1;
+        let Candidate::Claim(id, stamp) = entry? else {
+            continue;
+        };
+        let CursorItem::Claim(claim) = read.recorded_claim(key, id, stamp, budget)? else {
+            continue;
+        };
+        let statement = claim.statement()?;
+        let cites = claim.evidence().sample().to_vec();
+        if cites.is_empty() {
+            continue;
+        }
+        let claim = CellClaim { statement, cites };
+        if claim.statement.currency == brain_core::Currency::Contested {
+            reading.contesting.push(claim.clone());
+        }
+        reading.claims.push(claim);
+    }
+    reading.truncated = entries.next().transpose()?.is_some();
+    reading.cardinality = cardinality_from_kinds(
+        read.transaction(),
+        reading.claims.iter().map(|claim| claim.statement.kind),
+    );
+    Ok(reading)
+}
+
 fn with_citations(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -186,14 +230,21 @@ fn with_citations(
 /// one value. A caller cannot declare the arity: kind is a row filter and not
 /// part of the cell's address, so the rows are the only thing that knows.
 fn cardinality_of(rtxn: &ReadTransaction, rows: &[Statement]) -> Option<KindCardinality> {
-    if rows.is_empty() {
-        return None;
-    }
-    let mut kinds: Vec<StatementKind> = Vec::new();
-    for r in rows {
-        if !kinds.contains(&r.kind) {
-            kinds.push(r.kind);
+    cardinality_from_kinds(rtxn, rows.iter().map(|row| row.kind))
+}
+
+fn cardinality_from_kinds(
+    rtxn: &ReadTransaction,
+    rows: impl IntoIterator<Item = StatementKind>,
+) -> Option<KindCardinality> {
+    let mut kinds = Vec::new();
+    for kind in rows {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
         }
+    }
+    if kinds.is_empty() {
+        return None;
     }
     let mut all_single = true;
     for k in kinds {

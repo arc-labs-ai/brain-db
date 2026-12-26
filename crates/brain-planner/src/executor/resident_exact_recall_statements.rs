@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::executor::claim_text::{
     authored_fact_text, claim_object_display, CitedClaim, ClaimLabels, EntityLabel,
     MatchedStatement, RelationClass, RelationLabel, StatedClaim, MAX_LABEL_CLASSES,
-    MAX_LISTED_SOURCES, MAX_SOURCE_READS,
+    MAX_LISTED_SOURCES,
 };
 use crate::executor::resident_exact_recall_sets::admitted_quotes;
 use crate::executor::{recall_sets, RecallSets, ResidentRecallRead};
@@ -15,17 +15,16 @@ use brain_protocol::ops::memory::OccurrenceQuote;
 use super::walk::WalkReport;
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::PropertyValues;
+use brain_core::PredicateId;
 use brain_core::{
     nodes::{
         assertion_derivation::AssertionId, statement::EvidenceSpan, Assertion, AssertionTimeBound,
         AssertionTimeBounds, Fallback,
     },
     time::TimePoint,
-    RelationId, StatementId,
+    StatementId,
 };
-use brain_core::{EvidenceRef, PredicateId};
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
@@ -37,7 +36,6 @@ use brain_metadata::schema::predicate::{files_property, predicate_surface};
 use brain_metadata::sets::{HoldsPredicate, MemberCurrency, SetReading};
 use brain_metadata::statement::embed_text::bound_embed_text;
 use brain_metadata::statement::resolve::polarity_from_byte;
-use brain_metadata::statement::{evidence_overflow_load, statement_get};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::tables::entity_class::{
     classes_of_entity, ClassesByEntityKey, CLASSES_BY_ENTITY_TABLE,
@@ -47,8 +45,6 @@ use brain_metadata::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use brain_metadata::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
 use brain_metadata::tables::statement::decode_object;
 use brain_metadata::{
     event_postings, read_derived_search_document, DerivedDocumentKind, DerivedDocumentPath,
@@ -1039,7 +1035,7 @@ impl<'a, 'snapshot> StatementMatchRead<'a, 'snapshot> {
             inputs,
             cue,
             slots,
-            evidence: EvidenceView::new(space, read, inputs, accepts),
+            evidence: EvidenceView::new(space, read, accepts),
             scope: RowScope::new(space.records.namespace, space.identity().space()),
         }
     }
@@ -1062,13 +1058,6 @@ impl<'a, 'snapshot> StatementMatchRead<'a, 'snapshot> {
             .time()
             .resolved()
             .and_then(|time| time.event_from_unix_nanos)
-    }
-
-    fn open(&self) -> RecallResult<redb::ReadOnlyTable<[u8; 16], StatementMetadata>> {
-        Ok(
-            brain_metadata::space_stats::statement_snapshot(self.read.snapshot.txn)
-                .map_err(index_error)?,
-        )
     }
 }
 
@@ -1181,7 +1170,6 @@ where
     for run in &mut runs {
         interleave_lanes(&mut run.pending);
     }
-    let rows = view.open()?;
     let mut rankings = vec![Vec::new(); admitted.len()];
     let mut spare = EvidenceAllowance::default();
     for run in &mut runs {
@@ -1217,7 +1205,6 @@ where
                     };
                     resolve_candidate(
                         view,
-                        &rows,
                         candidate.address,
                         CandidateRead {
                             at: view.record_time(lane),
@@ -1374,8 +1361,6 @@ fn document_bucket(kind: DerivedDocumentKind) -> StatementBucket {
     }
 }
 
-type StatementRows = redb::ReadOnlyTable<[u8; 16], StatementMetadata>;
-
 type AssertionProjectionRow = (AssertionId, Assertion, Option<AssertionTimeBounds>);
 
 fn assertion_time_matches(bounds: Option<AssertionTimeBounds>, from: Option<u64>) -> bool {
@@ -1417,7 +1402,6 @@ impl StatementMatchRead<'_, '_> {
 
 fn resolve_candidate<K, F>(
     view: &StatementMatchRead<'_, '_>,
-    rows: &StatementRows,
     candidate: Candidate,
     read: CandidateRead<'_>,
     keys: &mut RecallKeys<'_, K, F>,
@@ -1435,14 +1419,7 @@ where
     let CandidateRead { at, admission } = read;
     let Candidate::Document(hit) = candidate else {
         let id = candidate.id();
-        let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
-            return Ok(Err(VoteRefusal::MissingEvidence));
-        };
-        let statement = row.value();
-        if statement.statement_id() != id {
-            return Ok(Err(VoteRefusal::MissingEvidence));
-        }
-        let fact = match view.evidence.fact(&statement, at, None) {
+        let fact = match view.evidence.fact(id)? {
             Ok(fact) => fact,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -1530,9 +1507,6 @@ where
         Ok(source) => source,
         Err(reason) => return Ok(Err(reason)),
     };
-    if source.ingested_at > at {
-        return Ok(Err(VoteRefusal::NotLive));
-    }
     let source_keys = keys.for_subject(view.read.context, source.subject())?;
     let txn = view.read.snapshot.txn;
     let document = match read_derived_search_document(
@@ -1609,12 +1583,13 @@ where
         return match admission {
             CandidateAdmission::Structured(slots) => Ok(view
                 .evidence
-                .relationship_path(slots, &source, witness, relation, Some(hit.id), at)?
+                .relationship_path(slots, &source, witness, relation, Some(hit.id))?
                 .and_then(|path| admission.admit(path, claim))),
-            CandidateAdmission::RelevanceOnly { .. } => Ok(check_relationship_source(
-                view, &source, witness, relation, at,
-            )?
-            .and_then(|()| admission.relevance(hit.source, claim))),
+            CandidateAdmission::RelevanceOnly { .. } => Ok(view
+                .evidence
+                .relation_for_source(&source, witness, relation)?
+                .map(|_| ())
+                .and_then(|()| admission.relevance(hit.source, claim))),
         };
     }
     if let DerivedDocumentPath::Occurrence { event: Some(event) } = document.path() {
@@ -1653,24 +1628,11 @@ where
                 if !allowance.charge_lookup() {
                     return Ok(Err(VoteRefusal::WorkLimit));
                 }
-                let Some(row) = rows
-                    .get(posting.fact_id().to_bytes())
-                    .map_err(index_error)?
-                else {
-                    continue;
-                };
                 match view
                     .evidence
-                    .event_path(
-                        &posting,
-                        &row.value(),
-                        &source,
-                        &text,
-                        Some(hit.id),
-                        at,
-                        None,
-                        || allowance.charge_citation(),
-                    )?
+                    .event_path(&posting, &source, &text, Some(hit.id), at, None, || {
+                        allowance.charge_citation()
+                    })?
                     .and_then(|path| admission.admit(path, claim))
                 {
                     Ok(vote) => return Ok(Ok(vote)),
@@ -1706,14 +1668,7 @@ where
         if !allowance.charge_lookup() {
             return Ok(Err(VoteRefusal::WorkLimit));
         }
-        let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
-            continue;
-        };
-        let statement = row.value();
-        if statement.statement_id() != id {
-            continue;
-        }
-        let fact = match view.evidence.fact(&statement, at, None) {
+        let fact = match view.evidence.fact(id)? {
             Ok(fact) => fact,
             Err(reason) => {
                 refusal = reason;
@@ -1748,67 +1703,22 @@ where
     Ok(Err(refusal))
 }
 
-fn check_relationship_source(
-    view: &StatementMatchRead<'_, '_>,
-    source: &MemoryMetadata,
-    witness: EvidenceSpan,
-    id: RelationId,
-    at: u64,
-) -> RecallResult<Result<(), VoteRefusal>> {
-    let rows = match view.read.snapshot.txn.open_table(RELATION_METADATA_TABLE) {
-        Ok(rows) => rows,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Ok(Err(VoteRefusal::MissingEvidence))
-        }
-        Err(error) => return Err(index_error(error).into()),
-    };
-    let Some(row) = rows.get(id.to_bytes()).map_err(index_error)? else {
-        return Ok(Err(VoteRefusal::MissingEvidence));
-    };
-    let row = row.value();
-    if row.namespace_id != view.scope.namespace_id
-        || row.space_id_bytes != view.scope.space_id_bytes
-        || row
-            .asserted_by()
-            .is_some_and(|subject| source.subject() != Some(subject))
-    {
-        return Ok(Err(VoteRefusal::NotVisible));
-    }
-    if row.is_tombstoned()
-        || row.flags & relation_flags::ARCHIVED != 0
-        || row.extracted_at_unix_nanos > at
-        || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
-            .holds_at(at)
-        || (!row.is_current() && row.valid_to_unix_nanos.is_none())
-    {
-        return Ok(Err(VoteRefusal::NotLive));
-    }
-    if witness.memory_id() != source.memory_id()
-        || !row.evidence_inline.contains(&source.memory_id_bytes)
-    {
-        return Ok(Err(VoteRefusal::MissingEvidence));
-    }
-    if row.entity_endpoints().is_none() {
-        return Ok(Err(VoteRefusal::DirectionMismatch));
-    }
-    Ok(Ok(()))
-}
-
 const MAX_MATCHED_STATEMENTS_PER_MEMORY: usize = 4;
 
 /// Projects up to four distinct facts per memory in the supplied statement ID order.
 pub struct StatementProjection<'a> {
     txn: &'a redb::ReadTransaction,
-    rows: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
+    read: &'a ResidentRecallRead<'a>,
     mentions: MentionReads,
 }
 
 impl<'a> StatementProjection<'a> {
     /// Opens the statement and mention tables in the recall snapshot.
-    pub fn open(txn: &'a redb::ReadTransaction) -> RecallResult<Self> {
+    pub fn open(read: &'a ResidentRecallRead<'a>) -> RecallResult<Self> {
+        let txn = read.transaction();
         Ok(Self {
             txn,
-            rows: brain_metadata::space_stats::statement_snapshot(txn).map_err(index_error)?,
+            read,
             mentions: MentionReads::open(txn)?,
         })
     }
@@ -1827,11 +1737,15 @@ impl<'a> StatementProjection<'a> {
         let (source, text) = source;
         project_facts(ids, text_allowance, |id| {
             context.check()?;
-            let statement = self
-                .rows
-                .get(id.to_bytes())
-                .map_err(index_error)?
-                .ok_or_else(|| index_error("matched statement missing from snapshot"))?;
+            let mut budget = self.read.cursor_budget(0, usize::MAX);
+            let CursorItem::Claim(statement) = self
+                .read
+                .scoped()
+                .claim(IndexKey::Source(source.memory_id()), id, None, &mut budget)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                return Ok(None);
+            };
             let assertion = assertions
                 .read_for_statement(self.txn, source, id, text)
                 .map_err(index_error)?;
@@ -1840,7 +1754,7 @@ impl<'a> StatementProjection<'a> {
                 &self.mentions,
                 source,
                 text,
-                &statement.value(),
+                statement.row(),
                 keys,
                 assertion,
             )
@@ -2121,7 +2035,6 @@ impl RecallEvidence {
 struct EvidenceReader<'r, 'a> {
     read: &'r ResidentRecallRead<'a>,
     mentions: MentionReads,
-    memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
     classes: redb::ReadOnlyTable<ClassesByEntityKey, ()>,
     types: redb::ReadOnlyTable<u32, EntityTypeDefinition>,
     holds: Option<HoldsPredicate>,
@@ -2135,7 +2048,6 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         Ok(Self {
             read,
             mentions: MentionReads::open(txn)?,
-            memories: txn.open_table(MEMORIES_TABLE).map_err(index_error)?,
             classes: txn
                 .open_table(CLASSES_BY_ENTITY_TABLE)
                 .map_err(index_error)?,
@@ -2211,33 +2123,31 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
     /// `id` as stored, its labels named as `citing` spells them; `None` when
     /// it is gone or not in force at the read time.
     fn claim(&mut self, id: StatementId, citing: MemoryId) -> RecallResult<Option<StatedClaim>> {
-        let txn = self.read.transaction();
-        let Some(statement) = statement_get(txn, id).map_err(index_error)? else {
+        let mut budget = self.read.cursor_budget(0, usize::MAX);
+        let CursorItem::Claim(visible) = self
+            .read
+            .scoped()
+            .recorded_claim(IndexKey::Source(citing), id, None, &mut budget)
+            .map_err(ResidentSpaceRecordsError::from)?
+        else {
             return Ok(None);
         };
+        let statement = visible
+            .statement()
+            .map_err(ResidentSpaceRecordsError::from)?;
         let Some(currency) = MemberCurrency::of(&statement, self.read.read_at()) else {
             return Ok(None);
         };
-        let mut entries = match &statement.evidence {
-            EvidenceRef::Inline(entries) => entries.to_vec(),
-            EvidenceRef::Overflow(overflow) => {
-                evidence_overflow_load(txn, self.read.scope(), *overflow)
-                    .map_err(index_error)?
-                    .unwrap_or_default()
-            }
-        };
-        entries.sort_unstable_by_key(|entry| (entry.timestamp_unix_nanos, entry.memory_id));
-        let mut source_count = 0u32;
-        let mut sources = Vec::new();
-        let mut counted = HashSet::new();
-        for entry in entries.iter().take(MAX_SOURCE_READS) {
-            if !counted.insert(entry.memory_id) || !self.admits(entry.memory_id)? {
-                continue;
-            }
-            source_count += 1;
-            if sources.len() < MAX_LISTED_SOURCES {
-                sources.push(entry.memory_id);
-            }
+        let source_count = visible.evidence().count();
+        let sources = visible
+            .evidence()
+            .sample()
+            .iter()
+            .copied()
+            .take(MAX_LISTED_SOURCES)
+            .collect();
+        for &source in visible.evidence().sample() {
+            self.admits(source)?;
         }
         let holder = statement.subject.as_entity();
         if let Some(holder) = holder {
@@ -2307,13 +2217,11 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         if let Some(&admitted) = self.admitted.get(&memory) {
             return Ok(admitted);
         }
-        let key = memory.to_be_bytes();
         let row = self
-            .memories
-            .get(key)
-            .map_err(index_error)?
-            .map(|row| row.value())
-            .filter(|row| row.memory_id_bytes == key && self.read.admits_source(row));
+            .read
+            .scoped()
+            .source(memory, &mut self.read.cursor_budget(0, 2))
+            .map_err(ResidentSpaceRecordsError::from)?;
         if let Some(row) = &row {
             self.labels.ordinals.insert(memory, row.session_ordinal());
         }

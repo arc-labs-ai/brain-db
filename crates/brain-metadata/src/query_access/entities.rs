@@ -43,8 +43,10 @@ impl ScopedRead<'_> {
         key: IndexKey,
     ) -> Result<impl Iterator<Item = Result<Candidate, StorageError>> + '_, ScopedReadError> {
         let range = match key {
-            IndexKey::Entities => Some(self.versions.entity_candidates(None)?),
-            IndexKey::Binding(binding) => Some(self.versions.entity_candidates(Some(binding))?),
+            IndexKey::Entities => Some(self.memory.versions.entity_candidates(None)?),
+            IndexKey::Binding(binding) => {
+                Some(self.memory.versions.entity_candidates(Some(binding))?)
+            }
             _ => None,
         };
         Ok(range
@@ -71,7 +73,7 @@ impl ScopedRead<'_> {
         };
         let binding_id = if binding.is_some() {
             budget.lookup()?;
-            let Some(image) = self.versions.visible(candidate, self.valid_at)? else {
+            let Some(image) = self.memory.versions.visible(candidate, self.valid_at)? else {
                 return Ok(CursorItem::Refused(CandidateRefusal::Invisible));
             };
             Some(image.header().id())
@@ -122,6 +124,7 @@ impl ScopedRead<'_> {
         }
         budget.lookup()?;
         let Some(image) = self
+            .memory
             .versions
             .visible(VersionRow::Entity(id), self.valid_at)?
         else {
@@ -142,6 +145,7 @@ impl ScopedRead<'_> {
             };
             budget.lookup()?;
             let redirect = self
+                .memory
                 .versions
                 .visible(VersionRow::EntityRedirect(row.entity_id()), self.valid_at)?;
             if !redirect.is_some_and(|image| {
@@ -197,16 +201,16 @@ impl ScopedRead<'_> {
             let matches = match binding {
                 None => true,
                 Some(EntityBinding::Name(kind, tag) | EntityBinding::Alias(kind, tag)) => {
-                    self.admission
-                        .keys
-                        .name_tag(kind, &normalize_name(payload.spelling()))?
-                        == tag
+                    let Some(keys) = self.admission.names else {
+                        return Ok(false);
+                    };
+                    keys.name_tag(kind, &normalize_name(payload.spelling()))? == tag
                 }
                 Some(EntityBinding::SubjectName(tag)) => {
-                    subject_name_tag_normalized(
-                        self.admission.keys,
-                        &fold_name(payload.spelling()),
-                    )? == Some(tag)
+                    let Some(keys) = self.admission.names else {
+                        return Ok(false);
+                    };
+                    subject_name_tag_normalized(keys, &fold_name(payload.spelling()))? == Some(tag)
                 }
             };
             if !matches {

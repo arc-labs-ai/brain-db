@@ -1243,7 +1243,8 @@ impl ResidentRecall {
                 .as_ref()
                 .map(|(model, vector)| (*model, vector)),
             req.confidence_threshold,
-        );
+        )
+        .with_record_as_of(req.as_of_record_time_unix_nanos);
         if let Some((vectors, costs)) = &self.memory_access {
             inputs = inputs.with_memory_access(vectors, costs);
             if let Some(offer) = &self.ivf_offer {
@@ -1590,7 +1591,6 @@ impl PlannedResidentRecall {
             .with_eligibility(identity, &eligible)
             .with_hit_row_projector(&project_hit)
             .read_at(now)
-            .with_record_as_of(req.as_of_record_time_unix_nanos)
             .with_salience_floor(req.salience_floor)
             .with_text(req.include_text)
             .with_statement_lanes(statement_lanes, recall.planner_config.statement_candidates)

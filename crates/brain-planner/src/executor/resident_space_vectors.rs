@@ -33,6 +33,7 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_core::{EntityId, MemoryId, NamespaceId, SubjectId, VECTOR_DIM};
 use brain_index::{FlatVectorIndex, IndexParams, SpaceVectorIndex, VectorTag};
 use brain_metadata::memory_frames::GenerationFrameReader;
+use brain_metadata::query_access::MemoryRead;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
     entity_vector_rows, MemoryPayloadError, RowScope, SpaceEntityVectorsError, SpaceLinkInvalid,
@@ -43,7 +44,9 @@ use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 
-use super::{RecordsPhaseSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError};
+use super::{
+    PinnedRecordsSnapshot, RecordsPhaseSnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
+};
 
 mod disk_ivf;
 mod disk_ivf_build;
@@ -318,6 +321,37 @@ fn owns_memory(scope: RowScope, id: MemoryId, row: &MemoryMetadata) -> bool {
         && id.namespace() == scope.namespace()
         && row.namespace_id == scope.namespace_id
         && row.space_id_bytes == scope.space_id_bytes
+}
+
+impl ResidentSpaceRead {
+    /// The disk probe's candidate `keys` the vector lane may score on `snapshot`, ascending:
+    /// each row present in the snapshot, owned by this generation, admitted by the read
+    /// (active, or restorable when `restorable_tombstones`) and embedded by the cue's
+    /// `model`. `keys` must be ascending. The recall re-checks the read's predicates on the
+    /// same snapshot when it scores the lane's candidates.
+    pub fn admit_probe_keys(
+        &self,
+        snapshot: &PinnedRecordsSnapshot,
+        keys: &[MemoryId],
+        model: [u8; 16],
+        restorable_tombstones: bool,
+    ) -> Result<Vec<MemoryId>, super::QueryExecutionError> {
+        snapshot.check_identity(self.identity())?;
+        let phase = snapshot.phase();
+        let reads = MemoryRead::open(phase.transaction(), phase.scope(), None)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let mut admitted = Vec::with_capacity(keys.len());
+        for &id in keys {
+            if reads
+                .source(id, restorable_tombstones)
+                .map_err(ResidentSpaceRecordsError::from)?
+                .is_some_and(|row| row.embedding_model_fp == model)
+            {
+                admitted.push(id);
+            }
+        }
+        Ok(admitted)
+    }
 }
 
 /// Run `body` over one snapshot of `read`'s generation, opened with `keys`.
@@ -1408,6 +1442,25 @@ pub mod fixture {
             for memory in memories {
                 write_memory_text(&txn, id(memory.slot), text);
             }
+            {
+                let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut writer =
+                    brain_metadata::VersionWriter::open(&txn, generation.scope()).unwrap();
+                let stamp = brain_metadata::RecordStamp::new(AT, generation.lsn(), 0);
+                for memory in memories {
+                    let row = rows
+                        .get(id(memory.slot).to_be_bytes())
+                        .unwrap()
+                        .unwrap()
+                        .value();
+                    brain_metadata::tables::memory::MemoryVersion::publish(
+                        &mut writer,
+                        stamp,
+                        &row,
+                    )
+                    .unwrap();
+                }
+            }
             txn.commit().unwrap();
             let Self { db, _dir, .. } = generation;
             drop(db);
@@ -1451,6 +1504,8 @@ pub mod fixture {
             let txn = self.db.write_txn().unwrap();
             {
                 let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut writer = brain_metadata::VersionWriter::open(&txn, self.scope()).unwrap();
+                let stamp = brain_metadata::RecordStamp::new(AT, self.lsn(), 0);
                 for m in memories {
                     let row = MemoryMetadata::new_active(
                         id(m.slot),
@@ -1468,6 +1523,12 @@ pub mod fixture {
                         m.at,
                     );
                     rows.insert(id(m.slot).to_be_bytes(), &row).unwrap();
+                    brain_metadata::tables::memory::MemoryVersion::publish(
+                        &mut writer,
+                        stamp,
+                        &row,
+                    )
+                    .unwrap();
                     let key = space_timeline_key(
                         NAMESPACE.raw(),
                         space().into(),
@@ -1540,6 +1601,10 @@ pub mod fixture {
                     row.flags &= !flags::ACTIVE;
                 }
                 rows.insert(id(slot).to_be_bytes(), &row).unwrap();
+                let mut writer = brain_metadata::VersionWriter::open(&txn, self.scope()).unwrap();
+                let stamp = brain_metadata::RecordStamp::new(AT, self.lsn(), 0);
+                brain_metadata::tables::memory::MemoryVersion::publish(&mut writer, stamp, &row)
+                    .unwrap();
             }
             txn.commit().unwrap();
         }

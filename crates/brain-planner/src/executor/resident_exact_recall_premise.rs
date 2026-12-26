@@ -116,8 +116,8 @@ use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId, StatementId};
 use std::cell::RefCell;
 
 use brain_metadata::attribution::{
-    holds_claims, object_claims, ClaimBinding, ClaimValue as Value, ExtractionState, HoldingClaim,
-    MemoryEvidence, Quantity, SubjectBasis, UnresolvedRelation,
+    ClaimBinding, ClaimValue as Value, ExtractionState, HoldingClaim, MemoryEvidence, Quantity,
+    SubjectBasis, UnresolvedRelation,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::schema::predicate::{files_property, predicate_get, predicate_surface};
@@ -382,24 +382,19 @@ pub struct StoredLexicon<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
     cue: &'a str,
-    read_at: u64,
+    read: &'a super::ResidentRecallRead<'a>,
     exclusive: RefCell<Vec<(PredicateId, bool)>>,
     vocabularies: RefCell<Vec<(String, Option<DeclaredVocabulary>)>>,
 }
 
 impl<'a> StoredLexicon<'a> {
     #[must_use]
-    pub const fn new(
-        txn: &'a ReadTransaction,
-        scope: RowScope,
-        cue: &'a str,
-        read_at_unix_nanos: u64,
-    ) -> Self {
+    pub fn new(read: &'a super::ResidentRecallRead<'a>, cue: &'a str) -> Self {
         Self {
-            txn,
-            scope,
+            txn: read.transaction(),
+            scope: read.scope(),
             cue,
-            read_at: read_at_unix_nanos,
+            read,
             exclusive: RefCell::new(Vec::new()),
             vocabularies: RefCell::new(Vec::new()),
         }
@@ -474,29 +469,28 @@ impl PremiseLexicon for StoredLexicon<'_> {
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
-        object_claims(
-            self.txn,
-            self.scope,
-            thing,
-            brain_metadata::ReadInstant::at_unix_nanos(self.read_at),
-            limit,
-        )
-        .map(|claims| {
-            claims
-                .into_iter()
-                .filter_map(|claim| Claim::of(claim, SubjectBasis::Unrecorded))
-                .collect()
-        })
-        .unwrap_or_default()
+        let mut budget = self.read.cursor_budget(limit, usize::MAX);
+        self.read
+            .scoped()
+            .claims_about(thing, None, &mut budget)
+            .map(|claims| {
+                claims
+                    .into_iter()
+                    .filter_map(|claim| Claim::of(claim, SubjectBasis::Unrecorded))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn holdings(&self, thing: EntityId, limit: usize) -> Vec<HoldingClaim> {
-        match HoldsPredicate::resolve(self.txn) {
-            Ok(Some(holds)) => {
-                holds_claims(self.txn, self.scope, thing, holds, self.read_at, limit)
-            }
-            _ => Vec::new(),
-        }
+        let Ok(Some(holds)) = HoldsPredicate::resolve(self.txn) else {
+            return Vec::new();
+        };
+        let mut budget = self.read.cursor_budget(limit, usize::MAX);
+        self.read
+            .scoped()
+            .holdings(thing, holds, &mut budget)
+            .unwrap_or_default()
     }
 }
 

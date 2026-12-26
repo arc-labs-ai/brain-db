@@ -1,12 +1,10 @@
 use brain_core::nodes::EventId;
 use brain_core::time::TimePoint;
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
-use brain_metadata::statement::statement_get;
 use brain_metadata::tables::entity_mention::{
     citations_of_entity_bounds, mentions_of_entity_bounds, mentions_of_memory_bounds,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 use brain_metadata::{
     event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
     EventProjection, EventWitness, OccurrenceProjection, SpaceAssertionTable,
@@ -390,7 +388,6 @@ struct Walker<'a, 'snapshot, 'trace> {
     identity: brain_storage::SpaceIdentity,
     scope: RowScope,
     read: RecallRead<'snapshot>,
-    rows: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
     inputs: &'a ExactRecallInputs<'a>,
     slots: &'a RecallSlots,
     mode: WalkMode,
@@ -432,7 +429,7 @@ impl Walker<'_, '_, '_> {
         &mut self,
         posting: &EventPosting,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<Result<(PostingAdmission, MemoryMetadata), VoteRefusal>>
     where
         K: SubjectDataKeys,
@@ -451,7 +448,7 @@ impl Walker<'_, '_, '_> {
         &mut self,
         posting: &EventPosting,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<Result<LivePosting, VoteRefusal>>
     where
         K: SubjectDataKeys,
@@ -464,23 +461,12 @@ impl Walker<'_, '_, '_> {
             Ok(source) => source,
             Err(reason) => return Ok(Err(reason)),
         };
-        if source.ingested_at > self.at || weigher.weigh(&source, false)?.is_none() {
+        if weigher.weigh(&source, false)?.is_none() {
             return Ok(Err(VoteRefusal::OutsideTime));
         }
         if !self.matches_time(posting.assertion_time())? {
             return Ok(Err(VoteRefusal::OutsideTime));
         }
-        if !self.charge(1) {
-            return Ok(Err(VoteRefusal::WorkLimit));
-        }
-        let Some(statement) = self
-            .rows
-            .get(posting.fact_id().to_bytes())
-            .map_err(storage)?
-            .map(|row| row.value())
-        else {
-            return Ok(Err(VoteRefusal::MissingEvidence));
-        };
         if !self.charge(1) {
             return Ok(Err(VoteRefusal::WorkLimit));
         }
@@ -490,22 +476,15 @@ impl Walker<'_, '_, '_> {
         };
         let mut citation_visits = 0;
         let remaining = self.walk.entry_limit - self.walk.trace.visited;
-        let path = self.view.event_path(
-            posting,
-            &statement,
-            &source,
-            &text,
-            None,
-            self.at,
-            None,
-            || {
+        let path = self
+            .view
+            .event_path(posting, &source, &text, None, self.at, None, || {
                 if citation_visits == remaining {
                     return false;
                 }
                 citation_visits += 1;
                 true
-            },
-        )?;
+            })?;
         self.charge(citation_visits);
         match path {
             Ok(path) => {
@@ -675,7 +654,7 @@ impl Walker<'_, '_, '_> {
         seed: WalkSeed,
         score: f64,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<usize>
     where
         K: SubjectDataKeys,
@@ -703,7 +682,7 @@ impl Walker<'_, '_, '_> {
         score: f64,
         seen: &mut HashSet<JudgedPosting>,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<bool>
     where
         K: SubjectDataKeys,
@@ -752,7 +731,7 @@ impl Walker<'_, '_, '_> {
         peers_left: usize,
         score: f64,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<()>
     where
         K: SubjectDataKeys,
@@ -776,7 +755,7 @@ impl Walker<'_, '_, '_> {
             let Ok(source) = self.view.source(source_id)? else {
                 continue;
             };
-            if source.ingested_at > self.at || weigher.weigh(&source, false)?.is_none() {
+            if weigher.weigh(&source, false)?.is_none() {
                 continue;
             }
             if !self.charge(1) {
@@ -837,7 +816,7 @@ impl Walker<'_, '_, '_> {
         matched_facts: &[StatementId],
         expand: bool,
         keys: &mut RecallKeys<'_, K, F>,
-        weigher: &RecallWeigher,
+        weigher: &RecallWeigher<'_>,
     ) -> RecallResult<SeedReach>
     where
         K: SubjectDataKeys,
@@ -979,7 +958,7 @@ impl<'a, 'snapshot> OccurrenceRead<'a, 'snapshot> {
         graph_budget: Option<OperatorBudget>,
     ) -> Self {
         Self {
-            view: EvidenceView::new(resident, read, inputs, accepts),
+            view: EvidenceView::new(resident, read, accepts),
             resident,
             accepts,
             identity: resident.identity(),
@@ -998,7 +977,7 @@ pub fn occurrence_walk<K, F>(
     input: OccurrenceRead<'_, '_>,
     seeds: &[FusedItem],
     matched_facts: &HashMap<MemoryId, Vec<StatementId>>,
-    weigher: &RecallWeigher,
+    weigher: &RecallWeigher<'_>,
     keys: &mut RecallKeys<'_, K, F>,
     mut trace: Option<&mut RecallTraceSink>,
 ) -> RecallResult<OccurrenceWalk>
@@ -1057,8 +1036,6 @@ where
         } else {
             input.inputs.read_at_unix_nanos
         });
-    let rows = brain_metadata::space_stats::statement_snapshot(input.read.snapshot.txn)
-        .map_err(storage)?;
     let mut walker = Walker {
         view: input.view,
         resident: input.resident,
@@ -1066,7 +1043,6 @@ where
         identity: input.identity,
         scope: input.scope,
         read: input.read,
-        rows,
         inputs: input.inputs,
         slots: input.slots,
         mode,
@@ -1188,7 +1164,7 @@ struct StatementSimilarity<'a> {
 struct HopRead<'w, 'a, 'snapshot, 'trace, 'k, K, F> {
     walker: &'w mut Walker<'a, 'snapshot, 'trace>,
     keys: &'w mut RecallKeys<'k, K, F>,
-    weigher: &'w RecallWeigher,
+    weigher: &'w RecallWeigher<'w>,
     names: Option<&'a dyn EntityKeys>,
     similarity: Option<StatementSimilarity<'a>>,
 }
@@ -1205,43 +1181,30 @@ where
     /// The entities the memory's statements name, then the ones its mention
     /// index lists, at most [`HOP_BINDINGS`].
     fn bindings(&self, memory: MemoryId) -> RecallResult<Vec<(EntityId, HopBinding)>> {
-        let scope = self.walker.scope;
         let mut statements = Vec::new();
-        match self.txn().open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
-            Ok(table) => {
-                let id = memory.to_be_bytes();
-                let low = (scope.namespace_id, scope.space_id_bytes, id, [0; 16]);
-                let high = (scope.namespace_id, scope.space_id_bytes, id, [0xff; 16]);
-                for entry in table.range(low..=high).map_err(storage)? {
-                    if statements.len() == HOP_BINDINGS {
-                        break;
-                    }
-                    let (key, _) = entry.map_err(storage)?;
-                    let Some(statement) =
-                        statement_get(self.txn(), StatementId::from_bytes(key.value().3))
-                            .map_err(storage)?
-                            .filter(|statement| !statement.tombstoned)
-                    else {
-                        continue;
-                    };
-                    let subject = match statement.subject {
-                        brain_core::SubjectRef::Entity(entity) => Some(entity),
-                        _ => None,
-                    };
-                    let object = match statement.object {
-                        brain_core::StatementObject::Entity(entity) => Some(entity),
-                        _ => None,
-                    };
-                    statements.extend(
-                        [subject, object]
-                            .into_iter()
-                            .flatten()
-                            .map(|entity| (entity, statement.id)),
-                    );
-                }
+        if let Some(read) = self.walker.read.admitted {
+            let key = IndexKey::Source(memory);
+            let mut budget = read.cursor_budget(HOP_BINDINGS, usize::MAX);
+            let scoped = read.scoped();
+            let mut cursor = scoped
+                .cursor(key, &mut budget)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            while statements.len() < HOP_BINDINGS {
+                let claim = match cursor
+                    .next(&mut budget)
+                    .map_err(ResidentSpaceRecordsError::from)?
+                {
+                    CursorItem::Claim(claim) => claim,
+                    CursorItem::Refused(_) | CursorItem::Entity(_) => continue,
+                    CursorItem::Exhausted | CursorItem::Stopped(_) => break,
+                };
+                statements.extend(
+                    [claim.subject().as_entity(), claim.object().as_entity()]
+                        .into_iter()
+                        .flatten()
+                        .map(|entity| (entity, claim.row().statement_id())),
+                );
             }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
-            Err(error) => return Err(storage(error).into()),
         }
         let ids: Vec<_> = statements.iter().map(|&(_, id)| id).collect();
         let similarities = self.similarity.as_ref().map_or_else(
@@ -1265,7 +1228,7 @@ where
             .txn()
             .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)
             .map_err(storage)?;
-        let (low, high) = mentions_of_memory_bounds(scope, memory);
+        let (low, high) = mentions_of_memory_bounds(self.walker.scope, memory);
         for entry in index.range(low..=high).map_err(storage)? {
             if bindings.len() >= HOP_BINDINGS {
                 break;
@@ -1386,7 +1349,9 @@ where
         let context = self.walker.read.context;
         let hits = self.walker.resident.lexical_candidates_checked(
             self.walker.read.snapshot.txn,
-            self.walker.read.table,
+            (self.walker.read.table, |id| {
+                Ok(self.walker.read.ranked_memory(id)?)
+            }),
             &terms,
             &self.walker.accepts,
             &mut *self.keys.fetch,

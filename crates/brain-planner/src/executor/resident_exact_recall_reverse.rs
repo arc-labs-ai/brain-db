@@ -1,34 +1,26 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{
     EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, PredicateId, Relation, RelationId,
     RelationTypeId, StatementId, StatementObject,
 };
+use brain_metadata::query_access::{
+    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedReadError,
+};
 use brain_metadata::relation::types::relation_type_of_predicate;
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::StatementEligibility;
 use brain_metadata::tables::{
     edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE},
-    entity::ENTITIES_TABLE,
     entity_mention::MentionByMemoryKey,
-    memory::{MemoryMetadata, MEMORIES_TABLE},
-    relation::{relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE},
+    memory::MemoryMetadata,
     scope::RowScope,
-    statement::{
-        confidence_bucket, decode_object, evidence_overflow_key, object_index_bounds,
-        object_index_key, subject_kind_byte, OpenStatementRows, StatementMetadata,
-        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-        STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
-        STATEMENTS_BY_SUBJECT_ID_TABLE,
-    },
 };
 use brain_metadata::TextReader;
 use brain_protocol::ops::memory::{
     RecallTraceAdmission, RecallTraceDisposition, RecallTraceLane, RecallTraceLaneBudget,
     RecallTraceRefusal, RecallTraceStop, RecallTraceWork, TraceEvidenceId, TraceReadBackend,
 };
-use redb::{ReadOnlyTable, ReadableTable};
+use redb::ReadableTable;
 
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{
@@ -37,10 +29,7 @@ use crate::plan::recall::{
 
 use super::{ResidentRecallRead, ResidentSpaceRecordsError, ReverseReadStage, ReverseReadWork};
 
-const SELECTIVITY_SAMPLE: usize = 8;
-
 type RecordsResult<T> = Result<T, ResidentSpaceRecordsError>;
-type MemoryRows = ReadOnlyTable<[u8; 16], MemoryMetadata>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReverseSource {
@@ -90,7 +79,6 @@ pub fn reverse_candidates(
         slots,
         predicate: relation.senses()[0],
         time: slots.time().resolved().copied().unwrap_or_default(),
-        memories: read.transaction().open_table(MEMORIES_TABLE)?,
         texts: read.source_text_reader()?,
         work: ReverseReadWork::new(read.deadline(), admitted_budget),
         paths: Vec::new(),
@@ -158,7 +146,6 @@ struct ReverseLane<'a, 'read, 'trace> {
     slots: &'a RecallSlots,
     predicate: PredicateId,
     time: RecallTimeConstraint,
-    memories: MemoryRows,
     texts: TextReader<'read>,
     work: ReverseReadWork<'a>,
     paths: Vec<ReversePath>,
@@ -174,72 +161,69 @@ impl ReverseLane<'_, '_, '_> {
     }
 
     fn facts(&mut self, subject: Option<EntityId>, object: Option<EntityId>) -> RecordsResult<()> {
-        let txn = self.read.transaction();
-        let scope = self.read.scope();
-        let indexes = FactIndexes::new(
-            subject,
-            self.predicate,
-            object,
-            self.time.record_as_of_unix_nanos.is_some(),
-        );
-        let Some(mut lead) = indexes.select(self.read, &mut self.work)? else {
-            return Ok(());
+        let key = match (subject, object) {
+            (_, Some(entity)) => IndexKey::Endpoint {
+                end: ClaimEnd::Object,
+                entity,
+                predicate: Some(self.predicate),
+            },
+            (Some(entity), None) => IndexKey::Endpoint {
+                end: ClaimEnd::Subject,
+                entity,
+                predicate: Some(self.predicate),
+            },
+            (None, None) => IndexKey::Predicate(self.predicate),
         };
-        let facts = txn.open_statement_rows()?;
-        let evidence = txn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
-        while let Some(entry) = lead.next(&mut self.work)? {
-            if !self.work.probe(ReverseReadStage::Fact) {
+        if !self.work.probe(ReverseReadStage::SelectPosting) {
+            return Ok(());
+        }
+        let read = self.read;
+        let scoped = read.scoped();
+        let mut entries = scoped.claim_candidates(key)?;
+        while let Some(entry) = self.work.next(ReverseReadStage::Fact, &mut entries) {
+            let Candidate::Claim(id, stamp) = entry? else {
+                continue;
+            };
+            let Some(item) = self.scoped_probe(ReverseReadStage::Fact, |budget| {
+                scoped.claim(key, id, stamp, budget)
+            })?
+            else {
                 break;
+            };
+            let CursorItem::Claim(claim) = item else {
+                self.refuse(RecallTraceRefusal::NotLive);
+                continue;
+            };
+            let Some(from) = claim.subject().as_entity() else {
+                continue;
+            };
+            let to = match claim.object() {
+                StatementObject::Entity(entity) => Some(*entity),
+                StatementObject::Value(_) => None,
+                _ => continue,
+            };
+            if subject.is_some_and(|entity| entity != from) {
+                self.refuse(RecallTraceRefusal::SubjectMismatch);
+                continue;
             }
-            let Some(row) = facts.get(entry.id)?.map(|row| row.value()) else {
-                self.refuse(RecallTraceRefusal::MissingEvidence);
-                continue;
-            };
-            let Some(path) = self.fact_match(&row, &entry)? else {
-                continue;
-            };
-            if !indexes.intersect(self.read, &mut self.work, lead.index, &row)? {
-                self.refuse(RecallTraceRefusal::MissingEvidence);
+            if self
+                .time
+                .event_from_unix_nanos
+                .is_some_and(|floor| claim.row().event_at_unix_nanos.is_none_or(|at| at < floor))
+            {
+                self.refuse(RecallTraceRefusal::OutsideTime);
                 continue;
             }
-            let historical_sources = match self.time.record_as_of_unix_nanos {
-                Some(as_of) => Some(self.sources_at(&row, as_of)?),
-                None => None,
+            let Some(path) = self.match_path(from, to, false, ReverseReadStage::Fact)? else {
+                continue;
             };
-            for citation in row.canonical_citations() {
+            let mut citations = claim.row().canonical_citations();
+            while let Some(citation) = self.work.next(ReverseReadStage::Evidence, &mut citations) {
                 let memory = citation.memory_id();
-                if historical_sources
-                    .as_ref()
-                    .is_some_and(|sources| !sources.contains(&memory.to_be_bytes()))
-                {
-                    if !self.work.candidate() {
-                        break;
-                    }
-                    self.refuse(RecallTraceRefusal::OutsideTime);
-                    continue;
-                }
                 let Some(source) = self.source(memory)? else {
-                    if self.work.first_stop().is_some() {
-                        break;
-                    }
                     continue;
                 };
-                if citation.end() > source.text_size {
-                    self.refuse(RecallTraceRefusal::MissingEvidence);
-                    continue;
-                }
-                if !self.work.probe(ReverseReadStage::Evidence) {
-                    break;
-                }
-                if evidence
-                    .get((
-                        scope.namespace_id,
-                        scope.space_id_bytes,
-                        memory.to_be_bytes(),
-                        entry.id,
-                    ))?
-                    .is_none()
-                {
+                if citation.end() > source.text_size || !claim.cites(memory) {
                     self.refuse(RecallTraceRefusal::MissingEvidence);
                     continue;
                 }
@@ -247,7 +231,7 @@ impl ReverseLane<'_, '_, '_> {
                     path,
                     memory,
                     ReverseSource::Fact {
-                        id: row.statement_id(),
+                        id,
                         start: citation.start(),
                         end: citation.end(),
                     },
@@ -255,98 +239,6 @@ impl ReverseLane<'_, '_, '_> {
             }
         }
         Ok(())
-    }
-
-    fn sources_at(
-        &mut self,
-        row: &StatementMetadata,
-        as_of: u64,
-    ) -> RecordsResult<HashSet<[u8; 16]>> {
-        let mut keys = HashSet::new();
-        if let Some(id) = row.evidence_overflow_id_bytes {
-            if !self.work.probe(ReverseReadStage::Evidence) {
-                return Ok(keys);
-            }
-            let table = self
-                .read
-                .transaction()
-                .open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            let Some(overflow) = table
-                .get(evidence_overflow_key(self.read.scope(), id))?
-                .map(|row| row.value())
-            else {
-                return Ok(keys);
-            };
-            if overflow.overflow_id_bytes != id
-                || overflow.memory_ids.len() != overflow.timestamps_unix_nanos.len()
-            {
-                return Ok(keys);
-            }
-            let mut entries = overflow
-                .memory_ids
-                .into_iter()
-                .zip(overflow.timestamps_unix_nanos);
-            while let Some((memory, at)) = self.work.next(ReverseReadStage::Evidence, &mut entries)
-            {
-                if at <= as_of {
-                    keys.insert(memory);
-                }
-            }
-        } else {
-            let mut entries = row.evidence_inline.iter();
-            while let Some(entry) = self.work.next(ReverseReadStage::Evidence, &mut entries) {
-                if entry.timestamp_unix_nanos <= as_of {
-                    keys.insert(entry.memory_id_bytes);
-                }
-            }
-        }
-        Ok(keys)
-    }
-
-    fn fact_match(
-        &mut self,
-        row: &StatementMetadata,
-        posting: &FactEntry,
-    ) -> RecordsResult<Option<MatchedPath>> {
-        if row.statement_id_bytes != posting.id
-            || !posting.matches(row)
-            || row.subject_kind != subject_kind_byte::ENTITY
-        {
-            self.refuse(RecallTraceRefusal::MissingEvidence);
-            return Ok(None);
-        }
-        if StatementEligibility::at(row, self.read.scope(), self.record_at()).is_none()
-            || (self.time.record_as_of_unix_nanos.is_none() && !row.is_current())
-        {
-            self.refuse(RecallTraceRefusal::NotLive);
-            return Ok(None);
-        }
-        if self
-            .time
-            .event_from_unix_nanos
-            .is_some_and(|floor| row.event_at_unix_nanos.is_none_or(|at| at < floor))
-        {
-            self.refuse(RecallTraceRefusal::OutsideTime);
-            return Ok(None);
-        }
-        if row.predicate_id != self.predicate.raw() {
-            self.refuse(RecallTraceRefusal::RelationMismatch);
-            return Ok(None);
-        }
-        let to = match decode_object(&row.object_blob) {
-            Some(StatementObject::Entity(entity)) => Some(entity),
-            Some(StatementObject::Value(_)) => None,
-            _ => {
-                self.refuse(RecallTraceRefusal::MissingEvidence);
-                return Ok(None);
-            }
-        };
-        self.match_path(
-            EntityId::from_bytes(row.subject_entity_bytes),
-            to,
-            false,
-            ReverseReadStage::Fact,
-        )
     }
 
     fn relations(&mut self) -> RecordsResult<()> {
@@ -404,7 +296,6 @@ impl ReverseLane<'_, '_, '_> {
             return Ok(());
         }
         let txn = self.read.transaction();
-        let scope = self.read.scope();
         let outgoing = direction != TraversalDirection::Incoming;
         let anchor = NodeRef::Entity(entity);
         let edge_kind = EdgeKindRef::Typed(kind);
@@ -415,8 +306,6 @@ impl ReverseLane<'_, '_, '_> {
             EDGES_REVERSE_TABLE
         })?;
         let mut cursor = postings.range(lo.as_slice()..=hi.as_slice())?;
-        let rows = txn.open_table(RELATION_METADATA_TABLE)?;
-        let evidence = txn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
         while let Some(posting) = self.work.next(ReverseReadStage::Relation, &mut cursor) {
             let (key, _) = posting?;
             let Ok(edge) = EdgeKey::decode(key.value()) else {
@@ -427,28 +316,22 @@ impl ReverseLane<'_, '_, '_> {
                 self.refuse(RecallTraceRefusal::RelationMismatch);
                 continue;
             }
-            if !self.work.probe(ReverseReadStage::Relation) {
-                break;
-            }
-            let Some(row) = rows.get(edge.disambiguator)?.map(|row| row.value()) else {
-                self.refuse(RecallTraceRefusal::MissingEvidence);
+            let id = RelationId::from(edge.disambiguator);
+            let scoped = self.read.scoped();
+            let Some(row) = self
+                .scoped_probe(ReverseReadStage::Relation, |budget| {
+                    scoped.relation(id, budget)
+                })?
+                .flatten()
+            else {
+                self.refuse(RecallTraceRefusal::NotLive);
                 continue;
             };
-            if row.scope() != scope || row.relation_type_id != kind.raw() {
-                self.refuse(RecallTraceRefusal::NotVisible);
+            if row.relation_type_id != kind.raw() {
+                self.refuse(RecallTraceRefusal::RelationMismatch);
                 continue;
             }
             let at = self.record_at();
-            if row.is_tombstoned()
-                || row.flags & relation_flags::ARCHIVED != 0
-                || row.extracted_at_unix_nanos > at
-                || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
-                    .holds_at(at)
-                || !row.is_current()
-            {
-                self.refuse(RecallTraceRefusal::NotLive);
-                continue;
-            }
             let Some((from, to)) = row.entity_endpoints() else {
                 self.refuse(RecallTraceRefusal::SubjectMismatch);
                 continue;
@@ -471,7 +354,6 @@ impl ReverseLane<'_, '_, '_> {
             else {
                 continue;
             };
-            let id = RelationId::from(edge.disambiguator);
             if !self
                 .read
                 .admits_contributor(row.asserted_by(), row.session())
@@ -510,18 +392,7 @@ impl ReverseLane<'_, '_, '_> {
                 if !self.work.probe(ReverseReadStage::Evidence) {
                     break;
                 }
-                if evidence
-                    .get((
-                        scope.namespace_id,
-                        scope.space_id_bytes,
-                        memory_bytes,
-                        edge.disambiguator,
-                    ))?
-                    .is_none()
-                {
-                    self.refuse(RecallTraceRefusal::MissingEvidence);
-                    continue;
-                }
+
                 let mention = if row.asserted_by() == source.subject() {
                     None
                 } else {
@@ -614,47 +485,58 @@ impl ReverseLane<'_, '_, '_> {
         id: EntityId,
         stage: ReverseReadStage,
     ) -> RecordsResult<Option<EntityTypeId>> {
-        if !self.work.probe(stage) {
-            return Ok(None);
+        let scoped = self.read.scoped();
+        self.scoped_probe(stage, |budget| {
+            let key = IndexKey::Entity(id);
+            match scoped.entity(key, brain_metadata::VersionRow::Entity(id), budget)? {
+                CursorItem::Entity(entity) => Ok(Some(entity.row().entity_type())),
+                _ => Ok(None),
+            }
+        })
+        .map(Option::flatten)
+    }
+
+    fn scoped_probe<T>(
+        &mut self,
+        stage: ReverseReadStage,
+        read: impl FnOnce(&mut CursorBudget) -> Result<T, ScopedReadError>,
+    ) -> RecordsResult<Option<T>> {
+        let remaining = usize::try_from(self.work.remaining().probes()).unwrap_or(usize::MAX);
+        let mut budget = self.read.cursor_budget(0, remaining);
+        let result = read(&mut budget);
+        for _ in 0..budget.spent() {
+            if !self.work.probe(stage) {
+                return Ok(None);
+            }
         }
-        let entities = self.read.transaction().open_table(ENTITIES_TABLE)?;
-        let entity = entities.get(id.to_bytes())?;
-        Ok(entity
-            .map(|row| row.value())
-            .filter(|row| {
-                row.entity_id() == id
-                    && row.scope() == self.read.scope()
-                    && !row.is_tombstoned()
-                    && !row.is_orphaned()
-                    && row.merged_into().is_none()
-            })
-            .map(|row| row.entity_type()))
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(ScopedReadError::Stopped(_)) => {
+                self.work.probe(stage);
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn source(&mut self, memory: MemoryId) -> RecordsResult<Option<MemoryMetadata>> {
-        if !self.work.candidate() || !self.work.probe(ReverseReadStage::Evidence) {
+        if !self.work.candidate() {
             return Ok(None);
         }
         if memory == MemoryId::NULL || memory.namespace() != self.read.scope().namespace() {
             self.refuse(RecallTraceRefusal::NotVisible);
             return Ok(None);
         }
+        let scoped = self.read.scoped();
         let Some(row) = self
-            .memories
-            .get(memory.to_be_bytes())?
-            .map(|row| row.value())
+            .scoped_probe(ReverseReadStage::Evidence, |budget| {
+                scoped.source(memory, budget)
+            })?
+            .flatten()
         else {
-            self.refuse(RecallTraceRefusal::MissingEvidence);
-            return Ok(None);
-        };
-        if row.memory_id() != memory || !self.read.admits_source(&row) {
             self.refuse(RecallTraceRefusal::NotVisible);
             return Ok(None);
-        }
-        if row.ingested_at > self.record_at() {
-            self.refuse(RecallTraceRefusal::OutsideTime);
-            return Ok(None);
-        }
+        };
         if row.text_size > 0 {
             if !self.work.probe(ReverseReadStage::Evidence) {
                 return Ok(None);
@@ -741,270 +623,6 @@ fn fact_constraints(slots: &RecallSlots) -> Vec<(Option<EntityId>, Option<Entity
         }
     }
     paths
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FactIndex {
-    Subject(EntityId),
-    Predicate(PredicateId),
-    HistoricalPredicate(PredicateId),
-    Object(EntityId, PredicateId),
-}
-
-struct FactIndexes([Option<FactIndex>; 3]);
-
-impl FactIndexes {
-    fn new(
-        subject: Option<EntityId>,
-        predicate: PredicateId,
-        object: Option<EntityId>,
-        historical: bool,
-    ) -> Self {
-        let by_predicate = if historical {
-            FactIndex::HistoricalPredicate(predicate)
-        } else {
-            FactIndex::Predicate(predicate)
-        };
-        Self([
-            subject.map(FactIndex::Subject),
-            Some(by_predicate),
-            object.map(|object| FactIndex::Object(object, predicate)),
-        ])
-    }
-
-    fn select(
-        &self,
-        read: &ResidentRecallRead<'_>,
-        work: &mut ReverseReadWork<'_>,
-    ) -> RecordsResult<Option<FactLead>> {
-        let mut lead: Option<FactLead> = None;
-        for &index in self.0.iter().flatten() {
-            if !work.probe(ReverseReadStage::SelectPosting) {
-                return Ok(None);
-            }
-            let mut cursor = index.open(read)?;
-            let mut sample = VecDeque::new();
-            let target = lead
-                .as_ref()
-                .map_or(SELECTIVITY_SAMPLE, |lead| lead.sample.len());
-            for _ in 0..target {
-                let Some(entry) = work.next(ReverseReadStage::SelectPosting, &mut cursor) else {
-                    break;
-                };
-                sample.push_back(entry?);
-            }
-            if work.first_stop().is_some() {
-                return Ok(None);
-            }
-            if lead.is_none() || sample.len() < target {
-                lead = Some(FactLead {
-                    index,
-                    sample,
-                    cursor,
-                });
-            }
-            if lead.as_ref().is_some_and(|lead| lead.sample.is_empty()) {
-                break;
-            }
-        }
-        Ok(lead)
-    }
-
-    fn intersect(
-        &self,
-        read: &ResidentRecallRead<'_>,
-        work: &mut ReverseReadWork<'_>,
-        lead: FactIndex,
-        row: &StatementMetadata,
-    ) -> RecordsResult<bool> {
-        for &index in self.0.iter().flatten().filter(|&&index| index != lead) {
-            if !work.probe(ReverseReadStage::Fact) || !index.contains(read, row)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-}
-
-type FactCursor = Box<dyn Iterator<Item = Result<FactEntry, redb::StorageError>>>;
-
-struct FactLead {
-    index: FactIndex,
-    sample: VecDeque<FactEntry>,
-    cursor: FactCursor,
-}
-
-impl FactLead {
-    fn next(&mut self, work: &mut ReverseReadWork<'_>) -> RecordsResult<Option<FactEntry>> {
-        if work.first_stop().is_some() {
-            return Ok(None);
-        }
-        match self.sample.pop_front() {
-            Some(entry) => Ok(Some(entry)),
-            None => Ok(work
-                .next(ReverseReadStage::Fact, &mut self.cursor)
-                .transpose()?),
-        }
-    }
-}
-
-struct FactEntry {
-    id: [u8; 16],
-    index: FactIndex,
-    kind: Option<u8>,
-    bucket: Option<u8>,
-    agrees_with_value: bool,
-}
-
-impl FactEntry {
-    fn unique(id: [u8; 16], index: FactIndex) -> Self {
-        Self {
-            id,
-            index,
-            kind: None,
-            bucket: None,
-            agrees_with_value: true,
-        }
-    }
-
-    fn matches(&self, row: &StatementMetadata) -> bool {
-        self.agrees_with_value
-            && self.kind.is_none_or(|kind| row.kind == kind)
-            && self
-                .bucket
-                .is_none_or(|bucket| confidence_bucket(row.confidence) == bucket)
-            && self.index.matches_identity(row)
-    }
-}
-
-impl FactIndex {
-    fn matches_identity(self, row: &StatementMetadata) -> bool {
-        match self {
-            Self::Subject(entity) => row.subject_entity_bytes == entity.to_bytes(),
-            Self::Predicate(predicate) | Self::HistoricalPredicate(predicate) => {
-                row.predicate_id == predicate.raw()
-            }
-            Self::Object(entity, predicate) => {
-                row.predicate_id == predicate.raw()
-                    && decode_object(&row.object_blob) == Some(StatementObject::Entity(entity))
-            }
-        }
-    }
-
-    fn open(self, read: &ResidentRecallRead<'_>) -> RecordsResult<FactCursor> {
-        let txn = read.transaction();
-        let RowScope {
-            namespace_id: ns,
-            space_id_bytes: space,
-        } = read.scope();
-        let first = [0; 16];
-        let last = [u8::MAX; 16];
-        Ok(match self {
-            Self::Subject(entity) => {
-                let entity = entity.to_bytes();
-                let range = txn
-                    .open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?
-                    .range_owned((ns, space, entity, first)..=(ns, space, entity, last))?;
-                Box::new(range.rev().map(move |entry| {
-                    let (key, _) = entry?;
-                    Ok(FactEntry::unique(key.value().3, self))
-                }))
-            }
-            Self::Predicate(predicate) => {
-                let predicate = predicate.raw();
-                let range = txn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?.range_owned(
-                    (ns, space, predicate, 0, 0, first)
-                        ..=(ns, space, predicate, u8::MAX, u8::MAX, last),
-                )?;
-                Box::new(range.rev().map(move |entry| {
-                    let (key, value) = entry?;
-                    let (_, _, _, kind, bucket, id) = key.value();
-                    Ok(FactEntry {
-                        id,
-                        index: self,
-                        kind: Some(kind),
-                        bucket: Some(bucket),
-                        agrees_with_value: id == value.value(),
-                    })
-                }))
-            }
-            Self::HistoricalPredicate(predicate) => {
-                let predicate = predicate.raw();
-                let range = txn
-                    .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?
-                    .range_owned((ns, space, predicate, first)..=(ns, space, predicate, last))?;
-                Box::new(range.rev().map(move |entry| {
-                    let (key, _) = entry?;
-                    Ok(FactEntry::unique(key.value().3, self))
-                }))
-            }
-            Self::Object(entity, predicate) => {
-                let (lo, hi) =
-                    object_index_bounds(read.scope(), entity.to_bytes(), Some(predicate.raw()));
-                let range = txn
-                    .open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
-                    .range_owned(lo..=hi)?;
-                Box::new(range.rev().map(move |entry| {
-                    let (key, value) = entry?;
-                    let (_, _, _, _, kind, id) = key.value();
-                    Ok(FactEntry {
-                        id,
-                        index: self,
-                        kind: Some(kind),
-                        bucket: None,
-                        agrees_with_value: id == value.value(),
-                    })
-                }))
-            }
-        })
-    }
-
-    fn contains(
-        self,
-        read: &ResidentRecallRead<'_>,
-        row: &StatementMetadata,
-    ) -> RecordsResult<bool> {
-        if !self.matches_identity(row) {
-            return Ok(false);
-        }
-        let txn = read.transaction();
-        let RowScope {
-            namespace_id: ns,
-            space_id_bytes: space,
-        } = read.scope();
-        let id = row.statement_id_bytes;
-        Ok(match self {
-            Self::Subject(entity) => txn
-                .open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?
-                .get((ns, space, entity.to_bytes(), id))?
-                .is_some(),
-            Self::Predicate(predicate) => txn
-                .open_table(STATEMENTS_BY_PREDICATE_TABLE)?
-                .get((
-                    ns,
-                    space,
-                    predicate.raw(),
-                    row.kind,
-                    confidence_bucket(row.confidence),
-                    id,
-                ))?
-                .is_some_and(|value| value.value() == id),
-            Self::HistoricalPredicate(predicate) => txn
-                .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?
-                .get((ns, space, predicate.raw(), id))?
-                .is_some(),
-            Self::Object(entity, predicate) => txn
-                .open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
-                .get(object_index_key(
-                    read.scope(),
-                    entity.to_bytes(),
-                    predicate.raw(),
-                    row.kind,
-                    id,
-                ))?
-                .is_some_and(|value| value.value() == id),
-        })
-    }
 }
 
 fn disposition(

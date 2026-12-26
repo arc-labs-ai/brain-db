@@ -237,22 +237,12 @@ where
     if resident.identity() != read.context.scope().identity() {
         return Err(QueryExecutionError::ScopeMismatch);
     }
-    let namespace = resident.records.namespace;
-    let space = read.context.scope().identity().space();
-    let time = slots.time().resolved().copied().unwrap_or_default();
     let accepts = |row: &MemoryMetadata| {
-        row.memory_id().namespace() == namespace
-            && row.namespace() == namespace
-            && row.space_id() == space
-            && row.is_active()
-            && (searcher_frontier.sessions.is_empty()
-                || searcher_frontier.sessions.contains(&row.session_id))
+        (searcher_frontier.sessions.is_empty()
+            || searcher_frontier.sessions.contains(&row.session_id))
             && searcher_frontier
                 .kind
                 .is_none_or(|kind| row.kind().is_ok_and(|actual| actual == kind))
-            && time
-                .record_as_of_unix_nanos
-                .is_none_or(|at| row.ingested_at <= at)
             && accepts_source(row)
     };
     let replacements = pending_replacements(resident, &read, overlay)?;
@@ -291,7 +281,7 @@ where
         };
         resident.lexical_candidates_checked(
             read.snapshot.txn,
-            read.table,
+            (read.table, |id| Ok(read.ranked_memory(id)?)),
             terms.index_terms(),
             &accepts,
             keys,
@@ -455,7 +445,7 @@ fn covered_memory_hits(
             if overlay.is_some_and(|overlay| overlay.shadows(id)) {
                 continue;
             }
-            let Some(row) = resident.read_memory_from(read.table, id)? else {
+            let Some(row) = read.ranked_memory(id)? else {
                 if at_pinned_tip {
                     return Ok(Err(Fallback::InconsistentCoveredHit));
                 }

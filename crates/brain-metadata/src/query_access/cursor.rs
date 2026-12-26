@@ -19,6 +19,7 @@ pub struct CursorBudget {
     work: usize,
     deadline: Option<Instant>,
     visited: usize,
+    spent: usize,
     lookups: usize,
 }
 
@@ -30,6 +31,7 @@ impl CursorBudget {
             work,
             deadline,
             visited: 0,
+            spent: 0,
             lookups: 0,
         }
     }
@@ -44,6 +46,11 @@ impl CursorBudget {
         self.lookups
     }
 
+    #[must_use]
+    pub const fn spent(&self) -> usize {
+        self.spent
+    }
+
     pub fn charge(&mut self) -> Result<(), ScopedReadError> {
         if self.deadline.is_some_and(|time| Instant::now() >= time) {
             return Err(ScopedReadError::Stopped(CursorStop::Deadline));
@@ -52,6 +59,7 @@ impl CursorBudget {
             .work
             .checked_sub(1)
             .ok_or(ScopedReadError::Stopped(CursorStop::Work))?;
+        self.spent += 1;
         Ok(())
     }
 

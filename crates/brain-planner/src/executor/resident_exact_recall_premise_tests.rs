@@ -2273,3 +2273,118 @@ mod premise_support_guarantee {
         }
     }
 }
+
+#[test]
+fn evidence_and_premise_use_the_same_version() {
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::{Duration, Instant};
+
+    use brain_core::{
+        EvidenceEntry, EvidenceRef, ExtractorId, SourceGroup, Statement, StatementKind,
+        StatementObject, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
+    use brain_metadata::{RecordStamp, RowScope, VersionWriter};
+    use redb::ReadableTable;
+
+    use super::super::{ExactRecallInputs, RecallEvidence, RecallWeigher};
+    use crate::executor::claim_text::MatchedStatement;
+    use crate::executor::resident_space_vectors::fixture::{
+        id, keys, space, Generation, Memory, AT, NAMESPACE,
+    };
+    use crate::executor::{QueryDeadline, RecallReadPolicy, ResidentRecallRead};
+
+    let generation = Generation::new(1);
+    generation.add(&[Memory::new(1, [1.0; brain_core::VECTOR_DIM])]);
+    let scope = RowScope::new(NAMESPACE, space());
+    let keys = keys();
+    let memory = id(1);
+    let subject = EntityId::new();
+    let original = EntityId::new();
+    let revised = EntityId::new();
+    let statement = StatementId::new();
+    let predicate = PredicateId::from(1);
+    let claim = Statement::new_root(
+        statement,
+        StatementKind::Fact,
+        SubjectRef::Entity(subject),
+        predicate,
+        StatementObject::Entity(original),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.9,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            memory,
+            SourceGroup::from_group_id(1),
+            0.9,
+            AT,
+            ExtractorId::from(0),
+        )]),
+        ExtractorId::from(0),
+        AT,
+        1,
+    );
+    for (at, lsn, object) in [(AT, 4, original), (AT + 1, 5, revised)] {
+        let write = generation.db.write_txn().unwrap();
+        {
+            let mut writer = VersionWriter::open(&write, scope).unwrap();
+            let mut row = metadata_from_statement(&claim, scope);
+            row.object_blob =
+                brain_metadata::tables::statement::encode_object(&StatementObject::Entity(object));
+            StatementVersion::publish(
+                &write,
+                &mut writer,
+                RecordStamp::new(at, lsn, 0),
+                row,
+                &keys,
+            )
+            .unwrap();
+        }
+        write.commit().unwrap();
+    }
+
+    let txn = generation.db.read_txn().unwrap();
+    let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+    let row = rows.get(memory.to_be_bytes()).unwrap().unwrap().value();
+    let deadline = QueryDeadline::new(
+        Instant::now() + Duration::from_secs(10),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let matched = [MatchedStatement {
+        statement,
+        text: String::new(),
+        subject: String::new(),
+        event_at_unix_nanos: None,
+        polarity: brain_core::nodes::Polarity::Positive,
+    }];
+    for (cutoff, expected) in [(Some(AT), original), (None, revised)] {
+        let read = ResidentRecallRead::open(
+            &txn,
+            scope,
+            RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, AT + 1)
+                .with_record_as_of(cutoff),
+        )
+        .unwrap();
+        let weigher = RecallWeigher::open(&txn, scope, &ExactRecallInputs::new("", None, 0.0))
+            .unwrap()
+            .with_claims(Some(read.scoped()), deadline.expires_at());
+        let ranked = weigher.claims_for(memory, 8, false).unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].object().as_entity(), Some(expected));
+
+        let evidence = RecallEvidence::read(&read, None, [(&row, matched.as_slice())], None);
+        let evidence = evidence.claim(statement).unwrap();
+        assert_eq!(evidence.value.as_entity(), Some(expected));
+        assert_eq!(evidence.sources, [memory]);
+
+        let held = read
+            .scoped()
+            .memory_evidence(memory, &mut read.cursor_budget(8, 64))
+            .unwrap();
+        let premise = Claim::of(held.claims()[0].clone(), SubjectBasis::Unrecorded).unwrap();
+        assert_eq!(premise.statement, statement);
+        assert_eq!(premise.object, Some(expected));
+    }
+}

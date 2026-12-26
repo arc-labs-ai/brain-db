@@ -1,6 +1,6 @@
 //! Retained claim memberships, written and reclaimed with their version images.
 
-use brain_core::StatementId;
+use brain_core::{MemoryId, StatementId};
 use redb::{
     Range, ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, TableError,
     WriteTransaction,
@@ -21,10 +21,14 @@ const POSTINGS: TableDefinition<Key, ()> = TableDefinition::new("claim_version_p
 const BY_VERSION: TableDefinition<(Scope, Id, Stamp), Coordinates> =
     TableDefinition::new("claim_posting_coordinates");
 
+const SOURCES_BY_VERSION: TableDefinition<(Scope, Id, Stamp, Id), ()> =
+    TableDefinition::new("claim_posting_sources");
+
 // Discriminants of the ordered posting layout.
 const PREDICATE: u8 = 0;
 const SUBJECT: u8 = 1;
 const OBJECT: u8 = 2;
+const SOURCE: u8 = 3;
 const MIN_ID: Id = [u8::MIN; 16];
 const MAX_ID: Id = [u8::MAX; 16];
 const MIN_STAMP: Stamp = (u64::MIN, u64::MIN, u32::MIN);
@@ -49,6 +53,7 @@ pub fn insert(
     txn: &WriteTransaction,
     id: VersionId,
     claim: &StatementMetadata,
+    sources: impl IntoIterator<Item = MemoryId>,
 ) -> Result<(), VersionStoreError> {
     let key = coordinates(id.scope(), claim.statement_id(), id.recorded_from());
     let dimensions = (
@@ -63,6 +68,13 @@ pub fn insert(
     let mut postings = txn.open_table(POSTINGS)?;
     for posting in keys(key, dimensions) {
         postings.insert(posting, ())?;
+    }
+    let mut by_version = txn.open_table(SOURCES_BY_VERSION)?;
+    let (scope, claim, stamp) = key;
+    for memory in sources {
+        let source = memory.to_be_bytes();
+        by_version.insert((scope, claim, stamp, source), ())?;
+        postings.insert((scope, SOURCE, source, u32::MIN, claim, stamp), ())?;
     }
     Ok(())
 }
@@ -81,6 +93,14 @@ pub fn remove(
             postings.remove(posting)?;
         }
     }
+    let (scope, claim, stamp) = key;
+    let mut by_version = txn.open_table(SOURCES_BY_VERSION)?;
+    let mut postings = txn.open_table(POSTINGS)?;
+    let bounds = (scope, claim, stamp, MIN_ID)..=(scope, claim, stamp, MAX_ID);
+    for entry in by_version.extract_if(bounds, |_, _| true)? {
+        let (key, _) = entry?;
+        postings.remove((scope, SOURCE, key.value().3, u32::MIN, claim, stamp))?;
+    }
     Ok(())
 }
 
@@ -90,9 +110,13 @@ pub fn purge(txn: &WriteTransaction, scope: RowScope) -> Result<(), redb::Error>
         (scope, MIN_ID, MIN_STAMP)..=(scope, MAX_ID, MAX_STAMP),
         |_, _| false,
     )?;
+    txn.open_table(SOURCES_BY_VERSION)?.retain_in(
+        (scope, MIN_ID, MIN_STAMP, MIN_ID)..=(scope, MAX_ID, MAX_STAMP, MAX_ID),
+        |_, _| false,
+    )?;
     txn.open_table(POSTINGS)?.retain_in(
         (scope, PREDICATE, MIN_ID, u32::MIN, MIN_ID, MIN_STAMP)
-            ..=(scope, OBJECT, MAX_ID, u32::MAX, MAX_ID, MAX_STAMP),
+            ..=(scope, SOURCE, MAX_ID, u32::MAX, MAX_ID, MAX_STAMP),
         |_, _| false,
     )?;
     Ok(())
@@ -101,12 +125,14 @@ pub fn purge(txn: &WriteTransaction, scope: RowScope) -> Result<(), redb::Error>
 pub fn materialize(txn: &WriteTransaction) -> Result<(), TableError> {
     txn.open_table(POSTINGS)?;
     txn.open_table(BY_VERSION)?;
+    txn.open_table(SOURCES_BY_VERSION)?;
     Ok(())
 }
 
 pub fn require_layout(txn: &ReadTransaction) -> Result<(), TableError> {
     txn.open_table(POSTINGS)?;
     txn.open_table(BY_VERSION)?;
+    txn.open_table(SOURCES_BY_VERSION)?;
     Ok(())
 }
 
@@ -123,6 +149,7 @@ impl ClaimPostings {
         key: IndexKey,
     ) -> Result<Option<Range<'_, Key, ()>>, VersionStoreError> {
         let (kind, entity, predicate) = match key {
+            IndexKey::Source(memory) => (SOURCE, memory.to_be_bytes(), None),
             IndexKey::Claims => (PREDICATE, MIN_ID, None),
             IndexKey::Predicate(predicate) => (PREDICATE, MIN_ID, Some(predicate)),
             IndexKey::Endpoint {

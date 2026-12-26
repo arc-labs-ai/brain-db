@@ -35,6 +35,7 @@ mod tests;
 use brain_index::tantivy_shard::LexicalFrontier;
 use brain_index::LexicalGenerationIdentity;
 use brain_metadata::db::StoreRead;
+use brain_metadata::query_access::{CursorBudget, ReadAdmission, ScopedRead};
 use brain_metadata::tables::lexical_postings::{GenerationTermError, GenerationTermReader};
 use brain_metadata::StatementWriteTransaction;
 use std::fs::File;
@@ -1000,8 +1001,8 @@ pub struct RecallReadPolicy<'a> {
     overlay: Option<&'a RecallTxnOverlay>,
     deadline: &'a QueryDeadline,
     read_at: u64,
+    record_as_of: Option<u64>,
     graph: bool,
-    restorable_tombstones: bool,
 }
 
 impl<'a> RecallReadPolicy<'a> {
@@ -1018,18 +1019,15 @@ impl<'a> RecallReadPolicy<'a> {
             admits_source,
             deadline,
             read_at,
+            record_as_of: None,
             overlay: None,
             graph: false,
-            restorable_tombstones: false,
         }
     }
 
-    /// Admit soft-forgotten sources as well as active ones. A hard-forgotten
-    /// source is never admitted; which tombstones are still restorable is the
-    /// source predicate's decision.
     #[must_use]
-    pub fn with_restorable_tombstones(mut self, restorable: bool) -> Self {
-        self.restorable_tombstones = restorable;
+    pub fn with_record_as_of(mut self, cutoff: Option<u64>) -> Self {
+        self.record_as_of = cutoff;
         self
     }
 
@@ -1050,9 +1048,38 @@ pub struct ResidentRecallRead<'a> {
     txn: &'a redb::ReadTransaction,
     scope: RowScope,
     policy: RecallReadPolicy<'a>,
+    scoped: ScopedRead<'a>,
 }
 
 impl<'a> ResidentRecallRead<'a> {
+    pub fn open(
+        txn: &'a redb::ReadTransaction,
+        scope: RowScope,
+        policy: RecallReadPolicy<'a>,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        let admission =
+            ReadAdmission::new(policy.keys, policy.admits_mention, policy.admits_source)
+                .excluding(policy.overlay.map(RecallTxnOverlay::forgotten_memories))
+                .with_evidence_limit(brain_core::INLINE_EVIDENCE_CAP);
+        let scoped = ScopedRead::open(
+            txn,
+            scope,
+            policy.record_as_of,
+            Some(if policy.read_at == 0 {
+                u64::MAX
+            } else {
+                policy.read_at
+            }),
+            admission,
+        )?;
+        Ok(Self {
+            txn,
+            scope,
+            policy,
+            scoped,
+        })
+    }
+
     pub fn with_inventory<T>(&self, plan: impl FnOnce(&ScopedRecallInventory<'_>) -> T) -> T {
         let admits_source = |row: &MemoryMetadata| self.admits_source(row);
         let inventory = MetadataDb::generation_records(self.txn, self.scope).recall_inventory(
@@ -1063,31 +1090,31 @@ impl<'a> ResidentRecallRead<'a> {
         plan(&inventory)
     }
 
+    pub fn scoped(&self) -> &ScopedRead<'a> {
+        &self.scoped
+    }
+
+    pub fn cursor_budget(&self, rows: usize, work: usize) -> CursorBudget {
+        CursorBudget::new(rows, work, Some(self.policy.deadline.expires_at()))
+    }
+
     pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
-        self.admits_row(row)
-            && self.admits_contributor(row.subject(), SessionId::from(row.session_id))
+        self.scoped
+            .source(row.memory_id(), &mut self.cursor_budget(0, usize::MAX))
+            .is_ok_and(|row| row.is_some())
     }
 
-    /// A buffered ENCODE receives its payload key at commit.
-    pub fn admits_pending_source(&self, row: &MemoryMetadata) -> bool {
+    pub fn admits_candidate(&self, row: &MemoryMetadata, pending: bool) -> bool {
         let subject = row.subject();
-        self.admits_row(row)
-            && (self.policy.admits_mention)(subject, SessionId::from(row.session_id))
-            && subject.is_none_or(|subject| {
+        let session = SessionId::from(row.session_id);
+        let has_key = match (pending, subject) {
+            (true, Some(subject)) => {
                 self.policy.keys.subject_key_state(subject) != SubjectKeyState::Erased
-            })
-    }
-
-    fn admits_row(&self, row: &MemoryMetadata) -> bool {
-        row.memory_id().namespace() == self.scope.namespace()
-            && row.namespace() == self.scope.namespace()
-            && row.space_id() == self.scope.space()
-            && (row.is_active() || (self.policy.restorable_tombstones && !row.is_hard_forgotten()))
-            && !self
-                .policy
-                .overlay
-                .is_some_and(|overlay| overlay.is_tombstoned(row.memory_id()))
-            && (self.policy.admits_source)(row)
+            }
+            (false, Some(subject)) => self.policy.keys.holds_subject(subject),
+            (_, None) => true,
+        };
+        has_key && (self.policy.admits_mention)(subject, session)
     }
 
     pub fn admits_contributor(&self, subject: Option<SubjectId>, session: SessionId) -> bool {
@@ -1557,11 +1584,8 @@ impl ResidentSpaceUse {
         if snapshot.identity != self.identity() {
             return Err(ResidentSpaceRecordsError::RecallSnapshotMismatch);
         }
-        Ok(ResidentRecallRead {
-            txn: snapshot.txn,
-            scope: RowScope::new(self.records.namespace, self.identity().space()),
-            policy,
-        })
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        ResidentRecallRead::open(snapshot.txn, scope, policy)
     }
 
     /// Hold one read transaction of this generation's rows, scoped to the

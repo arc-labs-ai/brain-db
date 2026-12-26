@@ -154,6 +154,10 @@ impl<'g> ExecutionContext<'g> {
         self.budget
     }
 
+    pub fn expires_at(&self) -> Instant {
+        self.deadline.expires_at()
+    }
+
     pub fn check(&self) -> Result<(), QueryInterrupted> {
         self.deadline.check()
     }

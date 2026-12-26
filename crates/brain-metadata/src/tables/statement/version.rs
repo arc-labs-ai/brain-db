@@ -1,4 +1,4 @@
-use brain_core::{StatementId, SubjectId};
+use brain_core::{MemoryId, StatementId, SubjectId};
 use redb::{ReadableTable, WriteTransaction};
 use rkyv::rancor::Error as ArchiveError;
 use zeroize::{Zeroize, Zeroizing};
@@ -92,6 +92,19 @@ impl StatementVersion {
         self.overflow.as_ref()
     }
 
+    pub fn sources(&self) -> impl Iterator<Item = MemoryId> + '_ {
+        self.row
+            .evidence_inline
+            .iter()
+            .map(|entry| entry.memory_id_bytes)
+            .chain(
+                self.overflow
+                    .iter()
+                    .flat_map(|row| row.memory_ids.iter().copied()),
+            )
+            .map(MemoryId::from_be_bytes)
+    }
+
     pub fn publish(
         txn: &WriteTransaction,
         writer: &mut VersionWriter<'_>,
@@ -145,7 +158,7 @@ impl StatementVersion {
             disposition,
             &sealed,
         )?;
-        crate::claim_version_postings::insert(txn, id, &snapshot.row)?;
+        crate::claim_version_postings::insert(txn, id, &snapshot.row, snapshot.sources())?;
         Ok(())
     }
 }

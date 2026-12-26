@@ -84,10 +84,9 @@ pub struct CoverageRead<'a, 'snapshot> {
     inputs: &'a ExactRecallInputs<'a>,
     evidence: EvidenceView<'a, 'snapshot>,
     accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
-    weigher: &'a RecallWeigher,
+    weigher: &'a RecallWeigher<'a>,
     statements: &'a HashMap<MemoryId, Vec<StatementId>>,
     projector: Option<StatementProjection<'snapshot>>,
-    statement_rows: Option<redb::ReadOnlyTable<[u8; 16], StatementMetadata>>,
     expansion_bytes: u64,
     fact_probes: usize,
     event_probes: usize,
@@ -100,19 +99,18 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         read: RecallRead<'snapshot>,
         inputs: &'a ExactRecallInputs<'a>,
         accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
-        weigher: &'a RecallWeigher,
+        weigher: &'a RecallWeigher<'a>,
         statements: &'a HashMap<MemoryId, Vec<StatementId>>,
     ) -> Self {
         Self {
             space,
             read,
             inputs,
-            evidence: EvidenceView::new(space, read, inputs, accepts),
+            evidence: EvidenceView::new(space, read, accepts),
             accepts,
             weigher,
             statements,
             projector: None,
-            statement_rows: None,
             expansion_bytes: TEXT_BYTES,
             fact_probes: STATEMENT_EVIDENCE_LOOKUPS,
             event_probes: STATEMENT_EVIDENCE_LOOKUPS,
@@ -231,12 +229,12 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             .and_then(|overlay| overlay.pending(id))
             .map(|(row, _)| row.clone());
         let row = match row {
-            Some(row) if row.is_active() && (self.accepts)(&row) => row,
+            Some(row) if self.read.pending(&row)? && (self.accepts)(&row) => row,
             Some(_) => {
                 note_hidden_anchor(trace);
                 return Ok(None);
             }
-            None => match self.evidence.source(id)? {
+            None => match self.evidence.ranked_source(id)? {
                 Ok(row) => row,
                 Err(_) => {
                     note_hidden_anchor(trace);
@@ -393,7 +391,6 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             }
         };
         let text: &str = &source_text;
-        let txn = self.read.snapshot.txn;
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
         let mut projected = Vec::new();
         let mut seen = HashSet::new();
@@ -415,7 +412,10 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 continue;
             }
             if self.projector.is_none() {
-                self.projector = Some(StatementProjection::open(txn)?);
+                let Some(read) = self.read.admitted else {
+                    break;
+                };
+                self.projector = Some(StatementProjection::open(read)?);
             }
             let projector = self
                 .projector
@@ -493,21 +493,6 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         if matching.peek().is_none() {
             return Ok(events);
         }
-        if self.statement_rows.is_none() {
-            self.statement_rows =
-                Some(brain_metadata::space_stats::statement_snapshot(txn).map_err(records_error)?);
-        }
-        let rows = self
-            .statement_rows
-            .as_ref()
-            .expect("statement rows are open");
-        let Some(statement) = rows
-            .get(fact.to_bytes())
-            .map_err(ResidentSpaceRecordsError::from)?
-        else {
-            return Ok(events);
-        };
-        let statement = statement.value();
         let at = self
             .inputs
             .record_as_of
@@ -527,7 +512,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             }
             if self
                 .evidence
-                .event_path(&posting, &statement, row, text, None, at, None, || {
+                .event_path(&posting, row, text, None, at, None, || {
                     let Some(left) = self.event_probes.checked_sub(1) else {
                         return false;
                     };

@@ -4,27 +4,28 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::AssertionId;
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
-use brain_metadata::attribution::{memory_evidence, subject_references};
+use brain_metadata::attribution::subject_references;
 use brain_metadata::cascade::ForgetGrace;
+use brain_metadata::query_access::{
+    CursorBudget, CursorItem, IndexKey, MemoryRead, ReadAdmission, ScopedRead, VisibleClaim,
+};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
 use brain_metadata::statement::resolve::currency_byte;
-use brain_metadata::statement::RecordView;
 use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
     MemoryEdgePage,
 };
 use brain_metadata::tables::entity_mention::MentionKeyError;
-use brain_metadata::tables::statement::{
-    subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
-};
+#[cfg(test)]
+use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use brain_metadata::tables::statement::{subject_kind_byte, OpenStatementRows, StatementMetadata};
 use brain_metadata::{
     predicate_lookup_by_qname, DeclScope, EventPostingTime, PredicateOpError, SpaceAssertionTable,
     QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
@@ -67,7 +68,10 @@ use crate::recall_limits::{
     MAX_RECALL_RESULTS, RETURNED_EDGES, STALE_EVIDENCE_CLAIMS, STATEMENT_CANDIDATES, TEXT_BYTES,
     TXN_OVERLAY_ENTRIES,
 };
-use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
+use crate::resolution::cell::read_scoped_cell;
+#[cfg(test)]
+use crate::resolution::CellClaim;
+use crate::resolution::{CellReading, DeclaredCell};
 use crate::retrieval::filters::read_source_context;
 use crate::retrieval::fusion::{
     fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
@@ -361,14 +365,23 @@ struct PlannedMemoryAccess {
 impl MemoryAccess<'_> {
     /// What the planner reads to choose the memory-vector lane's path: the pinned index
     /// state, the shard's lane costs, the space's rest, and the time the request has left.
-    fn stats(&self, planned: &PlannedMemoryAccess, deadline: &QueryDeadline) -> VectorAccessStats {
+    fn stats(
+        &self,
+        planned: &PlannedMemoryAccess,
+        deadline: &QueryDeadline,
+        historical: bool,
+    ) -> VectorAccessStats {
         self.costs.access_stats(
             self.vectors,
-            planned.pin.state(),
+            if historical {
+                crate::query::AnnState::Absent
+            } else {
+                planned.pin.state()
+            },
             deadline
                 .expires_at()
                 .saturating_duration_since(planned.planned_at),
-            self.ivf,
+            self.ivf.filter(|_| !historical),
         )
     }
 
@@ -1377,16 +1390,13 @@ impl StatementTracePairs {
 }
 
 /// `(namespace, space, memory, statement)` evidence index key.
-type EvidenceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
 
 /// Reads hits' weights inside one recall snapshot, each table opened once.
-struct RecallWeigher {
+struct RecallWeigher<'a> {
     usage: SpaceUsageReader,
-    evidence: redb::ReadOnlyTable<EvidenceKey, ()>,
-    statements: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
-    scope: RowScope,
+    scoped: Option<&'a ScopedRead<'a>>,
+    deadline: Option<Instant>,
     read_at_unix_nanos: u64,
-    view: RecordView,
     salience_floor: f32,
     #[cfg(test)]
     usage_lookups: std::cell::Cell<usize>,
@@ -1398,7 +1408,7 @@ struct RecallWeigher {
 /// statement id order, that the resident statement set holds for the cue's
 /// model; and its contrast questions the resident answered-question set holds.
 struct EvidenceStatementVectors<'w> {
-    weigher: &'w RecallWeigher,
+    weigher: &'w RecallWeigher<'w>,
     vectors: &'w ResidentStatementVectors,
     questions: &'w ResidentHypeVectors,
     model: [u8; 16],
@@ -1412,22 +1422,12 @@ impl StatementVectorReads for EvidenceStatementVectors<'_> {
         memory: MemoryId,
         limit: usize,
     ) -> RecallResult<Vec<QuantizedVector>> {
-        let memory = memory.to_be_bytes();
-        let (namespace, space) = (
-            self.weigher.scope.namespace_id,
-            self.weigher.scope.space_id_bytes,
-        );
-        let mut ids = Vec::with_capacity(limit);
-        for entry in self
+        let ids = self
             .weigher
-            .evidence
-            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xff; 16]))
-            .map_err(ResidentSpaceRecordsError::from)?
-            .take(limit)
-        {
-            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
-            ids.push(StatementId::from_bytes(key.value().3));
-        }
+            .claims_for(memory, limit, false)?
+            .into_iter()
+            .map(|claim| claim.row().statement_id())
+            .collect::<Vec<_>>();
         Ok(self.vectors.vectors(self.model, &ids))
     }
 
@@ -1436,7 +1436,7 @@ impl StatementVectorReads for EvidenceStatementVectors<'_> {
     }
 }
 
-impl RecallWeigher {
+impl<'a> RecallWeigher<'a> {
     fn open(
         txn: &redb::ReadTransaction,
         scope: RowScope,
@@ -1444,14 +1444,9 @@ impl RecallWeigher {
     ) -> RecallResult<Self> {
         Ok(Self {
             usage: SpaceUsageReader::open(txn, scope).map_err(usage_fault)?,
-            evidence: txn
-                .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-                .map_err(ResidentSpaceRecordsError::from)?,
-            statements: brain_metadata::space_stats::statement_snapshot(txn)
-                .map_err(ResidentSpaceRecordsError::from)?,
-            scope,
+            scoped: None,
+            deadline: None,
             read_at_unix_nanos: inputs.read_at_unix_nanos,
-            view: RecordView::at(inputs.record_as_of),
             salience_floor: inputs.salience_floor,
             #[cfg(test)]
             usage_lookups: std::cell::Cell::new(0),
@@ -1514,199 +1509,167 @@ impl RecallWeigher {
         Ok(weight)
     }
 
-    /// The share of the claims among the first [`STALE_EVIDENCE_CLAIMS`] of
-    /// `matched` that `memory` evidences and an operation withdrew, with
-    /// whether one of them stood contested, or `None` when `memory` evidences
-    /// none of them. Claims, withdrawals and contests are read at the
-    /// recall's [`RecordView`].
-    fn matched_withdrawn(
+    fn with_claims(mut self, scoped: Option<&'a ScopedRead<'a>>, deadline: Instant) -> Self {
+        self.scoped = scoped;
+        self.deadline = Some(deadline);
+        self
+    }
+
+    fn claim_for(
+        &self,
+        key: IndexKey,
+        id: StatementId,
+        inspect: bool,
+    ) -> RecallResult<Option<VisibleClaim>> {
+        let Some(read) = self.scoped else {
+            return Ok(None);
+        };
+        let mut budget = CursorBudget::new(0, usize::MAX, self.deadline);
+        let item = if inspect {
+            read.claim_state(key, id, None, &mut budget)
+        } else {
+            read.claim(key, id, None, &mut budget)
+        }
+        .map_err(ResidentSpaceRecordsError::from)?;
+        Ok(match item {
+            CursorItem::Claim(claim) => Some(claim),
+            _ => None,
+        })
+    }
+
+    fn claims_for(
         &self,
         memory: MemoryId,
-        matched: &[StatementId],
-    ) -> RecallResult<Option<(f32, bool)>> {
-        let memory = memory.to_be_bytes();
-        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
-        let (mut claims, mut withdrawn, mut contested) = (0_usize, 0_usize, false);
-        for statement in matched.iter().take(STALE_EVIDENCE_CLAIMS) {
-            let statement = statement.to_bytes();
-            if self
-                .evidence
-                .get((namespace, space, memory, statement))
-                .map_err(ResidentSpaceRecordsError::from)?
-                .is_none()
-            {
-                continue;
-            }
-            let Some(claim) = self
-                .statements
-                .get(&statement)
-                .map_err(ResidentSpaceRecordsError::from)?
+        limit: usize,
+        inspect: bool,
+    ) -> RecallResult<Vec<VisibleClaim>> {
+        use brain_metadata::query_access::Candidate;
+        let Some(read) = self.scoped else {
+            return Ok(Vec::new());
+        };
+        let key = IndexKey::Source(memory);
+        let mut budget = CursorBudget::new(limit, usize::MAX, self.deadline);
+        let entries = read
+            .claim_candidates(key)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let mut claims = Vec::new();
+        for entry in entries.take(limit) {
+            let Candidate::Claim(id, version) = entry.map_err(ResidentSpaceRecordsError::from)?
             else {
                 continue;
             };
-            let claim = claim.value();
-            if !self.view.holds(&claim) {
-                continue;
+            let item = if inspect {
+                read.claim_state(key, id, version, &mut budget)
+            } else {
+                read.claim(key, id, version, &mut budget)
             }
-            claims += 1;
-            if self.view.withdrawn(&claim) {
-                withdrawn += 1;
-            }
-            contested |= self.view.contested(&claim);
-        }
-        Ok((claims > 0).then(|| (withdrawn as f32 / claims as f32, contested)))
-    }
-
-    /// The cell and standing of the claim stored as `statement`, when it is a
-    /// claim about an entity in this recall's scope that the record held at
-    /// the recall's [`RecordView`].
-    fn cell_claim(&self, statement: &[u8; 16]) -> RecallResult<Option<succession::CellClaim>> {
-        let Some(row) = self
-            .statements
-            .get(statement)
-            .map_err(ResidentSpaceRecordsError::from)?
-        else {
-            return Ok(None);
-        };
-        let row = row.value();
-        if row.namespace_id != self.scope.namespace_id
-            || row.space_id_bytes != self.scope.space_id_bytes
-            || row.subject_kind != subject_kind_byte::ENTITY
-            || !self.view.holds(&row)
-        {
-            return Ok(None);
-        }
-        // A claim the record ended after the as-of instant stands as it did
-        // before that end: current and open.
-        let stood = self.view.ended_later(&row);
-        let held = stood || (row.tombstoned == 0 && row.currency == currency_byte::CURRENT);
-        let validity = ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos);
-        let closed = !stood
-            && self.read_at_unix_nanos != 0
-            && validity.has_ended_by(self.read_at_unix_nanos);
-        let standing = if row.polarity == brain_metadata::statement::resolve::polarity_byte::DENIED
-        {
-            succession::Standing::Denied
-        } else if held
-            && self.read_at_unix_nanos != 0
-            && validity.starts_after(self.read_at_unix_nanos)
-        {
-            succession::Standing::Planned
-        } else if held && !closed {
-            succession::Standing::Current
-        } else {
-            succession::Standing::Retired
-        };
-        Ok(Some(succession::CellClaim::new(
-            succession::Cell::new(row.subject_entity_bytes, row.predicate_id),
-            standing,
-        )))
-    }
-
-    /// The cells and standings of the first [`STALE_EVIDENCE_CLAIMS`] claims
-    /// `memory` evidences.
-    fn cell_claims(&self, memory: MemoryId) -> RecallResult<Vec<succession::CellClaim>> {
-        let memory = memory.to_be_bytes();
-        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
-        let entries = self
-            .evidence
-            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
             .map_err(ResidentSpaceRecordsError::from)?;
-        let mut claims = Vec::new();
-        for entry in entries.take(STALE_EVIDENCE_CLAIMS) {
-            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
-            if let Some(claim) = self.cell_claim(&key.value().3)? {
+            if let CursorItem::Claim(claim) = item {
                 claims.push(claim);
             }
         }
         Ok(claims)
     }
 
-    /// The memories evidencing the claims `statement` displaced, newest
-    /// first: up to [`succession::HISTORY_CLAIMS`] claims back along its
-    /// `supersedes` chain, up to [`succession::HISTORY_EVIDENCE`] memories
-    /// each. The chain ends at a claim outside this recall's scope or not yet
-    /// recorded at its [`RecordView`].
+    fn matched_withdrawn(
+        &self,
+        memory: MemoryId,
+        matched: &[StatementId],
+    ) -> RecallResult<Option<(f32, bool)>> {
+        let mut claims = Vec::new();
+        for &id in matched.iter().take(STALE_EVIDENCE_CLAIMS) {
+            if let Some(claim) = self.claim_for(IndexKey::Source(memory), id, true)? {
+                claims.push(claim);
+            }
+        }
+        Ok(Self::withdrawn(&claims))
+    }
+
+    fn withdrawn(claims: &[VisibleClaim]) -> Option<(f32, bool)> {
+        let withdrawn = claims
+            .iter()
+            .filter(|claim| brain_metadata::statement::withdrawn_by_operation(claim.row().currency))
+            .count();
+        let contested = claims
+            .iter()
+            .any(|claim| claim.row().currency == currency_byte::CONTESTED);
+        (!claims.is_empty()).then(|| (withdrawn as f32 / claims.len() as f32, contested))
+    }
+
+    fn cell_claim(&self, statement: &[u8; 16]) -> RecallResult<Option<succession::CellClaim>> {
+        let id = StatementId::from_bytes(*statement);
+        Ok(self
+            .claim_for(IndexKey::Claim(id), id, true)?
+            .as_ref()
+            .and_then(|claim| self.cell_state(claim)))
+    }
+
+    fn cell_state(&self, claim: &VisibleClaim) -> Option<succession::CellClaim> {
+        let row = claim.row();
+        claim.subject().as_entity()?;
+        let validity = row.validity_interval();
+        let standing = if row.polarity == brain_metadata::statement::resolve::polarity_byte::DENIED
+        {
+            succession::Standing::Denied
+        } else if row.is_current() && validity.starts_after(self.read_at_unix_nanos) {
+            succession::Standing::Planned
+        } else if row.is_current() && !validity.has_ended_by(self.read_at_unix_nanos) {
+            succession::Standing::Current
+        } else {
+            succession::Standing::Retired
+        };
+        Some(succession::CellClaim::new(
+            succession::Cell::new(row.subject_entity_bytes, row.predicate_id),
+            standing,
+        ))
+    }
+
+    fn cell_claims(&self, memory: MemoryId) -> RecallResult<Vec<succession::CellClaim>> {
+        Ok(self
+            .claims_for(memory, STALE_EVIDENCE_CLAIMS, true)?
+            .iter()
+            .filter_map(|claim| self.cell_state(claim))
+            .collect())
+    }
+
     fn displaced_evidence(&self, statement: &[u8; 16]) -> RecallResult<Vec<MemoryId>> {
         let mut memories = Vec::new();
-        let mut at = *statement;
+        let mut at = StatementId::from_bytes(*statement);
+        let Some(mut claim) = self.claim_for(IndexKey::Claim(at), at, true)? else {
+            return Ok(memories);
+        };
         for _ in 0..succession::HISTORY_CLAIMS {
-            let Some(row) = self
-                .statements
-                .get(&at)
-                .map_err(ResidentSpaceRecordsError::from)?
-            else {
+            let Some(earlier) = claim.row().supersedes_bytes else {
                 break;
             };
-            let Some(earlier) = row.value().supersedes_bytes else {
+            at = StatementId::from_bytes(earlier);
+            let Some(predecessor) = self.claim_for(IndexKey::Claim(at), at, true)? else {
                 break;
             };
-            let Some(row) = self
-                .statements
-                .get(&earlier)
-                .map_err(ResidentSpaceRecordsError::from)?
-            else {
-                break;
-            };
-            let row = row.value();
-            if row.namespace_id != self.scope.namespace_id
-                || row.space_id_bytes != self.scope.space_id_bytes
-                || !self.view.holds(&row)
-            {
-                break;
-            }
             memories.extend(
-                row.evidence_inline
+                predecessor
+                    .evidence()
+                    .sample()
                     .iter()
-                    .take(succession::HISTORY_EVIDENCE)
-                    .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes)),
+                    .copied()
+                    .take(succession::HISTORY_EVIDENCE),
             );
-            at = earlier;
+            claim = predecessor;
         }
         Ok(memories)
     }
 
-    /// The share of the claims `memory` evidences that were withdrawn by an
-    /// operation, when it evidences between one and [`STALE_EVIDENCE_CLAIMS`]
-    /// claims; 0 otherwise. Beside it, whether a claim read stood contested.
-    /// Claims, withdrawals and contests are read at the recall's
-    /// [`RecordView`].
     fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<(f32, bool)> {
-        let memory = memory.to_be_bytes();
-        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
-        let entries = self
-            .evidence
-            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
-            .map_err(ResidentSpaceRecordsError::from)?;
-        let (mut claims, mut withdrawn, mut contested) = (0_usize, 0_usize, false);
-        for entry in entries {
-            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
-            let Some(claim) = self
-                .statements
-                .get(&key.value().3)
-                .map_err(ResidentSpaceRecordsError::from)?
-            else {
-                continue;
-            };
-            let claim = claim.value();
-            if !self.view.holds(&claim) {
-                continue;
-            }
-            claims += 1;
-            if claims > STALE_EVIDENCE_CLAIMS {
-                return Ok((0.0, contested));
-            }
-            if self.view.withdrawn(&claim) {
-                withdrawn += 1;
-            }
-            contested |= self.view.contested(&claim);
-        }
-        let share = if claims == 0 {
-            0.0
-        } else {
-            withdrawn as f32 / claims as f32
-        };
-        Ok((share, contested))
+        let claims = self.claims_for(memory, STALE_EVIDENCE_CLAIMS + 1, true)?;
+        let (share, contested) = Self::withdrawn(&claims).unwrap_or_default();
+        Ok((
+            if claims.len() > STALE_EVIDENCE_CLAIMS {
+                0.0
+            } else {
+                share
+            },
+            contested,
+        ))
     }
 }
 
@@ -2439,26 +2402,60 @@ pub struct RecallRead<'a> {
     context: &'a ExecutionContext<'a>,
     snapshot: &'a RecordsPhaseSnapshot<'a>,
     table: &'a MemoryTable,
+    memories: &'a MemoryRead<'a>,
+    admitted: Option<&'a ResidentRecallRead<'a>>,
+    overlay: Option<&'a RecallTxnOverlay>,
     restorable_tombstones: bool,
 }
 
 impl RecallRead<'_> {
     fn ranked_memory(
-        self,
-        resident: &ResidentSpaceUse,
+        &self,
         id: MemoryId,
     ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
-        if self.restorable_tombstones {
-            resident.read_memory_row_from(self.table, id)
-        } else {
-            resident.read_memory_from(self.table, id)
+        if self
+            .overlay
+            .is_some_and(|overlay| overlay.is_tombstoned(id))
+        {
+            return Ok(None);
         }
+        Ok(self
+            .memories
+            .source(id, self.restorable_tombstones)?
+            .filter(|row| {
+                self.admitted
+                    .is_none_or(|read| read.admits_candidate(row, false))
+            }))
     }
 
-    /// Whether a ranked row may be scored: active, or a restorable tombstone
-    /// when the recall asked for forgotten memories.
-    fn admits_row(self, row: &MemoryMetadata) -> bool {
-        admits_ranked_row(row, self.restorable_tombstones)
+    fn pending(&self, row: &MemoryMetadata) -> Result<bool, ResidentSpaceRecordsError> {
+        Ok(!self
+            .overlay
+            .is_some_and(|overlay| overlay.is_tombstoned(row.memory_id()))
+            && self.memories.pending(row)?
+            && self
+                .admitted
+                .is_none_or(|read| read.admits_candidate(row, true)))
+    }
+
+    fn recheck_committed(
+        &self,
+        id: MemoryId,
+        current: &MemoryMetadata,
+    ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
+        if self
+            .overlay
+            .is_some_and(|overlay| overlay.is_tombstoned(id))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .memories
+            .recheck(id, current, self.restorable_tombstones)?
+            .filter(|row| {
+                self.admitted
+                    .is_none_or(|read| read.admits_candidate(row, false))
+            }))
     }
 }
 
@@ -2776,35 +2773,8 @@ fn claim_predicate(
     }
 }
 
-/// Keeps a claim only while one of its evidence memories is active in the pinned generation and
-/// not forgotten by the reading transaction, and cites only those.
-fn retain_active_claims(
-    context: &ExecutionContext<'_>,
-    memories: &MemoryTable,
-    scope: RowScope,
-    overlay: Option<&RecallTxnOverlay>,
-    claims: Vec<CellClaim>,
-) -> RecallResult<Vec<CellClaim>> {
-    let kept = retain_live_cites(claims, |id| {
-        context.check()?;
-        if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
-            return Ok(false);
-        }
-        let row = memories
-            .get(id.to_be_bytes())
-            .map_err(ResidentSpaceRecordsError::from)?
-            .map(|row| row.value());
-        Ok(row.is_some_and(|row| {
-            row.is_active()
-                && row.namespace_id == scope.namespace_id
-                && row.space_id_bytes == scope.space_id_bytes
-        }))
-    })?;
-    context.check()?;
-    Ok(kept)
-}
-
 /// Keeps each claim with only the cites `is_live` accepts; a claim left with none is dropped.
+#[cfg(test)]
 fn retain_live_cites(
     claims: Vec<CellClaim>,
     mut is_live: impl FnMut(MemoryId) -> RecallResult<bool>,
@@ -3001,8 +2971,9 @@ impl ResidentSpaceRead {
                 .as_ref()
                 .zip(memory.as_ref())
                 .map(|(access, memory)| {
-                    let stats = access.stats(memory, deadline);
-                    if let Some(facet) = inputs.vector_match_facet {
+                    let historical = inputs.record_as_of.is_some();
+                    let stats = access.stats(memory, deadline, historical);
+                    if let Some(facet) = inputs.vector_match_facet.filter(|_| !historical) {
                         let matches = self.predicate_matches(facet);
                         if matches.upper().is_some() {
                             return stats.with_admitted(AdmittedRows::Filtered {
@@ -3094,6 +3065,14 @@ impl ResidentSpaceRead {
             inputs.memory_pin = Some(memory.pin);
             inputs.vector_share_from = Some(memory.planned_at);
         }
+        inputs.record_as_of = inputs.record_as_of.or_else(|| {
+            planned
+                .ranked_plan()?
+                .binding()
+                .request()?
+                .time()
+                .record_as_of_unix_nanos
+        });
         let retrieval_end = inputs.retrieval_end.take();
         context.with_snapshot(|snapshot| {
             let check = inputs.candidate_check(snapshot.txn);
@@ -3168,7 +3147,7 @@ impl ResidentSpaceUse {
         )
         .with_overlay(inputs.overlay.as_ref())
         .with_graph(inputs.graph_enabled)
-        .with_restorable_tombstones(inputs.restorable_tombstones && inputs.eligibility.is_some());
+        .with_record_as_of(inputs.record_as_of);
         Ok(Some(self.recall_read(snapshot, policy)?))
     }
 
@@ -3194,11 +3173,12 @@ impl ResidentSpaceUse {
         context.with_snapshot(|snapshot| {
             let check = inputs.candidate_check(snapshot.txn);
             let accepts = |row: &MemoryMetadata| accepts(row) && check.accepts(row);
+            let admitted = self.admitted_recall_read(snapshot, &inputs, &accepts, &deadline)?;
             let execute = Instant::now();
             let output = self.execute_recall(
                 (&context, &deadline),
                 (plan, None),
-                (&inputs, None, retrieval_end),
+                (&inputs, admitted.as_ref(), retrieval_end),
                 &accepts,
                 keys,
                 capture_trace,
@@ -3299,10 +3279,21 @@ impl ResidentSpaceUse {
                     if let Some(overlay) = inputs.overlay.as_ref() {
                         overlay.refuse_committed_ids(context, self, &table)?;
                     }
+                    let unkeyed;
+                    let memories = if let Some(read) = admitted {
+                        read.scoped().memories()
+                    } else {
+                        unkeyed = MemoryRead::open(txn, snapshot.scope(), inputs.record_as_of)
+                            .map_err(ResidentSpaceRecordsError::from)?;
+                        &unkeyed
+                    };
                     let read = RecallRead {
                         context,
                         snapshot,
                         table: &table,
+                        memories,
+                        admitted,
+                        overlay: inputs.overlay.as_ref(),
                         restorable_tombstones: inputs.restorable_tombstones
                             && inputs.eligibility.is_some(),
                     };
@@ -3343,18 +3334,14 @@ impl ResidentSpaceUse {
                             .collect();
                     }
                     let visible = |row: &MemoryMetadata| {
-                        admitted.map_or_else(
-                            || accepts(row),
-                            |read| {
-                                if inputs.overlay.as_ref().is_some_and(|overlay| {
-                                    overlay.encodes.contains_key(&row.memory_id())
-                                }) {
-                                    read.admits_pending_source(row)
-                                } else {
-                                    read.admits_source(row)
-                                }
-                            },
-                        )
+                        let pending = read.overlay.is_some_and(|overlay| {
+                            overlay.encodes.contains_key(&row.memory_id())
+                        });
+                        if pending {
+                            return read.pending(row).unwrap_or(false) && accepts(row);
+                        }
+                        read.recheck_committed(row.memory_id(), row)
+                            .is_ok_and(|selected| selected.as_ref().is_some_and(accepts))
                     };
                     let mut lane_ordering = Duration::ZERO;
                     let mut overlay_elapsed = Duration::ZERO;
@@ -3379,6 +3366,12 @@ impl ResidentSpaceUse {
                             Some(frontier) => search.with_previous(frontier),
                             None => search,
                         };
+                        let accepts_lexical = |row: &MemoryMetadata| {
+                            let pending = read.overlay.is_some_and(|overlay| {
+                                overlay.encodes.contains_key(&row.memory_id())
+                            });
+                            (!pending || read.pending(row).unwrap_or(false)) && accepts(row)
+                        };
                         let mut merge =
                             |search: MemoryLexicalSearch<'_>,
                              counters: Option<&mut LexicalCounters>,
@@ -3387,7 +3380,7 @@ impl ResidentSpaceUse {
                                     inputs.cue,
                                     &weighted_cue,
                                     budget.candidates() as usize,
-                                    &visible,
+                                    &accepts_lexical,
                                     &mut keys,
                                 )
                                 .with_speakers(speakers.as_ref())
@@ -3497,7 +3490,8 @@ impl ResidentSpaceUse {
                     }
 
                     let scope = RowScope::new(self.records.namespace, self.identity().space());
-                    let weigher = RecallWeigher::open(txn, scope, inputs)?;
+                    let weigher = RecallWeigher::open(txn, scope, inputs)?
+                        .with_claims(admitted.map(ResidentRecallRead::scoped), deadline.expires_at());
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     let mut semantic_relevance = SemanticRelevance::default();
@@ -3623,7 +3617,7 @@ impl ResidentSpaceUse {
                     let mut reservation = reservation::PageReservation::default();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
-                        StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, &visible);
+                        StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, accepts);
                     let matches = statement_matches(
                         &statement_view,
                         &pipeline.statements,
@@ -3810,9 +3804,7 @@ impl ResidentSpaceUse {
                                 if let Some((row, _)) = overlay.and_then(|overlay| overlay.pending(id)) {
                                     return Ok(row.said_at_unix_nanos());
                                 }
-                                Ok(self
-                                    .read_memory_from(&table, id)?
-                                    .and_then(|row| row.said_at_unix_nanos()))
+                                Ok(read.ranked_memory(id)?.and_then(|row| row.said_at_unix_nanos()))
                             },
                         )?;
                         said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &inside);
@@ -3889,7 +3881,7 @@ impl ResidentSpaceUse {
                             let row = if let Some((row, _)) = pending {
                                 row
                             } else {
-                                committed = self.read_memory_from(&table, id)?;
+                                committed = read.ranked_memory(id)?;
                                 let Some(row) = committed.as_ref() else { continue };
                                 row
                             };
@@ -3999,7 +3991,6 @@ impl ResidentSpaceUse {
                         }
                     }
                     let mut reads = SnapshotReads {
-                        space: self,
                         read,
                         weigher: &weigher,
                         overlay: inputs.overlay.as_ref(),
@@ -4081,7 +4072,7 @@ impl ResidentSpaceUse {
                             .collect::<Vec<_>>()
                     });
                     let coverage =
-                        CoverageRead::new(self, read, inputs, &visible, &weigher, &by_memory);
+                        CoverageRead::new(self, read, inputs, accepts, &weigher, &by_memory);
                     let selection = Diversity::select(
                         CoveragePool::new(ranks, coverage, &mut payload_keys),
                         limit,
@@ -4203,16 +4194,8 @@ impl ResidentSpaceUse {
                                 hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
                             ));
                         }
-                        let at = match inputs.read_at_unix_nanos {
-                            0 => u64::MAX,
-                            at => at,
-                        };
-                        let lexicon = StoredLexicon::new(
-                            txn,
-                            RowScope::new(self.records.namespace, self.identity().space()),
-                            inputs.cue,
-                            at,
-                        );
+                        if let Some(premise_read) = admitted {
+                        let lexicon = StoredLexicon::new(premise_read, inputs.cue);
                         let premise_cue = PremiseCue::of(slots);
                         let space = self.identity();
                         // A memory's claims, with the references its assertions record
@@ -4222,14 +4205,10 @@ impl ResidentSpaceUse {
                                 RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
                             let memory = hit.row.memory_id();
                             let fault = ReadFault::new(memory);
-                            let held = memory_evidence(
-                                txn,
-                                scope,
+                            let held = premise_read.scoped().memory_evidence(
                                 memory,
-                                brain_metadata::ReadInstant::at_unix_nanos(at),
-                                CLAIM_READS,
-                            )
-                                .map_err(|_| fault)?;
+                                &mut premise_read.cursor_budget(CLAIM_READS, usize::MAX),
+                            ).map_err(|_| fault)?;
                             let keys = payload_keys
                                 .for_subject(context, hit.row.subject())
                                 .map_err(|_| fault)?;
@@ -4260,7 +4239,6 @@ impl ResidentSpaceUse {
                                 PremiseCheck::of_unanswered(&premise_cue, slots, &lexicon, || {
                                     hits.iter().take(PREMISE_HITS).map(&mut claims).collect()
                                 });
-                            hits.clear();
                         } else {
                             // An unjudged recall weighed no hit, so its ranked hits answer the cue.
                             let judged = relevance == Relevance::Matched;
@@ -4273,6 +4251,10 @@ impl ResidentSpaceUse {
                                 }),
                                 claims,
                             );
+                        }
+                        }
+                        if relevance == Relevance::NoMatch {
+                            hits.clear();
                         }
                         relevance
                     } else {
@@ -4309,7 +4291,8 @@ impl ResidentSpaceUse {
             Some(lane) => Some(self.read_claim_lane(
                 context,
                 lane,
-                inputs.overlay.as_ref(),
+                (inputs, admitted),
+                &mut keys,
                 metrics.as_mut(),
             )?),
             None => None,
@@ -4337,11 +4320,12 @@ impl ResidentSpaceUse {
         })
     }
 
-    fn read_claim_lane(
+    fn read_claim_lane<K: SubjectDataKeys>(
         &self,
         context: &ExecutionContext<'_>,
         lane: &ClaimReadPlan,
-        overlay: Option<&RecallTxnOverlay>,
+        (inputs, admitted): (&ExactRecallInputs<'_>, Option<&ResidentRecallRead<'_>>),
+        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         metrics: Option<&mut ExactRecallMetrics>,
     ) -> RecallResult<ClaimOutcome> {
         let started = Instant::now();
@@ -4352,8 +4336,32 @@ impl ResidentSpaceUse {
                 return Ok(ClaimOutcome::empty(lane.subject, &lane.qname));
             };
             context.check()?;
-            let mut reading = read_cell(txn, scope, DeclaredCell::new(lane.subject, predicate))
-                .map_err(|error| ResidentSpaceRecordsError::SearchIndex(error.to_string()))?;
+            let scoped;
+            let payload_keys;
+            let read = if let Some(read) = admitted {
+                read.scoped()
+            } else {
+                payload_keys = keys(None).map_err(ResidentSpaceRecordsError::from)?;
+                let admission =
+                    ReadAdmission::for_payloads(&payload_keys, inputs.admits_mention, &|_| true)
+                        .excluding(
+                            inputs
+                                .overlay
+                                .as_ref()
+                                .map(RecallTxnOverlay::forgotten_memories),
+                        )
+                        .with_evidence_limit(CLAIM_ROWS);
+                scoped = ScopedRead::open(txn, scope, inputs.record_as_of, None, admission)
+                    .map_err(ResidentSpaceRecordsError::from)?;
+                &scoped
+            };
+            let mut budget = CursorBudget::new(CLAIM_ROWS, usize::MAX, Some(context.expires_at()));
+            let reading = read_scoped_cell(
+                read,
+                DeclaredCell::new(lane.subject, predicate),
+                &mut budget,
+            )
+            .map_err(ResidentSpaceRecordsError::from)?;
             context.check()?;
             if reading.truncated {
                 return Err(ResidentSpaceRecordsError::SearchBudget {
@@ -4362,23 +4370,11 @@ impl ResidentSpaceUse {
                 }
                 .into());
             }
-            let memories = txn
-                .open_table(MEMORIES_TABLE)
-                .map_err(ResidentSpaceRecordsError::from)?;
-            let held = reading.claims.len() + reading.contesting.len();
-            reading.claims =
-                retain_active_claims(context, &memories, scope, overlay, reading.claims)?;
-            reading.contesting =
-                retain_active_claims(context, &memories, scope, overlay, reading.contesting)?;
-            let dropped = held - reading.claims.len() - reading.contesting.len();
-            if reading.claims.is_empty() {
-                reading.cardinality = None;
-            }
             Ok(ClaimOutcome {
                 qname: lane.qname.clone(),
                 predicate: Some(predicate),
                 reading,
-                dropped_forgotten: dropped as u64,
+                dropped_forgotten: 0,
             })
         })?;
         if let Some(metrics) = metrics {
@@ -4425,7 +4421,7 @@ impl ResidentSpaceUse {
             context,
             snapshot,
             table,
-            restorable_tombstones,
+            ..
         } = read;
         let (model, vector) = lane.vector;
         let threshold = lane.threshold;
@@ -4458,9 +4454,13 @@ impl ResidentSpaceUse {
                         if let Some(work) = work.as_deref_mut() {
                             work.observe_vector_row_state(row.is_active());
                         }
-                        if !admits_vector_row(row, restorable_tombstones, model) {
+                        let Some(row) = read.recheck_committed(id, row)? else {
+                            return Ok(None);
+                        };
+                        if row.embedding_model_fp != model {
                             return Ok(None);
                         }
+                        let row = &row;
                         let accepted = match work.as_deref_mut() {
                             Some(work) => work.predicate.evaluate(|| accepts(row)),
                             None => accepts(row),
@@ -4814,7 +4814,7 @@ impl ResidentSpaceUse {
         if let Some((_, text)) = overlay.and_then(|overlay| overlay.pending(id)) {
             return Ok(Some(trace_text(text)));
         }
-        let Some(row) = read.ranked_memory(self, id)? else {
+        let Some(row) = read.ranked_memory(id)? else {
             return Ok(None);
         };
         let Some(remaining) = text_bytes_left.checked_sub(u64::from(row.text_size)) else {
@@ -5019,9 +5019,8 @@ fn omit_ranks(trace: &mut RecallTraceSink, observed: usize, sampled: usize) {
 /// the transaction's pending writes, weights from its weigher, and
 /// `DerivedFrom` edges from its snapshot.
 struct SnapshotReads<'r> {
-    space: &'r ResidentSpaceUse,
     read: RecallRead<'r>,
-    weigher: &'r RecallWeigher,
+    weigher: &'r RecallWeigher<'r>,
     overlay: Option<&'r RecallTxnOverlay>,
     edges: DerivedFromReads<'r>,
     /// The statements the recall's statement and reverse lanes matched, per
@@ -5037,7 +5036,7 @@ impl CandidateReads for SnapshotReads<'_> {
             None => {
                 committed = self
                     .read
-                    .ranked_memory(self.space, memory)?
+                    .ranked_memory(memory)?
                     .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?;
                 (&committed, false)
             }
@@ -5096,7 +5095,7 @@ impl CandidateReads for SnapshotReads<'_> {
 /// current claim `matched` holds for a candidate brings its history: the
 /// candidates evidencing the claims it displaced, newest first.
 fn read_successions(
-    weigher: &RecallWeigher,
+    weigher: &RecallWeigher<'_>,
     matched: &HashMap<MemoryId, Vec<StatementId>>,
     ranked: &[MemoryId],
     page: usize,
@@ -5226,41 +5225,6 @@ impl ResidentSpaceRead {
         self.resident.records.db.forget_grace()
     }
 
-    /// The disk probe's candidate `keys` the vector lane may score on `snapshot`, ascending:
-    /// each row present in the snapshot, owned by this generation, admitted by the read
-    /// (active, or restorable when `restorable_tombstones`) and embedded by the cue's
-    /// `model`. `keys` must be ascending. The recall re-checks the read's predicates on the
-    /// same snapshot when it scores the lane's candidates.
-    pub fn admit_probe_keys(
-        &self,
-        snapshot: &PinnedRecordsSnapshot,
-        keys: &[MemoryId],
-        model: [u8; 16],
-        restorable_tombstones: bool,
-    ) -> RecallResult<Vec<MemoryId>> {
-        snapshot.check_identity(self.identity())?;
-        let table = snapshot
-            .phase()
-            .transaction()
-            .open_table(MEMORIES_TABLE)
-            .map_err(ResidentSpaceRecordsError::from)?;
-        let mut admitted = Vec::with_capacity(keys.len());
-        for &id in keys {
-            let Some(row) = table
-                .get(id.to_be_bytes())
-                .map_err(ResidentSpaceRecordsError::from)?
-            else {
-                continue;
-            };
-            let row = row.value();
-            self.resident.check_search_row(id, &row)?;
-            if admits_vector_row(&row, restorable_tombstones, model) {
-                admitted.push(id);
-            }
-        }
-        Ok(admitted)
-    }
-
     /// Visit and rank exact-space vector peers in the caller's pinned snapshot.
     /// Mark the result incomplete when the space exceeds the row budget.
     /// The budget counts even rows excluded from scoring.
@@ -5282,6 +5246,8 @@ impl ResidentSpaceRead {
         let table = txn
             .open_table(MEMORIES_TABLE)
             .map_err(ResidentSpaceRecordsError::from)?;
+        let memories =
+            MemoryRead::open(txn, scope, None).map_err(ResidentSpaceRecordsError::from)?;
         let incomplete = table.len().map_err(ResidentSpaceRecordsError::from)? > row_budget;
         let (result, _) = self.with_frame_reader(txn, RECALL_FRAME_CACHE_BYTES, |reader| {
             deadline.check()?;
@@ -5311,16 +5277,21 @@ impl ResidentSpaceRead {
                     {
                         return Err(ResidentSpaceRecordsError::MemoryOwnerMismatch.into());
                     }
+                    let Some(row) = memories
+                        .recheck(id, row, false)
+                        .map_err(ResidentSpaceRecordsError::from)?
+                    else {
+                        return Ok(());
+                    };
                     if id == seed.memory_id()
-                        || !row.is_active()
                         || row.superseded_by().is_some()
                         || row.embedding_model_fp != seed.embedding_model_fp
-                        || !eligible(row)?
+                        || !eligible(&row)?
                     {
                         return Ok(());
                     }
                     let candidate = reader
-                        .read(row, keys)
+                        .read(&row, keys)
                         .map_err(ResidentSpaceRecordsError::from)?;
                     deadline.check()?;
                     if let Some(candidate) = candidate {
@@ -5376,18 +5347,6 @@ fn visit_exact_vector_rows(
     }
     checkpoint()?;
     Ok(visited)
-}
-
-/// Whether a ranked row may be scored: active, or a restorable tombstone when the recall
-/// asked for forgotten memories.
-fn admits_ranked_row(row: &MemoryMetadata, restorable_tombstones: bool) -> bool {
-    row.is_active() || (restorable_tombstones && !row.is_hard_forgotten())
-}
-
-/// Whether the vector lane may score a row: a row the read admits, embedded by the cue's
-/// `model`.
-fn admits_vector_row(row: &MemoryMetadata, restorable_tombstones: bool, model: [u8; 16]) -> bool {
-    admits_ranked_row(row, restorable_tombstones) && row.embedding_model_fp == model
 }
 
 /// The snapshot rows covered by a validated vector path.
@@ -6412,8 +6371,10 @@ mod weight_tests {
     use brain_metadata::space_usage::{
         commit_space_usage, SpaceUsageBatch, UsageFeedback, UsageTarget, UsageVerdict,
     };
-    use brain_metadata::tables::statement::metadata_from_statement;
-    use brain_metadata::MetadataDb;
+    use brain_metadata::tables::entity_mention::fixture_entity_keys;
+    use brain_metadata::tables::memory::MemoryVersion;
+    use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
+    use brain_metadata::{MetadataDb, RecordStamp, VersionWriter};
     use brain_storage::wal::Lsn;
     use brain_storage::{NamespaceUuid, SpaceIdentity};
 
@@ -6426,6 +6387,7 @@ mod weight_tests {
         namespace: NamespaceId,
         space: SpaceId,
         scope: RowScope,
+        published: std::cell::OnceCell<()>,
     }
 
     impl Space {
@@ -6440,6 +6402,7 @@ mod weight_tests {
                 namespace,
                 space,
                 scope: RowScope::new(namespace, space),
+                published: std::cell::OnceCell::new(),
             }
         }
 
@@ -6567,12 +6530,82 @@ mod weight_tests {
             id
         }
 
+        fn publish_fixture(&self) {
+            self.published.get_or_init(|| {
+                let read = self.db.read_txn().unwrap();
+                let memories = read.open_table(MEMORIES_TABLE).unwrap();
+                let statements = brain_metadata::space_stats::statement_snapshot(&read).unwrap();
+                let mut publication = Vec::new();
+                for row in statements.iter().unwrap() {
+                    let (_, row) = row.unwrap();
+                    let row = row.value();
+                    if let Some(end) = row.record_invalidated_at_unix_nanos {
+                        let mut prior = row.clone();
+                        prior.currency = currency_byte::CURRENT;
+                        prior.superseded_by_bytes = None;
+                        prior.record_invalidated_at_unix_nanos = None;
+                        prior.valid_to_unix_nanos = None;
+                        publication.push((prior.extracted_at_unix_nanos, prior));
+                        publication.push((end, row));
+                    } else {
+                        publication.push((row.extracted_at_unix_nanos, row));
+                    }
+                }
+                publication.sort_by_key(|(at, _)| *at);
+                let write = self.db.write_txn().unwrap();
+                let mut writer = VersionWriter::open(&write, self.scope).unwrap();
+                for entry in memories.iter().unwrap() {
+                    let (_, memory) = entry.unwrap();
+                    MemoryVersion::publish(
+                        &mut writer,
+                        RecordStamp::new(T0, 1, 0),
+                        &memory.value(),
+                    )
+                    .unwrap();
+                }
+                for (offset, (at, row)) in publication.into_iter().enumerate() {
+                    StatementVersion::publish(
+                        &write,
+                        &mut writer,
+                        RecordStamp::new(at, offset as u64 + 2, 0),
+                        row,
+                        &fixture_entity_keys(),
+                    )
+                    .unwrap();
+                }
+                drop(writer);
+                write.commit().unwrap();
+            });
+        }
+
+        fn claim_fixture<'a>(
+            &self,
+            txn: &'a redb::ReadTransaction,
+            keys: &'a dyn EntityKeys,
+            cutoff: Option<u64>,
+        ) -> ScopedRead<'a> {
+            ScopedRead::open(
+                txn,
+                self.scope,
+                cutoff,
+                None,
+                ReadAdmission::new(keys, &|_, _| true, &|_| true)
+                    .with_evidence_limit(brain_core::INLINE_EVIDENCE_CAP),
+            )
+            .unwrap()
+        }
+
         fn weigh(&self, row: &MemoryMetadata, at: u64, floor: f32) -> Option<RecallWeight> {
+            self.publish_fixture();
             let txn = self.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(at)
                 .with_salience_floor(floor);
-            let weigher = RecallWeigher::open(&txn, self.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = self.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, self.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             weigher
                 .weigh(row, false)
                 .unwrap()
@@ -6618,11 +6651,16 @@ mod weight_tests {
             as_of: Option<u64>,
             matched: &[StatementId],
         ) -> f32 {
+            self.publish_fixture();
             let txn = self.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(T0 + 100)
                 .with_record_as_of(as_of);
-            let weigher = RecallWeigher::open(&txn, self.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = self.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, self.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let weight = weigher.weigh(memory, false).unwrap().unwrap();
             weigher
                 .with_evidence(weight, memory.memory_id(), matched)
@@ -6638,11 +6676,16 @@ mod weight_tests {
         let below_floor: Vec<_> = (2..=17).map(|slot| space.memory(slot, 0.25)).collect();
 
         for count in [4, 16] {
+            space.publish_fixture();
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(T0)
                 .with_salience_floor(0.5);
-            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = space.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let mut row_visits = 0;
             let mut surviving = Vec::new();
             for row in below_floor[..count].iter().chain(std::iter::once(&passing)) {
@@ -6828,9 +6871,14 @@ mod weight_tests {
 
             let elsewhere = space.fact(unrelated.memory_id(), 9, 98, currency_byte::CURRENT, None);
 
+            space.publish_fixture();
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
-            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = space.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let ids = ranked
                 .each_ref()
                 .map(|item| memory_id_for_hydration(item.id).unwrap());
@@ -6896,11 +6944,16 @@ mod weight_tests {
 
         let ranked = [&stated, &moved].map(|row| row.memory_id());
         let successions = |as_of: Option<u64>| {
+            space.publish_fixture();
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(T0 + 100)
                 .with_record_as_of(as_of);
-            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = space.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let asked = HashMap::from([(stated.memory_id(), vec![residence])]);
             read_successions(&weigher, &asked, &ranked, 10, |_| false, || Ok(())).unwrap()
         };
@@ -6933,11 +6986,16 @@ mod weight_tests {
 
         let ranked = [&unrelated, &current, &previous, &oldest].map(|row| row.memory_id());
         let history = |as_of: Option<u64>, matched: (MemoryId, StatementId)| {
+            space.publish_fixture();
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
                 .read_at(T0 + 100)
                 .with_record_as_of(as_of);
-            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = space.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let asked = HashMap::from([(matched.0, vec![matched.1])]);
             read_successions(&weigher, &asked, &ranked, 10, |_| false, || Ok(()))
                 .unwrap()
@@ -7003,9 +7061,14 @@ mod weight_tests {
                 None,
             );
             let current = space.fact(mixed.memory_id(), subject, 20, currency_byte::CURRENT, None);
+            space.publish_fixture();
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
-            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let keys = fixture_entity_keys();
+            let scoped = space.claim_fixture(&txn, &keys, inputs.record_as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs)
+                .unwrap()
+                .with_claims(Some(&scoped), Instant::now() + Duration::from_secs(10));
             let share = |matched: &[StatementId]| {
                 let weight = weigher.weigh(&mixed, false).unwrap().unwrap();
                 weigher

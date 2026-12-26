@@ -12,6 +12,7 @@ use brain_index::IndexParams;
 use brain_index::RankedItemId;
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::memory_frames::GenerationFrameReader;
+use brain_metadata::query_access::MemoryRead;
 use brain_metadata::space_stats::purge_space_stats;
 use brain_metadata::tables::memory::{restore_deadline, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{MetadataDb, RowScope, SpacePlacements};
@@ -23,8 +24,8 @@ use redb::ReadableTable;
 
 use super::super::planning::predicate_matches_tests::{resident_with_facets, soft_forget};
 use super::{
-    admits_vector_row, exact_vector_score, run_vector_path, ExactRecallInputs, RecallPipeline,
-    VectorPathPlan, VectorPathRun, VectorRows, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
+    exact_vector_score, run_vector_path, ExactRecallInputs, RecallPipeline, VectorPathPlan,
+    VectorPathRun, VectorRows, CHECKPOINT_INTERVAL, RECALL_FRAME_CACHE_BYTES,
 };
 use crate::config::PlannerConfig;
 use crate::executor::resident_space_vectors::fixture::{
@@ -124,6 +125,8 @@ fn carry_out(
 ) -> (VectorPathRun, Duration) {
     let txn = g.db.read_txn().unwrap();
     let table = txn.open_table(MEMORIES_TABLE).unwrap();
+    let scope = RowScope::new(NAMESPACE, space());
+    let pin = MemoryRead::open(&txn, scope, None).unwrap();
     let store = SlotStoreBounds::default();
     let mut handles = SegmentHandles::new(
         g.frames.clone(),
@@ -158,14 +161,17 @@ fn carry_out(
         },
         &table,
         || Ok(()),
-        |_, row: &MemoryMetadata| {
+        |id, row: &MemoryMetadata| {
             let started = Instant::now();
             if !slow.is_zero() {
                 std::thread::sleep(slow);
             }
-            let scored = if admits_vector_row(row, false, MODEL) {
+            let row = pin
+                .recheck(id, row, false)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            let scored = if let Some(row) = row.filter(|row| row.embedding_model_fp == MODEL) {
                 reader
-                    .read(row, &keys)
+                    .read(&row, &keys)
                     .map_err(crate::executor::ResidentSpaceRecordsError::from)?
                     .map(|vector| exact_vector_score(query, &vector, 0.0))
             } else {
@@ -1528,6 +1534,39 @@ fn no_vector_path_exceeds_its_deadline_share() {
     let (run, _) = carry_out(&g, roomy, None, &random(7), Duration::ZERO);
     assert!(run.outcome.complete());
     assert_eq!(run.outcome.rows_visited(), rows);
+}
+
+#[test]
+fn pending_and_committed_versions_use_the_same_snapshot() {
+    use crate::executor::resident_space_vectors::fixture::AT;
+
+    let g = Generation::new(1);
+    g.add(&[Memory::new(1, random(1))]);
+    let scope = RowScope::new(NAMESPACE, space());
+    let txn = g.db.read_txn().unwrap();
+    let pin = MemoryRead::open(&txn, scope, None).unwrap();
+    let mut pending = pin.source(id(1), false).unwrap().unwrap();
+    assert!(!pin.pending(&pending).unwrap());
+    pending.memory_id_bytes = id(2).to_be_bytes();
+    assert!(pin.pending(&pending).unwrap());
+    assert!(pin.source(id(2), false).unwrap().is_none());
+
+    g.add(&[Memory::new(2, random(2))]);
+    g.forget(1);
+    assert!(pin.pending(&pending).unwrap());
+    assert!(pin.source(id(1), false).unwrap().is_some());
+    assert!(pin.source(id(2), false).unwrap().is_none());
+
+    let after = g.db.read_txn().unwrap();
+    let current = MemoryRead::open(&after, scope, None).unwrap();
+    assert!(!current.pending(&pending).unwrap());
+    assert!(current.source(id(1), false).unwrap().is_none());
+    assert!(current.source(id(2), false).unwrap().is_some());
+
+    pending.memory_id_bytes = id(3).to_be_bytes();
+    let historical = MemoryRead::open(&after, scope, Some(AT - 1)).unwrap();
+    assert!(!historical.pending(&pending).unwrap());
+    assert!(historical.source(id(2), false).unwrap().is_none());
 }
 
 #[test]

@@ -1,10 +1,10 @@
 //! Typed access over one scoped metadata transaction.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use brain_core::{
-    EntityId, EntityTypeId, MemoryId, PredicateId, SessionId, StatementId, SubjectId,
+    EntityId, EntityTypeId, MemoryId, PredicateId, RelationId, SessionId, StatementId, SubjectId,
 };
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 
@@ -12,6 +12,7 @@ use crate::claim_version_postings::ClaimPostings;
 use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use crate::tables::entity_mention::{EntityKeys, NameTag};
 use crate::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
+use crate::tables::relation::{RelationMetadata, RelationVersion};
 use crate::tables::statement::StatementVersionError;
 use crate::{RecordStamp, RowScope, VersionRead, VersionRow, VersionStoreError};
 
@@ -40,6 +41,7 @@ pub enum EntityBinding {
 pub enum IndexKey {
     Claim(StatementId),
     Claims,
+    Source(MemoryId),
     Predicate(PredicateId),
     Endpoint {
         end: ClaimEnd,
@@ -70,10 +72,12 @@ pub enum ScopedReadError {
 /// Current custody and request authorization are applied to all recorded coordinates.
 #[derive(Clone, Copy)]
 pub struct ReadAdmission<'a> {
-    keys: &'a dyn EntityKeys,
+    keys: &'a dyn crate::SubjectDataKeys,
+    names: Option<&'a dyn EntityKeys>,
     contributor: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     source: &'a dyn Fn(&MemoryMetadata) -> bool,
     evidence_limit: usize,
+    excluded: Option<&'a HashSet<MemoryId>>,
 }
 
 impl<'a> ReadAdmission<'a> {
@@ -85,9 +89,26 @@ impl<'a> ReadAdmission<'a> {
     ) -> Self {
         Self {
             keys,
+            names: Some(keys),
             contributor,
             source,
             evidence_limit: 0,
+            excluded: None,
+        }
+    }
+
+    pub fn for_payloads(
+        keys: &'a dyn crate::SubjectDataKeys,
+        contributor: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
+        source: &'a dyn Fn(&MemoryMetadata) -> bool,
+    ) -> Self {
+        Self {
+            keys,
+            names: None,
+            contributor,
+            source,
+            evidence_limit: 0,
+            excluded: None,
         }
     }
 
@@ -95,6 +116,12 @@ impl<'a> ReadAdmission<'a> {
     #[must_use]
     pub const fn with_evidence_limit(mut self, limit: usize) -> Self {
         self.evidence_limit = limit;
+        self
+    }
+
+    #[must_use]
+    pub fn excluding(mut self, memories: Option<&'a HashSet<MemoryId>>) -> Self {
+        self.excluded = memories;
         self
     }
 
@@ -112,10 +139,9 @@ pub struct ScopedRead<'pin> {
     scope: RowScope,
     recorded_at: Option<u64>,
     valid_at: Option<u64>,
-    versions: VersionRead<'pin>,
+    memory: MemoryRead<'pin>,
     admission: ReadAdmission<'pin>,
     claim_postings: ClaimPostings,
-    memories: ReadOnlyTable<[u8; 16], MemoryMetadata>,
     entities: ReadOnlyTable<[u8; 16], EntityMetadata>,
     source_cache: Option<SourceCache>,
 }
@@ -133,10 +159,9 @@ impl<'pin> ScopedRead<'pin> {
             scope,
             recorded_at,
             valid_at,
-            versions: VersionRead::open(txn, scope, recorded_at)?,
+            memory: MemoryRead::open(txn, scope, recorded_at)?,
             admission,
             claim_postings: ClaimPostings::open(txn)?,
-            memories: txn.open_table(MEMORIES_TABLE)?,
             entities: txn.open_table(ENTITIES_TABLE)?,
             source_cache: None,
         })
@@ -148,8 +173,13 @@ impl<'pin> ScopedRead<'pin> {
     }
 
     #[must_use]
+    pub const fn transaction(&self) -> &'pin ReadTransaction {
+        self.txn
+    }
+
+    #[must_use]
     pub const fn record(&self) -> Option<RecordStamp> {
-        self.versions.record()
+        self.memory.versions.record()
     }
 
     /// Bound cached admission decisions to the calling read's grant.
@@ -181,39 +211,119 @@ impl<'pin> ScopedRead<'pin> {
         Ok(admits)
     }
 
-    /// Source membership is checked on the record axis, independently of a claim's
-    /// business validity. Current hard erasure and custody apply at every cutoff.
+    #[must_use]
+    pub fn memories(&self) -> &MemoryRead<'pin> {
+        &self.memory
+    }
+
+    pub fn relation(
+        &self,
+        id: RelationId,
+        budget: &mut CursorBudget,
+    ) -> Result<Option<RelationMetadata>, ScopedReadError> {
+        budget.lookup()?;
+        let Some(image) = self
+            .memory
+            .versions
+            .visible(VersionRow::Relation(id), self.valid_at)?
+        else {
+            return Ok(None);
+        };
+        let row = RelationVersion::open(&image)?;
+        Ok((self.admission.holds_key(row.asserted_by())
+            && (self.admission.contributor)(row.asserted_by(), row.session()))
+        .then_some(row))
+    }
+
+    /// Sources share the claim's record pin. Custody and exclusions apply at every cutoff.
     pub fn source(
         &self,
         id: MemoryId,
         budget: &mut CursorBudget,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        if id.namespace() != self.scope.namespace() {
-            return Ok(None);
-        }
         budget.lookup()?;
-        let Some(current) = self.memories.get(id.to_be_bytes())?.map(|row| row.value()) else {
+        budget.lookup()?;
+        Ok(self.memory.source(id, false)?.filter(|row| {
+            let subject = row.subject();
+            !self.admission.excluded.is_some_and(|ids| ids.contains(&id))
+                && self.admission.holds_key(subject)
+                && (self.admission.contributor)(subject, SessionId::from(row.session_id))
+                && (self.admission.source)(row)
+        }))
+    }
+}
+
+/// Retained memory selection for a pinned generation, shared by primary and accelerator reads.
+pub struct MemoryRead<'pin> {
+    scope: RowScope,
+    recorded_at: Option<u64>,
+    versions: VersionRead<'pin>,
+    rows: ReadOnlyTable<[u8; 16], MemoryMetadata>,
+}
+
+impl<'pin> MemoryRead<'pin> {
+    pub fn open(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        recorded_at: Option<u64>,
+    ) -> Result<Self, ScopedReadError> {
+        Ok(Self {
+            scope,
+            recorded_at,
+            versions: VersionRead::open(txn, scope, recorded_at)?,
+            rows: txn.open_table(MEMORIES_TABLE)?,
+        })
+    }
+
+    pub fn source(
+        &self,
+        id: MemoryId,
+        include_restorable: bool,
+    ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
+        let Some(row) = self.rows.get(id.to_be_bytes())? else {
             return Ok(None);
         };
-        if current.memory_id() != id
-            || !self
-                .scope
-                .owns(current.namespace_id, current.space_id_bytes)
-            || current.is_hard_forgotten()
-        {
+        self.recheck(id, &row.value(), include_restorable)
+    }
+
+    pub fn recheck(
+        &self,
+        id: MemoryId,
+        current: &MemoryMetadata,
+        include_restorable: bool,
+    ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
+        if !self.owns(id, current) || current.is_hard_forgotten() {
             return Ok(None);
         }
-        budget.lookup()?;
-        let Some(image) = self.versions.visible(VersionRow::Memory(id), None)? else {
+        let row = VersionRow::Memory(id);
+        let image = if include_restorable {
+            self.versions.image(row)?
+        } else {
+            self.versions.visible(row, None)?
+        };
+        let Some(image) = image else {
             return Ok(None);
         };
         let memory = MemoryVersion::decode(&image)?;
-        let subject = memory.subject();
-        Ok((subject == current.subject()
-            && self.admission.holds_key(subject)
-            && (self.admission.contributor)(subject, SessionId::from(memory.session_id))
-            && (self.admission.source)(&memory))
-        .then_some(memory))
+        Ok(
+            (memory.subject() == current.subject() && !memory.is_hard_forgotten())
+                .then_some(memory),
+        )
+    }
+
+    /// Buffered rows belong only to the transaction's current view and cannot shadow a stored ID.
+    pub fn pending(&self, row: &MemoryMetadata) -> Result<bool, ScopedReadError> {
+        let id = row.memory_id();
+        Ok(self.recorded_at.is_none()
+            && self.owns(id, row)
+            && row.is_active()
+            && self.rows.get(id.to_be_bytes())?.is_none())
+    }
+
+    fn owns(&self, id: MemoryId, row: &MemoryMetadata) -> bool {
+        id.namespace() == self.scope.namespace()
+            && row.memory_id() == id
+            && self.scope.owns(row.namespace_id, row.space_id_bytes)
     }
 }
 

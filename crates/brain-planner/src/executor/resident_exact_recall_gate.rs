@@ -1,13 +1,8 @@
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::nodes::{statement::EvidenceSpan, EventId};
 use brain_core::{RelationId, StatementObject};
 use brain_metadata::relation::types::relation_type_of_predicate;
-use brain_metadata::statement::StatementEligibility;
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
-use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
-use brain_metadata::tables::statement::{
-    decode_object, StatementCitation, STATEMENTS_BY_EVIDENCE_TABLE,
-};
+use brain_metadata::tables::statement::StatementCitation;
 use brain_metadata::{EventPosting, EventTimeSource};
 use brain_protocol::ops::memory::{
     RecallTraceAdmission, RecallTraceDisposition, RecallTraceLane, RecallTraceRefusal,
@@ -128,7 +123,6 @@ pub fn match_evidence_path(slots: &RecallSlots, path: &LiveEvidencePath) -> Vote
 pub struct EvidenceView<'a, 'snapshot> {
     resident: &'a ResidentSpaceUse,
     read: RecallRead<'snapshot>,
-    overlay: Option<&'a RecallTxnOverlay>,
     accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
     scope: RowScope,
 }
@@ -137,13 +131,11 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
     pub fn new(
         resident: &'a ResidentSpaceUse,
         read: RecallRead<'snapshot>,
-        inputs: &'a ExactRecallInputs<'_>,
         accepts: &'a dyn Fn(&MemoryMetadata) -> bool,
     ) -> Self {
         Self {
             resident,
             read,
-            overlay: inputs.overlay.as_ref(),
             accepts,
             scope: RowScope::new(resident.records.namespace, resident.identity().space()),
         }
@@ -151,20 +143,28 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
 
     pub fn source(&self, memory: MemoryId) -> RecallResult<Result<MemoryMetadata, VoteRefusal>> {
         self.read.context.check()?;
-        if self
-            .overlay
-            .is_some_and(|overlay| overlay.is_tombstoned(memory))
-        {
+        let Some(read) = self.read.admitted else {
+            return self.ranked_source(memory);
+        };
+        let row = read
+            .scoped()
+            .source(memory, &mut read.cursor_budget(0, 2))
+            .map_err(ResidentSpaceRecordsError::from)?;
+        Ok(row.ok_or(VoteRefusal::NotVisible))
+    }
+
+    pub fn ranked_source(
+        &self,
+        memory: MemoryId,
+    ) -> RecallResult<Result<MemoryMetadata, VoteRefusal>> {
+        self.read.context.check()?;
+        let Some(row) = self.read.ranked_memory(memory)? else {
             return Ok(Err(VoteRefusal::NotLive));
+        };
+        if !(self.accepts)(&row) {
+            return Ok(Err(VoteRefusal::NotVisible));
         }
-        match self.resident.read_memory_row_from(self.read.table, memory) {
-            Ok(Some(row)) if !(self.accepts)(&row) => Ok(Err(VoteRefusal::NotVisible)),
-            Ok(Some(row)) if !self.read.admits_row(&row) => Ok(Err(VoteRefusal::NotLive)),
-            Ok(Some(row)) => Ok(Ok(row)),
-            Ok(None) => Ok(Err(VoteRefusal::MissingEvidence)),
-            Err(ResidentSpaceRecordsError::MemoryOwnerMismatch) => Ok(Err(VoteRefusal::NotVisible)),
-            Err(error) => Err(error.into()),
-        }
+        Ok(Ok(row))
     }
 
     pub fn text<K, F>(
@@ -200,72 +200,48 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         }
     }
 
-    pub fn fact<'statement>(
-        &self,
-        statement: &'statement StatementMetadata,
-        at: u64,
-        event_from: Option<u64>,
-    ) -> Result<FactEvidence<'statement>, VoteRefusal> {
-        if statement.scope() != self.scope {
-            return Err(VoteRefusal::NotVisible);
-        }
-        let eligible =
-            StatementEligibility::at(statement, self.scope, at).ok_or(VoteRefusal::NotLive)?;
-        if statement.subject_kind != subject_kind_byte::ENTITY {
-            return Err(VoteRefusal::MissingEvidence);
-        }
-        if event_from.is_some_and(|from| statement.event_at_unix_nanos.is_some_and(|at| at < from))
-        {
-            return Err(VoteRefusal::OutsideTime);
-        }
-        let to = match decode_object(&statement.object_blob) {
-            Some(StatementObject::Entity(id)) => Some(id),
-            Some(StatementObject::Value(_)) => None,
-            _ => return Err(VoteRefusal::MissingEvidence),
+    pub fn fact(&self, id: StatementId) -> RecallResult<Result<FactEvidence, VoteRefusal>> {
+        let Some(read) = self.read.admitted else {
+            return Ok(Err(VoteRefusal::NotVisible));
         };
-        Ok(FactEvidence {
-            statement,
-            at,
-            eligible,
-            predicate: PredicateId::from(statement.predicate_id),
-            from: EntityId::from_bytes(statement.subject_entity_bytes),
+        let mut budget = read.cursor_budget(0, usize::MAX);
+        let item = read
+            .scoped()
+            .claim(IndexKey::Claim(id), id, None, &mut budget)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let CursorItem::Claim(claim) = item else {
+            return Ok(Err(VoteRefusal::NotLive));
+        };
+        let Some(from) = claim.subject().as_entity() else {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        };
+        let to = match claim.object() {
+            StatementObject::Entity(id) => Some(*id),
+            StatementObject::Value(_) => None,
+            _ => return Ok(Err(VoteRefusal::MissingEvidence)),
+        };
+        Ok(Ok(FactEvidence {
+            predicate: PredicateId::from(claim.row().predicate_id),
+            claim,
+            from,
             to,
-        })
+        }))
     }
 
     pub fn fact_path(
         &self,
-        fact: &FactEvidence<'_>,
+        fact: &FactEvidence,
         citation: FactCitation<'_>,
         source: &MemoryMetadata,
         text: &str,
         route: EvidenceRoute,
     ) -> RecallResult<Result<LiveEvidencePath, VoteRefusal>> {
         let memory = citation.memory_id();
-        let statement = fact.statement;
-        if citation.fact != statement.statement_id() {
+        if citation.fact != fact.claim.row().statement_id() || !fact.claim.cites(memory) {
             return Ok(Err(VoteRefusal::MissingEvidence));
         }
-        if source.ingested_at > fact.at {
-            return Ok(Err(VoteRefusal::NotLive));
-        }
-        if !fact.eligible.accepts_source(source, memory, self.scope) {
+        if source.memory_id() != memory {
             return Ok(Err(VoteRefusal::NotVisible));
-        }
-        if statement.evidence_overflow_id_bytes.is_some() {
-            let txn = self.read.snapshot.txn;
-            let index = txn
-                .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
-                .map_err(records)?;
-            let key = (
-                self.scope.namespace_id,
-                self.scope.space_id_bytes,
-                memory.to_be_bytes(),
-                statement.statement_id().to_bytes(),
-            );
-            if index.get(key).map_err(records)?.is_none() {
-                return Ok(Err(VoteRefusal::MissingEvidence));
-            }
         }
         let Ok(witness) = EvidenceSpan::new(memory, text, citation.start(), citation.end()) else {
             return Ok(Err(VoteRefusal::MissingEvidence));
@@ -284,7 +260,6 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
     pub fn event_path(
         &self,
         posting: &EventPosting,
-        statement: &StatementMetadata,
         source: &MemoryMetadata,
         text: &str,
         document: Option<StatementId>,
@@ -292,7 +267,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         event_from: Option<u64>,
         mut charge_citation: impl FnMut() -> bool,
     ) -> RecallResult<Result<LiveEvidencePath, VoteRefusal>> {
-        let fact = match self.fact(statement, at, None) {
+        let fact = match self.fact(posting.fact_id())? {
             Ok(fact) => fact,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -324,13 +299,12 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
                     return Ok(Err(VoteRefusal::WorkLimit));
                 }
                 match self.source(memory)? {
-                    Ok(row) if row.ingested_at <= at => {}
-                    Ok(_) => return Ok(Err(VoteRefusal::NotLive)),
+                    Ok(_) => {}
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
         }
-        if posting.fact_id() != statement.statement_id() || posting.predicate() != fact.predicate {
+        if posting.predicate() != fact.predicate {
             return Ok(Err(VoteRefusal::RelationMismatch));
         }
         let witness = posting.witness();
@@ -365,40 +339,15 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         witness: EvidenceSpan,
         id: RelationId,
         document: Option<StatementId>,
-        at: u64,
     ) -> RecallResult<Result<LiveEvidencePath, VoteRefusal>> {
         let Some(relation) = slots.relation() else {
             return Ok(Err(VoteRefusal::UnresolvedSlot));
         };
         let txn = self.read.snapshot.txn;
-        let rows = match txn.open_table(RELATION_METADATA_TABLE) {
-            Ok(rows) => rows,
-            Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Ok(Err(VoteRefusal::MissingEvidence))
-            }
-            Err(error) => return Err(records(error).into()),
+        let row = match self.relation_for_source(source, witness, id)? {
+            Ok(row) => row,
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        let Some(row) = rows.get(id.to_bytes()).map_err(records)? else {
-            return Ok(Err(VoteRefusal::MissingEvidence));
-        };
-        let row = row.value();
-        if row.namespace_id != self.scope.namespace_id
-            || row.space_id_bytes != self.scope.space_id_bytes
-            || row
-                .asserted_by()
-                .is_some_and(|subject| source.subject() != Some(subject))
-        {
-            return Ok(Err(VoteRefusal::NotVisible));
-        }
-        if row.is_tombstoned()
-            || row.flags & relation_flags::ARCHIVED != 0
-            || row.extracted_at_unix_nanos > at
-            || !ValidityInterval::stored(row.valid_from_unix_nanos, row.valid_to_unix_nanos)
-                .holds_at(at)
-            || (!row.is_current() && row.valid_to_unix_nanos.is_none())
-        {
-            return Ok(Err(VoteRefusal::NotLive));
-        }
         if slots
             .time()
             .resolved()
@@ -406,11 +355,6 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
             .is_some_and(|from| row.valid_from_unix_nanos.is_some_and(|start| start < from))
         {
             return Ok(Err(VoteRefusal::OutsideTime));
-        }
-        if witness.memory_id() != source.memory_id()
-            || !row.evidence_inline.contains(&source.memory_id_bytes)
-        {
-            return Ok(Err(VoteRefusal::MissingEvidence));
         }
         let Some((from, to)) = row.entity_endpoints() else {
             return Ok(Err(VoteRefusal::DirectionMismatch));
@@ -441,12 +385,44 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
             symmetric: row.is_symmetric(),
         }))
     }
+    pub fn relation_for_source(
+        &self,
+        source: &MemoryMetadata,
+        witness: EvidenceSpan,
+        id: RelationId,
+    ) -> RecallResult<Result<brain_metadata::tables::relation::RelationMetadata, VoteRefusal>> {
+        let Some(read) = self.read.admitted else {
+            return Ok(Err(VoteRefusal::NotVisible));
+        };
+        let mut budget = read.cursor_budget(0, 1);
+        let Some(row) = read
+            .scoped()
+            .relation(id, &mut budget)
+            .map_err(ResidentSpaceRecordsError::from)?
+        else {
+            return Ok(Err(VoteRefusal::NotLive));
+        };
+        if !read.opens_relation(id, &row)
+            || row
+                .asserted_by()
+                .is_some_and(|subject| source.subject() != Some(subject))
+        {
+            return Ok(Err(VoteRefusal::NotVisible));
+        }
+        if witness.memory_id() != source.memory_id()
+            || !row.evidence_inline.contains(&source.memory_id_bytes)
+        {
+            return Ok(Err(VoteRefusal::MissingEvidence));
+        }
+        if row.entity_endpoints().is_none() {
+            return Ok(Err(VoteRefusal::DirectionMismatch));
+        }
+        Ok(Ok(row))
+    }
 }
 
-pub struct FactEvidence<'a> {
-    statement: &'a StatementMetadata,
-    at: u64,
-    eligible: StatementEligibility,
+pub struct FactEvidence {
+    claim: VisibleClaim,
     predicate: PredicateId,
     from: EntityId,
     to: Option<EntityId>,
@@ -456,10 +432,11 @@ fn records(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string())
 }
 
-impl FactEvidence<'_> {
+impl FactEvidence {
     pub fn citations(&self) -> impl Iterator<Item = FactCitation<'_>> {
-        let fact = self.statement.statement_id();
-        self.statement
+        let fact = self.claim.row().statement_id();
+        self.claim
+            .row()
             .canonical_citations()
             .map(move |citation| FactCitation { fact, citation })
     }

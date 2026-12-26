@@ -24,6 +24,9 @@ use redb::ReadableTable;
 
 use super::agency::{AgencyReadError, AgentKinds};
 use crate::entity::ops::{entity_identity_get, EntityOpError};
+use crate::query_access::{
+    ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedRead, ScopedReadError,
+};
 use crate::space_assertion::{
     entity, fillers, subject_entity, AssertionProjection, AssertionTableError, SpaceAssertionTable,
 };
@@ -396,6 +399,9 @@ impl MemoryEvidence {
 /// A fault reading claims or extraction state. Never reads as "no claim".
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimReadError {
+    #[error(transparent)]
+    Scoped(#[from] ScopedReadError),
+
     #[error("claim index storage: {0}")]
     Storage(#[from] redb::StorageError),
     #[error("claim index table: {0}")]
@@ -492,6 +498,64 @@ pub fn object_claims(
         }
     }
     Ok(claims)
+}
+
+impl ScopedRead<'_> {
+    /// Read the pinned claim versions citing a memory and its extraction state.
+    pub fn memory_evidence(
+        &self,
+        memory: MemoryId,
+        budget: &mut CursorBudget,
+    ) -> Result<MemoryEvidence, ClaimReadError> {
+        let txn = self.transaction();
+        let pipeline = match WriteKey::for_memory(txn, memory)? {
+            Some(write) => read_pipeline(txn, write)?,
+            None => None,
+        };
+        Ok(MemoryEvidence::new(
+            memory,
+            ExtractionState::of(pipeline.as_ref()),
+            self.claim_bindings(IndexKey::Source(memory), budget)?,
+        ))
+    }
+
+    pub fn claims_about(
+        &self,
+        thing: EntityId,
+        predicate: Option<PredicateId>,
+        budget: &mut CursorBudget,
+    ) -> Result<Vec<ClaimBinding>, ClaimReadError> {
+        self.claim_bindings(
+            IndexKey::Endpoint {
+                end: ClaimEnd::Object,
+                entity: thing,
+                predicate,
+            },
+            budget,
+        )
+    }
+
+    fn claim_bindings(
+        &self,
+        key: IndexKey,
+        budget: &mut CursorBudget,
+    ) -> Result<Vec<ClaimBinding>, ClaimReadError> {
+        let mut subjects = SubjectKinds::new(self.scope());
+        let mut cursor = self.cursor(key, budget)?;
+        let mut bindings = Vec::new();
+        loop {
+            match cursor.next(budget)? {
+                CursorItem::Claim(claim) => {
+                    let statement = claim.statement()?;
+                    let subject = subjects.subject(self.transaction(), statement.subject)?;
+                    bindings.push(bind(&statement, subject));
+                }
+                CursorItem::Refused(_) | CursorItem::Entity(_) => {}
+                CursorItem::Exhausted => return Ok(bindings),
+                CursorItem::Stopped(stop) => return Err(ScopedReadError::Stopped(stop).into()),
+            }
+        }
+    }
 }
 
 /// Whether each subject entity read so far is an agent, read once per entity

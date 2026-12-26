@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use brain_core::{MemoryId, PredicateId, StatementId, StatementObject, SubjectId, SubjectRef};
+use brain_core::{
+    MemoryId, PredicateId, Statement, StatementId, StatementObject, SubjectId, SubjectRef,
+};
 use redb::StorageError;
 use smallvec::SmallVec;
 
@@ -8,7 +10,8 @@ use super::cursor::{Candidate, CandidateRefusal};
 use super::{ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedRead, ScopedReadError};
 use crate::tables::entity_mention::MentionKeyError;
 use crate::tables::statement::{
-    decode_object, subject_from_bytes, StatementMetadata, StatementVersion, StatementVersionError,
+    decode_object, statement_from_metadata, subject_from_bytes, StatementMetadata,
+    StatementVersion, StatementVersionError,
 };
 use crate::{RecordStamp, VersionId, VersionRow};
 
@@ -59,6 +62,15 @@ impl VisibleClaim {
         &self.object
     }
 
+    pub fn statement(&self) -> Result<Statement, ScopedReadError> {
+        statement_from_metadata(self.row())
+            .ok_or(crate::VersionStoreError::Corrupt("invalid statement image").into())
+    }
+
+    pub fn cites(&self, memory: MemoryId) -> bool {
+        self.version.sources().any(|id| id == memory)
+    }
+
     #[must_use]
     pub const fn evidence(&self) -> &ClaimEvidence {
         &self.evidence
@@ -88,17 +100,62 @@ impl ScopedRead<'_> {
         posted: Option<RecordStamp>,
         budget: &mut CursorBudget,
     ) -> Result<CursorItem, ScopedReadError> {
+        self.select_claim(key, statement, posted, self.valid_at, false, budget)
+    }
+
+    /// A citation can describe a claim whose business validity has since ended.
+    pub fn recorded_claim(
+        &self,
+        key: IndexKey,
+        statement: StatementId,
+        posted: Option<RecordStamp>,
+        budget: &mut CursorBudget,
+    ) -> Result<CursorItem, ScopedReadError> {
+        self.select_claim(key, statement, posted, None, false, budget)
+    }
+
+    /// Ranking may weigh recorded withdrawals without presenting them as facts.
+    pub fn claim_state(
+        &self,
+        key: IndexKey,
+        statement: StatementId,
+        posted: Option<RecordStamp>,
+        budget: &mut CursorBudget,
+    ) -> Result<CursorItem, ScopedReadError> {
+        self.select_claim(key, statement, posted, None, true, budget)
+    }
+
+    fn select_claim(
+        &self,
+        key: IndexKey,
+        statement: StatementId,
+        posted: Option<RecordStamp>,
+        valid_at: Option<u64>,
+        inspect: bool,
+        budget: &mut CursorBudget,
+    ) -> Result<CursorItem, ScopedReadError> {
         use CandidateRefusal::{DifferentVersion, Invisible, NotAdmitted};
 
         budget.lookup()?;
         let row = VersionRow::Statement(statement);
-        let image = match self.versions.select(row, posted, self.valid_at)? {
-            crate::snapshot::VersionSelection::Visible(image) => image,
-            crate::snapshot::VersionSelection::Invisible => {
-                return Ok(CursorItem::Refused(Invisible))
+        let versions = &self.memory.versions;
+        let image = if inspect {
+            let Some(image) = versions.image(row)? else {
+                return Ok(CursorItem::Refused(DifferentVersion));
+            };
+            if posted.is_some_and(|stamp| image.header().id().recorded_from() != stamp) {
+                return Ok(CursorItem::Refused(DifferentVersion));
             }
-            crate::snapshot::VersionSelection::Different => {
-                return Ok(CursorItem::Refused(DifferentVersion))
+            image
+        } else {
+            match versions.select(row, posted, valid_at)? {
+                crate::snapshot::VersionSelection::Visible(image) => image,
+                crate::snapshot::VersionSelection::Invisible => {
+                    return Ok(CursorItem::Refused(Invisible))
+                }
+                crate::snapshot::VersionSelection::Different => {
+                    return Ok(CursorItem::Refused(DifferentVersion))
+                }
             }
         };
 
@@ -120,6 +177,9 @@ impl ScopedRead<'_> {
         let matches = match key {
             IndexKey::Claim(id) => id == statement,
             IndexKey::Claims => true,
+            IndexKey::Source(memory) => {
+                version.sources().any(|id| id == memory) && self.admits_source(memory, budget)?
+            }
             IndexKey::Predicate(sense) => sense == predicate,
             IndexKey::Endpoint {
                 end,
@@ -162,20 +222,12 @@ impl ScopedRead<'_> {
             count: 0,
             sample: SmallVec::new(),
         };
-        let inline = &version.row().evidence_inline;
         let mut distinct_inline = SmallVec::<[MemoryId; brain_core::INLINE_EVIDENCE_CAP]>::new();
         let mut distinct_overflow = version.overflow().map(|_| HashSet::new());
-        let cited = inline.iter().map(|entry| entry.memory_id_bytes).chain(
-            version
-                .overflow()
-                .into_iter()
-                .flat_map(|row| row.memory_ids.iter().copied()),
-        );
         let mut has_citations = false;
-        for bytes in cited {
+        for memory in version.sources() {
             budget.charge()?;
             has_citations = true;
-            let memory = MemoryId::from_be_bytes(bytes);
             let fresh = if let Some(distinct) = &mut distinct_overflow {
                 distinct.insert(memory)
             } else if distinct_inline.contains(&memory) {

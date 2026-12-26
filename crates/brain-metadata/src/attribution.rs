@@ -301,6 +301,31 @@ pub struct HoldingClaim {
     pub modality: ClaimModality,
 }
 
+impl crate::query_access::ScopedRead<'_> {
+    /// Project holdings from the same admitted claims as other endpoint reads.
+    pub fn holdings(
+        &self,
+        thing: EntityId,
+        holds: HoldsPredicate,
+        budget: &mut crate::query_access::CursorBudget,
+    ) -> Result<Vec<HoldingClaim>, ClaimReadError> {
+        let mut holdings = Vec::new();
+        for claim in self.claims_about(thing, Some(holds.id()), budget)? {
+            if let Some(holder) = claim.bound_entity() {
+                let holding = HoldingClaim {
+                    holder,
+                    denied: claim.denied(),
+                    modality: claim.modality(),
+                };
+                if !holdings.contains(&holding) {
+                    holdings.push(holding);
+                }
+            }
+        }
+        Ok(holdings)
+    }
+}
+
 /// Each current `brain:holds` claim of the space `scope` whose object is the
 /// entity `thing`, once each, reading at most `limit` rows of the one
 /// `(thing, holds)` object-index range. A claim
