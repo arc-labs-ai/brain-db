@@ -175,7 +175,7 @@ impl<'a> ProjectedRow<'a> {
     }
 
     fn derived(self, identity: &identity::Identity) -> Result<PulledRow, PullError> {
-        Ok(self.copy_identity_bytes(identity.bytes())?)
+        self.copy_identity_bytes(identity.bytes())
     }
 
     fn copy_identity_bytes(mut self, bytes: &[u8]) -> Result<PulledRow, PullError> {
