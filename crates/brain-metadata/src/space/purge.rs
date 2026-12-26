@@ -956,6 +956,7 @@ fn purge_scoped_indexes(
     crate::relation::ops::purge_current_relations_by_memory(wtxn, scope)?;
     crate::space_related::purge_related(wtxn, scope)?;
     crate::space_history::purge_history(wtxn, scope)?;
+    StatementWriteTransaction::purge_record_frontier(wtxn, scope)?;
     crate::tables::session::purge_session_ordinals(wtxn, scope)?;
 
     // The contest index. Ranged by scope rather than walked per entity: a
@@ -1601,6 +1602,106 @@ mod tests {
     use redb::{ReadableTableMetadata, TableHandle};
 
     const T0: u64 = 1_700_000_000_000_000_000;
+
+    #[test]
+    fn space_purge_removes_only_its_record_frontier() {
+        use brain_storage::wal::Lsn;
+
+        let (dir, db) = open_db();
+        let path = dir.path().join("m.redb");
+        let target_spaces = [
+            RowScope::from_bytes(1, [1; 16]),
+            RowScope::from_bytes(1, [2; 16]),
+            RowScope::from_bytes(1, [3; 16]),
+        ];
+        let siblings = [
+            RowScope::from_bytes(1, [4; 16]),
+            RowScope::from_bytes(2, [1; 16]),
+        ];
+        let observed = |db: &MetadataDb, scope| {
+            db.statement_write_txn()
+                .unwrap()
+                .stage_record_publication(scope, Lsn(3), 0, T0)
+                .unwrap()
+        };
+
+        for (index, scope) in target_spaces.into_iter().chain(siblings).enumerate() {
+            let txn = db.statement_write_txn().unwrap();
+            space_create(
+                &txn,
+                db.space_keys(),
+                scope.namespace_id,
+                scope.space_id_bytes,
+                String::new(),
+                T0,
+                None,
+            )
+            .unwrap();
+            if index == 1 {
+                txn.commit().unwrap();
+            } else {
+                txn.stage_record_publication(scope, Lsn(1), 0, T0 + 1)
+                    .unwrap();
+                txn.commit().unwrap();
+            }
+            if index == 1 || index == 2 {
+                db.statement_write_txn()
+                    .unwrap()
+                    .commit_empty_record_frame(scope, Lsn(2), T0 + 2)
+                    .unwrap();
+            }
+        }
+
+        {
+            let txn = db.statement_write_txn().unwrap();
+            let scope = target_spaces[2];
+            assert!(
+                space_purge(
+                    &txn,
+                    db.aids(),
+                    db.space_keys(),
+                    None,
+                    scope.namespace_id,
+                    DeclScope::space("frontier-fixture", scope.space_id_bytes),
+                    T0 / 1_000_000,
+                )
+                .unwrap()
+                .existed
+            );
+        }
+        assert_eq!(
+            observed(&db, target_spaces[2]),
+            T0 + 2,
+            "aborted purge retains the clock"
+        );
+
+        for scope in target_spaces {
+            assert!(purge(&db, scope.namespace_id, scope.space_id_bytes).existed);
+            assert!(!purge(&db, scope.namespace_id, scope.space_id_bytes).existed);
+        }
+        drop(db);
+
+        let reopened = MetadataDb::open(path).unwrap();
+        let read = reopened.read_txn().unwrap();
+        for scope in target_spaces {
+            assert_eq!(
+                StatementWriteTransaction::published_record(&read, scope).unwrap(),
+                None
+            );
+            assert_eq!(
+                observed(&reopened, scope),
+                T0,
+                "purged scope has no inherited clock"
+            );
+        }
+        for scope in siblings {
+            assert_eq!(
+                StatementWriteTransaction::published_record(&read, scope).unwrap(),
+                Some((T0 + 1, 1, 0))
+            );
+            assert_eq!(observed(&reopened, scope), T0 + 1);
+        }
+    }
 
     #[test]
     fn scoped_satellites_are_purged_without_their_primary_rows() {

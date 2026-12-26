@@ -358,6 +358,17 @@ impl StatementWriteTransaction {
         apply(self)
     }
 
+    /// Remove both publication and clock-only progress for an erased scope.
+    pub fn purge_record_frontier(
+        txn: &WriteTransaction,
+        scope: RowScope,
+    ) -> Result<(), StorageError> {
+        txn.open_table(RECORD_PUBLICATIONS)
+            .map_err(storage_error)?
+            .remove(space_key(scope.namespace_id, scope.space_id_bytes))?;
+        Ok(())
+    }
+
     fn stored_record_frontier(
         &self,
         scope: RowScope,
