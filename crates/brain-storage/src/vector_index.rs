@@ -1236,6 +1236,122 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
+    fn crash_store(root: &Path) -> (SpacePaths, IndexBinding) {
+        let space = brain_core::SpaceId(uuid::Uuid::from_bytes([1; 16]));
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            space,
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        let records = GenerationFileIdentity::new([4; 16]).unwrap();
+        (
+            SpacePaths::at(root, space),
+            IndexBinding::new(identity, records, [5; 16]),
+        )
+    }
+
+    #[cfg(not(miri))]
+    const DELTA_CRASH_ROOT: &str = "BRAIN_VECTOR_DELTA_CRASH_ROOT";
+    #[cfg(not(miri))]
+    const DELTA_CRASH_STEP: &str = "BRAIN_VECTOR_DELTA_CRASH_STEP";
+
+    #[cfg(not(miri))]
+    #[test]
+    #[ignore = "spawned by the manifest recovery test"]
+    fn publish_delta_until_killed() {
+        let Some(root) = std::env::var_os(DELTA_CRASH_ROOT) else {
+            return;
+        };
+        let cut = CRASHES[std::env::var(DELTA_CRASH_STEP)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()];
+        let (paths, binding) = crash_store(Path::new(&root));
+        paths.ensure_dirs().unwrap();
+        let mut store = VectorIndexStore::open(paths, binding).unwrap();
+        let removed = write_chunk(&mut store, b"replaced");
+        let kept = write_chunk(&mut store, b"kept");
+        store
+            .publish(manifest(1, binding, vec![removed, kept], b"base"))
+            .unwrap();
+        let first = write_chunk(&mut store, b"first delta");
+        store
+            .publish(delta(2, 1, binding, vec![first], vec![], b"first delta"))
+            .unwrap();
+        let second = write_chunk(&mut store, b"second delta");
+        let change = delta(3, 1, binding, vec![second], vec![removed], b"second delta");
+        store
+            .publish_with(change, |step| {
+                if step == cut {
+                    // SAFETY: raise signals only this child. SIGKILL cannot be caught.
+                    unsafe { libc::raise(libc::SIGKILL) };
+                    panic!("SIGKILL did not stop the publisher at {cut:?}");
+                }
+                Ok(())
+            })
+            .unwrap();
+        panic!("publisher passed {cut:?} without stopping");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn vector_manifest_recovery_after_a_killed_delta_publisher() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        for (cut, step) in CRASHES.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "vector_index::tests::publish_delta_until_killed",
+                    "--nocapture",
+                ])
+                .env(DELTA_CRASH_ROOT, dir.path())
+                .env(DELTA_CRASH_STEP, cut.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.signal(),
+                Some(libc::SIGKILL),
+                "publisher at {step:?}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let (paths, binding) = crash_store(dir.path());
+            let linked = matches!(
+                step,
+                PublishStep::Linked | PublishStep::DirectorySynced | PublishStep::Retired
+            );
+            let (sequence, payloads): (u64, [&[u8]; 3]) = if linked {
+                (3, [b"kept", b"first delta", b"second delta"])
+            } else {
+                (2, [b"replaced", b"kept", b"first delta"])
+            };
+            for _ in 0..2 {
+                let recovered = VectorIndexStore::open(paths.clone(), binding).unwrap();
+                let chain = recovered.chain().unwrap();
+                assert_eq!(chain.base().sequence(), 1, "{step:?}");
+                assert_eq!(chain.sequence(), sequence, "{step:?}");
+                let found: Vec<_> = chain
+                    .chunks()
+                    .iter()
+                    .map(|&pointer| sealed_of(&recovered, pointer))
+                    .collect();
+                assert_eq!(found, payloads.map(<[u8]>::to_vec), "{step:?}");
+                assert!(!paths.memory_ivf_manifest_staging(3).exists(), "{step:?}");
+                assert_eq!(
+                    fs::read_dir(paths.memory_ivf_chunks()).unwrap().count(),
+                    payloads.len(),
+                    "{step:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_delta_past_the_rebase_point_is_refused() {
         let fixture = fixture();
