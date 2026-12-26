@@ -2,6 +2,44 @@
 
 use brain_core::nodes::relation::ValidityInterval;
 
+/// An effective transaction instant with its durable order within a write stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RecordStamp {
+    recorded_at: u64,
+    wal_position: u64,
+    ordinal: u32,
+}
+
+impl RecordStamp {
+    #[must_use]
+    pub const fn new(recorded_at: u64, wal_position: u64, ordinal: u32) -> Self {
+        Self {
+            recorded_at,
+            wal_position,
+            ordinal,
+        }
+    }
+
+    #[must_use]
+    pub const fn recorded_at(self) -> u64 {
+        self.recorded_at
+    }
+
+    /// Only a later WAL position can advance the clock. Its effective instant
+    /// cannot precede the previous instant even if the observed clock regressed.
+    #[must_use]
+    pub fn followed_by(self, next: Self) -> Option<Self> {
+        if (next.wal_position, next.ordinal) <= (self.wal_position, self.ordinal) {
+            return None;
+        }
+        Some(Self::new(
+            next.recorded_at.max(self.recorded_at),
+            next.wal_position,
+            next.ordinal,
+        ))
+    }
+}
+
 /// The transaction and valid intervals of one stored row image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VersionWindow {

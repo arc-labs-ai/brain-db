@@ -14,6 +14,7 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::snapshot::RecordStamp;
 use crate::space_settlement::{append_history_notices, SettlementError, WriteEvent, WriteKey};
 use crate::statement::{evidence::read_evidence_entries_w, StatementOpError};
 use crate::tables::scope::RowScope;
@@ -645,13 +646,19 @@ pub fn append_history_at(
         .get(id)?
         .map(|value| decode_state(value.value()))
         .transpose()?;
-    if previous.is_some_and(|state| wal_position <= state.0) {
-        return Ok(());
-    }
+    let incoming = RecordStamp::new(record_time, lsn, u32::from(step));
+    let position = match previous {
+        Some(((previous_lsn, previous_step), _, _, previous_time)) => {
+            let previous = RecordStamp::new(previous_time, previous_lsn, u32::from(previous_step));
+            let Some(advanced) = previous.followed_by(incoming) else {
+                return Ok(());
+            };
+            advanced
+        }
+        None => incoming,
+    };
+    let record_time = position.recorded_at();
     let mut state = previous.unwrap_or(((0, 0), 0, None, 0));
-    let newest_record_time = state.3;
-    // A memory's history follows WAL order; a record time earlier than the memory's previous change is raised to it.
-    let record_time = record_time.max(newest_record_time);
     let mut encoded = Vec::new();
     for ordinal in 0..=last_event {
         let stamp = (record_time, lsn, step, ordinal);
@@ -1663,6 +1670,49 @@ mod tests {
                     assert_eq!(section.link_peer(memory, link), Some(peer));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn history_preserves_wal_order_when_the_clock_regresses() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let memory = MemoryId::pack(7, 1, 1);
+        let limit = NonZeroU32::new(4).unwrap();
+        let retention = HistoryRetention::new(limit, NonZeroU64::new(10).unwrap());
+        let changes = [
+            HistoryChange::Stored,
+            HistoryChange::FactAdded([2; 16]),
+            HistoryChange::Reextracted,
+        ];
+        let write = db.begin_write().unwrap();
+        initialize_history(&write).unwrap();
+        for (time, wal, step, change) in [
+            (20, 1, 0, changes[0].clone()),
+            (19, 2, 0, changes[1].clone()),
+            (18, 2, 1, changes[2].clone()),
+            (21, 2, 0, HistoryChange::Restored),
+        ] {
+            let event = HistoryEvent {
+                change,
+                by_memory: None,
+                actor: None,
+            };
+            append_history_at(&write, memory, time, (wal, step), &[event], retention).unwrap();
+        }
+        write.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let snapshot = HistorySnapshot::open(&read, retention, 21).unwrap();
+        let page = snapshot
+            .page(memory, None, NonZeroUsize::new(changes.len() + 1).unwrap())
+            .unwrap();
+        let expected = [(20, 1, 0), (20, 2, 0), (20, 2, 1 << 16)];
+        assert_eq!(page.items.len(), changes.len());
+        for ((entry, change), position) in page.items.iter().zip(changes).zip(expected) {
+            assert_eq!(entry.event.change, change);
+            assert_eq!(entry.position.parts(), position);
         }
     }
 
