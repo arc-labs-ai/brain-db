@@ -26,9 +26,8 @@ fn build_extractor() -> PatternExtractor {
         ExtractorId::from(1),
         "bench:extract".into(),
         ExtractorTarget::Entity {
-            entity_type: "brain:Person".into(),
+            entity_type: "fixture:Person".into(),
         },
-        1,
         &raw,
         0.7,
     )
@@ -49,9 +48,9 @@ fn build_memory(size_bytes: usize) -> Memory {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(text),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     }
 }
 
@@ -65,6 +64,7 @@ fn bench_pattern_extract(c: &mut Criterion) {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: &reg,
@@ -90,6 +90,7 @@ fn bench_pattern_extract_short(c: &mut Criterion) {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: &reg,
@@ -115,6 +116,7 @@ fn print_corpus_summary() {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: &reg,

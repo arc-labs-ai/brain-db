@@ -6,7 +6,7 @@ use brain_http::body::ResponseBody;
 use http::{Response, StatusCode};
 use tracing::warn;
 
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn handle(state: &Arc<AdminState>) -> Response<ResponseBody> {
@@ -47,7 +47,7 @@ pub async fn handle(state: &Arc<AdminState>) -> Response<ResponseBody> {
 /// so it is logged server-side but never echoed to the client.
 fn list_error_response(errors: &[String]) -> Response<ResponseBody> {
     warn!(detail = %errors.join("; "), "snapshot listing failed");
-    text_response(
+    error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         "snapshot listing failed\n",
     )

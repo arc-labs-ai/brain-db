@@ -10,46 +10,62 @@
 //!   with [`brain_protocol::Frame::decode_with_max`], runs the
 //!   HELLO/WELCOME/AUTH handshake, then the dispatch loop.
 //! - Graceful shutdown via a `watch::channel`-based [`ShutdownSignal`]
-//!   shared with `main`. (Switched off `tokio::sync::Notify` to avoid
-//!   the "wake lost between loop iterations" race.)
+//!   shared with `main`.
+//! - Admission control at accept time via [`gate::ConnectionGate`]: a
+//!   process-wide live-connection cap sized from the descriptor budget
+//!   ([`brain_core::bounds::MachineBounds::max_connections`]) and a
+//!   per-peer-IP cap that is a tenant's share of it
+//!   ([`per_peer_connection_cap`]). A cap of `0` means unlimited for that
+//!   dimension.
 //!
-//! ## Not yet wired
+//! ## Not wired
 //!
-//! - Per-IP / per-space connection limits.
-//! - mTLS — follow-up marks opt-in.
+//! - Per-space connection limits.
+//! - mTLS.
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use brain_core::{MemoryId, MemoryKind, SessionId};
+use brain_embed::VECTOR_DIM;
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::{JournalItem, MissedEvents, WriteEvent};
+use brain_planner::executor::{with_vector_snapshot, SpaceVectorsError};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::response::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
 };
 use brain_protocol::error::{ErrorCategory, ErrorCode};
-use brain_protocol::{Frame, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use brain_protocol::{Frame, Header, HEADER_SIZE, MAX_PAYLOAD_BYTES};
+use redb::ReadableTable;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
 
-pub use crate::dispatch::Topology;
+pub use super::dispatch::Topology;
 
-use crate::dispatch::{
-    build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
-    ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
+use super::dispatch::{
+    build_server_ping_frame, check_request_revocation, dispatch_frame, error_frame,
+    error_frame_from_op_error, run_op_dispatch, Action, CancelSubscribe, ConnState, IdleTimer,
+    SubscribeStart, Tick, TxnRouteOutcome,
 };
 use crate::shard::ShardHandle;
 use crate::subscribe::{
-    build_cancel_stream_ack_frame, build_unsubscribe_response_frame, ShardEventHub,
-    SubscriptionRegistry,
+    build_cancel_stream_ack_frame, build_unsubscribe_response_frame,
+    empty_subscription_event_frame, ShardEventHub, SubscriptionRegistry, SubscriptionSetup,
+    SubscriptionSlot,
 };
 
 // Declared as a child module here (rather than a sibling under `network`) so the
@@ -57,8 +73,14 @@ use crate::subscribe::{
 // `network::connection` in the binary or root-mounted as `connection` by each
 // integration-test binary's `#[path]` mount.
 #[path = "gate.rs"]
-mod gate;
+pub mod gate;
 use gate::ConnectionGate;
+
+#[path = "in_flight.rs"]
+mod in_flight;
+use in_flight::{InFlightSet, TerminalClaim};
+
+const PRE_AUTH_MAX_PAYLOAD_BYTES: u32 = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Shutdown signal
@@ -113,11 +135,28 @@ impl ShutdownTrigger {
 // Public surface
 // ---------------------------------------------------------------------------
 
+/// Subscriptions one connection may hold open at once.
+///
+/// A subscription is a broadcast receiver and a task; it pins no request body
+/// and takes no slot in a shard's queue, so what bounds it is how many live
+/// receivers and tasks one connection may register, not what the shards can
+/// admit. Over the cap `SUBSCRIBE` is answered `StreamLimitExceeded` rather
+/// than registering an unbounded number of them.
+pub const MAX_CONCURRENT_SUBSCRIPTIONS: u32 = 1024;
+
+/// How long a peer may stall a frame in flight before the connection closes:
+/// the wire spec's mid-frame read timeout (`spec/04_wire_protocol/06_streaming.md`
+/// §8). A peer that stops reading a frame the server is writing is held to the
+/// same window as one that stops sending a frame the server is reading, so the
+/// write timeout is this window too.
+pub const PEER_STALL_WINDOW: Duration = Duration::from_secs(30);
+
 /// Per-listener tuning knobs.
 #[derive(Clone, Debug)]
 pub struct ConnectionLimits {
-    /// Maximum payload bytes accepted by `Frame::decode_with_max`. Defaults
-    /// to the 24-bit spec hard cap (16 MiB - 1).
+    /// Maximum payload bytes accepted by `Frame::decode_with_max`.
+    /// Defaults to `brain_protocol::MAX_PAYLOAD_BYTES`, the whole range
+    /// of the header's 24-bit length field (16 MiB - 1).
     pub max_payload_bytes: u32,
     /// Mid-frame read budget. Applies AFTER the first byte of a
     /// frame arrives — so a connection that starts a frame and then
@@ -127,11 +166,20 @@ pub struct ConnectionLimits {
     /// SERVER_PING path instead; bounding it here too closes idle
     /// connections before the application-level keepalive can fire.
     pub read_timeout: Duration,
-    /// — interval before AUTH must arrive after WELCOME.
+    /// Maximum time without write progress to the peer. On expiry the connection
+    /// closes and its open transactions are swept. Also bounds the shutdown
+    /// flush. Defaults to [`PEER_STALL_WINDOW`], the window a stalled sender
+    /// gets.
+    pub write_timeout: Duration,
+    /// Budget for TLS negotiation and protocol authentication. Defaults to 30 s.
     pub auth_timeout: Duration,
-    /// — idle window before the server emits SERVER_PING.
+    /// Time allowed for admitted requests to finish on shutdown. Defaults to 30 s.
+    pub shutdown_drain: Duration,
+    /// Idle window before the server emits SERVER_PING. Defaults to
+    /// 300 s.
     pub idle_timeout: Duration,
-    /// — window for CLIENT_PONG to arrive after SERVER_PING.
+    /// Window for CLIENT_PONG to arrive after SERVER_PING. Defaults to
+    /// 30 s.
     pub ping_timeout: Duration,
     /// Outgoing-frame channel capacity. Bounds memory under sustained
     /// load; if the writer can't keep up, sub-tasks back-pressure on
@@ -143,30 +191,81 @@ pub struct ConnectionLimits {
     pub max_connections: usize,
     /// Maximum concurrent connections accepted from a single peer IP; `0`
     /// disables the cap. Bounds the blast radius of a single noisy source.
+    /// Sized by [`per_peer_connection_cap`].
     pub max_connections_per_ip: usize,
-    /// Maximum concurrent streams per connection — the value advertised in
-    /// WELCOME (`ServerFeatures.max_concurrent_streams`). Enforced as two
-    /// independent budgets, each capped here: in-flight op-dispatch requests
-    /// and active subscriptions. Over the cap, the server returns
-    /// `StreamLimitExceeded` rather than spawning unbounded per-request tasks
-    /// (each of which would pin its request body — up to `max_payload_bytes` —
-    /// in memory). Spec default 1024.
-    pub max_concurrent_streams: u32,
+    /// In-flight op-dispatch requests one connection may hold at once.
+    ///
+    /// Each dispatched request pins its body — up to `max_payload_bytes` — and
+    /// takes a slot in a shard's queue until the shard answers, so the cap is
+    /// what the process can admit across every shard and not a figure of its
+    /// own. Over it the server answers `StreamLimitExceeded` rather than
+    /// spawning op tasks a shard cannot reach for.
+    pub max_concurrent_requests: u32,
+    /// Subscriptions one connection may hold open at once.
+    ///
+    /// Capped at [`MAX_CONCURRENT_SUBSCRIPTIONS`], which is its own bound: a
+    /// subscription consumes neither a request body nor a shard queue slot.
+    pub max_concurrent_subscriptions: u32,
 }
 
-impl Default for ConnectionLimits {
-    fn default() -> Self {
+impl ConnectionLimits {
+    /// Drain and writer flush budget for an established connection.
+    #[must_use]
+    pub fn shutdown_budget(&self) -> Duration {
+        self.shutdown_drain.saturating_add(self.write_timeout)
+    }
+
+    /// The limits a process sized by `bounds` enforces: the live-connection
+    /// cap is the table's share of the descriptor limit and the request cap is
+    /// what the process admits across every shard.
+    #[must_use]
+    pub fn for_bounds(bounds: &brain_core::bounds::MachineBounds) -> Self {
         Self {
             max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
-            read_timeout: Duration::from_secs(30),
+            read_timeout: PEER_STALL_WINDOW,
+            write_timeout: PEER_STALL_WINDOW,
             auth_timeout: Duration::from_secs(30),
+            shutdown_drain: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(300),
             ping_timeout: Duration::from_secs(30),
             outgoing_capacity: 256,
-            max_connections: 4096,
-            max_connections_per_ip: 64,
-            max_concurrent_streams: 1024,
+            max_connections: bounds.max_connections,
+            max_connections_per_ip: per_peer_connection_cap(bounds.max_connections),
+            // The requests every shard together dispatches, each shard its
+            // slice of the request share of available memory. A connection
+            // allowed more would spawn op tasks that pin their bodies while
+            // no shard can reach for them.
+            max_concurrent_requests: u32::try_from(bounds.max_dispatched_requests)
+                .unwrap_or(u32::MAX),
+            max_concurrent_subscriptions: MAX_CONCURRENT_SUBSCRIPTIONS,
         }
+    }
+}
+
+/// The live connections one peer IP may hold: a
+/// [`brain_core::bounds::TENANT_SHARE_DIVISOR`]th of the process-wide
+/// connection cap, and at least one.
+///
+/// A peer is held to the share of process capacity one tenant may hold, so
+/// at least that many saturating peers are needed to fill the gate and the
+/// rest stays open to every other source. The cap always leaves room for
+/// another peer: `max_connections` is never below
+/// [`brain_core::bounds::MIN_CONNECTIONS`], which exceeds one share's floor.
+/// Request capacity does not narrow it further, because one connection may
+/// already carry every request the shards dispatch
+/// ([`brain_core::bounds::MachineBounds::max_dispatched_requests`]); the
+/// connection count is bounded by descriptors alone. A gateway fronting many
+/// clients connects from one IP and is held to the same share.
+#[must_use]
+pub fn per_peer_connection_cap(max_connections: usize) -> usize {
+    (max_connections / brain_core::bounds::TENANT_SHARE_DIVISOR).max(1)
+}
+
+impl Default for ConnectionLimits {
+    /// The limits of the installed sizing table, so these limits must be
+    /// constructed after the bounds are installed.
+    fn default() -> Self {
+        Self::for_bounds(brain_core::bounds::active())
     }
 }
 
@@ -243,7 +342,6 @@ impl CloseReason {
     /// going through the metric registry; the exposition path uses
     /// [`CLOSE_REASONS`] indexed by [`Self::idx`] instead.
     #[must_use]
-    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             CloseReason::Bye => "bye",
@@ -320,11 +418,15 @@ pub struct ConnectionListener {
     metrics: Arc<ConnectionMetrics>,
     limits: ConnectionLimits,
     shutdown: ShutdownSignal,
+    /// Whether a loopback peer on cleartext TCP counts as a confidential
+    /// transport. See [`Self::with_loopback_confidential`].
+    loopback_confidential: bool,
 }
 
 /// Listener that has already opened its TCP socket. The address is
 /// observable via [`Self::local_addr`] before [`Self::serve`] is awaited.
 pub struct BoundConnectionListener {
+    gate: ConnectionGate,
     listener: TcpListener,
     local_addr: SocketAddr,
     tls: Option<Arc<ServerConfig>>,
@@ -333,6 +435,7 @@ pub struct BoundConnectionListener {
     metrics: Arc<ConnectionMetrics>,
     limits: ConnectionLimits,
     shutdown: ShutdownSignal,
+    loopback_confidential: bool,
 }
 
 impl ConnectionListener {
@@ -357,7 +460,22 @@ impl ConnectionListener {
             metrics,
             limits,
             shutdown,
+            loopback_confidential: false,
         }
+    }
+
+    /// Whether a loopback peer on cleartext TCP counts as a confidential
+    /// transport for a secret.
+    ///
+    /// Off by default: a loopback peer is not confidential, and a provider key
+    /// is accepted over TLS only. A same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) makes every remote client
+    /// appear as a loopback peer, so turn this on only when nothing forwards
+    /// to the port.
+    #[must_use]
+    pub fn with_loopback_confidential(mut self, trusted: bool) -> Self {
+        self.loopback_confidential = trusted;
+        self
     }
 
     /// Bind the TCP socket. The returned [`BoundConnectionListener`]
@@ -366,12 +484,17 @@ impl ConnectionListener {
     pub fn bind(self) -> io::Result<BoundConnectionListener> {
         let listener = bind_listener(self.listen_addr)?;
         let local_addr = listener.local_addr()?;
-        info!(
+        debug!(
             addr = %local_addr,
             tls = self.tls.is_some(),
             "connection listener bound"
         );
+        let gate = ConnectionGate::new(
+            self.limits.max_connections,
+            self.limits.max_connections_per_ip,
+        );
         Ok(BoundConnectionListener {
+            gate,
             listener,
             local_addr,
             tls: self.tls,
@@ -380,6 +503,7 @@ impl ConnectionListener {
             metrics: self.metrics,
             limits: self.limits,
             shutdown: self.shutdown,
+            loopback_confidential: self.loopback_confidential,
         })
     }
 }
@@ -392,27 +516,25 @@ impl BoundConnectionListener {
         self.local_addr
     }
 
-    /// Serve until the shutdown signal fires.
-    ///
-    /// Returns once the accept loop has exited. Per-connection tasks
-    /// that were already running are NOT awaited here — they observe
-    /// the same `shutdown` notify and unwind on their own. Graceful
-    /// shutdown layers a JoinSet-based drain over this.
+    /// Shared admission counters for the bound listener.
+    #[must_use]
+    pub fn connection_gate(&self) -> ConnectionGate {
+        self.gate.clone()
+    }
+
+    /// Serve until the shutdown signal fires. Established connections
+    /// drain independently after the accept loop returns.
     pub async fn serve(mut self) -> io::Result<SocketAddr> {
         let local_addr = self.local_addr;
-        info!(addr = %local_addr, "connection listener accepting");
+        debug!(addr = %local_addr, "connection listener accepting");
 
         let acceptor = self.tls.clone().map(TlsAcceptor::from);
-        let gate = ConnectionGate::new(
-            self.limits.max_connections,
-            self.limits.max_connections_per_ip,
-        );
 
         loop {
             tokio::select! {
                 biased;
                 () = self.shutdown.recv() => {
-                    info!(addr = %local_addr, "connection listener shutdown signalled");
+                    debug!(addr = %local_addr, "connection listener shutdown signalled");
                     return Ok(local_addr);
                 }
                 accepted = self.listener.accept() => {
@@ -423,6 +545,7 @@ impl BoundConnectionListener {
                             continue;
                         }
                     };
+                    let peer_ip = peer.ip().to_canonical();
                     if let Err(e) = configure_tcp(&stream) {
                         warn!(peer = %peer, error = %e, "TCP option setup failed");
                     }
@@ -430,7 +553,7 @@ impl BoundConnectionListener {
                     // so a connection flood is shed as cheaply as possible. The
                     // guard rides with the per-connection task and frees its
                     // global + per-IP slot when that task ends, however it ends.
-                    let admission = match gate.try_admit(peer.ip()) {
+                    let admission = match self.gate.try_admit(peer_ip) {
                         Some(guard) => guard,
                         None => {
                             self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
@@ -444,11 +567,13 @@ impl BoundConnectionListener {
                     let topology = self.topology.clone();
                     let event_hub = self.event_hub.clone();
                     let metrics = self.metrics.clone();
+                    let loopback_confidential = self.loopback_confidential;
                     // Counter bookkeeping. `_guard`
                     // decrements `active` on drop — handles every
                     // exit path including TLS handshake failure.
                     metrics.total.fetch_add(1, Ordering::Relaxed);
                     metrics.active.fetch_add(1, Ordering::Relaxed);
+                    let auth_deadline = tokio::time::Instant::now() + limits.auth_timeout;
                     tokio::spawn(async move {
                         let _guard = ConnectionGuard {
                             metrics: metrics.clone(),
@@ -456,23 +581,42 @@ impl BoundConnectionListener {
                         // Released when this task ends, freeing the gate slots.
                         let _admission = admission;
                         let result = match acceptor {
-                            Some(acceptor) => match acceptor.accept(stream).await {
-                                Ok(tls_stream) => {
+                            Some(acceptor) => {
+                                let mut handshake_shutdown = shutdown.clone();
+                                let handshake = tokio::select! {
+                                    biased;
+                                    () = handshake_shutdown.recv() => return,
+                                    result = tokio::time::timeout_at(auth_deadline, acceptor.accept(stream)) => result,
+                                };
+                                match handshake {
+                                Ok(Ok(tls_stream)) => {
+                                    // TLS: the transport protects its contents,
+                                    // so this connection may carry a secret.
                                     serve_connection(
-                                        tls_stream, topology, event_hub, limits, shutdown,
-                                        metrics.clone(),
+                                        tls_stream, topology, event_hub, shutdown, metrics.clone(),
+                                        Channel { limits: &limits, auth_deadline, confidential: true },
                                     )
                                     .await
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     debug!(peer = %peer, error = %e, "TLS handshake failed");
                                     return;
                                 }
-                            },
+                                Err(error) => {
+                                    debug!(peer = %peer, %error, "TLS handshake timed out");
+                                    return;
+                                }
+                                }
+                            }
                             None => {
+                                // Cleartext TCP. A loopback peer is
+                                // confidential only when the operator has not
+                                // turned that off: nothing leaves the host, so
+                                // there is no network path to read it from,
+                                // unless a same-host forwarder fronts the port.
                                 serve_connection(
-                                    stream, topology, event_hub, limits, shutdown,
-                                    metrics.clone(),
+                                    stream, topology, event_hub, shutdown, metrics.clone(),
+                                    Channel { limits: &limits, auth_deadline, confidential: loopback_confidential && peer_ip.is_loopback() },
                                 )
                                 .await
                             }
@@ -480,7 +624,7 @@ impl BoundConnectionListener {
                         if let Err(e) = result {
                             debug!(peer = %peer, error = %e, "connection ended");
                         }
-                    });
+                    }.in_current_span());
                 }
             }
         }
@@ -494,10 +638,12 @@ impl BoundConnectionListener {
 /// One connection's lifetime. Splits the stream into
 /// reader + writer halves and runs three loops:
 ///
-/// 1. **Reader** — pulls frames from the socket, decides via
-///    [`crate::dispatch::dispatch_frame`] whether to handle inline,
-///    spawn a per-op dispatch sub-task, or close. Drives the idle /
-///    auth timer in the same `select!`.
+/// 1. **Reader** — pulls frames from the socket and awaits
+///    [`super::dispatch::check_request_revocation`] for established operations
+///    that require a live key. Then [`super::dispatch::dispatch_frame`] decides
+///    whether to handle inline, await AUTH resolution, spawn a per-op
+///    dispatch sub-task, or close. AUTH completes before the next frame is read.
+///    The reader drives the idle / auth timer in the same `select!`.
 /// 2. **Writer** — drains a per-connection `flume` queue and writes
 ///    bytes to the socket.
 /// 3. **Op sub-tasks** — `tokio::spawn`-ed per data-plane request;
@@ -508,66 +654,188 @@ impl BoundConnectionListener {
 /// (which sends through a `flume::Sender<ShardRequest>`). The
 /// per-connection task is fully Tokio-side; only the shard handler
 /// runs inside Glommio.
-pub(crate) async fn serve_connection<S>(
+/// What the receiver loop needs to know about the connection's channel: the
+/// limits it enforces, and whether the transport protects its contents.
+///
+/// These travel together because both are fixed at accept time and describe
+/// the same thing — the channel this connection speaks over.
+struct Channel<'a> {
+    limits: &'a ConnectionLimits,
+    auth_deadline: tokio::time::Instant,
+    /// TLS, mTLS, or a loopback peer. Ops that accept a secret from the
+    /// client refuse when this is false.
+    confidential: bool,
+}
+
+async fn serve_connection<S>(
     stream: S,
     topology: Topology,
     event_hub: ShardEventHub,
-    limits: ConnectionLimits,
     shutdown: ShutdownSignal,
     metrics: Arc<ConnectionMetrics>,
+    channel: Channel<'_>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let limits = channel.limits;
     let (mut read_half, write_half) = split(stream);
     let (frame_tx, frame_rx) = flume::bounded::<OutgoingFrame>(limits.outgoing_capacity);
+    let (writer_end, writer_done) = oneshot::channel();
     let writer_metrics = metrics.clone();
-    let writer = tokio::spawn(writer_loop(write_half, frame_rx, writer_metrics));
-
-    // Each connection gets its own SubscriptionRegistry.
-    // It reuses the listener-wide `ShardEventHub` to subscribe to per-
-    // shard broadcasts.
+    let write_timeout = limits.write_timeout;
+    let mut writer = tokio::spawn(
+        async move {
+            let result = writer_loop(write_half, &frame_rx, writer_metrics, write_timeout).await;
+            let end = match &result {
+                Ok(()) => WriterEnd::Drained,
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriterEnd::TimedOut,
+                Err(_) => WriterEnd::Failed,
+            };
+            match writer_end.send(end) {
+                // A reader that has already exited owns the close reason.
+                Ok(()) | Err(_) => result,
+            }
+        }
+        .in_current_span(),
+    );
+    let mut shutdown = shutdown;
     let subscriptions = Arc::new(SubscriptionRegistry::new(
         event_hub,
-        limits.max_concurrent_streams as usize,
+        limits.max_concurrent_subscriptions as usize,
     ));
 
-    // The receiver loop returns the session id it minted at
-    // HELLO/WELCOME (or all-zero when the connection died pre-handshake)
-    // plus whether the connection ever opened a transaction. We need both
-    // post-loop to drive the auto-abort sweep below.
-    let (result, connection_id, opened_txn) = receiver_loop(
+    let ReceiverExit {
+        end,
+        connection_id,
+        opened_txn,
+        in_flight,
+        mut subscribe_setups,
+        subscription_slots,
+    } = receiver_loop(
         &mut read_half,
         &topology,
-        &limits,
-        shutdown,
-        frame_tx.clone(),
-        subscriptions,
-        metrics.clone(),
+        channel,
+        &mut shutdown,
+        ReceiverWriter {
+            frame_tx: &frame_tx,
+            done: writer_done,
+        },
+        &subscriptions,
+        metrics,
     )
     .await;
+    drop(read_half);
 
-    // Dropping the last frame_tx closes the writer queue → writer_loop
-    // returns. (The op-dispatch sub-tasks each cloned the sender; we
-    // can't await them here because we'd block shutdown. They drop
-    // their senders as they complete, and the writer task awaits its
-    // own channel close cooperatively.)
-    drop(frame_tx);
-    let _ = writer.await;
-
-    // On TXN_ABORT or connection drop before commit, none of the
-    // operations take effect. Any txn
-    // this session opened (TXN_BEGIN without a matching COMMIT/ABORT)
-    // is still buffering work on its target shard; sweep every shard
-    // and discard the buffer. A connection that never opened a txn has
-    // nothing to abort, so skip the per-shard sweep entirely (the common
-    // case). Pre-handshake disconnects carry an all-zero connection_id and
-    // can't have opened a txn, so they never reach the sweep either.
-    if needs_orphan_sweep(opened_txn, connection_id) {
-        abort_orphaned_transactions(&topology.shards, connection_id).await;
+    let sweep = async {
+        if needs_orphan_sweep(opened_txn, connection_id) {
+            abort_orphaned_transactions(&topology.shards, connection_id).await;
+        }
+    };
+    match end {
+        ReceiverEnd::Shutdown(deadline) => {
+            // Cancel each registration while its delivery task can still enqueue EOS.
+            for &stream_id in subscription_slots.keys() {
+                subscriptions.cancel(stream_id);
+            }
+            let (report, ()) = tokio::join!(
+                in_flight.drain(deadline, &frame_tx, &topology.request_metrics),
+                async {
+                    let drain_subscriptions = async {
+                        while let Some(result) = subscribe_setups.join_next().await {
+                            if let Err(error) = result {
+                                warn!(
+                                    panicked = error.is_panic(),
+                                    "subscription setup task failed"
+                                );
+                            }
+                        }
+                        for mut slot in subscription_slots.into_values() {
+                            while slot.changed().await.is_ok() {}
+                        }
+                    };
+                    if let Err(error) = tokio::time::timeout_at(deadline, drain_subscriptions).await
+                    {
+                        debug!(%error, "shutdown subscription drain timed out");
+                    }
+                }
+            );
+            subscriptions.close();
+            drop(subscribe_setups);
+            let flush = async {
+                report.flush(frame_tx).await;
+                observe_writer((&mut writer).await, connection_id);
+            };
+            let flush_deadline = Instant::now() + limits.write_timeout;
+            if tokio::time::timeout_at(flush_deadline, flush)
+                .await
+                .is_err()
+            {
+                debug!("shutdown writer flush timed out");
+                writer.abort();
+                observe_writer(writer.await, connection_id);
+            }
+            // Shard shutdown discards uncommitted transaction buffers, so the
+            // connection sweeps them on a best-effort basis within its flush deadline.
+            if tokio::time::timeout_at(flush_deadline, sweep)
+                .await
+                .is_err()
+            {
+                debug!("shutdown transaction sweep timed out");
+            }
+            Ok(())
+        }
+        ReceiverEnd::Peer(result) => {
+            subscriptions.close();
+            drop(in_flight);
+            drop(subscribe_setups);
+            drop(frame_tx);
+            let flush_deadline = tokio::select! {
+                result = &mut writer => {
+                    observe_writer(result, connection_id);
+                    None
+                }
+                () = shutdown.recv() => {
+                    let deadline = Instant::now() + limits.write_timeout;
+                    match tokio::time::timeout_at(deadline, &mut writer).await {
+                        Ok(result) => observe_writer(result, connection_id),
+                        Err(error) => {
+                            debug!(%error, "shutdown writer flush timed out");
+                            writer.abort();
+                            observe_writer(writer.await, connection_id);
+                        }
+                    }
+                    Some(deadline)
+                }
+            };
+            tokio::pin!(sweep);
+            let deadline = match flush_deadline {
+                Some(deadline) => deadline,
+                None => tokio::select! {
+                    () = &mut sweep => return result,
+                    () = shutdown.recv() => Instant::now() + limits.write_timeout,
+                },
+            };
+            if let Err(error) = tokio::time::timeout_at(deadline, sweep).await {
+                debug!(%error, "shutdown transaction sweep timed out");
+            }
+            result
+        }
     }
+}
 
-    result
+fn observe_writer(result: Result<io::Result<()>, tokio::task::JoinError>, connection_id: [u8; 16]) {
+    let connection_id = uuid::Uuid::from_bytes(connection_id);
+    match result {
+        Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            debug!(%connection_id, "connection frame write timed out");
+        }
+        Ok(Err(error)) => debug!(%connection_id, %error, "connection frame write failed"),
+        Err(error) if !error.is_cancelled() => {
+            debug!(%connection_id, %error, "connection writer task failed");
+        }
+        Ok(Ok(())) | Err(_) => {}
+    }
 }
 
 /// Whether the disconnect-time orphan-txn sweep needs to run for this
@@ -619,315 +887,476 @@ async fn abort_orphaned_transactions(shards: &[ShardHandle], connection_id: [u8;
 // One outgoing frame: bytes pre-encoded, with an optional "close after
 // this frame" hint that lets the writer loop tear down on the right
 // frame (BYE, fatal ERROR).
-pub(crate) struct OutgoingFrame {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) close_after: bool,
+pub struct OutgoingFrame {
+    bytes: Vec<u8>,
+    close_after: bool,
+    publication: Option<(TerminalClaim, bool)>,
+}
+
+impl OutgoingFrame {
+    /// A pre-encoded frame after which the connection stays open.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            close_after: false,
+            publication: None,
+        }
+    }
+
+    /// The encoded frame.
+    #[cfg(test)]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn with_publication(mut self, terminal: TerminalClaim, is_last: bool) -> Self {
+        self.publication = Some((terminal, is_last));
+        self
+    }
 }
 
 async fn writer_loop<W>(
     mut write: W,
-    rx: flume::Receiver<OutgoingFrame>,
+    rx: &flume::Receiver<OutgoingFrame>,
     metrics: Arc<ConnectionMetrics>,
-) where
+    write_timeout: Duration,
+) -> io::Result<()>
+where
     W: AsyncWrite + Unpin,
 {
     while let Ok(out) = rx.recv_async().await {
-        if let Err(e) = write.write_all(&out.bytes).await {
-            debug!(error = %e, "writer flush failed");
-            break;
+        // Skip frames after a canceller claims the terminal. The last frame claims it on write.
+        if out.publication.is_some_and(|(claim, is_last)| {
+            if is_last {
+                !claim.claim()
+            } else {
+                claim.is_claimed()
+            }
+        }) {
+            continue;
         }
-        if let Err(e) = write.flush().await {
-            debug!(error = %e, "writer flush failed");
-            break;
+        let stalled = |error| io::Error::new(io::ErrorKind::TimedOut, error);
+        let mut remaining = out.bytes.as_slice();
+        while !remaining.is_empty() {
+            let written = tokio::time::timeout(write_timeout, write.write(remaining))
+                .await
+                .map_err(stalled)??;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[written..];
         }
+        tokio::time::timeout(write_timeout, write.flush())
+            .await
+            .map_err(stalled)??;
         metrics.observe_send(out.bytes.len());
         if out.close_after {
             break;
         }
     }
+    Ok(())
+}
+
+enum WriterEnd {
+    Drained,
+    TimedOut,
+    Failed,
+}
+
+impl WriterEnd {
+    fn close_reason(self) -> Option<CloseReason> {
+        match self {
+            Self::Drained => None,
+            Self::TimedOut => Some(CloseReason::Timeout),
+            Self::Failed => Some(CloseReason::Fatal),
+        }
+    }
+}
+
+enum ReceiverEnd {
+    Peer(io::Result<()>),
+    Shutdown(Instant),
+}
+
+struct ReceiverExit {
+    end: ReceiverEnd,
+    connection_id: [u8; 16],
+    opened_txn: bool,
+    in_flight: InFlightSet,
+    subscribe_setups: JoinSet<()>,
+    subscription_slots: HashMap<u32, watch::Receiver<bool>>,
+}
+
+struct ReceiverWriter<'a> {
+    frame_tx: &'a flume::Sender<OutgoingFrame>,
+    done: oneshot::Receiver<WriterEnd>,
 }
 
 async fn receiver_loop<R>(
     read: &mut R,
     topology: &Topology,
-    limits: &ConnectionLimits,
-    mut shutdown: ShutdownSignal,
-    frame_tx: flume::Sender<OutgoingFrame>,
-    subscriptions: Arc<SubscriptionRegistry>,
+    channel: Channel<'_>,
+    shutdown: &mut ShutdownSignal,
+    ReceiverWriter { frame_tx, mut done }: ReceiverWriter<'_>,
+    subscriptions: &Arc<SubscriptionRegistry>,
     metrics: Arc<ConnectionMetrics>,
-) -> (io::Result<()>, [u8; 16], bool)
+) -> ReceiverExit
 where
     R: AsyncRead + Unpin,
 {
-    let mut state = ConnState::new();
+    let Channel {
+        limits,
+        auth_deadline,
+        confidential,
+    } = channel;
+    let mut state = ConnState::new(confidential);
     let mut idle = IdleTimer::new(limits.idle_timeout, limits.ping_timeout);
-    let mut handshake_deadline = Some(tokio::time::Instant::now() + limits.auth_timeout);
+    let mut handshake_deadline = Some(auth_deadline);
 
     // Per-connection in-flight op budget — one owned permit per dispatched
     // request, held for the request's lifetime. Bounds the number of
     // concurrently-spawned op tasks (each pins its request body in memory
-    // and a slot in the shard queue) to the advertised stream cap; without
-    // it a client that pipelines requests without reading responses grows
-    // tasks + memory without limit. `acquire`/release is the only state.
-    let op_limiter = Arc::new(Semaphore::new(limits.max_concurrent_streams.max(1) as usize));
+    // and a slot in the shard queue) to the requests this process admits
+    // across every shard; without it a client that pipelines requests without
+    // reading responses grows tasks + memory without limit.
+    let request_limit = limits.max_concurrent_requests.max(1) as usize;
+    let op_limiter = Arc::new(Semaphore::new(request_limit));
 
-    // Confirmed transaction outcomes flow back here from the per-op tasks. A
-    // txn route is demoted / dropped only when the shard's real answer arrives
-    // on this channel — never optimistically at dispatch time — so a lost or
-    // mid-flight commit keeps its route long enough for a retry to resolve it.
-    // The receiver-loop retains the sender for the connection's lifetime, so
-    // `recv_async` never observes a closed channel.
+    let mut in_flight = InFlightSet::new(request_limit, op_limiter.clone());
+
+    // Dropping the setup task set aborts in-flight work on connection exit.
+    let mut subscribe_setups = JoinSet::<()>::new();
+    let mut subscription_slots = HashMap::new();
+
+    // The receiver loop owns the routing table. The sender stays alive for
+    // the connection lifetime so the outcome receiver never sees closure.
     let (txn_outcome_tx, txn_outcome_rx) = flume::unbounded::<TxnRouteOutcome>();
 
     // Return helper so every exit path surfaces the session id the
     // caller needs for the disconnect-time txn sweep.
     macro_rules! exit {
         ($result:expr) => {{
-            return ($result, state.connection_id, state.opened_txn);
+            return ReceiverExit {
+                end: $result,
+                connection_id: state.connection_id,
+                opened_txn: state.opened_txn,
+                in_flight,
+                subscribe_setups,
+                subscription_slots,
+            };
         }};
     }
 
+    macro_rules! writer_exit {
+        ($end:expr) => {{
+            let reason = match $end {
+                Ok(end) => end.close_reason(),
+                Err(_) => Some(CloseReason::Fatal),
+            };
+            if let Some(reason) = reason {
+                metrics.record_close(reason);
+            }
+            exit!(ReceiverEnd::Peer(Ok(())));
+        }};
+    }
+
+    macro_rules! send_or_exit {
+        ($send:expr) => {
+            tokio::select! {
+                biased;
+                () = shutdown.recv() => exit!(ReceiverEnd::Shutdown(Instant::now() + limits.shutdown_drain)),
+                end = &mut done => writer_exit!(end),
+                result = $send => {
+                    if let Err(error) = result {
+                        debug!(%error, "connection response queue closed");
+                        exit!(ReceiverEnd::Peer(Ok(())));
+                    }
+                }
+            }
+        };
+    }
+
     loop {
-        // Compute the next deadline: handshake timeout while pre-AUTH,
-        // idle / ping timeout post-AUTH.
-        let next_deadline = match handshake_deadline {
-            Some(d) => d,
-            None => idle.next_deadline(),
+        let max_payload_bytes = if handshake_deadline.is_some() {
+            limits.max_payload_bytes.min(PRE_AUTH_MAX_PAYLOAD_BYTES)
+        } else {
+            limits.max_payload_bytes
         };
 
-        tokio::select! {
-            biased;
-            () = shutdown.recv() => exit!(Ok(())),
-            _ = tokio::time::sleep_until(next_deadline) => {
-                if handshake_deadline.is_some() {
-                    // — auth timeout before AUTH_OK.
-                    let frame = build_close_error_frame(
-                        ErrorCode::Unauthenticated,
-                        "handshake timeout (no AUTH within auth_timeout)",
-                    );
-                    let _ = frame_tx.send_async(OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: true,
-                    }).await;
-                    exit!(Ok(()));
-                }
-                match idle.fire() {
-                    Tick::SendPing => {
-                        let frame = build_server_ping_frame();
-                        if frame_tx.send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        }).await.is_err() {
-                            exit!(Ok(()));
-                        }
-                    }
-                    Tick::Close => {
-                        // SERVER_PING went unanswered past ping_timeout.
-                        metrics.record_close(CloseReason::Timeout);
-                        exit!(Ok(()));
-                    }
-                }
-            }
-            result = read_one_frame(read, limits.max_payload_bytes, limits.read_timeout) => {
-                idle.on_frame_received();
-                match result {
-                    Ok(frame) => {
-                        // Wire size = fixed header + payload bytes.
-                        metrics.observe_recv(HEADER_SIZE + frame.payload.len());
-                        let action = dispatch_frame(frame, &mut state, topology);
-                        // Once handshake is complete, drop the auth deadline.
-                        if matches!(
-                            state.phase,
-                            crate::dispatch::ConnPhase::Established { .. }
-                        ) {
-                            handshake_deadline = None;
-                        }
-                        match action {
-                            Action::Inline(frame) => {
-                                if frame_tx.send_async(OutgoingFrame {
-                                    bytes: frame.encode(),
-                                    close_after: false,
-                                }).await.is_err() {
-                                    exit!(Ok(()));
-                                }
-                            }
-                            Action::OpDispatch(op) => {
-                                // Latch that this connection opened (or tried to
-                                // open) a transaction, so the disconnect-time
-                                // orphan sweep runs for it. Connections that
-                                // never send TXN_BEGIN skip the sweep entirely.
-                                if matches!(
-                                    op.req,
-                                    brain_protocol::envelope::request::RequestBody::TxnBegin(_)
-                                ) {
-                                    state.opened_txn = true;
-                                }
-                                // Enforce the advertised per-connection stream
-                                // cap: take a permit for this op's lifetime, or
-                                // reject with StreamLimitExceeded. try_acquire
-                                // (non-blocking) so a saturated connection gets a
-                                // clear error instead of head-of-line-blocking
-                                // unrelated control frames on the receiver loop.
-                                let permit = match op_limiter.clone().try_acquire_owned() {
-                                    Ok(p) => p,
-                                    Err(_) => {
-                                        let frame = error_frame(
-                                            op.stream_id,
-                                            ErrorCode::StreamLimitExceeded,
-                                            "per-connection concurrent stream limit reached",
-                                        );
-                                        if frame_tx
-                                            .send_async(OutgoingFrame {
-                                                bytes: frame.encode(),
-                                                close_after: false,
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            exit!(Ok(()));
-                                        }
-                                        continue;
-                                    }
-                                };
-                                let shards = topology.shards.clone();
-                                let request_metrics = topology.request_metrics.clone();
-                                let tx = frame_tx.clone();
-                                // Only txn lifecycle ops report a route outcome;
-                                // hand the sender to the task only for those so
-                                // the common path pays no clone.
-                                let txn_outcome_tx = if matches!(
-                                    op.req,
-                                    brain_protocol::envelope::request::RequestBody::TxnBegin(_)
-                                        | brain_protocol::envelope::request::RequestBody::TxnCommit(_)
-                                        | brain_protocol::envelope::request::RequestBody::TxnAbort(_)
-                                ) {
-                                    Some(txn_outcome_tx.clone())
-                                } else {
-                                    None
-                                };
-                                let op_idx = crate::metrics::request::op_index(&op.req);
-                                let op_label = op_idx
-                                    .and_then(|i| crate::metrics::request::OP_LABELS.get(i))
-                                    .copied()
-                                    .unwrap_or("unknown");
-                                let stream_id = op.stream_id;
-                                let target_shard = op.target_shard;
-                                // Request-level span instruments each
-                                // request; child spans inside the shard (brain.encode →
-                                // brain.embed → brain.hnsw.insert) attach to this parent.
-                                let span = tracing::info_span!(
-                                    "brain.request",
-                                    op = op_label,
-                                    stream_id,
-                                    target_shard,
-                                );
-                                tokio::spawn(
-                                    async move {
-                                        // Held until the task completes, then
-                                        // dropped — releasing the stream slot.
-                                        let _permit = permit;
-                                        let timer = op_idx.map(|idx| {
-                                            crate::metrics::request::RequestTimer::start(
-                                                request_metrics.clone(),
-                                                idx,
-                                            )
-                                        });
-                                        let frames =
-                                            run_op_dispatch(op, shards, txn_outcome_tx).await;
-                                        if let (Some(timer), Some(last)) = (timer, frames.last()) {
-                                            let status = response_status(last);
-                                            timer.record(status);
-                                        }
-                                        for frame in frames {
-                                            if tx
-                                                .send_async(OutgoingFrame {
-                                                    bytes: frame.encode(),
-                                                    close_after: false,
-                                                })
-                                                .await
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    .instrument(span),
-                                );
-                            }
-                            Action::Subscribe(start) => {
-                                handle_subscribe_start(
-                                    start,
-                                    &subscriptions,
-                                    &frame_tx,
-                                    topology,
-                                )
-                                .await;
-                            }
-                            Action::CancelSubscribe(c) => {
-                                handle_cancel_subscribe(
-                                    c,
-                                    &subscriptions,
-                                    &frame_tx,
-                                )
-                                .await;
-                            }
-                            Action::CloseWith(frame) => {
-                                let _ = frame_tx.send_async(OutgoingFrame {
-                                    bytes: frame.encode(),
-                                    close_after: true,
-                                }).await;
-                                // BYE handler routes here; other CloseWith
-                                // arms (BadOpcode etc.) are protocol errors.
-                                let reason = if frame.header.opcode_u16() == Opcode::Bye.as_u16() {
-                                    CloseReason::Bye
-                                } else {
-                                    CloseReason::ProtocolError
-                                };
-                                metrics.record_close(reason);
-                                exit!(Ok(()));
-                            }
-                            Action::Close => {
-                                metrics.record_close(CloseReason::Bye);
-                                exit!(Ok(()));
-                            }
-                            Action::Nothing => {}
-                        }
-                    }
-                    Err(FrameReadError::Eof) => {
-                        metrics.record_close(CloseReason::Eof);
-                        exit!(Ok(()));
-                    }
-                    Err(FrameReadError::Protocol(code, category, detail)) => {
-                        let frame = build_close_error_frame_with_category(code, category, &detail);
-                        let _ = frame_tx.send_async(OutgoingFrame {
+        // The frame buffer and mid-frame deadline survive idle pings.
+        let read_frame = read_one_frame(read, max_payload_bytes, limits.read_timeout);
+        tokio::pin!(read_frame);
+        let result = loop {
+            let next_deadline = handshake_deadline.unwrap_or_else(|| idle.next_deadline());
+            tokio::select! {
+                biased;
+                () = shutdown.recv() => exit!(ReceiverEnd::Shutdown(Instant::now() + limits.shutdown_drain)),
+                end = &mut done => writer_exit!(end),
+                _ = tokio::time::sleep_until(next_deadline) => {
+                    if handshake_deadline.is_some() {
+                        // — auth timeout before AUTH_OK.
+                        let frame = build_close_error_frame(
+                            ErrorCode::Unauthenticated,
+                            "handshake timeout (no AUTH within auth_timeout)",
+                        );
+                        send_or_exit!(frame_tx.send_async(OutgoingFrame {
                             bytes: frame.encode(),
                             close_after: true,
-                        }).await;
-                        metrics.record_close(CloseReason::ProtocolError);
-                        exit!(Ok(()));
+                            publication: None,
+                        }));
+                        exit!(ReceiverEnd::Peer(Ok(())));
                     }
-                    Err(FrameReadError::Timeout) => {
-                        // Per-frame read budget expired. Close quietly;
-                        // the idle/SERVER_PING path is for application-
-                        // level keepalive.
-                        metrics.record_close(CloseReason::Timeout);
-                        exit!(Ok(()));
+                    match idle.fire() {
+                        Tick::SendPing => {
+                            let frame = build_server_ping_frame();
+                            send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                                bytes: frame.encode(),
+                                close_after: false,
+                                publication: None,
+                            }));
+                        }
+                        Tick::Close => {
+                            // SERVER_PING went unanswered past ping_timeout.
+                            metrics.record_close(CloseReason::Timeout);
+                            exit!(ReceiverEnd::Peer(Ok(())));
+                        }
                     }
-                    Err(FrameReadError::Io(e)) => {
-                        metrics.record_close(CloseReason::Fatal);
-                        exit!(Err(e));
+                }
+                outcome = txn_outcome_rx.recv_async() => {
+                    if let Ok(outcome) = outcome {
+                        state.txn_shards.apply_outcome(outcome);
                     }
+                }
+                Some(result) = subscribe_setups.join_next(), if !subscribe_setups.is_empty() => {
+                    if let Err(error) = result {
+                        warn!(panicked = error.is_panic(), "subscription setup task failed");
+                    }
+                }
+                result = &mut read_frame => break result,
+            }
+        };
+        idle.on_frame_received();
+        match result {
+            Ok(frame) => {
+                // Wire size = fixed header + payload bytes.
+                metrics.observe_recv(HEADER_SIZE + frame.payload.len());
+                let action = match check_request_revocation(&frame, &mut state, topology).await {
+                    Some(refusal) => refusal,
+                    None => dispatch_frame(frame, &mut state, topology),
+                };
+                let action = match action {
+                    Action::Authenticate(auth) => auth.complete(&mut state, topology).await,
+                    action => action,
+                };
+                // Once handshake is complete, drop the auth deadline.
+                if matches!(state.phase, super::dispatch::ConnPhase::Established { .. }) {
+                    handshake_deadline = None;
+                }
+                match action {
+                    Action::Inline(frame) => {
+                        send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                            bytes: frame.encode(),
+                            close_after: false,
+                            publication: None,
+                        }));
+                    }
+                    Action::OpDispatch(op) => {
+                        // Latch that this connection opened (or tried to
+                        // open) a transaction, so the disconnect-time
+                        // orphan sweep runs for it. Connections that
+                        // never send TXN_BEGIN skip the sweep entirely.
+                        if matches!(
+                            op.req,
+                            brain_protocol::envelope::request::RequestBody::TxnBegin(_)
+                        ) {
+                            state.opened_txn = true;
+                        }
+                        in_flight.reap();
+                        let admission = in_flight.admit(
+                            op.stream_id,
+                            op.is_cancellable().then(|| op.ingress_refusal()),
+                        );
+                        let admitted = match admission {
+                            Ok(admitted) => admitted,
+                            Err((code, message)) => {
+                                if let brain_protocol::envelope::request::RequestBody::TxnBegin(
+                                    begin,
+                                ) = &op.req
+                                {
+                                    state.txn_shards.reject_begin(&begin.txn_id);
+                                }
+                                let frame = op.refuse(error_frame(op.stream_id, code, message));
+                                send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                                    bytes: frame.encode(),
+                                    close_after: false,
+                                    publication: None,
+                                }));
+                                continue;
+                            }
+                        };
+                        let shards = topology.shards.clone();
+                        let tx = frame_tx.clone();
+                        // Only txn lifecycle ops report a route outcome;
+                        // hand the sender to the task only for those so
+                        // the common path pays no clone.
+                        let txn_outcome_tx = if matches!(
+                            op.req,
+                            brain_protocol::envelope::request::RequestBody::TxnBegin(_)
+                                | brain_protocol::envelope::request::RequestBody::TxnCommit(_)
+                                | brain_protocol::envelope::request::RequestBody::TxnAbort(_)
+                        ) {
+                            Some(txn_outcome_tx.clone())
+                        } else {
+                            None
+                        };
+                        admitted.spawn(move |terminal| async move {
+                            let frames = run_op_dispatch(op, shards, txn_outcome_tx).await;
+                            if terminal.is_claimed() {
+                                return false;
+                            }
+                            let mut frames = frames.into_iter().peekable();
+                            while let Some(frame) = frames.next() {
+                                let outgoing = OutgoingFrame::new(frame.encode())
+                                    .with_publication(terminal.clone(), frames.peek().is_none());
+                                if let Err(error) = tx.send_async(outgoing).await {
+                                    debug!(%error, "connection response queue closed");
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                    }
+                    Action::Subscribe(start) => {
+                        let stream_id = start.stream_id;
+                        let receipt_id = start.receipt_id;
+                        let counts = topology.request_metrics.clone();
+                        let admission = op_limiter
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| crate::subscribe::OpError::StreamLimitExceeded)
+                            .and_then(|permit| {
+                                subscriptions
+                                    .reserve(stream_id, start.space)
+                                    .map(|slot| (permit, slot))
+                            });
+                        match admission {
+                            Ok((permit, slot)) => {
+                                let subscriptions = Arc::clone(subscriptions);
+                                let tx = frame_tx.clone();
+                                let shards = topology.shards.clone();
+                                let mut cancel = slot.cancellation();
+                                subscription_slots.retain(
+                                    |_, watcher: &mut watch::Receiver<bool>| {
+                                        watcher.has_changed().is_ok()
+                                    },
+                                );
+                                subscription_slots.insert(stream_id, cancel.clone());
+                                subscribe_setups.spawn(async move {
+                                            let reply = tokio::select! {
+                                                biased;
+                                                result = cancel.wait_for(|cancelled| *cancelled) => {
+                                                    match result {
+                                                        Ok(_) => Some(empty_subscription_event_frame(stream_id)),
+                                                        Err(error) => {
+                                                            debug!(%error, "subscription setup cancellation closed");
+                                                            None
+                                                        }
+                                                    }
+                                                }
+                                                result = handle_subscribe_start(
+                                                    start, slot, &subscriptions, &tx, &shards,
+                                                ) => match result {
+                                                    Ok(SubscriptionSetup::Started | SubscriptionSetup::Closed) => None,
+                                                    Ok(SubscriptionSetup::Cancelled) => {
+                                                        Some(empty_subscription_event_frame(stream_id))
+                                                    }
+                                                    Err(frame) => Some(frame),
+                                                },
+                                            };
+                                            if let Some(mut frame) = reply {
+                                                counts.record_ingress_refusal(Opcode::SubscribeReq.as_u16());
+                                                super::dispatch::attach_ingress_receipt(&mut frame, Opcode::SubscribeReq.as_u16(), receipt_id);
+                                                if let Err(error) = tx.send_async(OutgoingFrame::new(frame.encode())).await {
+                                                    debug!(%error, "subscription setup response queue closed");
+                                                }
+                                            }
+                                            drop(permit);
+                                        }.in_current_span());
+                            }
+                            Err(error) => {
+                                counts.record_ingress_refusal(Opcode::SubscribeReq.as_u16());
+                                let mut frame = error.to_error_frame(stream_id);
+                                super::dispatch::attach_ingress_receipt(
+                                    &mut frame,
+                                    Opcode::SubscribeReq.as_u16(),
+                                    receipt_id,
+                                );
+                                send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                                    bytes: frame.encode(),
+                                    close_after: false,
+                                    publication: None,
+                                }));
+                            }
+                        }
+                    }
+                    Action::CancelSubscribe(c) => {
+                        if let CancelSubscribe::CancelStream { req, .. } = &c {
+                            let target = req.target_stream_id;
+                            if let Some(request) = in_flight.get_mut(&target) {
+                                send_or_exit!(request.cancel(
+                                    target,
+                                    frame_tx,
+                                    &topology.request_metrics
+                                ));
+                                in_flight.reap();
+                            }
+                        }
+                        send_or_exit!(handle_cancel_subscribe(c, subscriptions, frame_tx));
+                    }
+                    Action::CloseWith(frame) => {
+                        // BYE handler routes here; other CloseWith
+                        // arms (BadOpcode etc.) are protocol errors.
+                        let reason = if frame.header.opcode_u16() == Opcode::Bye.as_u16() {
+                            CloseReason::Bye
+                        } else {
+                            CloseReason::ProtocolError
+                        };
+                        send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                            bytes: frame.encode(),
+                            close_after: true,
+                            publication: None,
+                        }));
+                        metrics.record_close(reason);
+                        exit!(ReceiverEnd::Peer(Ok(())));
+                    }
+                    Action::Authenticate(_) => unreachable!("AUTH completion returns a reply"),
+                    Action::Nothing => {}
                 }
             }
-            // A per-op task confirmed a transaction outcome: update the router
-            // so a committed txn's route is demoted into the bounded retry
-            // window (and a rejected begin's route is dropped). Placed last in
-            // the biased select so frame reading is never starved; outcomes
-            // arrive only as in-flight ops finish, so this can't busy-loop.
-            outcome = txn_outcome_rx.recv_async() => {
-                if let Ok(outcome) = outcome {
-                    state.txn_shards.apply_outcome(outcome);
-                }
+            Err(FrameReadError::Eof) => {
+                metrics.record_close(CloseReason::Eof);
+                exit!(ReceiverEnd::Peer(Ok(())));
+            }
+            Err(FrameReadError::Protocol(code, category, detail)) => {
+                let frame = build_close_error_frame_with_category(code, category, &detail);
+                send_or_exit!(frame_tx.send_async(OutgoingFrame {
+                    bytes: frame.encode(),
+                    close_after: true,
+                    publication: None,
+                }));
+                metrics.record_close(CloseReason::ProtocolError);
+                exit!(ReceiverEnd::Peer(Ok(())));
+            }
+            Err(FrameReadError::Timeout) => {
+                // Per-frame read budget expired. Close quietly;
+                // the idle/SERVER_PING path is for application-
+                // level keepalive.
+                metrics.record_close(CloseReason::Timeout);
+                exit!(ReceiverEnd::Peer(Ok(())));
+            }
+            Err(FrameReadError::Io(e)) => {
+                metrics.record_close(CloseReason::Fatal);
+                exit!(ReceiverEnd::Peer(Err(e)));
             }
         }
     }
@@ -935,18 +1364,6 @@ where
 
 fn build_close_error_frame(code: ErrorCode, message: &str) -> Frame {
     build_close_error_frame_with_category(code, code.category(), message)
-}
-
-/// Map a finished response frame to a [`crate::metrics::request::Status`] for
-/// metrics. Looks at the wire opcode only — `0xFF` (Error) becomes
-/// `Status::Error`; anything else is `Status::Success`. The
-/// in-flight gauge / drop-without-record path handles `Timeout`.
-fn response_status(frame: &Frame) -> crate::metrics::request::Status {
-    if frame.header.opcode_u16() == Opcode::Error.as_u16() {
-        crate::metrics::request::Status::Error
-    } else {
-        crate::metrics::request::Status::Success
-    }
 }
 
 fn build_close_error_frame_with_category(
@@ -961,6 +1378,24 @@ fn build_close_error_frame_with_category(
         details: None,
         retry_after_ms: None,
     });
+    Frame::try_new(Opcode::Error.as_u16(), 0, 0, body.encode())
+        .unwrap_or_else(|_| close_error_fallback_frame(code, category))
+}
+
+/// The close frame sent when a detail message does not fit a frame.
+///
+/// Fixed-shape and a few dozen bytes, so it fits by construction and the
+/// fallback cannot re-enter itself. The connection is closing either way;
+/// the code and category are what the peer needs, and the detail text is the
+/// only part that can be lost.
+fn close_error_fallback_frame(code: ErrorCode, category: ErrorCategory) -> Frame {
+    let body = ResponseBody::Error(ErrorResponse {
+        code: ErrorCodeWire::from(code),
+        category: ErrorCategoryWire::from(category),
+        message: "error detail exceeds the frame limit".to_owned(),
+        details: None,
+        retry_after_ms: None,
+    });
     Frame::new(Opcode::Error.as_u16(), 0, 0, body.encode())
 }
 
@@ -968,146 +1403,400 @@ fn build_close_error_frame_with_category(
 // SUBSCRIBE / UNSUBSCRIBE / CANCEL_STREAM helpers
 // ---------------------------------------------------------------------------
 
+/// Authorized access to one generation for the lifetime of a subscription.
+pub struct SubscriptionOwnerLease {
+    shard: ShardHandle,
+    caller: brain_ops::RequestCaller,
+    identity: brain_storage::SpaceIdentity,
+    opening_tail: u64,
+}
+
+#[derive(Default)]
+pub struct JournalMemory {
+    session: Option<SessionId>,
+    kind: Option<MemoryKind>,
+    vector: Option<Box<[f32; VECTOR_DIM]>>,
+}
+
+impl JournalMemory {
+    pub fn session(&self) -> Option<SessionId> {
+        self.session
+    }
+
+    pub fn kind(&self) -> Option<MemoryKind> {
+        self.kind
+    }
+
+    pub fn vector(&self) -> Option<&[f32]> {
+        self.vector.as_deref().map(|vector| vector.as_slice())
+    }
+}
+
+enum JournalPageError {
+    CursorAhead,
+    Storage(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl JournalPageError {
+    fn storage(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Storage(Box::new(error))
+    }
+
+    fn into_op_error(self) -> brain_ops::OpError {
+        match self {
+            Self::CursorAhead => brain_ops::OpError::InvalidRequest(
+                "subscribe: cursor is ahead of the journal".into(),
+            ),
+            Self::Storage(error) => subscription_storage_error(error),
+        }
+    }
+}
+
+impl From<SpaceVectorsError> for JournalPageError {
+    fn from(error: SpaceVectorsError) -> Self {
+        Self::storage(error)
+    }
+}
+
+struct JournalMemoryFields {
+    session: bool,
+    kind: bool,
+    vector: bool,
+}
+
+impl JournalMemoryFields {
+    fn project(
+        &self,
+        row: &MemoryMetadata,
+        vector: Option<[f32; VECTOR_DIM]>,
+    ) -> Result<JournalMemory, JournalPageError> {
+        Ok(JournalMemory {
+            session: self.session.then(|| row.session()),
+            kind: self
+                .kind
+                .then(|| row.kind())
+                .transpose()
+                .map_err(JournalPageError::storage)?,
+            vector: vector.map(Box::new),
+        })
+    }
+}
+
+pub struct SubscriptionJournalPage {
+    missed: Option<MissedEvents>,
+    events: Vec<(JournalItem, Option<MemoryId>)>,
+    memories: HashMap<MemoryId, JournalMemory>,
+}
+
+impl SubscriptionJournalPage {
+    fn read(
+        txn: &redb::ReadTransaction,
+        after: u64,
+        limit: usize,
+    ) -> Result<Self, JournalPageError> {
+        let page = brain_metadata::read_events(txn, after, limit).map_err(|error| match error {
+            brain_metadata::SettlementError::CursorAhead => JournalPageError::CursorAhead,
+            error => JournalPageError::storage(error),
+        })?;
+        let (missed, items) = page.into_parts();
+        let mut events = Vec::with_capacity(items.len());
+        for item in items {
+            let memory_id = match item.event() {
+                WriteEvent::Superseded { memory_id, .. }
+                | WriteEvent::Forgotten { memory_id, .. }
+                | WriteEvent::Restored { memory_id, .. }
+                | WriteEvent::HistoryChanged { memory_id, .. } => {
+                    Some(MemoryId::from_be_bytes(memory_id))
+                }
+                WriteEvent::Redacted { .. } => None,
+                WriteEvent::Accepted
+                | WriteEvent::RepairStarted
+                | WriteEvent::Queued(_)
+                | WriteEvent::Started(_)
+                | WriteEvent::Retrying(_)
+                | WriteEvent::Completed { .. }
+                | WriteEvent::Skipped(_)
+                | WriteEvent::Replaced { .. }
+                | WriteEvent::Failed(_)
+                | WriteEvent::Settled
+                | WriteEvent::Halted(_) => item
+                    .write()
+                    .memory_id(txn)
+                    .map_err(JournalPageError::storage)?,
+            };
+            events.push((item, memory_id));
+        }
+        Ok(Self {
+            missed,
+            events,
+            memories: HashMap::new(),
+        })
+    }
+
+    /// The journal entries after `after`, at most `limit`, read in `txn`, with no memory
+    /// fields resolved.
+    pub fn read_journal(
+        txn: &redb::ReadTransaction,
+        after: u64,
+        limit: usize,
+    ) -> Result<Self, brain_ops::OpError> {
+        Self::read(txn, after, limit).map_err(JournalPageError::into_op_error)
+    }
+
+    fn resolve_memories(
+        &mut self,
+        mut resolve: impl FnMut(MemoryId) -> Result<JournalMemory, JournalPageError>,
+    ) -> Result<(), JournalPageError> {
+        for id in self.events.iter().filter_map(|&(_, id)| id) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.memories.entry(id) {
+                entry.insert(resolve(id)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn missed(&self) -> Option<MissedEvents> {
+        self.missed
+    }
+
+    pub fn events(&self) -> &[(JournalItem, Option<MemoryId>)] {
+        &self.events
+    }
+
+    pub fn memory(&self, id: Option<MemoryId>) -> Option<&JournalMemory> {
+        id.and_then(|id| self.memories.get(&id))
+    }
+}
+
+impl SubscriptionOwnerLease {
+    pub fn identity(&self) -> brain_storage::SpaceIdentity {
+        self.identity
+    }
+
+    pub fn opening_tail(&self) -> u64 {
+        self.opening_tail
+    }
+
+    pub async fn read_events(
+        &self,
+        after: u64,
+        limit: usize,
+        filter: &brain_ops::ParsedFilter,
+    ) -> Result<SubscriptionJournalPage, brain_ops::OpError> {
+        let identity = self.identity;
+        let fields = JournalMemoryFields {
+            session: filter.session_filter.is_some(),
+            kind: filter.kinds.is_some(),
+            vector: filter.similar_to.is_some(),
+        };
+        self.shard
+            .subscription_read(self.caller.clone(), move |read| {
+                if read.records().identity() != identity {
+                    return Err(brain_ops::OpError::InvalidRequest(
+                        "subscribe: space generation changed".into(),
+                    ));
+                }
+                let page = if fields.vector {
+                    with_vector_snapshot::<_, JournalPageError>(
+                        read.records(),
+                        read.keys(),
+                        |snapshot| {
+                            let mut page =
+                                SubscriptionJournalPage::read(snapshot.txn(), after, limit)?;
+                            page.resolve_memories(|id| {
+                                let row = snapshot.memory(id)?;
+                                let Some(row) = row.filter(|row| !row.is_hard_forgotten()) else {
+                                    return Ok(JournalMemory::default());
+                                };
+                                fields.project(&row, snapshot.memory_vector(&row)?)
+                            })?;
+                            Ok(page)
+                        },
+                    )
+                } else {
+                    read.records()
+                        .with_scoped_snapshot(JournalPageError::storage, |txn, scope| {
+                            let mut page = SubscriptionJournalPage::read(txn, after, limit)?;
+                            if fields.session || fields.kind {
+                                let table = txn
+                                    .open_table(MEMORIES_TABLE)
+                                    .map_err(JournalPageError::storage)?;
+                                page.resolve_memories(|id| {
+                                    let Some(row) = table
+                                        .get(id.to_be_bytes())
+                                        .map_err(JournalPageError::storage)?
+                                    else {
+                                        return Ok(JournalMemory::default());
+                                    };
+                                    let row = row.value();
+                                    if row.memory_id() != id
+                                        || !scope.owns(row.namespace_id, row.space_id_bytes)
+                                    {
+                                        return Err(SpaceVectorsError::MemoryOwnerMismatch.into());
+                                    }
+                                    if row.is_hard_forgotten() {
+                                        return Ok(JournalMemory::default());
+                                    }
+                                    fields.project(&row, None)
+                                })?;
+                            }
+                            Ok(page)
+                        })
+                };
+                page.map_err(JournalPageError::into_op_error)
+            })
+            .await
+    }
+}
+
+fn subscription_storage_error(error: impl std::fmt::Display) -> brain_ops::OpError {
+    brain_ops::OpError::NamespaceStorageUnavailable {
+        detail: error.to_string(),
+    }
+}
+
 async fn handle_subscribe_start(
     start: SubscribeStart,
-    subscriptions: &Arc<SubscriptionRegistry>,
+    slot: SubscriptionSlot,
+    subscriptions: &SubscriptionRegistry,
     frame_tx: &flume::Sender<OutgoingFrame>,
-    topology: &Topology,
-) {
+    shards: &[ShardHandle],
+) -> Result<SubscriptionSetup, Frame> {
     let SubscribeStart {
         stream_id,
         req,
         target_shard,
         space,
+        caller,
+        receipt_id,
+        live_revocation,
     } = start;
 
-    // Resolve the `similar_to` reference vector ONCE, here at
-    // registration — a single boundary-safe round-trip to the owning
-    // shard. The per-event filter then runs entirely network-side; it
-    // never reaches back into shard state. A missing / tombstoned /
-    // out-of-space reference is rejected with `InvalidRequest` rather
-    // than silently degrading to an all-pass filter.
-    let similarity_reference = match req.filter.similar_to {
-        Some(sim) => {
-            let Some(shard) = topology.shards.get(target_shard as usize) else {
-                let frame = error_frame(
-                    stream_id,
-                    ErrorCode::ShardUnavailable,
-                    "subscribe: target shard unavailable",
-                );
-                let _ = frame_tx
-                    .send_async(OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: false,
-                    })
-                    .await;
-                return;
-            };
-            let reference_id = brain_core::MemoryId::from(sim.reference_memory_id);
-            match shard.get_memory_vector(space, reference_id).await {
-                Ok(Some(v)) => Some(v),
-                // A shard-unreachable error is a transient infrastructure
-                // fault, not a client input error — surface it as
-                // ShardUnavailable (retriable) so a client doesn't treat
-                // its valid reference id as permanently bad. Only a
-                // resolved-to-None (Ok(None)) is a genuine bad reference.
-                Err(_) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::ShardUnavailable,
-                        "subscribe: target shard unavailable while resolving \
-                         the similarity reference vector",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-                Ok(None) => {
-                    let frame = error_frame(
-                        stream_id,
-                        ErrorCode::InvalidArgument,
-                        "subscribe: filter.similar_to.reference_memory_id does not \
-                         resolve to a live memory in this space",
-                    );
-                    let _ = frame_tx
-                        .send_async(OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
-                        .await;
-                    return;
-                }
-            }
-        }
-        None => None,
+    let refusal = |error: brain_ops::OpError| {
+        error_frame_from_op_error(Opcode::SubscribeReq, stream_id, &error)
+    };
+    let shard = shards.get(usize::from(target_shard)).ok_or_else(|| {
+        error_frame(
+            stream_id,
+            ErrorCode::ShardUnavailable,
+            "subscribe: owner unavailable",
+        )
+    })?;
+    let reference_id = req
+        .filter
+        .similar_to
+        .as_ref()
+        .map(|filter| brain_core::MemoryId::from(filter.reference_memory_id));
+    let (identity, opening_tail, similarity_reference) = shard.subscription_read(caller.clone(), move |read| {
+        let tail = read.records().with_scoped_snapshot(subscription_storage_error, |txn, _| {
+            brain_metadata::read_status(txn)
+                .map(|status| status.event_tail())
+                .map_err(subscription_storage_error)
+        })?;
+        let similarity_reference = if let Some(id) = reference_id {
+            let vector = with_vector_snapshot::<_, SpaceVectorsError>(
+                read.records(),
+                read.keys(),
+                |snapshot| match snapshot.memory(id)? {
+                    Some(row) if row.is_active() => snapshot.memory_vector(&row),
+                    _ => Ok(None),
+                },
+            )
+            .map_err(subscription_storage_error)?;
+            Some(vector.ok_or_else(|| brain_ops::OpError::InvalidRequest(
+                "subscribe: filter.similar_to.reference_memory_id does not resolve to a live memory in this space".into(),
+            ))?)
+        } else {
+            None
+        };
+        Ok((read.records().identity(), tail, similarity_reference))
+    })
+    .await
+    .map_err(refusal)?;
+    let owner = SubscriptionOwnerLease {
+        shard: shard.clone(),
+        caller,
+        identity,
+        opening_tail,
     };
 
-    match subscriptions.start(
-        stream_id,
-        target_shard,
-        &req,
-        frame_tx.clone(),
-        similarity_reference,
-    ) {
-        Ok(_) => {
-            // Subscription established. Per-sub task is running; it
-            // will start emitting SUBSCRIBE_EVENT frames as events
-            // arrive. We don't send a synchronous opener frame
-            // (the wire protocol doesn't require one); the client
-            // observes the first event when it lands.
-        }
-        Err(e) => {
-            let frame = e.to_error_frame(stream_id);
-            let _ = frame_tx
-                .send_async(OutgoingFrame {
-                    bytes: frame.encode(),
-                    close_after: false,
-                })
-                .await;
-        }
+    let receipt = brain_protocol::receipt::Receipt::new(
+        Opcode::SubscribeReq.as_u16(),
+        receipt_id,
+        brain_protocol::receipt::ReceiptOutcome::Ok,
+    );
+    let mut receipt = receipt;
+    receipt.space = Some(*space.0.as_bytes());
+    let mut payload = Vec::new();
+    brain_protocol::envelope::ResponseEnvelope {
+        server_request_id: receipt_id,
+        receipt,
+        trace_id: None,
     }
+    .encode_into(&mut payload);
+    let opening = Frame::new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload);
+
+    subscriptions
+        .start_authorized(
+            slot,
+            owner,
+            target_shard,
+            &req,
+            frame_tx.clone(),
+            similarity_reference,
+            Some(opening),
+            live_revocation,
+        )
+        .await
+        .map_err(|error| error.to_error_frame(stream_id))
 }
 
 async fn handle_cancel_subscribe(
     c: CancelSubscribe,
-    subscriptions: &Arc<SubscriptionRegistry>,
+    subscriptions: &SubscriptionRegistry,
     frame_tx: &flume::Sender<OutgoingFrame>,
-) {
-    let (request_stream_id, target_stream_id, reply_frame) = match c {
+) -> Result<(), flume::SendError<OutgoingFrame>> {
+    let reply_frame = match c {
         CancelSubscribe::Unsubscribe {
+            receipt_id,
             request_stream_id,
             req,
+            bound_space,
         } => {
-            let target = req.target_stream_id;
-            let final_lsn = subscriptions.cancel(target).unwrap_or(0);
-            let frame = build_unsubscribe_response_frame(request_stream_id, &req, final_lsn);
-            (request_stream_id, target, frame)
+            let mut frame = match subscriptions.unsubscribe(req.target_stream_id, bound_space) {
+                Ok(final_cursor) => {
+                    build_unsubscribe_response_frame(request_stream_id, &req, final_cursor)
+                }
+                Err(error) => {
+                    error_frame_from_op_error(Opcode::UnsubscribeReq, request_stream_id, &error)
+                }
+            };
+            super::dispatch::attach_ingress_receipt(
+                &mut frame,
+                Opcode::UnsubscribeReq.as_u16(),
+                receipt_id,
+            );
+            frame
         }
         CancelSubscribe::CancelStream {
             request_stream_id,
             req,
         } => {
-            let target = req.target_stream_id;
-            subscriptions.cancel(target);
+            subscriptions.cancel(req.target_stream_id);
             let now_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            let frame = build_cancel_stream_ack_frame(request_stream_id, &req, now_ns);
-            (request_stream_id, target, frame)
+            build_cancel_stream_ack_frame(request_stream_id, &req, now_ns)
         }
     };
-    let _ = (request_stream_id, target_stream_id);
-    let _ = frame_tx
+    frame_tx
         .send_async(OutgoingFrame {
             bytes: reply_frame.encode(),
             close_after: false,
+            publication: None,
         })
-        .await;
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1179,13 +1868,15 @@ where
         Err(e) => return Err(FrameReadError::Io(e)),
     }
 
-    // Peek payload_len *without* validating yet — we want to bound the
-    // allocation before reading from the wire. `decode_with_max` re-
-    // validates the header (including magic / CRC) once the full frame
-    // bytes are present.
-    let payload_len_be = [header_buf[16], header_buf[17], header_buf[18]];
-    let payload_len =
-        u32::from_be_bytes([0, payload_len_be[0], payload_len_be[1], payload_len_be[2]]);
+    let decode_error = |e| {
+        FrameReadError::Protocol(
+            ErrorCode::BadFrame,
+            ErrorCategory::Protocol,
+            format!("frame decode: {e}"),
+        )
+    };
+    let header = Header::decode(&header_buf).map_err(decode_error)?;
+    let payload_len = header.payload_len_u32();
     if payload_len > max_payload_bytes {
         return Err(FrameReadError::Protocol(
             ErrorCode::BadFrame,
@@ -1210,13 +1901,7 @@ where
             })?;
     }
 
-    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(|e| {
-        FrameReadError::Protocol(
-            ErrorCode::BadFrame,
-            ErrorCategory::Protocol,
-            format!("frame decode: {e}"),
-        )
-    })?;
+    let (frame, rest) = Frame::decode_with_max(&buf, max_payload_bytes).map_err(decode_error)?;
     debug_assert!(rest.is_empty(), "frame should consume the whole buffer");
     Ok(frame)
 }
@@ -1261,13 +1946,315 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering as AtomicOrdering;
 
-    use crate::shard::ShardRequest;
+    use crate::shard::test_support::detached_handle;
+
+    #[tokio::test]
+    async fn writer_publishes_only_the_winning_terminal_frame() {
+        let metrics = Arc::new(ConnectionMetrics::default());
+        let reply = Frame::new(Opcode::RecallResp.as_u16(), 0x80, 5, vec![]).encode();
+        let intermediate = Frame::new(Opcode::RecallResp.as_u16(), 0, 6, vec![]).encode();
+        let cancelled = error_frame(5, ErrorCode::Cancelled, "request cancelled").encode();
+        let claim = TerminalClaim::default();
+        let claim6 = TerminalClaim::default();
+        let (tx, rx) = flume::bounded(3);
+        tx.send(OutgoingFrame::new(reply.clone()).with_publication(claim.clone(), true))
+            .unwrap();
+        assert!(claim6.claim());
+        tx.send(OutgoingFrame::new(intermediate).with_publication(claim6, false))
+            .unwrap();
+        tx.send(
+            OutgoingFrame::new(cancelled.clone()).with_publication(TerminalClaim::default(), true),
+        )
+        .unwrap();
+        assert!(claim.claim());
+        drop(tx);
+
+        let mut written = Vec::new();
+        writer_loop(&mut written, &rx, metrics.clone(), Duration::from_secs(1))
+            .await
+            .expect("write cancellation frame");
+        let (frame, rest) = Frame::decode(&written).expect("Cancelled frame");
+        assert_eq!(frame.header.stream_id_u32(), 5);
+        assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
+        assert!(rest.is_empty());
+        assert_eq!(written.as_slice(), cancelled.as_slice());
+
+        let claim = TerminalClaim::default();
+        let (tx, rx) = flume::bounded(1);
+        tx.send(OutgoingFrame::new(reply.clone()).with_publication(claim.clone(), true))
+            .unwrap();
+        drop(tx);
+
+        written.clear();
+        writer_loop(&mut written, &rx, metrics, Duration::from_secs(1))
+            .await
+            .expect("write reply");
+        assert_eq!(written.as_slice(), reply.as_slice());
+        assert!(
+            !claim.claim(),
+            "the written reply already owns the terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_keeps_sending_while_the_peer_makes_progress() {
+        const CHUNK: usize = 64 * 1024;
+        const FRAME: usize = 8 * 1024 * 1024;
+        let (write, mut read) = tokio::io::duplex(CHUNK);
+        let (tx, rx) = flume::bounded(1);
+        tx.send(OutgoingFrame::new(vec![0x5a; FRAME])).unwrap();
+        drop(tx);
+
+        let drain = async {
+            let mut chunk = vec![0; CHUNK];
+            for _ in 0..(FRAME / CHUNK) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                read.read_exact(&mut chunk).await.expect("read whole chunk");
+                assert!(chunk.iter().all(|byte| *byte == 0x5a));
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                writer_loop(write, &rx, Arc::default(), Duration::from_secs(1)),
+                drain,
+            )
+        })
+        .await
+        .expect("slow transfer finishes");
+        result.expect("steady write progress keeps the connection open");
+    }
+
+    #[tokio::test]
+    async fn writer_times_out_when_the_peer_never_drains() {
+        let (write, _unread) = tokio::io::duplex(64);
+        let (tx, rx) = flume::bounded(1);
+        tx.send(OutgoingFrame::new(vec![0; 128])).unwrap();
+        drop(tx);
+        let stall_limit = Duration::from_millis(100);
+        let started = Instant::now();
+
+        let error = tokio::time::timeout(
+            stall_limit + Duration::from_millis(250),
+            writer_loop(write, &rx, Arc::default(), stall_limit),
+        )
+        .await
+        .expect("stall ends near its deadline")
+        .expect_err("unread frame must stall");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= stall_limit);
+    }
+
+    #[tokio::test]
+    async fn writer_io_failure_records_one_fatal_close() {
+        use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
+        use brain_protocol::envelope::request::{PingRequest, RequestBody};
+
+        let dir = tempfile::tempdir().expect("key store directory");
+        let topology = Topology {
+            boot_nonce: crate::shard::BootNonce::from_clock(),
+            connection_sequence: Arc::new(AtomicU64::new(1)),
+            shards: Arc::default(),
+            routing: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::routing::RoutingTable::new(1, HashMap::new()).expect("routing table"),
+            )),
+            server_caps: Arc::new(ServerCapabilities::streaming_only(
+                "brain-server/writer-test",
+                vec![AuthMethod::Token],
+            )),
+            request_metrics: Arc::default(),
+            auth_store: Arc::new(
+                crate::auth::AuthStore::open(dir.path().join("keys.redb")).unwrap(),
+            ),
+        };
+        let (read, mut peer) = tokio::io::duplex(64);
+        let (write, closed_peer) = tokio::io::duplex(64);
+        drop(closed_peer);
+        let ping = RequestBody::Ping(PingRequest {
+            client_timestamp_unix_nanos: 1,
+        });
+        peer.write_all(&Frame::new(Opcode::Ping.as_u16(), 0, 0, ping.encode()).encode())
+            .await
+            .expect("queue PING");
+        let (_trigger, shutdown) = ShutdownSignal::channel();
+        let limits = ConnectionLimits::default();
+        let metrics = Arc::new(ConnectionMetrics::default());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_connection(
+                tokio::io::join(read, write),
+                topology,
+                ShardEventHub::spawn(&[]),
+                shutdown,
+                metrics.clone(),
+                Channel {
+                    limits: &limits,
+                    auth_deadline: Instant::now() + limits.auth_timeout,
+                    confidential: true,
+                },
+            ),
+        )
+        .await
+        .expect("write failure wakes the reader")
+        .expect("connection cleanup");
+        assert_eq!(
+            metrics
+                .closed_by_reason
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed)),
+            [0, 0, 0, 0, 1],
+        );
+    }
 
     #[test]
     fn defaults_match_spec_caps() {
         let limits = ConnectionLimits::default();
         assert_eq!(limits.max_payload_bytes as usize, MAX_PAYLOAD_BYTES);
         assert_eq!(limits.read_timeout, Duration::from_secs(30));
+        assert_eq!(
+            limits.max_connections,
+            brain_core::bounds::active().max_connections
+        );
+    }
+
+    #[test]
+    fn the_connection_cap_follows_the_descriptor_limit() {
+        use brain_core::bounds::{
+            resolve, Overrides, Probe, DEFAULT_FD_SOFT_LIMIT, MAX_CONNECTIONS, MIN_CONNECTIONS,
+        };
+        let at = |fds: usize| {
+            let bounds = resolve(
+                &Probe {
+                    fd_soft_limit: Some(fds),
+                    ..Probe::unconfigured()
+                },
+                &Overrides::default(),
+            );
+            (bounds, ConnectionLimits::for_bounds(&bounds))
+        };
+        let (small_bounds, small) = at(DEFAULT_FD_SOFT_LIMIT);
+        let (_, raised) = at(4096);
+        assert_eq!(small.max_connections, small_bounds.max_connections);
+        assert!(small.max_connections < MAX_CONNECTIONS);
+        assert!(raised.max_connections > small.max_connections);
+        assert_eq!(at(1 << 20).1.max_connections, MAX_CONNECTIONS);
+        // Zero would disable the gate; a starved limit keeps the floor.
+        assert_eq!(at(0).1.max_connections, MIN_CONNECTIONS);
+        assert_eq!(
+            small.max_concurrent_requests as usize,
+            small_bounds.max_dispatched_requests
+        );
+    }
+
+    /// A peer that stops reading a frame is held to the window a peer that
+    /// stops sending one gets: both timeouts are the spec's mid-frame stall
+    /// window, whatever the machine's bounds.
+    #[test]
+    fn a_stalled_receiver_gets_the_window_a_stalled_sender_gets() {
+        for fds in [0, 1024, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            assert_eq!(limits.read_timeout, PEER_STALL_WINDOW);
+            assert_eq!(limits.write_timeout, limits.read_timeout);
+        }
+        assert_eq!(PEER_STALL_WINDOW, Duration::from_secs(30));
+    }
+
+    fn limits_at_descriptor_limit(fds: usize) -> ConnectionLimits {
+        use brain_core::bounds::{resolve, Overrides, Probe};
+        ConnectionLimits::for_bounds(&resolve(
+            &Probe {
+                fd_soft_limit: Some(fds),
+                ..Probe::unconfigured()
+            },
+            &Overrides::default(),
+        ))
+    }
+
+    fn peer(n: u32) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(n))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_per_peer_cap_is_a_tenant_share_of_the_connection_cap(
+            fds in proptest::option::of(0usize..(1 << 21)),
+            cores in proptest::option::of(1usize..256),
+            memory in proptest::option::of(0u64..(1 << 40)),
+        ) {
+            use brain_core::bounds::{resolve, Overrides, Probe, TENANT_SHARE_DIVISOR};
+            let bounds = resolve(
+                &Probe {
+                    fd_soft_limit: fds,
+                    cores,
+                    available_memory_bytes: memory,
+                    ..Probe::unconfigured()
+                },
+                &Overrides::default(),
+            );
+            let limits = ConnectionLimits::for_bounds(&bounds);
+            proptest::prop_assert_eq!(limits.max_connections, bounds.max_connections);
+            proptest::prop_assert_eq!(
+                limits.max_connections_per_ip,
+                (bounds.max_connections / TENANT_SHARE_DIVISOR).max(1)
+            );
+            // Zero would disable the per-peer gate.
+            proptest::prop_assert!(limits.max_connections_per_ip >= 1);
+            // One peer never holds the whole gate.
+            proptest::prop_assert!(limits.max_connections_per_ip < limits.max_connections);
+        }
+    }
+
+    #[test]
+    fn one_peer_holds_more_than_sixty_four_connections_when_descriptors_allow() {
+        let limits = limits_at_descriptor_limit(1 << 20);
+        assert!(limits.max_connections_per_ip > 64);
+        let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+        let held: Vec<_> = (0..limits.max_connections_per_ip)
+            .map(|_| gate.try_admit(peer(1)).expect("within the peer share"))
+            .collect();
+        assert_eq!(gate.live_for_ip(peer(1)), limits.max_connections_per_ip);
+        assert!(gate.try_admit(peer(1)).is_none());
+        drop(held);
+        assert_eq!(gate.live_total(), 0);
+    }
+
+    #[test]
+    fn the_process_connection_cap_holds_across_peers() {
+        for fds in [0, brain_core::bounds::DEFAULT_FD_SOFT_LIMIT, 4096, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+            let per_peer = limits.max_connections_per_ip;
+            let held: Vec<_> = (0..limits.max_connections)
+                .map(|i| {
+                    let ip = peer(u32::try_from(i / per_peer).expect("peer index fits"));
+                    gate.try_admit(ip).expect("within the process cap")
+                })
+                .collect();
+            assert_eq!(gate.live_total(), limits.max_connections);
+            assert!(gate.try_admit(peer(u32::MAX)).is_none());
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn one_peer_at_its_share_leaves_the_rest_of_the_gate_to_other_peers() {
+        for fds in [0, brain_core::bounds::DEFAULT_FD_SOFT_LIMIT, 4096, 1 << 20] {
+            let limits = limits_at_descriptor_limit(fds);
+            let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
+            let greedy: Vec<_> = std::iter::from_fn(|| gate.try_admit(peer(1))).collect();
+            assert_eq!(greedy.len(), limits.max_connections_per_ip);
+            let others = limits.max_connections - greedy.len();
+            assert!(others > 0);
+            let per_peer = limits.max_connections_per_ip;
+            let rest: Vec<_> = (0..others)
+                .map(|i| {
+                    let ip = peer(2 + u32::try_from(i / per_peer).expect("peer index fits"));
+                    gate.try_admit(ip)
+                        .expect("the rest of the gate is open to other peers")
+                })
+                .collect();
+            assert_eq!(gate.live_total(), limits.max_connections);
+            drop((greedy, rest));
+        }
     }
 
     #[test]
@@ -1299,17 +2286,12 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let mut shards = Vec::with_capacity(n as usize);
         for shard_id in 0..n {
-            let (tx, rx) = flume::unbounded::<ShardRequest>();
+            let (handle, inbox) = detached_handle(shard_id);
             let counter_for_task = counter.clone();
-            tokio::spawn(async move {
-                while let Ok(req) = rx.recv_async().await {
-                    if let ShardRequest::AbortOrphanedTxns { reply_tx, .. } = req {
-                        counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
-                        let _ = reply_tx.send_async(0).await;
-                    }
-                }
-            });
-            shards.push(ShardHandle::new_for_test(shard_id, tx));
+            tokio::spawn(inbox.answer_orphan_sweeps(move || {
+                counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
+            }));
+            shards.push(handle);
         }
         (shards, counter)
     }

@@ -1,0 +1,468 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 33,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "shape": 5,
+    "shape_disposition": 0,
+    "claims": [],
+    "claims_next_cursor": [],
+    "evidence_complete": true,
+    "relevance": 0,
+    "memories": [
+      {
+        "speaker": "alice",
+        "memory_id": 554597137599862466578806341632,
+        "text": "Ana likes coffee since yesterday",
+        "claims": [
+          {
+            "holder": {
+              "id": [
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10
+              ],
+              "name": "Ana",
+              "kind": "person"
+            },
+            "subject_text": "Ana",
+            "relation": {
+              "label": "likes",
+              "class": {
+                "property": "many"
+              }
+            },
+            "value": {
+              "literal": {
+                "text": "coffee"
+              }
+            },
+            "polarity": "negative",
+            "modality": "actual",
+            "kind": "state",
+            "event_at_unix_nanos": 7,
+            "currency": "current",
+            "sources": {
+              "count": 1,
+              "first": [
+                {
+                  "memory_id": 554597137599862466578806341632,
+                  "session_ordinal": null
+                }
+              ]
+            }
+          }
+        ],
+        "matched_question": {
+          "ordinal": 2,
+          "source": "turn",
+          "text": "What does Ana like?",
+          "answer_range": {
+            "start": 4,
+            "end": 10
+          }
+        },
+        "exchange": [
+          {
+            "memory_id": 554597137599862185103829630976,
+            "text": "What does Ana like?",
+            "ingested_at": 1700000000023000000,
+            "speaker": "Bo",
+            "matched": false
+          },
+          {
+            "memory_id": 554597137599862466578806341632,
+            "text": "Ana likes coffee since yesterday",
+            "created_at": {
+              "value": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 6,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              },
+              "precision": "Minute",
+              "zone": null
+            },
+            "promoted_assertion": {
+              "assertion_id": {
+                "memory_id": 554597137599862466578806341632,
+                "generation": 3,
+                "ordinal": 2
+              },
+              "time": {
+                "start": {
+                  "known": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 10,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                },
+                "end": {
+                  "known": {
+                    "Civil": {
+                      "year": 2022,
+                      "month": 11,
+                      "day": 11,
+                      "hour": 0,
+                      "minute": 0,
+                      "second": 0,
+                      "nanosecond": 0
+                    }
+                  }
+                },
+                "precision": "Day",
+                "approximate": false,
+                "span": {
+                  "start": 23,
+                  "end": 32
+                },
+                "anchor": null,
+                "text": "yesterday"
+              }
+            },
+            "ingested_at": 1700000000123000000,
+            "speaker": null,
+            "matched": true
+          }
+        ],
+        "similarity_score": 0.0,
+        "confidence": 0.0,
+        "salience_now": 0.0,
+        "kind": 0,
+        "space_id": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "session_id": 1,
+        "session_ordinal": null,
+        "lifecycle": {
+          "state": "current"
+        },
+        "counts": {
+          "state": "unknown",
+          "reason": "unavailable"
+        },
+        "pipeline": {
+          "state": "unknown",
+          "reason": "unavailable"
+        },
+        "ingested_at": 1700000000123000000,
+        "edges": null,
+        "contributing_retrievers": [
+          3
+        ],
+        "fused_score": 0.0,
+        "rerank_score": null,
+        "salience_initial": 0.0,
+        "lsn": 0,
+        "flags": 1,
+        "consolidated_at_unix_nanos": null,
+        "created_at": {
+          "value": {
+            "Civil": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            }
+          },
+          "precision": "Minute",
+          "zone": null
+        },
+        "promoted_assertion": {
+          "assertion_id": {
+            "memory_id": 554597137599862466578806341632,
+            "generation": 3,
+            "ordinal": 2
+          },
+          "time": {
+            "start": {
+              "known": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 10,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            },
+            "end": {
+              "known": {
+                "Civil": {
+                  "year": 2022,
+                  "month": 11,
+                  "day": 11,
+                  "hour": 0,
+                  "minute": 0,
+                  "second": 0,
+                  "nanosecond": 0
+                }
+              }
+            },
+            "precision": "Day",
+            "approximate": false,
+            "span": {
+              "start": 23,
+              "end": 32
+            },
+            "anchor": null,
+            "text": "yesterday"
+          }
+        },
+        "edges_out_count": 0,
+        "edges_in_count": 0,
+        "graph": null
+      }
+    ],
+    "sets": [
+      {
+        "holder": {
+          "id": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "name": "Ana",
+          "kind": "person"
+        },
+        "spans": [
+          {
+            "readings": [
+              {
+                "label": "drink",
+                "kind": "class"
+              }
+            ],
+            "relaxed": false
+          }
+        ],
+        "members": [
+          {
+            "claim": {
+              "holder": {
+                "id": [
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10,
+                  10
+                ],
+                "name": "Ana",
+                "kind": "person"
+              },
+              "subject_text": "Ana",
+              "relation": {
+                "label": "holds",
+                "class": "holding"
+              },
+              "value": {
+                "entity": {
+                  "entity": {
+                    "id": [
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11,
+                      11
+                    ],
+                    "name": "coffee",
+                    "kind": "thing"
+                  },
+                  "classes": [
+                    "drink"
+                  ]
+                }
+              },
+              "polarity": "positive",
+              "modality": "intended",
+              "kind": "state",
+              "event_at_unix_nanos": null,
+              "currency": "ended",
+              "sources": {
+                "count": 4,
+                "first": [
+                  {
+                    "memory_id": 11,
+                    "session_ordinal": 2
+                  },
+                  {
+                    "memory_id": 12,
+                    "session_ordinal": 2
+                  },
+                  {
+                    "memory_id": 13,
+                    "session_ordinal": 2
+                  }
+                ]
+              }
+            },
+            "role": "object",
+            "occurrences": [
+              {
+                "memory_id": 554597137599862466578806341632,
+                "session_ordinal": 2,
+                "at_unix_nanos": 1700000000123000000
+              }
+            ],
+            "occurrence_total": 2,
+            "evidence": {
+              "quote": {
+                "memory_id": 554597137599862466578806341632,
+                "text": "Ana likes coffee"
+              }
+            }
+          }
+        ],
+        "total": 3,
+        "truncation": "budget"
+      }
+    ],
+    "is_final": true,
+    "cumulative_count": 1,
+    "estimated_remaining": 0,
+    "settled_through_lsn": 0,
+    "accepted_write_lsn": 0,
+    "degraded": 0
+  }
+}

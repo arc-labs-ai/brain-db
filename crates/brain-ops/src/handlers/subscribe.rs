@@ -1,48 +1,12 @@
-//! SUBSCRIBE — change-feed for new memories matching a filter.
+//! In-process subscription filters, registry, and one-shot dispatcher.
 //!
-//! ## v1 scope
+//! The dispatcher waits for the first matching live event on the event bus.
+//! Native streaming reads the exact-space journal
+//! (`brain-server/src/network/subscribe.rs:838`) and shares filter parsing
+//! with the dispatcher.
 //!
-//! - **EventBus**: in-process [`tokio::sync::broadcast`] of
-//!   [`EventEnvelope`]. The writer publishes one envelope per
-//!   successful committed mutation (single-op encode/forget +
-//!   each encode/forget inside a TXN_COMMIT batch). The bus owns
-//!   a monotonic LSN allocator — stand-in until the WAL LSN is
-//!   wired.
-//! - **SubscriptionRegistry**: tracks active subscriptions by
-//!   `target_stream_id`, caches the parsed filter, and remembers the
-//!   `started_at_lsn` and the last-delivered `final_lsn` per stream.
-//! - **Dispatcher**: [`handle_subscribe`] registers + awaits the
-//!   first matching event (bounded poll, default 5s), then returns.
-//!   This single-event, bounded-poll shape is **not** what real
-//!   client connections experience: `brain-server`'s connection
-//!   layer (`SubscriptionRegistry` / `run_subscription_task`) calls
-//!   [`SubscriptionRegistry::register`] directly and bypasses this
-//!   dispatcher entirely, framing a genuine long-lived event stream
-//!   out of the returned receiver, with WAL-tail replay-then-live
-//!   cutover and proper `UNSUBSCRIBE`/cancel handling — that is the
-//!   real, live-today implementation. This handler exists only to
-//!   satisfy the shared `brain-ops` dispatch surface and shares its
-//!   filter parsing (`ParsedFilter`) with the real path; it is not
-//!   itself reachable from a real client connection.
-//! - **Backpressure**: a lagged subscriber returns
-//!   [`broadcast::error::RecvError::Lagged`], which is surfaced as
-//!   `OpError::Overloaded` from the dispatcher path; the registry's
-//!   `final_lsn` for that stream stays frozen.
-//!
-//! ## v1 gaps
-//!
-//! - No WAL-tail history replay; `from_lsn = Some(_)` is rejected as
-//!   `LsnTooOld`-equivalent (currently surfaced as `NotFound { what:
-//!   "wal_segment", ... }`).
-//! - No `EdgeAdded` / `EdgeRemoved` events — wire `EventType` enum
-//!   today is `{Encoded, Forgotten, Reclaimed, KindChanged}`. LINK
-//!   / UNLINK commits write to redb but do **not** emit events.
-//! - `Reclaimed` / `KindChanged` are background-worker concerns;
-//!   the writer never produces them.
-//! - `SimilarityFilter` is rejected with `NotYetImplemented`.
-//! - `ack_required` flow-control protocol is out of scope.
-//! - `min_salience` filter slot is reserved but not populated — the
-//!   wire `SubscriptionFilter` doesn't carry the field today.
+//! A lagged receiver returns `OpError::Overloaded` on the dispatcher path.
+//! The registry keeps that stream's last delivered LSN.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,10 +40,11 @@ pub const MAX_SUBSCRIBE_FILTER_ENTRIES: usize = 1024;
 // LSN allocator + envelope.
 // ---------------------------------------------------------------------------
 
-/// Strictly-increasing per-process LSN. v1 stand-in until the WAL
-/// LSN is wired. Single shard ⇒ a single allocator gives the
-/// "delivered in WAL order (per shard)" property by
-/// construction.
+/// Strictly-increasing per-process LSN. Events published to the bus
+/// without a durable WAL LSN draw from this allocator;
+/// [`LsnAllocator::bump_to`] holds it at or above the WAL-stamped
+/// LSNs so both sources share one strictly-increasing sequence.
+/// Allocation order does not guarantee delivery order.
 #[derive(Debug, Default)]
 pub struct LsnAllocator(AtomicU64);
 
@@ -136,26 +101,17 @@ pub struct EventEnvelope {
     /// Unified-edge change-feed payload — `Some(_)` when `event_type`
     /// is `EdgeAdded`, `EdgeRemoved` or `EdgeSuperseded`.
     pub edge_payload: Option<EdgeEventPayload>,
-    /// Stage triple — `Some(_)` when `event_type == StageCompleted`.
-    /// All three are populated together; the helper publishers in
-    /// brain-workers fill all three on the same envelope. `None` on
-    /// every non-stage event.
-    pub stage_kind: Option<brain_protocol::StageKind>,
-    pub stage_outcome: Option<brain_protocol::StageOutcome>,
-    pub stage_payload: Option<brain_protocol::StagePayload>,
     /// Space the event was attributed to. Substrate writers stamp
     /// their bound space; typed-graph handlers stamp the auth-time
-    /// space the request ran under. Default (nil) for tests +
-    /// events synthesized from WAL records that didn't capture an
-    /// space (none today — every WAL payload carries space_id).
+    /// space the request ran under.
     pub space_id: brain_core::SpaceId,
     /// Embedding vector of the memory this event is about — `Some`
     /// only on memory/encode events (the writer has the freshly-
     /// embedded vector at publish time), `None` for forget / graph /
-    /// edge / stage events. Carried so a similarity subscription
+    /// edge events. Carried so a similarity subscription
     /// (`SubscriptionFilter.similar_to`) can be evaluated network-side
     /// without a per-event shard lookup. `Arc` keeps the broadcast
-    /// clone cheap (one refcount bump per receiver, not a 1536-byte
+    /// clone cheap (one refcount bump per receiver, not a 4096-byte
     /// copy).
     pub vector: Option<Arc<[f32; VECTOR_DIM]>>,
 }
@@ -166,7 +122,7 @@ impl EventEnvelope {
     pub fn to_wire(&self) -> SubscriptionEvent {
         SubscriptionEvent {
             event_type: self.event_type,
-            memory_id: self.memory_id.into(),
+            memory_id: (!self.memory_id.is_null()).then_some(self.memory_id.into()),
             session_id: self.session_id.into(),
             text: self.text.clone().unwrap_or_default(),
             kind: self.kind.into(),
@@ -175,394 +131,8 @@ impl EventEnvelope {
             lsn: self.lsn,
             graph_payload: self.graph_payload.clone(),
             edge_payload: self.edge_payload.clone(),
-            stage_kind: self.stage_kind,
-            stage_outcome: self.stage_outcome,
-            stage_payload: self.stage_payload.clone(),
+            journal: None,
         }
-    }
-
-    /// Project a durable WAL record back into zero-or-more in-memory
-    /// event envelopes. Subscribe-replay calls this for every record
-    /// in the `[from_lsn, current_tail)` range, applies the
-    /// subscriber's filter, and writes any matches as
-    /// `SUBSCRIBE_EVENT` frames.
-    ///
-    /// One WAL record can produce more than one envelope: an `Encode`
-    /// with N attached edges emits one `Encoded` event plus N
-    /// `EdgeAdded` events at the same LSN. Replay frames each as a
-    /// separate `SUBSCRIBE_EVENT` so per-edge filters see them.
-    ///
-    /// Returns an empty `Vec` for records that don't surface as
-    /// subscribe events (CheckpointBegin/End, TxnBegin/Commit/Abort,
-    /// MigrateEmbedding, UpdateSalience, Reclaim, Consolidate). The
-    /// caller skips those LSNs silently.
-    #[must_use]
-    pub fn from_wal_record(record: &brain_storage::wal::record::WalRecord) -> Vec<Self> {
-        use brain_protocol::GraphEventPayload;
-        use brain_storage::wal::payload::WalPayload;
-
-        let lsn = record.lsn.raw();
-        let timestamp_unix_nanos = record.timestamp_ns;
-        let is_subscribe_event =
-            record.flags & brain_storage::wal::record::FLAG_SUBSCRIBE_EVENT != 0;
-        let Ok(payload) = record.typed_payload() else {
-            return Vec::new();
-        };
-        match payload {
-            WalPayload::Encode(p) => {
-                let mut out = Vec::with_capacity(1 + p.edges.len());
-                let space_id = p.space_id;
-                let session_id = p.session_id;
-                let kind = p.kind;
-                out.push(Self {
-                    lsn,
-                    event_type: EventType::Encoded,
-                    memory_id: p.memory_id,
-                    session_id,
-                    kind,
-                    salience: p.salience_initial,
-                    timestamp_unix_nanos,
-                    text: Some(p.text),
-                    graph_payload: None,
-                    edge_payload: None,
-                    stage_kind: None,
-                    stage_outcome: None,
-                    stage_payload: None,
-                    space_id,
-                    vector: None,
-                });
-                for e in p.edges {
-                    out.push(Self {
-                        lsn,
-                        event_type: EventType::EdgeAdded,
-                        memory_id: MemoryId::NULL,
-                        session_id,
-                        kind: MemoryKind::Episodic,
-                        salience: 0.0,
-                        timestamp_unix_nanos,
-                        text: None,
-                        graph_payload: None,
-                        edge_payload: Some(edge_payload_to_event(
-                            e.source,
-                            e.target,
-                            e.kind,
-                            e.weight,
-                            None,
-                            None,
-                            brain_metadata::tables::edge::origin::EXPLICIT,
-                        )),
-                        stage_kind: None,
-                        stage_outcome: None,
-                        stage_payload: None,
-                        space_id,
-                        vector: None,
-                    });
-                }
-                out
-            }
-            WalPayload::Forget(p) => vec![Self {
-                lsn,
-                event_type: EventType::Forgotten,
-                memory_id: p.memory_id,
-                // Forget payload doesn't carry context/kind/salience.
-                // Replay synthesises zero-fills; the substrate fields
-                // are still useful (memory_id + event_type), and a
-                // subscriber that needs richer metadata can resolve
-                // via RECALL after observing the event.
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: None,
-                // ForgetPayload doesn't carry space_id today; replay
-                // can't route through the per-space allowlist for
-                // forgets. Live forgets stamp it via `writer.space_id`.
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: brain_core::SpaceId::default(),
-                vector: None,
-            }],
-            WalPayload::Link(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeAdded,
-                memory_id: MemoryId::NULL,
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.source,
-                    p.target,
-                    p.edge_kind,
-                    p.weight,
-                    None,
-                    None,
-                    brain_metadata::tables::edge::origin::EXPLICIT,
-                )),
-                // LinkPayload has no space_id today; replay can't
-                // route to a per-space allowlist. Live writes stamp
-                // via WalSink.
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: brain_core::SpaceId::default(),
-                vector: None,
-            }],
-            WalPayload::Unlink(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeRemoved,
-                memory_id: MemoryId::NULL,
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.source,
-                    p.target,
-                    p.edge_kind,
-                    0.0,
-                    None,
-                    None,
-                    brain_metadata::tables::edge::origin::EXPLICIT,
-                )),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: brain_core::SpaceId::default(),
-                vector: None,
-            }],
-            WalPayload::RelationLink(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeAdded,
-                memory_id: MemoryId::NULL,
-                // The relation-link record now carries the per-utterance
-                // session; deliver the event scoped to it (Stage 2 filled 0).
-                session_id: p.session_id,
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.from,
-                    p.to,
-                    brain_core::EdgeKindRef::Typed(p.relation_type_id),
-                    1.0,
-                    Some(p.relation_id),
-                    None,
-                    brain_metadata::tables::edge::origin::EXPLICIT,
-                )),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: p.space_id,
-                vector: None,
-            }],
-            WalPayload::RelationSupersede(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeSuperseded,
-                memory_id: MemoryId::NULL,
-                // The new relation row carries the per-utterance session.
-                session_id: p.new.session_id,
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                edge_payload: Some(edge_payload_to_event(
-                    p.new.from,
-                    p.new.to,
-                    brain_core::EdgeKindRef::Typed(p.new.relation_type_id),
-                    1.0,
-                    Some(p.new.relation_id),
-                    Some(p.old_relation_id),
-                    brain_metadata::tables::edge::origin::EXPLICIT,
-                )),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: p.new.space_id,
-                vector: None,
-            }],
-            WalPayload::RelationTombstone(p) => vec![Self {
-                lsn,
-                event_type: EventType::EdgeRemoved,
-                memory_id: MemoryId::NULL,
-                session_id: SessionId::default(),
-                kind: MemoryKind::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos,
-                text: None,
-                graph_payload: None,
-                // Tombstone replay doesn't reconstruct (from, to)
-                // endpoints — the WAL record only carries the
-                // relation_id; the sidecar lookup needed to recover
-                // the pair is out of scope for from_wal_record (no
-                // metadata handle available here). Subscribers that
-                // need the endpoints resolve via RECALL on the
-                // relation_id.
-                edge_payload: Some(EdgeEventPayload {
-                    from_kind: 0,
-                    from_id: [0u8; 16],
-                    to_kind: 0,
-                    to_id: [0u8; 16],
-                    edge_kind_tag: 2,
-                    edge_kind_byte: 0,
-                    relation_type_id: None,
-                    weight: 0.0,
-                    relation_id: Some(p.relation_id.to_bytes()),
-                    superseded_relation_id: None,
-                    origin: brain_metadata::tables::edge::origin::EXPLICIT,
-                }),
-                stage_kind: None,
-                stage_outcome: None,
-                stage_payload: None,
-                space_id: p.space_id,
-                vector: None,
-            }],
-            WalPayload::PhaseBody(body_record) => {
-                // Only the subscribe-event records carry a CBOR
-                // `GraphEventPayload` / `StageCompletedEventBody` body; the
-                // durable write records share these kinds but hold an rkyv
-                // row instead. Project only the flagged change-feed
-                // records — the durable ones (where they exist) are
-                // reconstructed by recovery, not surfaced as subscribe
-                // events here. Pair with `wal_kind_for_event` /
-                // `OpsContext::publish_notification` (which sets the flag).
-                if !is_subscribe_event {
-                    return Vec::new();
-                }
-                // `StageCompleted` has no durable write-record counterpart
-                // (unlike the typed-graph kinds below) — the flagged
-                // notification record decoded here is the sole durable
-                // trace of the event. Its body shape differs from
-                // `GraphEventPayload` (it carries `memory_id` directly), so
-                // it gets its own decode arm ahead of the generic one.
-                if body_record.kind == brain_storage::wal::kinds::WalRecordKind::StageCompleted {
-                    let Ok(stage_body) = ciborium::from_reader::<
-                        brain_protocol::StageCompletedEventBody,
-                        _,
-                    >(&body_record.body[..]) else {
-                        return Vec::new();
-                    };
-                    return vec![Self {
-                        lsn,
-                        event_type: EventType::StageCompleted,
-                        memory_id: MemoryId::from(stage_body.memory_id),
-                        session_id: SessionId::default(),
-                        kind: MemoryKind::Episodic,
-                        salience: 0.0,
-                        timestamp_unix_nanos,
-                        text: None,
-                        graph_payload: None,
-                        edge_payload: None,
-                        stage_kind: Some(stage_body.stage_kind),
-                        stage_outcome: Some(stage_body.stage_outcome),
-                        stage_payload: Some(stage_body.stage_payload),
-                        // Real space, unlike the typed-graph arm below —
-                        // the notification record carries it in the same
-                        // 16-byte prefix `publish_notification` writes, and
-                        // `PhaseBodyRecord::space_id` is already populated
-                        // from that prefix by `WalPayload::decode`.
-                        space_id: body_record.space_id,
-                        vector: None,
-                    }];
-                }
-                // Decode the CBOR body back into the typed-graph
-                // event so subscribers see the same shape as a live
-                // publish. Pair with `wal_kind_for_event` in
-                // `crate::handlers::entity` and `OpsContext::publish_notification`.
-                let Ok(payload) =
-                    ciborium::from_reader::<GraphEventPayload, _>(&body_record.body[..])
-                else {
-                    return Vec::new();
-                };
-                let event_type = match &payload {
-                    GraphEventPayload::EntityCreated(_) => EventType::EntityCreated,
-                    GraphEventPayload::EntityUpdated(_) => EventType::EntityUpdated,
-                    GraphEventPayload::EntityRenamed(_) => EventType::EntityRenamed,
-                    GraphEventPayload::EntityMerged(_) => EventType::EntityMerged,
-                    GraphEventPayload::EntityUnmerged(_) => EventType::EntityUnmerged,
-                    GraphEventPayload::EntityTombstoned(_) => EventType::EntityTombstoned,
-                    GraphEventPayload::StatementCreated(_) => EventType::StatementCreated,
-                    GraphEventPayload::StatementSuperseded(_) => EventType::StatementSuperseded,
-                    GraphEventPayload::StatementTombstoned(_) => EventType::StatementTombstoned,
-                    GraphEventPayload::RelationCreated(_) => EventType::RelationCreated,
-                    GraphEventPayload::RelationSuperseded(_) => EventType::RelationSuperseded,
-                    GraphEventPayload::RelationTombstoned(_) => EventType::RelationTombstoned,
-                    GraphEventPayload::SchemaUpdated(_) => EventType::SchemaUpdated,
-                };
-                vec![Self {
-                    lsn,
-                    event_type,
-                    memory_id: MemoryId::NULL,
-                    session_id: SessionId::default(),
-                    kind: MemoryKind::Episodic,
-                    salience: 0.0,
-                    timestamp_unix_nanos,
-                    text: None,
-                    graph_payload: Some(payload),
-                    edge_payload: None,
-                    stage_kind: None,
-                    stage_outcome: None,
-                    stage_payload: None,
-                    space_id: brain_core::SpaceId::default(),
-                    vector: None,
-                }]
-            }
-            // TXN brackets, checkpoints, salience updates, reclaims,
-            // consolidations, embedding migrations, kind/context
-            // updates are durable-only — no subscriber event today.
-            _ => Vec::new(),
-        }
-    }
-}
-
-/// Project a [`brain_core::NodeRef`] + [`brain_core::EdgeKindRef`]
-/// pair plus optional relation ids into a wire [`EdgeEventPayload`].
-///
-/// `origin` mirrors `EdgeData.origin` so subscribers can filter
-/// explicit vs auto-derived edges (`brain_metadata::tables::edge::origin::*`).
-pub(crate) fn edge_payload_to_event(
-    from: brain_core::NodeRef,
-    to: brain_core::NodeRef,
-    kind: brain_core::EdgeKindRef,
-    weight: f32,
-    relation_id: Option<brain_core::RelationId>,
-    superseded: Option<brain_core::RelationId>,
-    origin: u8,
-) -> EdgeEventPayload {
-    let (edge_kind_tag, edge_kind_byte, relation_type_id) = match kind {
-        brain_core::EdgeKindRef::Builtin(k) => (0u8, k as u8, None),
-        brain_core::EdgeKindRef::Mentions => (1u8, 0u8, None),
-        brain_core::EdgeKindRef::Typed(rt) => {
-            let raw = rt.raw();
-            // Stash the low byte in `edge_kind_byte` for cheap filter
-            // checks; the full id lives in `relation_type_id`.
-            #[allow(clippy::cast_possible_truncation)]
-            let low = (raw & 0xFF) as u8;
-            (2u8, low, Some(raw))
-        }
-    };
-    EdgeEventPayload {
-        from_kind: from.tag(),
-        from_id: from.id_bytes(),
-        to_kind: to.tag(),
-        to_id: to.id_bytes(),
-        edge_kind_tag,
-        edge_kind_byte,
-        relation_type_id,
-        weight,
-        relation_id: relation_id.map(|r| r.to_bytes()),
-        superseded_relation_id: superseded.map(|r| r.to_bytes()),
-        origin,
     }
 }
 
@@ -655,19 +225,12 @@ pub struct ParsedFilter {
     /// derivation stages complete) without seeing unrelated traffic
     /// on a busy shard.
     pub memory_ids: Option<HashSet<MemoryId>>,
-    /// Reserved slot. Wire `SubscriptionFilter` doesn't carry
-    /// `min_salience` today lists it as desirable. Always
-    /// `None` in v1.
+    /// Salience floor. The wire `SubscriptionFilter` carries no
+    /// counterpart, so [`parse_filter`] always leaves this `None` and
+    /// no event is gated on it.
     pub min_salience: Option<f32>,
-    /// Similarity gate. `Some` only after the connection layer has
-    /// resolved the reference memory's vector (once, at registration
-    /// time — see [`ParsedFilter::set_similarity_reference`]). When set,
-    /// only events whose envelope carries a vector cosine-similar to the
-    /// reference at or above the threshold match; vector-less events
-    /// (forget / graph / edge / stage) never match. [`parse_filter`]
-    /// validates the wire threshold but leaves this `None`; the
-    /// reference vector is injected shard-side because the network-layer
-    /// registry has no direct access to shard vectors.
+    /// Resolved reference vector and minimum cosine for live and journal events.
+    /// Events without a candidate vector fail an active similarity filter.
     pub similar_to: Option<SimilarityMatch>,
 }
 
@@ -681,16 +244,18 @@ pub struct SimilarityMatch {
 }
 
 impl ParsedFilter {
-    /// Inject the resolved reference vector for a similarity
-    /// subscription. Called by the connection layer after it has fetched
-    /// the reference memory's vector from the owning shard (once, at
-    /// registration). `threshold` was already validated by
-    /// [`parse_filter`].
+    /// Enable similarity matching with the reference vector resolved at stream open.
     pub fn set_similarity_reference(&mut self, reference: [f32; VECTOR_DIM], threshold: f32) {
         self.similar_to = Some(SimilarityMatch {
             reference,
             threshold,
         });
+    }
+
+    /// Match an ordinary business event after binding the feed to its space.
+    #[must_use]
+    pub fn matches_business_event(&self, space: brain_core::SpaceId, env: &EventEnvelope) -> bool {
+        env.space_id == space && self.matches(env)
     }
 
     #[must_use]
@@ -700,55 +265,98 @@ impl ParsedFilter {
                 return false;
             }
         }
-        if let Some(sessions) = &self.session_filter {
-            // Typed-graph events are stamped with the unscoped default
-            // session (`SessionId(0)`) until per-event session tagging
-            // lands. Deliver those to any session-filtered subscriber
-            // rather than dropping them, so a filter never silently
-            // swallows graph events.
-            if env.session_id != SessionId(0) && !sessions.contains(&env.session_id) {
-                return false;
-            }
+        if self.min_salience.is_some_and(|t| env.salience < t) {
+            return false;
         }
-        if let Some(ks) = &self.kinds {
-            if !ks.contains(&env.kind) {
-                return false;
-            }
+
+        // Encodes carry a session, including zero for sessionless writes.
+        // Unstamped graph and edge events are exempt from the live session filter.
+        let session_exempt = env.event_type != EventType::Encoded && env.session_id == SessionId(0);
+        self.matches_memory(
+            Some(env.memory_id),
+            Some(env.session_id),
+            Some(env.kind),
+            env.vector.as_ref().map(|v| v.as_slice()),
+            session_exempt,
+        )
+    }
+
+    /// Match a journal entry using the memory attributes available in its page.
+    /// A missing attribute fails any active filter that needs it.
+    #[must_use]
+    pub fn matches_journal_entry(
+        &self,
+        memory_id: Option<MemoryId>,
+        session: Option<SessionId>,
+        kind: Option<MemoryKind>,
+        vector: Option<&[f32]>,
+    ) -> bool {
+        self.matches_memory(memory_id, session, kind, vector, false)
+    }
+
+    fn matches_memory(
+        &self,
+        memory_id: Option<MemoryId>,
+        session: Option<SessionId>,
+        kind: Option<MemoryKind>,
+        vector: Option<&[f32]>,
+        session_exempt: bool,
+    ) -> bool {
+        if !session_exempt
+            && self
+                .session_filter
+                .as_ref()
+                .is_some_and(|sessions| !session.is_some_and(|session| sessions.contains(&session)))
+        {
+            return false;
         }
-        if let Some(ids) = &self.memory_ids {
-            if !ids.contains(&env.memory_id) {
-                return false;
-            }
+        if self
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| !kind.is_some_and(|kind| kinds.contains(&kind)))
+        {
+            return false;
         }
-        if let Some(t) = self.min_salience {
-            if env.salience < t {
-                return false;
-            }
+        if self
+            .memory_ids
+            .as_ref()
+            .is_some_and(|ids| !memory_id.is_some_and(|id| ids.contains(&id)))
+        {
+            return false;
         }
-        if let Some(sim) = &self.similar_to {
-            // Similarity is about memory content: an event without a
-            // vector (forget / graph / edge / stage) can never satisfy a
-            // similarity subscription, so it drops rather than passing
-            // the gate vacuously.
-            match &env.vector {
-                Some(v)
-                    if crate::grounded::cosine(v.as_slice(), sim.reference.as_slice())
-                        >= sim.threshold => {}
-                _ => return false,
-            }
-        }
-        true
+        self.similar_to.as_ref().is_none_or(|sim| {
+            vector.is_some_and(|v| cosine(v, sim.reference.as_slice()) >= sim.threshold)
+        })
     }
 }
 
-/// Parse the wire `SubscribeRequest` into a registry-side
-/// [`ParsedFilter`]. Public so `brain-server`'s
-/// connection-layer registry can reuse the same shape.
+/// Cosine similarity between a memory's vector and a subscription's reference.
+///
+/// A zero-norm or length-mismatched pair scores `0.0`, so it fails the
+/// threshold rather than poisoning it with `NaN`.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut na = 0.0_f32;
+    let mut nb = 0.0_f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na <= 0.0 || nb <= 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+/// Validate and parse the wire filter for live and journal delivery.
+/// Empty lists leave the corresponding predicate unset. The native stream
+/// resolves and installs the similarity reference separately at open.
 pub fn parse_filter(req: &SubscribeRequest) -> Result<ParsedFilter, OpError> {
-    // Validate the similarity threshold up front. The reference *vector*
-    // is resolved later, shard-side (the network registry has no direct
-    // vector access), so `similar_to` is left `None` here and injected by
-    // `ParsedFilter::set_similarity_reference` after that round-trip.
+    // Parsing validates the threshold without resolving a reference vector.
     if let Some(sim) = req.filter.similar_to {
         if !sim.threshold.is_finite() || !(-1.0..=1.0).contains(&sim.threshold) {
             return Err(OpError::InvalidRequest(format!(
@@ -789,52 +397,38 @@ pub fn parse_filter(req: &SubscribeRequest) -> Result<ParsedFilter, OpError> {
         .filter
         .session_filter
         .as_ref()
+        .filter(|sessions| !sessions.is_empty())
         .map(|v| v.iter().copied().map(SessionId).collect::<HashSet<_>>());
-    let kinds = req.filter.kinds.as_ref().map(|v| {
-        v.iter()
-            .copied()
-            .map(MemoryKind::from)
-            .collect::<HashSet<_>>()
-    });
-    // An empty space list is "no filter" (same as None) — the wire
-    // encoding can't tell them apart cleanly, and an empty allowlist
-    // would silently drop every event, which is rarely what a
-    // subscriber means.
-    let spaces = req.filter.spaces.as_ref().and_then(|v| {
-        if v.is_empty() {
-            None
-        } else {
-            Some(
-                v.iter()
-                    .copied()
-                    .map(brain_core::SpaceId::from)
-                    .collect::<HashSet<_>>(),
-            )
-        }
-    });
-    // An empty memory_ids list is "no filter" (same as None), mirroring
-    // the `spaces` handling above — an empty allowlist would silently
-    // drop every event.
-    let memory_ids = req.filter.memory_ids.as_ref().and_then(|v| {
-        if v.is_empty() {
-            None
-        } else {
-            Some(
-                v.iter()
-                    .copied()
-                    .map(MemoryId::from)
-                    .collect::<HashSet<_>>(),
-            )
-        }
-    });
+    let kinds = req
+        .filter
+        .kinds
+        .as_ref()
+        .filter(|kinds| !kinds.is_empty())
+        .map(|kinds| kinds.iter().copied().map(MemoryKind::from).collect());
+    let spaces = req
+        .filter
+        .spaces
+        .as_ref()
+        .filter(|spaces| !spaces.is_empty())
+        .map(|spaces| {
+            spaces
+                .iter()
+                .copied()
+                .map(brain_core::SpaceId::from)
+                .collect()
+        });
+    let memory_ids = req
+        .filter
+        .memory_ids
+        .as_ref()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.iter().copied().map(MemoryId::from).collect());
     Ok(ParsedFilter {
         session_filter,
         kinds,
         spaces,
         memory_ids,
         min_salience: None,
-        // Resolved by the connection layer after the one-time
-        // reference-vector round-trip; see `set_similarity_reference`.
         similar_to: None,
     })
 }
@@ -844,16 +438,12 @@ pub fn parse_filter(req: &SubscribeRequest) -> Result<ParsedFilter, OpError> {
 // ---------------------------------------------------------------------------
 
 struct SubEntry {
-    /// Cached filter — used by the long-lived pump task. The dispatcher
-    /// path doesn't consult it (it clones the filter onto the
-    /// `SubscriptionHandle` instead), so the field is dead for v1.
-    #[allow(dead_code)]
-    filter: ParsedFilter,
-    /// Snapshot of `EventBus::current_lsn()` at register time.
-    /// Surfaced via [`SubscriptionHandle::started_at_lsn`] for the
-    /// caller; the registry uses it as the initial `final_lsn`.
-    #[allow(dead_code)]
-    started_at_lsn: u64,
+    /// Where this subscription has read to.
+    ///
+    /// Seeded from `EventBus::current_lsn()` at register time, which is also
+    /// what the caller gets on its [`SubscriptionHandle`] — the registry does
+    /// not keep a second copy of the starting point, nor of the filter: the
+    /// handle carries the filter the dispatcher actually consults.
     final_lsn: AtomicU64,
 }
 
@@ -862,10 +452,8 @@ struct RegistryInner {
     streams: HashMap<u32, SubEntry>,
 }
 
-/// Tracks active subscriptions. The connection task calls
-/// [`Self::register`] to get a receiver + handle and frames events
-/// directly; the dispatcher path uses the same surface but returns
-/// only the first matching event.
+/// Tracks in-process subscriptions by stream ID and records the last
+/// delivered LSN for each stream.
 pub struct SubscriptionRegistry {
     bus: Arc<EventBus>,
     inner: Mutex<RegistryInner>,
@@ -895,18 +483,10 @@ impl SubscriptionRegistry {
     /// Validate the request, allocate a stream id, install the entry,
     /// and return a receiver primed at the bus's current tail.
     pub fn register(&self, req: &SubscribeRequest) -> Result<SubscriptionHandle, OpError> {
-        if req.from_lsn.is_some() || req.include_history {
-            // This one-shot poller only tails live events; it has no
-            // WAL-replay machinery (that lives in the connection-layer
-            // path, see the module doc). Both `from_lsn` (resume)
-            // and `include_history` (replay retained history) ask for
-            // history, so reject them here rather than silently
-            // ignoring the flag and returning live-only events. We
-            // surface it as `NotFound { what: "wal_segment", ... }`
-            // which maps to the same wire `NotFound` family.
+        if req.from_cursor.is_some() || req.include_history {
             return Err(OpError::NotFound {
                 what: "wal_segment",
-                detail: "subscribe: historical replay (from_lsn / include_history) is not yet \
+                detail: "subscribe: historical replay (from_cursor / include_history) is not yet \
                          supported on this path. Omit both to subscribe to the live tail."
                     .into(),
             });
@@ -930,8 +510,6 @@ impl SubscriptionRegistry {
         inner.streams.insert(
             stream_id,
             SubEntry {
-                filter: filter.clone(),
-                started_at_lsn,
                 final_lsn: AtomicU64::new(started_at_lsn),
             },
         );
@@ -958,9 +536,15 @@ impl SubscriptionRegistry {
     }
 
     /// Advance the recorded `final_lsn` for a stream. The pump
-    /// task calls this after each event it frames; the v1 dispatcher
-    /// calls it once after the first matching event.
+    /// task calls this after each event it frames; the dispatcher
+    /// calls it once after the first matching event. An LSN of 0 marks
+    /// an event with no durable WAL position, so it is not a resume
+    /// point; ignoring it prevents a resuming client from replaying
+    /// the segment from the beginning.
     pub fn update_final_lsn(&self, stream_id: u32, lsn: u64) {
+        if lsn == 0 {
+            return;
+        }
         let inner = self.inner.lock();
         if let Some(entry) = inner.streams.get(&stream_id) {
             entry.final_lsn.store(lsn, Ordering::SeqCst);
@@ -988,14 +572,13 @@ impl SubscriptionRegistry {
 
 /// — one-shot dispatcher contract.
 ///
-/// 1. Reject `from_lsn = Some(_)` (no WAL replay yet).
-/// 2. Reject `similar_to` filter (no per-event vector lookup yet).
-/// 3. Register the subscription, get a receiver.
-/// 4. Poll the receiver with a bounded window (default 5 s;
+/// 1. Register a live subscription. The registry refuses `from_cursor` and
+///    `include_history`.
+/// 2. Poll the receiver with a bounded window (default 5 s;
 ///    configured per-context via
 ///    [`OpsContext::with_subscribe_poll_window`]) for the first event
 ///    that matches the filter.
-/// 5. On match → update `final_lsn`, return the wire event.
+/// 3. On match → update `final_lsn`, return the wire event.
 ///    On `Lagged` → return `Overloaded`.
 ///    On timeout → return `Overloaded` ("retry / use the streaming
 ///    path").
@@ -1026,7 +609,7 @@ pub async fn handle_subscribe(
         if remaining.is_zero() {
             return Err(OpError::Overloaded(
                 "subscribe: no matching event within poll window — \
-                 Phase 9 enables long-lived streaming"
+                 long-lived streaming is not available"
                     .into(),
             ));
         }
@@ -1051,8 +634,8 @@ pub async fn handle_subscribe(
                 // started_at_lsn; the registry entry survives so the
                 // client can UNSUBSCRIBE and observe the freeze.
                 return Err(OpError::Overloaded(
-                    "subscribe: subscriber lagged — Phase 9's long-lived \
-                     stream tolerates lag without dropping the subscription"
+                    "subscribe: subscriber lagged — a long-lived stream that \
+                     tolerates lag without dropping the subscription is not available"
                         .into(),
                 ));
             }
@@ -1062,7 +645,7 @@ pub async fn handle_subscribe(
             None => {
                 return Err(OpError::Overloaded(
                     "subscribe: no matching event within poll window — \
-                     Phase 9 enables long-lived streaming"
+                     long-lived streaming is not available"
                         .into(),
                 ));
             }
@@ -1080,15 +663,15 @@ pub async fn handle_subscribe(
     ))
 }
 
-/// — drop the subscription, return final LSN.
+/// Drop a one-shot business feed registration.
 pub async fn handle_unsubscribe(
     req: UnsubscribeRequest,
     ctx: &OpsContext,
 ) -> Result<UnsubscribeResponse, OpError> {
-    let final_lsn = ctx.subscriptions.unregister(req.target_stream_id)?;
+    ctx.subscriptions.unregister(req.target_stream_id)?;
     Ok(UnsubscribeResponse {
         target_stream_id: req.target_stream_id,
-        final_lsn,
+        final_cursor: None,
     })
 }
 
@@ -1114,9 +697,6 @@ mod similarity_tests {
             text: None,
             graph_payload: None,
             edge_payload: None,
-            stage_kind: None,
-            stage_outcome: None,
-            stage_payload: None,
             space_id: brain_core::SpaceId::default(),
             vector: vector.map(Arc::new),
         }
@@ -1169,10 +749,21 @@ mod similarity_tests {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn: None,
+            from_cursor: None,
             max_inflight: 0,
             act_as: None,
         }
+    }
+
+    #[test]
+    fn empty_session_and_kind_lists_leave_predicates_unset() {
+        let mut request = request_with_threshold(0.5);
+        request.filter.similar_to = None;
+        request.filter.session_filter = Some(Vec::new());
+        request.filter.kinds = Some(Vec::new());
+        let parsed = parse_filter(&request).expect("valid filter");
+        assert!(parsed.session_filter.is_none());
+        assert!(parsed.kinds.is_none());
     }
 
     #[test]
@@ -1199,5 +790,124 @@ mod similarity_tests {
         // The vector is resolved shard-side, so parse_filter alone
         // leaves the gate inert.
         assert!(parsed.similar_to.is_none());
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use brain_protocol::envelope::request::SubscribeRequest;
+    use brain_protocol::ops::subscribe::SubscriptionFilter;
+
+    fn tail_request() -> SubscribeRequest {
+        SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: None,
+                memory_ids: None,
+            },
+            include_history: false,
+            from_cursor: None,
+            max_inflight: 0,
+            act_as: None,
+        }
+    }
+
+    #[test]
+    fn zero_lsn_does_not_move_the_resume_point() {
+        let registry = SubscriptionRegistry::new(Arc::new(EventBus::default()));
+        let handle = registry.register(&tail_request()).expect("register");
+        let stream_id = handle.target_stream_id;
+
+        registry.update_final_lsn(stream_id, 42);
+        assert_eq!(registry.final_lsn(stream_id), Some(42));
+
+        // An event with no durable WAL position is still delivered, but
+        // it is not a position a client can resume from.
+        registry.update_final_lsn(stream_id, 0);
+        assert_eq!(registry.final_lsn(stream_id), Some(42));
+
+        assert_eq!(registry.unregister(stream_id).expect("unregister"), 42);
+    }
+}
+
+#[cfg(test)]
+mod session_filter_tests {
+    use super::*;
+    use brain_protocol::ops::subscribe::{StatementCreatedEvent, SubscriptionFilter};
+
+    fn envelope(event_type: EventType, session: u64, graph: bool) -> EventEnvelope {
+        EventEnvelope {
+            lsn: 1,
+            event_type,
+            memory_id: MemoryId::from(1u128),
+            session_id: SessionId(session),
+            kind: MemoryKind::Episodic,
+            salience: 0.5,
+            timestamp_unix_nanos: 0,
+            text: None,
+            graph_payload: graph.then(|| {
+                brain_protocol::GraphEventPayload::StatementCreated(StatementCreatedEvent {
+                    statement_id: [1u8; 16],
+                    kind: 1,
+                    subject: [2u8; 16],
+                    predicate: "brain:has_role".into(),
+                    confidence: 0.9,
+                    polarity: brain_core::nodes::Polarity::Positive,
+                })
+            }),
+            edge_payload: None,
+            space_id: brain_core::SpaceId::default(),
+            vector: None,
+        }
+    }
+
+    fn filter_for(sessions: &[u64]) -> ParsedFilter {
+        let req = SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: Some(sessions.to_vec()),
+                kinds: None,
+                similar_to: None,
+                spaces: None,
+                memory_ids: None,
+            },
+            include_history: false,
+            from_cursor: None,
+            max_inflight: 0,
+            act_as: None,
+        };
+        parse_filter(&req).expect("valid filter")
+    }
+
+    #[test]
+    fn default_session_encode_stays_out_of_another_session() {
+        let filter = filter_for(&[7]);
+        assert!(!filter.matches(&envelope(EventType::Encoded, 0, false)));
+    }
+
+    #[test]
+    fn default_session_encode_reaches_the_default_session() {
+        let filter = filter_for(&[0]);
+        assert!(filter.matches(&envelope(EventType::Encoded, 0, false)));
+    }
+
+    #[test]
+    fn named_session_encode_reaches_only_its_own_session() {
+        assert!(filter_for(&[5]).matches(&envelope(EventType::Encoded, 5, false)));
+        assert!(!filter_for(&[7]).matches(&envelope(EventType::Encoded, 5, false)));
+    }
+
+    #[test]
+    fn typed_graph_event_reaches_a_session_scoped_subscriber() {
+        let filter = filter_for(&[7]);
+        assert!(filter.matches(&envelope(EventType::StatementCreated, 0, true)));
+    }
+
+    #[test]
+    fn relation_edge_event_in_another_session_is_excluded() {
+        let filter = filter_for(&[7]);
+        assert!(!filter.matches(&envelope(EventType::EdgeAdded, 9, false)));
     }
 }

@@ -1,26 +1,39 @@
 //! `merge_log` table — entity merge history.
 //!
-//! Unmerge replays this record in reverse. Key is
-//! `(timestamp_unix_nanos, MergeId.to_bytes())` for time-ordered
-//! traversal. Grace-period unmerge consults this table to reconstruct
-//! the pre-merge state.
+//! Unmerge replays this record in reverse. The key names the owning scope,
+//! timestamp, and merge id for scoped time-ordered traversal. Grace-period
+//! unmerge consults this table to reconstruct the pre-merge state.
 //!
-//! The row carries everything unmerge needs to replay the diff:
-//! aliases contributed, attribute conflicts, mention_count delta, and
-//! audit lifecycle.
+//! The row carries everything unmerge needs to replay the diff: the
+//! rerouted statements, relations and contests, the claim currencies the
+//! merge's re-resolution moved, and the audit lifecycle.
 
 use crate::impl_redb_rkyv_value;
+use crate::tables::contradiction::ContradictionAudit;
+use crate::tables::statement::EvidenceEntryRow;
 use brain_core::{EntityId, MergeId};
 use redb::TableDefinition;
 
-pub const MERGE_LOG_TABLE: TableDefinition<'static, (u64, [u8; 16]), MergeRecord> =
+pub type MergeLogKey = (u32, [u8; 16], u64, [u8; 16]);
+
+pub const MERGE_LOG_TABLE: TableDefinition<'static, MergeLogKey, MergeRecord> =
     TableDefinition::new("merge_log");
+
+type ScopedMergedEntity = (u32, [u8; 16], [u8; 16]);
+type MergeAuditLocation = (u64, [u8; 16]);
+
+/// The audit timestamp and merge ID for each entity with a live redirect.
+pub const ACTIVE_MERGE_BY_ENTITY_TABLE: TableDefinition<
+    'static,
+    ScopedMergedEntity,
+    MergeAuditLocation,
+> = TableDefinition::new("active_merge_by_entity");
 
 /// Overflow rows for merges that re-routed many statements / relations
 /// — the re-routed-id lists live here when they don't fit inline.
 pub const ENTITY_MERGE_AUDIT_OVERFLOW: TableDefinition<
     'static,
-    ([u8; 16], u32),
+    (u32, [u8; 16], [u8; 16], u32),
     MergeAuditOverflow,
 > = TableDefinition::new("entity_merge_audit_overflow");
 
@@ -36,55 +49,13 @@ pub mod actor_kind {
     pub const SPACE: u8 = 1;
 }
 
-/// Conflict-resolution policy byte values for [`AttributeConflictRecord::policy`].
-pub mod conflict_policy {
-    pub const SURVIVOR_WINS: u8 = 1;
-    pub const MERGED_WINS: u8 = 2;
-    pub const NEWEST_WINS: u8 = 3;
-    pub const CONCAT_TEXT: u8 = 4;
-    pub const REJECT_MERGE: u8 = 5;
-}
-
-/// Outcome byte values for [`AttributeConflictRecord::outcome`].
-pub mod conflict_outcome {
-    pub const KEPT_SURVIVOR: u8 = 1;
-    pub const REPLACED_WITH_MERGED: u8 = 2;
-    pub const CONCATENATED: u8 = 3;
-}
-
 // ---------------------------------------------------------------------------
-// AttributeConflictRecord.
+// Re-route records — the exact changes unmerge replays in reverse.
 // ---------------------------------------------------------------------------
 
-/// One conflicting attribute resolved during merge. Stored so unmerge
-/// can restore the original split.
-///
-/// `survivor_value_blob` and `merged_value_blob` carry rkyv-encoded
-/// `StatementValueWire` bytes (the wire-level union of typed
-/// attribute values). The merge path treats these as opaque bytes; the
-/// schema validator gets typed access.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct AttributeConflictRecord {
-    pub attribute_key: String,
-    pub survivor_value_blob: Vec<u8>,
-    pub merged_value_blob: Vec<u8>,
-    /// See [`conflict_policy`].
-    pub policy: u8,
-    /// See [`conflict_outcome`].
-    pub outcome: u8,
-}
-
-// ---------------------------------------------------------------------------
-// Re-route records — the exact per-row diff unmerge replays in reverse.
-// ---------------------------------------------------------------------------
-
-/// One statement re-routed off the merged entity during a merge.
-///
-/// A statement is re-routed on its subject side (subject was the merged
-/// entity), its object side (object was `Entity(merged)`), or both
-/// (a self-referential statement). The subject-side reroute bumps the
-/// row `version`; `old_version` / `new_version` capture that so unmerge
-/// restores the exact prior value and rewrites the chain-table key back.
+/// One statement row reroute or statement chain key moved during a merge.
+/// Both change flags are clear for a chain-only entry. Its versions differ,
+/// and its statement row may be absent.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct StatementReroute {
     pub statement_id_bytes: [u8; 16],
@@ -92,20 +63,100 @@ pub struct StatementReroute {
     pub subject_changed: u8,
     /// `1` iff the object `Entity(merged)` was re-pointed to survivor.
     pub object_changed: u8,
-    /// Version before the subject-side bump. Equals `new_version` when
-    /// only the object changed (no bump).
+    /// Pre-merge version. Equals `new_version` when the chain key stays in place.
     pub old_version: u32,
-    /// Version after the subject-side bump.
+    /// Post-merge version.
     pub new_version: u32,
-    /// Chain root (unchanged by reroute) — needed to rewrite the
-    /// version-keyed chain-table row on unmerge.
+    /// Stable chain root used with the recorded versions to restore a moved key.
     pub chain_root_bytes: [u8; 16],
 }
 
-/// One relation re-routed off the merged entity during a merge. Stores
-/// both the pre- and post-merge endpoints so unmerge can unlink the
-/// survivor-side edge rows and relink the original merged-side ones
-/// exactly, without recomputing symmetric canonicalisation.
+/// One cell's open contest row re-keyed off the merged entity during a merge.
+///
+/// The contest index is keyed on the cell (§5b), so re-pointing a claim's
+/// subject re-keys the contest over it exactly as it re-keys the claim. The
+/// row either moved whole or was unioned into a contest the survivor's cell
+/// already held; `unioned` says which, because an unmerge splits the one case
+/// and moves the other back.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct ContestReroute {
+    pub predicate_id: u32,
+    /// The id the merged entity's contest row carried. A union discarded it
+    /// in favour of the survivor's, so it exists nowhere else.
+    pub audit_id_bytes: [u8; 16],
+    pub detected_at_unix_nanos: u64,
+    /// The claims that row named.
+    pub claim_ids: Vec<[u8; 16]>,
+    /// `1` iff the survivor's cell already held an open contest and the
+    /// merged entity's claims were unioned into it.
+    pub unioned: u8,
+}
+
+/// One claim a merge moved off `Current` when it re-resolved the survivor's
+/// cell. Every such claim was `Current` before the merge, so the row's prior
+/// state is `Current` with the fields recorded here, and unmerge restores
+/// exactly that.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct CurrencyReroute {
+    pub statement_id_bytes: [u8; 16],
+    /// The currency byte the merge set: `Superseded` or `Contested`. Unmerge
+    /// restores the claim only while it is still in this state, because a
+    /// later operation that moved it is not the merge's to undo.
+    pub currency_after: u8,
+    pub superseded_by_before: Option<[u8; 16]>,
+    pub valid_to_before: Option<u64>,
+    pub state_since_before: u64,
+    pub record_invalidated_at_before: Option<u64>,
+}
+
+/// Evidence a merge folded into a claim when it folded a later-recorded claim
+/// naming the same object into it. Unmerge removes exactly these entries.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EvidenceFold {
+    /// The claim that kept the cell's value and gained the evidence.
+    pub into_bytes: [u8; 16],
+    /// The entries the fold added, each one absent from that claim before.
+    pub added: Vec<EvidenceEntryRow>,
+    /// The claim's confidence before the fold.
+    pub confidence_before: f32,
+    /// The claim's confidence the fold left. Unmerge restores
+    /// `confidence_before` only while the claim still holds this value.
+    pub confidence_after: f32,
+}
+
+/// One survivor cell `(survivor, predicate)` whose claims a merge
+/// re-resolved, because the merge brought claims from both entities into
+/// one cell.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct CellResettle {
+    pub predicate_id: u32,
+    /// Every claim the re-resolution moved off `Current`, in the order it
+    /// moved them.
+    pub claims: Vec<CurrencyReroute>,
+    /// `1` iff the re-resolution opened or widened the cell's contest row.
+    pub contest_written: u8,
+    /// The cell's contest row before the re-resolution wrote it, `None` when
+    /// the cell had none. Meaningful only when `contest_written == 1`.
+    pub contest_before: Option<ContradictionAudit>,
+    /// The evidence each fold added to the claim it folded into, in the order
+    /// the folds ran.
+    pub folds: Vec<EvidenceFold>,
+    /// Every claim the re-resolution left current but closed at the start of
+    /// a dated plan that takes the cell over from it, in the order it closed
+    /// them.
+    pub bounds: Vec<ValidityBound>,
+}
+
+/// A current claim a merge closed at a plan's start. Unmerge restores
+/// `valid_to_before` only while the claim still ends at `valid_to_after`.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct ValidityBound {
+    pub statement_id_bytes: [u8; 16],
+    pub valid_to_before: Option<u64>,
+    pub valid_to_after: u64,
+}
+
+/// The endpoint changes made by one merge and its remaining symmetric claims.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct RelationReroute {
     pub relation_id_bytes: [u8; 16],
@@ -117,6 +168,101 @@ pub struct RelationReroute {
     pub from_changed: u8,
     /// `1` iff the `to` endpoint was re-pointed merged → survivor.
     pub to_changed: u8,
+    symmetric_claims: u8,
+}
+
+impl RelationReroute {
+    pub fn new(
+        relation_id_bytes: [u8; 16],
+        (old_from_bytes, old_to_bytes): ([u8; 16], [u8; 16]),
+        (new_from_bytes, new_to_bytes): ([u8; 16], [u8; 16]),
+        (from_changed, to_changed): (bool, bool),
+        symmetric: bool,
+    ) -> Self {
+        let (from_changed, to_changed) = (u8::from(from_changed), u8::from(to_changed));
+        Self {
+            relation_id_bytes,
+            old_from_bytes,
+            old_to_bytes,
+            new_from_bytes,
+            new_to_bytes,
+            from_changed,
+            to_changed,
+            symmetric_claims: if symmetric {
+                from_changed + to_changed
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn symmetric_claims(&self) -> u8 {
+        self.symmetric_claims
+    }
+
+    /// An endpoint restored below this merge leaves its claim here.
+    pub fn release_symmetric_claims(&mut self, count: u8) {
+        self.symmetric_claims = self.symmetric_claims.saturating_sub(count);
+    }
+}
+
+/// The currency and validity diff for a relation moved off its slot by a merge.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct RelationSettlement {
+    relation_id_bytes: [u8; 16],
+    holder_bytes: [u8; 16],
+    superseded_by_before: Option<[u8; 16]>,
+    valid_to_before: Option<u64>,
+    valid_to_after: Option<u64>,
+}
+
+impl RelationSettlement {
+    pub fn new(
+        relation_id_bytes: [u8; 16],
+        holder_bytes: [u8; 16],
+        superseded_by_before: Option<[u8; 16]>,
+        valid_to_before: Option<u64>,
+        valid_to_after: Option<u64>,
+    ) -> Self {
+        Self {
+            relation_id_bytes,
+            holder_bytes,
+            superseded_by_before,
+            valid_to_before,
+            valid_to_after,
+        }
+    }
+
+    pub fn relation_id_bytes(&self) -> [u8; 16] {
+        self.relation_id_bytes
+    }
+
+    pub fn holder_bytes(&self) -> [u8; 16] {
+        self.holder_bytes
+    }
+
+    pub fn superseded_by_before(&self) -> Option<[u8; 16]> {
+        self.superseded_by_before
+    }
+
+    pub fn valid_to_before(&self) -> Option<u64> {
+        self.valid_to_before
+    }
+
+    pub fn valid_to_after(&self) -> Option<u64> {
+        self.valid_to_after
+    }
+}
+
+/// One class tag a merge moved from the merged entity onto the survivor.
+///
+/// `survivor_had` is `1` when the survivor was already tagged with the
+/// class, so an unmerge returns the tag to the merged entity and leaves the
+/// survivor's own tag in place.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassMove {
+    pub class_type_id: u32,
+    pub survivor_had: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -145,33 +291,26 @@ pub struct MergeRecord {
     /// `[0; 16]` when `actor_kind == SYSTEM`.
     pub actor_space_bytes: [u8; 16],
 
-    // Diffs against the survivor (replayed in reverse by unmerge).
-    /// Aliases that were `merged`'s but weren't already on `survivor`
-    /// — including `merged.canonical_name` itself.
-    pub aliases_added: Vec<String>,
-    /// Trigrams derived from `aliases_added` plus `merged.canonical_name`.
-    /// Stored explicitly so unmerge doesn't need to recompute.
-    pub trigrams_added: Vec<[u8; 3]>,
-    pub attribute_conflicts: Vec<AttributeConflictRecord>,
-
     // Re-routing counts.
     pub statements_rerouted: u32,
     pub relations_rerouted: u32,
-    /// `survivor.mention_count += this` on merge; reversed on unmerge.
-    pub mention_count_added: u32,
 
-    /// Per-row statement re-route diff. Inlined (typical mention_count is
-    /// well under 1000, so the row stays far below redb's per-value cap);
-    /// the `entity_merge_audit_overflow` table stays reserved for the
-    /// very-high-degree case.
+    /// Statement row reroutes and moved chain keys, including keys kept after reclamation.
     pub rerouted_statements: Vec<StatementReroute>,
     /// Per-row relation re-route diff.
     pub rerouted_relations: Vec<RelationReroute>,
-    /// Survivor's `attributes_blob` before the merge folded merged's in.
-    /// Unmerge restores this verbatim (the attribute fold is
-    /// survivor-wins, so this is the survivor's own bytes unless the
-    /// survivor had no attributes and adopted merged's whole blob).
-    pub survivor_attributes_before: Vec<u8>,
+    /// Relations moved off their slots, in settlement order.
+    pub settled_relations: Vec<RelationSettlement>,
+    /// Per-cell contest re-key diff. One entry per cell whose open contest
+    /// the merge moved onto the survivor; empty when no rerouted claim's
+    /// cell was contested.
+    pub rerouted_contests: Vec<ContestReroute>,
+    /// Per-cell currency diff of the survivor cells the merge re-resolved.
+    /// Empty when no rerouted claim met a claim of the survivor's in a
+    /// single-valued cell.
+    pub resettled_cells: Vec<CellResettle>,
+    /// Every class tag of the merged entity, now held by the survivor.
+    pub moved_classes: Vec<ClassMove>,
 
     // Status.
     /// `0` = reversible (within grace); `1` = finalized (post-grace
@@ -187,8 +326,13 @@ pub struct MergeRecord {
 
 impl MergeRecord {
     /// Build a fresh merge record with empty diff lists. Callers fill
-    /// in the diffs (aliases_added, attribute_conflicts, etc.) before
-    /// inserting.
+    /// in the re-route diffs before inserting.
+    ///
+    /// There is no name diff to record. An entity's names live on its
+    /// mentions, and a merge moves no mention: it is a redirect, so the
+    /// survivor is rendered from its own mentions and from those of
+    /// everything merged into it, and an unmerge is the removal of the
+    /// redirect. Nothing is folded, so nothing has to be unfolded.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -212,15 +356,14 @@ impl MergeRecord {
             reason,
             actor_kind,
             actor_space_bytes,
-            aliases_added: Vec::new(),
-            trigrams_added: Vec::new(),
-            attribute_conflicts: Vec::new(),
             statements_rerouted: 0,
             relations_rerouted: 0,
-            mention_count_added: 0,
             rerouted_statements: Vec::new(),
             rerouted_relations: Vec::new(),
-            survivor_attributes_before: Vec::new(),
+            settled_relations: Vec::new(),
+            rerouted_contests: Vec::new(),
+            resettled_cells: Vec::new(),
+            moved_classes: Vec::new(),
             finalized: 0,
             unmerged_at_unix_nanos: 0,
             unmerged_by_actor_kind: 0,
@@ -272,10 +415,6 @@ pub struct MergeAuditOverflow {
 }
 
 impl_redb_rkyv_value!(MergeRecord, "brain_metadata::MergeRecord");
-impl_redb_rkyv_value!(
-    AttributeConflictRecord,
-    "brain_metadata::AttributeConflictRecord"
-);
 impl_redb_rkyv_value!(MergeAuditOverflow, "brain_metadata::MergeAuditOverflow");
 
 // ---------------------------------------------------------------------------
@@ -303,16 +442,18 @@ mod tests {
             actor_kind::SPACE,
             [7u8; 16],
         );
-        rec.aliases_added = vec!["P. Patel".into(), "Priya P".into()];
-        rec.trigrams_added = vec![*b"  p", *b" p ", *b"pat"];
-        rec.attribute_conflicts.push(AttributeConflictRecord {
-            attribute_key: "email".into(),
-            survivor_value_blob: b"survivor".to_vec(),
-            merged_value_blob: b"merged".to_vec(),
-            policy: conflict_policy::SURVIVOR_WINS,
-            outcome: conflict_outcome::KEPT_SURVIVOR,
-        });
-        rec.mention_count_added = 17;
+        rec.statements_rerouted = 2;
+        rec.relations_rerouted = 1;
+        rec.moved_classes = vec![
+            ClassMove {
+                class_type_id: 41,
+                survivor_had: 0,
+            },
+            ClassMove {
+                class_type_id: 42,
+                survivor_had: 1,
+            },
+        ];
         rec
     }
 
@@ -320,8 +461,20 @@ mod tests {
     fn merge_record_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-        let rec = sample_record();
-        let key = (rec.merged_at_unix_nanos, rec.merge_id_bytes);
+        let mut rec = sample_record();
+        rec.settled_relations.push(RelationSettlement::new(
+            [1; 16],
+            [2; 16],
+            None,
+            None,
+            Some(42),
+        ));
+        let key = (
+            1u32,
+            [7u8; 16],
+            rec.merged_at_unix_nanos,
+            rec.merge_id_bytes,
+        );
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -333,14 +486,17 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(MERGE_LOG_TABLE).unwrap();
         let got = t.get(&key).unwrap().unwrap().value();
+        assert_eq!(got.settled_relations, rec.settled_relations);
         assert_eq!(got, rec);
         assert_eq!(got.survivor(), rec.survivor());
         assert_eq!(got.merged(), rec.merged());
         assert_eq!(got.merge_id(), rec.merge_id());
         assert!(!got.is_finalized());
         assert!(!got.is_unmerged());
-        assert_eq!(got.aliases_added.len(), 2);
-        assert_eq!(got.attribute_conflicts.len(), 1);
+        // A merge records no name diff: an entity's names live on its
+        // mentions and a merge moves none of them.
+        assert_eq!(got.statements_rerouted, 2);
+        assert_eq!(got.relations_rerouted, 1);
     }
 
     #[test]
@@ -348,7 +504,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let mut rec = sample_record();
-        let key = (rec.merged_at_unix_nanos, rec.merge_id_bytes);
+        let key = (
+            1u32,
+            [7u8; 16],
+            rec.merged_at_unix_nanos,
+            rec.merge_id_bytes,
+        );
 
         // Insert the merge audit.
         {
@@ -392,7 +553,7 @@ mod tests {
             rerouted_statement_ids: vec![[1u8; 16], [2u8; 16]],
             rerouted_relation_ids: vec![[3u8; 16]],
         };
-        let key = (merge_id_bytes, 0u32);
+        let key = (1u32, [7u8; 16], merge_id_bytes, 0u32);
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -437,8 +598,16 @@ mod tests {
         {
             let mut t = wtxn.open_table(MERGE_LOG_TABLE).unwrap();
             for rec in &recs {
-                t.insert(&(rec.merged_at_unix_nanos, rec.merge_id_bytes), rec)
-                    .unwrap();
+                t.insert(
+                    &(
+                        1u32,
+                        [7u8; 16],
+                        rec.merged_at_unix_nanos,
+                        rec.merge_id_bytes,
+                    ),
+                    rec,
+                )
+                .unwrap();
             }
         }
         wtxn.commit().unwrap();

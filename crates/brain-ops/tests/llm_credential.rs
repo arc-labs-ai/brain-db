@@ -1,0 +1,719 @@
+//! LLM_CREDENTIAL_PUT / GET / DELETE / VERIFY, through `dispatch`.
+//!
+//! These go through `dispatch` rather than calling the handlers directly,
+//! because the controls worth testing are not all in the handler: the
+//! permission bit is enforced by the dispatcher, and the transport guard
+//! reads a field the connection layer stamps onto the caller. Testing the
+//! handler alone would assert the easy half.
+//!
+//! What each case pins:
+//!
+//! - a key without `LLM_CREDENTIAL` cannot register, read, revoke or verify,
+//!   even holding every other permission
+//! - a plaintext key is refused over a connection whose transport does not
+//!   protect its contents
+//! - a read never returns anything a key can be rebuilt from
+//! - a tenant sees only their own credential
+
+use brain_core::SpaceId;
+use brain_metadata::api_keys::bits;
+use brain_metadata::llm_credential::CredentialWrite;
+use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+use brain_metadata::tables::scope::DeclScope;
+use brain_ops::{OpError, RequestCaller};
+use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::{
+    LlmCredentialDeleteRequest, LlmCredentialGetRequest, LlmCredentialPutRequest, VerifyOutcome,
+};
+
+#[path = "llm_credential/fixture.rs"]
+mod fixture;
+use fixture::{build_ctx, caller, intern, put_with, send, verify_body, KEY, NS};
+
+const OTHER_NS: &str = "globex";
+
+fn put_body(api_key: &str) -> RequestBody {
+    put_with(
+        "openai",
+        "acme-public",
+        "https://api.openai.com/v1",
+        api_key,
+    )
+}
+
+fn get_body() -> RequestBody {
+    RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None })
+}
+
+fn delete_body() -> RequestBody {
+    RequestBody::LlmCredentialDelete(LlmCredentialDeleteRequest { act_as: None })
+}
+
+// ---------------------------------------------------------------------------
+// The permission bit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_credential_op_needs_the_llm_credential_bit() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        // Everything except LLM_CREDENTIAL: a key that can write memories,
+        // upload schemas and call admin ops still cannot touch the
+        // credential that pays for processing those memories.
+        let without = bits::FULL & !bits::LLM_CREDENTIAL;
+        for (label, body) in [
+            ("put", put_body(KEY)),
+            ("get", get_body()),
+            ("delete", delete_body()),
+            ("verify", verify_body()),
+        ] {
+            let err = send(&ctx, caller(NS, without), body)
+                .await
+                .expect_err("must be refused");
+            assert!(
+                matches!(err, OpError::Unauthorized(_)),
+                "{label}: expected Unauthorized, got {err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn the_bit_is_not_part_of_an_ordinary_write_key() {
+    // Asserted on the constants rather than through dispatch: the risk is a
+    // future edit folding the bit into a convenience bundle, which no
+    // behavioural test would notice until a write key could rotate a
+    // tenant's provider credential.
+    assert_eq!(bits::STANDARD_SPACE & bits::LLM_CREDENTIAL, 0);
+    assert_eq!(bits::READ_WRITE & bits::LLM_CREDENTIAL, 0);
+    assert_eq!(bits::READ_ONLY & bits::LLM_CREDENTIAL, 0);
+    assert_ne!(bits::FULL & bits::LLM_CREDENTIAL, 0);
+}
+
+#[test]
+fn a_delegated_op_can_never_register_a_credential() {
+    // A delegated caller's permissions are `grant & delegator & DELEGABLE`
+    // and nothing else, and LLM_CREDENTIAL is not delegable — so no grant a
+    // trusted front door can send produces the bit.
+    assert_eq!(bits::DELEGABLE & bits::LLM_CREDENTIAL, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The transport guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_plaintext_key_is_refused_over_an_unprotected_transport() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let cleartext = RequestCaller::from_scope(
+            SpaceId::derive_from_string(NS, "default"),
+            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+            NS.into(),
+            bits::FULL,
+        ); // no `with_confidential_transport`
+
+        let err = send(&ctx, cleartext, put_body(KEY))
+            .await
+            .expect_err("a key must not cross an unprotected connection");
+        assert!(matches!(err, OpError::Unauthorized(_)), "{err:?}");
+    });
+}
+
+#[test]
+fn the_reads_do_not_require_a_protected_transport() {
+    // Only PUT carries key material. Gating the reads too would make a
+    // credential unreadable over a connection it was never at risk on.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let cleartext = RequestCaller::from_scope(
+            SpaceId::derive_from_string(NS, "default"),
+            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+            NS.into(),
+            bits::FULL,
+        );
+        send(&ctx, cleartext, get_body())
+            .await
+            .expect("a read is not gated on the transport");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Register, read, revoke
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_provider_key_shorter_than_eight_characters_is_rejected() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let err = send(&ctx, caller(NS, bits::FULL), put_body("sk-1234"))
+            .await
+            .expect_err("a short provider key must be rejected");
+        assert!(
+            matches!(err, OpError::InvalidRequest(ref message) if message.contains("at least 8 characters")),
+            "expected a clear InvalidRequest, got {err:?}"
+        );
+    });
+}
+
+#[test]
+fn a_normal_length_provider_key_is_accepted() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect("a normal-length provider key must be accepted");
+    });
+}
+
+#[test]
+fn a_registered_credential_reads_back_without_its_key() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let put = send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect("register");
+        let ResponseBody::LlmCredentialPut(put) = put else {
+            panic!("wrong response body");
+        };
+        assert_eq!(put.kind, "openai");
+        assert_eq!(put.provider, "acme-public");
+        assert_eq!(put.base_url, "https://api.openai.com/v1");
+        assert_eq!(put.model, "gpt-4.1-mini");
+        assert!(!put.replaced, "a first registration displaces nothing");
+
+        let got = send(&ctx, caller(NS, bits::FULL), get_body())
+            .await
+            .expect("read");
+        let ResponseBody::LlmCredentialGet(got) = got else {
+            panic!("wrong response body");
+        };
+        let view = got.credential.expect("a credential is installed");
+
+        // The whole contract of the read path: nothing it returns can
+        // reconstruct the key.
+        let rendered = format!("{view:?}");
+        assert!(!rendered.contains(KEY), "{rendered}");
+        assert!(!rendered.contains("not-a-real"), "{rendered}");
+        assert_eq!(view.fingerprint, "…-key");
+    });
+}
+
+#[test]
+fn registering_again_reports_that_it_replaced_one() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect("first");
+        let again = send(&ctx, caller(NS, bits::FULL), put_body("sk-test-rotated"))
+            .await
+            .expect("rotate");
+        let ResponseBody::LlmCredentialPut(again) = again else {
+            panic!("wrong response body");
+        };
+        assert!(again.replaced, "a rotation must be distinguishable");
+    });
+}
+
+#[test]
+fn a_keyless_put_only_changes_the_installed_model() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let model_only = |kind: &str, provider: &str, base_url: &str| {
+            RequestBody::LlmCredentialPut(LlmCredentialPutRequest {
+                kind: kind.into(),
+                provider: provider.into(),
+                base_url: base_url.into(),
+                model: "gpt-updated".into(),
+                api_key: None,
+                act_as: None,
+            })
+        };
+        let base = "https://api.openai.com/v1";
+        let unchanged_identity = || model_only("openai", "acme-public", base);
+        let err = send(&ctx, caller(NS, bits::FULL), unchanged_identity())
+            .await
+            .expect_err("initial registration requires a key");
+        assert!(matches!(err, OpError::LlmCredentialBaseUrlKeyRequired));
+
+        let ResponseBody::LlmCredentialPut(before) =
+            send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+                .await
+                .unwrap()
+        else {
+            panic!("wrong response body");
+        };
+        for attempt in [
+            model_only("openai", "acme-public", "https://other.example/v1"),
+            model_only(
+                "openai",
+                "acme-public",
+                "https://api.openai.com/v1/alternate",
+            ),
+            model_only("anthropic", "acme-public", base),
+            model_only("openai", "other-label", base),
+        ] {
+            let err = send(&ctx, caller(NS, bits::FULL), attempt)
+                .await
+                .expect_err("the stored provider identity and URL must match");
+            assert!(matches!(err, OpError::LlmCredentialBaseUrlKeyRequired));
+        }
+
+        let cleartext = RequestCaller::from_scope(
+            SpaceId::derive_from_string(NS, "default"),
+            [0u8; 16],
+            brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
+            NS.into(),
+            bits::FULL,
+        );
+        assert!(matches!(
+            send(&ctx, cleartext, unchanged_identity()).await,
+            Err(OpError::Unauthorized(_))
+        ));
+        let ResponseBody::LlmCredentialGet(current) =
+            send(&ctx, caller(NS, bits::FULL), get_body())
+                .await
+                .unwrap()
+        else {
+            panic!("wrong response body");
+        };
+        assert_eq!(current.credential.unwrap().model, before.model);
+
+        let ResponseBody::LlmCredentialPut(after) = send(
+            &ctx,
+            caller(NS, bits::FULL),
+            model_only("openai", "acme-public", "https://API.OPENAI.COM:443/v1/"),
+        )
+        .await
+        .unwrap() else {
+            panic!("wrong response body");
+        };
+        assert!(after.replaced);
+        assert_eq!(after.model, "gpt-updated");
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.provider, before.provider);
+        assert_eq!(after.base_url, before.base_url);
+        assert_eq!(after.fingerprint, before.fingerprint);
+        assert_eq!(after.created_at_unix_nanos, before.created_at_unix_nanos);
+    });
+}
+
+#[test]
+fn a_delete_reports_whether_anything_was_revoked() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let nothing = send(&ctx, caller(NS, bits::FULL), delete_body())
+            .await
+            .expect("delete");
+        let ResponseBody::LlmCredentialDelete(nothing) = nothing else {
+            panic!("wrong response body");
+        };
+        assert!(!nothing.existed, "nothing was there to revoke");
+
+        send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect("register");
+        let revoked = send(&ctx, caller(NS, bits::FULL), delete_body())
+            .await
+            .expect("delete");
+        let ResponseBody::LlmCredentialDelete(revoked) = revoked else {
+            panic!("wrong response body");
+        };
+        assert!(revoked.existed);
+    });
+}
+
+#[test]
+fn one_tenants_credential_is_invisible_to_another() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+        intern(&ctx, &metadata, OTHER_NS);
+
+        send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect("register for acme");
+
+        // The namespace a credential belongs to comes from the caller's key,
+        // never from the request, so there is nothing for a second tenant to
+        // point at acme's row with.
+        let got = send(&ctx, caller(OTHER_NS, bits::FULL), get_body())
+            .await
+            .expect("read");
+        let ResponseBody::LlmCredentialGet(got) = got else {
+            panic!("wrong response body");
+        };
+        assert!(
+            got.credential.is_none(),
+            "a tenant resolves only its own credential"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scope
+// ---------------------------------------------------------------------------
+//
+// There is nothing left to test here. A credential belongs to a namespace and
+// there is no narrower scope to ask for: the requests carry no scope selector,
+// so the refusal this file used to assert is now unrepresentable rather than
+// merely rejected. The namespace a key lands in comes from the authenticated
+// caller, which `a_key_is_scoped_to_its_namespace` below covers.
+
+// ---------------------------------------------------------------------------
+// Verify
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verifying_an_absent_credential_reports_the_missing_credential_error() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let err = send(&ctx, caller(NS, bits::FULL), verify_body())
+            .await
+            .expect_err("no credential was registered");
+        assert!(matches!(err, OpError::LlmCredentialMissing { .. }));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A deployment with no store
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_deployment_with_no_store_refuses_rather_than_pretending() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        let ctx = ctx.with_llm_credentials(None);
+        intern(&ctx, &metadata, NS);
+
+        let err = send(&ctx, caller(NS, bits::FULL), put_body(KEY))
+            .await
+            .expect_err("a key that cannot be persisted must not be accepted");
+        assert!(
+            matches!(err, OpError::CapabilityNotEnabled { .. }),
+            "{err:?}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The dialect and the endpoint are separate, and both are the tenant's
+// ---------------------------------------------------------------------------
+
+/// The defect this closes: a chat credential saying `openai` used to reach a
+/// hardcoded vendor host, so a tenant could not say "OpenAI dialect, my host".
+#[test]
+fn a_tenant_names_the_dialect_and_their_own_host_separately() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with(
+                "openai",
+                "acme-azure-west",
+                "https://acme-eu.openai.azure.example/openai/v1",
+                KEY,
+            ),
+        )
+        .await
+        .expect("an OpenAI-dialect endpoint on the tenant's own host");
+
+        let got = send(&ctx, caller(NS, bits::FULL), get_body())
+            .await
+            .expect("read");
+        let ResponseBody::LlmCredentialGet(got) = got else {
+            panic!("wrong response body");
+        };
+        let view = got.credential.expect("a credential is installed");
+        assert_eq!(view.kind, "openai", "the dialect frames the request");
+        assert_eq!(
+            view.base_url, "https://acme-eu.openai.azure.example/openai/v1",
+            "no vendor host may be substituted for the one the tenant named"
+        );
+        assert_eq!(
+            view.provider, "acme-azure-west",
+            "`provider` is the tenant's own label"
+        );
+        assert!(
+            !format!("{view:?}").contains(KEY),
+            "a read must not render the key"
+        );
+    });
+}
+
+/// Two namespaces on one dialect reach two hosts. Onboarding either needs no
+/// restart and nothing in a config file.
+#[test]
+fn two_tenants_on_one_dialect_reach_different_hosts() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+        intern(&ctx, &metadata, OTHER_NS);
+
+        send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with(
+                "openai",
+                "mine",
+                "https://acme.openai.azure.example/v1",
+                KEY,
+            ),
+        )
+        .await
+        .expect("the first tenant's endpoint");
+        send(
+            &ctx,
+            caller(OTHER_NS, bits::FULL),
+            put_with("openai", "mine", "https://api.openai.com/v1", KEY),
+        )
+        .await
+        .expect("the second tenant's endpoint");
+
+        for (ns, expected) in [
+            (NS, "https://acme.openai.azure.example/v1"),
+            (OTHER_NS, "https://api.openai.com/v1"),
+        ] {
+            let got = send(&ctx, caller(ns, bits::FULL), get_body())
+                .await
+                .expect("read");
+            let ResponseBody::LlmCredentialGet(got) = got else {
+                panic!("wrong response body");
+            };
+            assert_eq!(
+                got.credential.expect("installed").base_url,
+                expected,
+                "{ns} must reach its own host"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_dialect_this_build_cannot_frame_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        for kind in ["azure", "gemini", "OpenAI", ""] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with(kind, "mine", "https://api.openai.com/v1", KEY),
+            )
+            .await
+            .expect_err("an unknown dialect must be refused");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref m) if m.contains("kind") && m.contains("anthropic")),
+                "`{kind}` must be refused naming the dialects served, got {err:?}"
+            );
+        }
+    });
+}
+
+/// A key is never sent over a connection anything on the path can read. The
+/// loopback is the exception, because that is a local engine.
+#[test]
+fn hosted_credentials_refuse_cleartext_even_on_loopback() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        for base in ["http://llm.acme.example/v1", "http://localhost:8000/v1"] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base, KEY),
+            )
+            .await
+            .expect_err("hosted credentials require HTTPS");
+            assert!(
+                matches!(err, OpError::InvalidRequest(ref detail) if detail.contains("allowed scheme"))
+            );
+        }
+    });
+}
+
+#[test]
+fn an_endpoint_that_is_not_an_absolute_url_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        for base_url in ["api.openai.com/v1", "", "ftp://api.openai.com/v1", "/v1"] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base_url, KEY),
+            )
+            .await
+            .expect_err("a base URL that carries no request must be refused");
+            assert!(
+                matches!(err, OpError::InvalidRequest(_)),
+                "`{base_url}` must be refused, got {err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_registration_with_no_label_is_refused() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let err = send(
+            &ctx,
+            caller(NS, bits::FULL),
+            put_with("openai", "   ", "https://api.openai.com/v1", KEY),
+        )
+        .await
+        .expect_err("an empty label must be refused");
+        assert!(
+            matches!(err, OpError::InvalidRequest(ref m) if m.contains("provider")),
+            "expected a refusal naming `provider`, got {err:?}"
+        );
+    });
+}
+
+/// A vendor host serves its API under a version segment and the registered
+/// base URL is the whole prefix, so the host alone addresses no route. The
+/// tenant learns it here, where they paste it, and is told what to paste.
+#[test]
+fn a_vendor_endpoint_without_its_version_segment_is_refused_naming_the_url_that_works() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        for (kind, base_url, corrected) in [
+            (
+                "anthropic",
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/",
+                "https://api.openai.com/v1",
+            ),
+        ] {
+            let err = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with(kind, "mine", base_url, KEY),
+            )
+            .await
+            .expect_err("a vendor host with no version segment must be refused");
+            let OpError::InvalidRequest(message) = &err else {
+                panic!("`{base_url}` must be refused as an invalid request, got {err:?}");
+            };
+            assert!(
+                message.contains(corrected),
+                "the refusal must name `{corrected}`, got {message}"
+            );
+        }
+    });
+}
+
+/// A proxy, a gateway or a local engine lays its paths out as it pleases, and
+/// what the tenant registered is what a request is built from.
+#[test]
+fn a_deployment_that_is_not_a_vendor_host_keeps_whatever_path_it_names() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        for base_url in [
+            "https://gateway.acme.example/anthropic",
+            "https://acme.openai.azure.com/openai/v1",
+            " HTTPS://PROVIDER.EXAMPLE:443/inference/v1/ ",
+        ] {
+            let out = send(
+                &ctx,
+                caller(NS, bits::FULL),
+                put_with("openai", "mine", base_url, KEY),
+            )
+            .await
+            .expect("a deployment laying out its own paths must be accepted");
+            let ResponseBody::LlmCredentialPut(out) = out else {
+                panic!("wrong response body");
+            };
+            assert_eq!(
+                out.base_url,
+                base_url
+                    .trim()
+                    .replace("HTTPS://PROVIDER.EXAMPLE:443", "https://provider.example")
+                    .trim_end_matches('/'),
+                "the registered prefix is stored in canonical form"
+            );
+        }
+    });
+}
+
+/// A credential already in the store is held to registration's own rules, so
+/// a verdict on an endpoint that carries no request names the URL that does
+/// rather than blaming the key or the model.
+#[test]
+fn verifying_a_stored_endpoint_the_url_rules_refuse_names_the_url_that_works() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let (_dir, ctx, metadata) = build_ctx();
+        intern(&ctx, &metadata, NS);
+
+        let store = ctx.llm_credentials.clone().expect("a credential store");
+        store
+            .put(
+                DeclScope::base(NS),
+                CredentialWrite {
+                    purpose: CredentialPurpose::Chat,
+                    kind: ProviderKind::Anthropic,
+                    provider: "mine",
+                    base_url: "https://api.anthropic.com",
+                    model: "claude-opus-5-5",
+                    api_key: KEY,
+                },
+                0,
+            )
+            .expect("the store holds the row");
+
+        let out = send(&ctx, caller(NS, bits::FULL), verify_body())
+            .await
+            .expect("verify answers");
+        let ResponseBody::LlmCredentialVerify(out) = out else {
+            panic!("wrong response body");
+        };
+        assert_eq!(out.outcome, VerifyOutcome::RefusedByPolicy);
+        assert_eq!(out.provider, "mine");
+        let detail = out.detail.expect("a verdict naming what to fix");
+        assert!(
+            detail.contains("https://api.anthropic.com/v1"),
+            "the verdict must name the URL that works, got {detail}"
+        );
+    });
+}

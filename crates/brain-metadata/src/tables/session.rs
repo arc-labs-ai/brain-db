@@ -11,6 +11,84 @@
 
 use redb::TableDefinition;
 
+#[cfg(target_os = "linux")]
+use redb::ReadableTable;
+
+/// Apply-order tail of each session in the generation's own registry. A
+/// session deletion removes its display row and keeps this high-water mark.
+const SESSION_ORDINALS: TableDefinition<[u8; 28], (u64, [u8; 16])> =
+    TableDefinition::new("__session_ordinals");
+
+pub fn materialize_session_ordinals(txn: &redb::WriteTransaction) -> Result<(), redb::TableError> {
+    txn.open_table(SESSION_ORDINALS)?;
+    Ok(())
+}
+
+/// Remove the append-order tails owned by one space.
+pub fn purge_session_ordinals(
+    txn: &redb::WriteTransaction,
+    scope: super::scope::RowScope,
+) -> Result<(), redb::TableError> {
+    let (lo, hi) = session_range_bounds(scope.namespace_id, scope.space_id_bytes);
+    let mut table = txn.open_table(SESSION_ORDINALS)?;
+    for entry in table.extract_if(lo..=hi, |_, _| true)? {
+        entry?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub mod ordinal_fixture {
+    use super::SESSION_ORDINALS;
+    use redb::{
+        ReadTransaction, ReadableTable, ReadableTableMetadata, TableError, WriteTransaction,
+    };
+
+    pub fn insert(txn: &WriteTransaction, key: [u8; 28], tail: (u64, [u8; 16])) {
+        txn.open_table(SESSION_ORDINALS)
+            .expect("open session ordinals")
+            .insert(key, tail)
+            .expect("insert session ordinal");
+    }
+
+    pub fn get(txn: &ReadTransaction, key: [u8; 28]) -> Option<(u64, [u8; 16])> {
+        txn.open_table(SESSION_ORDINALS)
+            .expect("open session ordinals")
+            .get(key)
+            .expect("read session ordinal")
+            .map(|tail| tail.value())
+    }
+
+    pub fn count(txn: &ReadTransaction) -> Result<u64, TableError> {
+        Ok(txn.open_table(SESSION_ORDINALS)?.len()?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn append_session_turn(
+    txn: &redb::WriteTransaction,
+    row: &super::memory::MemoryMetadata,
+) -> Result<(u64, Option<[u8; 16]>), brain_storage::recovery::MetadataSinkError> {
+    use crate::recovery::memory::exchange_storage_error;
+    use brain_storage::recovery::MetadataSinkError;
+
+    let key = session_key(row.namespace_id, row.space_id_bytes, row.session_id);
+    let mut ordinals = txn
+        .open_table(SESSION_ORDINALS)
+        .map_err(exchange_storage_error)?;
+    let previous = ordinals
+        .get(key)
+        .map_err(exchange_storage_error)?
+        .map(|tail| tail.value());
+    let ordinal = previous
+        .map_or(Some(1), |(ordinal, _)| ordinal.checked_add(1))
+        .ok_or_else(|| MetadataSinkError::Corruption("session ordinal exhausted".into()))?;
+    ordinals
+        .insert(key, (ordinal, row.memory_id_bytes))
+        .map_err(exchange_storage_error)?;
+    Ok((ordinal, previous.map(|(_, id)| id)))
+}
+
 /// `(namespace_id, space_id, session_id)` → full [`SessionMetadata`].
 /// Key is the 28-byte `[ns (4, BE) | space (16) | session_id (8, BE)]`
 /// composite.
@@ -24,11 +102,6 @@ pub const SESSIONS_TABLE: TableDefinition<'static, [u8; 28], SessionMetadata> =
 /// (8, BE)]` composite.
 pub const SESSION_BY_SCOPE_TABLE: TableDefinition<'static, [u8; 36], ()> =
     TableDefinition::new("session_by_scope");
-
-/// The default session (`session_id = 0`). Present implicitly for every
-/// space; memories encoded without an explicit session land here. It is
-/// never deletable.
-pub const DEFAULT_SESSION_ID: u64 = 0;
 
 /// Build the 28-byte `(namespace, space, session)` record key.
 #[must_use]
@@ -86,8 +159,7 @@ pub struct SessionMetadata {
     pub last_active_unix_nanos: u64,
     /// Optional caller-supplied display title.
     pub title: Option<String>,
-    /// Denormalized live memory count; display-only, reconciled by the
-    /// counter-reconcile maintenance worker.
+    /// Denormalized live memory count, saturated at `u32::MAX`.
     pub memory_count: u32,
 }
 
@@ -139,7 +211,7 @@ impl redb::Value for SessionMetadata {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use redb::{Database, ReadableDatabase};
+    use redb::{Database, ReadableDatabase, ReadableTable};
 
     fn fresh_db(dir: &tempfile::TempDir) -> Database {
         Database::create(dir.path().join("test.redb")).expect("create redb")

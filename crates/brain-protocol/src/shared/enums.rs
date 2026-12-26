@@ -1,5 +1,6 @@
 //! Foundational wire-domain enums for response bodies plus the
-//! ErrorCategoryWire / ErrorCodeWire mirrors of `crate::error`'s
+//! ErrorCategoryWire / ErrorCodeWire vocabularies for the open integer
+//! classification fields in ERROR frames and mirrors of `crate::error`'s
 //! `#[non_exhaustive]` types.
 
 use crate::error::{ErrorCategory, ErrorCode};
@@ -51,6 +52,7 @@ pub enum RetrieverNameWire {
     Semantic = 0,
     Lexical = 1,
     Graph = 2,
+    Statement = 3,
 }
 
 /// — `PlanResponseFrame::PlanStatus` (set on the final frame
@@ -117,15 +119,6 @@ pub enum EventType {
     StatementTombstoned = 24,
     RelationCreated = 25,
     RelationSuperseded = 26,
-    /// One *stage* of a write's pipeline completed. The same envelope
-    /// is published by every background worker (auto-edge, temporal-
-    /// edge, extractor, HyPE) once it has committed its derived phases
-    /// for a memory. Subscribers waiting on a write's completion count
-    /// down their `pending_stages` checklist as `StageCompleted`
-    /// events arrive. `stage_payload` carries the per-stage detail
-    /// (extractor counts + audit status, edge stages: the count of
-    /// edges written, etc.).
-    StageCompleted = 27,
     SchemaUpdated = 29,
     /// Appended after `SchemaUpdated` to preserve the stable
     /// discriminants of prior variants.
@@ -138,14 +131,44 @@ pub enum EventType {
     EdgeAdded = 31,
     EdgeRemoved = 32,
     EdgeSuperseded = 33,
+    Lifecycle = 34,
+    Lagged = 35,
+    Superseded = 36,
+    Restored = 37,
 }
 
-/// Background stage a write triggers. A write submission runs N
-/// foreground phases inside `submit()`'s wtxn (caller blocks) plus M
-/// background stages that workers drain (caller doesn't block, but
-/// may opt in via `--wait`). The ack lists the stages this write
-/// queued so a client knows which `StageCompleted` events to wait
-/// for.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum LifecycleStage {
+    Extraction = 0,
+    EntityResolution = 1,
+    StatementIndexing = 2,
+    LexicalPublication = 3,
+    StatementVectors = 4,
+    AutoEdges = 5,
+    TemporalEdges = 6,
+    /// The memory's embedding, written after its acknowledgement.
+    Embedding = 7,
+}
+
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum LifecycleFailureCause {
+    PermanentProviderFailure = 0,
+    RetryExhausted = 1,
+    PublicationFailed = 2,
+    InvalidData = 3,
+}
+
+/// Background stage a write triggers. A write submission runs its
+/// foreground phases inside `submit()`'s wtxn (caller blocks) plus the
+/// background stages that workers drain (caller doesn't block). The ack
+/// lists the stages this write queued; their progress reaches a
+/// subscriber as the write's settlement lifecycle events.
 #[derive(
     Clone,
     Copy,
@@ -165,118 +188,12 @@ pub enum StageKind {
     /// Entities, statements, relations extracted from memory text via
     /// the three-tier pipeline (pattern → classifier → LLM).
     Extractor = 2,
-    /// Hypothetical questions generated for the new memory (write-time
-    /// HyPE), embedded and inserted into the memory HNSW index.
-    Hype = 3,
+    /// The memory's embedding, written after its acknowledgement; meaning
+    /// reads and similarity edges see the memory once it completes.
+    Embedding = 3,
 }
 
-/// Verdict of a completed stage. Carried on every `StageCompleted`
-/// event so a client can distinguish "ran and produced output" from
-/// "ran but had nothing to produce" from "failed."
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StageOutcome {
-    /// Stage produced at least one derived item.
-    Ok = 0,
-    /// Stage ran cleanly but produced nothing (e.g. zero-vector input
-    /// for auto-edge, no extractable content for extractor). Distinct
-    /// from `Ok` so wait helpers can show "completed, nothing to add."
-    Empty = 1,
-    /// Stage errored. The wait helper still unblocks; the failure
-    /// reason lives on the per-stage payload (`StagePayload::*`).
-    Failed = 2,
-}
-
-/// Per-stage detail sidecar on `StageCompleted` events. Discriminated
-/// by [`StageKind`] but kept as a flat enum so subscribers can
-/// destructure without first reading the parent stage_kind byte.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum StagePayload {
-    AutoEdge(StageAutoEdgePayload),
-    TemporalEdge(StageTemporalEdgePayload),
-    Extractor(StageExtractorPayload),
-    Hype(StageHypePayload),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageAutoEdgePayload {
-    /// How many `SimilarTo` rows the worker wrote.
-    pub edges_written: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageTemporalEdgePayload {
-    /// How many `FollowedBy` rows the worker wrote.
-    pub edges_written: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageHypePayload {
-    /// How many hypothetical questions were embedded, persisted, and
-    /// inserted into the memory HNSW index.
-    pub questions_written: u32,
-    /// LLM micro-USD spent generating the questions (`0` on a cache
-    /// hit).
-    pub cost_micro_usd: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageExtractorPayload {
-    pub entity_count: u32,
-    pub statement_count: u32,
-    pub relation_count: u32,
-    pub audit_status: StageAuditStatus,
-    /// Populated only when `audit_status == Failed`. Empty otherwise.
-    pub error_message: String,
-}
-
-/// Audit verdict for an extractor stage. Mirrors the worker's
-/// internal `pipeline_status` byte. Distinct from [`StageOutcome`]
-/// because the extractor pipeline has more granularity than the
-/// generic three-state outcome — `PartiallyApplied` is a per-tier
-/// concern that doesn't make sense for the edge stages.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StageAuditStatus {
-    /// Every enabled tier ran cleanly and writes committed.
-    Succeeded = 0,
-    /// One or more tiers failed; surviving tiers still committed
-    /// their items. Counts reflect what landed.
-    PartiallyApplied = 1,
-    /// All tiers failed or the apply path errored; nothing landed.
-    Failed = 2,
-    /// Worker ran but had nothing to commit (no extractors
-    /// registered, or every tier returned zero items).
-    Skipped = 3,
-}
-
-/// — `IntegrityIssue::IntegrityIssueType`.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum IntegrityIssueType {
-    VectorCorruption,
-    TextCorruption,
-    StaleEdge,
-    OrphanIndex,
-    SchemaVersionMismatch,
-    Other(String),
-}
-
-/// — `AdminMigrateEmbeddingsResponseFrame::MigrationStatus`.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum MigrationStatus {
-    InProgress,
-    Completed,
-    Failed(String),
-    Cancelled,
-}
-
-/// Wire-encoded mirror of [`crate::error::ErrorCategory`]. The
-/// canonical type is intentionally `#[non_exhaustive]` for forward-
-/// compatibility, so the wire needs a closed mirror with a stable repr.
+/// Wire classifications for errors.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -291,6 +208,7 @@ pub enum ErrorCategoryWire {
     ResourceExhausted = 6,
     Internal = 7,
     Unavailable = 8,
+    OperatorIntervention = 9,
 }
 
 impl From<ErrorCategory> for ErrorCategoryWire {
@@ -305,6 +223,7 @@ impl From<ErrorCategory> for ErrorCategoryWire {
             ErrorCategory::ResourceExhausted => Self::ResourceExhausted,
             ErrorCategory::Internal => Self::Internal,
             ErrorCategory::Unavailable => Self::Unavailable,
+            ErrorCategory::OperatorIntervention => Self::OperatorIntervention,
         }
     }
 }
@@ -321,12 +240,33 @@ impl From<ErrorCategoryWire> for ErrorCategory {
             ErrorCategoryWire::ResourceExhausted => Self::ResourceExhausted,
             ErrorCategoryWire::Internal => Self::Internal,
             ErrorCategoryWire::Unavailable => Self::Unavailable,
+            ErrorCategoryWire::OperatorIntervention => Self::OperatorIntervention,
         }
     }
 }
 
-/// Wire-encoded mirror of [`crate::error::ErrorCode`]. Numeric repr
-/// is stable; this is the *wire* representation.
+/// Decode a wire category discriminant.
+impl TryFrom<u8> for ErrorCategoryWire {
+    type Error = u8;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Protocol),
+            1 => Ok(Self::Authentication),
+            2 => Ok(Self::Authorization),
+            3 => Ok(Self::Validation),
+            4 => Ok(Self::NotFound),
+            5 => Ok(Self::Conflict),
+            6 => Ok(Self::ResourceExhausted),
+            7 => Ok(Self::Internal),
+            8 => Ok(Self::Unavailable),
+            9 => Ok(Self::OperatorIntervention),
+            value => Err(value),
+        }
+    }
+}
+
+/// Stable numeric codes carried in ERROR payloads.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -337,15 +277,11 @@ pub enum ErrorCodeWire {
     BadHeaderCrc = 0x0002,
     BadPayloadCrc = 0x0003,
     BadOpcode = 0x0004,
-    BadVersion = 0x0005,
     BadFrame = 0x0006,
     OversizePayload = 0x0007,
     ReservedFieldNonZero = 0x0008,
-    BadFlagCombination = 0x0009,
     MalformedPayload = 0x000A,
-    MalformedVector = 0x000B,
     // Connection / handshake
-    VersionNotSupported = 0x0020,
     NoSuchAuthMethod = 0x0021,
     Unauthenticated = 0x0022,
     NotAuthenticated = 0x0023,
@@ -358,18 +294,13 @@ pub enum ErrorCodeWire {
     ActAsDenied = 0x0033,
     // Validation
     InvalidArgument = 0x0040,
-    MissingRequiredField = 0x0041,
-    TextTooLarge = 0x0042,
-    TextEmpty = 0x0043,
+    InspectRowTooLarge = 0x0043,
     BadSessionId = 0x0044,
-    BadMemoryKind = 0x0045,
-    BadEdgeKind = 0x0046,
-    BadStrategyHint = 0x0047,
-    TopKOutOfRange = 0x0048,
-    BudgetTooLarge = 0x0049,
-    BadModelFingerprint = 0x004A,
     PredicateNotInSchema = 0x004B,
     RelationTypeNotInSchema = 0x004C,
+    SpaceRequired = 0x004D,
+    ExactSpaceUnsupported = 0x004E,
+    InvalidInspectCursor = 0x004F,
     // Not found
     MemoryNotFound = 0x0050,
     ContextNotFound = 0x0051,
@@ -384,13 +315,14 @@ pub enum ErrorCodeWire {
     SubscriptionLsnTooOld = 0x0064,
     CardinalityViolation = 0x0065,
     LlmCredentialMissing = 0x0066,
+    StaleInspectCursor = 0x0067,
+    LlmCredentialBaseUrlKeyRequired = 0x0068,
     // Resource exhausted
     OutOfSlots = 0x0070,
     OutOfDisk = 0x0071,
     OutOfMemory = 0x0072,
     RateLimited = 0x0073,
     StreamLimitExceeded = 0x0074,
-    ConnectionLimitExceeded = 0x0075,
     TransactionLimitExceeded = 0x0076,
     TransactionTooLarge = 0x0077,
     // Internal
@@ -408,10 +340,13 @@ pub enum ErrorCodeWire {
     RetrieverDegraded = 0x0094,
     LlmCredentialUnavailable = 0x0095,
 
+    // Operator intervention
+    ShardStorageFaulted = 0x00A0,
+    UnrecoverableInternal = 0x00A1,
+    VectorSpaceMismatch = 0x00A2,
+
     // Typed-graph error codes (0x01xx namespace; low-byte family mirrors
     // the typed-graph opcode ranges).
-    SchemaInvalid = 0x0120,
-    SchemaMigrationRequired = 0x0121,
     EntityNotFound = 0x0130,
     EntityTypeMismatch = 0x0131,
     EntityAmbiguous = 0x0132,
@@ -434,14 +369,10 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::BadHeaderCrc => Self::BadHeaderCrc,
             ErrorCode::BadPayloadCrc => Self::BadPayloadCrc,
             ErrorCode::BadOpcode => Self::BadOpcode,
-            ErrorCode::BadVersion => Self::BadVersion,
             ErrorCode::BadFrame => Self::BadFrame,
             ErrorCode::OversizePayload => Self::OversizePayload,
             ErrorCode::ReservedFieldNonZero => Self::ReservedFieldNonZero,
-            ErrorCode::BadFlagCombination => Self::BadFlagCombination,
             ErrorCode::MalformedPayload => Self::MalformedPayload,
-            ErrorCode::MalformedVector => Self::MalformedVector,
-            ErrorCode::VersionNotSupported => Self::VersionNotSupported,
             ErrorCode::NoSuchAuthMethod => Self::NoSuchAuthMethod,
             ErrorCode::Unauthenticated => Self::Unauthenticated,
             ErrorCode::NotAuthenticated => Self::NotAuthenticated,
@@ -452,18 +383,13 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::WrongShard => Self::WrongShard,
             ErrorCode::ActAsDenied => Self::ActAsDenied,
             ErrorCode::InvalidArgument => Self::InvalidArgument,
-            ErrorCode::MissingRequiredField => Self::MissingRequiredField,
-            ErrorCode::TextTooLarge => Self::TextTooLarge,
-            ErrorCode::TextEmpty => Self::TextEmpty,
+            ErrorCode::InspectRowTooLarge => Self::InspectRowTooLarge,
             ErrorCode::BadSessionId => Self::BadSessionId,
-            ErrorCode::BadMemoryKind => Self::BadMemoryKind,
-            ErrorCode::BadEdgeKind => Self::BadEdgeKind,
-            ErrorCode::BadStrategyHint => Self::BadStrategyHint,
-            ErrorCode::TopKOutOfRange => Self::TopKOutOfRange,
-            ErrorCode::BudgetTooLarge => Self::BudgetTooLarge,
-            ErrorCode::BadModelFingerprint => Self::BadModelFingerprint,
             ErrorCode::PredicateNotInSchema => Self::PredicateNotInSchema,
             ErrorCode::RelationTypeNotInSchema => Self::RelationTypeNotInSchema,
+            ErrorCode::SpaceRequired => Self::SpaceRequired,
+            ErrorCode::ExactSpaceUnsupported => Self::ExactSpaceUnsupported,
+            ErrorCode::InvalidInspectCursor => Self::InvalidInspectCursor,
             ErrorCode::MemoryNotFound => Self::MemoryNotFound,
             ErrorCode::ContextNotFound => Self::ContextNotFound,
             ErrorCode::SubscriptionNotFound => Self::SubscriptionNotFound,
@@ -476,12 +402,13 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::SubscriptionLsnTooOld => Self::SubscriptionLsnTooOld,
             ErrorCode::CardinalityViolation => Self::CardinalityViolation,
             ErrorCode::LlmCredentialMissing => Self::LlmCredentialMissing,
+            ErrorCode::LlmCredentialBaseUrlKeyRequired => Self::LlmCredentialBaseUrlKeyRequired,
+            ErrorCode::StaleInspectCursor => Self::StaleInspectCursor,
             ErrorCode::OutOfSlots => Self::OutOfSlots,
             ErrorCode::OutOfDisk => Self::OutOfDisk,
             ErrorCode::OutOfMemory => Self::OutOfMemory,
             ErrorCode::RateLimited => Self::RateLimited,
             ErrorCode::StreamLimitExceeded => Self::StreamLimitExceeded,
-            ErrorCode::ConnectionLimitExceeded => Self::ConnectionLimitExceeded,
             ErrorCode::TransactionLimitExceeded => Self::TransactionLimitExceeded,
             ErrorCode::TransactionTooLarge => Self::TransactionTooLarge,
             ErrorCode::Internal => Self::Internal,
@@ -496,9 +423,10 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::Maintenance => Self::Maintenance,
             ErrorCode::RetrieverDegraded => Self::RetrieverDegraded,
             ErrorCode::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
+            ErrorCode::ShardStorageFaulted => Self::ShardStorageFaulted,
+            ErrorCode::UnrecoverableInternal => Self::UnrecoverableInternal,
+            ErrorCode::VectorSpaceMismatch => Self::VectorSpaceMismatch,
             // Typed-graph codes (0x01xx).
-            ErrorCode::SchemaInvalid => Self::SchemaInvalid,
-            ErrorCode::SchemaMigrationRequired => Self::SchemaMigrationRequired,
             ErrorCode::EntityNotFound => Self::EntityNotFound,
             ErrorCode::EntityTypeMismatch => Self::EntityTypeMismatch,
             ErrorCode::EntityAmbiguous => Self::EntityAmbiguous,
@@ -523,14 +451,10 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::BadHeaderCrc => Self::BadHeaderCrc,
             ErrorCodeWire::BadPayloadCrc => Self::BadPayloadCrc,
             ErrorCodeWire::BadOpcode => Self::BadOpcode,
-            ErrorCodeWire::BadVersion => Self::BadVersion,
             ErrorCodeWire::BadFrame => Self::BadFrame,
             ErrorCodeWire::OversizePayload => Self::OversizePayload,
             ErrorCodeWire::ReservedFieldNonZero => Self::ReservedFieldNonZero,
-            ErrorCodeWire::BadFlagCombination => Self::BadFlagCombination,
             ErrorCodeWire::MalformedPayload => Self::MalformedPayload,
-            ErrorCodeWire::MalformedVector => Self::MalformedVector,
-            ErrorCodeWire::VersionNotSupported => Self::VersionNotSupported,
             ErrorCodeWire::NoSuchAuthMethod => Self::NoSuchAuthMethod,
             ErrorCodeWire::Unauthenticated => Self::Unauthenticated,
             ErrorCodeWire::NotAuthenticated => Self::NotAuthenticated,
@@ -541,18 +465,13 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::WrongShard => Self::WrongShard,
             ErrorCodeWire::ActAsDenied => Self::ActAsDenied,
             ErrorCodeWire::InvalidArgument => Self::InvalidArgument,
-            ErrorCodeWire::MissingRequiredField => Self::MissingRequiredField,
-            ErrorCodeWire::TextTooLarge => Self::TextTooLarge,
-            ErrorCodeWire::TextEmpty => Self::TextEmpty,
+            ErrorCodeWire::InspectRowTooLarge => Self::InspectRowTooLarge,
             ErrorCodeWire::BadSessionId => Self::BadSessionId,
-            ErrorCodeWire::BadMemoryKind => Self::BadMemoryKind,
-            ErrorCodeWire::BadEdgeKind => Self::BadEdgeKind,
-            ErrorCodeWire::BadStrategyHint => Self::BadStrategyHint,
-            ErrorCodeWire::TopKOutOfRange => Self::TopKOutOfRange,
-            ErrorCodeWire::BudgetTooLarge => Self::BudgetTooLarge,
-            ErrorCodeWire::BadModelFingerprint => Self::BadModelFingerprint,
             ErrorCodeWire::PredicateNotInSchema => Self::PredicateNotInSchema,
             ErrorCodeWire::RelationTypeNotInSchema => Self::RelationTypeNotInSchema,
+            ErrorCodeWire::SpaceRequired => Self::SpaceRequired,
+            ErrorCodeWire::ExactSpaceUnsupported => Self::ExactSpaceUnsupported,
+            ErrorCodeWire::InvalidInspectCursor => Self::InvalidInspectCursor,
             ErrorCodeWire::MemoryNotFound => Self::MemoryNotFound,
             ErrorCodeWire::ContextNotFound => Self::ContextNotFound,
             ErrorCodeWire::SubscriptionNotFound => Self::SubscriptionNotFound,
@@ -565,12 +484,13 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::SubscriptionLsnTooOld => Self::SubscriptionLsnTooOld,
             ErrorCodeWire::CardinalityViolation => Self::CardinalityViolation,
             ErrorCodeWire::LlmCredentialMissing => Self::LlmCredentialMissing,
+            ErrorCodeWire::LlmCredentialBaseUrlKeyRequired => Self::LlmCredentialBaseUrlKeyRequired,
+            ErrorCodeWire::StaleInspectCursor => Self::StaleInspectCursor,
             ErrorCodeWire::OutOfSlots => Self::OutOfSlots,
             ErrorCodeWire::OutOfDisk => Self::OutOfDisk,
             ErrorCodeWire::OutOfMemory => Self::OutOfMemory,
             ErrorCodeWire::RateLimited => Self::RateLimited,
             ErrorCodeWire::StreamLimitExceeded => Self::StreamLimitExceeded,
-            ErrorCodeWire::ConnectionLimitExceeded => Self::ConnectionLimitExceeded,
             ErrorCodeWire::TransactionLimitExceeded => Self::TransactionLimitExceeded,
             ErrorCodeWire::TransactionTooLarge => Self::TransactionTooLarge,
             ErrorCodeWire::Internal => Self::Internal,
@@ -585,9 +505,10 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::Maintenance => Self::Maintenance,
             ErrorCodeWire::RetrieverDegraded => Self::RetrieverDegraded,
             ErrorCodeWire::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
+            ErrorCodeWire::ShardStorageFaulted => Self::ShardStorageFaulted,
+            ErrorCodeWire::UnrecoverableInternal => Self::UnrecoverableInternal,
+            ErrorCodeWire::VectorSpaceMismatch => Self::VectorSpaceMismatch,
             // Typed-graph codes (0x01xx).
-            ErrorCodeWire::SchemaInvalid => Self::SchemaInvalid,
-            ErrorCodeWire::SchemaMigrationRequired => Self::SchemaMigrationRequired,
             ErrorCodeWire::EntityNotFound => Self::EntityNotFound,
             ErrorCodeWire::EntityTypeMismatch => Self::EntityTypeMismatch,
             ErrorCodeWire::EntityAmbiguous => Self::EntityAmbiguous,
@@ -604,18 +525,214 @@ impl From<ErrorCodeWire> for ErrorCode {
     }
 }
 
+/// Decode a wire error code discriminant.
+impl TryFrom<u16> for ErrorCodeWire {
+    type Error = u16;
+
+    #[allow(clippy::too_many_lines)]
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        match value {
+            0x0001 => Ok(Self::BadMagic),
+            0x0002 => Ok(Self::BadHeaderCrc),
+            0x0003 => Ok(Self::BadPayloadCrc),
+            0x0004 => Ok(Self::BadOpcode),
+            0x0006 => Ok(Self::BadFrame),
+            0x0007 => Ok(Self::OversizePayload),
+            0x0008 => Ok(Self::ReservedFieldNonZero),
+            0x000A => Ok(Self::MalformedPayload),
+            0x0021 => Ok(Self::NoSuchAuthMethod),
+            0x0022 => Ok(Self::Unauthenticated),
+            0x0023 => Ok(Self::NotAuthenticated),
+            0x0024 => Ok(Self::AuthBackendUnavailable),
+            0x0025 => Ok(Self::SessionExpired),
+            0x0030 => Ok(Self::PermissionDenied),
+            0x0031 => Ok(Self::AdminPermissionRequired),
+            0x0032 => Ok(Self::WrongShard),
+            0x0033 => Ok(Self::ActAsDenied),
+            0x0040 => Ok(Self::InvalidArgument),
+            0x0043 => Ok(Self::InspectRowTooLarge),
+            0x0044 => Ok(Self::BadSessionId),
+            0x004B => Ok(Self::PredicateNotInSchema),
+            0x004C => Ok(Self::RelationTypeNotInSchema),
+            0x004D => Ok(Self::SpaceRequired),
+            0x004E => Ok(Self::ExactSpaceUnsupported),
+            0x004F => Ok(Self::InvalidInspectCursor),
+            0x0050 => Ok(Self::MemoryNotFound),
+            0x0051 => Ok(Self::ContextNotFound),
+            0x0052 => Ok(Self::SubscriptionNotFound),
+            0x0053 => Ok(Self::SnapshotNotFound),
+            0x0054 => Ok(Self::TxnNotFound),
+            0x0060 => Ok(Self::IdempotencyConflict),
+            0x0061 => Ok(Self::TransactionConflict),
+            0x0062 => Ok(Self::TransactionTimeout),
+            0x0063 => Ok(Self::StreamIdInUse),
+            0x0064 => Ok(Self::SubscriptionLsnTooOld),
+            0x0065 => Ok(Self::CardinalityViolation),
+            0x0066 => Ok(Self::LlmCredentialMissing),
+            0x0067 => Ok(Self::StaleInspectCursor),
+            0x0068 => Ok(Self::LlmCredentialBaseUrlKeyRequired),
+            0x0070 => Ok(Self::OutOfSlots),
+            0x0071 => Ok(Self::OutOfDisk),
+            0x0072 => Ok(Self::OutOfMemory),
+            0x0073 => Ok(Self::RateLimited),
+            0x0074 => Ok(Self::StreamLimitExceeded),
+            0x0076 => Ok(Self::TransactionLimitExceeded),
+            0x0077 => Ok(Self::TransactionTooLarge),
+            0x0080 => Ok(Self::Internal),
+            0x0081 => Ok(Self::StorageError),
+            0x0082 => Ok(Self::IndexError),
+            0x0083 => Ok(Self::EmbeddingError),
+            0x0084 => Ok(Self::MetadataError),
+            0x0085 => Ok(Self::Cancelled),
+            0x0090 => Ok(Self::ShardUnavailable),
+            0x0091 => Ok(Self::Overloaded),
+            0x0092 => Ok(Self::Restarting),
+            0x0093 => Ok(Self::Maintenance),
+            0x0094 => Ok(Self::RetrieverDegraded),
+            0x0095 => Ok(Self::LlmCredentialUnavailable),
+            0x00A0 => Ok(Self::ShardStorageFaulted),
+            0x00A1 => Ok(Self::UnrecoverableInternal),
+            0x00A2 => Ok(Self::VectorSpaceMismatch),
+            0x0130 => Ok(Self::EntityNotFound),
+            0x0131 => Ok(Self::EntityTypeMismatch),
+            0x0132 => Ok(Self::EntityAmbiguous),
+            0x0133 => Ok(Self::EntityMergeConflict),
+            0x0140 => Ok(Self::StatementNotFound),
+            0x0141 => Ok(Self::StatementObjectTypeMismatch),
+            0x0142 => Ok(Self::StatementContradictsExisting),
+            0x0160 => Ok(Self::QueryTimeout),
+            0x0161 => Ok(Self::QueryOverBudget),
+            0x0170 => Ok(Self::ExtractorDisabled),
+            0x0171 => Ok(Self::ExtractorBudgetExceeded),
+            0x0172 => Ok(Self::ExtractionFailed),
+            value => Err(value),
+        }
+    }
+}
+
+/// The one stored state a claim is in, as a read reports it.
+///
+/// A read reports a *value* only from `Current`, and a caller must still
+/// check the validity window: time eligibility is not a state and is never
+/// stored, so a lapsed lease and a future plan are both `Current` claims a
+/// read declines to report.
+///
+/// `Contested` means no claim in the cell is current — the predicate's value
+/// is disputed and every contesting claim is returned carrying this state.
+/// It is the marker a caller needs to reach `STATEMENT_RESOLVE_CONFLICT`,
+/// which names the survivor by its own statement id.
+///
+/// `Unspecified` is what a frame that does not state a claim's state decodes
+/// to. It is not a state a claim can be in, and a reader must read it as
+/// "this peer did not say" rather than as `Current`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum ClaimStateWire {
+    /// Believed, and the only state a value is reported from.
+    Current = 0,
+    /// Another claim in the cell displaced it. Kept, because the record axis
+    /// answers what was believed when.
+    Superseded = 1,
+    /// The cell's value is disputed and no claim in it is current.
+    Contested = 2,
+    /// A derived claim whose evidence set changed since it was derived, so it
+    /// is not current and is pending re-derivation.
+    Stale = 3,
+    /// A claim whose evidence is all gone: not current, not deleted,
+    /// revivable.
+    Unsupported = 4,
+    /// Withdrawn by an explicit operation naming it.
+    Retracted = 5,
+    /// Declared never to have been true, rather than to have stopped being
+    /// true. A world-time read excludes the interval instead of reporting it.
+    Voided = 6,
+    /// No claim state was supplied.
+    Unspecified = 255,
+}
+
+impl Default for ClaimStateWire {
+    /// Absence of a state is `Unspecified`, never `Current`: a frame that
+    /// says nothing about a claim's currency must not be read as asserting
+    /// the claim is believed.
+    fn default() -> Self {
+        Self::Unspecified
+    }
+}
+
+impl From<brain_core::Currency> for ClaimStateWire {
+    fn from(c: brain_core::Currency) -> Self {
+        match c {
+            brain_core::Currency::Current => Self::Current,
+            brain_core::Currency::Superseded => Self::Superseded,
+            brain_core::Currency::Contested => Self::Contested,
+            brain_core::Currency::Stale => Self::Stale,
+            brain_core::Currency::Unsupported => Self::Unsupported,
+            brain_core::Currency::Retracted => Self::Retracted,
+            brain_core::Currency::Voided => Self::Voided,
+        }
+    }
+}
+
+impl ClaimStateWire {
+    /// The stored state this wire value names, or `None` when the peer named
+    /// no state. A caller that needs a state anyway must choose one itself
+    /// and say so; this conversion never invents `Current`.
+    #[must_use]
+    pub const fn to_currency(self) -> Option<brain_core::Currency> {
+        match self {
+            Self::Current => Some(brain_core::Currency::Current),
+            Self::Superseded => Some(brain_core::Currency::Superseded),
+            Self::Contested => Some(brain_core::Currency::Contested),
+            Self::Stale => Some(brain_core::Currency::Stale),
+            Self::Unsupported => Some(brain_core::Currency::Unsupported),
+            Self::Retracted => Some(brain_core::Currency::Retracted),
+            Self::Voided => Some(brain_core::Currency::Voided),
+            Self::Unspecified => None,
+        }
+    }
+
+    /// Whether a read may report a value from this state. Only `Current`
+    /// may, and the caller must still check the validity window.
+    #[must_use]
+    pub const fn reportable(self) -> bool {
+        matches!(self, Self::Current)
+    }
+
+    /// Whether this claim is one of a contested cell's disputing claims.
+    #[must_use]
+    pub const fn is_contested(self) -> bool {
+        matches!(self, Self::Contested)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::connection::handshake::AuthMethod;
     use crate::error::ErrorCode;
+    use crate::ops::memory::{
+        EdgeDirectionWire, EncodeTraceStageStatus, PlanTraceDirection, RankedItemKindWire,
+        RecallCandidateKind, RecallTraceRetrieverStatus, WaitMode,
+    };
+    use crate::shared::primitives::{EdgeKindWire, ForgetMode, MemoryKindWire};
 
     /// The BYOK contract, pinned.
     ///
     /// `LlmCredentialMissing` must be a NON-retryable category and
     /// `LlmCredentialUnavailable` a retryable one. Every published SDK decides
     /// whether to retry from this classification, so swapping them would make
-    /// a tenant with no provider key retry forever (or a transient broker blip
-    /// fail a write permanently).
+    /// a tenant with no provider key retry forever (or an unreadable
+    /// credential store fail a write permanently).
     #[test]
     fn byok_credential_codes_carry_the_right_retry_semantics() {
         use crate::error::ErrorCategory;
@@ -627,28 +744,75 @@ mod tests {
         assert_eq!(
             ErrorCode::LlmCredentialUnavailable.category(),
             ErrorCategory::Unavailable,
-            "an unreachable credential broker is transient — it must be retried"
+            "an unreadable credential store is transient — it must be retried"
         );
         assert_ne!(
             ErrorCode::LlmCredentialMissing.category(),
             ErrorCode::LlmCredentialUnavailable.category(),
             "collapsing these two is the bug this split exists to prevent"
         );
+        assert_eq!(
+            ErrorCode::LlmCredentialBaseUrlKeyRequired.category(),
+            ErrorCategory::Conflict,
+            "a keyless change of provider or Base URL is terminal until a key is supplied"
+        );
     }
 
-    /// No new `ErrorCategoryWire` variant was introduced for BYOK.
-    ///
-    /// `ErrorCategoryWire` is `repr(u8)` decoded by `serde_repr` in the Rust
-    /// SDK and a plain enum in Python; both REJECT an unknown value, so adding
-    /// a variant breaks every published 0.1.0 client. New *codes* are safe —
-    /// the SDKs type `code` as a bare number precisely so a newer server can
-    /// introduce them. This test fails if someone adds a category instead.
+    /// Category discriminants are wire values, so moving one changes what
+    /// peers decode. Add a category only when no existing one has the right
+    /// retry semantics; `OperatorIntervention` is the highest discriminant
+    /// until that bar is cleared again.
     #[test]
-    fn byok_added_no_new_wire_category() {
+    fn wire_categories_end_at_operator_intervention() {
         assert_eq!(
-            ErrorCategoryWire::Unavailable as u8,
-            8,
-            "Unavailable must remain the highest category discriminant"
+            ErrorCategoryWire::OperatorIntervention as u8,
+            9,
+            "OperatorIntervention must remain the highest category discriminant"
+        );
+    }
+
+    #[test]
+    fn response_enums_reject_unknown_values() {
+        let bytes = to_cbor_bytes(&200u8);
+        assert!(from_cbor_bytes::<RetrieverNameWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<PlanStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<ReasonStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EventType>(&bytes).is_err());
+        assert!(from_cbor_bytes::<ClaimStateWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EdgeDirectionWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<EncodeTraceStageStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RecallCandidateKind>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RecallTraceRetrieverStatus>(&bytes).is_err());
+        assert!(from_cbor_bytes::<RankedItemKindWire>(&bytes).is_err());
+        assert!(from_cbor_bytes::<PlanTraceDirection>(&bytes).is_err());
+    }
+
+    /// These values direct the server, so an unrecognised directive means the
+    /// caller requested behaviour this build does not have. Answering with a
+    /// different behaviour is worse than refusing: `ForgetMode` selects what
+    /// gets destroyed and `AuthMethod` decides how identity is proven.
+    #[test]
+    fn request_enums_reject_unknown_values() {
+        let bytes = to_cbor_bytes(&200u8);
+        assert!(
+            from_cbor_bytes::<ForgetMode>(&bytes).is_err(),
+            "unknown forget modes must not select what gets destroyed"
+        );
+        assert!(
+            from_cbor_bytes::<MemoryKindWire>(&bytes).is_err(),
+            "unknown memory kinds must not select request semantics"
+        );
+        assert!(
+            from_cbor_bytes::<EdgeKindWire>(&bytes).is_err(),
+            "unknown edge kinds must not select a graph operation"
+        );
+        assert!(
+            from_cbor_bytes::<WaitMode>(&bytes).is_err(),
+            "unknown wait modes must not select server behaviour"
+        );
+        assert!(
+            from_cbor_bytes::<AuthMethod>(&bytes).is_err(),
+            "unknown auth methods must not change how identity is proven"
         );
     }
 
@@ -662,9 +826,17 @@ mod tests {
         // category (0x006x = Conflict, 0x009x = Unavailable), so moving one
         // silently changes whether clients retry it.
         assert_eq!(ErrorCodeWire::LlmCredentialMissing as u16, 0x0066);
+        assert_eq!(
+            ErrorCodeWire::LlmCredentialBaseUrlKeyRequired as u16,
+            0x0068
+        );
         assert_eq!(ErrorCodeWire::LlmCredentialUnavailable as u16, 0x0095);
-        assert_eq!(ErrorCodeWire::SchemaInvalid as u16, 0x0120);
-        assert_eq!(ErrorCodeWire::SchemaMigrationRequired as u16, 0x0121);
+        // A faulted shard's code sits in its own 0x00Ax block because the
+        // numeric block is what assigns the category; moving it would make
+        // clients retry a dead disk again.
+        assert_eq!(ErrorCodeWire::ShardStorageFaulted as u16, 0x00A0);
+        assert_eq!(ErrorCodeWire::UnrecoverableInternal as u16, 0x00A1);
+        assert_eq!(ErrorCodeWire::VectorSpaceMismatch as u16, 0x00A2);
         assert_eq!(ErrorCodeWire::EntityNotFound as u16, 0x0130);
         assert_eq!(ErrorCodeWire::EntityTypeMismatch as u16, 0x0131);
         assert_eq!(ErrorCodeWire::EntityAmbiguous as u16, 0x0132);
@@ -688,9 +860,11 @@ mod tests {
             ErrorCode::Cancelled,
             ErrorCode::RetrieverDegraded,
             ErrorCode::LlmCredentialMissing,
+            ErrorCode::LlmCredentialBaseUrlKeyRequired,
             ErrorCode::LlmCredentialUnavailable,
-            ErrorCode::SchemaInvalid,
-            ErrorCode::SchemaMigrationRequired,
+            ErrorCode::ShardStorageFaulted,
+            ErrorCode::UnrecoverableInternal,
+            ErrorCode::VectorSpaceMismatch,
             ErrorCode::EntityNotFound,
             ErrorCode::EntityTypeMismatch,
             ErrorCode::EntityAmbiguous,
@@ -709,5 +883,92 @@ mod tests {
             let back: ErrorCode = wire.into();
             assert_eq!(code, back, "round-trip failed for {code:?}");
         }
+    }
+
+    #[test]
+    fn error_classifications_reject_unknown_values() {
+        use crate::envelope::error::ErrorResponse;
+
+        #[derive(serde::Serialize)]
+        struct ErrorFields {
+            code: u16,
+            category: u8,
+            message: &'static str,
+        }
+
+        for (code, category) in [(0xFFFE, 7), (ErrorCodeWire::Internal as u16, 250)] {
+            let bytes = to_cbor_bytes(&ErrorFields {
+                code,
+                category,
+                message: "failure",
+            });
+            assert!(from_cbor_bytes::<ErrorResponse>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn error_wire_try_from_preserves_unknown_values() {
+        assert_eq!(
+            ErrorCodeWire::try_from(ErrorCodeWire::Internal as u16),
+            Ok(ErrorCodeWire::Internal)
+        );
+        assert_eq!(ErrorCodeWire::try_from(0xFFFE), Err(0xFFFE));
+        assert_eq!(
+            ErrorCategoryWire::try_from(ErrorCategoryWire::Internal as u8),
+            Ok(ErrorCategoryWire::Internal)
+        );
+        assert_eq!(ErrorCategoryWire::try_from(250), Err(250));
+    }
+
+    /// Every stored state a claim can be in must survive the wire, and must
+    /// survive it as itself: a state that round-trips to a different one
+    /// would let a read report a value from a claim that is not current.
+    #[test]
+    fn every_claim_state_round_trips_as_itself() {
+        let states = [
+            brain_core::Currency::Current,
+            brain_core::Currency::Superseded,
+            brain_core::Currency::Contested,
+            brain_core::Currency::Stale,
+            brain_core::Currency::Unsupported,
+            brain_core::Currency::Retracted,
+            brain_core::Currency::Voided,
+        ];
+        for state in states {
+            let wire = ClaimStateWire::from(state);
+            assert_eq!(
+                wire.to_currency(),
+                Some(state),
+                "round-trip failed for {state:?}"
+            );
+            assert_eq!(
+                wire.reportable(),
+                state == brain_core::Currency::Current,
+                "only Current may have a value reported from it"
+            );
+        }
+        let wires: std::collections::BTreeSet<u8> = states
+            .iter()
+            .map(|s| ClaimStateWire::from(*s) as u8)
+            .collect();
+        assert_eq!(
+            wires.len(),
+            states.len(),
+            "two stored states share one wire discriminant"
+        );
+        assert!(
+            !wires.contains(&(ClaimStateWire::Unspecified as u8)),
+            "no stored state may encode as `Unspecified`, which means the peer said nothing"
+        );
+    }
+
+    /// The committed conformance corpus pins these bytes, so changing the
+    /// field's Rust type must not change the encoded integer.
+    #[test]
+    fn known_error_code_integer_keeps_cbor_bytes() {
+        assert_eq!(
+            to_cbor_bytes(&(ErrorCodeWire::Internal as u16)),
+            to_cbor_bytes(&ErrorCodeWire::Internal)
+        );
     }
 }

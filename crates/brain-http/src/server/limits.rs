@@ -1,13 +1,13 @@
 //! Per-server request and connection limits.
 //!
-//! Values land at hyper through the builder (max-buf-size) and at the
-//! Brain dispatch path through explicit checks (body size,
-//! per-request timeout).
+//! The HTTP/1 parser enforces the request head size and the deadline from
+//! [`ServerLimits::connection_head_timeout`]. The Brain dispatch path enforces
+//! body size and handler timeouts.
 
 use std::time::Duration;
 
-/// Default per-request header block ceiling. 16 KiB matches the
-/// implicit limit in the existing `brain-server::admin` hand-roll.
+/// Default 16 KiB limit for the full request head (request line and headers)
+/// and for chunked trailers. An oversized request head receives HTTP 431.
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Default per-request body ceiling. 16 MiB matches
@@ -17,23 +17,25 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = crate::body::MAX_BODY_BYTES;
 /// Default per-request wall-clock timeout (head + body + handler).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default per-connection idle timeout.
+/// Default idle limit. The next request head must arrive within the smaller
+/// of this limit and [`DEFAULT_REQUEST_TIMEOUT`], which is 30 seconds by default.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// All knobs the brain-http server exposes for limiting work per
-/// request and per connection. The hyper layer learns about
-/// `max_header_bytes` (via `max_buf_size`); the Brain dispatch path
-/// enforces the body and timeout limits explicitly.
+/// Request and connection limits for the brain-http server.
+/// Hyper applies `max_header_bytes` through `max_header_size` to the full
+/// request head and to chunked trailers. It returns HTTP 431 for an oversized
+/// request head and uses [`Self::connection_head_timeout`] for the head deadline.
 #[derive(Debug, Clone)]
 pub struct ServerLimits {
-    /// Maximum bytes for the request head (request line + headers).
+    /// Maximum bytes for the request head (request line and headers) and for
+    /// chunked trailers.
     pub max_header_bytes: usize,
     /// Maximum inbound body size.
     pub max_body_bytes: u64,
     /// Per-request wall-clock timeout (head + body + handler).
     pub request_timeout: Duration,
-    /// Per-connection idle timeout — applied between requests on a
-    /// keep-alive connection.
+    /// The wait for the next request head on a keep-alive connection is bounded
+    /// by the smaller of this limit and `request_timeout`.
     pub idle_timeout: Duration,
 }
 
@@ -49,7 +51,14 @@ impl Default for ServerLimits {
 }
 
 impl ServerLimits {
-    /// Spec defaults.
+    /// The wait for a complete request head is subject to both the request
+    /// deadline and the connection idle limit.
+    #[must_use]
+    pub fn connection_head_timeout(&self) -> Duration {
+        self.request_timeout.min(self.idle_timeout)
+    }
+
+    /// The documented defaults.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

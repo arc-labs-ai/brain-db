@@ -21,17 +21,30 @@
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "telemetry")]
+use std::{cell::Cell, rc::Rc};
 
 use glommio::io::{BufferedFile, OpenOptions};
 
 use crate::wal::record::WalRecord;
 
-/// Test-only counter: every successful call to `flush_durable` bumps this.
-/// Used by the 2.8 group-commit batching test to verify that N concurrent
-/// appends are coalesced into a small number of fsyncs.
+// Test-only counter: every successful call to `flush_durable` bumps this.
+// The group-commit batching test reads it to verify that N concurrent
+// appends are coalesced into a small number of fsyncs.
 #[cfg(test)]
-pub static FLUSH_DURABLE_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub static FLUSH_DURABLE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Arms exactly one injected `flush_durable` failure on this executor
+    /// thread so tests can drive the terminal-fault path without a real
+    /// device error.
+    pub static FAIL_NEXT_FLUSH_DURABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 // ---------------------------------------------------------------------------
 // Constants.
@@ -43,11 +56,8 @@ pub const WAL_SEGMENT_HEADER_LEN: usize = 4096;
 /// Magic bytes at offset 0 of every segment header.
 pub const WAL_SEGMENT_MAGIC: [u8; 4] = *b"BWAL";
 
-/// Format version written into new segments.
-pub const WAL_SEGMENT_FORMAT_VERSION_V1: u32 = 1;
-
 /// End of the CRC-covered region within the segment header.
-pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 48;
+pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 44;
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -57,13 +67,12 @@ pub const WAL_SEGMENT_HEADER_CRC_COVERAGE_END: usize = 48;
 #[derive(Clone, Copy)]
 struct WalSegmentHeaderRaw {
     magic: [u8; 4],
-    format_version: u32,
     shard_uuid: [u8; 16],
-    segment_seq: u64,
-    starting_lsn: u64,
-    created_at_unix_nanos: u64,
-    header_crc32c: u32,
-    reserved: [u8; 4044],
+    segment_seq: [u8; 8],
+    starting_lsn: [u8; 8],
+    created_at_unix_nanos: [u8; 8],
+    header_crc32c: [u8; 4],
+    reserved: [u8; 4048],
 }
 
 // SAFETY: `#[repr(C)]`, all Pod fields, no implicit padding (verified by the
@@ -73,17 +82,15 @@ unsafe impl bytemuck::Pod for WalSegmentHeaderRaw {}
 
 // Layout invariants enforced at compile time.
 const _: () = {
-    use core::mem::{align_of, offset_of, size_of};
+    use core::mem::{offset_of, size_of};
     assert!(size_of::<WalSegmentHeaderRaw>() == WAL_SEGMENT_HEADER_LEN);
-    assert!(align_of::<WalSegmentHeaderRaw>() == 8);
     assert!(offset_of!(WalSegmentHeaderRaw, magic) == 0);
-    assert!(offset_of!(WalSegmentHeaderRaw, format_version) == 4);
-    assert!(offset_of!(WalSegmentHeaderRaw, shard_uuid) == 8);
-    assert!(offset_of!(WalSegmentHeaderRaw, segment_seq) == 24);
-    assert!(offset_of!(WalSegmentHeaderRaw, starting_lsn) == 32);
-    assert!(offset_of!(WalSegmentHeaderRaw, created_at_unix_nanos) == 40);
-    assert!(offset_of!(WalSegmentHeaderRaw, header_crc32c) == 48);
-    assert!(offset_of!(WalSegmentHeaderRaw, reserved) == 52);
+    assert!(offset_of!(WalSegmentHeaderRaw, shard_uuid) == 4);
+    assert!(offset_of!(WalSegmentHeaderRaw, segment_seq) == 20);
+    assert!(offset_of!(WalSegmentHeaderRaw, starting_lsn) == 28);
+    assert!(offset_of!(WalSegmentHeaderRaw, created_at_unix_nanos) == 36);
+    assert!(offset_of!(WalSegmentHeaderRaw, header_crc32c) == 44);
+    assert!(offset_of!(WalSegmentHeaderRaw, reserved) == 48);
 };
 
 fn unix_nanos_now() -> u64 {
@@ -133,12 +140,54 @@ pub struct WalSegment {
     shard_uuid: [u8; 16],
     /// Records appended but not yet flushed to the file.
     write_buf: Vec<u8>,
+    #[cfg(feature = "telemetry")]
+    buffer_meter: Option<SegmentBufferMeter>,
     /// Bytes already written to the file *excluding the 4 KB header*.
     /// `size_bytes() = WAL_SEGMENT_HEADER_LEN + bytes_on_disk + write_buf.len()`.
     bytes_on_disk: usize,
 }
 
+#[cfg(feature = "telemetry")]
+#[derive(Clone, Default)]
+pub struct WalBufferFootprint(Rc<Cell<usize>>);
+
+#[cfg(feature = "telemetry")]
+impl WalBufferFootprint {
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.0.get() as u64
+    }
+}
+
+#[cfg(feature = "telemetry")]
+struct SegmentBufferMeter {
+    footprint: WalBufferFootprint,
+}
+
+#[cfg(feature = "telemetry")]
+impl SegmentBufferMeter {
+    fn set(&self, bytes: usize) {
+        self.footprint.0.set(bytes);
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl Drop for SegmentBufferMeter {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
 impl WalSegment {
+    #[cfg(feature = "telemetry")]
+    pub fn with_buffer_meter(mut self, footprint: WalBufferFootprint) -> Self {
+        self.buffer_meter = None;
+        let meter = SegmentBufferMeter { footprint };
+        meter.set(self.write_buf.len());
+        self.buffer_meter = Some(meter);
+        self
+    }
+
     /// Create a new segment file at `path` with a fresh 4 KB header.
     ///
     /// Refuses to clobber if the file exists (returns `io::ErrorKind::AlreadyExists`).
@@ -160,18 +209,32 @@ impl WalSegment {
 
         let file = BufferedFile::create(&path).await?;
 
+        // Reserve the opening range without changing the logical file
+        // length. Recovery therefore continues to read only record bytes,
+        // while appends inside the reservation do not need to extend
+        // filesystem extents. Appends past it extend as they go.
+        if let Err(error) = file
+            .pre_allocate(crate::WAL_SEGMENT_PREALLOCATE_BYTES as u64, true)
+            .await
+        {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "WAL segment preallocation unavailable; continuing with extent growth"
+            );
+        }
+
         // Build the header, compute CRC, write the 4 KB block.
         let mut header = WalSegmentHeaderRaw {
             magic: WAL_SEGMENT_MAGIC,
-            format_version: WAL_SEGMENT_FORMAT_VERSION_V1,
             shard_uuid,
-            segment_seq,
-            starting_lsn,
-            created_at_unix_nanos: unix_nanos_now(),
-            header_crc32c: 0,
-            reserved: [0; 4044],
+            segment_seq: segment_seq.to_le_bytes(),
+            starting_lsn: starting_lsn.to_le_bytes(),
+            created_at_unix_nanos: unix_nanos_now().to_le_bytes(),
+            header_crc32c: [0; 4],
+            reserved: [0; 4048],
         };
-        header.header_crc32c = compute_segment_header_crc(&header);
+        header.header_crc32c = compute_segment_header_crc(&header).to_le_bytes();
 
         // BufferedFile::write_at takes the buffer by value (io_uring keeps it
         // for the duration of the operation). Make a fresh Vec for the header.
@@ -192,6 +255,8 @@ impl WalSegment {
             starting_lsn,
             shard_uuid,
             write_buf: Vec::new(),
+            #[cfg(feature = "telemetry")]
+            buffer_meter: None,
             bytes_on_disk: 0,
         })
     }
@@ -235,6 +300,10 @@ impl WalSegment {
     pub fn append_record(&mut self, record: &WalRecord) -> Result<usize, WalSegmentError> {
         let before = self.write_buf.len();
         record.encode_into(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(self.write_buf.len());
+        }
         Ok(self.write_buf.len() - before)
     }
 
@@ -247,6 +316,10 @@ impl WalSegment {
         }
         let offset = (WAL_SEGMENT_HEADER_LEN + self.bytes_on_disk) as u64;
         let buf = std::mem::take(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(0);
+        }
         let wanted = buf.len();
         let got = self.file.write_at(buf, offset).await?;
         if got != wanted {
@@ -271,8 +344,19 @@ impl WalSegment {
             return Ok(());
         }
 
+        #[cfg(test)]
+        if FAIL_NEXT_FLUSH_DURABLE.with(|fail| fail.replace(false)) {
+            return Err(WalSegmentError::Io(std::io::Error::other(
+                "injected flush failure",
+            )));
+        }
+
         let offset = (WAL_SEGMENT_HEADER_LEN + self.bytes_on_disk) as u64;
         let buf = std::mem::take(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(0);
+        }
         let wanted = buf.len();
         let got = self.file.write_at(buf, offset).await?;
         if got != wanted {
@@ -283,7 +367,7 @@ impl WalSegment {
         self.bytes_on_disk += got;
 
         #[cfg(test)]
-        FLUSH_DURABLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FLUSH_DURABLE_CALLS.with(|calls| calls.set(calls.get() + 1));
 
         Ok(())
     }
@@ -337,6 +421,8 @@ impl WalSegment {
             starting_lsn,
             shard_uuid,
             write_buf: Vec::new(),
+            #[cfg(feature = "telemetry")]
+            buffer_meter: None,
             bytes_on_disk,
         })
     }
@@ -423,13 +509,12 @@ mod tests {
 
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[0..4], &WAL_SEGMENT_MAGIC);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
-        assert_eq!(&bytes[8..24], &uuid(7));
-        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 0);
-        assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 1);
-        assert!(bytes[52..4096].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[4..20], &uuid(7));
+        assert_eq!(u64::from_le_bytes(bytes[20..28].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(bytes[28..36].try_into().unwrap()), 1);
+        assert!(bytes[48..].iter().all(|&b| b == 0));
 
-        let stored_crc = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
         let computed = crc32c::crc32c(&bytes[0..WAL_SEGMENT_HEADER_CRC_COVERAGE_END]);
         assert_eq!(stored_crc, computed);
     }
@@ -494,7 +579,7 @@ mod tests {
         let path = dir.path().join("0000000000.wal");
         let p = path.clone();
         let r1 = sample(1, WalRecordKind::Encode, vec![1; 16]);
-        let r2 = sample(2, WalRecordKind::Forget, vec![2; 8]);
+        let r2 = sample(2, WalRecordKind::Unlink, vec![2; 8]);
         let r3 = sample(3, WalRecordKind::Link, vec![3; 38]);
         let r1c = r1.clone();
         let r2c = r2.clone();

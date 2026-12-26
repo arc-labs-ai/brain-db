@@ -1,0 +1,39 @@
+//! Query planning values for one authorized space generation.
+
+mod budget;
+mod explain;
+mod expressions;
+mod logical;
+mod physical;
+mod scope;
+mod stats;
+mod vector_access;
+
+pub use crate::recall_limits::{GRAPH_DEPTH, GRAPH_FANOUT, MAX_RECALL_RESULTS};
+pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
+pub use logical::*;
+pub use physical::UnsupportedShape;
+pub use physical::{
+    AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
+    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalRow, PhysicalRowError,
+    PhysicalRowPlan, PhysicalUnary, PlannedRecall, ProvenanceHandle, RowIdentity, UnaryOperator,
+    VersionedRow, Witness, EXACT_RECALL_BUDGET,
+};
+pub use scope::*;
+pub use stats::{
+    LexicalState, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError, VectorResidency,
+};
+pub use vector_access::{
+    lists_for_target, AdmittedRows, AnnRefusal, AnnRoom, AnnState, ByteCost, CacheTemperature,
+    IndexRequest, IvfAccess, IvfCosts, IvfReady, PredicateMatches, RecallTarget, RescoreDepth,
+    VectorAccess, VectorAccessStats, VectorCosts, VectorPath, VectorRegime, VectorTier,
+    VECTOR_CANDIDATES,
+};
+
+#[cfg(test)]
+#[path = "lower_tests.rs"]
+mod lower_tests;
+
+#[cfg(test)]
+#[path = "lower_reserve_tests.rs"]
+mod lower_reserve_tests;

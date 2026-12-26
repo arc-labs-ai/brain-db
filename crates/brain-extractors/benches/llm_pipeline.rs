@@ -3,9 +3,8 @@
 //! Latency targets:
 //!
 //! - `LlmExtractor::predict` cache hit: p50 1 ms / p99 5 ms.
-//! - Cost-budget skip path (no LLM call): p50 200 µs / p99 1 ms.
 //!
-//! The third bench (mock-client cache miss) is informational —
+//! The second bench (mock-client cache miss) is informational —
 //! production wall-time is dominated by real-API round-trip, so
 //! the spec has no per-call target there. It exists to flag
 //! regressions in the in-process overhead (cache lookup + serde +
@@ -25,7 +24,7 @@ use std::time::Duration;
 
 use brain_core::{ExtractorId, Memory, MemoryId, MemoryKind, Salience, SessionId, SpaceId};
 use brain_extractors::{
-    framework::extractor::ExtractionContext, CostBudget, Extractor, ExtractorRegistry, LlmExtractor,
+    framework::extractor::ExtractionContext, Extractor, ExtractorRegistry, LlmExtractor,
 };
 use brain_llm::client::{model_id_hash, LlmFuture};
 use brain_llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
@@ -90,7 +89,7 @@ fn ok_response(content: &str, tokens: u64) -> LlmResponse {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
         cost_micro_usd: tokens * 2,
-        model_version: "bench-mock-v1".into(),
+        model_version: "bench-mock".into(),
     }
 }
 
@@ -110,37 +109,33 @@ fn build_memory() -> Memory {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(memory_text().into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     }
 }
 
 fn target() -> ExtractorTarget {
     ExtractorTarget::Entity {
-        entity_type: "brain:Person".into(),
+        entity_type: "fixture:Person".into(),
     }
 }
 
 fn build_extractor(
     client: Arc<dyn LlmClient>,
     cache: Option<Arc<Mutex<LlmCacheDb>>>,
-    budget: Option<CostBudget>,
 ) -> LlmExtractor {
     LlmExtractor::build(
         ExtractorId::from(EXT_ID),
         "bench:llm".into(),
         target(),
-        1,
         Arc::new(brain_llm::FixedResolver::new(client)),
         "claude-haiku-4-5".into(),
         cache,
         "Extract entities".into(),
         None,
         None,
-        None,
         0.0,
-        budget,
         Duration::from_secs(60),
         None,
     )
@@ -153,6 +148,7 @@ fn ctx<'a>(reg: &'a ExtractorRegistry) -> ExtractionContext<'a> {
         candidate_predicates: None,
         declared_kinds: None,
         entity_type_labels: None,
+        llm_cache: None,
         schema_version: 1,
         now_unix_nanos: 0,
         registry: reg,
@@ -180,13 +176,13 @@ fn bench_llm_cache_hit(c: &mut Criterion) {
     let mem = build_memory();
     let reg = ExtractorRegistry::new();
     {
-        let ext = build_extractor(prime_client.clone(), Some(cache.clone()), None);
+        let ext = build_extractor(prime_client.clone(), Some(cache.clone()));
         let _ = block_on(ext.run(&ctx(&reg), &mem));
     }
 
     let cold_client = Arc::new(ScriptedClient::new(Vec::new()));
     let calls = cold_client.calls.clone();
-    let ext = build_extractor(cold_client, Some(cache.clone()), None);
+    let ext = build_extractor(cold_client, Some(cache.clone()));
 
     c.bench_function("llm_pipeline cache_hit", |b| {
         b.iter(|| {
@@ -198,36 +194,6 @@ fn bench_llm_cache_hit(c: &mut Criterion) {
         calls.load(Ordering::SeqCst),
         0,
         "cache_hit bench must never reach the client"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Bench 2 — cost-budget skip path. Spec target p50 200 µs / p99 1 ms.
-// ---------------------------------------------------------------------------
-
-fn bench_llm_budget_skip(c: &mut Criterion) {
-    let client = Arc::new(ScriptedClient::new(Vec::new()));
-    let calls = client.calls.clone();
-    let ext = build_extractor(
-        client,
-        None,
-        Some(CostBudget {
-            per_call_micro_usd: 1,
-        }),
-    );
-    let mem = build_memory();
-    let reg = ExtractorRegistry::new();
-
-    c.bench_function("llm_pipeline budget_skip", |b| {
-        b.iter(|| {
-            let r = block_on(ext.run(&ctx(&reg), black_box(&mem)));
-            black_box(r);
-        });
-    });
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "budget_skip bench must never reach the client"
     );
 }
 
@@ -248,7 +214,7 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
         .map(|_| Ok(ok_response("[\"Alice\",\"Bob\"]", 80)))
         .collect();
     let client = Arc::new(ScriptedClient::new(responses));
-    let ext = build_extractor(client, Some(cache.clone()), None);
+    let ext = build_extractor(client, Some(cache.clone()));
     let reg = ExtractorRegistry::new();
 
     // Each iteration uses a fresh memory id so the cache hash
@@ -264,9 +230,9 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 text: Some(format!("{} iteration={counter}", memory_text())),
-                created_at_unix_ms: 0,
+                ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 last_accessed_at_unix_ms: 0,
-                occurred_at_unix_nanos: None,
+                source_context: None,
             };
             let r = block_on(ext.run(&ctx(&reg), black_box(&mem)));
             black_box(r);
@@ -277,7 +243,7 @@ fn bench_llm_mock_miss(c: &mut Criterion) {
 criterion_group!(
     name = llm_pipeline_benches;
     config = Criterion::default();
-    targets = bench_llm_cache_hit, bench_llm_budget_skip, bench_llm_mock_miss
+    targets = bench_llm_cache_hit, bench_llm_mock_miss
 );
 
 fn main() {

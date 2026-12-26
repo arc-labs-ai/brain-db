@@ -1,3 +1,6 @@
 {
-  "target_stream_id": 11
+  "envelope": {},
+  "body": {
+    "target_stream_id": 11
+  }
 }

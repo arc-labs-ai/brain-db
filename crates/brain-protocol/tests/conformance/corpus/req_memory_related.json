@@ -1,0 +1,13 @@
+{
+  "envelope": {},
+  "body": {
+    "memory_id": 554597137599862185103829565440,
+    "limit": 1,
+    "group": "shared_entity",
+    "cursor": [
+      42,
+      0,
+      255
+    ]
+  }
+}

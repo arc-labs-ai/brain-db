@@ -7,10 +7,19 @@
 //!    reaches stable storage.
 //! 3. Write `CHECKPOINT_END(durable_lsn = target_lsn)` to the WAL.
 //!
-//! Failure of any step leaves the previous checkpoint as the recovery
-//! target. The sink learns about the new checkpoint via
-//! `apply(CheckpointEnd)` on the next `recover` — we don't push it
-//! at runtime to avoid runtime sink/WAL disagreement windows.
+//! A caller that retires WAL segments must record the checkpoint with the
+//! metadata sink before removing them, because the sink's durable point is
+//! where recovery resumes.
+//!
+//! The exact-space records covered by that durable point include the active
+//! schema generation, committed memory ingestion time, sealed source context,
+//! canonical assertion sets and receipts, and the scoped identities in their
+//! relationships and projections. The metadata snapshot retains those records
+//! at the durable LSN using their committed representations.
+//!
+//! No production call site: the shard's snapshot path writes the same
+//! three steps itself, so that the arena borrow never spans an `.await`.
+//! Only this crate's tests call [`write_checkpoint`].
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,10 +76,11 @@ pub enum CheckpointError {
 ///
 /// On success, the WAL contains `CHECKPOINT_BEGIN` followed by
 /// `CHECKPOINT_END(durable_lsn)` records, and every arena page that was
-/// dirty at the moment of step 3 is durable. On the next `recover`, the
-/// sink picks up the new `durable_lsn` via `apply(CheckpointEnd)`.
+/// dirty when the `msync` ran is durable. The caller must record the
+/// checkpoint with the metadata sink before retiring covered WAL segments;
+/// the sink's durable point is where recovery resumes.
 ///
-/// If step 3 (arena `msync`) fails, `CHECKPOINT_END` is not written and the
+/// If the arena `msync` fails, `CHECKPOINT_END` is not written and the
 /// caller receives [`CheckpointError::Msync`]. The next recovery sees a
 /// `CHECKPOINT_BEGIN` without a matching `END` and ignores it —
 /// the previous checkpoint stays valid.
@@ -136,7 +146,7 @@ fn unix_nanos_now() -> u64 {
 mod tests {
     use super::*;
     use crate::arena::file::{ArenaFile, MSYNC_ALL_CALLS};
-    use crate::recovery::{recover, InMemoryMetadataSink, MetadataSink};
+    use crate::recovery::{recover, RecoverySinks, RoutedInMemorySinks};
     use crate::wal::payload::EncodePayload;
     use crate::wal::record::WalRecord;
     use crate::wal::segment::{glommio_run, WalSegment};
@@ -162,24 +172,38 @@ mod tests {
         p
     }
 
+    /// The tenant every record in this file is written under. Named in both
+    /// places a record states a namespace — the payload field and the memory
+    /// id — because replay refuses a record whose two statements disagree.
+    const FIXTURE_NAMESPACE: u32 = 1;
+
     fn encode_record(slot: u64) -> WalRecord {
-        let memory_id = MemoryId::pack(1, slot, 1);
+        let memory_id = MemoryId::pack(FIXTURE_NAMESPACE, slot, 1);
         let p = EncodePayload {
+            sealed_source_context: vec![0xAB; 72],
             memory_id,
             request_id: RequestId::from([0u8; 16]),
             space_id: SpaceId::from([0u8; 16]),
-            namespace_id: brain_core::NamespaceId::SYSTEM,
+            namespace_id: brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
             session_id: SessionId(0),
             kind: MemoryKind::Episodic,
             salience_initial: 0.5,
             embedding_model_fp: [0; 16],
-            text: String::new(),
-            vector: vec![0.0; 384],
+            // Opaque bytes, deliberately not ciphertext: brain-metadata holds
+            // the seal and is DOWNSTREAM of this crate, so sealing here would
+            // need a dev-dep cycle. Non-empty because decode refuses a record
+            // with no sealed text — no encode path can write one.
+            sealed_text: vec![0xAA; 48],
+            text_len: 5,
+            sealed_vector: vec![0u8; brain_core::VECTOR_DIM * 4 + 28],
+            vector_dims: brain_core::VECTOR_DIM as u16,
             edges: vec![],
             request_hash: [0; 32],
             response_payload: vec![],
-            deduplicate: false,
-            occurred_at_unix_nanos: None,
+            content_hash: None,
+            created_at_unix_nanos: 1_700_000_000_000_000_000,
+            subject: None,
+            tier: brain_core::TrustTier::Observed as u8,
         };
         WalRecord::from_typed(
             Lsn(0),
@@ -303,16 +327,23 @@ mod tests {
         // First recovery on a fresh sink — replays everything; the sink
         // ends with durable_lsn=10 from the CHECKPOINT_END payload.
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let (report1, _) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+        let (report1, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report1.records_replayed, 12);
         assert_eq!(sink.durable_lsn(), 10);
+        let applied = sink.applied_everywhere();
+        let WalPayload::Encode(body) = &applied[&1] else {
+            panic!("expected the source memory before the checkpoint");
+        };
+        assert_eq!(body.sealed_source_context, vec![0xAB; 72]);
+        assert_eq!(body.created_at_unix_nanos, 1_700_000_000_000_000_000);
 
         let mut arena = fresh_arena(&dir, 32);
-        let (report2, _) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let (report2, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report2.records_skipped, 10);
         assert_eq!(report2.records_replayed, 2);
         assert_eq!(sink.durable_lsn(), 10);
+        assert_eq!(sink.applied_everywhere(), applied);
     }
 
     #[test]
@@ -353,12 +384,12 @@ mod tests {
         });
 
         let mut arena = fresh_arena(&dir, 32);
-        let mut sink = InMemoryMetadataSink::new();
-        let _ = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+        let _ = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(sink.durable_lsn(), 22);
 
         let mut arena = fresh_arena(&dir, 32);
-        let (report, _) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let (report, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(report.records_skipped, 22);
         assert_eq!(report.records_replayed, 2);
         assert_eq!(sink.durable_lsn(), 22);
@@ -388,11 +419,11 @@ mod tests {
             wal.shutdown().await.unwrap();
         });
 
-        let mut sink = InMemoryMetadataSink::new();
+        let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
         let mut reports = Vec::new();
         for _ in 0..3 {
             let mut arena = fresh_arena(&dir, 32);
-            let (r, _) = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+            let (r, _) = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
             reports.push(r);
         }
         assert_eq!(reports[1].records_replayed, reports[2].records_replayed);
@@ -433,8 +464,8 @@ mod tests {
         });
 
         let mut arena = fresh_arena(&dir, 16);
-        let mut sink = InMemoryMetadataSink::new();
-        let _ = recover(&mut arena, &wal_dir, uuid(1), &mut sink).unwrap();
+        let sink = RoutedInMemorySinks::for_namespace(FIXTURE_NAMESPACE);
+        let _ = recover(&mut arena, &wal_dir, uuid(1), &sink).unwrap();
         assert_eq!(sink.durable_lsn(), 0);
     }
 

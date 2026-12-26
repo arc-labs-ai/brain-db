@@ -1,0 +1,47 @@
+{
+  "event_type": 34,
+  "memory_id": 554597137599862185103829565440,
+  "session_id": 0,
+  "text": "",
+  "kind": 0,
+  "salience": 0.0,
+  "timestamp_unix_nanos": 0,
+  "lsn": 0,
+  "graph_payload": null,
+  "edge_payload": null,
+  "journal": {
+    "type": "lifecycle",
+    "data": {
+      "cursor": {
+        "generation": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "position": 47
+      },
+      "memory_id": 554597137599862185103829565440,
+      "write_lsn": 42,
+      "member": 0,
+      "attempt": 1,
+      "state": {
+        "state": "halted",
+        "stage": 0,
+        "cause": 1
+      }
+    }
+  }
+}

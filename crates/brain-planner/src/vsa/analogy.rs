@@ -55,10 +55,9 @@ pub fn query_role(
 /// "A is to B as C is to ?" — solves the analogy by reading the filler
 /// bound to `role_to_extract` out of `triple_c`.
 ///
-/// `triple_a` is included so callers can chain it with `triple_c` for
-/// more elaborate analogy forms in future versions. Today the answer
-/// is determined purely by `triple_c` and `role_to_extract`; we keep
-/// the slot to lock the public signature for the v1.1 wiring.
+/// `triple_a` is ignored. The answer is determined entirely by
+/// `triple_c` and `role_to_extract`, so passing a different `triple_a`
+/// cannot change the result.
 pub fn analogy_query(
     codebook: &mut Codebook,
     _triple_a: &VsaVec,

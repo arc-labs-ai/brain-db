@@ -48,6 +48,10 @@ CLAUDE.md
 *.log
 /logs/
 
+# Proptest failure seeds: a found failure becomes a named example test
+proptest-regressions/
+*.proptest-regressions
+
 # Fuzz
 /fuzz/target/
 /fuzz/corpus/
@@ -60,9 +64,10 @@ CLAUDE.md
 # Editor temp files
 .envrc
 
-# Eval overlay secret (LLM provider key) — never commit
-config/.env.eval
-
 # Deployment secrets (LLM key, admin token) — never commit. `.env.example`
 # is the committed template; `.env` is the operator's real values.
 .env
+
+# Working scratch output from local build/test runs
+/scratchpad/
+/target-linux/

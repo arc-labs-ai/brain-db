@@ -7,16 +7,15 @@
 //! statement row pointing back at them via `STATEMENTS_BY_EVIDENCE_TABLE`
 //! — the exact reverse lookup RECALL's `include_graph` enrichment
 //! already uses to bridge a memory id to its sourced statements
-//! (`brain-ops::handlers::recall::fetch_enrichment_for`). This module
+//! (`brain-ops::graph_enrichment::fetch_enrichment_for`). This module
 //! reuses that lookup pattern rather than inventing a new one.
 
-use brain_core::{MemoryId, Statement, StatementId, StatementObject, StatementValue, SubjectRef};
-use brain_metadata::entity::ops::entity_get;
+use brain_core::{MemoryId, Statement};
 use brain_metadata::schema::predicate::predicate_get;
-use brain_metadata::statement::statement_get;
-use brain_metadata::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
-use brain_metadata::RowScope;
+use brain_metadata::{EntityKeys, RowScope};
 
+use super::evidence;
+use crate::plan::common::SessionScope;
 use crate::vsa::{analogy_query, encode_triple, Codebook, ROLE_OBJECT};
 
 /// Deterministic seed for the per-`execute_reason`-call analogical
@@ -67,86 +66,67 @@ pub struct EvidenceTriple {
 #[must_use]
 pub fn resolve_statement_triple(
     rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Option<EvidenceTriple> {
-    let evidence_table = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).ok()?;
-    let mid = memory_id.to_be_bytes();
-    // STATEMENTS_BY_EVIDENCE_TABLE keys are `(namespace_id,
-    // space_id_bytes, MemoryId, StatementId)` — same scoped range
-    // shape as `fetch_enrichment_for`'s evidence-table scan.
-    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = evidence_table.range(lo..=hi) else {
-        return None;
-    };
-
-    let mut best: Option<Statement> = None;
-    for entry in range {
-        let Ok((k, _v)) = entry else { continue };
-        let (_ns, _space, _mem, sid_bytes) = k.value();
-        let sid = StatementId::from_bytes(sid_bytes);
-        let Ok(Some(stmt)) = statement_get(rtxn, sid) else {
-            continue;
-        };
-        if stmt.tombstoned {
-            continue;
-        }
-        match &best {
-            Some(b) if b.confidence >= stmt.confidence => {}
-            _ => best = Some(stmt),
-        }
-    }
-    let stmt = best?;
-    let subject = render_subject(rtxn, &stmt.subject)?;
-    let predicate = predicate_get(rtxn, stmt.predicate)
-        .ok()
-        .flatten()?
-        .canonical();
-    let object = render_object(rtxn, &stmt.object)?;
-    Some(EvidenceTriple {
-        subject,
-        predicate,
-        object,
-    })
+    resolve_statement_triple_with_sessions(rtxn, keys, scope, memory_id, None)
 }
 
-pub(crate) fn render_subject(rtxn: &redb::ReadTransaction, subject: &SubjectRef) -> Option<String> {
-    match subject {
-        SubjectRef::Entity(eid) => entity_get(rtxn, *eid)
-            .ok()
-            .flatten()
-            .map(|e| e.canonical_name),
-        // No stable label for a memory-as-subject or a pending
-        // resolver audit; the triple stays unresolved for these.
-        SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
-    }
-}
-
-pub(crate) fn render_object(
+pub fn resolve_statement_triple_with_sessions(
     rtxn: &redb::ReadTransaction,
-    object: &StatementObject,
-) -> Option<String> {
-    match object {
-        StatementObject::Entity(eid) => entity_get(rtxn, *eid)
-            .ok()
-            .flatten()
-            .map(|e| e.canonical_name),
-        StatementObject::Value(v) => Some(render_value(v)),
-        StatementObject::Memory(mid) => Some(format!("memory:{:x?}", mid.to_be_bytes())),
-        StatementObject::Statement(sid) => Some(format!("statement:{:x?}", sid.to_bytes())),
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    memory_id: MemoryId,
+    sessions: Option<&SessionScope>,
+) -> Option<EvidenceTriple> {
+    match resolve_statement_triple_checked(rtxn, keys, scope, memory_id, sessions, None) {
+        Ok(triple) => triple,
+        Err(error) => {
+            tracing::debug!(%error, "statement triple unavailable");
+            None
+        }
     }
 }
 
-fn render_value(v: &StatementValue) -> String {
-    match v {
-        StatementValue::Text(s) => s.clone(),
-        StatementValue::Integer(n) => n.to_string(),
-        StatementValue::Float(f) => f.to_string(),
-        StatementValue::Bool(b) => b.to_string(),
-        StatementValue::UnixNanos(t) => t.to_string(),
-        StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
+pub fn resolve_statement_triple_checked(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    memory_id: MemoryId,
+    sessions: Option<&SessionScope>,
+    ctx: Option<&dyn super::reasoning_read::ReasoningContext>,
+) -> Result<Option<EvidenceTriple>, super::ExecError> {
+    let mut best: Option<Statement> = None;
+    evidence::visit_statements_checked(
+        rtxn,
+        scope,
+        memory_id,
+        sessions,
+        ctx,
+        |stmt| match &best {
+            Some(current) if current.confidence >= stmt.confidence => {}
+            _ => best = Some(stmt),
+        },
+    )?;
+    let Some(stmt) = best else {
+        return Ok(None);
+    };
+    let predicate =
+        predicate_get(rtxn, stmt.predicate).map_err(super::reasoning_read::read_error)?;
+    let triple = (|| {
+        let subject = evidence::render_subject(rtxn, keys, &stmt.subject, sessions)?;
+        let object = evidence::render_object(rtxn, keys, &stmt.object, sessions)?;
+        Some(EvidenceTriple {
+            subject,
+            predicate: predicate?.canonical(),
+            object,
+        })
+    })();
+    if let Some(ctx) = ctx {
+        ctx.check()?;
     }
+    Ok(triple)
 }
 
 /// Bounded structural-fit multiplier for `candidate` against

@@ -4,9 +4,177 @@
 //! structure is preserved so cross-shard fan-out lands later without
 //! re-spelling the plan.
 
+use std::time::Instant;
+
 use brain_core::MemoryId;
 
+use crate::query::{BoundQuery, RowPlanError};
+
 use super::common::{FilterRule, FilterStage, ShardId, SortKey};
+
+mod aggregate;
+mod bind;
+mod chain;
+mod said_at_window;
+mod slots;
+pub use aggregate::AggregateOperator;
+pub use bind::{bind_cell, BoundRecall, CueProjection};
+pub use chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
+pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
+pub use slots::{
+    text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, ReadInstant, RecallSlotInput,
+    RecallSlotStatus, RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
+    ScopedRecallInventory, SlotBindingPlan, SlotInventory, SlotRequest, SlotResolution, SlotStage,
+    SlotStop, SpelledRelation, StoredEntityClass, StoredValue, SubjectOperand, TraversalDirection,
+    MAX_RELATION_SENSES,
+};
+
+pub use crate::recall_limits::{
+    ReverseWorkBudget, StatementBucket, StatementKindBudgets, StatementWork,
+};
+
+/// The reverse lane reserves capacity for a cue when the space holds claims or its claim count
+/// is unknown. The lexical lane leaves that capacity reserved even when binding finds no match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReverseReserve {
+    None,
+    Reserved(ReverseWorkBudget),
+}
+
+impl ReverseReserve {
+    #[must_use]
+    pub fn plan(has_cue: bool, claims: Option<u64>) -> Self {
+        if has_cue && claims != Some(0) {
+            Self::Reserved(ReverseWorkBudget::reserve())
+        } else {
+            Self::None
+        }
+    }
+
+    #[must_use]
+    pub fn budget(self) -> ReverseWorkBudget {
+        match self {
+            Self::None => ReverseWorkBudget::default(),
+            Self::Reserved(budget) => budget,
+        }
+    }
+}
+
+/// A ranked exact recall's statement budgets, reverse reserve, and slot binding. The executor
+/// binds slots first, supplying the slots and any aggregate they plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RankedRecallPlan {
+    statements: StatementKindBudgets,
+    reverse: ReverseReserve,
+    binding: SlotBindingPlan,
+}
+
+impl RankedRecallPlan {
+    #[must_use]
+    pub fn new(
+        statements: StatementKindBudgets,
+        reverse: ReverseReserve,
+        binding: SlotBindingPlan,
+    ) -> Self {
+        Self {
+            statements,
+            reverse,
+            binding,
+        }
+    }
+
+    #[must_use]
+    pub fn statements(&self) -> StatementKindBudgets {
+        self.statements
+    }
+
+    #[must_use]
+    pub fn reverse(&self) -> ReverseReserve {
+        self.reverse
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> &SlotBindingPlan {
+        &self.binding
+    }
+
+    /// The work with `slots` bound, keeping the planned budgets and adding any aggregate the
+    /// bound slots plan.
+    #[must_use]
+    pub fn bind(&self, slots: RecallSlots) -> RankedRecallWork {
+        RankedRecallWork {
+            aggregate: AggregateOperator::plan(&slots),
+            slots,
+            statements: self.statements,
+            reverse: self.reverse.budget(),
+            rows: BoundRecall::ranked(),
+        }
+    }
+}
+
+/// Scoped slots and independent lane reserves for a ranked exact recall, and
+/// the aggregate its slots plan beside the ranked page.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RankedRecallWork {
+    slots: RecallSlots,
+    statements: StatementKindBudgets,
+    reverse: ReverseWorkBudget,
+    aggregate: Option<AggregateOperator>,
+    rows: BoundRecall,
+}
+
+impl RankedRecallWork {
+    pub fn bind_rows(
+        mut self,
+        bound: &BoundQuery,
+        window: Option<&SaidAtWindow>,
+        record_as_of: Option<u64>,
+        paths: bool,
+        work: usize,
+        until: Instant,
+    ) -> Result<Self, RowPlanError> {
+        self.rows = bind::RecallInputs {
+            slots: &self.slots,
+            said_at: window,
+            record_as_of,
+            paths,
+            work,
+            until: until.min(bound.deadline()),
+        }
+        .bind(bound.scope())?;
+        Ok(self)
+    }
+
+    pub fn rows(&self) -> &BoundRecall {
+        &self.rows
+    }
+
+    pub fn into_rows(self) -> BoundRecall {
+        self.rows
+    }
+
+    #[must_use]
+    pub fn slots(&self) -> &RecallSlots {
+        &self.slots
+    }
+
+    #[must_use]
+    pub fn statements(&self) -> StatementKindBudgets {
+        self.statements
+    }
+
+    #[must_use]
+    pub fn reverse(&self) -> ReverseWorkBudget {
+        self.reverse
+    }
+
+    /// The sets planned beside the ranked page; `None` when the slots bind
+    /// no holder and span.
+    #[must_use]
+    pub fn aggregate(&self) -> Option<&AggregateOperator> {
+        self.aggregate.as_ref()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecallPlan {
@@ -77,4 +245,54 @@ pub struct TextFetchStep {
 pub struct ResponseStep {
     pub include_text: bool,
     pub include_metadata: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{QueryScope, RowPredicateSummary};
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use uuid::Uuid;
+
+    #[test]
+    fn a_reverse_reserve_is_planned_from_the_cue_and_the_claims() {
+        let reserved = ReverseReserve::Reserved(ReverseWorkBudget::reserve());
+        assert_eq!(ReverseReserve::plan(false, Some(5)), ReverseReserve::None);
+        assert_eq!(ReverseReserve::plan(true, Some(0)), ReverseReserve::None);
+        assert_eq!(ReverseReserve::plan(true, Some(5)), reserved);
+        assert_eq!(ReverseReserve::plan(true, None), reserved);
+        assert_eq!(ReverseReserve::None.budget(), ReverseWorkBudget::default());
+    }
+
+    #[test]
+    fn binding_keeps_the_planned_reverse_reserve_without_a_structured_match() {
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap(),
+            brain_core::SpaceId::from([1; 16]),
+            Uuid::from_u128(1),
+        )
+        .unwrap();
+        let request = SlotRequest::new(
+            QueryScope::from_authorized(identity),
+            "cue",
+            ReadInstant::at_unix_nanos(1),
+        );
+        let binding = SlotBindingPlan::unbound(request, None);
+        let statements = StatementKindBudgets::new(20);
+        let reverse = ReverseReserve::Reserved(ReverseWorkBudget::reserve());
+        let plan = RankedRecallPlan::new(statements, reverse, binding.clone());
+        assert_eq!(plan.statements(), statements);
+        assert_eq!(plan.reverse(), reverse);
+        assert_eq!(plan.binding(), &binding);
+
+        let slots = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
+        let work = plan.bind(slots.clone());
+        assert_eq!(work.slots(), &slots);
+        assert_eq!(work.reverse(), ReverseWorkBudget::reserve());
+        assert_eq!(work.aggregate(), None);
+        assert_eq!(work.statements(), statements);
+
+        let plan = RankedRecallPlan::new(statements, ReverseReserve::None, binding);
+        assert_eq!(plan.bind(slots).reverse(), ReverseWorkBudget::default());
+    }
 }

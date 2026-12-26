@@ -1,186 +1,304 @@
-//! Anthropic Messages API client.
-//!
-//! POST `https://api.anthropic.com/v1/messages`. Constructed with the
-//! single resolved credential (`[llm] api_key` / `BRAIN__LLM__API_KEY`);
-//! deployments without the key produce a `None` client that the registry
-//! materializer routes through degraded extractors.
-//!
-//! ## Wire shape
-//!
-//! Request body (with prompt caching):
-//! ```json
-//! {
-//!   "model": "claude-haiku-4-5",
-//!   "max_tokens": 1024,
-//!   "system": [
-//!     {"type": "text", "text": "...role block...",   "cache_control": {"type": "ephemeral"}},
-//!     {"type": "text", "text": "...schema block...", "cache_control": {"type": "ephemeral"}}
-//!   ],
-//!   "messages": [{"role": "user", "content": "...per-call body..."}]
-//! }
-//! ```
-//!
-//! When the request has a single uncached system block we fall back
-//! to the string-style `"system": "..."` shape. That keeps simple
-//! callers off the array path while extractor / judge calls (which
-//! want cache breakpoints) use the structured form.
-//!
-//! Response body:
-//! ```json
-//! {
-//!   "id": "msg_...",
-//!   "model": "claude-haiku-4-5-20240307",
-//!   "content": [{"type": "text", "text": "..."}],
-//!   "usage": {
-//!     "input_tokens": 100,
-//!     "cache_creation_input_tokens": 1500,
-//!     "cache_read_input_tokens": 0,
-//!     "output_tokens": 50
-//!   },
-//!   "stop_reason": "end_turn"
-//! }
-//! ```
+//! Anthropic Messages and Models API adapter.
 
+mod schema;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{hash_map::RandomState, HashMap};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use tokio::sync::OnceCell;
 
-use crate::client::{model_id_hash, LlmClient, LlmFuture};
+use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
-use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
+use crate::pricing::ModelPricing;
+use crate::provider_http::{
+    parse_retry_after, retry_delay, run_on_provider_runtime, run_schema_work,
+    transient_http_status, ReadIdle, PROVIDER_READ_IDLE,
+};
+use crate::providers::limiter::{
+    estimated_tokens, AdmittedCall, CallAdmission, CallWindow, RateSignal, Throttle,
+};
+use crate::providers::{negotiation, pool::TenantGate};
+use crate::router::PROVIDER_ANTHROPIC;
+use crate::types::{LlmRequest, LlmResponse, LlmRole};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
+const STREAM_THRESHOLD: u32 = 16_000;
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+const ERROR_LIMIT: usize = 64 * 1024;
+const CACHE_BREAKPOINTS: usize = 4;
+const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
+const TOOL_NAME: &str = "emit_result";
 
-/// Pricing (dollar micro-units per token) for known Anthropic
-/// models. Conservative defaults for unknown models.
-const PRICE_INPUT_PER_TOKEN_DEFAULT: u64 = 1;
-const PRICE_OUTPUT_PER_TOKEN_DEFAULT: u64 = 5;
-/// Cache writes are billed at roughly 125% of the live input rate
-/// on Anthropic. We approximate at 1 µ$ / token here — the precise
-/// per-model multiplier lives in the operator's pricing config.
-/// Cache reads are nominally ~10% of the live rate but the default
-/// table charges 0 so the cost figure stays a conservative
-/// lower-bound; downstream metrics expose `cache_read_input_tokens`
-/// directly for accurate accounting.
-const PRICE_CACHE_WRITE_PER_TOKEN_DEFAULT: u64 = 1;
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicEffort {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Xhigh,
+    Max,
+}
 
-/// Anthropic client. Construct via [`Self::with_endpoint`] (for tests
-/// against mock servers).
+impl AnthropicEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Settings resolved for a model when the provider client is constructed.
+///
+/// Extraction defaults to `High`. Use `None` for models without configurable
+/// effort. When `max_tokens` is omitted, the Models API supplies the default
+/// budget. An explicit request budget takes precedence over the config value.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnthropicConfig {
+    pub effort: Option<AnthropicEffort>,
+    pub max_tokens: Option<NonZeroU32>,
+}
+
+impl Default for AnthropicConfig {
+    fn default() -> Self {
+        Self {
+            effort: Some(AnthropicEffort::default()),
+            max_tokens: None,
+        }
+    }
+}
+
+impl AnthropicConfig {
+    pub fn for_model(model: &str) -> Self {
+        // These model families predate configurable effort.
+        let model = model.strip_prefix("anthropic/").unwrap_or(model);
+        if [
+            "claude-haiku-4",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-0",
+            "claude-3",
+            "claude-2",
+        ]
+        .iter()
+        .any(|family| model.starts_with(family))
+        {
+            return Self {
+                effort: None,
+                ..Self::default()
+            };
+        }
+        Self::default()
+    }
+}
+
+/// Tenant credentials, ceiling and key window over a shared provider
+/// transport.
 pub struct AnthropicClient {
     http: reqwest::Client,
-    base_url: String,
-    api_key: String,
+    base_url: Arc<str>,
+    api_key: Arc<str>,
     model: String,
     model_id_hash: u64,
+    admission: CallAdmission,
+    config: AnthropicConfig,
+    model_caps: Arc<ModelCaps>,
 }
 
 impl std::fmt::Debug for AnthropicClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnthropicClient")
-            .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key_present", &!self.api_key.is_empty())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl AnthropicClient {
-    /// Construct with an explicit API key against the default endpoint.
-    /// The key comes from the single resolved credential (`[llm] api_key`
-    /// / `BRAIN__LLM__API_KEY`). Returns `None` for an empty key so
-    /// callers can fall back uniformly.
-    pub fn with_key(model: impl Into<String>, api_key: impl Into<String>) -> Option<Self> {
-        let key = api_key.into();
-        if key.is_empty() {
-            return None;
-        }
-        Some(Self::new(model, key, DEFAULT_BASE_URL))
+    pub fn over(
+        http: reqwest::Client,
+        admission: CallAdmission,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Option<Self> {
+        let model = model.into();
+        let config = AnthropicConfig::for_model(&model);
+        Self::over_with_config(http, admission, model, api_key, base_url, config)
     }
 
-    /// Construct with an explicit endpoint (for tests against
-    /// mock servers).
+    pub fn over_with_config(
+        http: reqwest::Client,
+        admission: CallAdmission,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        config: AnthropicConfig,
+    ) -> Option<Self> {
+        Self::over_with_model_caps(
+            http,
+            admission,
+            model,
+            api_key,
+            base_url,
+            config,
+            Arc::default(),
+        )
+    }
+
+    pub fn over_with_model_caps(
+        http: reqwest::Client,
+        admission: CallAdmission,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        config: AnthropicConfig,
+        model_caps: Arc<ModelCaps>,
+    ) -> Option<Self> {
+        let api_key = api_key.into();
+        if api_key.is_empty() {
+            return None;
+        }
+        Some(Self::new(
+            http,
+            admission,
+            model.into(),
+            api_key,
+            base_url.into(),
+            config,
+            model_caps,
+        ))
+    }
+
     pub fn with_endpoint(
+        gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Self {
-        Self::new(model, api_key.into(), base_url)
+        let model = model.into();
+        let config = AnthropicConfig::for_model(&model);
+        let admission = CallAdmission::standalone(gate, PROVIDER_ANTHROPIC, &model);
+        Self::new(
+            crate::egress::client(),
+            admission,
+            model,
+            api_key.into(),
+            base_url.into(),
+            config,
+            Arc::default(),
+        )
     }
 
     fn new(
-        model: impl Into<String>,
-        api_key: impl Into<String>,
-        base_url: impl Into<String>,
+        http: reqwest::Client,
+        admission: CallAdmission,
+        model: String,
+        api_key: String,
+        base_url: String,
+        config: AnthropicConfig,
+        model_caps: Arc<ModelCaps>,
     ) -> Self {
-        let model_s = model.into();
-        let hash = model_id_hash(&model_s);
         Self {
-            http: reqwest::Client::builder()
-                .build()
-                .expect("invariant: reqwest::Client::build is infallible with defaults"),
+            http,
             base_url: base_url.into(),
             api_key: api_key.into(),
-            model_id_hash: hash,
-            model: model_s,
+            model_id_hash: model_id_hash(&model),
+            model,
+            admission,
+            config,
+            model_caps,
         }
+    }
+
+    fn run(
+        &self,
+        request: LlmRequest,
+        diagnostics: Option<ProviderCallDiagnostics>,
+    ) -> LlmFuture<'_> {
+        let mut call = Call {
+            http: self.http.clone(),
+            base_url: Arc::clone(&self.base_url),
+            api_key: Arc::clone(&self.api_key),
+            diagnostics,
+            read: READ_IDLE,
+            admitted: None,
+        };
+        let admission = self.admission.clone();
+        let config = self.config;
+        let model_caps = Arc::clone(&self.model_caps);
+        Box::pin(run_on_provider_runtime(
+            request.timeout,
+            async move {
+                if call.api_key.is_empty() {
+                    return Err(LlmError::Auth {
+                        provider: PROVIDER_ANTHROPIC,
+                    });
+                }
+                let base =
+                    crate::CheckedBaseUrl::new("anthropic", &call.base_url).map_err(|denied| {
+                        LlmError::EgressRefused {
+                            provider: PROVIDER_ANTHROPIC,
+                            detail: denied.to_string(),
+                        }
+                    })?;
+                let mut url =
+                    reqwest::Url::parse(base.as_str()).map_err(|_| LlmError::InvalidRequest {
+                        reason: "invalid Anthropic request URL".into(),
+                    })?;
+                let weight = crate::inflight::request_bytes(&request);
+                // Anthropic counts generated tokens as they are produced, so
+                // `max_tokens` is not reserved against its limits.
+                call.admitted = Some(
+                    admission
+                        .enter(&request, weight, estimated_tokens(&request, weight, false))
+                        .await?,
+                );
+                let _origin = crate::egress::reserve_origin(&url).await;
+                let _admitted = crate::admission::global().admit_bytes(weight).await;
+                let mut retries = Retries::new();
+                let max_tokens = match NonZeroU32::new(request.max_tokens).or(config.max_tokens) {
+                    Some(tokens) => tokens,
+                    None => {
+                        call.model_cap(&model_caps, &mut retries, url.clone(), &request.model)
+                            .await?
+                    }
+                };
+                append_path(&mut url, &["messages"])?;
+                call.complete(&mut retries, url, request, config.effort, max_tokens.get())
+                    .await
+            },
+            || LlmError::Timeout,
+            || LlmError::ProviderRuntimeUnavailable,
+            |e| LlmError::RequestTaskFailed {
+                reason: format!("anthropic completion task failed: {e}"),
+            },
+        ))
     }
 }
 
 impl LlmClient for AnthropicClient {
-    fn complete<'a>(&'a self, request: LlmRequest) -> LlmFuture<'a> {
-        Box::pin(async move {
-            if self.api_key.is_empty() {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_ANTHROPIC,
-                });
-            }
+    fn complete(&self, request: LlmRequest) -> LlmFuture<'_> {
+        self.run(request, None)
+    }
 
-            let body = build_request_body(&request);
-            let url = format!("{}/v1/messages", self.base_url);
-
-            let resp = tokio::time::timeout(
-                request.timeout,
-                self.http
-                    .post(&url)
-                    .header("x-api-key", &self.api_key)
-                    .header("anthropic-version", API_VERSION)
-                    .header("content-type", "application/json")
-                    .json(&body)
-                    .send(),
-            )
-            .await
-            .map_err(|_| LlmError::Timeout)?
-            .map_err(LlmError::from)?;
-
-            let status = resp.status();
-            if status == 401 || status == 403 {
-                return Err(LlmError::Auth {
-                    provider: crate::router::PROVIDER_ANTHROPIC,
-                });
-            }
-            if status == 429 {
-                let retry_after_ms = parse_retry_after(resp.headers());
-                return Err(LlmError::RateLimit { retry_after_ms });
-            }
-            if !status.is_success() {
-                let message = resp.text().await.unwrap_or_default();
-                return Err(LlmError::ProviderError {
-                    status: status.as_u16(),
-                    message,
-                });
-            }
-
-            let payload: AnthropicResponseBody =
-                resp.json()
-                    .await
-                    .map_err(|e| LlmError::OutputDecodeFailed {
-                        reason: format!("anthropic response JSON decode: {e}"),
-                    })?;
-
-            let response = decode_anthropic_response(payload, &request)?;
-            log_call(&self.model, &response);
-            Ok(response)
-        })
+    fn complete_observed(
+        &self,
+        request: LlmRequest,
+        diagnostics: ProviderCallDiagnostics,
+    ) -> LlmFuture<'_> {
+        self.run(request, Some(diagnostics))
     }
 
     fn model(&self) -> &str {
@@ -190,529 +308,1103 @@ impl LlmClient for AnthropicClient {
     fn model_id_hash(&self) -> u64 {
         self.model_id_hash
     }
-}
 
-// ---------------------------------------------------------------------------
-// Request serialisation.
-// ---------------------------------------------------------------------------
+    fn provider(&self) -> crate::router::Provider {
+        crate::router::Provider::Anthropic
+    }
 
-/// Build the wire-shape body struct for an `LlmRequest`. We
-/// serialise through a `#[derive(Serialize)]` struct so f32 values
-/// (like `temperature`) round-trip via Serde's ryu-based number
-/// formatter ("0.7", not "0.699999988079071"). Reqwest's
-/// `.json(&body)` serialises directly to bytes via the same ryu
-/// path, so the struct goes on the wire without intermediate f64
-/// quantisation through `serde_json::Value`.
-fn build_request_body(req: &LlmRequest) -> AnthropicRequestBody {
-    let messages: Vec<AnthropicMessageWire> = req
-        .messages
-        .iter()
-        .map(|m| AnthropicMessageWire {
-            role: match m.role {
-                LlmRole::User => "user",
-                LlmRole::Assistant => "assistant",
-            },
-            content: m.content.clone(),
-        })
-        .collect();
-
-    AnthropicRequestBody {
-        model: req.model.clone(),
-        max_tokens: req.max_tokens,
-        system: build_system_field(&req.system_blocks),
-        messages,
-        temperature: req.temperature,
+    fn call_window(&self) -> Option<CallWindow> {
+        Some(self.admission.window())
     }
 }
 
-#[derive(Serialize, Debug)]
-struct AnthropicRequestBody {
-    model: String,
-    max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<Value>,
-    messages: Vec<AnthropicMessageWire>,
-    #[serde(skip_serializing_if = "is_zero_f32")]
-    temperature: f32,
+fn append_path(url: &mut reqwest::Url, segments: &[&str]) -> Result<(), LlmError> {
+    url.path_segments_mut()
+        .map_err(|_| LlmError::InvalidRequest {
+            reason: "invalid Anthropic base URL path".into(),
+        })?
+        .pop_if_empty()
+        .extend(segments.iter().copied());
+    Ok(())
 }
 
-#[derive(Serialize, Debug)]
-struct AnthropicMessageWire {
-    role: &'static str,
-    content: String,
-}
+type ModelCap = Arc<OnceCell<NonZeroU32>>;
 
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
+/// Caps belong to the endpoint and model ID, independent of credentials.
+#[derive(Default)]
+pub struct ModelCaps(Mutex<HashMap<reqwest::Url, ModelCap>>);
 
-/// Build the `system` field. Returns `None` when there are no
-/// system blocks (omit the field entirely). Returns a JSON string
-/// when there is exactly one block and it isn't marked for caching
-/// — that's the simple shape and keeps non-extractor callers off
-/// the array path. Otherwise returns a JSON array of typed text
-/// blocks with `cache_control: ephemeral` set on the cached ones.
-fn build_system_field(blocks: &[SystemBlock]) -> Option<Value> {
-    match blocks {
-        [] => None,
-        [single] if !single.cache => Some(Value::String(single.text.clone())),
-        _ => Some(build_system_array(blocks)),
+impl ModelCaps {
+    fn cell(&self, url: &reqwest::Url) -> ModelCap {
+        const MAX_CACHED_MODELS: usize = 1024;
+        let mut caps = self.0.lock();
+        if let Some(cell) = caps.get(url) {
+            return Arc::clone(cell);
+        }
+        if caps.len() == MAX_CACHED_MODELS {
+            // Failed lookups must leave room for a later credential or model.
+            caps.retain(|_, cell| cell.initialized() || Arc::strong_count(cell) > 1);
+        }
+        let cell = Arc::new(OnceCell::new());
+        if caps.len() < MAX_CACHED_MODELS {
+            caps.insert(url.clone(), Arc::clone(&cell));
+        }
+        cell
     }
 }
 
-/// Serialise `blocks` to the Anthropic system-array shape. Each
-/// block becomes `{"type": "text", "text": ...}`; cached blocks
-/// additionally carry `"cache_control": {"type": "ephemeral"}`.
-/// Anthropic permits up to 4 cache breakpoints per request — the
-/// caller is responsible for staying under that limit (debug
-/// assertion in dev builds).
-fn build_system_array(blocks: &[SystemBlock]) -> Value {
-    debug_assert!(
-        blocks.iter().filter(|b| b.cache).count() <= 4,
-        "anthropic prompt caching allows at most 4 cache_control breakpoints per request",
-    );
-    let arr: Vec<Value> = blocks
-        .iter()
-        .map(|b| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("type".into(), Value::String("text".into()));
-            obj.insert("text".into(), Value::String(b.text.clone()));
-            if b.cache {
-                obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-            }
-            Value::Object(obj)
-        })
-        .collect();
-    Value::Array(arr)
+struct Call {
+    http: reqwest::Client,
+    base_url: Arc<str>,
+    api_key: Arc<str>,
+    diagnostics: Option<ProviderCallDiagnostics>,
+    read: ReadIdle,
+    /// The tenant bytes and key slot the call holds; taken before the first
+    /// attempt.
+    admitted: Option<AdmittedCall>,
 }
 
-// ---------------------------------------------------------------------------
-// Response deserialisation.
-// ---------------------------------------------------------------------------
+impl Call {
+    /// Record the provider's capacity refusal against the key and say when the
+    /// call may be resent, if ever.
+    fn throttled(&self, throttle: Throttle, signal: &RateSignal) -> Option<u64> {
+        let retry_at = match &self.admitted {
+            Some(admitted) => admitted.throttled(throttle, signal),
+            None => throttle.is_retryable().then(std::time::Instant::now),
+        }?;
+        let wait = retry_at.saturating_duration_since(std::time::Instant::now());
+        Some(u64::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u64::MAX))
+    }
 
-#[derive(Deserialize, Debug)]
-struct AnthropicResponseBody {
-    model: String,
-    content: Vec<AnthropicContent>,
-    usage: AnthropicUsage,
-    /// `"end_turn"` on a clean finish, `"max_tokens"` when the output
-    /// hit the ceiling. Optional so an unexpected/absent value reads as
-    /// NOT truncated rather than masking a real schema failure.
-    #[serde(default)]
-    stop_reason: Option<String>,
-}
+    /// Whether a resend after `wait` still ends by the call's deadline.
+    fn resend_fits(&self, wait: std::time::Duration) -> bool {
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.fits(std::time::Instant::now() + wait))
+    }
 
-#[derive(Deserialize, Debug)]
-struct AnthropicContent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: String,
-}
+    /// The key's measured call latency; zero before the call is admitted.
+    fn expected_latency(&self) -> std::time::Duration {
+        self.admitted
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, AdmittedCall::expected_latency)
+    }
 
-#[derive(Deserialize, Debug, Default)]
-struct AnthropicUsage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
-    /// Tokens billed at the cache-write rate. Present when a
-    /// cache_control breakpoint was newly populated on this call.
-    #[serde(default)]
-    cache_creation_input_tokens: u64,
-    /// Tokens served from a previously-populated cache breakpoint.
-    /// Present on subsequent calls that hit the cache within its
-    /// 5-minute TTL.
-    #[serde(default)]
-    cache_read_input_tokens: u64,
-}
-
-fn decode_anthropic_response(
-    payload: AnthropicResponseBody,
-    _request: &LlmRequest,
-) -> Result<LlmResponse, LlmError> {
-    // Concatenate all text-kind content blocks. Tool-use / thinking
-    // blocks are ignored.
-    let mut content = String::new();
-    for block in &payload.content {
-        if block.kind == "text" {
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&block.text);
+    /// Give a refused call's key slot back and wait for a new one.
+    async fn readmit(&self) -> Result<(), LlmError> {
+        match &self.admitted {
+            Some(admitted) => admitted.readmit().await,
+            None => Ok(()),
         }
     }
-    if content.is_empty() {
-        return Err(LlmError::OutputDecodeFailed {
-            reason: "anthropic response had no text-kind content blocks".into(),
-        });
+
+    async fn model_cap(
+        &self,
+        model_caps: &ModelCaps,
+        retries: &mut Retries,
+        mut url: reqwest::Url,
+        model: &str,
+    ) -> Result<NonZeroU32, LlmError> {
+        append_path(&mut url, &["models", model])?;
+        let cell = model_caps.cell(&url);
+        let tokens = cell
+            .get_or_try_init(|| async {
+                #[derive(Deserialize)]
+                struct Model {
+                    max_tokens: NonZeroU32,
+                }
+                let result = retries.send(self, &url, WireCall::Model).await?;
+                let WireResponse::Model(bytes) = result else {
+                    unreachable!("Models API lookup")
+                };
+                serde_json::from_slice::<Model>(&bytes)
+                    .map(|model| model.max_tokens)
+                    .map_err(|_| {
+                        decode_error("Models API response must contain a positive max_tokens")
+                    })
+            })
+            .await?;
+        Ok(*tokens)
     }
 
-    let cost_micro_usd = payload.usage.input_tokens * PRICE_INPUT_PER_TOKEN_DEFAULT
-        + payload.usage.output_tokens * PRICE_OUTPUT_PER_TOKEN_DEFAULT
-        + payload.usage.cache_creation_input_tokens * PRICE_CACHE_WRITE_PER_TOKEN_DEFAULT;
-
-    let truncated = payload.stop_reason.as_deref() == Some("max_tokens");
-
-    Ok(LlmResponse {
-        content,
-        tokens_in: payload.usage.input_tokens,
-        tokens_out: payload.usage.output_tokens,
-        cache_creation_input_tokens: payload.usage.cache_creation_input_tokens,
-        cache_read_input_tokens: payload.usage.cache_read_input_tokens,
-        cost_micro_usd,
-        model_version: payload.model,
-        truncated,
-    })
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
-    headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|secs| secs * 1000)
-        .unwrap_or(0)
-}
-
-/// Cache hit ratio of an Anthropic response: cached reads divided by
-/// total input tokens routed through the call (live + write + read).
-/// Returns 0.0 when no input was billed at all (degenerate empty
-/// call). Production target is ≥ 0.7 steady-state for extractor +
-/// judge prompts that share role + schema blocks across calls.
-#[must_use]
-pub fn cache_hit_ratio(resp: &LlmResponse) -> f64 {
-    let total = resp.tokens_in + resp.cache_creation_input_tokens + resp.cache_read_input_tokens;
-    if total == 0 {
-        return 0.0;
-    }
-    resp.cache_read_input_tokens as f64 / total as f64
-}
-
-fn log_call(model: &str, resp: &LlmResponse) {
-    tracing::info!(
-        target: "brain_llm::anthropic",
-        model = %model,
-        input_tokens = resp.tokens_in,
-        output_tokens = resp.tokens_out,
-        cache_creation = resp.cache_creation_input_tokens,
-        cache_read = resp.cache_read_input_tokens,
-        cache_hit_ratio = cache_hit_ratio(resp),
-        "anthropic call",
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Tests.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{LlmMessage, LlmRole};
-
-    #[test]
-    fn request_body_minimal_shape_no_system() {
-        let req = LlmRequest::new("claude-haiku-4-5", "hello");
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.contains("\"model\":\"claude-haiku-4-5\""));
-        assert!(json.contains("\"max_tokens\":1024"));
-        assert!(json.contains("\"role\":\"user\""));
-        // No system blocks => field omitted entirely.
-        assert!(!json.contains("\"system\""));
-        // temperature 0.0 is skipped.
-        assert!(!json.contains("\"temperature\""));
-    }
-
-    #[test]
-    fn request_body_includes_temperature_when_nonzero() {
-        let mut req = LlmRequest::new("m", "u");
-        req.temperature = 0.7;
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.contains("\"temperature\":0.7"));
-    }
-
-    #[test]
-    fn request_body_translates_message_roles() {
-        let req = LlmRequest {
-            model: "m".into(),
-            system_blocks: Vec::new(),
-            messages: vec![
-                LlmMessage {
-                    role: LlmRole::User,
-                    content: "u1".into(),
-                },
-                LlmMessage {
-                    role: LlmRole::Assistant,
-                    content: "a1".into(),
-                },
-                LlmMessage {
-                    role: LlmRole::User,
-                    content: "u2".into(),
-                },
-            ],
-            response_schema: None,
-            temperature: 0.0,
-            max_tokens: 256,
-            timeout: std::time::Duration::from_secs(5),
+    async fn complete(
+        &self,
+        retries: &mut Retries,
+        url: reqwest::Url,
+        request: LlmRequest,
+        effort: Option<AnthropicEffort>,
+        max_tokens: u32,
+    ) -> Result<LlmResponse, LlmError> {
+        let compose = request.has_cached_user_context();
+        let (request, prepared) = if request.response_schema.is_some() {
+            run_schema_work(move || {
+                let prepared = request
+                    .response_schema
+                    .as_ref()
+                    .map(|schema| PreparedSchema::new(schema, !compose))
+                    .transpose()?;
+                Ok((request, prepared))
+            })
+            .await?
+        } else {
+            (request, None)
         };
-        let body = build_request_body(&req);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(json.matches("\"role\":\"user\"").count() == 2);
-        assert!(json.matches("\"role\":\"assistant\"").count() == 1);
+        let (schema_name, validator, format) = match prepared {
+            Some(schema) => (Some(schema.name), schema.validator, Some(schema.format)),
+            None => (None, None, None),
+        };
+        let mut body = RequestBody::new(&request, effort, max_tokens);
+        let mut mode = OutputMode::Text;
+        if let Some(format) = format {
+            body.output_config.format = Some(format);
+            mode = OutputMode::Structured;
+        }
+        let first = self
+            .messages(retries, &url, &body, mode, schema_name.as_deref())
+            .await;
+        let payload = match first {
+            Err(LlmError::SchemaTooLarge { .. }) if mode == OutputMode::Structured && !compose => {
+                body.output_config.format = None;
+                body.tools = Some([Tool {
+                    name: TOOL_NAME,
+                    description: "Submit the structured result as arguments to this tool.",
+                    input_schema: request
+                        .response_schema
+                        .as_ref()
+                        .expect("structured mode has a schema"),
+                }]);
+                body.tool_choice = Some(ToolChoice { kind: "auto" });
+                mode = OutputMode::Tool;
+                self.messages(retries, &url, &body, mode, schema_name.as_deref())
+                    .await?
+            }
+            result => result?,
+        };
+        let model = request.model;
+        let diagnostics = self.diagnostics.clone();
+        if let Some(validator) = validator {
+            run_schema_work(move || {
+                decode(
+                    payload,
+                    &model,
+                    mode,
+                    Some(&validator),
+                    diagnostics.as_ref(),
+                )
+            })
+            .await
+        } else {
+            decode(payload, &model, mode, None, diagnostics.as_ref())
+        }
     }
 
-    #[test]
-    fn build_system_array_marks_cached_blocks() {
-        let blocks = vec![
-            SystemBlock::cached("ROLE BLOCK"),
-            SystemBlock::cached("SCHEMA BLOCK"),
-            SystemBlock::live("PER-CALL BLOCK"),
-        ];
-        let arr = build_system_array(&blocks);
-        let arr = arr.as_array().expect("array shape");
-        assert_eq!(arr.len(), 3);
-        // First two cached.
-        for (i, expected_text) in [(0, "ROLE BLOCK"), (1, "SCHEMA BLOCK")] {
-            assert_eq!(arr[i]["type"], "text");
-            assert_eq!(arr[i]["text"], expected_text);
-            assert_eq!(
-                arr[i]["cache_control"]["type"], "ephemeral",
-                "block {i} must declare ephemeral cache_control",
+    async fn messages(
+        &self,
+        retries: &mut Retries,
+        url: &reqwest::Url,
+        body: &RequestBody<'_>,
+        mode: OutputMode,
+        schema: Option<&str>,
+    ) -> Result<Message, LlmError> {
+        let schema_bytes = if self
+            .diagnostics
+            .as_ref()
+            .is_some_and(ProviderCallDiagnostics::is_detailed)
+        {
+            match (&body.output_config.format, &body.tools) {
+                (Some(format), _) => format.schema.to_string().len(),
+                (_, Some([tool])) => tool.input_schema.to_string().len(),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let bytes = serde_json::to_vec(body).map_err(|_| LlmError::InvalidRequest {
+            reason: "Anthropic request could not be encoded".into(),
+        })?;
+        let result = retries
+            .send(
+                self,
+                url,
+                WireCall::Messages {
+                    mode,
+                    body: bytes.into(),
+                    stream: body.stream,
+                    schema,
+                    schema_bytes,
+                },
+            )
+            .await?;
+        let WireResponse::Message(message) = result else {
+            unreachable!("Messages API response")
+        };
+        Ok(message)
+    }
+
+    async fn attempt(
+        &self,
+        url: &reqwest::Url,
+        request: &WireCall<'_>,
+    ) -> Result<WireResponse, AttemptError> {
+        let builder = match request {
+            WireCall::Model => self.http.get(url.clone()),
+            WireCall::Messages { body, .. } => self
+                .http
+                .post(url.clone())
+                .header("content-type", "application/json")
+                .body(body.clone()),
+        };
+        let response = self
+            .read
+            .read(
+                builder
+                    .header("x-api-key", &*self.api_key)
+                    .header("anthropic-version", API_VERSION)
+                    .send(),
+            )
+            .await?;
+        let status = response.status().as_u16();
+        if status == 429 {
+            brain_core::derivation_timing::provider_throttle();
+        }
+        let wait = parse_retry_after(response.headers());
+        let signal = RateSignal::anthropic(response.headers(), std::time::SystemTime::now());
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.provider_attempt_status(status);
+        }
+        if response.status().is_success() {
+            if let Some(admitted) = &self.admitted {
+                admitted.succeeded(&signal);
+            }
+        } else {
+            if matches!(status, 429 | 503 | 529) {
+                let bytes = self
+                    .read
+                    .body(response, ERROR_LIMIT)
+                    .await
+                    .unwrap_or_default();
+                let fault = serde_json::from_slice::<ErrorEnvelope>(&bytes)
+                    .ok()
+                    .map(|envelope| envelope.error);
+                let throttle = Throttle::classify(status, &signal, &bytes)
+                    .expect("invariant: 429, 503 and 529 are capacity refusals");
+                if let (Some(diagnostics), Some(fault)) = (&self.diagnostics, &fault) {
+                    diagnostics.provider_error(
+                        None,
+                        Some(fault.kind.replace(&*self.api_key, "[redacted]")),
+                        Some(fault.message.replace(&*self.api_key, "[redacted]")),
+                    );
+                }
+                return Err(AttemptError::throttled(
+                    status,
+                    throttle,
+                    self.throttled(throttle, &signal),
+                ));
+            }
+            if transient_http_status(status) || matches!(status, 401 | 403) {
+                return Err(AttemptError::http(status, wait));
+            }
+            let bytes = self
+                .read
+                .body(response, ERROR_LIMIT)
+                .await
+                .map_err(|_| AttemptError::http(status, wait))?;
+            let envelope: Option<ErrorEnvelope> = serde_json::from_slice(&bytes).ok();
+            let fault = envelope.map(|envelope| envelope.error);
+            return Err(self.classify(status, fault.as_ref(), request.schema()));
+        }
+        match request {
+            WireCall::Model => Ok(WireResponse::Model(
+                self.read.body(response, ERROR_LIMIT).await?,
+            )),
+            WireCall::Messages { stream: true, .. } => {
+                match stream::read(response, self.read, |bytes| {
+                    if let Some(diagnostics) = &self.diagnostics {
+                        diagnostics.observe_body_bytes(bytes);
+                    }
+                })
+                .await?
+                {
+                    stream::Outcome::Message(message) => Ok(WireResponse::Message(message)),
+                    stream::Outcome::Error(fault) => {
+                        if fault.status() == 429 {
+                            brain_core::derivation_timing::provider_throttle();
+                        }
+                        if let Some(throttle) =
+                            Throttle::from_codes(fault.status(), &signal, fault.error_code())
+                        {
+                            return Err(AttemptError::throttled(
+                                fault.status(),
+                                throttle,
+                                self.throttled(throttle, &signal),
+                            ));
+                        }
+                        let mut failed =
+                            self.classify(fault.status(), Some(&fault), request.schema());
+                        failed.retry_after_ms = failed.retry_after_ms.map(|delay| delay.max(wait));
+                        Err(failed)
+                    }
+                }
+            }
+            WireCall::Messages { .. } => {
+                let bytes = self
+                    .read
+                    .observed_body(response, RESPONSE_LIMIT, self.diagnostics.as_ref())
+                    .await?;
+                let message = serde_json::from_slice(&bytes)
+                    .map_err(|_| decode_error("invalid Anthropic message envelope"))?;
+                Ok(WireResponse::Message(message))
+            }
+        }
+    }
+
+    fn classify(
+        &self,
+        status: u16,
+        fault: Option<&ProviderFault>,
+        schema: Option<&str>,
+    ) -> AttemptError {
+        if let (Some(diagnostics), Some(fault)) = (&self.diagnostics, fault) {
+            diagnostics.provider_error(
+                None,
+                Some(fault.kind.replace(&*self.api_key, "[redacted]")),
+                Some(fault.message.replace(&*self.api_key, "[redacted]")),
             );
         }
-        // Third is live — no cache_control key at all.
-        assert_eq!(arr[2]["type"], "text");
-        assert_eq!(arr[2]["text"], "PER-CALL BLOCK");
-        assert!(
-            arr[2].get("cache_control").is_none(),
-            "live block must not carry cache_control",
-        );
+        if let Some(fault) =
+            fault.filter(|fault| status == 400 && fault.kind == "invalid_request_error")
+        {
+            if fault
+                .message
+                // protocol-token: Anthropic API error message text
+                .contains("You have reached your specified API usage limits")
+            {
+                return LlmError::QuotaExhausted.into();
+            }
+            if let Some(schema) =
+                // protocol-token: Anthropic API error message text
+                schema.filter(|_| fault.message.contains("compiled grammar is too large"))
+            {
+                return LlmError::SchemaTooLarge {
+                    schema: schema.into(),
+                }
+                .into();
+            }
+        }
+        AttemptError::http(status, 0)
+    }
+}
+
+enum WireCall<'a> {
+    Model,
+    Messages {
+        mode: OutputMode,
+        body: bytes::Bytes,
+        stream: bool,
+        schema: Option<&'a str>,
+        schema_bytes: usize,
+    },
+}
+
+impl WireCall<'_> {
+    fn schema(&self) -> Option<&str> {
+        match self {
+            Self::Model => None,
+            Self::Messages { schema, .. } => *schema,
+        }
     }
 
-    #[test]
-    fn build_system_array_single_block_uncached_falls_back_to_string() {
-        let blocks = vec![SystemBlock::live("just a string")];
-        let v = build_system_field(&blocks).expect("Some");
-        // Single uncached block uses the clean string shape.
-        assert_eq!(v, Value::String("just a string".into()));
+    fn observe(&self, diagnostics: &ProviderCallDiagnostics) {
+        match self {
+            Self::Model => diagnostics.start_provider_attempt("models_api", 0, 0),
+            Self::Messages {
+                mode,
+                body,
+                schema_bytes,
+                ..
+            } => {
+                diagnostics.start_provider_attempt(mode.name(), body.len(), *schema_bytes);
+            }
+        }
+    }
+}
+
+enum WireResponse {
+    Model(Vec<u8>),
+    Message(Message),
+}
+
+struct AttemptError {
+    error: Box<LlmError>,
+    retry_after_ms: Option<u64>,
+    /// A rate or ramp refusal: the resend is admitted to the key again rather
+    /// than backed off while holding its slot.
+    readmit: bool,
+}
+
+impl From<LlmError> for AttemptError {
+    fn from(error: LlmError) -> Self {
+        let retryable = match &error {
+            LlmError::Timeout | LlmError::StreamInterrupted => true,
+            LlmError::Transport { source } => {
+                source.is_connect()
+                    || source.is_body()
+                    || source.is_request() && !source.is_builder()
+            }
+            _ => false,
+        };
+        Self {
+            error: Box::new(error),
+            retry_after_ms: retryable.then_some(0),
+            readmit: false,
+        }
+    }
+}
+
+impl AttemptError {
+    /// A capacity refusal: a spend cap or a refused retry fails the call as
+    /// exhausted; anything else is resent after `retry_after_ms` when given.
+    fn throttled(status: u16, throttle: Throttle, retry_after_ms: Option<u64>) -> Self {
+        match throttle {
+            Throttle::SpendCap | Throttle::Refused => Self {
+                error: Box::new(LlmError::QuotaExhausted),
+                retry_after_ms: None,
+                readmit: false,
+            },
+            Throttle::Rate | Throttle::Ramp | Throttle::Overloaded => {
+                let mut failed = Self::http(status, retry_after_ms.unwrap_or(0));
+                failed.retry_after_ms = retry_after_ms;
+                failed.readmit = matches!(throttle, Throttle::Rate | Throttle::Ramp);
+                failed
+            }
+        }
     }
 
-    #[test]
-    fn build_system_field_returns_none_for_empty_blocks() {
-        assert!(build_system_field(&[]).is_none());
+    fn http(status: u16, wait: u64) -> Self {
+        Self {
+            error: Box::new(match status {
+                401 | 403 => LlmError::Auth {
+                    provider: PROVIDER_ANTHROPIC,
+                },
+                429 => LlmError::RateLimit {
+                    retry_after_ms: wait,
+                },
+                _ => LlmError::ProviderError {
+                    status,
+                    message: "Anthropic API request failed".into(),
+                },
+            }),
+            retry_after_ms: transient_http_status(status).then_some(wait),
+            readmit: false,
+        }
     }
 
-    #[test]
-    fn build_system_field_single_cached_block_uses_array_form() {
-        // A single block that wants caching MUST go through the array
-        // form, otherwise the cache_control directive is unreachable.
-        let v = build_system_field(&[SystemBlock::cached("role")]).expect("Some");
-        let arr = v.as_array().expect("array");
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["cache_control"]["type"], "ephemeral");
+    fn outcome(&self) -> &'static str {
+        match self.error.as_ref() {
+            LlmError::QuotaExhausted => "quota_exhausted",
+            LlmError::SchemaTooLarge { .. } => "schema_too_large",
+            LlmError::Timeout => "read_timeout",
+            LlmError::StreamInterrupted => "stream_interrupted",
+            LlmError::Transport { .. } => "transport_error",
+            LlmError::OutputDecodeFailed { .. } => "invalid_envelope",
+            _ => "provider_error",
+        }
+    }
+}
+
+/// The resends of one request: each is sent only while the call's deadline
+/// still fits the wait before it and one more attempt.
+struct Retries {
+    used: u32,
+    jitter: RandomState,
+}
+
+impl Retries {
+    fn new() -> Self {
+        Self {
+            used: 0,
+            jitter: RandomState::new(),
+        }
     }
 
-    #[test]
-    fn request_body_emits_system_array_for_cached_blocks() {
-        let req = LlmRequest {
-            model: "claude-haiku-4-5".into(),
-            system_blocks: vec![SystemBlock::cached("role"), SystemBlock::cached("schema")],
-            messages: vec![LlmMessage {
+    async fn send(
+        &mut self,
+        call: &Call,
+        url: &reqwest::Url,
+        request: WireCall<'_>,
+    ) -> Result<WireResponse, LlmError> {
+        loop {
+            if let Some(diagnostics) = &call.diagnostics {
+                request.observe(diagnostics);
+            }
+            let started = std::time::Instant::now();
+            match call.attempt(url, &request).await {
+                Ok(response) => {
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt("completed", None);
+                    }
+                    return Ok(response);
+                }
+                Err(failed) if failed.readmit => {
+                    let resend = failed
+                        .retry_after_ms
+                        .filter(|delay| call.resend_fits(std::time::Duration::from_millis(*delay)));
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt(failed.outcome(), resend);
+                    }
+                    if resend.is_none() {
+                        return Err(*failed.error);
+                    }
+                    self.used += 1;
+                    call.readmit().await?;
+                }
+                Err(failed) => {
+                    let base = call.expected_latency().max(started.elapsed());
+                    let wait = failed
+                        .retry_after_ms
+                        .map(|delay| retry_delay(self.used, delay, base, &self.jitter))
+                        .filter(|wait| call.resend_fits(*wait));
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt(
+                            failed.outcome(),
+                            wait.map(|duration| duration.as_millis() as u64),
+                        );
+                    }
+                    let Some(wait) = wait else {
+                        return Err(*failed.error);
+                    };
+                    self.used += 1;
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Text,
+    Structured,
+    Tool,
+}
+
+impl OutputMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Structured => "json_schema",
+            Self::Tool => "tool_auto",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RequestBody<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<MessageContent<'a>>,
+    messages: Vec<MessageWire<'a>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    temperature: f32,
+    #[serde(skip_serializing_if = "OutputConfig::is_empty")]
+    output_config: OutputConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[Tool<'a>; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ToolChoice>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Thinking {
+    Adaptive,
+}
+
+fn is_zero(temperature: &f32) -> bool {
+    *temperature == 0.0
+}
+
+impl<'a> RequestBody<'a> {
+    fn new(request: &'a LlmRequest, effort: Option<AnthropicEffort>, max_tokens: u32) -> Self {
+        let mut breakpoints = 0;
+        let cached_user = request
+            .messages
+            .iter()
+            .any(|message| message.role == LlmRole::CachedUserContext);
+        let system_limit = CACHE_BREAKPOINTS - usize::from(cached_user);
+        let system = match request.system_blocks.as_slice() {
+            [] => None,
+            [block] if !block.cache => Some(MessageContent::Text(&block.text)),
+            blocks => Some(MessageContent::Blocks(
+                blocks
+                    .iter()
+                    .map(|block| {
+                        TextBlock::new(&block.text, block.cache, &mut breakpoints, system_limit)
+                    })
+                    .collect(),
+            )),
+        };
+        let mut messages = Vec::with_capacity(request.messages.len());
+        let mut context = Vec::new();
+        for message in &request.messages {
+            match message.role {
+                LlmRole::CachedUserContext => {
+                    context.push(TextBlock::new(
+                        &message.content,
+                        true,
+                        &mut breakpoints,
+                        CACHE_BREAKPOINTS,
+                    ));
+                }
+                LlmRole::User if !context.is_empty() => {
+                    context.push(TextBlock::new(
+                        &message.content,
+                        false,
+                        &mut breakpoints,
+                        CACHE_BREAKPOINTS,
+                    ));
+                    messages.push(MessageWire {
+                        role: LlmRole::User,
+                        content: MessageContent::Blocks(std::mem::take(&mut context)),
+                    });
+                }
+                role => {
+                    if !context.is_empty() {
+                        messages.push(MessageWire {
+                            role: LlmRole::User,
+                            content: MessageContent::Blocks(std::mem::take(&mut context)),
+                        });
+                    }
+                    messages.push(MessageWire {
+                        role,
+                        content: MessageContent::Text(&message.content),
+                    });
+                }
+            }
+        }
+        if !context.is_empty() {
+            messages.push(MessageWire {
                 role: LlmRole::User,
-                content: "u".into(),
-            }],
-            response_schema: None,
-            temperature: 0.0,
-            max_tokens: 256,
-            timeout: std::time::Duration::from_secs(5),
-        };
-        let body = build_request_body(&req);
-        // Serialise + reparse so we can inspect the system field
-        // structurally (round-tripping via serde_json::Value here is
-        // fine — there are no floats in this scope to lose precision
-        // on).
-        let v: Value = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
-        let system = &v["system"];
-        assert!(system.is_array(), "cached blocks => system must be array");
-        assert_eq!(system.as_array().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn decode_response_joins_text_blocks_and_computes_cost() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "claude-haiku-4-5-20240307".into(),
-            content: vec![
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "first line".into(),
-                },
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "second line".into(),
-                },
-            ],
-            usage: AnthropicUsage {
-                input_tokens: 100,
-                output_tokens: 50,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
+                content: MessageContent::Blocks(context),
+            });
+        }
+        Self {
+            model: &request.model,
+            max_tokens,
+            stream: cached_user || max_tokens > STREAM_THRESHOLD,
+            thinking: cached_user.then_some(Thinking::Adaptive),
+            system,
+            messages,
+            temperature: request.temperature,
+            output_config: OutputConfig {
+                effort,
+                format: None,
             },
-        };
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
-        assert_eq!(resp.content, "first line\nsecond line");
-        assert_eq!(resp.tokens_in, 100);
-        assert_eq!(resp.tokens_out, 50);
-        assert_eq!(resp.cache_creation_input_tokens, 0);
-        assert_eq!(resp.cache_read_input_tokens, 0);
-        // 100 * 1 + 50 * 5 = 350 (default pricing, no cache contribution).
-        assert_eq!(resp.cost_micro_usd, 350);
-        assert_eq!(resp.model_version, "claude-haiku-4-5-20240307");
+            tools: None,
+            tool_choice: None,
+        }
     }
+}
 
-    #[test]
-    fn parse_response_extracts_cache_token_counts() {
-        // First-call shape: cache_creation populated, cache_read zero.
-        let raw = r#"{
-            "model": "claude-haiku-4-5-20240307",
-            "content": [{"type": "text", "text": "ok"}],
-            "usage": {
-                "input_tokens": 100,
-                "output_tokens": 50,
-                "cache_creation_input_tokens": 1500,
-                "cache_read_input_tokens": 0
-            }
-        }"#;
-        let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
-        let req = LlmRequest::new("claude-haiku-4-5", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
-        assert_eq!(resp.cache_creation_input_tokens, 1500);
-        assert_eq!(resp.cache_read_input_tokens, 0);
+#[derive(Serialize)]
+struct TextBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
 
-        // Subsequent-call shape: cache_read populated, no creation.
-        let raw2 = r#"{
-            "model": "claude-haiku-4-5-20240307",
-            "content": [{"type": "text", "text": "ok"}],
-            "usage": {
-                "input_tokens": 100,
-                "output_tokens": 50,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 1500
-            }
-        }"#;
-        let payload2: AnthropicResponseBody = serde_json::from_str(raw2).unwrap();
-        let resp2 = decode_anthropic_response(payload2, &req).unwrap();
-        assert_eq!(resp2.cache_creation_input_tokens, 0);
-        assert_eq!(resp2.cache_read_input_tokens, 1500);
+impl<'a> TextBlock<'a> {
+    fn new(text: &'a str, cache: bool, breakpoints: &mut usize, limit: usize) -> Self {
+        let cache = cache && *breakpoints < limit;
+        *breakpoints += usize::from(cache);
+        Self {
+            kind: "text",
+            text,
+            cache_control: cache.then_some(CacheControl { kind: "ephemeral" }),
+        }
     }
+}
 
-    #[test]
-    fn parse_response_defaults_cache_counts_when_field_missing() {
-        // Older models / non-cached calls omit the cache fields.
-        let raw = r#"{
-            "model": "m",
-            "content": [{"type": "text", "text": "hi"}],
-            "usage": {"input_tokens": 1, "output_tokens": 1}
-        }"#;
-        let payload: AnthropicResponseBody = serde_json::from_str(raw).unwrap();
-        let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
-        assert_eq!(resp.cache_creation_input_tokens, 0);
-        assert_eq!(resp.cache_read_input_tokens, 0);
+#[derive(Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct MessageWire<'a> {
+    role: LlmRole,
+    content: MessageContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MessageContent<'a> {
+    Text(&'a str),
+    Blocks(Vec<TextBlock<'a>>),
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<AnthropicEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<JsonFormat>,
+}
+
+impl OutputConfig {
+    fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.format.is_none()
     }
+}
 
-    #[test]
-    fn decode_response_skips_non_text_blocks() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "m".into(),
-            content: vec![
-                AnthropicContent {
-                    kind: "tool_use".into(),
-                    text: String::new(),
-                },
-                AnthropicContent {
-                    kind: "text".into(),
-                    text: "real content".into(),
-                },
-            ],
-            usage: AnthropicUsage {
-                input_tokens: 1,
-                output_tokens: 1,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
+#[derive(Serialize)]
+struct JsonFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    schema: Value,
+}
+
+struct PreparedSchema {
+    name: String,
+    format: JsonFormat,
+    validator: Option<jsonschema::JSONSchema>,
+}
+
+impl PreparedSchema {
+    fn new(schema: &Value, validate_reply: bool) -> Result<Self, LlmError> {
+        let sanitized = schema::sanitize(schema)?;
+        let validator = validate_reply
+            .then(|| schema::compile(schema))
+            .transpose()?;
+        let name = schema
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || format!("schema-{}", model_id_hash(&schema.to_string())),
+                |name| name.chars().take(96).collect(),
+            );
+        Ok(Self {
+            name,
+            format: JsonFormat {
+                kind: "json_schema",
+                schema: sanitized,
             },
-        };
-        let req = LlmRequest::new("m", "x");
-        let resp = decode_anthropic_response(payload, &req).unwrap();
-        assert_eq!(resp.content, "real content");
+            validator,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Tool<'a> {
+    name: &'static str,
+    description: &'static str,
+    input_schema: &'a Value,
+}
+
+#[derive(Serialize)]
+struct ToolChoice {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    model: String,
+    content: Vec<Content>,
+    usage: Usage,
+    stop_reason: Option<StopReason>,
+    stop_details: Option<StopDetails>,
+}
+
+#[derive(Deserialize)]
+struct Content {
+    #[serde(rename = "type")]
+    kind: BlockKind,
+    #[serde(default)]
+    text: String,
+    name: Option<String>,
+    input: Option<Value>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BlockKind {
+    Text,
+    ToolUse,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StopReason {
+    EndTurn,
+    MaxTokens,
+    ToolUse,
+    Refusal,
+    PauseTurn,
+    StopSequence,
+    #[serde(other)]
+    Other,
+}
+
+impl StopReason {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTokens => "max_tokens",
+            Self::ToolUse => "tool_use",
+            Self::Refusal => "refusal",
+            Self::PauseTurn => "pause_turn",
+            Self::StopSequence => "stop_sequence",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StopDetails {
+    category: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ErrorEnvelope {
+    error: ProviderFault,
+}
+
+#[derive(Deserialize)]
+struct ProviderFault {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+    #[serde(default)]
+    details: Option<FaultDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FaultDetails {
+    #[serde(default)]
+    error_code: Option<String>,
+}
+
+impl ProviderFault {
+    /// The codes that tell a capacity refusal's kind apart.
+    fn error_code(&self) -> impl Iterator<Item = &str> {
+        self.details
+            .as_ref()
+            .and_then(|details| details.error_code.as_deref())
+            .into_iter()
     }
 
-    #[test]
-    fn decode_response_errors_when_no_text_blocks() {
-        let payload = AnthropicResponseBody {
-            stop_reason: None,
-            model: "m".into(),
-            content: vec![AnthropicContent {
-                kind: "tool_use".into(),
-                text: String::new(),
-            }],
-            usage: AnthropicUsage::default(),
-        };
-        let req = LlmRequest::new("m", "x");
-        let err = decode_anthropic_response(payload, &req).unwrap_err();
-        assert!(matches!(
-            err,
-            LlmError::OutputDecodeFailed { ref reason }
-                if reason.contains("no text-kind")
-        ));
+    fn status(&self) -> u16 {
+        match self.kind.as_str() {
+            "invalid_request_error" => 400,
+            "authentication_error" => 401,
+            "permission_error" => 403,
+            "rate_limit_error" => 429,
+            "api_error" => 500,
+            "overloaded_error" => 529,
+            _ => 520,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct Usage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens_details: Option<OutputTokens>,
+}
+
+#[derive(Deserialize)]
+struct OutputTokens {
+    thinking_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn update(&mut self, delta: Self) {
+        self.input_tokens = delta.input_tokens.or(self.input_tokens);
+        self.output_tokens = delta.output_tokens.or(self.output_tokens);
+        self.cache_creation_input_tokens = delta
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = delta
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        if let Some(thinking_tokens) = delta.thinking_tokens() {
+            self.output_tokens_details = Some(OutputTokens {
+                thinking_tokens: Some(thinking_tokens),
+            });
+        }
     }
 
-    #[test]
-    fn cache_hit_ratio_handles_zero_total() {
-        let mut r = LlmResponse {
-            truncated: false,
-            content: "x".into(),
-            tokens_in: 0,
-            tokens_out: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            cost_micro_usd: 0,
-            model_version: "m".into(),
-        };
-        assert_eq!(cache_hit_ratio(&r), 0.0);
-
-        r.cache_read_input_tokens = 700;
-        r.cache_creation_input_tokens = 200;
-        r.tokens_in = 100;
-        // 700 / (100 + 200 + 700) = 0.7
-        assert!((cache_hit_ratio(&r) - 0.7).abs() < 1e-9);
+    fn thinking_tokens(&self) -> Option<u64> {
+        self.output_tokens_details.as_ref()?.thinking_tokens
     }
+}
 
-    #[test]
-    fn parse_retry_after_returns_zero_when_absent() {
-        let headers = reqwest::header::HeaderMap::new();
-        assert_eq!(parse_retry_after(&headers), 0);
+fn decode_error(reason: &'static str) -> LlmError {
+    LlmError::OutputDecodeFailed {
+        reason: reason.into(),
     }
+}
 
-    #[test]
-    fn parse_retry_after_converts_seconds_to_ms() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "5".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), 5_000);
-    }
-
-    #[test]
-    fn parse_retry_after_zero_on_unparseable_value() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "retry-after",
-            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+fn decode(
+    payload: Message,
+    model: &str,
+    mode: OutputMode,
+    validator: Option<&jsonschema::JSONSchema>,
+    diagnostics: Option<&ProviderCallDiagnostics>,
+) -> Result<LlmResponse, LlmError> {
+    let mut response = LlmResponse {
+        content: String::new(),
+        tokens_in: payload.usage.input_tokens.unwrap_or_default(),
+        tokens_out: payload.usage.output_tokens.unwrap_or_default(),
+        cache_creation_input_tokens: payload
+            .usage
+            .cache_creation_input_tokens
+            .unwrap_or_default(),
+        cache_read_input_tokens: payload.usage.cache_read_input_tokens.unwrap_or_default(),
+        cost_micro_usd: 0,
+        model_version: payload.model,
+        truncated: payload.stop_reason == Some(StopReason::MaxTokens),
+    };
+    let billing_model = if response.model_version.is_empty() {
+        model
+    } else {
+        &response.model_version
+    };
+    if let Some(pricing) = ModelPricing::for_model(billing_model) {
+        response.cost_micro_usd = pricing.cost_micro_usd(
+            response.tokens_in,
+            response.tokens_out,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
         );
-        assert_eq!(parse_retry_after(&headers), 0);
     }
+    let thinking = payload.usage.thinking_tokens();
+    let stop = payload.stop_reason.map(StopReason::name);
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.provider_usage(stop, thinking);
+    }
+    tracing::debug!(
+        target: "brain_llm::anthropic",
+        model,
+        stop_reason = stop.unwrap_or(""),
+        input_tokens = response.tokens_in,
+        output_tokens = response.tokens_out,
+        thinking_tokens = thinking,
+        cache_creation = response.cache_creation_input_tokens,
+        cache_read = response.cache_read_input_tokens,
+        cache_hit_ratio = cache_hit_ratio(&response),
+        "anthropic call completed",
+    );
+    match payload.stop_reason {
+        Some(StopReason::MaxTokens) => {
+            return Err(LlmError::BudgetExhausted {
+                output_tokens: response.tokens_out,
+                thinking_tokens: thinking.unwrap_or_default(),
+                billed: Box::new(response),
+            });
+        }
+        Some(StopReason::Refusal) => {
+            return Err(LlmError::Refused {
+                category: payload.stop_details.and_then(|details| details.category),
+                billed: Box::new(response),
+            });
+        }
+        Some(StopReason::PauseTurn) => {
+            return Err(LlmError::PausedTurn {
+                billed: Box::new(response),
+            });
+        }
+        _ => {}
+    }
+    let content = decode_content(payload.content, mode, validator, diagnostics);
+    response.content = match content {
+        Ok(content) => content,
+        Err(error) => {
+            return Err(LlmError::ValidationFailed {
+                path: error.path,
+                reason: error.reason,
+                billed: Box::new(response),
+            })
+        }
+    };
+    if response.content.trim().is_empty() {
+        return Err(LlmError::EmptyContent {
+            reason: "Anthropic returned no usable content".into(),
+            billed: response,
+        });
+    }
+    Ok(response)
+}
+
+fn decode_content(
+    blocks: Vec<Content>,
+    mode: OutputMode,
+    validator: Option<&jsonschema::JSONSchema>,
+    diagnostics: Option<&ProviderCallDiagnostics>,
+) -> Result<String, schema::Violation> {
+    let mut text = String::new();
+    let mut result = None;
+    for block in blocks {
+        if block.kind == BlockKind::Text {
+            text.push_str(&block.text);
+        } else if block.kind == BlockKind::ToolUse && mode == OutputMode::Tool {
+            if block.name.as_deref() != Some(TOOL_NAME) {
+                return Err(schema::Violation::root("unexpected tool name"));
+            }
+            let input = block.input.ok_or_else(|| {
+                schema::Violation::root("tool arguments are missing or malformed")
+            })?;
+            match &mut result {
+                Some(result) => schema::merge(result, input, &mut String::new())?,
+                None => result = Some(input),
+            }
+        }
+    }
+    let Some(validator) = validator else {
+        return Ok(text);
+    };
+    let mut document = match result {
+        Some(result) => result,
+        None => {
+            let json_text = if mode == OutputMode::Tool {
+                negotiation::unfence_json(&text).unwrap_or(&text)
+            } else {
+                &text
+            };
+            serde_json::from_str(json_text)
+                .map_err(|_| schema::Violation::root("response is not a JSON document"))?
+        }
+    };
+    schema::validate(
+        validator,
+        &mut document,
+        mode == OutputMode::Structured,
+        diagnostics,
+    )?;
+    Ok(document.to_string())
+}
+
+#[must_use]
+pub fn cache_hit_ratio(resp: &LlmResponse) -> f64 {
+    let total = resp.tokens_in as f64
+        + resp.cache_creation_input_tokens as f64
+        + resp.cache_read_input_tokens as f64;
+    if total == 0.0 {
+        return 0.0;
+    }
+    resp.cache_read_input_tokens as f64 / total
 }

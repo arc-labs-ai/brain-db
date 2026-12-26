@@ -7,7 +7,7 @@ use http::{Response, StatusCode};
 use tracing::warn;
 
 use crate::admin::query;
-use crate::admin::util::text_response;
+use crate::admin::util::error_response;
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -16,14 +16,14 @@ pub async fn handle(
     state: &Arc<AdminState>,
 ) -> Response<ResponseBody> {
     let Ok(id) = id_str.parse::<u64>() else {
-        return text_response(StatusCode::BAD_REQUEST, "snapshot id must be a u64\n");
+        return error_response(StatusCode::BAD_REQUEST, "snapshot id must be a u64\n");
     };
     let shard_id = match query::shard_required(query_str) {
         Ok(id) => id,
-        Err(msg) => return text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return text_response(StatusCode::NOT_FOUND, "shard out of range\n");
+        return error_response(StatusCode::NOT_FOUND, "shard out of range\n");
     };
     match shard.delete_snapshot(id).await {
         Ok(()) => Response::builder()
@@ -33,7 +33,7 @@ pub async fn handle(
         Err(e) => {
             // Log the internal detail; return a generic client-safe message.
             warn!(error = %e, "snapshot delete failed");
-            text_response(
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "snapshot deletion failed\n",
             )

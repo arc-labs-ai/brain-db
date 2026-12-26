@@ -17,18 +17,16 @@ use super::phase::{Phase, PhaseAck};
 
 /// Per-memory background stage triggered by this write. The writer's
 /// post-commit fan-out builds one of these for every successful
-/// enqueue onto a worker channel. Clients use the list as the
-/// checklist for `--wait`: they expect one `StageCompleted` event
-/// per entry.
+/// enqueue onto a worker channel. The list names the stages whose
+/// progress the write's settlement lifecycle events report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingStage {
     pub memory_id: MemoryId,
     pub stage_kind: brain_protocol::StageKind,
 }
 
-/// One submission to the writer. Owns its phases (no borrowing — the
-/// writer's queue is a `flume::Sender<Write>` and the work crosses
-/// task boundaries).
+/// One submission to the writer. Owns the phases and their source context
+/// and relation qualifiers through WAL mapping and apply.
 #[derive(Clone, Debug)]
 pub struct Write {
     pub write_id: WriteId,
@@ -55,6 +53,7 @@ pub struct Write {
     /// One or more phases. Order matters — the apply loop honors it
     /// (e.g. an edge phase referencing an entity created by a prior
     /// phase in the same write).
+    /// Each memory phase carries its own ingestion stamp and source context.
     pub phases: Vec<Phase>,
     /// Caller-supplied hash over the original request payload. Lets
     /// the writer's idempotency cache distinguish a true replay
@@ -67,7 +66,7 @@ pub struct Write {
 
 impl Write {
     /// Build a single-phase write. The most common shape — every
-    /// non-TXN wire request after the migration produces one of these.
+    /// non-TXN wire request produces one of these.
     #[must_use]
     pub fn single(write_id: WriteId, space_id: SpaceId, phase: Phase) -> Self {
         Self {
@@ -157,9 +156,7 @@ pub struct WriteAck {
     pub lsn_last: Lsn,
     pub phase_acks: Vec<PhaseAck>,
     /// Background stages this write triggered. One entry per
-    /// successful enqueue onto a worker channel — clients waiting
-    /// on the write's full completion count these down as
-    /// `StageCompleted` events arrive. Empty when no background
+    /// successful enqueue onto a worker channel. Empty when no background
     /// work was queued (no UpsertMemory phases, or workers not
     /// wired in this build).
     pub pending_stages: Vec<PendingStage>,
@@ -189,29 +186,58 @@ impl WriteAck {
 mod tests {
     use super::*;
     use crate::write::phase::Phase;
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
     use brain_core::{MemoryId, MemoryKind, Salience, SessionId};
     use brain_embed::VECTOR_DIM;
 
-    fn sample_phase() -> Phase {
+    fn sample_phase(ingested_at: u64) -> Phase {
         Phase::UpsertMemory {
+            source_context: Some(
+                SourceContext::new(
+                    SourceContextParts {
+                        created_at: Some(
+                            CreatedAt::new(
+                                TimePoint::Civil(
+                                    CivilDateTime::new(2022, 11, 11, 0, 6, 0, 0).unwrap(),
+                                ),
+                                TimePrecision::Minute,
+                                None,
+                            )
+                            .unwrap(),
+                        ),
+                        creator: None,
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: Vec::new(),
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    "test",
+                )
+                .unwrap(),
+            ),
             id: MemoryId::pack(0, 1, 0),
             text: "test".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(0),
-            created_at_unix_nanos: 1_700_000_000_000,
-            occurred_at_unix_nanos: None,
+            ingested_at,
             arena_slot: 1,
             embedding_model_fp: [0; 16],
             content_hash: None,
             deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
         }
     }
 
     #[test]
     fn write_from_phases_preserves_order() {
-        let phases = vec![sample_phase(), sample_phase(), sample_phase()];
+        let phases = Vec::from([19, 23, 29].map(sample_phase));
         let w = Write::from_phases(WriteId::new(), SpaceId::default(), phases.clone());
         assert_eq!(w.phase_count(), 3);
         assert!(!w.is_single());
@@ -222,7 +248,7 @@ mod tests {
 
     #[test]
     fn write_started_at_chainable() {
-        let w = Write::single(WriteId::new(), SpaceId::default(), sample_phase()).started_at(42);
+        let w = Write::single(WriteId::new(), SpaceId::default(), sample_phase(19)).started_at(42);
         assert_eq!(w.started_at_unix_nanos, 42);
     }
 }

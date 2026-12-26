@@ -1,20 +1,17 @@
 //! Embedder cache eviction worker.
 //!
-//! The LRU on `brain_embed::CachingDispatcher` evicts on access
-//! automatically (size-bound). This worker handles the
-//! **age-based** prune of entries older than 7 days.
+//! The LRU in `brain_embed::CueCache` evicts on access
+//! automatically (size-bound). This worker is the **age-based** prune
+//! of entries older than 7 days, through the [`CacheEvictionSource`]
+//! seam.
 //!
-//! ## v1 deviation (documented)
-//!
-//! brain-embed's `CachingDispatcher` doesn't expose a
-//! `prune_older_than(Duration)` method, and brain-ops's
-//! `OpsContext.executor.embedder` is `Arc<dyn Dispatcher>` — no way
-//! to reach the cache through the trait. So v1 ships the worker
-//! against a pluggable seam ([`CacheEvictionSource`]) with a no-op
-//! default. The brain-embed method and an `Arc<CachingDispatcher>`
-//! carrier on OpsContext are added later, then a real source is
-//! injected. Same shape as the HNSW maintenance and WAL retention
-//! workers.
+//! **The worker prunes nothing.** Every shard injects
+//! [`DisabledCacheEvictionSource`], the only implementor, and it is a
+//! no-op. There is no other one to inject: `CueCache` exposes no
+//! age-based prune and its rows carry no insertion time. The
+//! worker is scheduled and enabled, so it wakes on its interval, finds
+//! a disabled source, and records a zero-eviction cycle. Embedder-cache
+//! entries are bounded by size alone, never by age.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -45,12 +42,10 @@ pub enum CacheEvictionError {
 
 pub type PruneFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, CacheEvictionError>> + 'a>>;
 
-/// Pluggable seam. Production deployments inject an impl backed by
-/// `brain_embed::CachingDispatcher::prune_older_than`. v1
-/// default is `DisabledCacheEvictionSource`.
-/// `!Send + !Sync` to match the other per-shard source
-/// traits. CacheEvictionSource stays Disabled* by default until
-/// a real `CachingDispatcher` is wired per shard.
+/// Pluggable seam for an age-based prune of the cue cache. Every shard
+/// injects `DisabledCacheEvictionSource`: `brain_embed::CueCache` has no
+/// age-based prune for a source to call.
+/// `!Send + !Sync` to match the other per-shard source traits.
 pub trait CacheEvictionSource: 'static {
     fn prune_older_than(&self, max_age: Duration) -> PruneFuture<'_>;
 }

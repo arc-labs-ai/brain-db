@@ -2,7 +2,7 @@
 //!
 //! `ArenaFile` owns one `arena.bin` and the mmap'd view of it. The file
 //! has a 4096-byte header followed by a contiguous array of fixed-size
-//! `Slot` (1600 bytes each).
+//! `Slot` (64 bytes each).
 //!
 //! ## Why hand-rolled libc instead of `memmap2`
 //!
@@ -21,9 +21,22 @@
 //! - `slot_mut(&mut self, idx) -> &mut Slot` and `grow_to(&mut self, ...)`
 //!   require exclusive access.
 //!
-//! The single-writer-per-shard discipline (and the arc-swap layer that
-//! lets readers and the single writer coexist on a Glommio executor) is
-//! a higher-level concern, added when we wire the writer task in 2.5+.
+//! The single-writer-per-shard discipline is a higher-level concern: the
+//! shard holds its `ArenaFile` in an `Rc<RefCell<…>>` on one Glommio
+//! executor, so there is no cross-thread access and the `RefCell` catches
+//! any overlapping borrow at runtime.
+//!
+//! ## Capture
+//!
+//! A capture borrows the arena at a mutation boundary and preserves a block
+//! before its first overwrite. File reads see the original mapped bytes
+//! through the unified page cache. The image retains the length and header
+//! at that boundary, while the live mapping can continue to grow and change.
+//! Flushing the mapping makes bytes durable while leaving them writable, so
+//! a flush alone cannot provide a point-in-time image. Copy-before-overwrite
+//! gives that image while the copier releases the writer lock between blocks.
+//! A reactor mutation preserves at most one st_blksize read and write per
+//! touched block per capture, bounded by the captured extent.
 
 use core::ptr::NonNull;
 use std::ffi::c_void;
@@ -31,8 +44,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::arena::slot::{Slot, SLOT_SIZE};
+use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_DIM};
+use crate::block_image::{CaptureCell, ImageCapture};
 
 // ---------------------------------------------------------------------------
 // Header.
@@ -44,49 +59,41 @@ pub const HEADER_LEN: usize = 4096;
 /// Magic bytes at offset 0 of the header.
 pub const HEADER_MAGIC: [u8; 4] = *b"BARN";
 
-/// Format version written into new arenas.
-pub const FORMAT_VERSION_V1: u32 = 1;
-
-/// v1 vector dimension. Must match the value in the header.
-pub const VECTOR_DIM_V1: u32 = 384;
-
-/// v1 slot size. Must match the value in the header.
-pub const SLOT_SIZE_V1: u32 = 1600;
-
 /// End of the CRC-covered region within the header.
-///
-/// Byte 76 would split the `last_grow_at` u64 (offsets 72..80), so the
-/// coverage is "every header field before `header_crc32c`" — bytes
-/// `[0..80]`.
-pub const HEADER_CRC_COVERAGE_END: usize = 80;
+pub const HEADER_CRC_COVERAGE_END: usize = core::mem::offset_of!(HeaderRaw, header_crc32c);
 
 /// Default initial capacity for a fresh arena.
 pub const DEFAULT_INITIAL_CAPACITY_SLOTS: u64 = 1024;
 
+/// The header's `embedding_model_fp_active` value meaning "no
+/// embedding model bound". A real fingerprint is a truncated BLAKE3
+/// and takes this value with probability 2⁻¹²⁸, so an embedder
+/// reporting it is a test double and binds nothing.
+pub const NO_MODEL_BOUND: [u8; 16] = [0; 16];
+
 /// Test-only counter: every call to `ArenaFile::msync_all` bumps this.
-/// Used by the 2.12 checkpoint test to verify the syscall fires between
+/// The checkpoint test reads it to verify the syscall fires between
 /// `CHECKPOINT_BEGIN` and `CHECKPOINT_END`.
 #[cfg(test)]
 pub static MSYNC_ALL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Header struct mirroring byte-for-byte. `#[repr(C)]`,
-/// no implicit padding (verified by `bytemuck::Pod` derive and the
-/// const-asserts below).
+/// no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HeaderRaw {
     magic: [u8; 4],
-    format_version: u32,
     shard_uuid: [u8; 16],
+    // Embedding dimension assertion, independent of metadata-only slot size.
     vector_dim: u32,
-    slot_size: u32,
     slot_count_capacity: u64,
     slot_count_in_use: u64,
     embedding_model_fp_active: [u8; 16],
     created_at_unix_nanos: u64,
     last_grow_at_unix_nanos: u64,
+    slot_size: u32,
     header_crc32c: u32,
-    reserved: [u8; 4012],
+    reserved: [u8; 4016],
 }
 
 // SAFETY: HeaderRaw is `#[repr(C)]`, contains only Pod fields (integers and
@@ -100,18 +107,19 @@ const _: () = {
     use core::mem::{align_of, offset_of, size_of};
     assert!(size_of::<HeaderRaw>() == HEADER_LEN);
     assert!(align_of::<HeaderRaw>() == 8);
+    assert!(VECTOR_DIM <= u32::MAX as usize);
+    assert!(SLOT_SIZE <= u32::MAX as usize);
     assert!(offset_of!(HeaderRaw, magic) == 0);
-    assert!(offset_of!(HeaderRaw, format_version) == 4);
-    assert!(offset_of!(HeaderRaw, shard_uuid) == 8);
-    assert!(offset_of!(HeaderRaw, vector_dim) == 24);
-    assert!(offset_of!(HeaderRaw, slot_size) == 28);
-    assert!(offset_of!(HeaderRaw, slot_count_capacity) == 32);
-    assert!(offset_of!(HeaderRaw, slot_count_in_use) == 40);
-    assert!(offset_of!(HeaderRaw, embedding_model_fp_active) == 48);
-    assert!(offset_of!(HeaderRaw, created_at_unix_nanos) == 64);
-    assert!(offset_of!(HeaderRaw, last_grow_at_unix_nanos) == 72);
-    assert!(offset_of!(HeaderRaw, header_crc32c) == 80);
-    assert!(offset_of!(HeaderRaw, reserved) == 84);
+    assert!(offset_of!(HeaderRaw, shard_uuid) == 4);
+    assert!(offset_of!(HeaderRaw, vector_dim) == 20);
+    assert!(offset_of!(HeaderRaw, slot_count_capacity) == 24);
+    assert!(offset_of!(HeaderRaw, slot_count_in_use) == 32);
+    assert!(offset_of!(HeaderRaw, embedding_model_fp_active) == 40);
+    assert!(offset_of!(HeaderRaw, created_at_unix_nanos) == 56);
+    assert!(offset_of!(HeaderRaw, last_grow_at_unix_nanos) == 64);
+    assert!(offset_of!(HeaderRaw, slot_size) == 72);
+    assert!(offset_of!(HeaderRaw, header_crc32c) == 76);
+    assert!(offset_of!(HeaderRaw, reserved) == 80);
 };
 
 fn unix_nanos_now() -> u64 {
@@ -139,10 +147,9 @@ pub enum ArenaOpenError {
     #[error("invalid magic: expected b\"BARN\", got {0:?}")]
     InvalidMagic([u8; 4]),
 
-    #[error("unsupported format_version {0}")]
-    UnsupportedFormatVersion(u32),
-
-    #[error("vector_dim mismatch: expected {expected}, header says {found}")]
+    #[error(
+        "embedding dimension mismatch: arena header declares {found}, build expects {expected}"
+    )]
     BadVectorDim { expected: u32, found: u32 },
 
     #[error("slot_size mismatch: expected {expected}, header says {found}")]
@@ -156,7 +163,8 @@ pub enum ArenaOpenError {
 
     #[error(
         "header.slot_count_capacity ({capacity_slots}) is inconsistent with file size \
-         ({file_size}); expected file_size = 4096 + capacity_slots * 1600"
+         ({file_size}); the file must hold the header followed by exactly \
+         capacity_slots fixed-size slots"
     )]
     FileSizeInconsistent { capacity_slots: u64, file_size: u64 },
 
@@ -165,6 +173,15 @@ pub enum ArenaOpenError {
 
     #[error("fallocate failed during create: {0}")]
     FallocateFailed(std::io::Error),
+}
+
+/// Failure from [`ArenaFile::bind_embedding_model`].
+#[derive(thiserror::Error, Debug)]
+pub enum ArenaBindError {
+    /// The binding did not reach stable storage, so the arena still
+    /// holds no model and the next open re-offers one.
+    #[error("msync failed while binding the embedding model: {0}")]
+    MsyncFailed(std::io::Error),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -188,7 +205,8 @@ pub enum ArenaGrowError {
 
 /// Owns one shard's `arena.bin` and the mmap'd view of it.
 pub struct ArenaFile {
-    file: File,
+    file: Arc<File>,
+    capture: Arc<CaptureCell>,
     base: NonNull<u8>,
     file_size: usize,
     capacity_slots: u64,
@@ -213,7 +231,7 @@ impl ArenaFile {
     /// stored one; mismatch → `ShardUuidMismatch`.
     ///
     /// On create: the file is `fallocate`'d to `4096 + initial_capacity_slots
-    /// * 1600` bytes, the header is initialized, the header page is
+    /// * 64` bytes, the header is initialized, the header page is
     /// `msync`'d, and madvise hints are applied.
     pub fn open(
         path: impl AsRef<Path>,
@@ -264,17 +282,16 @@ impl ArenaFile {
         // Write the header into the mmap region.
         let header = HeaderRaw {
             magic: HEADER_MAGIC,
-            format_version: FORMAT_VERSION_V1,
             shard_uuid,
-            vector_dim: VECTOR_DIM_V1,
-            slot_size: SLOT_SIZE_V1,
+            vector_dim: VECTOR_DIM as u32,
             slot_count_capacity: initial_capacity_slots,
             slot_count_in_use: 0,
             embedding_model_fp_active: [0; 16],
             created_at_unix_nanos: unix_nanos_now(),
             last_grow_at_unix_nanos: 0,
+            slot_size: SLOT_SIZE as u32,
             header_crc32c: 0,
-            reserved: [0; 4012],
+            reserved: [0; 4016],
         };
 
         // SAFETY: `base` points to the start of a `file_size`-byte mmap;
@@ -300,7 +317,8 @@ impl ArenaFile {
         }
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
+            capture: Arc::default(),
             base,
             file_size,
             capacity_slots: initial_capacity_slots,
@@ -340,7 +358,6 @@ impl ArenaFile {
         // so we can't reference it from the error tuple — that would be
         // use-after-free.
         let magic = header_view.magic;
-        let format_version = header_view.format_version;
         let vector_dim = header_view.vector_dim;
         let slot_size = header_view.slot_size;
         let stored_crc = header_view.header_crc32c;
@@ -356,10 +373,6 @@ impl ArenaFile {
             err
         };
 
-        // validation order: magic, then CRC, then UUID/
-        // version/dim. (CRC before the field-by-field checks so we don't
-        // mistake a corrupted UUID for a real mismatch.)
-
         if magic != HEADER_MAGIC {
             return Err(unmap_then(ArenaOpenError::InvalidMagic(magic)));
         }
@@ -371,20 +384,15 @@ impl ArenaFile {
             }));
         }
 
-        if format_version != FORMAT_VERSION_V1 {
-            return Err(unmap_then(ArenaOpenError::UnsupportedFormatVersion(
-                format_version,
-            )));
-        }
-        if vector_dim != VECTOR_DIM_V1 {
+        if vector_dim != VECTOR_DIM as u32 {
             return Err(unmap_then(ArenaOpenError::BadVectorDim {
-                expected: VECTOR_DIM_V1,
+                expected: VECTOR_DIM as u32,
                 found: vector_dim,
             }));
         }
-        if slot_size != SLOT_SIZE_V1 {
+        if slot_size != SLOT_SIZE as u32 {
             return Err(unmap_then(ArenaOpenError::BadSlotSize {
-                expected: SLOT_SIZE_V1,
+                expected: SLOT_SIZE as u32,
                 found: slot_size,
             }));
         }
@@ -395,8 +403,10 @@ impl ArenaFile {
             }));
         }
 
-        let expected_file_size = HEADER_LEN as u64 + capacity_slots * SLOT_SIZE_V1 as u64;
-        if file_size_u64 != expected_file_size {
+        let expected_file_size = capacity_slots
+            .checked_mul(SLOT_SIZE as u64)
+            .and_then(|bytes| bytes.checked_add(HEADER_LEN as u64));
+        if capacity_slots == 0 || expected_file_size != Some(file_size_u64) {
             return Err(unmap_then(ArenaOpenError::FileSizeInconsistent {
                 capacity_slots,
                 file_size: file_size_u64,
@@ -406,7 +416,8 @@ impl ArenaFile {
         let shard_uuid = header_shard_uuid;
 
         Ok(Self {
-            file,
+            file: Arc::new(file),
+            capture: Arc::default(),
             base,
             file_size,
             capacity_slots,
@@ -426,37 +437,100 @@ impl ArenaFile {
         self.shard_uuid
     }
 
-    /// `msync(MS_SYNC)` the entire mmap region.
-    ///
-    /// Blocks until all dirty pages in `[0, file_size)` are durable. Called
-    /// by the checkpoint writer (step 3) to ensure every
-    /// arena write made before the checkpoint reaches stable storage
-    /// before `CHECKPOINT_END` is appended to the WAL.
-    ///
-    /// `&self` rather than `&mut self`: the syscall doesn't need exclusive
-    /// access (the kernel handles synchronization), and
-    /// step 2's "no in-flight writes during checkpoint" guarantee is
-    /// enforced at the caller layer (`&mut Wal` for the surrounding
-    /// `CHECKPOINT_BEGIN`/`END` appends).
-    pub fn msync_all(&self) -> std::io::Result<()> {
-        #[cfg(test)]
-        MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// Embedding dimension declared in the arena header.
+    #[must_use]
+    pub fn vector_dim(&self) -> u32 {
+        // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
+        // length file_size >= HEADER_LEN, validated at open. The cast
+        // matches the byte layout and alignment (8) is satisfied by the
+        // mmap's page alignment.
+        unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).vector_dim }
+    }
 
-        // SAFETY: `base` is a valid mmap returned by `mmap_rw`, of length
-        // `file_size`. `MS_SYNC` blocks until the dirty pages reach stable
-        // storage. No concurrent unmap is possible because `Drop` requires
-        // owned `self`.
-        let rc = unsafe {
-            libc::msync(
-                self.base.as_ptr() as *mut c_void,
-                self.file_size,
-                libc::MS_SYNC,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+    /// The shard's bound embedding model, or `None` before binding.
+    #[must_use]
+    pub fn embedding_model_fp_active(&self) -> Option<[u8; 16]> {
+        // SAFETY: header lives at offset 0..HEADER_LEN of an mmap of
+        // length file_size >= HEADER_LEN, validated at open. The cast
+        // matches the byte layout and alignment (8) is satisfied by the
+        // mmap's page alignment.
+        let fp = unsafe { (*(self.base.as_ptr() as *const HeaderRaw)).embedding_model_fp_active };
+        if fp == NO_MODEL_BOUND {
+            return None;
         }
-        Ok(())
+        Some(fp)
+    }
+
+    /// Bind the shard's embedding model and report the binding.
+    ///
+    /// An unbound arena records the first real model offered. A bound arena
+    /// keeps its model. The binding records the shard's model independently
+    /// of the metadata-only slot layout.
+    ///
+    /// Returns the model the arena holds, or `None` when it holds none
+    /// and `fp` is the [`NO_MODEL_BOUND`] sentinel, which cannot be
+    /// recorded. The record is durable before this returns.
+    pub fn bind_embedding_model(
+        &mut self,
+        fp: [u8; 16],
+    ) -> Result<Option<[u8; 16]>, ArenaBindError> {
+        match self.embedding_model_fp_active() {
+            Some(active) => return Ok(Some(active)),
+            None if fp == NO_MODEL_BOUND => return Ok(None),
+            None => {}
+        }
+
+        self.preserve_header();
+
+        // SAFETY: header lives at offset 0..HEADER_LEN; we hold &mut self,
+        // so no other reference into the mmap exists.
+        unsafe {
+            let header_ptr = self.base.as_ptr() as *mut HeaderRaw;
+            (*header_ptr).embedding_model_fp_active = fp;
+            (*header_ptr).header_crc32c = compute_header_crc(&*header_ptr);
+        }
+
+        // SAFETY: header lives at offset 0..HEADER_LEN of the mmap.
+        let rc =
+            unsafe { libc::msync(self.base.as_ptr() as *mut c_void, HEADER_LEN, libc::MS_SYNC) };
+        if rc != 0 {
+            return Err(ArenaBindError::MsyncFailed(io::Error::last_os_error()));
+        }
+        Ok(Some(fp))
+    }
+
+    /// Open a capture boundary while the arena has no mutable borrow. The
+    /// caller can send the returned handle to a blocking pool to finish it.
+    pub fn begin_capture(&self, target: File) -> io::Result<ImageCapture> {
+        self.capture
+            .begin(self.file.try_clone()?, target, |_, _| false)
+    }
+
+    fn preserve_header(&self) {
+        self.capture.write(0..HEADER_LEN as u64, || {});
+    }
+
+    /// Prepare a blocking flush of the arena's current extent. A separate shared
+    /// mapping pins that extent while the reactor may grow or drop its mapping.
+    pub fn msync_task(&self) -> impl FnOnce() -> io::Result<()> + Send + 'static {
+        let file = Arc::clone(&self.file);
+        let len = self.file_size;
+        move || {
+            // SAFETY: the open file owns at least this extent. Arena growth
+            // only extends the file. The mapping is used only for the syscall.
+            let base = unsafe { mmap_rw(file.as_raw_fd(), len) }.map_err(io::Error::other)?;
+            // SAFETY: this task keeps the mapping alive until the flush returns.
+            let result = unsafe { sync_mapping(base, len) };
+            // SAFETY: this task exclusively owns the mapping returned above.
+            unsafe { libc::munmap(base.as_ptr().cast(), len) };
+            result
+        }
+    }
+
+    /// Flush all dirty pages in the current arena extent to stable storage.
+    pub fn msync_all(&self) -> io::Result<()> {
+        // SAFETY: a shared borrow keeps the arena mapping alive and prevents remap.
+        unsafe { sync_mapping(self.base, self.file_size) }
     }
 
     /// Read a slot.
@@ -472,9 +546,9 @@ impl ArenaFile {
         );
         let off = HEADER_LEN + (idx as usize) * SLOT_SIZE;
         // SAFETY: idx is bounds-checked, so off + SLOT_SIZE ≤ file_size.
-        // SLOT_SIZE (1600) and SLOT_ALIGN (64) are the layout values
+        // SLOT_SIZE (64) and SLOT_ALIGN (64) are the layout values
         // matching the file format. The pointer at this offset is 64-byte
-        // aligned because HEADER_LEN (4096) and SLOT_SIZE (1600) are both
+        // aligned because HEADER_LEN (4096) and SLOT_SIZE (64) are both
         // multiples of 64.
         unsafe {
             let ptr = self.base.as_ptr().add(off) as *const Slot;
@@ -493,6 +567,8 @@ impl ArenaFile {
             self.capacity_slots
         );
         let off = HEADER_LEN + (idx as usize) * SLOT_SIZE;
+        self.capture
+            .write(off as u64..(off + SLOT_SIZE) as u64, || {});
         // SAFETY: idx is bounds-checked, so off + SLOT_SIZE ≤ file_size.
         // We hold `&mut self`, so no other reference into the mmap exists.
         unsafe {
@@ -501,32 +577,11 @@ impl ArenaFile {
         }
     }
 
-    /// Zero a hard-forgotten memory's vector-at-rest, live (no restart).
+    /// Mark an occupied slot hard-forgotten when its version matches.
     ///
-    /// Hard FORGET promises the plaintext-derived embedding is "no longer
-    /// recoverable from the file". Because the arena is populated only by
-    /// WAL recovery — the live encode path never writes it — a memory that
-    /// was encoded in a *prior* run and re-materialized into the arena on
-    /// this run's startup keeps its 384-float embedding in the mmap'd file
-    /// until the next restart, which may never come. Zeroing it here closes
-    /// that gap immediately rather than deferring to the recovery replay
-    /// (which mirrors this in `recovery::mark_slot_tombstoned`).
-    ///
-    /// Two guards matter on the live path and are absent from the recovery
-    /// path:
-    ///
-    /// - **Occupancy.** A memory encoded in the *current* run has no arena
-    ///   slot yet, so its `slot()` index is either out of range or points
-    ///   at an unrelated slot. Only an occupied slot is touched — a same-run
-    ///   hard forget is a no-op here (its at-rest homes are redb + tantivy,
-    ///   purged elsewhere).
-    /// - **Slot version (invariant #4).** If a newer memory has reclaimed
-    ///   this slot index, its `slot_version` won't match `expected_version`;
-    ///   zeroing would destroy live data, so the mismatch is a no-op.
-    ///
-    /// Returns `true` if the slot was actually zeroed, `false` for any
-    /// no-op (out of range, free, or version mismatch). Idempotent: a
-    /// second call on an already-zeroed slot re-zeros (still `true`).
+    /// The arena holds metadata only. Sealed payload deletion happens in redb.
+    /// Returns false for an out-of-range, free or stale slot; repeating the
+    /// marker at the same version is idempotent.
     pub fn hard_forget_slot(&mut self, slot_idx: u64, expected_version: u32) -> bool {
         if slot_idx >= self.capacity_slots {
             return false;
@@ -535,7 +590,6 @@ impl ArenaFile {
         if !slot.is_occupied() || slot.metadata.slot_version != expected_version {
             return false;
         }
-        slot.vector.fill(0.0);
         slot.set_flag(
             crate::arena::slot::flags::TOMBSTONED | crate::arena::slot::flags::HARD_FORGOTTEN,
             true,
@@ -546,8 +600,7 @@ impl ArenaFile {
 
     /// Grow the arena to (at least) `new_capacity_slots`.
     ///
-    /// No-op if `new_capacity_slots ≤ current`. Returns `ShrinkRequested`
-    /// if asked to shrink — v1 doesn't support that path.
+    /// No-op at the current capacity. Returns `ShrinkRequested` if asked to shrink.
     ///
     /// On success: file extended via `fallocate`, mapping resized via
     /// `mremap(MREMAP_MAYMOVE)`, header's `slot_count_capacity` and
@@ -566,6 +619,10 @@ impl ArenaFile {
 
         let new_file_size = HEADER_LEN + (new_capacity_slots as usize) * SLOT_SIZE;
         let fd = self.file.as_raw_fd();
+
+        // Growth extends past the captured extent. Only the header changes
+        // within that extent.
+        self.preserve_header();
 
         // 1. Extend file via fallocate.
         // SAFETY: fd is valid; offset=0, len=new_file_size are non-negative.
@@ -646,11 +703,22 @@ impl Drop for ArenaFile {
 // Helpers.
 // ---------------------------------------------------------------------------
 
-/// `mmap` with `PROT_READ | PROT_WRITE | MAP_SHARED` over the entire file.
+unsafe fn sync_mapping(base: NonNull<u8>, len: usize) -> io::Result<()> {
+    #[cfg(test)]
+    MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    // SAFETY: the caller holds the full mapping live for this synchronous call.
+    if unsafe { libc::msync(base.as_ptr().cast(), len, libc::MS_SYNC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `mmap` with `PROT_READ | PROT_WRITE | MAP_SHARED` over a file extent.
 ///
 /// # Safety
 /// `fd` must be a valid open file descriptor opened with read+write access,
-/// and `len` must equal the file's current size.
+/// and `len` must be within the file's current size.
 unsafe fn mmap_rw(fd: i32, len: usize) -> Result<NonNull<u8>, ArenaOpenError> {
     let raw = libc::mmap(
         core::ptr::null_mut(),
@@ -686,8 +754,7 @@ fn apply_madvise(base: NonNull<u8>, len: usize) {
     }
 }
 
-/// CRC32C over the header's covered region (`bytes[0..80]`). See
-/// `HEADER_CRC_COVERAGE_END` for the rationale on the `[0..80]` choice.
+/// CRC32C over every header field before the checksum.
 fn compute_header_crc(header: &HeaderRaw) -> u32 {
     let bytes: &[u8] = bytemuck::bytes_of(header);
     crc32c::crc32c(&bytes[0..HEADER_CRC_COVERAGE_END])
@@ -713,6 +780,103 @@ mod tests {
 
     fn open_fresh(dir: &tempfile::TempDir, capacity: u64) -> ArenaFile {
         ArenaFile::open(dir.path().join("arena.bin"), uuid(1), capacity).expect("open fresh")
+    }
+
+    #[test]
+    fn capture_preserves_copied_and_uncopied_slots_and_the_header_before_growth() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, DEFAULT_INITIAL_CAPACITY_SLOTS);
+        let block = arena.file.metadata().unwrap().blksize() as usize;
+        let first_slot_end = HEADER_LEN + SLOT_SIZE;
+        let copied_chunks = first_slot_end.div_ceil(block);
+        let uncopied = (copied_chunks * block - HEADER_LEN).div_ceil(SLOT_SIZE) as u64;
+        if uncopied >= arena.capacity_slots() {
+            arena.grow_to(uncopied + 1).unwrap();
+        }
+        let capacity = arena.capacity_slots();
+        arena.slot_mut(0).metadata.slot_version = 1;
+        arena.slot_mut(uncopied).metadata.slot_version = 2;
+        let expected = std::fs::read(dir.path().join("arena.bin")).unwrap();
+        let image = dir.path().join("captured.bin");
+        let capture = arena.begin_capture(File::create(&image).unwrap()).unwrap();
+        let mut copied = 0;
+        capture
+            .finish_with(|| {
+                copied += 1;
+                if copied == copied_chunks {
+                    arena.slot_mut(0).metadata.slot_version += 1;
+                    arena.slot_mut(uncopied).metadata.slot_version += 1;
+                    arena.grow_to(capacity + 1).unwrap();
+                    arena.bind_embedding_model(uuid(2)).unwrap();
+                    arena.slot_mut(capacity).metadata.slot_version = 1;
+                }
+            })
+            .unwrap();
+
+        assert_eq!(std::fs::read(&image).unwrap(), expected);
+        let captured = ArenaFile::open(&image, uuid(1), capacity).unwrap();
+        assert_eq!(captured.capacity_slots(), capacity);
+        assert_eq!(captured.embedding_model_fp_active(), None);
+    }
+
+    #[test]
+    fn a_capture_image_is_the_arena_at_its_start_while_writers_continue() {
+        use std::sync::mpsc::sync_channel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, DEFAULT_INITIAL_CAPACITY_SLOTS);
+        let capacity = arena.capacity_slots();
+        for idx in 0..capacity {
+            let slot = arena.slot_mut(idx);
+            slot.metadata.slot_version = u32::try_from(idx + 1).unwrap();
+            slot.refresh_crc();
+        }
+        let image = dir.path().join("captured.bin");
+        let capture = arena.begin_capture(File::create(&image).unwrap()).unwrap();
+        let reference = dir.path().join("reference.bin");
+        // The writer has not resumed since begin_capture.
+        std::fs::copy(dir.path().join("arena.bin"), &reference).unwrap();
+        std::thread::scope(|scope| {
+            let (step_tx, step_rx) = sync_channel(0);
+            let (changed_tx, changed_rx) = sync_channel(0);
+            let copier = scope.spawn(move || {
+                changed_rx.recv().unwrap();
+                capture
+                    .finish_with(|| {
+                        step_tx.send(()).unwrap();
+                        changed_rx.recv().unwrap();
+                    })
+                    .unwrap();
+            });
+            let mut idx = capacity;
+            loop {
+                idx = idx.checked_sub(1).unwrap_or(capacity - 1);
+                let slot = arena.slot_mut(idx);
+                slot.metadata.slot_version += 1;
+                slot.refresh_crc();
+                arena.grow_to(arena.capacity_slots() + 1).unwrap();
+                changed_tx.send(()).unwrap();
+                if step_rx.recv().is_err() {
+                    break;
+                }
+            }
+            copier.join().unwrap();
+        });
+        let captured = ArenaFile::open(&image, uuid(1), capacity).unwrap();
+        let expected = ArenaFile::open(&reference, uuid(1), capacity).unwrap();
+        assert_eq!(captured.capacity_slots(), expected.capacity_slots());
+        for idx in 0..capacity {
+            assert_eq!(
+                bytemuck::bytes_of(captured.slot(idx)),
+                bytemuck::bytes_of(expected.slot(idx))
+            );
+        }
+        assert_eq!(
+            std::fs::read(image).unwrap(),
+            std::fs::read(reference).unwrap()
+        );
     }
 
     // ---- Open / create paths ---------------------------------------------
@@ -772,19 +936,21 @@ mod tests {
     }
 
     #[test]
-    fn open_with_unsupported_format_version_rejected() {
+    fn open_rejects_an_arena_missing_its_last_byte() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        // Patch format_version (offset 4) to a future version, then fix
-        // CRC so we hit UnsupportedFormatVersion (not HeaderCrcMismatch).
-        patch_field_and_refresh_crc(&path, 4, &(99u32).to_le_bytes());
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let truncated_size = file.metadata().unwrap().len() - 1;
+        file.set_len(truncated_size).unwrap();
+        drop(file);
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::UnsupportedFormatVersion(99)),
-            "got {err:?}"
-        );
+        assert!(matches!(
+            err,
+            ArenaOpenError::FileSizeInconsistent { capacity_slots: 8, file_size }
+                if file_size == truncated_size
+        ));
     }
 
     #[test]
@@ -792,27 +958,141 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        patch_field_and_refresh_crc(&path, 24, &(512u32).to_le_bytes());
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, vector_dim) as u64,
+            &(512u32).to_le_bytes(),
+        );
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::BadVectorDim { found: 512, .. }),
-            "got {err:?}"
+        match err {
+            ArenaOpenError::BadVectorDim { expected, found } => {
+                assert_eq!(found, 512);
+                assert_eq!(expected, VECTOR_DIM as u32);
+            }
+            other => panic!("expected BadVectorDim, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fresh_arena_declares_the_build_vector_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let arena = open_fresh(&dir, 8);
+            assert_eq!(arena.vector_dim() as usize, VECTOR_DIM);
+        }
+        let arena = ArenaFile::open(&path, uuid(1), 8).unwrap();
+        assert_eq!(arena.vector_dim() as usize, VECTOR_DIM);
+    }
+
+    #[test]
+    fn a_header_width_that_does_not_match_the_build_is_refused_not_reinterpreted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let mut arena = open_fresh(&dir, 8);
+            let slot = arena.slot_mut(0);
+            slot.metadata.slot_version = 1;
+            slot.metadata.flags = flags::OCCUPIED;
+            slot.refresh_crc();
+        }
+        // Dimension is validated even without a vector region.
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, vector_dim) as u64,
+            &(192u32).to_le_bytes(),
+        );
+
+        let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
+        match err {
+            ArenaOpenError::BadVectorDim { expected, found } => {
+                assert_eq!(found, 192);
+                assert_eq!(expected, VECTOR_DIM as u32);
+            }
+            other => panic!("expected BadVectorDim, got {other:?}"),
+        }
+
+        // Refusal preserves the metadata bytes at the current stride.
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(&raw[HEADER_LEN..HEADER_LEN + 4], &1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn fresh_arena_claims_no_embedding_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let arena = open_fresh(&dir, 8);
+        assert_eq!(arena.embedding_model_fp_active(), None);
+    }
+
+    #[test]
+    fn an_empty_arena_takes_the_model_offered_and_keeps_it_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arena.bin");
+        {
+            let mut arena = ArenaFile::open(&path, uuid(1), 8).expect("create");
+            let held = arena
+                .bind_embedding_model([0xAB; 16])
+                .expect("an empty arena takes the model offered");
+            assert_eq!(held, Some([0xAB; 16]));
+            assert_eq!(arena.embedding_model_fp_active(), Some([0xAB; 16]));
+        }
+        // Binding refreshed the header CRC, so the reopen validates.
+        let arena = ArenaFile::open(&path, uuid(1), 8).expect("reopen");
+        assert_eq!(arena.embedding_model_fp_active(), Some([0xAB; 16]));
+    }
+
+    #[test]
+    fn a_bound_arena_reports_its_own_model_and_ignores_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 8);
+        arena.bind_embedding_model([0xAB; 16]).expect("first");
+
+        let held = arena
+            .bind_embedding_model([0xCD; 16])
+            .expect("a differing offer is reported, not an error");
+        assert_eq!(
+            held,
+            Some([0xAB; 16]),
+            "the held model is what the arena's vectors were produced by"
+        );
+        assert_eq!(
+            arena.embedding_model_fp_active(),
+            Some([0xAB; 16]),
+            "a differing offer must not overwrite the held model"
         );
     }
 
     #[test]
-    fn open_with_wrong_slot_size_rejected() {
+    fn the_zero_sentinel_binds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut arena = open_fresh(&dir, 8);
+        assert_eq!(
+            arena.bind_embedding_model(NO_MODEL_BOUND).expect("ok"),
+            None
+        );
+        assert_eq!(arena.embedding_model_fp_active(), None);
+    }
+
+    #[test]
+    fn open_with_wrong_slot_size_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("arena.bin");
         drop(open_fresh(&dir, 8));
-        patch_field_and_refresh_crc(&path, 28, &(1664u32).to_le_bytes());
+        patch_field_and_refresh_crc(
+            &path,
+            core::mem::offset_of!(HeaderRaw, slot_size) as u64,
+            &(4160u32).to_le_bytes(),
+        );
 
         let err = ArenaFile::open(&path, uuid(1), 8).unwrap_err();
-        assert!(
-            matches!(err, ArenaOpenError::BadSlotSize { found: 1664, .. }),
-            "got {err:?}"
-        );
+        match err {
+            ArenaOpenError::BadSlotSize { expected, found } => {
+                assert_eq!(found, 4160);
+                assert_eq!(expected, SLOT_SIZE as u32);
+            }
+            other => panic!("expected BadSlotSize, got {other:?}"),
+        }
     }
 
     #[test]
@@ -822,7 +1102,8 @@ mod tests {
         drop(open_fresh(&dir, 8));
         // Flip the stored CRC without recomputing.
         let mut f = OpenOptions::new().write(true).open(&path).unwrap();
-        f.seek(SeekFrom::Start(80)).unwrap();
+        f.seek(SeekFrom::Start(HEADER_CRC_COVERAGE_END as u64))
+            .unwrap();
         f.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
         drop(f);
 
@@ -867,11 +1148,6 @@ mod tests {
             s.metadata.created_at_unix_nanos = 1_700_000_000_000_000_000;
             s.metadata.last_modified_at_unix_nanos = 1_700_000_000_000_000_001;
             s.metadata.embedding_model_fp_short = [0xAB; 16];
-            // Use exact-representable f32 values so round-trip checks
-            // can use `==` without floating-point fuzz.
-            for (i, x) in s.vector.iter_mut().enumerate() {
-                *x = (i as f32) * 0.5;
-            }
             s.refresh_crc();
         }
         // Reopen; verify the slot survived across the unmap+remap.
@@ -880,8 +1156,7 @@ mod tests {
         assert!(s.is_valid(), "CRC must verify after reopen");
         assert!(s.is_occupied());
         assert_eq!(s.metadata.slot_version, 42);
-        assert_eq!(s.vector[10], 5.0);
-        assert_eq!(s.vector[100], 50.0);
+        assert_eq!(s.metadata.embedding_model_fp_short, [0xAB; 16]);
     }
 
     #[test]
@@ -905,36 +1180,31 @@ mod tests {
         let _ = arena.slot(16);
     }
 
-    // ---- Live hard-forget zeroing ----------------------------------------
+    // ---- Live hard-forget markers ----------------------------------------
 
     /// Populate slot `idx` as an occupied memory at `version` with a
-    /// recognizable non-zero embedding, mirroring what WAL recovery lays
-    /// down for a prior-run memory.
+    /// model fingerprint, mirroring metadata written by WAL recovery.
     fn occupy_slot(arena: &mut ArenaFile, idx: u64, version: u32) {
         let s = arena.slot_mut(idx);
         s.metadata.slot_version = version;
         s.metadata.flags = flags::OCCUPIED;
         s.metadata.embedding_model_fp_short = [0xCD; 16];
-        for (i, x) in s.vector.iter_mut().enumerate() {
-            *x = (i as f32) * 0.25 + 1.0; // all non-zero
-        }
         s.refresh_crc();
     }
 
     #[test]
-    fn hard_forget_zeroes_occupied_matching_slot() {
+    fn hard_forget_marks_occupied_matching_slot() {
         let dir = tempfile::tempdir().unwrap();
         let mut arena = open_fresh(&dir, 16);
         occupy_slot(&mut arena, 5, 3);
 
         let zeroed = arena.hard_forget_slot(5, 3);
-        assert!(zeroed, "occupied slot at matching version must be zeroed");
+        assert!(zeroed, "occupied slot at matching version must be marked");
 
         let s = arena.slot(5);
-        assert!(s.vector.iter().all(|&x| x == 0.0), "vector must be zeroed");
         assert!(s.is_hard_forgotten(), "HARD_FORGOTTEN flag must be set");
         assert!(s.is_tombstoned(), "TOMBSTONED flag must be set");
-        assert!(s.is_valid(), "CRC must be refreshed after zeroing");
+        assert!(s.is_valid(), "CRC must be refreshed after marking");
     }
 
     #[test]
@@ -946,11 +1216,9 @@ mod tests {
             occupy_slot(&mut arena, 2, 9);
             assert!(arena.hard_forget_slot(2, 9));
         }
-        // The zeroing must be durable across unmap + remap — not merely a
-        // live in-memory scrub.
+        // The marker survives unmap and remap.
         let arena = ArenaFile::open(&path, uuid(1), 16).unwrap();
         let s = arena.slot(2);
-        assert!(s.vector.iter().all(|&x| x == 0.0));
         assert!(s.is_hard_forgotten());
         assert!(s.is_valid());
     }
@@ -969,10 +1237,9 @@ mod tests {
         let s = arena.slot(5);
         assert!(s.is_occupied());
         assert!(!s.is_hard_forgotten());
-        assert!(
-            s.vector.iter().any(|&x| x != 0.0),
-            "live vector must be untouched on version mismatch"
-        );
+        assert_eq!(s.metadata.embedding_model_fp_short, [0xCD; 16]);
+        assert_eq!(s.metadata.slot_version, 7);
+        assert!(s.is_valid());
     }
 
     #[test]
@@ -1109,7 +1376,8 @@ mod tests {
         let mut bytes = std::fs::read(path).unwrap();
         bytes[offset as usize..offset as usize + value.len()].copy_from_slice(value);
         let crc = crc32c::crc32c(&bytes[0..HEADER_CRC_COVERAGE_END]);
-        bytes[80..84].copy_from_slice(&crc.to_le_bytes());
+        bytes[HEADER_CRC_COVERAGE_END..HEADER_CRC_COVERAGE_END + core::mem::size_of::<u32>()]
+            .copy_from_slice(&crc.to_le_bytes());
         std::fs::write(path, &bytes).unwrap();
     }
 }

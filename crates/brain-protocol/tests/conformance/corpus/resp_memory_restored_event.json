@@ -1,0 +1,39 @@
+{
+  "event_type": 37,
+  "memory_id": 554597137599862185103829565440,
+  "session_id": 0,
+  "text": "",
+  "kind": 0,
+  "salience": 0.0,
+  "timestamp_unix_nanos": 0,
+  "lsn": 0,
+  "graph_payload": null,
+  "edge_payload": null,
+  "journal": {
+    "type": "restored",
+    "data": {
+      "cursor": {
+        "generation": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "position": 46
+      },
+      "memory_id": 554597137599862185103829565440
+    }
+  }
+}

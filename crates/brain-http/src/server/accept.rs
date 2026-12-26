@@ -2,32 +2,31 @@
 //!
 //! Loops on `listener.accept()`, races against the shutdown signal,
 //! and tracks every spawned per-connection task in a
-//! [`tokio::task::JoinSet`]. On shutdown we wait for the set to
-//! drain with a 30 s cap; beyond that we abort stragglers.
-//!
-//! ## Why a `JoinSet` instead of `hyper_util::server::graceful::GracefulShutdown`?
-//!
-//! `GracefulShutdown::watch` requires the connection type to
-//! implement `GracefulConnection`. `hyper-util` 0.1 implements that
-//! trait for `http1::Connection<I, S>` but **not** for
-//! `http1::UpgradeableConnection<I, S>` (the variant returned by
-//! `.with_upgrades()`). Brain-http needs upgrades for WebSocket,
-//! so every connection is upgradeable. We track tasks
-//! ourselves and best-effort drain on shutdown.
+//! [`tokio::task::JoinSet`]. On shutdown, fresh connections, idle
+//! keep-alive connections, and connections with unfinished request heads
+//! close immediately. Requests already dispatched finish their responses
+//! before the connection closes. Any connection tasks still
+//! running after the drain deadline are aborted.
 
 use std::future::Future;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use tracing::{info, warn, Instrument};
+use tracing::{debug, warn, Instrument};
 
-use crate::body::ResponseBody;
+use crate::body::{Body, Frame, ResponseBody, SizeHint};
 use crate::router::Router;
 use crate::server::connection::handle_request;
 use crate::server::limits::ServerLimits;
@@ -54,8 +53,9 @@ pub async fn run(
     shutdown: ShutdownSignal,
 ) -> crate::Result<()> {
     let mut tasks: JoinSet<()> = JoinSet::new();
+    let drain_signal = Arc::new(Notify::new());
     let local_addr: SocketAddr = listener.local_addr()?;
-    info!(addr = %local_addr, "brain-http accepting");
+    debug!(addr = %local_addr, "brain-http accepting");
 
     loop {
         // Reap finished tasks opportunistically so the JoinSet doesn't
@@ -70,8 +70,9 @@ pub async fn run(
 
         tokio::select! {
             biased;
+            // A shutdown fired between passes takes priority over accepting.
             () = shutdown.wait() => {
-                info!(addr = %local_addr, "brain-http shutdown signalled");
+                debug!(addr = %local_addr, "brain-http shutdown signalled");
                 break;
             }
             accepted = listener.accept() => {
@@ -85,22 +86,17 @@ pub async fn run(
 
                 let router_for_conn = router.clone();
                 let request_timeout = limits.request_timeout;
+                let activity = Arc::new(ConnectionActivity::default());
+                let service_activity = activity.clone();
                 let service = service_fn(move |req| {
-                    let router = router_for_conn.clone();
-                    // Box-pin the per-request future so its `Send`
-                    // bound is enforced at this boundary (rather than
-                    // inferred through the trait-object dispatch).
-                    let fut: std::pin::Pin<
-                        Box<
-                            dyn Future<
-                                    Output = Result<
-                                        http::Response<ResponseBody>,
-                                        std::convert::Infallible,
-                                    >,
-                                > + Send,
-                        >,
-                    > = Box::pin(handle_request(router, request_timeout, req));
-                    fut
+                    let request = service_activity.start_request();
+                    let response = handle_request(router_for_conn.clone(), request_timeout, req);
+                    let future: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(async move {
+                        response.await.map(|response| {
+                            response.map(|body| DrainingBody { body, _request: request })
+                        })
+                    });
+                    future
                 });
 
                 // `.with_upgrades()` keeps the connection alive past
@@ -109,9 +105,15 @@ pub async fn run(
                 // WebSocket via `crate::ws::accept`). Costs nothing
                 // for plain HTTP responses.
                 let conn = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(limits.connection_head_timeout())
+                    .max_header_size(limits.max_header_bytes)
                     .max_buf_size(limits.max_header_bytes.max(8 * 1024))
                     .keep_alive(true)
-                    .serve_connection(TokioIo::new(stream), service)
+                    .serve_connection(
+                        DrainIo { io: TokioIo::new(stream), activity: activity.clone() },
+                        service,
+                    )
                     .with_upgrades();
 
                 // Wrap the connection task in a `http.connection`
@@ -119,9 +121,24 @@ pub async fn run(
                 // attributes via the OTel-semconv parent-child
                 // relationship.
                 let conn_span = crate::observability::connection_span(peer);
+                // Register before spawning so a connection can drain even
+                // if shutdown arrives before its task is first polled.
+                let drain_requested = drain_signal.clone().notified_owned();
                 tasks.spawn(
                     async move {
-                        if let Err(e) = conn.await {
+                        tokio::pin!(conn);
+                        let result = tokio::select! {
+                            biased;
+                            () = drain_requested => {
+                                conn.as_mut().graceful_shutdown();
+                                if !activity.has_request() {
+                                    return;
+                                }
+                                conn.await
+                            }
+                            result = conn.as_mut() => result,
+                        };
+                        if let Err(e) = result {
                             warn!(peer = %peer, error = %e, "connection task ended with error");
                         }
                     }
@@ -131,15 +148,129 @@ pub async fn run(
         }
     }
 
-    // Drain: wait up to DEFAULT_DRAIN_TIMEOUT for in-flight
-    // connections to finish naturally, then abort any stragglers.
+    drain_signal.notify_waiters();
     let drain = async { while tasks.join_next().await.is_some() {} };
     match tokio::time::timeout(DEFAULT_DRAIN_TIMEOUT, drain).await {
-        Ok(()) => info!(addr = %local_addr, "brain-http drained cleanly"),
+        Ok(()) => debug!(addr = %local_addr, "brain-http drained cleanly"),
         Err(_) => {
             warn!(addr = %local_addr, "brain-http drain timed out; aborting stragglers");
             tasks.shutdown().await;
         }
     }
     Ok(())
+}
+
+/// A connection is busy from handler entry until the transport flushes the end of the response.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum RequestState {
+    Idle = 0,
+    Active,
+    Flushing,
+}
+
+/// Shutdown immediately closes any connection that is not busy.
+#[derive(Default)]
+struct ConnectionActivity(AtomicU8);
+
+impl ConnectionActivity {
+    fn start_request(self: &Arc<Self>) -> ActiveRequest {
+        self.0.store(RequestState::Active as u8, Ordering::Relaxed);
+        ActiveRequest(self.clone())
+    }
+
+    fn has_request(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != RequestState::Idle as u8
+    }
+
+    fn response_finished(&self) {
+        self.0
+            .store(RequestState::Flushing as u8, Ordering::Relaxed);
+    }
+
+    fn response_flushed(&self) {
+        if self.0.load(Ordering::Relaxed) == RequestState::Flushing as u8 {
+            self.0.store(RequestState::Idle as u8, Ordering::Relaxed);
+        }
+    }
+}
+
+struct ActiveRequest(Arc<ConnectionActivity>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.response_finished();
+    }
+}
+
+struct DrainingBody {
+    body: ResponseBody,
+    _request: ActiveRequest,
+}
+
+impl Body for DrainingBody {
+    type Data = bytes::Bytes;
+    type Error = crate::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct DrainIo<I> {
+    io: I,
+    activity: Arc<ConnectionActivity>,
+}
+
+impl<I: Read + Unpin> Read for DrainIo<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: Write + Unpin> Write for DrainIo<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+        self.activity.response_flushed();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }

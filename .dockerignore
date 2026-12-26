@@ -1,6 +1,7 @@
 # Build artefacts — rebuilt fresh inside the image.
 target/
 **/target/
+target-linux/
 
 # VCS metadata — bloats build context, never needed at build time.
 .git/
@@ -24,8 +25,10 @@ tests/data/
 **/tests/data/
 **/fixtures/
 
-# Devcontainer — a separate dev-only Dockerfile not used here.
-.devcontainer/
+# Runtime model installation shares the devcontainer bootstrap.
+.devcontainer/*
+!.devcontainer/bootstrap-model.sh
+!.devcontainer/pack-gliner-encoder-f16.py
 
 # Claude / agent assets — not part of the build.
 .claude/

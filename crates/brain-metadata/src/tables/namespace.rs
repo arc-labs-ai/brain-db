@@ -25,20 +25,39 @@ pub const NAMESPACES_TABLE: TableDefinition<'static, u32, NamespaceDefinition> =
 pub const NAMESPACE_BY_NAME_TABLE: TableDefinition<'static, &'static str, u32> =
     TableDefinition::new("namespace_by_name");
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+/// Identifies the embedder and vector width a namespace's vectors belong to.
+/// Vectors written under one space cannot be compared against vectors written
+/// under another space.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VectorSpaceRef {
+    /// The recorded name of the vector space, read back verbatim.
+    pub identity: String,
+    /// The width of vectors in the vector space.
+    pub lanes: u32,
+}
+
+/// The complete persisted definition of an interned namespace, including its
+/// vector space.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceDefinition {
     pub namespace_id: u32,
     pub name: String,
     pub created_at_unix_nanos: u64,
+    /// The vector space to which this namespace's vectors belong. `None`
+    /// guarantees the namespace holds no vectors yet: a namespace is interned
+    /// at AUTH, ahead of any embedder binding.
+    pub vector_space: Option<VectorSpaceRef>,
 }
 
 impl NamespaceDefinition {
+    /// Creates a freshly interned namespace without a bound vector space.
     #[must_use]
     pub fn new(id: NamespaceId, name: String, created_at_unix_nanos: u64) -> Self {
         Self {
             namespace_id: id.raw(),
             name,
             created_at_unix_nanos,
+            vector_space: None,
         }
     }
 
@@ -55,12 +74,17 @@ mod tests {
     use super::*;
     use crate::tables::fresh_db;
     use redb::ReadableDatabase;
+    use redb::ReadableTable;
 
     #[test]
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
-        let ns = NamespaceDefinition::new(NamespaceId::from(1), "acme".into(), 1_700_000_000);
+        let mut ns = NamespaceDefinition::new(NamespaceId::from(1), "acme".into(), 1_700_000_000);
+        ns.vector_space = Some(VectorSpaceRef {
+            identity: "openai:model:384".into(),
+            lanes: 384,
+        });
 
         let wtxn = db.begin_write().unwrap();
         {
@@ -76,5 +100,26 @@ mod tests {
         let got = t.get(&ns.namespace_id).unwrap().unwrap().value();
         assert_eq!(got, ns);
         assert_eq!(got.id(), NamespaceId::from(1));
+        let by_name = rtxn.open_table(NAMESPACE_BY_NAME_TABLE).unwrap();
+        assert_eq!(by_name.get("acme").unwrap().unwrap().value(), 1);
+    }
+
+    /// A namespace row records identity, provenance and the vector-space
+    /// binding, and nothing else: serving and residency state belongs to the
+    /// space. The exhaustive pattern is the guard — a further field stops this
+    /// compiling.
+    #[test]
+    fn namespace_row_carries_identity_provenance_and_vector_space_only() {
+        let NamespaceDefinition {
+            namespace_id,
+            name,
+            created_at_unix_nanos,
+            vector_space,
+        } = NamespaceDefinition::new(NamespaceId::from(4), "acme".into(), 77);
+
+        assert_eq!(namespace_id, 4);
+        assert_eq!(name, "acme");
+        assert_eq!(created_at_unix_nanos, 77);
+        assert_eq!(vector_space, None);
     }
 }

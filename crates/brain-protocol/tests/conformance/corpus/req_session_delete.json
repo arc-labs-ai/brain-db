@@ -1,22 +1,7 @@
 {
-  "session_id": 7,
-  "hard": false,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ]
+  "envelope": {},
+  "body": {
+    "session_id": 7,
+    "hard": false
+  }
 }

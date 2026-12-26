@@ -1,20 +1,27 @@
 //! # brain-rerank
 //!
 //! Cross-encoder reranker for Brain's retrieval. Loads
-//! `BAAI/bge-reranker-base` (a `BertForSequenceClassification`
-//! with `num_labels=1`) via candle and scores `(query, candidate)`
-//! pairs.
+//! `BAAI/bge-reranker-base` — an `XLMRobertaForSequenceClassification`
+//! with `num_labels = 1`, not a BERT model — via candle and scores
+//! `(query, candidate)` pairs.
 //!
-//! The substrate calls [`CrossEncoder::score_pairs`] after RRF
-//! fusion picks the top-N candidates: each pair's score is the
-//! raw logit from the classification head — higher is more
-//! relevant. The caller re-sorts the fused list by these scores
-//! and truncates to `final_top_k`.
+//! The substrate calls [`CrossEncoder::score_pairs`] on the top 50
+//! candidates RRF fusion produced: each pair's score is the raw logit
+//! from the classification head — higher is more relevant. The planner
+//! does not sort on that logit alone; it re-sorts on
+//! `normalize(fused_score) + 0.5 · normalize(logit)`, so fusion leads
+//! and the cross-encoder refines, then trims to the requested `top_k`.
 //!
-//! The reranker is **optional**. When the model is unavailable
-//! (no on-disk weights, unsupported device, etc.) the retrieval
-//! pipeline gracefully falls back to RRF-only ranking and logs
-//! the skip at `info` level.
+//! **The default build loads no reranker.** This crate compiles only with
+//! the opt-in `rerank` cargo feature of `brain-server`, and running it needs
+//! `[rerank] enabled = true` plus a model directory named in
+//! `BRAIN_RERANK_MODEL_DIR`; no image, script or config ships or downloads
+//! the weights. Enabling it
+//! without them is not a degradation to RRF-only ranking: the shard
+//! fails to spawn with `CrossEncoderInitFailed`. Left disabled — the
+//! default — every recall orders by RRF alone and no request is
+//! refused, and `GET_CAPABILITIES` reports `rerank: false` so a client
+//! knows whether the results it holds were reranked.
 
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 #![forbid(unsafe_code)]
@@ -28,56 +35,31 @@ pub use service::RerankService;
 use std::env;
 use std::path::PathBuf;
 
-/// Default discovery name for the bge-reranker-base directory
-/// under `$XDG_DATA_HOME/brain/models/`.
-const MODEL_DIR_NAME: &str = "bge-reranker-base";
-
-/// Environment override; when set, used verbatim.
+/// The one place a cross-encoder model directory is named. No default
+/// location exists: a process without it set finds no model.
 const ENV_VAR: &str = "BRAIN_RERANK_MODEL_DIR";
 
-/// Resolve the cross-encoder model directory using the same
-/// strategy `brain-embed` uses for BGE-small and `brain-extractors`
-/// uses for GLiNER: explicit env var → `$XDG_DATA_HOME` →
-/// `$HOME/.local/share/brain/models/`.
-///
-/// Returns `None` only when neither env var nor `$HOME` is set
-/// (vanishingly rare; CI / containers always set one).
+/// The cross-encoder model directory the operator named in
+/// `BRAIN_RERANK_MODEL_DIR`. `None` when it is unset or empty.
 #[must_use]
-pub fn auto_discover_model_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var(ENV_VAR) {
-        let p = PathBuf::from(explicit);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
-        }
-    }
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        let mut p = PathBuf::from(xdg);
-        p.push("brain");
-        p.push("models");
-        p.push(MODEL_DIR_NAME);
-        return Some(p);
-    }
-    if let Ok(home) = env::var("HOME") {
-        let mut p = PathBuf::from(home);
-        p.push(".local");
-        p.push("share");
-        p.push("brain");
-        p.push("models");
-        p.push(MODEL_DIR_NAME);
-        return Some(p);
-    }
-    None
+pub fn configured_model_dir() -> Option<PathBuf> {
+    env::var_os(ENV_VAR)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
-/// Best-effort load: returns `Ok(None)` (rather than an error) when
-/// auto-discovery succeeds but the directory is empty / missing.
-/// The retrieval pipeline treats `Ok(None)` as "reranker not
-/// configured; fall back to RRF" and logs at `info`.
+/// Load the configured cross-encoder, returning `Ok(None)` when no
+/// directory is configured or the configured path is not a directory.
 ///
-/// Hard errors (corrupt weights, unsupported device on an
-/// existing directory) still propagate so operators see the cause.
+/// `Ok(None)` is not a fallback: the shard spawn path only calls this
+/// when the operator set `[rerank] enabled = true`, and turns `None`
+/// into `ShardError::CrossEncoderInitFailed` so an enabled-but-missing
+/// reranker stops the server instead of quietly changing result order.
+///
+/// Hard errors (corrupt weights, unsupported device on an existing
+/// directory) propagate so operators see the cause.
 pub fn try_load() -> Result<Option<CrossEncoder>, RerankError> {
-    let Some(dir) = auto_discover_model_dir() else {
+    let Some(dir) = configured_model_dir() else {
         return Ok(None);
     };
     if !dir.is_dir() {
@@ -95,12 +77,8 @@ pub fn try_load() -> Result<Option<CrossEncoder>, RerankError> {
 mod tests {
     use super::*;
 
-    // These tests mutate the process-global `BRAIN_RERANK_MODEL_DIR`
-    // env var, so they must not run concurrently — otherwise one
-    // test's `remove_var` lets another fall through to XDG discovery
-    // (which finds a real bootstrapped model in a dev container).
-    // Serialise them through a module-local lock; recover from
-    // poisoning so one panicking test doesn't cascade.
+    // These tests mutate the process-global `BRAIN_RERANK_MODEL_DIR`,
+    // so they run one at a time.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -108,24 +86,20 @@ mod tests {
     }
 
     #[test]
-    fn auto_discover_returns_a_path_in_test_env() {
+    fn no_model_directory_is_found_unless_the_operator_names_one() {
         let _env = env_guard();
-        // CI / dev containers always set HOME at minimum.
-        let path = auto_discover_model_dir();
-        if env::var("HOME").is_ok() || env::var("XDG_DATA_HOME").is_ok() {
-            assert!(path.is_some());
-        }
+        env::remove_var(ENV_VAR);
+        assert_eq!(configured_model_dir(), None);
+        assert!(matches!(try_load(), Ok(None)));
     }
 
     #[test]
-    fn auto_discover_honours_env_override() {
+    fn the_named_model_directory_is_used_verbatim() {
         let _env = env_guard();
-        // Use a unique sentinel value so we don't clash with the
-        // ambient env on whatever workstation this runs on.
         env::set_var(ENV_VAR, "/tmp/brain-rerank-test-override");
-        let path = auto_discover_model_dir();
+        let path = configured_model_dir();
         env::remove_var(ENV_VAR);
-        assert_eq!(path, Some(PathBuf::from("/tmp/brain-rerank-test-override")),);
+        assert_eq!(path, Some(PathBuf::from("/tmp/brain-rerank-test-override")));
     }
 
     #[test]

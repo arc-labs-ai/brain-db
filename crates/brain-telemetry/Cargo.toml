@@ -1,0 +1,16 @@
+[package]
+name = "brain-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Shard-local engine metrics and request tracing."
+
+[features]
+telemetry = []
+
+[dependencies]
+blake3.workspace = true
+brain-protocol = { path = "../brain-protocol" }

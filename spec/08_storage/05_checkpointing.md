@@ -1,200 +1,141 @@
-# 08.05 Checkpointing and WAL Retention
+# 08.05 Replay Checkpoints and WAL Retention
 
-A **checkpoint** is a marker indicating that all WAL records up to a specific LSN are reflected in the arena and metadata store. After a checkpoint, the WAL records before the checkpoint LSN are eligible for deletion (subject to SUBSCRIBE retention).
+A **replay checkpoint** makes every store the shard writes durable through an LSN and records that LSN in the
+shard's metadata store. Recovery replays only the WAL above it, and WAL segments wholly below it may be retired.
+
+A replay checkpoint copies nothing. It is not a backup: a restorable copy of the shard is a **backup bundle**
+([`06_snapshots.md`](06_snapshots.md)), taken on its own cadence. The two share the checkpoint procedure (a bundle
+opens with one) and nothing else; replay checkpoints never consume a bundle's retention slot and a bundle never gates
+replay.
 
 This file specifies:
 
-- What a checkpoint is and why Brain requires it.
-- How checkpoints are created.
-- How WAL retention works.
-- How recovery uses checkpoints.
+- What a replay checkpoint records and why recovery may trust it.
+- The procedure.
+- When one is taken.
+- How WAL retention follows it.
+- The checkpoints table and its bound.
 
 ## 1. Why checkpoint
 
-Without checkpointing, recovery would always replay the entire WAL from the very first record. As the WAL grows, recovery time grows with it, eventually becoming prohibitive.
+Without checkpoints recovery replays the whole WAL, and boot time grows with the log. A checkpoint bounds the replay
+a restart performs to the log written since the last one, and lets the WAL shrink.
 
-Checkpointing bounds recovery time. After a checkpoint, recovery can skip everything before the checkpoint's LSN and start from there.
-
-## 2. The checkpoint marker
-
-A checkpoint is a record in the metadata store:
+## 2. The checkpoint record
 
 ```rust
-struct Checkpoint {
-    checkpoint_id: u64,                  // Monotonic counter
-    durable_lsn: u64,                    // All records up to and including this LSN are durable in arena+metadata
-    arena_capacity_at_checkpoint: u64,
-    metadata_version_at_checkpoint: u64,
-    started_at: u64,                     // unix nanoseconds
-    completed_at: u64,
+pub struct CheckpointMeta {
+    pub checkpoint_id: u64,                   // unique per shard, across restarts
+    pub durable_lsn: u64,                     // contiguous prefix every store holds durably
+    pub arena_capacity_at_checkpoint: u64,
+    pub started_at_unix_nanos: u64,
+    pub completed_at_unix_nanos: u64,
 }
 ```
 
-The metadata store has a singleton table holding the most recent checkpoint:
+`durable_lsn` is the shard's applied watermark sampled after the arena flush, clamped to the WAL tail sampled at
+`CHECKPOINT_BEGIN`. The watermark advances past a record only once that record's store transaction has committed, and
+the checkpoint then makes every such commit durable (§3 step 3), so everything at or below `durable_lsn` is in the
+stores on disk and recovery may skip it. A record that is WAL-durable but not yet applied sits strictly above it and is
+replayed ([`04_recovery.md`](04_recovery.md) §3).
+
+### 2.1 The checkpoints table
 
 ```
 table: checkpoints
-key: checkpoint_id (u64)
-value: Checkpoint struct
+key:   checkpoint_id (u64)
+value: CheckpointMeta
 ```
 
-Multiple checkpoints can exist; Brain keeps the most recent one as the recovery target.
+Two things read it:
 
-## 3. The checkpoint procedure
+- **Recovery's resume point** is the highest `durable_lsn` over the rows.
+- **Checkpoint id allocation** seeds the next id from the highest key, together with the bundle ids and the bundle-id
+  high-water file, so an id is never reused across restarts.
 
-A checkpoint is initiated by the checkpoint worker (a background task):
+Checkpoint ids and durable points are not ordered together: a checkpoint that began later may complete first. So each
+completed checkpoint, in the same transaction that records it, deletes every row except the one with the highest key
+and the one with the highest `durable_lsn`. The table holds at most two rows whatever the checkpoint rate, and both
+readers return what they would return with every row kept.
 
-1. **Begin.** Write a `CHECKPOINT_BEGIN` WAL record. Note the current LSN as `target_lsn`.
-2. **Drain.** Wait for all in-flight writes to complete. Brain stops accepting new writes briefly (or buffers them in a "pending" queue).
-3. **Sync arena.** Issue `msync(MS_SYNC)` on the arena. This ensures all dirty pages are written back.
-4. **Sync metadata.** redb's flush-on-commit means metadata is durable record-by-record; the checkpoint just verifies the redb log is fully synced.
-5. **Sync HNSW state.** The HNSW index is in-memory; "syncing" means dumping a serialized form of it to a checkpoint file. Optional; if not done, recovery rebuilds from arena + metadata.
-6. **End.** Write a `CHECKPOINT_END` WAL record with `durable_lsn = target_lsn`. Update the checkpoint table in the metadata store.
-7. **Resume.** Resume accepting normal writes.
+## 3. The procedure
 
-Steps 2–6 are typically completed in tens of milliseconds — fast enough that operators don't notice the brief drain.
+1. **Begin.** Append `CHECKPOINT_BEGIN`. Sample the WAL tail as `target_lsn_hint`.
+2. **Flush the arena.** Sample the applied watermark, then `msync` the arena on the blocking pool. The arena is a
+   derived image: nothing recovery needs lives only there.
+3. **Persist the stores.** Generation records stores commit with deferred durability while the shard runs. The
+   checkpoint issues one durable commit per generation store with deferred commits outstanding
+   (`CheckpointDurability::persist`). A store that closed since the last checkpoint persisted its commits as it closed;
+   a close that failed refuses every later checkpoint until the shard has replayed.
+4. **Read the durable point.** `durable_lsn = min(watermark sampled at step 2, target_lsn_hint)`.
+5. **End.** Append `CHECKPOINT_END` carrying `durable_lsn` and the arena capacity.
+6. **Record.** Commit the checkpoint row (§2.1), then advance the in-memory durable point WAL retention reads. The row
+   is durable before the point moves, so retention retires a segment only once recovery would resume above it.
 
-## 4. Checkpoint frequency
+Recovery applies `CHECKPOINT_END` through the same recording step, so a checkpoint taken live and one met during
+replay establish the same recovery target.
 
-The checkpoint worker runs on a schedule:
+A failure at any step leaves no `CHECKPOINT_END`, or no row; the previous checkpoint stays the recovery target and the
+next trigger retries.
 
-- **Time-based:** every 10 minutes by default.
-- **Size-based:** after 1 GiB of new WAL has been written.
+### 3.1 No write stall
 
-Whichever comes first triggers a checkpoint. These intervals are configurable.
+Writes are neither drained nor paused. A write whose WAL record is appended but whose store commit has not run sits
+above the watermark, so the checkpoint does not claim it and recovery replays it. The store commits at step 3 take
+each generation's write slot briefly, as any writer does.
 
-The trade-off:
+## 4. When a replay checkpoint is taken
 
-- **Frequent checkpoints:** low recovery time, more checkpoint overhead.
-- **Infrequent checkpoints:** high recovery time on crash, low overhead.
+The `CheckpointWorker` (`WorkerKind::Checkpoint`) drives replay checkpoints from WAL growth, against the boot replay
+budget `[server] boot_replay_budget_ms` (default 5 s):
 
-10 min / 1 GiB is conservative — recovery from such a checkpoint should take under a minute. For latency-critical deployments, more frequent checkpoints reduce worst-case recovery time.
+- It polls every half budget.
+- The replay throughput it assumes is the larger of the rate earlier boots measured and the fastest live append rate
+  this process observed; a shard cannot append faster than it replays.
+- The threshold is the bytes that replay within the other half budget, less the appends expected while a checkpoint
+  runs (the longest measured checkpoint duration times the peak append rate), so
+  `threshold / rate + (poll + duration) × append_rate / rate ≤ budget`. When the checkpoint's own overrun exceeds the
+  share, the threshold is zero and every poll with replay work checkpoints.
+- A shard with no measured rate checkpoints whenever its log has grown.
 
-## 5. Concurrency during checkpoint
+The worker holds only a `CheckpointSource`, so it cannot produce a bundle.
 
-Brain aims for checkpoints to be non-blocking:
+Three other paths run the same procedure:
 
-- The drain in step 2 waits for in-flight writes to complete (a few hundred microseconds typically).
-- New writes after the drain are buffered briefly (during steps 3–6).
-- The buffered writes are appended to the WAL after the checkpoint completes, with LSNs starting from `target_lsn + 1`.
+- **The WAL's forced checkpoint**, when retained segments outgrow the log's total-bytes bound.
+- **Graceful shutdown**, once, after the worker scheduler drains.
+- **A backup bundle**, which opens with one ([`06_snapshots.md`](06_snapshots.md) §2).
 
-Total stall time: typically 10–50 ms. For workloads that can tolerate a brief pause, this is fine. For workloads that can't, Brain offers a "non-blocking checkpoint" mode (more complex; uses snapshot semantics).
+## 5. Concurrency
 
-The brief stall is the default. Non-blocking is an open question ([`../00_overview/04_open_questions_archive.md`](../00_overview/04_open_questions_archive.md)).
+- Replay checkpoints on one shard serialize. A backup holds the same exclusion while it
+  samples the durable point, installs a WAL pin, stages shard metadata, and begins the arena
+  image. Replay checkpoints can proceed during the remaining capture and publication.
+- The checkpoint's own two WAL records are appended directly and never reserved against the watermark: they mutate no
+  store, so a reservation nothing resolves would hold the frontier down.
 
 ## 6. WAL retention
 
-After a checkpoint completes, WAL segments containing only records older than `durable_lsn` are eligible for deletion. The retention policy decides whether to delete or keep them.
+`WalRetentionWorker` deletes a segment when it is not the highest-sequence segment and its true last LSN (the next
+segment's `starting_lsn - 1`) is strictly below the durable point. A segment straddling the durable point holds records
+that live only in the WAL and is kept. The active segment is never deleted.
+While a backup holds a WAL pin, retention limits its cutoff to the oldest pinned durable point.
 
-Retention reasons:
+Retention takes no input from subscribers: a segment covered by the durable point is deleted whether or not a
+subscriber is reading it ([`02_wal.md`](02_wal.md)). A subscription asking for history below the oldest retained
+segment is refused with `SubscriptionLsnTooOld`.
 
-1. **SUBSCRIBE clients.** A client subscribed from an old LSN needs the records still available. Brain tracks the oldest active SUBSCRIBE LSN and won't delete segments containing records newer than it.
-2. **Backup window.** Operators may want a few minutes/hours of WAL retained to support point-in-time recovery from snapshots.
-3. **Debugging.** Operators may want to retain WAL for forensics.
+## 7. A missing or corrupt checkpoint
 
-The retention horizon (oldest LSN Brain promises to keep) is the maximum of:
+With no checkpoint row, recovery replays from the oldest segment. A table row that fails to decode refuses the boot
+naming the row; an operator restores a backup bundle.
 
-- The checkpoint's `durable_lsn` (Brain does not need anything older for recovery).
-- The oldest active SUBSCRIBE's LSN.
-- A configurable time-based floor (default: keep at least 1 hour of WAL).
-- A configurable LSN-based floor (default: keep at least 1 GiB of WAL).
+## 8. Observability
 
-Brain periodically runs a retention sweep:
-
-```rust
-let oldest_kept_lsn = compute_retention_horizon();
-
-for segment in wal_segments() {
-    if segment.last_lsn < oldest_kept_lsn {
-        delete_segment(segment);
-    }
-}
-```
-
-## 7. The retention horizon and LsnTooOld
-
-When a SUBSCRIBE client requests `from_lsn` older than the retention horizon, the server returns `LsnTooOld`. The client must either:
-
-- Restart from the current LSN (losing the gap).
-- Restore from a snapshot at an older point and replay forward.
-
-The retention horizon is reported in `ADMIN_STATS` so operators can monitor it.
-
-## 8. Checkpoint corruption
-
-If the checkpoint marker in the metadata store is corrupted or missing, Brain falls back to replaying the WAL from the beginning of the oldest available segment. This is slow but correct.
-
-In the worst case (oldest segment plus checkpoint both corrupted), Brain refuses to start. Restore from a backup.
-
-## 9. The relationship between checkpoint and snapshot
-
-A **checkpoint** is an internal consistency point; the WAL records before it are no longer needed for recovery.
-
-A **snapshot** is a backup; the entire shard's state at a point in time, copied or referenced for offline use.
-
-A snapshot includes the arena, metadata store, and recent WAL. Snapshots typically include the most recent checkpoint plus the WAL records since.
-
-Detailed snapshot procedure is in [`06_snapshots.md`](06_snapshots.md).
-
-## 10. Checkpoint observability
-
-Brain exposes checkpoint metrics:
-
-- `checkpoint_count` — total checkpoints since startup.
-- `last_checkpoint_at` — timestamp of the most recent checkpoint.
-- `last_checkpoint_duration_ms` — how long the most recent took.
-- `wal_size_bytes` — current size of all WAL segments.
-- `wal_oldest_lsn` — the LSN of the oldest record still on disk.
-- `wal_retention_target_lsn` — the LSN below which Brain deletes on next sweep.
-
-Available via `ADMIN_STATS`. Operators monitor these to understand recovery times and disk usage.
-
-## 11. The "fast restart" path
-
-For a graceful shutdown, Brain runs a checkpoint just before exit. This means:
-
-- Recovery on next startup has minimal work.
-- Shutdown takes a few hundred milliseconds longer due to the final checkpoint.
-
-For ungraceful shutdown (kill -9, OOM), no final checkpoint happens. Recovery uses the most recent prior checkpoint.
-
-## 12. Checkpoint failures
-
-### 12.1 Disk full during checkpoint
-
-Steps 3–4 sync data to disk. If the disk is full, sync fails. The checkpoint aborts:
-
-- The CHECKPOINT_BEGIN record is in the WAL.
-- No CHECKPOINT_END record is written.
-- The previous checkpoint remains the active recovery target.
-
-When disk space is freed, a future checkpoint may complete. Brain logs the failure and retries on schedule.
-
-### 12.2 Drain timeout
-
-If in-flight writes take too long to complete (a slow disk, an unusual workload), the drain in step 2 may time out. Brain logs the warning, aborts the checkpoint, and retries on schedule.
-
-### 12.3 Metadata commit failure
-
-If the metadata store fails to commit the checkpoint table update, the checkpoint is incomplete. The previous checkpoint stays valid; Brain retries.
-
-In all failure cases, Brain is left with a valid (older) checkpoint as the recovery target. Forward progress on checkpoints is the goal; failure is non-catastrophic.
-
-## 13. Checkpoint of a shard with many memories
-
-For shards with many memories (10M+), the per-checkpoint work scales:
-
-- Arena msync: proportional to the number of dirty pages. Most pages aren't dirty between checkpoints (only pages of recently-modified slots), so this is bounded.
-- HNSW dump (optional): proportional to the number of memories. For 10M memories, ~30-60 seconds.
-
-Operators of large shards may disable HNSW dumps and accept a longer recovery time, or schedule checkpoints during low-traffic windows.
-
-## 14. The reverse: very small shards
-
-For very small shards (a few hundred memories), checkpointing is fast (milliseconds). Frequent checkpoints (every minute) become viable, ensuring near-zero recovery time.
-
-This is a workload-specific tuning. The default 10 min / 1 GiB works for typical mid-size shards.
+No series counts or times checkpoints. `GET /metrics` exposes `brain_wal_size_bytes`, `brain_wal_segments` and
+`brain_metadata_size_bytes` per shard; a checkpoint is visible as the WAL shrinking after the retention sweep that
+follows it.
 
 ---
 
-*Continue to [`06_snapshots.md`](06_snapshots.md) for snapshots.*
+*Continue to [`06_snapshots.md`](06_snapshots.md) for backup bundles.*

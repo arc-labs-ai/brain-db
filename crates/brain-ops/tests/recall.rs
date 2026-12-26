@@ -1,120 +1,311 @@
-//! Integration tests for `handle_recall`.
-//!
-//! Drives the full pipeline:
-//!   dispatcher → handle_recall → plan_recall_inner → execute_recall
-//!   → wire RecallResponseFrame
-//!
-//! Pre-populates the index by calling ENCODE through the dispatcher
-//! first, then runs RECALL against it.
+//! Integration tests for recall against a published exact-space generation.
 
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+
+    impl PublishedSpace {
+        pub fn pin_for_fixture_write(
+            &self,
+            space: SpaceId,
+        ) -> (PublishedSpaceRecords, brain_metadata::SpacePlacement) {
+            let entry = self.entry(space);
+            let stores = &entry.ctx.executor.stores;
+            let locator = stores.catalog().lookup(self.namespace).unwrap();
+            let tenant = stores.get(self.namespace).unwrap();
+            let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+                .unwrap()
+                .lookup(space)
+                .unwrap()
+                .unwrap();
+            let mut custody = self.custody.0.write().unwrap();
+            let GenerationKeyState::Live(snapshot) =
+                GenerationRootKeys::new(entry.paths.identity(), &mut custody, &self.ring)
+                    .unwrap()
+                    .lookup_existing()
+                    .unwrap()
+            else {
+                panic!("fixture generation must have a live root key");
+            };
+            let pin = PublishedSpaceRecords::pin(&entry.paths, placement, snapshot).unwrap();
+            (pin, placement)
+        }
+    }
+}
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{
-    EncodeRequest, MemoryKindWire, RecallRequest, RecallScopeWire, RequestBody,
+use brain_core::bounds::SlotStoreBounds;
+use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, SourceIdentity};
+use brain_core::time::{TimePoint, TimePrecision};
+use brain_core::{
+    ClaimModality, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, SpaceId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
+    TrustTier, WriterChannel,
 };
-use brain_protocol::envelope::response::{
-    EncodeResponse, RankedItemKindWire, RecallResponseFrame, ResponseBody,
+use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_index::{
+    LexicalError, LexicalGenerationIdentity, LexicalQuery, LexicalRetriever,
+    LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId, SpaceAddress, StatementTail,
 };
-use brain_protocol::{
-    EntityCreateRequest, EntityCreateResponse, EvidenceRefWire, StatementCreateRequest,
-    StatementCreateResponse, StatementKindWire, StatementObjectWire, StatementValueWire,
+use brain_metadata::recovery::memory::seal_encode_source_context;
+use brain_metadata::schema::predicate::{
+    predicate_intern, predicate_intern_open, ObjectConstraint,
 };
-
-// ---------------------------------------------------------------------------
-// Mock dispatcher: text-driven deterministic vectors.
-// ---------------------------------------------------------------------------
+use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
+use brain_metadata::tables::entity_class::ClassTagWriter;
+use brain_metadata::tables::entity_type::{intern_open_class_type, OpenClassName};
+use brain_metadata::{
+    entity_mention_record, entity_put, predicate_lookup_by_qname,
+    tables::memory::{flags, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
+    DeclScope, MentionWrite, RowScope, SpacePlacements, StatementWriteTransaction,
+};
+use brain_ops::handlers::limits::RECALL_CUE_MAX_BYTES;
+use brain_ops::handlers::recall::{RecallTxnContext, ResidentRecall};
+use brain_ops::handlers::txn::{BufferedForget, TxnAuthority};
+use brain_ops::test_support::run_in_glommio;
+use brain_ops::{OpError, TxnStore};
+use brain_planner::executor::statement_lanes::{
+    StatementLane, StatementScoreQuery, StatementScorer,
+};
+use brain_planner::executor::{
+    QueryDeadline, QueryExecutionError, ResidentSpaceVectors, VectorAccessCosts,
+};
+use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
+use brain_protocol::envelope::response::RecallResponseFrame;
+use brain_protocol::ops::memory::{
+    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, MemberEvidenceWire,
+    MemberRoleWire, RelationClassWire, SetReadingKindWire,
+};
+use brain_protocol::ops::memory::{
+    MultihopRecallTrace, RecallDegradedWire, RecallTraceAdmission, RecallTraceLane,
+    RecallTraceRefusal, RecallTraceSlot, RecallTraceSlotResolution, RecallTraceStatementBucket,
+    RecallTraceStop, RecallTraceWork, TraceEvidenceId,
+};
+use brain_protocol::{AnswerShapeWire, ResolvedCell, RetrieverNameWire, WantWire};
+use brain_storage::SpaceGenerationPaths;
+use published_space::{MemorySeed, PublishedSpace};
+use redb::ReadableTable;
 
 struct MockDispatcher;
 
 impl Dispatcher for MockDispatcher {
-    fn embed(&self, text: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        let mut v = [0.0f32; VECTOR_DIM];
-        for (i, byte) in text.as_bytes().iter().enumerate() {
-            v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-        }
-        Ok(v)
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            let mut v = [0.0f32; VECTOR_DIM];
+            for (i, byte) in text.as_bytes().iter().enumerate() {
+                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
+            }
+            Ok(v)
+        })
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        texts.iter().map(|t| self.embed(t)).collect()
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        })
     }
 
+    fn query_prefix(&self) -> &str {
+        ""
+    }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
+#[derive(Default)]
+struct CountingDispatcher {
+    calls: AtomicUsize,
+}
+
+impl Dispatcher for CountingDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        MockDispatcher.embed(text)
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        MockDispatcher.embed_batch(texts)
+    }
+
+    fn query_prefix(&self) -> &str {
+        MockDispatcher.query_prefix()
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        MockDispatcher.fingerprint()
+    }
+}
 
 struct Fixture {
-    ctx: OpsContext,
-    tempdir: tempfile::TempDir,
-    metadata: SharedMetadataDb,
+    published: PublishedSpace,
+    space: SpaceId,
+    paths: SpaceGenerationPaths,
+    ingested_at: u64,
+}
+
+fn source_instant(nanos: u64) -> CreatedAt {
+    CreatedAt::new(
+        TimePoint::Instant(i128::from(nanos)),
+        TimePrecision::Nanos,
+        None,
+    )
+    .unwrap()
 }
 
 impl Fixture {
-    /// Rebuild the lexical lane from redb so recall sees a fully-indexed
-    /// corpus, the way a production shard does. The write path populates
-    /// redb + HNSW but no text-indexer worker runs in a unit test, so the
-    /// lexical lane is empty until this is called. Invoke it after the
-    /// last encode and before recall; the read path's structural
-    /// abstention needs a stored memory's own words to confirm it.
-    fn reindex_lexical(&mut self) {
-        self.ctx.lexical_retriever = brain_ops::test_support::reindex_memory_lexical_for_tests(
-            self.tempdir.path(),
-            &self.metadata,
+    fn new(embedder: Arc<dyn Dispatcher>) -> Self {
+        Self::for_spaces(embedder, &["recall"])
+    }
+
+    fn for_spaces(embedder: Arc<dyn Dispatcher>, spaces: &[&str]) -> Self {
+        let published = PublishedSpace::for_reasoning(embedder, spaces);
+        let space = published.space(spaces[0]);
+        let paths = Self::paths_for(&published, space);
+        let ingested_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .try_into()
+            .unwrap();
+        Self {
+            published,
+            space,
+            paths,
+            ingested_at,
+        }
+    }
+
+    fn paths_for(published: &PublishedSpace, space: SpaceId) -> SpaceGenerationPaths {
+        let namespace = published.namespace();
+        let stores = &published.context_for(space).executor.stores;
+        let catalog = stores.catalog();
+        let locator = catalog.lookup(namespace).unwrap();
+        let tenant = stores.get(namespace).unwrap();
+        let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+            .unwrap()
+            .lookup(space)
+            .unwrap()
+            .unwrap();
+        SpaceGenerationPaths::new(
+            catalog.shard_root(),
+            &locator,
+            placement.intent().identity(),
+        )
+        .unwrap()
+    }
+
+    async fn seed(&self, text: &str) -> u128 {
+        self.seed_with_created_at(text, None).await
+    }
+
+    async fn seed_with_created_at(&self, text: &str, created_at: Option<CreatedAt>) -> u128 {
+        let vector = MockDispatcher.embed(text).await.unwrap();
+        let id = self.published.seed_record(
+            self.space,
+            MemorySeed {
+                text,
+                kind: MemoryKind::Episodic,
+                session: SessionId::from(42),
+                vector: Some(&vector),
+                subject_keyed: false,
+                file_text: true,
+            },
         );
+        // Freshly ingested rows start at their initial salience.
+        let db = redb::Database::open(self.paths.records()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+            let row = MemoryMetadata::new_active(
+                id,
+                self.published.namespace(),
+                self.space,
+                SessionId::from(row.session_id),
+                row.slot_id,
+                row.slot_version,
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                row.embedding_model_fp,
+                row.salience_initial,
+                row.text_size,
+                self.ingested_at,
+            );
+            let row = self.with_created_at(row, created_at);
+            if let Some(said_at) = brain_metadata::tables::memory::SaidAtKey::of(&row) {
+                said_at.put(&txn).unwrap();
+            }
+            memories.insert(id.to_be_bytes(), row).unwrap();
+        }
+        txn.commit().unwrap();
+        id.raw()
+    }
+
+    fn with_created_at(
+        &self,
+        row: MemoryMetadata,
+        created_at: Option<CreatedAt>,
+    ) -> MemoryMetadata {
+        let source_context = created_at.map(|time| {
+            SourceContext::new(
+                SourceContextParts {
+                    created_at: Some(time),
+                    creator: None,
+                    submitter: None,
+                    audience: Vec::new(),
+                    source: None,
+                    attachments: Vec::new(),
+                    lang: None,
+                    region: None,
+                    segments: Vec::new(),
+                },
+                "",
+            )
+            .unwrap()
+        });
+        let sealed = seal_encode_source_context(
+            Some(self.published.read_keys(self.space).as_ref()),
+            RowScope::new(self.published.namespace(), self.space),
+            row.memory_id(),
+            row.subject()
+                .map(|subject| MemorySubject::new(subject).unwrap()),
+            source_context.as_ref(),
+        )
+        .unwrap();
+        row.with_sealed_source_context(sealed)
+            .with_said_at(source_context.as_ref())
+    }
+
+    async fn recall(&self, request: RecallRequest) -> Result<RecallResponseFrame, OpError> {
+        let caller = self.published.caller(self.space, u32::MAX);
+        let ctx = self.published.context_for(self.space);
+        let query = ResidentRecall::prepare(request, &caller, ctx)
+            .await?
+            .with_occurrence_names(self.published.read_keys(self.space).clone());
+        query.execute(
+            self.published.read(self.space),
+            QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default()),
+            None,
+            self.published.payload_key_loader(self.space),
+        )
     }
 }
 
 fn build_fixture() -> Fixture {
-    build_fixture_with_embedder(Arc::new(MockDispatcher) as Arc<dyn Dispatcher>)
-}
-
-fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-
-    let executor = ExecutorContext::new(
-        embedder,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
-    );
-
-    Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests(executor, tempdir.path()),
-        tempdir,
-        metadata,
-    }
-}
-
-// `_kind` is accepted for call-site compatibility but ignored: the
-// write router decides the memory kind now (always Episodic), so the
-// client can no longer steer it.
-fn encode_req(request_id: [u8; 16], text: &str, _kind: MemoryKindWire) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id: 42,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
-    }
+    Fixture::new(Arc::new(MockDispatcher))
 }
 
 fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
@@ -128,317 +319,215 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+        time_window: None,
     }
 }
-
-async fn encode(fix: &Fixture, request_id: [u8; 16], text: &str, kind: MemoryKindWire) -> u128 {
-    let req = encode_req(request_id, text, kind);
-    let outcome = dispatch(
-        RequestBody::Encode(req),
-        brain_ops::RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .unwrap();
-    match single_body(outcome) {
-        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-        other => panic!("expected Encode response, got {other:?}"),
-    }
-}
-
-fn unwrap_recall_resp(outcome: DispatchOutcome) -> RecallResponseFrame {
-    match single_body(outcome) {
-        ResponseBody::Recall(r) => r,
-        other => panic!("expected ResponseBody::Recall, got {other:?}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 0. Namespace-wide scope gate (Phase A — fan-out not yet wired).
-// ---------------------------------------------------------------------------
 
 #[test]
-fn namespace_scope_recall_is_refused_until_fanout_lands() {
+fn recall_cue_byte_cap_is_enforced_before_embedding() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let mut req = recall_req("anything", 5);
-        req.scope = RecallScopeWire::Namespace;
-        // A single shard can't serve namespace-wide recall; the handler refuses
-        // it until the cross-shard fan-out + global merge path is wired.
-        let result = dispatch(
-            RequestBody::Recall(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await;
-        assert!(
-            result.is_err(),
-            "scope=Namespace must be refused until fan-out lands, got {result:?}"
-        );
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = Fixture::new(embedder.clone());
+        let at_cap = "é".repeat(RECALL_CUE_MAX_BYTES / 2);
+
+        for cue in [format!("{at_cap} "), " ".repeat(1024 * 1024)] {
+            let result = fix.recall(recall_req(&cue, 5)).await;
+            assert!(
+                matches!(&result, Err(OpError::InvalidField { field, expected: Some(_), .. })
+                    if field == "cue_text"),
+                "expected a cue_text size refusal, got {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+        }
+
+        fix.recall(recall_req(&at_cap, 5))
+            .await
+            .expect("cue at the byte cap must be accepted");
+        assert!(embedder.calls.load(Ordering::Relaxed) > 0);
     });
 }
 
-// ---------------------------------------------------------------------------
-// 1. Full pipeline.
-// ---------------------------------------------------------------------------
+#[test]
+fn blank_recall_cue_without_anchor_or_filter_is_refused() {
+    run_in_glommio(|| async {
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = Fixture::new(embedder.clone());
+        for cue in ["", " \t\n"] {
+            let result = fix.recall(recall_req(cue, 5)).await;
+            assert!(
+                matches!(&result, Err(OpError::InvalidField { field, reason, .. })
+                    if field == "cue_text" && reason == "an empty cue needs an anchor or a filter"),
+                "expected a blank cue refusal, got {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+        }
+    });
+}
+
+#[test]
+fn empty_recall_cue_with_session_filter_is_served() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let mut req = recall_req("", 5);
+        req.session_filter = Some(vec![42]);
+        fix.recall(req)
+            .await
+            .expect("session-filtered recall may omit the cue");
+    });
+}
+
+#[test]
+fn empty_recall_cue_with_kind_filter_is_served() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let mut req = recall_req("", 5);
+        req.kinds = vec![MemoryKindWire::Episodic];
+        fix.recall(req)
+            .await
+            .expect("kind-filtered recall may omit the cue");
+    });
+}
+
+#[test]
+fn a_served_recall_counts_once_with_its_outcome_and_latency() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        fix.seed("alpha").await;
+        fix.seed("beta").await;
+        let metrics = &fix.published.context_for(fix.space).query_metrics;
+        let before = metrics.snapshot();
+
+        let frame = fix.recall(recall_req("alpha", 2)).await.unwrap();
+        let outcome = match frame.memories.len() {
+            0 => brain_ops::QueryOutcome::None,
+            1 => brain_ops::QueryOutcome::Single,
+            _ => brain_ops::QueryOutcome::Many,
+        };
+
+        let after = metrics.snapshot();
+        assert_eq!(after.total, before.total + 1);
+        assert_eq!(after.latency_ms.count, before.latency_ms.count + 1);
+        assert_eq!(after.fusion_k.count, before.fusion_k.count + 1);
+        for (index, (was, is)) in before
+            .outcome_total
+            .iter()
+            .zip(&after.outcome_total)
+            .enumerate()
+        {
+            let expected = was + u64::from(index == outcome as usize);
+            assert_eq!(*is, expected, "outcome {index}");
+        }
+    });
+}
 
 #[test]
 fn recall_cue_hit_returns_member_with_fields_plumbed() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let alpha = encode(&fix, [1; 16], "alpha", MemoryKindWire::Episodic).await;
-        encode(&fix, [2; 16], "beta", MemoryKindWire::Episodic).await;
-        encode(&fix, [3; 16], "gamma", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
+        let fix = build_fixture();
+        let alpha = fix.seed("alpha").await;
+        fix.seed("beta").await;
+        fix.seed("gamma").await;
 
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("alpha", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(recall_req("alpha", 2)).await.unwrap();
         assert!(frame.is_final);
-        // Recall returns the membership set, not a top-k pile. The cue
-        // "alpha" is the one memory both the semantic and lexical lanes
-        // agree on, so the cross-lane consensus collapses to that crisp
-        // Single — "beta"/"gamma" are at most single-lane noise.
         assert_eq!(
-            frame.memories.len(),
-            1,
-            "unique cross-lane consensus → Single"
+            frame.shape,
+            brain_protocol::envelope::response::AnswerShapeWire::Passages,
+            "a cue declaring no cell has no claim shape to take"
+        );
+        assert_eq!(
+            frame.shape_disposition,
+            brain_protocol::envelope::response::ShapeDispositionWire::NotDeclared,
+            "the shape is the omission rule's, never something inferred from the cue"
+        );
+        assert!(
+            frame.memories.len() <= 2,
+            "PASSAGES is bounded by max_results, got {}",
+            frame.memories.len()
         );
         assert_eq!(frame.cumulative_count as usize, frame.memories.len());
         assert_eq!(
             frame.memories[0].memory_id, alpha,
-            "the confirmed member is the alpha memory"
+            "the cue's own memory must rank first"
         );
         // Fields plumbed through.
         let top = &frame.memories[0];
         assert_ne!(top.memory_id, 0);
         assert_eq!(top.session_id, 42);
         assert_eq!(top.kind, MemoryKindWire::Episodic);
-        assert!((top.salience - 0.5).abs() < 1e-6);
-        // The retrieval pipeline carries two distinct scores per hit:
-        // `similarity_score` is the semantic retriever's raw cosine and
-        // `confidence` mirrors it — both bounded in [0, 1]. The unbounded
-        // RRF rank-fusion sum is a separate diagnostic (`fused_score`),
-        // never surfaced as confidence.
+        assert!((top.salience_now - 0.5).abs() < 1e-6);
+        // `similarity_score` is the semantic retriever's raw cosine.
+        // `confidence` is the hit's relevance judged against the space's own
+        // statistics; a space with no answered questions measured nothing,
+        // so the hit is returned as ranked with confidence 0. The unbounded
+        // RRF rank-fusion sum is a separate diagnostic (`fused_score`).
         assert!(top.similarity_score > 0.0, "similarity_score populated");
-        assert!(
-            top.confidence > 0.0 && top.confidence <= 1.0,
-            "confidence is a bounded [0,1] similarity, got {}",
-            top.confidence
-        );
-        assert!(
-            (top.confidence - top.similarity_score).abs() < 1e-6,
-            "confidence mirrors similarity_score on the retrieval path"
-        );
-        assert_eq!(
-            top.last_accessed_at_unix_nanos, top.created_at_unix_nanos,
-            "v1: last_accessed mirrors created_at"
-        );
+        assert_eq!(top.confidence, 0.0, "an unjudged hit has confidence 0");
         assert!(top.edges.is_none());
-        // A plain ENCODE supplies no event time, so the echoed field is
-        // absent — distinct from `created_at`, which is always stamped.
-        assert_eq!(top.occurred_at_unix_nanos, None);
+        assert_eq!(top.created_at, None);
+        assert_eq!(top.promoted_assertion, None);
     })
 }
 
-// ---------------------------------------------------------------------------
-// 1b. Client-supplied event time round-trips through to RECALL.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn recall_echoes_client_supplied_occurred_at() {
+fn recall_echoes_stored_created_at() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
+        let fix = build_fixture();
 
-        // A real-world event time well in the past — distinct from the
-        // server's write time so we can prove the two don't get conflated.
-        let event_time: u64 = 1_577_836_800_000_000_000; // 2020-01-01T00:00:00Z
+        let source_nanos = 1_577_836_800_000_000_000;
+        let created_at = source_instant(source_nanos);
+        let expected_created_at = (&created_at).into();
 
-        let req = EncodeRequest {
-            text: "moved to berlin".into(),
-            session_id: 42,
-            request_id: [9; 16],
-            txn_id: None,
-            occurred_at_unix_nanos: Some(event_time),
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            allow_duplicates: false,
-        };
-        dispatch(
-            RequestBody::Encode(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-        fix.reindex_lexical();
+        fix.seed_with_created_at("moved to berlin", Some(created_at))
+            .await;
 
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("moved to berlin", 1)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(recall_req("moved to berlin", 1)).await.unwrap();
         assert_eq!(frame.memories.len(), 1);
         let hit = &frame.memories[0];
         assert_eq!(
-            hit.occurred_at_unix_nanos,
-            Some(event_time),
-            "client event time must survive the write→read round trip"
+            hit.created_at,
+            Some(expected_created_at),
+            "stored source time must survive the RECALL read"
         );
+        assert_eq!(hit.promoted_assertion, None);
         assert_ne!(
-            hit.created_at_unix_nanos, event_time,
-            "occurred_at is the client's timeline, not the server write time"
+            hit.ingested_at, source_nanos,
+            "ingestion time is independent of the source timestamp"
         );
     })
 }
 
-// ---------------------------------------------------------------------------
-// 1c. Recency ranking: with a temporal signal (`as_of`), the more-recent
-//     memory wins a relevance tie.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn recency_breaks_relevance_ties_toward_recent_event_time() {
+fn list_cue_recall_returns_bounded_results() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
+        let fix = build_fixture();
+        fix.seed("she enjoys hiking in the mountains").await;
+        fix.seed("she enjoys hiking up steep trails").await;
+        fix.seed("she enjoys painting watercolors").await;
 
-        // Reference point for the recency decay. `as_of` on the request
-        // both supplies the temporal signal that gates the boost and sets
-        // this reference.
-        let reference: u64 = 1_900_000_000 * 1_000_000_000;
-        let day = 86_400 * 1_000_000_000_u64;
-
-        // Identical text ⇒ identical mock vectors ⇒ identical cosine, so
-        // the two hits tie on pure relevance and only event-time recency
-        // separates them.
-        let text = "team offsite in lisbon";
-        let recent = EncodeRequest {
-            text: text.into(),
-            session_id: 42,
-            request_id: [21; 16],
-            txn_id: None,
-            occurred_at_unix_nanos: Some(reference - day), // yesterday
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            // Byte-identical text is the whole point of this test: two
-            // memories that tie on cosine so only event-time recency can
-            // separate them. Content dedup (the default) would collapse
-            // the pair into one row, so duplicates must be allowed here.
-            allow_duplicates: true,
-        };
-        let old = EncodeRequest {
-            occurred_at_unix_nanos: Some(reference - 400 * day), // >1 year ago
-            request_id: [22; 16],
-            ..recent.clone()
-        };
-        let recent_id = match single_body(
-            dispatch(
-                RequestBody::Encode(recent),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
+        let frame = fix
+            .recall(recall_req("list all the things she enjoys", 3))
             .await
-            .unwrap(),
-        ) {
-            ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-            other => panic!("expected Encode, got {other:?}"),
-        };
-        dispatch(
-            RequestBody::Encode(old),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        fix.reindex_lexical();
-
-        let mut recall = recall_req(text, 2);
-        recall.as_of_record_time_unix_nanos = Some(reference);
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(frame.memories.len(), 2);
-        assert_eq!(
-            frame.memories[0].memory_id, recent_id,
-            "on a relevance tie, the more recent event time ranks first when a temporal signal is present",
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 1d. List-intent recall drives the merge/diversity path end-to-end.
-//     The cue carries enumerative intent ("list all ..."), so the router
-//     flags list_intent and the executor runs the MMR stage over real
-//     redb text. This is a smoke test that the path (text fetch →
-//     tokenize → MMR reorder) executes on live data without panicking
-//     and still returns the requested results.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn list_intent_recall_runs_merge_path_and_returns_results() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        encode(
-            &fix,
-            [1; 16],
-            "she enjoys hiking in the mountains",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        encode(
-            &fix,
-            [2; 16],
-            "she enjoys hiking up steep trails",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        encode(
-            &fix,
-            [3; 16],
-            "she enjoys painting watercolors",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        fix.reindex_lexical();
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("list all the things she enjoys", 3)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+            .unwrap();
         assert!(
             !frame.memories.is_empty(),
-            "list-intent recall must still return results after the merge stage",
+            "list-intent recall must still return results for a list cue",
         );
         assert!(
             frame.memories.len() <= 3,
@@ -447,23 +536,11 @@ fn list_intent_recall_runs_merge_path_and_returns_results() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 2. Empty index → empty frame.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn recall_empty_index_returns_empty_frame() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("nothing", 10)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(recall_req("nothing", 10)).await.unwrap();
         assert!(frame.memories.is_empty());
         assert!(frame.is_final);
         assert_eq!(frame.cumulative_count, 0);
@@ -471,30 +548,15 @@ fn recall_empty_index_returns_empty_frame() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 3. max_results bounds the membership set (a safety ceiling, not a target).
-// ---------------------------------------------------------------------------
-
 #[test]
 fn recall_membership_set_bounded_by_max_results() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        for i in 0..5u8 {
-            let mut req_id = [0u8; 16];
-            req_id[0] = 0x10 + i;
+        let fix = build_fixture();
+        for i in 0..5 {
             let text = format!("doc-{i}");
-            encode(&fix, req_id, &text, MemoryKindWire::Episodic).await;
+            fix.seed(&text).await;
         }
-        fix.reindex_lexical();
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("doc-2", 3)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(recall_req("doc-2", 3)).await.unwrap();
         // Five near-identical docs all share the "doc" token, so several
         // belong to the cue — but the returned set never exceeds the
         // requested ceiling. max_results caps, it does not pad.
@@ -507,46 +569,17 @@ fn recall_membership_set_bounded_by_max_results() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 4. Kind filter.
-// ---------------------------------------------------------------------------
-//
-// The client can no longer choose a memory's kind via ENCODE — the
-// write router files every text encode as Episodic. The old
-// "recall kind filter rejects off-kind hits" test relied on encoding
-// Semantic memories from the client, which is no longer possible, so it
-// has been removed. The kind-filter retrieval mechanism itself is still
-// exercised by the planner/retriever unit tests.
-
-// ---------------------------------------------------------------------------
-// 5. Confidence floor.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn recall_confidence_floor_drops_low_score_hits() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        encode(&fix, [30; 16], "alpha", MemoryKindWire::Episodic).await;
-        encode(
-            &fix,
-            [31; 16],
-            "completely-different-cue",
-            MemoryKindWire::Episodic,
-        )
-        .await;
+        fix.seed("alpha").await;
+        fix.seed("completely-different-cue").await;
 
         let mut req = recall_req("totally-unrelated-query-xyz", 10);
         // 0.999 is so strict that the unrelated cue should drop everything.
         req.confidence_threshold = 0.999;
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(req).await.unwrap();
         for r in &frame.memories {
             assert!(
                 r.similarity_score >= 0.999,
@@ -557,29 +590,18 @@ fn recall_confidence_floor_drops_low_score_hits() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 6. max_results=0 → server default (the cap is a safety bound, not a
-//    "give me zero" request).
-// ---------------------------------------------------------------------------
-
 #[test]
 fn recall_zero_max_results_defaults_not_rejected() {
     // `max_results` is a safety cap on the returned set, not a ranking
     // knob: `0` means "server default", never "give me zero results".
     // The handler normalises it and proceeds instead of erroring.
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        encode(&fix, [60; 16], "zero-cap-alpha", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("zero-cap-alpha", 0)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
+        let fix = build_fixture();
+        fix.seed("zero-cap-alpha").await;
+        let frame = fix
+            .recall(recall_req("zero-cap-alpha", 0))
             .await
-            .expect("max_results=0 must default, not error"),
-        );
+            .expect("max_results=0 must default, not error");
         // The encoded memory is returned — the cap defaulted to a
         // generous bound rather than zero.
         assert!(
@@ -589,78 +611,166 @@ fn recall_zero_max_results_defaults_not_rejected() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 7. include_text — substrate path round-trip.
-// ---------------------------------------------------------------------------
+#[test]
+fn recall_omits_hit_and_exchange_text_when_include_text_is_false() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        let id = fix.seed("alpha-text-rev0").await;
+        let frame = fix.recall(recall_req("alpha-text-rev0", 2)).await.unwrap();
+        assert!(frame.memories.iter().any(|hit| hit.memory_id == id));
+        for hit in &frame.memories {
+            assert!(hit.text.is_empty());
+            assert_eq!(hit.exchange.len(), 1);
+            assert!(hit.exchange[0].matched);
+            assert_eq!(hit.exchange[0].memory_id, hit.memory_id);
+            assert!(hit.exchange[0].text.is_empty());
+        }
+    })
+}
 
 #[test]
-fn recall_returns_text_even_when_include_text_false() {
-    // `include_text` is intentionally forced on in the read path: a recalled
-    // memory without its text is useless to the caller, so `handle_recall`
-    // returns the remembered text regardless of the (legacy) wire flag. This
-    // guards that deliberate behavior — `recall_req` defaults the flag to false,
-    // yet every recalled memory must still carry its text.
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        encode(&fix, [40; 16], "alpha-text-rev0", MemoryKindWire::Episodic).await;
-        encode(&fix, [41; 16], "beta-text-rev0", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
+fn memories_recall_neighbour_filters() {
+    use std::num::NonZeroUsize;
 
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("alpha-text-rev0", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
+    use brain_core::{MemoryId, RequestId};
+    use brain_metadata::recovery::memory::seal_encode_payloads;
+    use brain_metadata::{LexicalIndexing, RowScope, SubjectDataKeys};
+    use brain_planner::executor::ProcessLexicalAnalyzer;
+    use brain_storage::wal::{EncodePayload, Lsn, SpaceEncodePayload};
+
+    run_in_glommio(|| async {
+        let embedder = Arc::new(CountingDispatcher::default());
+        let fix = Fixture::new(embedder.clone());
+        let namespace = fix.published.namespace();
+        let scope = RowScope::new(namespace, fix.space);
+        let anchor = MemoryId::pack(namespace.raw(), 1, 1);
+        let neighbour = MemoryId::pack(namespace.raw(), 2, 1);
+        let keys: &dyn SubjectDataKeys = fix.published.read_keys(fix.space).as_ref();
+        let (pin, placement) = fix.published.pin_for_fixture_write(fix.space);
+        let (db, pin) = pin
+            .open_clean_pinned(NonZeroUsize::new(1024 * 1024).unwrap())
+            .unwrap();
+        let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
+        for slot in 1_u64..=10 {
+            let (text, speaker, session) = match slot {
+                1 => ("exchange anchor", Some("ada"), SessionId::from(42)),
+                2 => ("exchange reply", Some("grace"), SessionId::from(42)),
+                _ => ("background memory", None, SessionId::default()),
+            };
+            let id = MemoryId::pack(namespace.raw(), slot, 1);
+            let request_id = RequestId::from(u128::from(slot).to_be_bytes());
+            let vector = MockDispatcher.embed(text).await.unwrap();
+            let sealed = seal_encode_payloads(Some(keys), scope, id, None, text, &vector).unwrap();
+            let record = SpaceEncodePayload::new(
+                pin.identity(),
+                request_id,
+                EncodePayload {
+                    sealed_source_context: seal_encode_source_context(
+                        Some(keys),
+                        scope,
+                        id,
+                        None,
+                        speaker
+                            .map(|name| {
+                                SourceContext::new(
+                                    SourceContextParts {
+                                        created_at: None,
+                                        creator: Some(SourceIdentity::new(name.into()).unwrap()),
+                                        submitter: None,
+                                        audience: Vec::new(),
+                                        source: None,
+                                        attachments: Vec::new(),
+                                        lang: None,
+                                        region: None,
+                                        segments: Vec::new(),
+                                    },
+                                    text,
+                                )
+                                .unwrap()
+                            })
+                            .as_ref(),
+                    )
+                    .unwrap(),
+                    memory_id: id,
+                    request_id,
+                    space_id: fix.space,
+                    namespace_id: namespace,
+                    session_id: session,
+                    kind: MemoryKind::Episodic,
+                    salience_initial: 0.5,
+                    embedding_model_fp: MockDispatcher.fingerprint(),
+                    sealed_text: sealed.sealed_text,
+                    text_len: sealed.text_len,
+                    sealed_vector: sealed.sealed_vector,
+                    vector_dims: sealed.vector_dims,
+                    edges: Vec::new(),
+                    request_hash: [slot as u8; 32],
+                    response_payload: Vec::new(),
+                    content_hash: None,
+                    created_at_unix_nanos: fix.ingested_at + slot,
+                    subject: None,
+                    tier: TrustTier::Observed as u8,
+                },
             )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            frame.memories.iter().any(|r| r.text == "alpha-text-rev0"),
-            "recall must return the remembered text even with include_text=false, got {:?}",
-            frame.memories.iter().map(|r| &r.text).collect::<Vec<_>>()
-        );
-        for r in &frame.memories {
-            assert!(
-                !r.text.is_empty(),
-                "every recalled memory must carry its text"
-            );
+            .unwrap();
+            pin.commit_space_encode_indexed(
+                &db,
+                namespace,
+                placement,
+                Lsn(20 + slot),
+                &record,
+                keys,
+                Some(&lexical),
+            )
+            .unwrap();
         }
+        drop(db);
+
+        let mut req = recall_req("exchange anchor", 10);
+        let frame = fix.recall(req.clone()).await.unwrap();
+        let hit = frame
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == anchor.raw())
+            .unwrap();
+        assert!(hit.exchange.iter().any(|member| {
+            member.memory_id == neighbour.raw() && member.speaker.as_deref() == Some("grace")
+        }));
+
+        req.speaker = Some("ada".into());
+        let frame = fix.recall(req.clone()).await.unwrap();
+        assert_eq!(frame.memories.len(), 1);
+        let hit = &frame.memories[0];
+        assert_eq!(hit.memory_id, anchor.raw());
+        assert_eq!(hit.exchange.len(), 1);
+        assert!(hit.exchange[0].matched);
+        assert_eq!(hit.exchange[0].memory_id, anchor.raw());
+
+        req.speaker = None;
+        req.entity = Some([0; 16]);
+        let before = embedder.calls.load(Ordering::Relaxed);
+        assert!(matches!(
+            fix.recall(req).await,
+            Err(OpError::InvalidField { field, .. }) if field == "entity"
+        ));
+        assert_eq!(embedder.calls.load(Ordering::Relaxed), before);
     })
 }
 
 #[test]
 fn recall_include_text_true_returns_stored_text() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
+        let fix = build_fixture();
         let ids = [
-            (
-                encode(&fix, [50; 16], "alpha-text-rev1", MemoryKindWire::Episodic).await,
-                "alpha-text-rev1",
-            ),
-            (
-                encode(&fix, [51; 16], "beta-text-rev1", MemoryKindWire::Episodic).await,
-                "beta-text-rev1",
-            ),
-            (
-                encode(&fix, [52; 16], "gamma-text-rev1", MemoryKindWire::Episodic).await,
-                "gamma-text-rev1",
-            ),
+            (fix.seed("alpha-text-rev1").await, "alpha-text-rev1"),
+            (fix.seed("beta-text-rev1").await, "beta-text-rev1"),
+            (fix.seed("gamma-text-rev1").await, "gamma-text-rev1"),
         ];
         let by_id: std::collections::HashMap<u128, &'static str> = ids.iter().copied().collect();
-        fix.reindex_lexical();
 
         let mut req = recall_req("alpha-text-rev1", 3);
         req.include_text = true;
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(req).await.unwrap();
 
         // Whatever the membership set's size, every returned member must
         // carry the exact UTF-8 stored for its id.
@@ -678,82 +788,14 @@ fn recall_include_text_true_returns_stored_text() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// 8. Real-embedder gated test. Skips when env var is unset.
-// ---------------------------------------------------------------------------
-
 #[test]
-fn recall_with_real_embedder_end_to_end() {
+fn resident_recall_no_txn_fuses_retrieval_lanes() {
     run_in_glommio(|| async {
-        let Ok(model_dir) = std::env::var("BRAIN_EMBED_MODEL_DIR") else {
-            eprintln!("BRAIN_EMBED_MODEL_DIR unset; skipping BGE end-to-end test");
-            return;
-        };
+        let fix = build_fixture();
+        let _mid = fix.seed("beta").await;
 
-        let model_dir = std::path::PathBuf::from(model_dir);
-        let handle = brain_embed::ModelHandle::load(&brain_embed::EmbedderConfig::new(model_dir))
-            .expect("BGE model loads");
-        let dispatcher = brain_embed::CpuDispatcher::new(handle);
-        let mut fix = build_fixture_with_embedder(Arc::new(dispatcher) as Arc<dyn Dispatcher>);
-
-        let cats_id = encode(
-            &fix,
-            [0x70; 16],
-            "the cat sat on the mat",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        let _physics_id = encode(
-            &fix,
-            [0x71; 16],
-            "quantum entanglement collapses on observation",
-            MemoryKindWire::Episodic,
-        )
-        .await;
-        fix.reindex_lexical();
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("a cat resting on a rug", 2)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        // The physics memory shares no words and is semantically distant,
-        // so it does not belong to a cat cue. The cat memory is the one
-        // member — and it leads the answer.
-        assert!(
-            !frame.memories.is_empty(),
-            "the cat cue must recall the cat memory"
-        );
-        assert_eq!(
-            frame.memories[0].memory_id, cats_id,
-            "the cat memory must lead the membership set"
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// 9. handle_recall routing — no txn fuses through the retrieval lanes.
-//
-// RECALL is one verb with one server-side rule: a txn forces the substrate
-// path (read-your-writes), everything else fuses through the retrieval
-// lanes. With a real semantic lane (HNSW) and a populated lexical lane, a
-// cue that matches a stored memory surfaces a fused hit carrying multiple
-// contributors and a non-zero fused score. A regression that re-routed to
-// substrate would zero `fused_score` and clear `contributing_retrievers`.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn handle_recall_no_txn_fuses_retrieval_lanes() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let _mid = encode(&fix, [0xA0; 16], "beta", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
-
-        let frame = brain_ops::recall::handle_recall(recall_req("beta", 5), &fix.ctx)
+        let frame = fix
+            .recall(recall_req("beta", 5))
             .await
             .expect("retrieval recall");
 
@@ -781,83 +823,13 @@ fn handle_recall_no_txn_fuses_retrieval_lanes() {
     })
 }
 
-// ---------------------------------------------------------------------------
-// A served recall advances the retriever_* / query_* metric families. The
-// executor already measured the per-lane stats + effective fusion k + rerank
-// flag; the handler records them post-hoc from the returned metadata plus the
-// final answer shape. This confirms the recording fires on the normal (no
-// txn, no trace) path — the v1 acceptance gate requires these emitted.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn recall_records_retriever_and_query_metrics() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let _mid = encode(&fix, [0xC1; 16], "beta", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
-
-        // Baseline: fresh fixture, nothing recorded yet.
-        let q0 = fix.ctx.query_metrics.snapshot();
-        assert_eq!(q0.total, 0, "no recall served yet");
-
-        let frame = brain_ops::recall::handle_recall(recall_req("beta", 5), &fix.ctx)
-            .await
-            .expect("retrieval recall");
-        assert!(
-            !frame.memories.is_empty(),
-            "expected a hit for the recording"
-        );
-
-        let q1 = fix.ctx.query_metrics.snapshot();
-        assert_eq!(q1.total, 1, "one recall must advance brain_query_total");
-        assert_eq!(q1.latency_ms.count, 1, "end-to-end latency observed once");
-        assert_eq!(q1.fusion_k.count, 1, "effective fusion-k observed once");
-        // The hit returns Single or Many depending on membership; either way
-        // exactly one outcome slot advanced and it is not `none`.
-        let outcomes_total: u64 = q1.outcome_total.iter().sum();
-        assert_eq!(outcomes_total, 1, "exactly one outcome recorded");
-        // QueryOutcome::None is index 2.
-        assert_eq!(q1.outcome_total[2], 0, "a hit is never the none outcome");
-
-        // The semantic + lexical lanes both run on this cue (real HNSW +
-        // reindexed lexical), so their invocation counters advance.
-        let r1 = fix.ctx.retriever_metrics.snapshot();
-        // RetrieverKind: semantic=0, lexical=1, graph=2.
-        assert_eq!(
-            r1.invocations_total[0], 1,
-            "semantic lane invoked once; got {r1:?}"
-        );
-        assert_eq!(r1.invocations_total[1], 1, "lexical lane invoked once");
-        assert_eq!(
-            r1.latency_ms[0].count, 1,
-            "semantic latency observed once per invocation"
-        );
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Opt-in per-stage trace. `trace = false` leaves the frame's `trace` field
-// `None` (zero-cost, unchanged payload); `trace = true` populates a
-// `RecallTrace` from the pipeline's already-computed metadata: one entry per
-// retriever lane, filter-chain survivor counts, and total wall-time.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn recall_trace_absent_when_not_requested() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        encode(&fix, [0xB0; 16], "delta", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
+        let fix = build_fixture();
+        fix.seed("delta").await;
 
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(recall_req("delta", 5)),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(recall_req("delta", 5)).await.unwrap();
         assert!(
             frame.trace.is_none(),
             "trace=false must leave the frame trace unpopulated",
@@ -868,23 +840,14 @@ fn recall_trace_absent_when_not_requested() {
 #[test]
 fn recall_trace_populated_when_requested() {
     run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        encode(&fix, [0xC0; 16], "delta", MemoryKindWire::Episodic).await;
-        encode(&fix, [0xC1; 16], "epsilon", MemoryKindWire::Episodic).await;
-        encode(&fix, [0xC2; 16], "zeta", MemoryKindWire::Episodic).await;
-        fix.reindex_lexical();
+        let fix = build_fixture();
+        fix.seed("delta").await;
+        fix.seed("epsilon").await;
+        fix.seed("zeta").await;
 
         let mut req = recall_req("delta", 5);
         req.trace = true;
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(req).await.unwrap();
 
         let trace = frame
             .trace
@@ -904,23 +867,12 @@ fn recall_trace_populated_when_requested() {
 
         // `trace = true` is the one full-detail knob (no separate
         // `trace_detail` field on the wire) — at least one retriever lane
-        // must carry its raw per-item candidates (id + text + score), not
-        // just a count, and every carried candidate must have its text
-        // fetched.
+        // must carry its individual candidates.
         let any_candidates = trace.retrievers.iter().any(|r| !r.candidates.is_empty());
         assert!(
             any_candidates,
             "full-detail trace must carry per-lane candidates, not just counts",
         );
-        for r in &trace.retrievers {
-            for c in &r.candidates {
-                assert!(
-                    !c.text.is_empty(),
-                    "full-detail candidate must carry its fetched text",
-                );
-            }
-        }
-
         // Fusion breakdown: every fused item's per-lane score contribution.
         let fusion = trace
             .fusion
@@ -933,134 +885,2111 @@ fn recall_trace_populated_when_requested() {
             fusion.items.iter().any(|i| !i.lane_scores.is_empty()),
             "at least one fused item must carry a per-lane score breakdown",
         );
+
+        assert!(!trace.embed.query_reused_cue);
+        assert!(
+            trace.embed.query_latency_ms > 0.0,
+            "the query embed is timed; got {}",
+            trace.embed.query_latency_ms,
+        );
+
+        // The rows handed to resolution are the rows the answer is drawn from.
+        assert!(
+            !trace.assembly.order_into_resolution.is_empty(),
+            "a recall that answered must report the order resolution received",
+        );
+        assert_eq!(
+            trace.assembly.order_into_resolution.len(),
+            frame.memories.len(),
+            "every returned row comes out of the order resolution received",
+        );
     })
 }
 
-// ---------------------------------------------------------------------------
-// 10. RECALL trace kind-tags dropped Statement/Relation ids (regression for
-//    the bug where `dropped_by_supersession`/`dropped_by_as_of`/
-//    `dropped_by_limit` silently discarded non-Memory drops instead of
-//    surfacing them with their real kind).
-// ---------------------------------------------------------------------------
-
-async fn create_entity(fix: &Fixture, request_id: [u8; 16], canonical: &str) -> [u8; 16] {
-    let req = EntityCreateRequest {
-        // brain:Person is seeded by the system schema at id = 1.
-        entity_type_id: 1,
-        canonical_name: canonical.to_string(),
-        aliases: Vec::new(),
-        attributes_blob: Vec::new(),
-        session_id: 0,
-        request_id,
-        act_as: None,
-    };
-    let outcome = dispatch(
-        RequestBody::EntityCreate(req),
-        brain_ops::RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .expect("entity_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::EntityCreate(EntityCreateResponse { entity_id }) => entity_id,
-        other => panic!("expected EntityCreate response, got {other:?}"),
-    }
-}
-
-async fn create_statement(
-    fix: &Fixture,
-    request_id: [u8; 16],
-    subject: [u8; 16],
-    predicate: &str,
-    value: &str,
-) -> [u8; 16] {
-    let req = StatementCreateRequest {
-        kind: StatementKindWire::Fact,
-        subject,
-        predicate: predicate.to_string(),
-        object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
-        confidence: 0.95,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
-        extractor_id: 0,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        event_at_unix_nanos: 0,
-        schema_version: 0,
-        session_id: 0,
-        request_id,
-        act_as: None,
-    };
-    let outcome = dispatch(
-        RequestBody::StatementCreate(req),
-        brain_ops::RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .expect("statement_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::StatementCreate(StatementCreateResponse { statement_id, .. }) => statement_id,
-        other => panic!("expected StatementCreate response, got {other:?}"),
-    }
-}
-
 #[test]
-fn recall_trace_dropped_by_as_of_kind_tags_statement_drop() {
+fn recall_trace_reports_no_cross_encoder_rerank() {
     run_in_glommio(|| async {
         let fix = build_fixture();
+        fix.seed("delta").await;
+        fix.seed("delta epsilon").await;
 
-        // A reference point strictly BEFORE the statement is extracted:
-        // `filter_as_of` drops any statement whose `extracted_at_unix_nanos`
-        // is later than the request's `as_of_record_time_unix_nanos`. The
-        // graph lane's `push_statements` only filters by supersession
-        // (`current_only`), not by extraction time, so this current,
-        // never-superseded statement still reaches the fused pool and gets
-        // cut by `filter_as_of` specifically — the real drop this test
-        // targets, not a supersession or type-filter side effect.
-        let before_creation = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos() as u64;
-
-        let acme = create_entity(&fix, [0xD0; 16], "Acme Corp").await;
-        let stmt_id = create_statement(&fix, [0xD1; 16], acme, "app:worksAt", "engineering").await;
-
-        // Anchor the graph lane directly on the entity via `subject_name`
-        // (bypassing cue-text surface mining) so the walk is deterministic.
-        let mut req = recall_req("engineering department", 5);
-        req.subject_name = "Acme Corp".to_string();
+        let mut req = recall_req("delta", 5);
         req.trace = true;
-        req.as_of_record_time_unix_nanos = Some(before_creation);
-
-        let frame = unwrap_recall_resp(
-            dispatch(
-                RequestBody::Recall(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = fix.recall(req).await.unwrap();
 
         let trace = frame
             .trace
             .expect("trace=true must populate the frame trace");
-        let want_id = u128::from_be_bytes(stmt_id);
-        let hit = trace
-            .filter_chain
-            .dropped_by_as_of
+        let rerank = trace
+            .rerank
+            .expect("the post-fusion reorder block is emitted with or without a cross-encoder");
+
+        // No cross-encoder is loaded here, so it re-sorted nothing and cost
+        // nothing. `applied` is its verdict alone and says nothing about
+        // whether one is loaded.
+        assert!(!rerank.applied, "no cross-encoder re-sorted this list");
+        assert_eq!(rerank.candidates, 0);
+        assert_eq!(rerank.latency_ms, 0.0);
+    })
+}
+
+struct LexicalOnlyDispatcher;
+
+impl Dispatcher for LexicalOnlyDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        MockDispatcher.embed(text)
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        MockDispatcher.embed_batch(texts)
+    }
+
+    fn embed_query<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async {
+            Err(brain_embed::EmbedError::NumericFailure(
+                "fixture serves passage embeddings only".into(),
+            ))
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        MockDispatcher.fingerprint()
+    }
+}
+
+async fn graph_fixture() -> (Fixture, u128, u128) {
+    use brain_core::{EdgeKind, MemoryId};
+
+    let fix = Fixture::new(Arc::new(LexicalOnlyDispatcher));
+    let graph_only = fix.seed("pottery kiln neighbour").await;
+    let lexical_hit = fix.seed("beta cue words").await;
+    fix.published.seed_link(
+        fix.space,
+        MemoryId::from_raw(lexical_hit),
+        MemoryId::from_raw(graph_only),
+        EdgeKind::References,
+    );
+    (fix, graph_only, lexical_hit)
+}
+
+#[test]
+fn recall_trace_refuses_untyped_graph_candidates() {
+    run_in_glommio(|| async {
+        let (fix, graph_only, lexical_hit) = graph_fixture().await;
+        let mut req = recall_req("beta", 5);
+        req.include_graph = true;
+        req.trace = true;
+        let frame = fix.recall(req).await.unwrap();
+
+        let trace = frame
+            .trace
+            .expect("trace=true must populate the frame trace");
+        // Graph reach walks occurrence postings and witnessed entity hops; an
+        // untyped memory-to-memory edge is never a path, so it admits nothing.
+        assert!(trace.assembly.graph_only.is_empty());
+        assert!(!trace
+            .diagnostics
+            .multihop
+            .as_ref()
+            .unwrap()
+            .dispositions
             .iter()
-            .find(|d| d.id == want_id);
-        let hit = hit.unwrap_or_else(|| {
-            panic!(
-                "expected the statement to be dropped by as_of, got dropped_by_as_of={:?}",
-                trace.filter_chain.dropped_by_as_of
-            )
-        });
-        assert_eq!(
-            hit.kind,
-            RankedItemKindWire::Statement,
-            "the dropped id must be kind-tagged Statement, not silently discarded or \
-             mistagged as Memory",
+            .flat_map(|section| &section.rows)
+            .any(|decision| decision.lane == RecallTraceLane::OccurrenceWalk
+                && decision.admission == RecallTraceAdmission::Admitted));
+        let returned: Vec<u128> = frame.memories.iter().map(|m| m.memory_id).collect();
+        assert!(returned.contains(&lexical_hit));
+        assert!(!returned.contains(&graph_only));
+    })
+}
+
+#[test]
+fn recall_trace_assembly_is_absent_when_not_requested() {
+    run_in_glommio(|| async {
+        let (fix, _, lexical_hit) = graph_fixture().await;
+        let mut req = recall_req("beta", 5);
+        req.include_graph = true;
+        let frame = fix.recall(req).await.unwrap();
+
+        assert!(
+            frame.memories.iter().any(|m| m.memory_id == lexical_hit),
+            "the untraced recall must still answer",
+        );
+        assert!(
+            frame.trace.is_none(),
+            "trace=false omits assembly and resolution reporting",
         );
     })
 }
+
+const NAME: &str = "Avery North";
+const RELATION: &str = "interest";
+const QUESTION: &str = "Avery North interest";
+const PASSAGE: &str = "An interest appears in the journal.";
+
+struct Corpus(Fixture);
+
+impl Corpus {
+    fn new() -> Self {
+        Self(Fixture::for_spaces(
+            Arc::new(LexicalOnlyDispatcher),
+            &["recall", "sibling"],
+        ))
+    }
+
+    fn seed(&self, text: &str, session: u64) -> MemoryId {
+        self.seed_in(self.0.space, text, session)
+    }
+
+    fn seed_in(&self, space: SpaceId, text: &str, session: u64) -> MemoryId {
+        self.0.published.seed_record(
+            space,
+            MemorySeed {
+                text,
+                kind: MemoryKind::Episodic,
+                session: SessionId::from(session),
+                vector: None,
+                subject_keyed: true,
+                file_text: true,
+            },
+        )
+    }
+
+    fn scope(&self, space: SpaceId) -> RowScope {
+        RowScope::new(self.0.published.namespace(), space)
+    }
+
+    fn entity(
+        &self,
+        txn: &StatementWriteTransaction,
+        space: SpaceId,
+        name: &str,
+        source: MemoryId,
+    ) -> EntityId {
+        brain_metadata::test_support::fixture_entity_types(txn, self.0.published.namespace().raw());
+        let id = EntityId::new();
+        let mention = Self::mention_of(txn, source, name);
+        entity_put(
+            txn,
+            self.0.published.read_keys(space).as_ref(),
+            self.scope(space),
+            id,
+            EntityType::PERSON_ID,
+            &mention,
+        )
+        .unwrap();
+        id
+    }
+
+    fn mention(
+        &self,
+        txn: &StatementWriteTransaction,
+        entity: EntityId,
+        source: MemoryId,
+        name: &str,
+    ) {
+        let mention = Self::mention_of(txn, source, name);
+        entity_mention_record(
+            txn,
+            self.0.published.read_keys(self.0.space).as_ref(),
+            entity,
+            &mention,
+        )
+        .unwrap();
+    }
+
+    fn mention_of(txn: &StatementWriteTransaction, source: MemoryId, name: &str) -> MentionWrite {
+        let row = Self::source(txn, source);
+        MentionWrite::named(
+            row.subject().unwrap(),
+            SessionId::from(row.session_id),
+            source,
+            1,
+            name,
+        )
+    }
+
+    fn source(txn: &StatementWriteTransaction, source: MemoryId) -> MemoryMetadata {
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(source.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+    }
+
+    fn predicate(txn: &StatementWriteTransaction, scope: RowScope, name: &str) -> PredicateId {
+        predicate_intern(
+            txn,
+            DeclScope::space("facts", scope.space_id_bytes),
+            name,
+            None,
+            ObjectConstraint::ANY,
+            1,
+            "",
+            false,
+            1,
+        )
+        .unwrap()
+    }
+
+    fn statement(
+        subject: EntityId,
+        predicate: PredicateId,
+        source: MemoryId,
+        object: &str,
+        recorded_at: u64,
+        event_at: Option<u64>,
+    ) -> Statement {
+        let kind = if event_at.is_some() {
+            StatementKind::Event
+        } else {
+            StatementKind::Fact
+        };
+        let mut statement = Statement::new_root(
+            StatementId::new(),
+            kind,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(object.into())),
+            Polarity::Affirmed,
+            TrustTier::Asserted,
+            WriterChannel::first_party(1),
+            0.99,
+            EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                source,
+                SourceGroup::from_group_id(1),
+                0.99,
+                recorded_at,
+                ExtractorId::from(1),
+            )]),
+            ExtractorId::from(1),
+            recorded_at,
+            1,
+        );
+        statement.event_at_unix_nanos = event_at;
+        statement
+    }
+
+    fn insert(
+        &self,
+        txn: &StatementWriteTransaction,
+        statement: &Statement,
+        source: MemoryId,
+    ) -> StatementId {
+        let row = Self::source(txn, source);
+        let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+        txn.create_authored_fact(
+            scope,
+            SessionId::from(row.session_id),
+            statement,
+            self.0.published.read_keys(scope.space()).as_ref(),
+            statement.extracted_at_unix_nanos,
+        )
+        .unwrap()
+        .stored_id(statement.id)
+    }
+
+    fn fact(
+        &self,
+        txn: &StatementWriteTransaction,
+        subject: EntityId,
+        predicate: PredicateId,
+        source: MemoryId,
+        object: &str,
+    ) -> StatementId {
+        let recorded_at = Self::source(txn, source).ingested_at;
+        let statement = Self::statement(subject, predicate, source, object, recorded_at, None);
+        self.insert(txn, &statement, source)
+    }
+
+    async fn prepare(&self, space: SpaceId, req: RecallRequest) -> Result<ResidentRecall, OpError> {
+        let published = &self.0.published;
+        let caller = published.caller(space, u32::MAX);
+        ResidentRecall::prepare(req, &caller, published.context_for(space))
+            .await
+            .map(|query| query.with_occurrence_names(published.read_keys(space).clone()))
+    }
+
+    fn execute(
+        &self,
+        space: SpaceId,
+        query: ResidentRecall,
+        txn: Option<RecallTxnContext>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        query.execute(
+            self.0.published.read(space),
+            QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default()),
+            txn,
+            self.0.published.payload_key_loader(space),
+        )
+    }
+
+    async fn recall(
+        &self,
+        req: RecallRequest,
+        txn: Option<RecallTxnContext>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        self.recall_in(self.0.space, req, txn).await
+    }
+
+    async fn recall_in(
+        &self,
+        space: SpaceId,
+        req: RecallRequest,
+        txn: Option<RecallTxnContext>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        let query = self.prepare(space, req).await?;
+        self.execute(space, query, txn)
+    }
+}
+
+fn request(cue: &str, hint: &str) -> RecallRequest {
+    RecallRequest {
+        subject_name: hint.into(),
+        include_text: true,
+        trace: true,
+        ..recall_req(cue, 6)
+    }
+}
+
+fn multihop(frame: &RecallResponseFrame) -> &MultihopRecallTrace {
+    frame
+        .trace
+        .as_ref()
+        .unwrap()
+        .diagnostics
+        .multihop
+        .as_ref()
+        .unwrap()
+}
+
+fn lane_sources(frame: &RecallResponseFrame, lane: RecallTraceLane) -> Vec<u128> {
+    multihop(frame)
+        .ranks
+        .iter()
+        .flat_map(|section| &section.rows)
+        .filter(|rank| rank.lane == Some(lane) && rank.raw_rank.is_some())
+        .map(|rank| rank.memory_id)
+        .collect()
+}
+
+fn was_refused(
+    trace: &MultihopRecallTrace,
+    lane: RecallTraceLane,
+    reason: RecallTraceRefusal,
+) -> bool {
+    trace
+        .dispositions
+        .iter()
+        .flat_map(|section| &section.rows)
+        .any(|decision| {
+            decision.lane == lane && decision.admission == RecallTraceAdmission::Refused { reason }
+        })
+}
+
+fn assert_reverse_sources(frame: &RecallResponseFrame, expected: &[MemoryId]) {
+    let mut sources = lane_sources(frame, RecallTraceLane::ReverseIndex);
+    sources.sort_unstable();
+    let mut expected = expected
+        .iter()
+        .map(|memory| memory.raw())
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(sources, expected);
+    assert_eq!(returned_statement_sources(frame), expected);
+}
+
+fn returned_statement_sources(frame: &RecallResponseFrame) -> Vec<u128> {
+    let mut returned = frame
+        .memories
+        .iter()
+        .filter(|hit| {
+            hit.contributing_retrievers
+                .contains(&RetrieverNameWire::Statement)
+        })
+        .map(|hit| {
+            assert!(!hit.claims.is_empty());
+            hit.memory_id
+        })
+        .collect::<Vec<_>>();
+    returned.sort_unstable();
+    returned
+}
+
+fn reverse_witness(frame: &RecallResponseFrame, source: MemoryId, fact: StatementId) -> bool {
+    multihop(frame)
+        .dispositions
+        .iter()
+        .flat_map(|section| &section.rows)
+        .any(|decision| {
+            decision.lane == RecallTraceLane::ReverseIndex
+                && decision.admission == RecallTraceAdmission::Admitted
+                && decision.source_memory_id == Some(source.raw())
+                && decision.evidence == Some(TraceEvidenceId::Fact(fact.to_bytes()))
+        })
+}
+
+struct StatementCandidates {
+    ranked: Vec<RankedItem>,
+    allowance: AtomicUsize,
+}
+
+impl StatementCandidates {
+    fn new(ids: impl IntoIterator<Item = StatementId>) -> Self {
+        let ranked = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| RankedItem {
+                id: RankedItemId::Statement(id),
+                rank: (index + 1) as u32,
+                score: 1.0,
+                snippet: None,
+            })
+            .collect();
+        Self {
+            ranked,
+            allowance: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl LexicalRetriever for StatementCandidates {
+    fn retrieve(
+        &self,
+        _: NamespaceId,
+        _: &[SpaceId],
+        _: &LexicalQuery,
+        scope: LexicalScope,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        assert_eq!(scope, LexicalScope::StatementText);
+        self.allowance.store(config.top_k, Ordering::Relaxed);
+        Ok(self.ranked.clone())
+    }
+
+    fn retrieve_facts(
+        &self,
+        space: SpaceAddress,
+        _: LexicalGenerationIdentity,
+        query: &LexicalQuery,
+        tail: &StatementTail,
+        config: &LexicalRetrieverConfig,
+    ) -> Result<Vec<RankedItem>, LexicalError> {
+        let mut ranked = self.retrieve(
+            space.namespace(),
+            &[space.space()],
+            query,
+            LexicalScope::StatementText,
+            config,
+        )?;
+        if !tail.is_empty() {
+            ranked.retain(
+                |item| !matches!(item.id, RankedItemId::Statement(id) if tail.shadows_fact(id)),
+            );
+            for (item, rank) in ranked.iter_mut().zip(1u32..) {
+                item.rank = rank;
+            }
+        }
+        Ok(ranked)
+    }
+}
+
+impl StatementScorer for StatementCandidates {
+    fn score(
+        &self,
+        query: &mut StatementScoreQuery<'_, '_>,
+    ) -> Result<Vec<RankedItem>, QueryExecutionError> {
+        self.allowance
+            .store(query.budget().candidates() as usize, Ordering::Relaxed);
+        Ok(self.ranked.clone())
+    }
+}
+
+#[test]
+fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
+    statement_lane_recall(false);
+}
+
+#[test]
+fn a_second_statement_lane_plugs_in_without_planner_changes() {
+    statement_lane_recall(true);
+}
+
+fn statement_lane_recall(second_lane: bool) {
+    run_in_glommio(move || async move {
+        let mut previous_allowance = None;
+        for count in [3, 300] {
+            let corpus = Corpus::new();
+            let space = corpus.0.space;
+            let source = corpus.seed("He enjoyed the outing.", 42);
+            let rejected = corpus.seed("She read a book.", 42);
+            let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let scope = corpus.scope(space);
+            let predicate = Corpus::predicate(&txn, scope, RELATION);
+            let other_predicate = Corpus::predicate(&txn, scope, "preference");
+            let entity = corpus.entity(&txn, space, NAME, source);
+            let withdrawn = corpus.fact(&txn, entity, predicate, rejected, "reading");
+            let valid = corpus.fact(&txn, entity, predicate, source, "walking");
+            statement_retract(&txn, withdrawn, TombstoneReason::Retract, 100).unwrap();
+            let distractors = (2..count)
+                .map(|index| {
+                    corpus.fact(
+                        &txn,
+                        entity,
+                        other_predicate,
+                        rejected,
+                        &format!("topic {index}"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            txn.commit().unwrap();
+            drop(db);
+
+            let lexical = Arc::new(StatementCandidates::new(
+                [withdrawn, valid]
+                    .into_iter()
+                    .chain(distractors.into_iter().cycle().take(1_000)),
+            ));
+            let vector = Arc::new(StatementCandidates::new([valid]));
+            let mut query = corpus
+                .prepare(space, request(QUESTION, ""))
+                .await
+                .unwrap()
+                .with_statement_search(lexical.clone());
+            if second_lane {
+                query = query
+                    .with_statement_lane(StatementLane::owned(
+                        vector.clone(),
+                        "statement_vector",
+                        None,
+                    ))
+                    .unwrap();
+            }
+            let frame = corpus.execute(space, query, None).unwrap();
+            assert_reverse_sources(&frame, &[source]);
+            let allowance = lexical.allowance.load(Ordering::Relaxed);
+            assert!(allowance > 0 && allowance < lexical.ranked.len());
+            if let Some(previous) = previous_allowance.replace(allowance) {
+                assert_eq!(allowance, previous);
+            }
+            let budgets = &multihop(&frame).lanes.as_ref().unwrap().rows;
+            assert!(budgets.iter().any(|budget| {
+                budget.lane == RecallTraceLane::StatementLexical
+                    && budget.statement_bucket == Some(RecallTraceStatementBucket::Facts)
+                    && budget.work == RecallTraceWork::Candidates
+                    && budget.ceiling == allowance as u64
+                    && budget.consumed == budget.ceiling
+                    && budget.first_stop == Some(RecallTraceStop::CandidateLimit)
+            }));
+            for lane in [
+                RecallTraceLane::StatementLexical,
+                RecallTraceLane::StatementVector,
+            ] {
+                assert!(!lane_sources(&frame, lane).contains(&rejected.raw()));
+            }
+            assert!(was_refused(
+                multihop(&frame),
+                RecallTraceLane::StatementLexical,
+                RecallTraceRefusal::NotLive,
+            ));
+            if second_lane {
+                assert!(vector.allowance.load(Ordering::Relaxed) > 0);
+                assert!(budgets.iter().any(|budget| {
+                    budget.lane == RecallTraceLane::StatementVector
+                        && budget.statement_bucket == Some(RecallTraceStatementBucket::Facts)
+                        && budget.work == RecallTraceWork::Candidates
+                        && budget.consumed == 1
+                }));
+            } else {
+                assert_eq!(
+                    lane_sources(&frame, RecallTraceLane::StatementLexical),
+                    [source.raw()]
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn live_statement_rule_is_shared() {
+    run_in_glommio(|| async {
+        for case in [
+            "withdrawn",
+            "superseded",
+            "inactive source",
+            "foreign scope",
+            "tombstoned",
+        ] {
+            let corpus = Corpus::new();
+            let space = corpus.0.space;
+            let source = corpus.seed("He enjoyed the outing.", 42);
+            let rejected = corpus.seed("She read a book.", 42);
+            let scope = corpus.scope(space);
+            let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let predicate = Corpus::predicate(&txn, scope, RELATION);
+            let entity = corpus.entity(&txn, space, NAME, source);
+            let invalid = corpus.fact(&txn, entity, predicate, rejected, "reading");
+            let valid = corpus.fact(&txn, entity, predicate, source, "walking");
+            {
+                let mut rows = txn.open_statement_rows_mut().unwrap();
+                let mut row = rows.get(invalid.to_bytes()).unwrap().unwrap().value();
+                let mut evidence = Corpus::source(&txn, rejected);
+                match case {
+                    "withdrawn" => row.currency = currency_byte::RETRACTED,
+                    "superseded" => row.superseded_by_bytes = Some(StatementId::new().to_bytes()),
+                    "inactive source" => {
+                        evidence.set_flag(flags::ACTIVE, false);
+                        txn.open_table(MEMORIES_TABLE)
+                            .unwrap()
+                            .insert(rejected.to_be_bytes(), &evidence)
+                            .unwrap();
+                    }
+                    "foreign scope" => row.space_id_bytes = *SpaceId::new().0.as_bytes(),
+                    "tombstoned" => row.tombstoned = 1,
+                    _ => unreachable!(),
+                }
+                assert!(!StatementEligibility::at(&row, scope, 10)
+                    .is_some_and(|eligible| eligible.accepts_source(&evidence, rejected, scope)));
+                rows.put_graph_row(&invalid.to_bytes(), &row).unwrap();
+            }
+            txn.commit().unwrap();
+            drop(db);
+
+            let query = corpus
+                .prepare(space, request(QUESTION, ""))
+                .await
+                .unwrap()
+                .with_statement_search(Arc::new(StatementCandidates::new([invalid, valid])));
+            let frame = corpus.execute(space, query, None).unwrap();
+            assert_reverse_sources(&frame, &[source]);
+            assert_eq!(
+                lane_sources(&frame, RecallTraceLane::StatementLexical),
+                [source.raw()],
+                "{case}"
+            );
+        }
+    });
+}
+
+#[test]
+fn subject_lane_record_time_filters_before_source_dedup() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let source = corpus.seed("A quiet day.", 42);
+        let space = corpus.0.space;
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let scope = corpus.scope(space);
+        let predicate = predicate_intern(
+            &txn,
+            DeclScope::space("facts", scope.space_id_bytes),
+            "assignment",
+            Some(StatementKind::Fact),
+            ObjectConstraint::ANY,
+            1,
+            "",
+            true,
+            1,
+        )
+        .unwrap();
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let mut earlier = Corpus::statement(entity, predicate, source, "receiving", 2, None);
+        earlier.valid_from_unix_nanos = Some(2);
+        let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
+        later.valid_from_unix_nanos = Some(4);
+        let earlier = corpus.insert(&txn, &earlier, source);
+        let later = corpus.insert(&txn, &later, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        for (as_of, fact, expected) in [(None, later, "shipping"), (Some(3), earlier, "receiving")]
+        {
+            let mut req = request("assignment", NAME);
+            req.as_of_record_time_unix_nanos = as_of;
+            let frame = corpus.recall(req, None).await.unwrap();
+            assert_reverse_sources(&frame, &[source]);
+            assert!(reverse_witness(&frame, source, fact));
+            let hit = frame
+                .memories
+                .iter()
+                .find(|hit| hit.memory_id == source.raw())
+                .unwrap();
+            assert_eq!(hit.claims.len(), 1);
+            assert!(matches!(
+                &hit.claims[0].value,
+                brain_protocol::ClaimValueWire::Literal { text } if text.ends_with(expected)
+            ));
+        }
+    });
+}
+
+#[test]
+fn subject_recall_resolves_names() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("Blue skies.", 42);
+        let other = corpus.seed("Afternoon rain.", 42);
+        let wrong_relation = corpus.seed("Cold morning.", 42);
+        let passage = corpus.seed(PASSAGE, 42);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let scope = corpus.scope(space);
+        let predicate = Corpus::predicate(&txn, scope, RELATION);
+        let preference = Corpus::predicate(&txn, scope, "preference");
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let other_entity = corpus.entity(&txn, space, "Blair Frost", other);
+        corpus.mention(&txn, entity, source, "Northstar");
+        corpus.mention(&txn, entity, source, "Pal");
+        corpus.mention(&txn, other_entity, other, "Pal");
+        corpus.mention(&txn, entity, wrong_relation, NAME);
+        let fact = corpus.fact(&txn, entity, predicate, source, "kayaking");
+        let wrong_subject = corpus.fact(&txn, other_entity, predicate, other, "painting");
+        let wrong_predicate = corpus.fact(&txn, entity, preference, wrong_relation, "cycling");
+        txn.commit().unwrap();
+        drop(db);
+
+        let query = corpus
+            .prepare(space, request(RELATION, NAME))
+            .await
+            .unwrap()
+            .with_statement_search(Arc::new(StatementCandidates::new([
+                wrong_subject,
+                wrong_predicate,
+                fact,
+            ])));
+        let frame = corpus.execute(space, query, None).unwrap();
+        assert_reverse_sources(&frame, &[source]);
+        assert!(reverse_witness(&frame, source, fact));
+        assert_eq!(
+            lane_sources(&frame, RecallTraceLane::StatementLexical),
+            [source.raw()]
+        );
+        for reason in [
+            RecallTraceRefusal::SubjectMismatch,
+            RecallTraceRefusal::RelationMismatch,
+        ] {
+            assert!(was_refused(
+                multihop(&frame),
+                RecallTraceLane::StatementLexical,
+                reason
+            ));
+        }
+        for hint in ["aVeRy nOrTh", "NORTHSTAR"] {
+            let frame = corpus.recall(request(RELATION, hint), None).await.unwrap();
+            assert_reverse_sources(&frame, &[source]);
+        }
+        for (cue, hint, expected) in [
+            (
+                RELATION,
+                "pAL",
+                Some(RecallTraceSlotResolution::Ambiguous { matches: 2 }),
+            ),
+            (
+                RELATION,
+                "Unindexed Person",
+                Some(RecallTraceSlotResolution::Unknown),
+            ),
+            ("journal", NAME, None),
+        ] {
+            let frame = corpus.recall(request(cue, hint), None).await.unwrap();
+            assert_reverse_sources(&frame, &[]);
+            assert!(frame.memories.iter().any(|hit| {
+                hit.memory_id == passage.raw()
+                    && hit
+                        .contributing_retrievers
+                        .contains(&RetrieverNameWire::Lexical)
+            }));
+            let trace = multihop(&frame);
+            assert!(was_refused(
+                trace,
+                RecallTraceLane::ReverseIndex,
+                RecallTraceRefusal::UnresolvedSlot
+            ));
+            let slots = &trace.slots.as_ref().unwrap().rows;
+            if let Some(expected) = expected {
+                assert!(slots.iter().any(|slot| matches!(slot,
+                    RecallTraceSlot::Subject { resolution, .. } if *resolution == expected
+                )));
+            } else {
+                assert!(slots.contains(&RecallTraceSlot::Relation {
+                    resolution: RecallTraceSlotResolution::Unknown,
+                }));
+            }
+        }
+    });
+}
+
+/// A space naming Avery North and Blair Frost, with `coined` open predicates
+/// no question word spells and the sense `sign up for`, which Avery is stated
+/// to have done.
+fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateId) {
+    let corpus = Corpus::new();
+    let space = corpus.0.space;
+    let sources = [
+        corpus.seed("Blue skies.", 42),
+        corpus.seed("Afternoon rain.", 42),
+    ];
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let people = [
+        corpus.entity(&txn, space, NAME, sources[0]),
+        corpus.entity(&txn, space, "Blair Frost", sources[1]),
+    ];
+    let space_bytes = corpus.scope(space).space_id_bytes;
+    for n in 0..coined {
+        predicate_intern_open(
+            &txn,
+            space_bytes,
+            &format!("relate{n} to"),
+            &format!("sense {n}"),
+            7,
+            1,
+        )
+        .unwrap();
+    }
+    let sign_up_for = predicate_intern_open(
+        &txn,
+        space_bytes,
+        "sign up for",
+        "enroll in a course or activity",
+        7,
+        1,
+    )
+    .unwrap();
+    corpus.fact(&txn, people[0], sign_up_for, sources[0], "pottery");
+    txn.commit().unwrap();
+    drop(db);
+    (corpus, people, sign_up_for)
+}
+
+fn binds_subject(trace: &MultihopRecallTrace, entity: EntityId) -> bool {
+    trace
+        .slots
+        .iter()
+        .flat_map(|section| &section.rows)
+        .any(|slot| {
+            matches!(slot, RecallTraceSlot::Subject {
+            resolution: RecallTraceSlotResolution::Resolved { value },
+            ..
+        } if value.0 == entity.to_bytes())
+        })
+}
+
+/// A corpus whose cue is embedded, so the semantic lane runs and the frame's degraded
+/// marker reports the bind stage.
+fn seeded_binding_corpus() -> (Corpus, EntityId) {
+    let corpus = Corpus(Fixture::for_spaces(
+        Arc::new(MockDispatcher),
+        &["recall", "sibling"],
+    ));
+    let space = corpus.0.space;
+    let source = corpus.seed(PASSAGE, 42);
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let subject = corpus.entity(&txn, space, NAME, source);
+    let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+    corpus.fact(&txn, subject, predicate, source, "pottery");
+    txn.commit().unwrap();
+    (corpus, subject)
+}
+
+fn binding_access(corpus: &Corpus) -> (Arc<ResidentSpaceVectors>, Arc<VectorAccessCosts>) {
+    let identity = corpus.0.published.read(corpus.0.space).identity();
+    (
+        ResidentSpaceVectors::new(identity, SlotStoreBounds::default()),
+        Arc::new(VectorAccessCosts::default()),
+    )
+}
+
+async fn recall_with_binding_costs(
+    corpus: &Corpus,
+    request: RecallRequest,
+    vectors: &Arc<ResidentSpaceVectors>,
+    costs: &Arc<VectorAccessCosts>,
+) -> Result<RecallResponseFrame, OpError> {
+    let space = corpus.0.space;
+    let prepared = corpus.prepare(space, request).await?;
+    corpus.execute(space, prepared.with_memory_access(vectors, costs), None)
+}
+
+#[test]
+fn the_bind_stage_records_its_time_outside_planning() {
+    run_in_glommio(|| async {
+        let (corpus, subject) = seeded_binding_corpus();
+        let (vectors, costs) = binding_access(&corpus);
+        let frame = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert!(costs.bind_estimate().is_some());
+        assert!(binds_subject(multihop(&frame), subject));
+        assert!(frame.trace.as_ref().unwrap().bind_micros.is_some());
+    });
+}
+
+#[test]
+fn slot_binding_past_its_share_answers_with_partial_slots_marked_slots_partial() {
+    run_in_glommio(|| async {
+        let (corpus, subject) = seeded_binding_corpus();
+        let (vectors, costs) = binding_access(&corpus);
+        let control = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+        assert!(binds_subject(multihop(&control), subject));
+        assert_ne!(control.degraded, Some(RecallDegradedWire::SlotsPartial));
+
+        let (vectors, costs) = binding_access(&corpus);
+        // The measured vector lane claims nearly all of the request's time, so binding's share
+        // ends before its first probe while the lane still reads every row.
+        costs.record_bind(Duration::from_nanos(1));
+        costs.record_exact(Duration::from_secs(3600), 1);
+        for _ in 0..2 {
+            vectors.recall_costs().record_rest(Duration::from_nanos(1));
+        }
+        let before = costs.bind_estimate();
+        let frame = recall_with_binding_costs(&corpus, request(QUESTION, NAME), &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert!(!binds_subject(multihop(&frame), subject));
+        assert_eq!(frame.degraded, Some(RecallDegradedWire::SlotsPartial));
+        assert_ne!(costs.bind_estimate(), before);
+    });
+}
+
+#[test]
+fn a_recall_without_a_cue_charges_no_binding() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let (vectors, costs) = binding_access(&corpus);
+        let mut req = request("", "");
+        req.session_filter = Some(vec![42]);
+        let frame = recall_with_binding_costs(&corpus, req, &vectors, &costs)
+            .await
+            .unwrap();
+
+        assert_eq!(costs.bind_estimate(), None);
+        assert_eq!(frame.trace.as_ref().unwrap().bind_micros, None);
+    });
+}
+
+#[test]
+fn a_long_question_in_a_space_of_many_coined_predicates_binds_every_person_it_names() {
+    run_in_glommio(|| async {
+        let (corpus, people, _) = coined_vocabulary_corpus(300);
+        let cue = "Considering everything Avery North told Blair Frost over those months, \
+                   what kind of class did they finally agree on last spring?";
+        assert!(cue.split_whitespace().count() >= 20);
+        let frame = corpus.recall(request(cue, ""), None).await.unwrap();
+        let trace = multihop(&frame);
+        for person in people {
+            assert!(binds_subject(trace, person), "{:?}", trace.slots);
+        }
+    });
+}
+
+#[test]
+fn a_question_spelling_a_coined_predicate_binds_it_as_the_relation() {
+    run_in_glommio(|| async {
+        let (corpus, [avery, _], sign_up_for) = coined_vocabulary_corpus(20);
+        let frame = corpus
+            .recall(request("What class did Avery North sign up for?", ""), None)
+            .await
+            .unwrap();
+        let trace = multihop(&frame);
+        assert!(binds_subject(trace, avery));
+        assert!(trace
+            .slots
+            .as_ref()
+            .unwrap()
+            .rows
+            .contains(&RecallTraceSlot::Relation {
+                resolution: RecallTraceSlotResolution::Resolved {
+                    value: sign_up_for.raw(),
+                },
+            }));
+    });
+}
+
+/// A coined predicate names no relation type: its relationships are labelled
+/// `related_to` edges. A question binding one reads the space's facts and its
+/// graph and answers from them instead of failing the read.
+#[test]
+fn a_question_binding_a_coined_predicate_answers_from_its_facts_and_graph() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("Avery North lives in Lisbon.", 42);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let avery = corpus.entity(&txn, space, NAME, source);
+        let live = predicate_intern_open(
+            &txn,
+            corpus.scope(space).space_id_bytes,
+            "live",
+            "reside in a place",
+            7,
+            1,
+        )
+        .unwrap();
+        corpus.fact(&txn, avery, live, source, "Lisbon");
+        txn.commit().unwrap();
+        drop(db);
+
+        let bound_live = |frame: &RecallResponseFrame| {
+            multihop(frame)
+                .slots
+                .as_ref()
+                .unwrap()
+                .rows
+                .contains(&RecallTraceSlot::Relation {
+                    resolution: RecallTraceSlotResolution::Resolved { value: live.raw() },
+                })
+        };
+        let mut req = request("Where does Avery North live?", "");
+        req.include_graph = true;
+        let frame = corpus.recall(req, None).await.unwrap();
+        assert!(bound_live(&frame));
+        assert_reverse_sources(&frame, &[source]);
+
+        // A possessed relative of the named person reaches no fact of its own.
+        let mut req = request("Where does Avery North's colleague live?", "");
+        req.include_graph = true;
+        let frame = corpus.recall(req, None).await.unwrap();
+        assert!(bound_live(&frame));
+    });
+}
+
+fn activity_corpus() -> (Corpus, [MemoryId; 2], MemoryId) {
+    let corpus = Corpus::new();
+    let space = corpus.0.space;
+    let targets = [
+        corpus.seed("Blue skies.", 42),
+        corpus.seed("Quiet afternoon.", 43),
+    ];
+    let passage = corpus.seed(PASSAGE, 42);
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+    let subject = corpus.entity(&txn, space, NAME, targets[0]);
+    corpus.mention(&txn, subject, targets[1], NAME);
+    corpus.fact(&txn, subject, predicate, targets[0], "kayaking");
+    corpus.fact(&txn, subject, predicate, targets[1], "pottery");
+    txn.commit().unwrap();
+    drop(db);
+    (corpus, targets, passage)
+}
+
+#[test]
+fn subject_recall_explicit_cross_session() {
+    run_in_glommio(|| async {
+        let (corpus, targets, passage) = activity_corpus();
+        let frame = corpus.recall(request(RELATION, NAME), None).await.unwrap();
+        assert_reverse_sources(&frame, &targets);
+        for (target, session) in targets.into_iter().zip([42, 43]) {
+            let hit = frame
+                .memories
+                .iter()
+                .find(|hit| hit.memory_id == target.raw())
+                .unwrap();
+            assert_eq!(hit.session_id, session);
+            assert_eq!(hit.claims[0].subject_text, NAME);
+        }
+        assert_eq!(
+            lane_sources(&frame, RecallTraceLane::MemoryLexical),
+            [passage.raw()]
+        );
+        assert!(lane_sources(&frame, RecallTraceLane::Semantic).is_empty());
+        for (session, target) in [42, 43].into_iter().zip(targets) {
+            let req = RecallRequest {
+                session_filter: Some(vec![session]),
+                ..request(RELATION, NAME)
+            };
+            let frame = corpus.recall(req, None).await.unwrap();
+            assert_reverse_sources(&frame, &[target]);
+            assert!(frame.memories.iter().all(|hit| hit.session_id == session));
+        }
+    });
+}
+
+#[test]
+fn subject_recall_implicit_matches_explicit() {
+    run_in_glommio(|| async {
+        let (corpus, targets, passage) = activity_corpus();
+        for req in [request(QUESTION, ""), request(RELATION, NAME)] {
+            let frame = corpus.recall(req, None).await.unwrap();
+            assert_reverse_sources(&frame, &targets);
+            assert_eq!(
+                lane_sources(&frame, RecallTraceLane::MemoryLexical),
+                [passage.raw()]
+            );
+        }
+    });
+}
+
+#[test]
+fn subject_recall_preserves_scope_and_claim_addressing() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let survivor = corpus.seed("A private note.", 42);
+        let rejected = corpus.seed("A different private note.", 43);
+        let published = &corpus.0.published;
+        let sibling = published.space("sibling");
+        let sibling_source = corpus.seed_in(sibling, "A sibling note.", 42);
+        let sibling_paths = Fixture::paths_for(published, sibling);
+        let db = redb::Database::open(sibling_paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let sibling_subject = corpus.entity(&txn, sibling, NAME, sibling_source);
+        let sibling_predicate = Corpus::predicate(&txn, corpus.scope(sibling), RELATION);
+        corpus.fact(
+            &txn,
+            sibling_subject,
+            sibling_predicate,
+            sibling_source,
+            "sailing",
+        );
+        txn.commit().unwrap();
+        drop(db);
+
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+        let subject = corpus.entity(&txn, space, NAME, survivor);
+        corpus.mention(&txn, subject, rejected, NAME);
+        let ingest_nanos = corpus.0.ingested_at;
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for (id, kind, salience, ingested_at, source_nanos) in [
+                (
+                    survivor,
+                    MemoryKind::Episodic,
+                    0.9,
+                    ingest_nanos - 2,
+                    ingest_nanos,
+                ),
+                (
+                    rejected,
+                    MemoryKind::Semantic,
+                    0.1,
+                    ingest_nanos,
+                    ingest_nanos - 3,
+                ),
+            ] {
+                let key = id.to_be_bytes();
+                let original = memories.get(key).unwrap().unwrap().value();
+                let row = MemoryMetadata::new_active(
+                    id,
+                    published.namespace(),
+                    space,
+                    SessionId::from(original.session_id),
+                    original.slot_id,
+                    original.slot_version,
+                    original
+                        .subject()
+                        .map(|subject| MemorySubject::new(subject).unwrap()),
+                    TrustTier::Observed,
+                    kind,
+                    original.embedding_model_fp,
+                    salience,
+                    original.text_size,
+                    ingested_at,
+                );
+                let row = corpus
+                    .0
+                    .with_created_at(row, Some(source_instant(source_nanos)));
+                memories.insert(key, &row).unwrap();
+            }
+        }
+        corpus.fact(&txn, subject, predicate, survivor, "gardening");
+        corpus.fact(&txn, subject, predicate, survivor, "ceramics");
+        for (source, value, recorded_at, event_at) in [
+            (survivor, "hiking", ingest_nanos - 2, ingest_nanos),
+            (rejected, "cycling", ingest_nanos, ingest_nanos - 3),
+        ] {
+            let event = Corpus::statement(
+                subject,
+                predicate,
+                source,
+                value,
+                recorded_at,
+                Some(event_at),
+            );
+            corpus.insert(&txn, &event, source);
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let frame = corpus.recall(request(RELATION, NAME), None).await.unwrap();
+        assert_reverse_sources(&frame, &[survivor, rejected]);
+        let sibling_frame = corpus
+            .recall_in(sibling, request(RELATION, NAME), None)
+            .await
+            .unwrap();
+        assert_reverse_sources(&sibling_frame, &[sibling_source]);
+
+        for (filter, req) in [
+            (
+                "session",
+                RecallRequest {
+                    session_filter: Some(vec![42]),
+                    ..request(RELATION, NAME)
+                },
+            ),
+            (
+                "kind",
+                RecallRequest {
+                    kinds: vec![MemoryKindWire::Episodic],
+                    ..request(QUESTION, NAME)
+                },
+            ),
+            (
+                "age",
+                RecallRequest {
+                    age_bound_unix_nanos: Some(ingest_nanos - 1),
+                    ..request(RELATION, NAME)
+                },
+            ),
+            (
+                "as-of",
+                RecallRequest {
+                    as_of_record_time_unix_nanos: Some(ingest_nanos - 1),
+                    ..request(RELATION, NAME)
+                },
+            ),
+        ] {
+            let frame = corpus.recall(req, None).await.unwrap();
+            assert_reverse_sources(&frame, &[survivor]);
+            assert!(
+                frame.memories.iter().all(|hit| {
+                    hit.memory_id != rejected.raw() && hit.memory_id != sibling_source.raw()
+                }),
+                "{filter}"
+            );
+        }
+        let frame = corpus
+            .recall(
+                RecallRequest {
+                    salience_floor: 0.5,
+                    ..request(RELATION, NAME)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(lane_sources(&frame, RecallTraceLane::ReverseIndex).contains(&rejected.raw()));
+        assert_eq!(returned_statement_sources(&frame), [survivor.raw()]);
+        assert!(frame
+            .memories
+            .iter()
+            .all(|hit| hit.memory_id != rejected.raw()));
+
+        let authority = TxnAuthority::new(
+            published.read(space).identity(),
+            published.namespace(),
+            space,
+            "recall".into(),
+            None,
+            TrustTier::Asserted,
+            [7; 16],
+        )
+        .unwrap();
+        let store = Arc::new(TxnStore::new());
+        let txn_id = [4; 16];
+        store.begin_scoped(txn_id, 30, authority.clone()).unwrap();
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                let forget = BufferedForget {
+                    memory_id: rejected,
+                    mode: ForgetMode::Soft,
+                    request_id: [5; 16],
+                    request_hash: [6; 32],
+                    created_at_unix_nanos: ingest_nanos,
+                    space_id: space,
+                };
+                let response = buffer.record_forget(
+                    forget,
+                    brain_planner::ForgetOutcome::Tombstoned,
+                    0,
+                    None,
+                    brain_metadata::cascade::ForgetGrace::DEFAULT,
+                );
+                assert!(!response.was_already_forgotten);
+                Ok(())
+            })
+            .unwrap();
+        let frame = corpus
+            .recall(
+                RecallRequest {
+                    txn_id: Some(txn_id),
+                    ..request(RELATION, NAME)
+                },
+                Some(RecallTxnContext::new(txn_id, authority, store)),
+            )
+            .await
+            .unwrap();
+        assert_reverse_sources(&frame, &[survivor]);
+        assert!(frame
+            .memories
+            .iter()
+            .all(|hit| hit.memory_id != rejected.raw()));
+
+        let result = corpus
+            .recall(
+                RecallRequest {
+                    want: Some(WantWire::Set),
+                    ..request(RELATION, NAME)
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(OpError::InvalidRequest(message)) if message.contains("resolved_cell")),
+            "{result:?}"
+        );
+
+        let address = |hint| RecallRequest {
+            max_results: 1,
+            want: Some(WantWire::Set),
+            resolved_cell: Some(ResolvedCell {
+                subject: subject.to_bytes(),
+                predicate: "facts:interest".into(),
+            }),
+            ..request(RELATION, hint)
+        };
+        let control = corpus.recall(address(""), None).await.unwrap();
+        let hinted = corpus
+            .recall(address("Unindexed Person"), None)
+            .await
+            .unwrap();
+        assert_eq!(control.shape, AnswerShapeWire::Set);
+        assert_eq!(control.cell, address("").resolved_cell);
+        assert_eq!(control.claims.len(), 1);
+        assert!(!control.claims_next_cursor.is_empty());
+        assert_eq!(hinted.cell, control.cell);
+        assert_eq!(hinted.shape, control.shape);
+        assert_eq!(hinted.shape_disposition, control.shape_disposition);
+        assert_eq!(hinted.claims, control.claims);
+        assert_eq!(hinted.claims_next_cursor, control.claims_next_cursor);
+    });
+}
+
+#[test]
+fn memories_recall_row_snapshot_through_recall() {
+    use brain_planner::executor::{ExactRecallInputs, HitRowSource};
+    use brain_planner::query::{
+        AnnTopK, BoundQuery, Fuse, Hydrate, Limit, LogicalPlan, PhysicalPlan, QueryScope,
+        RowPredicateSummary, SpacePlanContext, TxnOverlay, EXACT_RECALL_BUDGET,
+    };
+    use brain_planner::PlannerConfig;
+    use std::cell::RefCell;
+
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let published = &corpus.0.published;
+        let space = corpus.0.space;
+        let namespace = published.namespace();
+        let model = MockDispatcher.fingerprint();
+        let cue = "planetarium telescope";
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let committed = published.seed_record_with_model(
+            space,
+            MemorySeed {
+                text: cue,
+                kind: MemoryKind::Episodic,
+                session: SessionId::from(42),
+                vector: Some(&vector),
+                subject_keyed: false,
+                file_text: true,
+            },
+            model,
+        );
+        let pending = MemoryId::pack(namespace.raw(), 1000, 1);
+        let row = MemoryMetadata::new_active(
+            pending,
+            namespace,
+            space,
+            SessionId::from(42),
+            1000,
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            model,
+            0.5,
+            0,
+            1,
+        );
+        let resident = published.read(space);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bound = BoundQuery::new(
+            QueryScope::from_authorized(resident.identity()),
+            Some(cue),
+            Some(VECTOR_DIM),
+            RowPredicateSummary::Unfiltered,
+            2,
+            deadline,
+        )
+        .unwrap();
+        let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, 2).unwrap());
+        let fused = LogicalPlan::Fuse(Fuse::new(vec![ann]).unwrap());
+        let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+        let limited = LogicalPlan::Limit(Limit::new(ranked, 2).unwrap());
+        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+        let stats = resident.planning_stats(cue).unwrap();
+        let config = PlannerConfig::default();
+        let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+        let plan =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
+
+        let calls = RefCell::new(Vec::new());
+        let project = |_: &redb::ReadTransaction, row: &MemoryMetadata, _: Option<&str>, source| {
+            calls.borrow_mut().push((row.memory_id(), source));
+            Ok(())
+        };
+        let mut inputs = ExactRecallInputs::new(cue, Some((model, &vector)), 0.0)
+            .read_at(100)
+            .with_hit_row_projector(&project);
+        inputs
+            .overlay_encode(row, cue.to_owned(), vector, Vec::new(), None)
+            .unwrap();
+        let (hits, _) = resident
+            .execute_exact_recall(
+                plan.plan(),
+                QueryDeadline::new(deadline, Arc::default()),
+                inputs,
+                |_| true,
+                published.payload_key_loader(space),
+                false,
+            )
+            .unwrap()
+            .into_parts();
+
+        let ids: Vec<_> = hits
+            .into_iter()
+            .map(|hit| hit.into_parts().0.memory_id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            ids.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([committed, pending])
+        );
+        let sources = [
+            (committed, HitRowSource::Committed),
+            (pending, HitRowSource::Pending),
+        ];
+        let expected: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                sources
+                    .into_iter()
+                    .find(|(source_id, _)| *source_id == id)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(calls.into_inner(), expected);
+    });
+}
+
+#[test]
+fn memories_recall_eligibility_precedes_top_k_pipeline() {
+    use brain_index::RankedItemId;
+    use brain_planner::executor::{ExactRecallInputs, QueryExecutionError, QueryInterrupted};
+    use brain_planner::query::{
+        AnnTopK, BoundQuery, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, PhysicalPlan,
+        QueryScope, RowPredicateSummary, SpacePlanContext, TxnOverlay, EXACT_RECALL_BUDGET,
+    };
+    use brain_planner::retrieval::router::Retriever;
+    use brain_planner::PlannerConfig;
+    use brain_storage::SpaceIdentity;
+    use std::sync::atomic::AtomicBool;
+
+    run_in_glommio(|| async {
+        for size in [10, 15] {
+            let corpus = Corpus::new();
+            let published = &corpus.0.published;
+            let space = corpus.0.space;
+            let namespace = published.namespace();
+            let model = MockDispatcher.fingerprint();
+            let cue = "planetarium telescope";
+            let mut nearest = [0.0; VECTOR_DIM];
+            nearest[0] = 1.0;
+            let mut farther = nearest;
+            farther[1] = 1.0;
+
+            let seed_as = |text, vector, model, subject_keyed| {
+                published.seed_record_with_model(
+                    space,
+                    MemorySeed {
+                        text,
+                        kind: MemoryKind::Episodic,
+                        session: SessionId::from(42),
+                        vector: Some(vector),
+                        subject_keyed,
+                        file_text: true,
+                    },
+                    model,
+                )
+            };
+            let seed = |text, vector, model| seed_as(text, vector, model, false);
+            let rejected = seed(cue, &nearest, model);
+            // The entity's mention cites this memory, so it names the subject
+            // whose spelling the mention records.
+            let committed = seed_as("planetarium", &farther, model, true);
+            let vector_only = seed("unrelated", &nearest, model);
+            seed("unrelated", &nearest, model);
+            // Four committed and four overlay rows share the query's model.
+            for _ in 8..size {
+                seed("unrelated", &nearest, [0xCD; 16]);
+            }
+
+            let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+            let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+            let scope = corpus.scope(space);
+            let subject = corpus.entity(&txn, space, NAME, committed);
+            let statement = corpus.fact(
+                &txn,
+                subject,
+                Corpus::predicate(&txn, scope, "visited"),
+                rejected,
+                "visiting the planetarium",
+            );
+            txn.commit().unwrap();
+            drop(db);
+
+            let index = StatementCandidates::new([statement]);
+            let resident = published.read(space);
+            let generation = resident.identity();
+            let foreign = SpaceIdentity::new(
+                generation.namespace(),
+                space,
+                published
+                    .read(published.space("sibling"))
+                    .identity()
+                    .generation(),
+            )
+            .unwrap();
+            assert_ne!(generation, foreign);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let bound = BoundQuery::new(
+                QueryScope::from_authorized(generation),
+                Some(cue),
+                Some(VECTOR_DIM),
+                RowPredicateSummary::Unfiltered,
+                1,
+                deadline,
+            )
+            .unwrap();
+            let fused = LogicalPlan::Fuse(
+                Fuse::new(vec![
+                    LogicalPlan::AnnTopK(AnnTopK::new(&bound, VECTOR_DIM, 1).unwrap()),
+                    LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap()),
+                ])
+                .unwrap(),
+            );
+            let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+            let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
+            let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+            let stats = resident.planning_stats(cue).unwrap();
+            let config = PlannerConfig::default();
+            let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+            let plan =
+                PhysicalPlan::lower_exact_recall_planned(&bound, &logical, None, &context).unwrap();
+
+            let overlay = MemoryId::pack(namespace.raw(), 1000, 1);
+            let tail = brain_index::StatementTail::default();
+            let inputs = || {
+                let mut inputs = ExactRecallInputs::new(cue, Some((model, &nearest)), 0.0)
+                    .read_at(100)
+                    .with_statement_search(&index, &tail, &[], None);
+                for slot in 1000..1004 {
+                    let id = MemoryId::pack(namespace.raw(), slot, 1);
+                    let row = MemoryMetadata::new_active(
+                        id,
+                        namespace,
+                        space,
+                        SessionId::from(42),
+                        slot,
+                        1,
+                        None,
+                        TrustTier::Observed,
+                        MemoryKind::Episodic,
+                        model,
+                        0.5,
+                        0,
+                        1,
+                    );
+                    let vector = if id == overlay { farther } else { nearest };
+                    inputs
+                        .overlay_encode(row, String::new(), vector, Vec::new(), None)
+                        .unwrap();
+                }
+                inputs
+            };
+            let execute = |inputs, cancelled| {
+                resident.execute_exact_recall(
+                    plan.plan(),
+                    QueryDeadline::new(deadline, Arc::new(AtomicBool::new(cancelled))),
+                    inputs,
+                    |_| true,
+                    published.payload_key_loader(space),
+                    true,
+                )
+            };
+
+            let (hits, control) = execute(inputs(), false).unwrap().into_parts();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits.into_iter().next().unwrap().into_parts().0.memory_id(),
+                rejected
+            );
+            let control = control.unwrap();
+            let (_, statement_lane) = control.statement_lanes().next().unwrap();
+            assert_eq!(statement_lane.rows_visited(), 1);
+            assert!(!statement_lane.candidates().is_empty());
+
+            let visits = AtomicUsize::new(0);
+            let eligible = |txn: &redb::ReadTransaction, row: &MemoryMetadata| {
+                visits.fetch_add(1, Ordering::Relaxed);
+                let rows = txn.open_table(MEMORIES_TABLE).unwrap();
+                let id = row.memory_id();
+                assert_eq!(
+                    rows.get(id.to_be_bytes()).unwrap().is_some(),
+                    id.slot() < 1000
+                );
+                Ok(id == committed || id == overlay)
+            };
+            let (hits, metrics) = execute(inputs().with_eligibility(generation, &eligible), false)
+                .unwrap()
+                .into_parts();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits.into_iter().next().unwrap().into_parts().0.memory_id(),
+                committed
+            );
+            let metrics = metrics.unwrap();
+            assert_eq!(metrics.lanes().count(), 3);
+            for (retriever, lane) in metrics.lanes() {
+                let candidates: BTreeSet<_> = lane
+                    .candidates()
+                    .iter()
+                    .map(|item| {
+                        let RankedItemId::Memory(id) = item.id else {
+                            panic!("unexpected {retriever:?} candidate {:?}", item.id);
+                        };
+                        id
+                    })
+                    .collect();
+                match retriever {
+                    Retriever::Semantic => {
+                        assert_eq!(candidates, BTreeSet::from([committed, overlay]));
+                        assert_eq!(lane.rows_visited(), size);
+                        assert_eq!(lane.predicate_evaluations(), 8);
+                        assert_eq!(lane.predicate_rejections(), 6);
+                        assert_eq!(lane.rows_scored(), 2);
+                        assert_eq!(lane.frame_decodes(), 1);
+                    }
+                    Retriever::Lexical => {
+                        assert_eq!(candidates, BTreeSet::from([committed]));
+                        assert_eq!(lane.posting_entries(), 3);
+                        assert_eq!(lane.predicate_evaluations(), 3);
+                        assert_eq!(lane.predicate_rejections(), 2);
+                    }
+                    Retriever::Statement => {
+                        assert!(candidates.is_empty());
+                        assert_eq!(lane.rows_visited(), 1);
+                    }
+                    other => panic!("unexpected {other:?} lane"),
+                }
+            }
+
+            let before_refusals = visits.load(Ordering::Relaxed);
+            assert!(matches!(
+                execute(inputs().with_eligibility(foreign, &eligible), false),
+                Err(QueryExecutionError::ScopeMismatch)
+            ));
+            assert!(matches!(
+                execute(inputs().with_eligibility(generation, &eligible), true),
+                Err(QueryExecutionError::Interrupted(
+                    QueryInterrupted::Cancelled
+                ))
+            ));
+            assert_eq!(visits.load(Ordering::Relaxed), before_refusals);
+            let refuse = |_: &redb::ReadTransaction, row: &MemoryMetadata| {
+                let id = row.memory_id();
+                if id == vector_only {
+                    return Err(QueryExecutionError::InvalidRecallPlan);
+                }
+                Ok(id == committed || id == overlay)
+            };
+            assert!(matches!(
+                execute(inputs().with_eligibility(generation, &refuse), false),
+                Err(QueryExecutionError::InvalidRecallPlan)
+            ));
+        }
+    });
+}
+
+/// The claim the recalled `source` carries for the statement `fact`.
+fn hit_claim(
+    frame: &RecallResponseFrame,
+    source: MemoryId,
+    value: &str,
+) -> brain_protocol::ops::memory::HitClaim {
+    frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == source.raw())
+        .unwrap_or_else(|| panic!("memory {source:?} recalled"))
+        .claims
+        .iter()
+        .find(|claim| match &claim.value {
+            ClaimValueWire::Literal { text } => text == value,
+            ClaimValueWire::Entity { entity, .. } => entity.name.as_deref() == Some(value),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("a claim valued {value}"))
+        .clone()
+}
+
+#[test]
+fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("My turtles came along.", 42);
+        let scope = corpus.scope(space);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let holds = predicate_lookup_by_qname(
+            &redb::ReadableDatabase::begin_read(&db).unwrap(),
+            DeclScope::base("brain"),
+            "holds",
+        )
+        .unwrap()
+        .expect("the system schema declares brain:holds")
+        .id;
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let holder = corpus.entity(&txn, space, NAME, source);
+        let turtles = corpus.entity(&txn, space, "turtles", source);
+        let turtle =
+            intern_open_class_type(&txn, scope, &OpenClassName::parse("turtle").unwrap(), 1)
+                .unwrap();
+        ClassTagWriter::open(&txn)
+            .unwrap()
+            .tag(scope, turtles, turtle)
+            .unwrap();
+        let row = Corpus::source(&txn, source);
+        let mut statement = Corpus::statement(holder, holds, source, "", row.ingested_at, None);
+        statement.kind = StatementKind::Fact;
+        statement.object = StatementObject::Entity(turtles);
+        let holding = corpus.insert(&txn, &statement, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        let query = corpus
+            .prepare(space, request("Avery North holds turtles", ""))
+            .await
+            .unwrap()
+            .with_statement_search(Arc::new(StatementCandidates::new([holding])));
+        let frame = corpus.execute(space, query, None).unwrap();
+        let claim = hit_claim(&frame, source, "turtles");
+        assert_eq!(
+            claim.holder.as_ref().map(|holder| holder.id),
+            Some(holder.to_bytes())
+        );
+        assert_eq!(claim.holder.unwrap().name.as_deref(), Some(NAME));
+        assert_eq!(claim.subject_text, NAME);
+        assert_eq!(claim.relation.label, "holds");
+        assert_eq!(claim.relation.class, RelationClassWire::Holding);
+        let ClaimValueWire::Entity { entity, classes } = &claim.value else {
+            panic!("a holding of an entity is valued by the entity");
+        };
+        assert_eq!(entity.id, turtles.to_bytes());
+        assert_eq!(classes.to_vec(), ["turtle"]);
+        assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
+        assert_eq!(claim.modality, brain_core::nodes::Modality::Actual);
+        assert_eq!(claim.kind, ClaimKindWire::State);
+        assert_eq!(claim.currency, ClaimCurrencyWire::Current);
+        assert_eq!(claim.sources.count(), 1);
+        assert_eq!(
+            claim.sources.first(),
+            [ClaimSourceWire {
+                memory_id: source.raw(),
+                session_ordinal: row.session_ordinal(),
+            }]
+        );
+    });
+}
+
+#[test]
+fn an_intended_event_claim_is_marked_intended_and_dated() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("He plans the outing.", 42);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let recorded_at = Corpus::source(&txn, source).ingested_at;
+        let event_at = recorded_at + 86_400_000_000_000;
+        let mut statement = Corpus::statement(
+            entity,
+            predicate,
+            source,
+            "hiking",
+            recorded_at,
+            Some(event_at),
+        );
+        statement.modality = ClaimModality::Intended;
+        let intended = corpus.insert(&txn, &statement, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        let query = corpus
+            .prepare(space, request(QUESTION, ""))
+            .await
+            .unwrap()
+            .with_statement_search(Arc::new(StatementCandidates::new([intended])));
+        let frame = corpus.execute(space, query, None).unwrap();
+        let claim = hit_claim(&frame, source, "hiking");
+        assert_eq!(claim.modality, brain_core::nodes::Modality::Intended);
+        assert_eq!(claim.kind, ClaimKindWire::Event);
+        assert_eq!(claim.event_at_unix_nanos, Some(event_at));
+        assert_eq!(claim.relation.label, RELATION);
+        assert_eq!(claim.relation.class, RelationClassWire::Declared);
+    });
+}
+
+#[test]
+fn a_claim_a_later_one_displaced_is_reported_superseded_and_its_successor_current() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let source = corpus.seed("A quiet day.", 42);
+        let space = corpus.0.space;
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let scope = corpus.scope(space);
+        let predicate = predicate_intern(
+            &txn,
+            DeclScope::space("facts", scope.space_id_bytes),
+            "assignment",
+            Some(StatementKind::Fact),
+            ObjectConstraint::ANY,
+            1,
+            "",
+            true,
+            1,
+        )
+        .unwrap();
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let mut earlier = Corpus::statement(entity, predicate, source, "receiving", 2, None);
+        earlier.valid_from_unix_nanos = Some(2);
+        let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
+        later.valid_from_unix_nanos = Some(4);
+        corpus.insert(&txn, &earlier, source);
+        corpus.insert(&txn, &later, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        for (as_of, value, currency) in [
+            (None, "shipping", ClaimCurrencyWire::Current),
+            (Some(3), "receiving", ClaimCurrencyWire::Superseded),
+        ] {
+            let mut req = request("assignment", NAME);
+            req.as_of_record_time_unix_nanos = as_of;
+            let frame = corpus.recall(req, None).await.unwrap();
+            let claim = hit_claim(&frame, source, value);
+            assert_eq!(claim.currency, currency, "{value}");
+            assert_eq!(claim.relation.label, "assignment");
+        }
+    });
+}
+
+/// Avery North's `count` interests, each told by its own memory, and the
+/// first of those memories.
+async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
+    let space = corpus.0.space;
+    let sources: Vec<MemoryId> = (0..count)
+        .map(|index| corpus.seed(&format!("He enjoyed topic {index}."), 42))
+        .collect();
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+    let entity = corpus.entity(&txn, space, NAME, sources[0]);
+    for (index, source) in sources.iter().enumerate() {
+        corpus.mention(&txn, entity, *source, NAME);
+        corpus.fact(&txn, entity, predicate, *source, &format!("topic {index}"));
+    }
+    txn.commit().unwrap();
+    sources
+}
+
+#[test]
+fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_set() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let sources = interests(&corpus, 2).await;
+
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
+        assert_eq!(frame.sets.len(), 1);
+        let set = &frame.sets[0];
+        assert_eq!(set.holder().name.as_deref(), Some(NAME));
+        assert_eq!(set.spans().len(), 1);
+        assert!(!set.spans()[0].relaxed);
+        assert_eq!(set.spans()[0].readings[0].label, RELATION);
+        assert_eq!(
+            set.spans()[0].readings[0].kind,
+            SetReadingKindWire::Relation
+        );
+        assert_eq!(set.total(), 2);
+        assert_eq!(set.truncation(), None);
+        let mut told: Vec<u128> = set
+            .members()
+            .iter()
+            .map(|member| {
+                assert_eq!(member.claim().currency, ClaimCurrencyWire::Current);
+                assert_eq!(member.claim().relation.label, RELATION);
+                assert_eq!(member.role(), MemberRoleWire::Object);
+                assert_eq!(member.occurrences().len(), 1);
+                assert_eq!(member.occurrence_total(), 1);
+                let memory = member.occurrences()[0].memory_id;
+                match member.evidence() {
+                    MemberEvidenceWire::Hit { rank } => {
+                        assert_eq!(frame.memories[*rank as usize].memory_id, memory);
+                    }
+                    MemberEvidenceWire::Quote { memory_id, text } => {
+                        assert_eq!(*memory_id, memory);
+                        assert!(text.as_str().starts_with("He enjoyed topic"));
+                    }
+                }
+                memory
+            })
+            .collect();
+        told.sort_unstable();
+        let mut expected: Vec<u128> = sources.iter().map(|source| source.raw()).collect();
+        expected.sort_unstable();
+        assert_eq!(told, expected);
+
+        let unheld = corpus.recall(request(RELATION, ""), None).await.unwrap();
+        assert!(
+            unheld.sets.is_empty(),
+            "a cue binding no holder plans no set"
+        );
+    });
+}
+
+fn cbor_len<T: serde::Serialize>(value: &T) -> usize {
+    brain_protocol::ops::memory::encoded_len(value)
+}
+
+/// The encoded frame as it would be sent without its sets.
+fn without_sets(frame: &RecallResponseFrame) -> usize {
+    let mut rest = frame.clone();
+    rest.sets = Default::default();
+    cbor_len(&rest)
+}
+
+#[test]
+fn a_set_larger_than_the_page_lists_every_member_past_it_with_an_exact_total() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let count = 120;
+        interests(&corpus, count).await;
+
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
+        assert_eq!(frame.sets.len(), 1);
+        let set = &frame.sets[0];
+        assert_eq!(set.total() as usize, count, "the total counts every member");
+        assert_eq!(set.members().len(), count, "the payload holds them all");
+        assert_eq!(set.truncation(), None);
+    });
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+    /// Whatever the set's size and the page's, the frame with its sets fits
+    /// one response payload beside the envelope reserve, the total stays
+    /// exact, and a listing is marked exactly when it is short.
+    #[test]
+    fn a_frame_with_its_sets_fits_one_payload_and_marks_exactly_a_short_listing(
+        count in 2usize..120,
+        max_results in 1u32..8,
+    ) {
+        run_in_glommio(move || async move {
+            let corpus = Corpus::new();
+            interests(&corpus, count).await;
+            let frame = corpus
+                .recall(
+                    RecallRequest {
+                        max_results,
+                        ..request(QUESTION, "")
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                without_sets(&frame)
+                    + cbor_len(&frame.sets)
+                    + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
+                    <= brain_protocol::MAX_PAYLOAD_BYTES
+            );
+            assert_eq!(frame.sets.len(), 1);
+            for set in frame.sets.iter() {
+                assert_eq!(set.total() as usize, count);
+                let full = set.members().len() == count
+                    && set.members().iter().all(|member| {
+                        member.occurrences().len() as u32 == member.occurrence_total()
+                    });
+                assert_eq!(set.truncation().is_none(), full, "{set:?}");
+            }
+        });
+    }
+}
+
+impl Corpus {
+    /// Hard-forget `memory` as its committed FORGET applies to the records,
+    /// cascade included.
+    fn hard_forget(&self, memory: MemoryId) {
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let db = brain_metadata::MetadataDb::open(self.0.paths.records()).unwrap();
+        let payload = ForgetPayload {
+            memory_id: memory,
+            request_id: brain_core::RequestId::from([3; 16]),
+            space_id: self.0.space,
+            namespace_id: self.0.published.namespace(),
+            mode: ForgetMode::Hard,
+            reason: ForgetReason::ClientRequest,
+        };
+        let (lsn, at) = (1_000_000, self.0.ingested_at + 1);
+        let txn = db.statement_write_txn().unwrap();
+        let prior = db.forget_memory_in_txn(&txn, lsn, at, &payload).unwrap();
+        brain_metadata::recovery::memory::cascade_space_forget(
+            &txn,
+            &payload,
+            lsn,
+            prior,
+            at,
+            db.forget_grace(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+#[path = "recall/said_at_window.rs"]
+mod said_at_window;
+#[path = "recall/sets.rs"]
+mod sets;

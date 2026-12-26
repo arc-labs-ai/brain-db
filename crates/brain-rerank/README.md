@@ -13,9 +13,13 @@ Loads `BAAI/bge-reranker-base` (a `BertForSequenceClassification` with
 substrate calls `CrossEncoder::score_pairs` after RRF fusion picks the top-N
 candidates; each pair's score is the raw logit from the classification head
 (higher is more relevant), and the caller re-sorts the fused list by these
-scores. The reranker is **optional**: when no on-disk weights are found (or the
-device is unsupported), `try_load` returns `Ok(None)` and the retrieval pipeline
-falls back to RRF-only ranking, logging the skip at `info`.
+scores.
+
+The crate builds only under the opt-in `rerank` cargo feature of `brain-ops` and
+`brain-server`; the default build loads no reranker. No image, script or config
+ships or downloads the weights: an operator names a model directory in
+`BRAIN_RERANK_MODEL_DIR`, and without it `try_load` returns `Ok(None)`, which
+shard spawn refuses when `[rerank] enabled = true`.
 
 ## Key modules
 
@@ -23,21 +27,19 @@ falls back to RRF-only ranking, logging the skip at `info`.
 |---|---|
 | `CrossEncoder` (`model`) | Model load + `score_pairs`; `DEFAULT_MAX_TOKEN_LEN`. |
 | `RerankService` (`service`) | Service wrapper around the cross-encoder. |
-| `auto_discover_model_dir` | Resolve model dir via `BRAIN_RERANK_MODEL_DIR` → `$XDG_DATA_HOME` → `$HOME/.local/share/brain/models/`. |
+| `configured_model_dir` | The model dir `BRAIN_RERANK_MODEL_DIR` names; there is no default location. |
 | `try_load` | Best-effort load: `Ok(None)` when the directory is absent, hard errors on corrupt weights. |
 | `RerankError` | Error taxonomy. |
 
 ## Where it fits
 
 Built on `candle-core`/`candle-nn`/`candle-transformers` + `tokenizers`, with
-`flume` for the service channel. It plugs into `brain-planner`'s retrieval
-pipeline as the post-fusion rerank stage; the model is gated by the deploy-time
-`config.rerank.enabled` load flag.
+`flume` for the service channel. Shard spawn holds the loaded service in
+`brain_ops::CrossEncoderSlot`; resident RECALL does not call it today.
 
 ## Spec
 
-- [`../../spec/13_retrievers/06_post_processing.md`](../../spec/13_retrievers/06_post_processing.md)
-- [`../../spec/13_retrievers/01_rrf_fusion.md`](../../spec/13_retrievers/01_rrf_fusion.md)
+- [`../../spec/13_retrievers/00_purpose.md`](../../spec/13_retrievers/00_purpose.md)
 
 ## License
 

@@ -36,16 +36,6 @@ const OPCODES: &[Opcode] = &[
     Opcode::CancelStreamAck,
     Opcode::Pong,
     Opcode::ServerPing,
-    Opcode::AdminStatsResp,
-    Opcode::AdminSnapshotResp,
-    Opcode::AdminRestoreResp,
-    Opcode::AdminIntegrityCheckResp,
-    Opcode::AdminMigrateEmbeddingsResp,
-    Opcode::AdminCreateContextResp,
-    Opcode::AdminRenameContextResp,
-    Opcode::AdminMoveMemoryResp,
-    Opcode::AdminReclassifyResp,
-    Opcode::AdminListTombstonedResp,
     Opcode::Error,
 ];
 

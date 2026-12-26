@@ -7,16 +7,16 @@ use http::{Response, StatusCode};
 use tracing::warn;
 
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 
 pub async fn handle(query_str: &str, state: &Arc<AdminState>) -> Response<ResponseBody> {
     let shard_id = match query::shard_required(query_str) {
         Ok(id) => id,
-        Err(msg) => return text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
     };
     let Some(shard) = state.shards.get(shard_id) else {
-        return text_response(StatusCode::NOT_FOUND, "shard out of range\n");
+        return error_response(StatusCode::NOT_FOUND, "shard out of range\n");
     };
     match shard.take_snapshot().await {
         Ok(id) => {
@@ -26,7 +26,7 @@ pub async fn handle(query_str: &str, state: &Arc<AdminState>) -> Response<Respon
         Err(e) => {
             // Log the internal detail; return a generic client-safe message.
             warn!(error = %e, "snapshot create failed");
-            text_response(
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "snapshot creation failed\n",
             )

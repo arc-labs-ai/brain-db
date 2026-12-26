@@ -7,42 +7,182 @@
 //! - `brain-embed::Dispatcher` — for the `SemanticQuery::Text` path.
 //! - `brain-index::SharedHnsw` — substrate memory HNSW
 //!   reader handle.
-//! - `brain-index::StatementHnswIndex` — statement HNSW
-//!   (optional; `None` in v1 until the statement-embedding
-//!   worker is wired).
-//! - `brain-metadata::MetadataDb` — for HNSW filter push-down
-//!   over `MemoryMetadata` rows.
+//! - `brain-index::StatementHnswIndex` — statement HNSW, populated by
+//!   the statement-embedding worker. A production shard wires it; it
+//!   is `None` only in a fixture built without one.
+//! - `brain-index::HypeHnswIndex` and
+//!   `brain-index::StatementQuestionHnswIndex` — the two
+//!   question-bridge pools, unioned into the memory and statement
+//!   lanes respectively when wired.
+//! - `brain-planner`'s `NamespaceStores` — for HNSW filter push-down over
+//!   `MemoryMetadata` rows. Every row this retriever reads belongs to one
+//!   namespace and lives in that namespace's own database, so each read
+//!   resolves its store from the namespace the call already carries: a
+//!   filter's `namespace_id` or a `MemoryId`'s namespace field.
 
+use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brain_core::MemoryId;
 use brain_embed::Dispatcher;
-use brain_index::hype_hnsw::HypeHnswIndex;
+use brain_index::hype_hnsw::{HypeHnswIndex, HypeQuestionId};
+use brain_index::semantic_retriever::SemanticRetrieval;
 use brain_index::statement_hnsw::StatementHnswIndex;
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{
-    project_memory_hits, project_statement_hits, validate_semantic_filters, RankedItem,
-    RankedItemId, SemanticError, SemanticFilters, SemanticQuery, SemanticRetriever,
+    ensure_embedder_match, project_memory_hits, project_statement_hits, validate_semantic_filters,
+    RankedItem, RankedItemId, SemanticError, SemanticFilters, SemanticQuery, SemanticRetriever,
     SemanticRetrieverConfig, SemanticScope, SharedHnsw, SpaceVectorSource, SEMANTIC_EF_SEARCH_MAX,
-    SEMANTIC_VECTOR_DIM,
+    VECTOR_DIM,
 };
+use brain_metadata::registry::{scope_bound, ScopeBound};
 use brain_metadata::tables::memory::{
-    space_timeline_prefix_space, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
-    SPACE_TIMELINE_KEY_LEN,
+    space_timeline_memory_id, space_timeline_prefix_space, space_timeline_session_id,
+    MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
-use brain_metadata::tables::statement::STATEMENTS_TABLE;
-use brain_metadata::MetadataDb;
+use brain_metadata::tables::memory_payload::MemoryPayloadError;
+use brain_metadata::tables::statement::OpenStatementRows;
+use brain_metadata::tables::vector_pointer::{
+    SealedUnder, VectorPointer, MEMORY_VECTOR_POINTERS_TABLE,
+};
+use brain_metadata::{ArtifactReader, FrameCrypto, RowScope, SubjectDataKeys};
+use brain_planner::executor::context::{NamespaceStores, SharedMetadataDb};
+use brain_storage::frames::writer::FrameKey;
+use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
-/// Cap on a space's live memory count for the exact brute-force lane. At
-/// or below this, a single-space memory query does an exact cosine scan of
-/// only that space's arena vectors (recall = 1.0, the filtered shared-HNSW
-/// walk misses a sparse tenant at high selectivity). Above it, the query
-/// falls through to the shared HNSW path — a lazy per-space HNSW for large
-/// spaces is Phase 2. Phase-1 constant (the `[index]` TOML surface does not
-/// yet carry an index-tuning block); calibrated by the recall probe.
+use super::frame_reader::FrameReader;
+use super::similarity::FrameScoreTimer;
+use super::space_scan::{Liveness, ScanError, ScanReport};
+
+/// Live ids admitted from the same metadata snapshot as the frame pointers.
+struct ExactScanLiveness(HashSet<u128>);
+
+impl Liveness for ExactScanLiveness {
+    fn is_live(&self, row_id: u128) -> bool {
+        self.0.contains(&row_id)
+    }
+}
+
+/// Refresh only rows whose segment was absent. A row still pointing to that
+/// segment is a storage fault. Score each available row exactly once.
+fn rescore_with_pointer_refresh<L: Liveness>(
+    reader: &FrameReader<'_>,
+    liveness: &L,
+    pointers: &[(u128, VectorPointer, FrameKey)],
+    query: &[f32; VECTOR_DIM],
+    threshold: f32,
+    top_k: usize,
+    mut refresh: impl FnMut(
+        &[(u128, u64)],
+    ) -> Result<Vec<(u128, VectorPointer, FrameKey)>, MemoryPayloadError>,
+) -> Result<(Vec<(u128, f32)>, ScanReport), ScanError> {
+    use brain_metadata::memory_frames::VECTOR_RELOCATION_RETRIES;
+
+    let (mut hits, mut report) = reader.rescore(liveness, pointers, query, threshold, top_k)?;
+    if report.absent_segment_rows.is_empty() {
+        return Ok((hits, report));
+    }
+    for attempt in 0..=VECTOR_RELOCATION_RETRIES {
+        let absent = std::mem::take(&mut report.absent_segment_rows);
+        let fresh = refresh(&absent)?;
+        if fresh.is_empty() {
+            break;
+        }
+        let missing: HashMap<_, _> = absent.into_iter().collect();
+        for &(id, pointer, _) in &fresh {
+            if missing.get(&id) == Some(&pointer.segment) {
+                return Err(MemoryPayloadError::AbsentVectorSegment {
+                    memory_id: MemoryId::from_raw(id),
+                    segment: pointer.segment,
+                }
+                .into());
+            }
+        }
+        if attempt == VECTOR_RELOCATION_RETRIES {
+            return Err(MemoryPayloadError::VectorRelocationLimit {
+                memory_id: MemoryId::from_raw(fresh[0].0),
+            }
+            .into());
+        }
+
+        let fresh_live = ExactScanLiveness(fresh.iter().map(|(id, _, _)| *id).collect());
+        let (retry_hits, retry) = reader.rescore(&fresh_live, &fresh, query, threshold, top_k)?;
+        report.absent_segment_rows = retry.absent_segment_rows;
+        report.rows_retried_after_reclamation = report
+            .rows_retried_after_reclamation
+            .saturating_add(retry.rows_scored);
+        report.frames_opened = report.frames_opened.saturating_add(retry.frames_opened);
+        report.frames_refused = report.frames_refused.saturating_add(retry.frames_refused);
+        report.rows_absent = report.rows_absent.saturating_add(retry.rows_absent);
+        report.rows_scored = report.rows_scored.saturating_add(retry.rows_scored);
+        report.rows_dropped_dead = report
+            .rows_dropped_dead
+            .saturating_add(retry.rows_dropped_dead);
+        hits.extend(retry_hits);
+        hits.sort_by(|a, b| {
+            let order = if a.1 == b.1 {
+                std::cmp::Ordering::Equal
+            } else {
+                b.1.total_cmp(&a.1)
+            };
+            order.then_with(|| a.0.cmp(&b.0))
+        });
+        hits.truncate(top_k);
+        if report.absent_segment_rows.is_empty() {
+            break;
+        }
+    }
+    Ok((hits, report))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EXACT_FRAME_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static AFTER_EXACT_POINTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Cap on a space's scan cost (live rows plus unreclaimed tombstones) for
+/// the exact brute-force lane. At or below this cap a single-space memory
+/// query scans that space's stored vectors for exact cosine scores. Above
+/// it the shard's shared HNSW graph serves the space.
 pub const SPACE_BRUTEFORCE_MAX: u64 = 20_000;
+
+enum SpaceLane {
+    Empty,
+    Exact,
+    Shared,
+}
+
+impl SpaceLane {
+    fn choose(bound: ScopeBound, space_rows: u64) -> Self {
+        match bound {
+            ScopeBound::Empty => Self::Empty,
+            ScopeBound::AtMost(_) if space_rows <= SPACE_BRUTEFORCE_MAX => Self::Exact,
+            ScopeBound::AtMost(_) => Self::Shared,
+        }
+    }
+}
+
+fn committed_question_revision<'keys>(
+    id: MemoryId,
+    rtxn: &redb::ReadTransaction,
+    memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    keys: Option<&'keys dyn SubjectDataKeys>,
+    readers: &mut HashMap<RowScope, Option<ArtifactReader<'keys>>>,
+) -> Option<u64> {
+    // A question with no readable committed revision is never a candidate.
+    let Ok(Some(row)) = memories.get(id.to_be_bytes()) else {
+        return None;
+    };
+    let row = row.value();
+    let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
+    let reader = readers
+        .entry(scope)
+        .or_insert_with(|| ArtifactReader::open(rtxn, keys, scope).ok());
+    reader.as_ref()?.questions_revision(id).ok().flatten()
+}
 
 /// Production `SemanticRetriever` impl.
 ///
@@ -66,7 +206,17 @@ pub struct BrainSemanticRetriever {
     /// `StatementId`, which the RECALL projector maps back to its evidence
     /// memory. `None` when the bridge capability is off.
     statement_question_index: Option<Arc<RwLock<StatementQuestionHnswIndex>>>,
-    metadata: Arc<MetadataDb>,
+    /// Resolves a namespace to the database holding its rows. A tenant's
+    /// memories, statements and space-registry rows are in that tenant's own
+    /// file, never in the shard store, so every read below picks its store
+    /// from the namespace the call carries.
+    stores: NamespaceStores,
+    /// The embedding model the shard's indexes were built with, read
+    /// from the arena header at boot. A cue embedded by any other model
+    /// scores as noise against these vectors and is refused before any
+    /// index is read. `None` on a retriever with no shard behind it —
+    /// test fixtures and mocks — which refuses nothing.
+    active_model_fp: Option<[u8; 16]>,
 }
 
 impl BrainSemanticRetriever {
@@ -75,7 +225,7 @@ impl BrainSemanticRetriever {
         embedder: Arc<dyn Dispatcher>,
         memory_index: SharedHnsw,
         statement_index: Option<Arc<RwLock<StatementHnswIndex>>>,
-        metadata: Arc<MetadataDb>,
+        stores: NamespaceStores,
     ) -> Self {
         Self {
             embedder,
@@ -83,8 +233,32 @@ impl BrainSemanticRetriever {
             statement_index,
             hype_index: None,
             statement_question_index: None,
-            metadata,
+            stores,
+            active_model_fp: None,
         }
+    }
+
+    /// The database holding `namespace`'s rows.
+    ///
+    /// Resolution is fallible and never falls back: a namespace whose store
+    /// cannot be opened yields an error rather than another namespace's
+    /// store, so no read can answer out of a tenant it was not scoped to.
+    fn store(&self, namespace: u32) -> Result<SharedMetadataDb, SemanticError> {
+        self.stores
+            .get(brain_core::NamespaceId::from(namespace))
+            .map_err(|e| {
+                SemanticError::Internal(format!("namespace store {namespace} unopenable: {e}"))
+            })
+    }
+
+    /// Bind the retriever to the embedding model the shard's indexes
+    /// hold. Production shards pass the model their arena holds;
+    /// without it the retriever cannot tell a cue from another model
+    /// apart and scores it anyway.
+    #[must_use]
+    pub fn with_active_model_fp(mut self, fp: [u8; 16]) -> Self {
+        self.active_model_fp = Some(fp);
+        self
     }
 
     /// Wire the per-statement question-bridge pool. Without this a statement
@@ -110,61 +284,68 @@ impl BrainSemanticRetriever {
         self
     }
 
-    fn embed(
-        &self,
-        query: &SemanticQuery,
-    ) -> Result<Box<[f32; SEMANTIC_VECTOR_DIM]>, SemanticError> {
+    fn embed(&self, query: &SemanticQuery) -> Result<Box<[f32; VECTOR_DIM]>, SemanticError> {
         match query {
             SemanticQuery::Vector(v) => Ok(v.clone()),
             // BGE asymmetric retrieval: the retrieval
             // SemanticRetriever's query path applies the retrieval prefix.
             // The cache keys on input text so this doesn't collide with
             // any stored passage embedding for the same surface.
-            SemanticQuery::Text(text) => self
-                .embedder
-                .embed_query(text)
+            SemanticQuery::Text(text) => block_on(self.embedder.embed_query(text))
                 .map(Box::new)
                 .map_err(|e| SemanticError::EmbedderFailure(e.to_string())),
         }
     }
 
+    /// On the shard read path, scan each nonempty named space exactly at or
+    /// below the scan cap and use the filtered shard graph above it. The shared
+    /// graph also serves namespace-wide reads and calls without space routing.
     fn search_memory(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
         arena: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
-        // Single-space brute-force lane. When the query is scoped to exactly
-        // one space, the shard read path is active (`arena.is_some()` — the
-        // arena handle is the read-path marker, not the vector source; see
-        // below), and that space is small, exact-scan only that space's own
-        // vectors instead of walking the shared HNSW graph (which misses a
-        // sparse tenant at high selectivity). Returns `Some` with the final
-        // hits (HyPE union already applied); `None` means "space missing, too
-        // large, or no live vectors resolved — use the shared HNSW path".
-        //
-        // The arena is only the routing signal: its mmap is populated solely
-        // by WAL recovery on restart, so a memory encoded in the current run
-        // is absent from it. The live by-id vectors live in the redb artifact
-        // store (written on the ENCODE ack path), which `brute_force_memory`
-        // reads directly — resolving from the arena would drop every same-run
-        // memory and return a degraded set.
-        if filters.space_ids.len() == 1 && arena.is_some() {
-            if let Some(hits) = self.brute_force_memory(vector, config, filters)? {
-                return Ok(hits);
+    ) -> Result<SemanticRetrieval, SemanticError> {
+        // The arena marks the shard read path and enables named-space routing.
+        let mut lanes = Vec::new();
+        let mut shared_spaces = Vec::new();
+        if arena.is_some() && !filters.space_ids.is_empty() {
+            for &space in &filters.space_ids {
+                let (bound, rows) = self.space_scope(filters, space)?;
+                let hits = match SpaceLane::choose(bound, rows) {
+                    SpaceLane::Empty => continue,
+                    SpaceLane::Exact => {
+                        self.brute_force_memory(vector, config, &narrow_to_space(filters, space))?
+                    }
+                    SpaceLane::Shared => None,
+                };
+                match hits {
+                    Some(hits) => lanes.push(hits),
+                    None => shared_spaces.push(space),
+                }
             }
+            if shared_spaces.is_empty() {
+                return Ok(merge_space_lanes(lanes, config.top_k));
+            }
+        } else {
+            shared_spaces.clone_from(&filters.space_ids);
         }
 
-        let rtxn = self
-            .metadata
+        // The shared walk covers the spaces the exact scan did not serve. An empty
+        // set here means the request named no space at all (a namespace-wide
+        // read), which the walk reads as "any space in the namespace".
+        let shared_filters = narrow_to_spaces(filters, shared_spaces);
+        let filters = &shared_filters;
+        let namespace_id = filters.namespace_id;
+        let store = self.store(namespace_id)?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
         let table = rtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
 
-        let namespace_id = filters.namespace_id;
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
         let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
@@ -204,109 +385,75 @@ impl BrainSemanticRetriever {
         // the direct lane, and merge best-per-memory. Recall-additive — a
         // direct hit is never dropped; a memory found only via HyPE joins
         // the lane. Done while the read txn + table are still open so the
-        // filter reuses one transaction.
-        if let Some(hype) = self.hype_index.as_ref() {
-            // Thread the planner-escalated ef into the companion probe too —
-            // otherwise it silently falls back to the index default (64) and
-            // can't widen its beam on large/low-selectivity shards the way the
-            // sibling memory probe does. Clamped to the index's ef_search_max
-            // (500), which equals the planner cap, so this never errors.
-            let raw = hype
-                .read()
-                .search_with_ef(vector, config.top_k, Some(config.ef_search))
-                .unwrap_or_default();
-            let filtered: Vec<(MemoryId, f32)> = raw
-                .into_iter()
-                .filter(|(id, score)| {
-                    *score >= config.similarity_threshold && {
-                        table
-                            .get(&id.raw().to_be_bytes())
-                            .ok()
-                            .flatten()
-                            .map(|g| {
-                                memory_row_passes(
-                                    &g.value(),
-                                    namespace_id,
-                                    &space_filter,
-                                    kind_filter,
-                                    created_range.as_ref(),
-                                    &session_filter,
-                                    include_tombstoned,
-                                )
-                            })
-                            .unwrap_or(false)
-                    }
-                })
-                .collect();
-            merge_memory_hits(&mut direct, filtered, config.top_k);
-        }
+        let matches = self.apply_hype_union(
+            &mut direct,
+            vector,
+            config,
+            filters,
+            &table,
+            (&rtxn, &store),
+        );
         drop(rtxn);
 
-        Ok(direct)
+        lanes.push(SemanticRetrieval::new(direct, matches));
+        Ok(merge_space_lanes(lanes, config.top_k))
+    }
+
+    /// Read the live bound and total scan cost from one namespace snapshot.
+    fn space_scope(
+        &self,
+        filters: &SemanticFilters,
+        space: brain_core::SpaceId,
+    ) -> Result<(ScopeBound, u64), SemanticError> {
+        let namespace_id = filters.namespace_id;
+        let space_bytes = space.into();
+        let store = self.store(namespace_id)?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
+        let bound = scope_bound(&rtxn, namespace_id, space_bytes, &filters.session_ids)
+            .map_err(|e| SemanticError::Internal(format!("scope_bound: {e}")))?;
+        if bound == ScopeBound::Empty {
+            return Ok((bound, 0));
+        }
+        let rows = brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
+            .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
+            .map_or(0, |meta| meta.rows_scanned());
+        Ok((bound, rows))
     }
 
     /// Exact-cosine scan of one space's own vectors.
     ///
-    /// Precondition: `filters.space_ids.len() == 1`. Reads the space's
-    /// live `memory_count` from the SPACES registry: absent or
-    /// `> SPACE_BRUTEFORCE_MAX` returns `Ok(None)` (the caller falls
-    /// through to the shared HNSW path — per-space HNSW for large spaces
-    /// is Phase 2). Otherwise it range-scans that space's
-    /// `MEMORIES_BY_SPACE_TIMELINE_TABLE` keyspace, resolves each candidate's
-    /// vector from the redb artifact store (the live by-id store — the arena
-    /// mmap holds only WAL-recovered vectors and is empty for same-run
-    /// encodes), drops tombstoned rows unless `include_tombstoned`, scores
-    /// exact cosine, keeps hits clearing the threshold, and then applies the
+    /// Precondition: `filters.space_ids.len() == 1` and the caller has
+    /// established the space's row count is at or below
+    /// `SPACE_BRUTEFORCE_MAX`. It range-scans that space's timeline and reads
+    /// each candidate's row once for liveness and sealing identity. Live rows
+    /// with pointers are scored together, authenticating each frame once.
+    /// Rows without pointers have no reachable vector and are skipped.
+    /// The exact scan always excludes tombstoned rows.
+    /// It scores exact cosine, keeps hits clearing the threshold, and applies the
     /// **same HyPE union** the shared path applies — the entire reason this
     /// lane lives in the retriever, so single-space paraphrase recall is
     /// never dropped.
     ///
-    /// Returns `Ok(None)` (fall through to the shared HNSW path) when the
-    /// space is missing, too large, or when it had live candidates but none
-    /// resolved to a vector — the latter guards against a degraded empty
-    /// result when the artifact store is momentarily behind the timeline
-    /// index; the shared HNSW (which carries the live vectors in its pending
-    /// buffer) then serves the query.
+    /// Rows whose segment is absent get a fresh row and pointer read and are
+    /// rescored with up to `VECTOR_RELOCATION_RETRIES` replacement reads.
+    /// A fresh pointer naming the same absent segment yields `AbsentVectorSegment`.
+    /// A placement still changing after the budget yields `VectorRelocationLimit`.
+    /// Either error fails this exact scan with no hits.
     fn brute_force_memory(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
-    ) -> Result<Option<Vec<RankedItem>>, SemanticError> {
+    ) -> Result<Option<SemanticRetrieval>, SemanticError> {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
 
-        let rtxn = self
-            .metadata
+        let store = self.store(namespace_id)?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
-
-        // Routing gate: only brute-force a space small enough to scan
-        // exactly. A missing row or an oversized count falls through to
-        // the shared HNSW path.
-        let count = match brain_metadata::space_get(&rtxn, namespace_id, space_bytes)
-            .map_err(|e| SemanticError::Internal(format!("space_get: {e}")))?
-        {
-            Some(meta) => meta.memory_count,
-            None => {
-                tracing::debug!(
-                    target: "brain_ops::semantic_retriever",
-                    namespace_id,
-                    "brute-force fallthrough: space registry row absent",
-                );
-                return Ok(None);
-            }
-        };
-        if count > SPACE_BRUTEFORCE_MAX {
-            tracing::debug!(
-                target: "brain_ops::semantic_retriever",
-                namespace_id,
-                memory_count = count,
-                max = SPACE_BRUTEFORCE_MAX,
-                "brute-force fallthrough: space too large (per-space HNSW is Phase 2)",
-            );
-            return Ok(None);
-        }
 
         let timeline_t = rtxn
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
@@ -321,87 +468,236 @@ impl BrainSemanticRetriever {
         };
 
         let range = timeline_t
-            .range::<&[u8]>((lower_bound, upper_bound))
+            .range((lower_bound, upper_bound))
             .map_err(|e| SemanticError::Internal(format!("timeline range: {e}")))?;
 
-        // The tombstone gate needs the row's ACTIVE flag; the timeline key
-        // carries only scope, not liveness. Open the memories table once and
-        // look each candidate up (cheap point gets, bounded by the small
-        // space's candidate count).
+        // The row supplies both liveness and the subject sealing identity.
+        // Pointers and rows are read in this one metadata snapshot.
         let memories_t = rtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| SemanticError::Internal(format!("open MEMORIES_TABLE: {e}")))?;
 
-        let query_norm = l2_norm(vector);
+        let pointers_t = rtxn
+            .open_table(MEMORY_VECTOR_POINTERS_TABLE)
+            .map_err(|e| SemanticError::Internal(format!("open vector pointers: {e}")))?;
+        let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_bytes);
+        let mut pointers = Vec::new();
+        let mut live = ExactScanLiveness(HashSet::new());
+
+        // Vector costs include pointer lookup, frame grouping, read, open,
+        // decode and frame hit selection. Cosine arithmetic is timed inside
+        // the shared scorer and excluded from those vector costs.
+        let scan_started = std::time::Instant::now();
+        let mut flag_nanos: u64 = 0;
+        let mut vector_nanos: u64 = 0;
+        let mut score_nanos: u64 = 0;
         let mut hits: Vec<(MemoryId, f32)> = Vec::new();
-        // Track whether any live candidate resolved a vector. If the space
-        // had candidates but none resolved, the artifact store is behind the
-        // timeline — fall through to the shared HNSW rather than return an
-        // empty set (the bug this lane previously hit: same-run encodes are
-        // absent from the arena, so every candidate was skipped).
+        // Report metadata candidates and frame placements independently.
         let mut candidates: usize = 0;
         let mut resolved: usize = 0;
+        let mut rows_refused: usize = 0;
         for entry in range {
             let (k, _v) =
                 entry.map_err(|e| SemanticError::Internal(format!("timeline entry: {e}")))?;
             let key = k.value();
-            if key.len() != SPACE_TIMELINE_KEY_LEN {
-                continue;
-            }
-            // Session scope is carried inline in the key (bytes 28..36) —
-            // no extra row lookup needed to honour `session_ids`.
-            if !filters.session_ids.is_empty() {
-                let mut sid = [0u8; 8];
-                sid.copy_from_slice(&key[28..36]);
-                if !filters.session_ids.contains(&u64::from_be_bytes(sid)) {
-                    continue;
-                }
-            }
-            let mut idb = [0u8; 16];
-            idb.copy_from_slice(&key[36..52]);
-            let id = MemoryId::from_raw(u128::from_be_bytes(idb));
-
-            // Tombstone gate: exclude soft-forgotten rows unless requested,
-            // matching the shared-HNSW lane. A missing row means the memory
-            // is gone (hard forget) — skip it.
-            if !filters.include_tombstoned {
-                match memories_t.get(&id.raw().to_be_bytes()) {
-                    Ok(Some(g)) => {
-                        if !g.value().is_active() {
-                            continue;
-                        }
-                    }
-                    Ok(None) => continue,
-                    Err(e) => return Err(SemanticError::Internal(format!("memory row read: {e}"))),
-                }
-            }
-            candidates += 1;
-
-            // Live by-id vector store (redb artifact), NOT the arena mmap:
-            // the arena is empty for anything encoded this run.
-            let Some(v) = crate::memory_artifact::get_artifact_vector(&rtxn, id.to_be_bytes())
-            else {
+            let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key) else {
                 continue;
             };
-            resolved += 1;
-            let cos = cosine_prenorm(vector, query_norm, &v);
-            if cos >= config.similarity_threshold {
-                hits.push((id, cos));
+            // The timeline key supplies session scope without a row lookup.
+            if !filters.session_ids.is_empty()
+                && !filters
+                    .session_ids
+                    .contains(&space_timeline_session_id(key))
+            {
+                continue;
             }
+            let id = MemoryId::from_be_bytes(space_timeline_memory_id(key));
+
+            // The exact scan admits only active memory rows.
+            let flag_started = std::time::Instant::now();
+            let row = memories_t
+                .get(&id.to_be_bytes())
+                .map(|guard| guard.map(|guard| guard.value()));
+            flag_nanos = flag_nanos.saturating_add(
+                u64::try_from(flag_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            let row = match row {
+                Ok(Some(row)) if row.is_active() => row,
+                Ok(_) => continue,
+                Err(e) => return Err(SemanticError::Internal(format!("memory row read: {e}"))),
+            };
+            candidates += 1;
+
+            let vector_started = std::time::Instant::now();
+            let pointer = match pointers_t.get(&id.to_be_bytes()) {
+                Ok(Some(pointer)) => match VectorPointer::from_bytes(pointer.value()) {
+                    Ok(pointer) => Some(pointer),
+                    Err(error) => {
+                        tracing::warn!(?id, %error, "invalid vector pointer; skipping row");
+                        continue;
+                    }
+                },
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(?id, %error, "unreachable vector pointer; skipping row");
+                    continue;
+                }
+            };
+            if row.namespace_id != namespace_id || row.space_id_bytes != space_bytes {
+                // A timeline entry cannot admit another space's payload.
+                rows_refused += 1;
+                resolved += 1;
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                continue;
+            }
+            if let Some(pointer) = pointer {
+                if (pointer.sealed_under == SealedUnder::Subject) != row.subject().is_some() {
+                    // Erasure can remove the subject before reclaiming its
+                    // pointer. Never substitute the space key for that subject.
+                    rows_refused += 1;
+                    resolved += 1;
+                    vector_nanos = vector_nanos.saturating_add(
+                        u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                    continue;
+                }
+                let key = FrameKey {
+                    space: scope.space(),
+                    subject: row.subject(),
+                };
+                live.0.insert(id.raw());
+                pointers.push((id.raw(), pointer, key));
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+                continue;
+            }
+
+            vector_nanos = vector_nanos.saturating_add(
+                u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
         }
 
-        // Fall through to the shared HNSW when live candidates existed but
-        // none had a resolvable vector — the shared graph holds the live
-        // vectors in its pending buffer and will serve them.
-        if candidates > 0 && resolved == 0 {
-            tracing::debug!(
-                target: "brain_ops::semantic_retriever",
-                namespace_id,
-                candidates,
-                "brute-force fallthrough: no candidate vector resolved from artifact store",
-            );
-            return Ok(None);
+        let mut frame_report = ScanReport::default();
+        if !pointers.is_empty() {
+            let vector_started = std::time::Instant::now();
+            if let Some(keys) = store.subject_keys() {
+                let paths = self
+                    .stores
+                    .namespace_paths(namespace_id.into())
+                    .map_err(|e| SemanticError::Internal(format!("frame namespace paths: {e}")))?
+                    .space(scope.space());
+                let reader =
+                    FrameReader::new(&paths, FrameCrypto::new(scope, keys), "memory_embedding");
+                let timer = FrameScoreTimer::start();
+                #[cfg(test)]
+                BEFORE_EXACT_FRAME_SCAN.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
+                let (frame_hits, report) = rescore_with_pointer_refresh(
+                    &reader,
+                    &live,
+                    &pointers,
+                    vector,
+                    config.similarity_threshold,
+                    config.top_k,
+                    |absent| {
+                        let fresh = store
+                            .read_txn()
+                            .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?;
+                        let memories = fresh
+                            .open_table(MEMORIES_TABLE)
+                            .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?;
+                        let mut refreshed = Vec::with_capacity(absent.len());
+                        for &(raw, _) in absent {
+                            let id = MemoryId::from_raw(raw);
+                            let Some(row) = memories
+                                .get(id.to_be_bytes())
+                                .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?
+                            else {
+                                continue;
+                            };
+                            let row = row.value();
+                            if !row.is_active()
+                                || row.namespace_id != namespace_id
+                                || row.space_id_bytes != space_bytes
+                            {
+                                continue;
+                            }
+                            let Some(pointer) =
+                                brain_metadata::memory_vector_pointer_get(&fresh, id)
+                                    .map_err(|e| MemoryPayloadError::Storage(e.to_string()))?
+                            else {
+                                continue;
+                            };
+                            if (pointer.sealed_under == SealedUnder::Subject)
+                                != row.subject().is_some()
+                            {
+                                continue;
+                            }
+                            refreshed.push((
+                                raw,
+                                pointer,
+                                FrameKey {
+                                    space: scope.space(),
+                                    subject: row.subject(),
+                                },
+                            ));
+                        }
+                        #[cfg(test)]
+                        AFTER_EXACT_POINTER_REFRESH.with(|hook| {
+                            let callback = hook.borrow_mut().take();
+                            if let Some(callback) = callback {
+                                callback();
+                            }
+                        });
+                        Ok(refreshed)
+                    },
+                )
+                .map_err(|e| SemanticError::Internal(format!("single-space frame scan: {e}")))?;
+                let frame_score_nanos = timer.nanos();
+                drop(timer);
+                score_nanos = score_nanos.saturating_add(frame_score_nanos);
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos())
+                        .unwrap_or(u64::MAX)
+                        .saturating_sub(frame_score_nanos),
+                );
+                hits.extend(
+                    frame_hits
+                        .into_iter()
+                        .map(|(id, score)| (MemoryId::from_raw(id), score)),
+                );
+                frame_report = report;
+            } else {
+                // No key source refuses every requested frame, just as an
+                // absent payload key refuses a sealed value. No graph fallback.
+                frame_report.frames_refused = pointers
+                    .iter()
+                    .map(|(_, pointer, _)| (pointer.segment, pointer.frame_offset))
+                    .collect::<HashSet<_>>()
+                    .len() as u64;
+                vector_nanos = vector_nanos.saturating_add(
+                    u64::try_from(vector_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
+            // A key refusal is covered: erasure must not send the query to
+            // a shared graph that still holds the refused vectors.
+            resolved += pointers.len();
+            if frame_report.frames_refused > 0 {
+                tracing::warn!(
+                    target: "brain_ops::semantic_retriever",
+                    namespace_id,
+                    frames_refused = frame_report.frames_refused,
+                    "single-space scan: frames did not open; their candidates dropped",
+                );
+            }
         }
+        let scan_micros = scan_started.elapsed().as_micros();
 
         // Exact top-k: sort descending, break ties deterministically on id.
         hits.sort_by(|a, b| {
@@ -412,68 +708,154 @@ impl BrainSemanticRetriever {
         hits.truncate(config.top_k);
         let mut direct = project_memory_hits(hits, config.similarity_threshold);
 
-        // HyPE union — identical in effect to the shared-HNSW path: probe
-        // the question-vector pool with the same query, keep only hits
-        // passing the same metadata filters, and merge best-per-memory
-        // (recall-additive, non-displacing). Dropping this for single-space
-        // queries would regress paraphrase recall — the keystone reason the
-        // brute-force lane lives inside the retriever.
-        if let Some(hype) = self.hype_index.as_ref() {
-            // Reuse the already-open memories table from the direct scan.
-            let space_filter: HashSet<[u8; 16]> =
-                filters.space_ids.iter().map(|a| (*a).into()).collect();
-            let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
-            let created_range = filters.created_at_ms.clone();
-            let session_filter = filters.session_ids.clone();
-            // Thread the planner-escalated ef into the companion probe too —
-            // otherwise it silently falls back to the index default (64) and
-            // can't widen its beam on large/low-selectivity shards the way the
-            // sibling memory probe does. Clamped to the index's ef_search_max
-            // (500), which equals the planner cap, so this never errors.
-            let raw = hype
-                .read()
-                .search_with_ef(vector, config.top_k, Some(config.ef_search))
-                .unwrap_or_default();
-            let filtered: Vec<(MemoryId, f32)> = raw
-                .into_iter()
-                .filter(|(id, score)| {
-                    *score >= config.similarity_threshold && {
-                        memories_t
-                            .get(&id.raw().to_be_bytes())
-                            .ok()
-                            .flatten()
-                            .map(|g| {
-                                memory_row_passes(
-                                    &g.value(),
-                                    namespace_id,
-                                    &space_filter,
-                                    kind_filter,
-                                    created_range.as_ref(),
-                                    &session_filter,
-                                    filters.include_tombstoned,
-                                )
-                            })
-                            .unwrap_or(false)
-                    }
-                })
-                .collect();
-            merge_memory_hits(&mut direct, filtered, config.top_k);
-        }
+        let hype_started = std::time::Instant::now();
+        let matches = self.apply_hype_union(
+            &mut direct,
+            vector,
+            config,
+            filters,
+            &memories_t,
+            (&rtxn, &store),
+        );
+        let hype_micros = hype_started.elapsed().as_micros();
+
+        tracing::debug!(
+            target: "brain_ops::semantic_retriever",
+            namespace_id,
+            candidates,
+            resolved,
+            rows_refused,
+            rows_retried_after_reclamation = frame_report.rows_retried_after_reclamation,
+            frames_opened = frame_report.frames_opened,
+            frames_refused = frame_report.frames_refused,
+            scan_micros,
+            liveness_micros = flag_nanos / 1_000,
+            vector_micros = vector_nanos / 1_000,
+            score_micros = score_nanos / 1_000,
+            hype_micros,
+            "single-space scan stage costs",
+        );
         drop(rtxn);
 
-        Ok(Some(direct))
+        Ok(Some(SemanticRetrieval::new(direct, matches)))
+    }
+
+    /// Union HyPE question-vector hits into a memory lane's direct hits.
+    /// Probes the hypothetical-question pool with the same query vector,
+    /// keeps only hits clearing the threshold and passing the same metadata
+    /// filters the direct lane applied, and merges best-per-memory.
+    /// Recall-additive: a direct hit is never dropped and never demoted.
+    fn apply_hype_union(
+        &self,
+        direct: &mut Vec<RankedItem>,
+        vector: &[f32; VECTOR_DIM],
+        config: &SemanticRetrieverConfig,
+        filters: &SemanticFilters,
+        memories: &redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        (rtxn, store): (&redb::ReadTransaction, &SharedMetadataDb),
+    ) -> HashMap<MemoryId, HypeQuestionId> {
+        let Some(hype) = self.hype_index.as_ref() else {
+            return HashMap::new();
+        };
+        let measure = tracing::enabled!(
+            target: "brain_ops::semantic_retriever",
+            tracing::Level::DEBUG
+        );
+        // The probe includes the index read lock, one question-graph walk,
+        // question-to-memory reduction, sorting, and the memory top-k cut.
+        // The index returns distinct memories; raw question counts stay
+        // inside the index and are not represented by this count.
+        let probe_started = measure.then(std::time::Instant::now);
+        // Thread the planner-escalated ef into the companion probe too —
+        // otherwise it silently falls back to the index default (64) and
+        // cannot widen its beam on large/low-selectivity shards the way the
+        // sibling memory probe does.
+        let mut readers = HashMap::new();
+        let raw = hype
+            .read()
+            .search_with_ef(vector, config.top_k, Some(config.ef_search), |id| {
+                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+            })
+            .unwrap_or_default();
+        let probe_nanos = probe_started
+            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let probe_memories = raw.len();
+        let namespace_id = filters.namespace_id;
+        let filter_started = measure.then(std::time::Instant::now);
+        let space_filter: HashSet<[u8; 16]> =
+            filters.space_ids.iter().map(|a| (*a).into()).collect();
+        let kind_filter = filters.memory_kind.map(memory_kind_to_u8);
+        let created_range = filters.created_at_ms.clone();
+        let session_filter = filters.session_ids.clone();
+        let filter_setup_nanos = filter_started
+            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        // Each returned memory is checked against its row's liveness and
+        // the caller's metadata scope after clearing the score threshold.
+        let mut resolve_nanos: u64 = 0;
+        let filtered: Vec<_> = raw
+            .into_iter()
+            .filter(|(question, score)| {
+                let id = question.memory_id();
+                let resolve_started = measure.then(std::time::Instant::now);
+                let passes = *score >= config.similarity_threshold
+                    && memories
+                        .get(&id.raw().to_be_bytes())
+                        .ok()
+                        .flatten()
+                        .map(|g| {
+                            memory_row_passes(
+                                &g.value(),
+                                namespace_id,
+                                &space_filter,
+                                kind_filter,
+                                created_range.as_ref(),
+                                &session_filter,
+                                filters.include_tombstoned,
+                            )
+                        })
+                        .unwrap_or(false);
+                if let Some(started) = resolve_started {
+                    resolve_nanos = resolve_nanos.saturating_add(
+                        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                passes
+            })
+            .collect();
+        // Merge time includes best-per-memory reduction, direct score
+        // lifting, ordering bridge-only memories, and the final top-k cut.
+        let merge_started = measure.then(std::time::Instant::now);
+        let (contribution, matches) = merge_memory_hits(direct, filtered, config.top_k);
+        if let (Some(probe_nanos), Some(filter_setup_nanos), Some(started)) =
+            (probe_nanos, filter_setup_nanos, merge_started)
+        {
+            let merge_nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            tracing::debug!(
+                target: "brain_ops::semantic_retriever",
+                namespace_id,
+                probe_memories = u64::try_from(probe_memories).unwrap_or(u64::MAX),
+                distinct_memories = u64::try_from(contribution.distinct_memories)
+                    .unwrap_or(u64::MAX),
+                new_memories = u64::try_from(contribution.new_memories).unwrap_or(u64::MAX),
+                added_memories = u64::try_from(contribution.added_memories).unwrap_or(u64::MAX),
+                probe_micros = probe_nanos / 1_000,
+                filter_setup_micros = filter_setup_nanos / 1_000,
+                resolve_micros = resolve_nanos / 1_000,
+                merge_micros = merge_nanos / 1_000,
+                "hype union stage costs",
+            );
+        }
+        matches
     }
 
     fn search_statement(
         &self,
-        vector: &[f32; SEMANTIC_VECTOR_DIM],
+        vector: &[f32; VECTOR_DIM],
         config: &SemanticRetrieverConfig,
         filters: &SemanticFilters,
     ) -> Result<Vec<RankedItem>, SemanticError> {
         let Some(handle) = self.statement_index.as_ref() else {
-            // Statement HNSW corpus may be empty in
-            // v1 until the embedding worker is wired. Silent
-            // empty result, not an error.
+            // An absent statement index contributes no results.
             return Ok(Vec::new());
         };
         // Tenant wall, as the memory lane applies it: the statement HNSW is
@@ -487,15 +869,16 @@ impl BrainSemanticRetriever {
             .saturating_mul(4)
             .clamp(config.top_k, SEMANTIC_EF_SEARCH_MAX);
         let ef = config.ef_search.max(fetch).min(SEMANTIC_EF_SEARCH_MAX);
-        let rtxn = self
-            .metadata
+        let store = self.store(filters.namespace_id)?;
+        let rtxn = store
             .read_txn()
             .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
         let table = rtxn
-            .open_table(STATEMENTS_TABLE)
+            .open_statement_rows()
             .map_err(|e| SemanticError::Internal(format!("open STATEMENTS_TABLE: {e}")))?;
         let space_filter: HashSet<[u8; 16]> =
             filters.space_ids.iter().map(|a| (*a).into()).collect();
+        let session_filter = filters.session_ids.clone();
         let passes = |id: brain_core::StatementId| -> bool {
             let Some(row) = table.get(&id.to_bytes()).ok().flatten() else {
                 return false;
@@ -504,6 +887,12 @@ impl BrainSemanticRetriever {
             row.namespace_id == filters.namespace_id
                 && (filters.include_tombstoned || row.tombstoned == 0)
                 && (space_filter.is_empty() || space_filter.contains(&row.space_id_bytes))
+                // Session scope, as the memory lane applies it: an empty
+                // filter admits every session, otherwise the statement must
+                // carry one of the sessions named. Session `0` is the
+                // selectable "carries no session" value, admitted only when a
+                // filter names it.
+                && (session_filter.is_empty() || session_filter.contains(&row.session_id))
         };
 
         let guard = handle.read();
@@ -545,25 +934,6 @@ impl BrainSemanticRetriever {
         }
         Ok(direct)
     }
-
-    fn merge_and_rerank(
-        &self,
-        memory: Vec<RankedItem>,
-        statement: Vec<RankedItem>,
-        config: &SemanticRetrieverConfig,
-    ) -> Vec<RankedItem> {
-        let mut combined: Vec<RankedItem> = memory.into_iter().chain(statement).collect();
-        combined.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        combined.truncate(config.top_k);
-        for (i, item) in combined.iter_mut().enumerate() {
-            item.rank = (i as u32) + 1;
-        }
-        combined
-    }
 }
 
 impl SemanticRetriever for BrainSemanticRetriever {
@@ -573,8 +943,14 @@ impl SemanticRetriever for BrainSemanticRetriever {
         scope: SemanticScope,
         config: &SemanticRetrieverConfig,
         arena: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
+    ) -> Result<SemanticRetrieval, SemanticError> {
         validate_semantic_filters(&config.filters.0, scope)?;
+        // The cue must come from the model that produced the indexed
+        // vectors. Checked before the embed and before any index read,
+        // so a cross-model query contributes no scores to fusion at all.
+        if let Some(active) = self.active_model_fp {
+            ensure_embedder_match(self.embedder.fingerprint(), active)?;
+        }
         if config.ef_search > SEMANTIC_EF_SEARCH_MAX {
             return Err(SemanticError::QueryParseFailed(format!(
                 "ef_search {} exceeds cap {SEMANTIC_EF_SEARCH_MAX}",
@@ -591,11 +967,13 @@ impl SemanticRetriever for BrainSemanticRetriever {
             // entity-anchored) keeps the shared-HNSW path, so it passes
             // `None` for the arena.
             SemanticScope::Memory => self.search_memory(&vector, config, &config.filters.0, arena),
-            SemanticScope::Statement => self.search_statement(&vector, config, &config.filters.0),
+            SemanticScope::Statement => self
+                .search_statement(&vector, config, &config.filters.0)
+                .map(|items| SemanticRetrieval::new(items, HashMap::new())),
             SemanticScope::Both => {
                 let memory = self.search_memory(&vector, config, &config.filters.0, None)?;
                 let statement = self.search_statement(&vector, config, &config.filters.0)?;
-                Ok(self.merge_and_rerank(memory, statement, config))
+                Ok(memory.map_items(|items| merge_and_rerank(items, statement, config)))
             }
         };
         let search_us = t_search.elapsed().as_micros();
@@ -614,35 +992,23 @@ impl SemanticRetriever for BrainSemanticRetriever {
         result
     }
 
-    fn vector_for(&self, id: brain_core::MemoryId) -> Option<[f32; SEMANTIC_VECTOR_DIM]> {
-        // The exact embedding was persisted by-id at ENCODE, so resolve it from
-        // the artifact store first — a single point lookup, no model forward
-        // pass — exactly as the brute-force lane does. This is called for each
-        // entity-graph walk candidate (a small, capped set) to cue-condition it
-        // by cosine to the query; re-embedding every one on the read hot path
-        // burns the BGE model needlessly.
-        let rtxn = self.metadata.read_txn().ok()?;
-        if let Some(v) = crate::memory_artifact::get_artifact_vector(&rtxn, id.to_be_bytes()) {
-            return Some(v);
-        }
-        // Fallback — a fresh-this-run miss (the artifact row for a memory
-        // encoded this process hasn't been point-persisted yet): reconstruct
-        // from the stored text, the same passage the index was built from. A
-        // missing text row yields `None` → the candidate keeps its structural
-        // graph score (the caller decides how to treat that).
-        let table = rtxn
-            .open_table(brain_metadata::tables::text::TEXTS_TABLE)
-            .ok()?;
-        let row = table.get(&id.to_be_bytes()).ok()??;
-        let text = String::from_utf8_lossy(row.value());
-        self.embedder.embed(&text).ok()
+    fn index_model_fingerprint(&self) -> Option<[u8; 16]> {
+        self.active_model_fp
     }
 
-    fn hype_scores_for_query(
+    fn vector_for(
         &self,
-        query: &[f32; SEMANTIC_VECTOR_DIM],
-        k: usize,
-    ) -> Vec<(MemoryId, f32)> {
+        id: brain_core::MemoryId,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+        let store = self.store(id.namespace().raw())?;
+        let rtxn = store
+            .read_txn()
+            .map_err(|e| SemanticError::Internal(format!("read_txn: {e}")))?;
+        brain_metadata::memory_frames::read_memory_frame(&store, &rtxn, id)
+            .map_err(|_| SemanticError::PayloadUnreadable)
+    }
+
+    fn hype_scores_for_query(&self, query: &[f32; VECTOR_DIM], k: usize) -> Vec<(MemoryId, f32)> {
         // One HNSW probe of the hypothetical-question pool, collapsed to the
         // best cosine per memory. `None` (no HyPE index wired: disabled, or no
         // LLM tier) yields no answer-lead signal — the read path then keeps its
@@ -650,12 +1016,35 @@ impl SemanticRetriever for BrainSemanticRetriever {
         let Some(hype) = self.hype_index.as_ref() else {
             return Vec::new();
         };
-        hype.read().search(query, k).unwrap_or_default()
+        // The score-only probe serves already-admitted candidates and has no caller snapshot.
+        let stores: HashMap<_, _> = self.stores.sweep_namespaces().into_iter().collect();
+        let mut snapshots = HashMap::new();
+        let mut readers = HashMap::new();
+        hype.read()
+            .search(query, k, |id| {
+                let namespace = id.namespace();
+                let store = stores.get(&namespace)?;
+                let snapshot = snapshots.entry(namespace).or_insert_with(|| {
+                    let Ok(rtxn) = store.read_txn() else {
+                        return None;
+                    };
+                    let Ok(memories) = rtxn.open_table(MEMORIES_TABLE) else {
+                        return None;
+                    };
+                    Some((rtxn, memories))
+                });
+                let (rtxn, memories) = snapshot.as_ref()?;
+                committed_question_revision(id, rtxn, memories, store.subject_keys(), &mut readers)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(question, score)| (question.memory_id(), score))
+            .collect()
     }
 
     fn statement_slot_hits_for_query(
         &self,
-        query: &[f32; SEMANTIC_VECTOR_DIM],
+        query: &[f32; VECTOR_DIM],
         k: usize,
     ) -> Vec<(brain_core::StatementId, brain_core::Slot, f32)> {
         // One probe of the per-statement question-bridge pool, collapsed to the
@@ -702,99 +1091,228 @@ fn memory_row_passes(
         }
     }
     if let Some(range) = created_range {
-        let ms = row.created_at_unix_nanos / 1_000_000;
+        let ms = row.ingested_at / 1_000_000;
         if !range.contains(&ms) {
             return false;
         }
     }
-    if !session_filter.is_empty() && !session_filter.contains(&row.session_id) {
-        return false;
-    }
-    true
+    // The session filter is the last predicate: an empty filter admits every
+    // session, otherwise the row must belong to one of the sessions named.
+    session_filter.is_empty() || session_filter.contains(&row.session_id)
 }
 
-/// Union HyPE memory hits into the direct cosine hits, recall-additively
-/// and **non-displacingly**.
-///
-/// Every direct (passage-cosine) hit keeps its position ahead of any
-/// HyPE-only hit: a memory found only through the hypothetical-question
-/// pool is appended *after* all direct hits (in HyPE-score order), never
-/// promoted above one. This is the precision guard — and it is what makes
-/// the HyPE lane query-adaptive without any keyword classification or
-/// tunable threshold:
-///   - a narrow factual query has strong direct hits that fill the head,
-///     so its cue is never pushed out of the window by a HyPE bridge;
-///   - a broad / vocabulary-gap query has few direct hits, so HyPE-only
-///     memories naturally fill the remaining slots and the recall gain is
-///     preserved.
-///
-/// On a collision (a memory surfaced by both lanes) the direct hit keeps
-/// its head position but its score is lifted to the stronger of the two so
-/// downstream fusion sees the better signal. `direct` arrives sorted
-/// descending by cosine; we preserve that order in the head.
-/// When set, HyPE joins the semantic lane as its OWN rank list, fused with
-/// the direct-cosine list by Reciprocal Rank Fusion rather than appended
-/// behind it. RRF is rank-based, so it neutralizes the systematic scale
-/// mismatch between HyPE (question↔query) and direct (passage↔query) cosines
-/// — a HyPE-strong memory can earn a head position on rank agreement instead
-/// of being pinned to the tail. Default OFF: the non-displacing append is the
-/// proven-non-regressive baseline; this lane is measured before defaulting.
-fn hype_rrf_enabled() -> bool {
-    brain_core::RetrievalTuning::active().hype_rrf
+/// Union HyPE hits into the direct cosine hits: recall-additive, and
+/// non-displacing. A memory found only through the
+/// hypothetical-question pool is appended behind every direct hit, in
+/// HyPE-score order, and is never promoted above one; a memory both
+/// lanes surfaced keeps its direct position and takes the stronger of
+/// the two scores, so downstream fusion sees the better signal.
+/// `direct` arrives sorted descending by cosine and that order survives
+/// in the head. The result is truncated to `top_k`.
+/// The same filter narrowed to one space.
+fn narrow_to_space(filters: &SemanticFilters, space: brain_core::SpaceId) -> SemanticFilters {
+    SemanticFilters {
+        space_ids: vec![space],
+        ..filters.clone()
+    }
 }
 
-/// Weight of the HyPE-agreement term in the bounded additive boost. Small by
-/// design: a memory both lanes surface is lifted by at most this fraction of a
-/// full-confidence HyPE hit, so HyPE refines the direct order without letting
-/// a loose bridge match leapfrog a much stronger direct hit.
-const HYPE_BOOST_WEIGHT: f32 = 0.15;
+/// The same filter narrowed to a set of spaces. An empty set is the
+/// namespace-wide scope the lanes read as "any space".
+fn narrow_to_spaces(
+    filters: &SemanticFilters,
+    spaces: Vec<brain_core::SpaceId>,
+) -> SemanticFilters {
+    SemanticFilters {
+        space_ids: spaces,
+        ..filters.clone()
+    }
+}
 
-fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
-    if hype.is_empty() {
-        direct.truncate(top_k);
-        return;
+/// Order the lane's two corpora into the one ranked list fusion consumes.
+///
+/// Each corpus arrives ranked among itself, and the two are interleaved
+/// one for one with the memory taking the earlier slot. The merged list is
+/// never ordered by score across the two corpora: a statement cosine and a
+/// memory cosine are not comparable, because a statement is a single
+/// clause and a memory a whole passage, so the same cue scores
+/// systematically higher against the shorter text. Interleaving bounds
+/// what a statement hit can cost a memory at one rank position, so the
+/// best-matching memory reaches fusion at rank 1 or 2 whatever the
+/// statement corpus scored.
+///
+/// `top_k` therefore takes about half its slots from each corpus, and a
+/// memory is never crowded out of the pool by the statement corpus being
+/// the larger of the two.
+fn merge_and_rerank(
+    memory: Vec<RankedItem>,
+    statement: Vec<RankedItem>,
+    config: &SemanticRetrieverConfig,
+) -> Vec<RankedItem> {
+    let mut combined: Vec<RankedItem> = Vec::with_capacity(memory.len() + statement.len());
+    let mut memory = memory.into_iter();
+    let mut statement = statement.into_iter();
+    loop {
+        let (m, s) = (memory.next(), statement.next());
+        if m.is_none() && s.is_none() {
+            break;
+        }
+        combined.extend(m);
+        combined.extend(s);
     }
-    if hype_rrf_enabled() {
-        merge_memory_hits_rrf(direct, hype, top_k);
-        return;
+    combined.truncate(config.top_k);
+    for (i, item) in combined.iter_mut().enumerate() {
+        item.rank = (i as u32) + 1;
     }
-    // Best HyPE score per memory.
-    let mut hype_by_id: HashMap<MemoryId, f32> = HashMap::new();
-    for (id, score) in hype {
-        hype_by_id
-            .entry(id)
-            .and_modify(|cur| {
-                if score > *cur {
-                    *cur = score;
+    combined
+}
+
+/// Merge the hits several per-space lanes produced into one ranked list.
+///
+/// Each lane reserves `top_k / lanes.len()` answer slots for its best-scoring
+/// distinct hits. A lane with fewer such hits contributes all of them.
+/// Unfilled reservations and the division remainder go to the best scores
+/// across all lanes. When the budget covers every lane, neither the caller's
+/// own space nor the knowledge space can shut the other's distinct hits out.
+/// With more lanes than slots, the reservation is zero and score decides the
+/// entire answer.
+///
+/// An id seen twice keeps its best score and belongs to its first-seen lane
+/// for reservations. The answer is ordered by descending score, with equal
+/// scores keeping first-seen lane and hit order. Ranks are renumbered from 1
+/// for rank fusion. Nothing depends on hash iteration order.
+///
+/// A single lane keeps its order, ranks, and payloads, truncated to `top_k`.
+/// Its order carries the direct / question-bridge structure
+/// [`merge_memory_hits`] built.
+fn merge_space_lanes(mut lanes: Vec<SemanticRetrieval>, top_k: usize) -> SemanticRetrieval {
+    if lanes.len() <= 1 {
+        let only = lanes.pop().unwrap_or_default();
+        if only.items().len() <= top_k {
+            return only;
+        }
+        return only.map_items(|mut items| {
+            items.truncate(top_k);
+            items
+        });
+    }
+    let lane_count = lanes.len();
+    let lane_floor = top_k / lane_count;
+    // Equal scores retain first-seen lane and hit order.
+    let mut seen: HashMap<RankedItemId, usize> = HashMap::new();
+    // Each distinct hit belongs to the first lane that produced it.
+    let mut merged: Vec<(usize, RankedItem, Option<HypeQuestionId>)> = Vec::new();
+    for (lane, hits) in lanes.into_iter().enumerate() {
+        let (items, matches) = hits.into_parts();
+        for mut item in items {
+            let question = match item.id {
+                RankedItemId::Memory(id) => matches.get(&id).copied(),
+                _ => None,
+            };
+            match seen.get(&item.id) {
+                Some(&at) => {
+                    if item.score > merged[at].1.score {
+                        merged[at].1.score = item.score;
+                        merged[at].2 = question;
+                    }
                 }
-            })
-            .or_insert(score);
-    }
-    // Collision: lift a direct hit's score to max(direct, hype) without
-    // moving it, and note which ids are already in the direct head.
-    let mut direct_ids: HashSet<MemoryId> = HashSet::new();
-    for item in direct.iter_mut() {
-        if let RankedItemId::Memory(m) = item.id {
-            direct_ids.insert(m);
-            if let Some(hs) = hype_by_id.get(&m) {
-                if *hs > item.score {
-                    item.score = *hs;
+                None => {
+                    seen.insert(item.id, merged.len());
+                    item.snippet = None;
+                    merged.push((lane, item, question));
                 }
             }
         }
     }
-    // HyPE-only memories (not already in the direct head), descending by
-    // HyPE score, appended after the direct hits.
-    let mut hype_only: Vec<(MemoryId, f32)> = hype_by_id
-        .into_iter()
-        .filter(|(id, _)| !direct_ids.contains(id))
-        .collect();
+    merged.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+    let mut lane_counts = vec![0; lane_count];
+    let mut reserved = vec![false; merged.len()];
+    let mut remaining = top_k;
+    // Each lane reserves its best scores before the shared budget is spent.
+    for (at, (lane, _, _)) in merged.iter().enumerate() {
+        if lane_counts[*lane] < lane_floor {
+            reserved[at] = true;
+            lane_counts[*lane] += 1;
+            remaining -= 1;
+        }
+    }
+    let mut items = Vec::new();
+    let mut matches = HashMap::new();
+    for (at, (_, mut item, question)) in merged.into_iter().enumerate() {
+        if !reserved[at] {
+            if remaining == 0 {
+                continue;
+            }
+            remaining -= 1;
+        }
+        if let Some(question) = question {
+            matches.insert(question.memory_id(), question);
+        }
+        item.rank = u32::try_from(items.len() + 1).unwrap_or(u32::MAX);
+        items.push(item);
+    }
+    SemanticRetrieval::new(items, matches)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HypeUnionContribution {
+    /// Distinct memories surviving the HyPE score and metadata gates.
+    distinct_memories: usize,
+    /// Surviving HyPE memories absent from the direct head before its cut.
+    new_memories: usize,
+    /// HyPE-only memories retained by the final top-k cut.
+    added_memories: usize,
+}
+
+fn merge_memory_hits(
+    direct: &mut Vec<RankedItem>,
+    hype: Vec<(HypeQuestionId, f32)>,
+    top_k: usize,
+) -> (HypeUnionContribution, HashMap<MemoryId, HypeQuestionId>) {
+    if hype.is_empty() {
+        direct.truncate(top_k);
+        return (HypeUnionContribution::default(), HashMap::new());
+    }
+    // Best HyPE score per memory.
+    let mut hype_by_id: HashMap<MemoryId, (HypeQuestionId, f32)> =
+        HashMap::with_capacity(hype.len());
+    for (question, score) in hype {
+        hype_by_id
+            .entry(question.memory_id())
+            .and_modify(|cur| {
+                if score > cur.1 {
+                    *cur = (question, score);
+                }
+            })
+            .or_insert((question, score));
+    }
+    let distinct_memories = hype_by_id.len();
+    let mut matches = HashMap::with_capacity(top_k.min(distinct_memories));
+    // A question contributes to a direct hit only when it lifts the score.
+    for (index, item) in direct.iter_mut().enumerate() {
+        if let RankedItemId::Memory(id) = item.id {
+            if let Some((question, score)) = hype_by_id.remove(&id) {
+                if score > item.score {
+                    item.score = score;
+                    if index < top_k {
+                        matches.insert(id, question);
+                    }
+                }
+            }
+        }
+    }
+    direct.truncate(top_k);
+    let new_memories = hype_by_id.len();
+    let added_memories = new_memories.min(top_k.saturating_sub(direct.len()));
+    let mut hype_only: Vec<_> = hype_by_id.into_values().collect();
     hype_only.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.raw().cmp(&b.0.raw()))
+            .then_with(|| a.0.memory_id().raw().cmp(&b.0.memory_id().raw()))
     });
-    for (id, score) in hype_only {
+    for (question, score) in hype_only.into_iter().take(added_memories) {
+        let id = question.memory_id();
+        matches.insert(id, question);
         direct.push(RankedItem {
             id: RankedItemId::Memory(id),
             rank: 0,
@@ -802,11 +1320,18 @@ fn merge_memory_hits(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, t
             snippet: None,
         });
     }
-    direct.truncate(top_k);
     // Dense 1-based ranks in the new direct-first order.
     for (i, item) in direct.iter_mut().enumerate() {
         item.rank = (i as u32) + 1;
     }
+    (
+        HypeUnionContribution {
+            distinct_memories,
+            new_memories,
+            added_memories,
+        },
+        matches,
+    )
 }
 
 /// Deploy-time gate for occupancy-scaled `ef_search`
@@ -832,13 +1357,11 @@ fn ef_occupancy_enabled() -> bool {
 ///   N, no phantom neighbours), never below `top_k`, and capped at
 ///   `SEMANTIC_EF_SEARCH_MAX` so a huge index pays a bounded cost.
 ///
-/// This function owns the whole decision on purpose. `HnswIndex::resolve_ef`
-/// applies `ef_factor` only when `ef` is `None`, and this caller always passes
-/// `Some(..)` — so until `ef_factor` was threaded through here it could be
-/// configured, documented and validated while changing nothing at all.
+/// This function owns the whole decision. `HnswIndex::resolve_ef` applies
+/// `ef_factor` only when `ef` is `None`, and this caller always passes
+/// `Some(..)`, so the operator's `ef_factor` reaches the probe only here.
 ///
-/// `ef_factor` defaults to 1, making the floor `max(configured_ef, top_k)`,
-/// which is the previous behaviour exactly in both branches.
+/// `ef_factor` defaults to 1, making the floor `max(configured_ef, top_k)`.
 fn resolve_probe_ef(
     configured_ef: usize,
     top_k: usize,
@@ -854,86 +1377,6 @@ fn resolve_probe_ef(
         .max(floor)
         .max(top_k)
         .min(SEMANTIC_EF_SEARCH_MAX)
-}
-
-/// Bounded additive HyPE boost (replaces the old rank-based RRF reorder).
-///
-/// The old RRF variant fused HyPE and direct as equal rank lists (k=60),
-/// which let a topically-loose question-bridge hit outrank a precise direct
-/// hit and displace it from the head — proven to halve accuracy on
-/// conversational queries (the synthesizer weighs the head most). This is the
-/// corrected, **boost-only** form:
-///
-///   - Direct hits are re-scored `cosine + HYPE_BOOST_WEIGHT * hype_agreement`
-///     and re-sorted *among themselves*. A small weight means HyPE can lift a
-///     memory both lanes agree on by a bounded amount, never leapfrog a much
-///     stronger direct hit.
-///   - HyPE-only memories (no direct hit) are appended **after every direct
-///     hit**, in HyPE-score order — recall-additive, but structurally
-///     incapable of outranking any direct hit.
-///
-/// The emitted `score` stays the representative cosine so `confidence` and the
-/// cross-lane fusion that consumes it keep their meaning.
-fn merge_memory_hits_rrf(direct: &mut Vec<RankedItem>, hype: Vec<(MemoryId, f32)>, top_k: usize) {
-    // Best HyPE score per memory.
-    let mut hype_by_id: HashMap<MemoryId, f32> = HashMap::new();
-    for (id, score) in hype {
-        hype_by_id
-            .entry(id)
-            .and_modify(|cur| {
-                if score > *cur {
-                    *cur = score;
-                }
-            })
-            .or_insert(score);
-    }
-
-    // Phase 1: re-order the direct hits by their bounded-boosted score.
-    let direct_ids: HashSet<MemoryId> = direct
-        .iter()
-        .filter_map(|it| match it.id {
-            RankedItemId::Memory(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    direct.sort_by(|a, b| {
-        let boost = |it: &RankedItem| -> f32 {
-            match it.id {
-                RankedItemId::Memory(m) => {
-                    it.score + HYPE_BOOST_WEIGHT * hype_by_id.get(&m).copied().unwrap_or(0.0)
-                }
-                _ => it.score,
-            }
-        };
-        boost(b)
-            .partial_cmp(&boost(a))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Phase 2: append HyPE-only memories after ALL direct hits (recall, never
-    // displacing), in descending HyPE score.
-    let mut hype_only: Vec<(MemoryId, f32)> = hype_by_id
-        .into_iter()
-        .filter(|(id, _)| !direct_ids.contains(id))
-        .collect();
-    hype_only.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.raw().cmp(&b.0.raw()))
-    });
-    for (id, score) in hype_only {
-        direct.push(RankedItem {
-            id: RankedItemId::Memory(id),
-            rank: 0,
-            score,
-            snippet: None,
-        });
-    }
-
-    direct.truncate(top_k);
-    for (i, item) in direct.iter_mut().enumerate() {
-        item.rank = (i as u32) + 1;
-    }
 }
 
 /// Union question-bridge statement hits into the direct statement-cosine
@@ -1018,49 +1461,8 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// L2 norm of a 384-d vector, SIMD-accelerated over 8-wide lanes.
-fn l2_norm(v: &[f32; SEMANTIC_VECTOR_DIM]) -> f32 {
-    use wide::f32x8;
-    let mut acc = f32x8::ZERO;
-    // 384 == 48 * 8, so the whole vector is covered by full lanes.
-    for chunk in v.as_chunks::<8>().0.iter() {
-        let x = f32x8::from([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        acc += x * x;
-    }
-    acc.reduce_add().sqrt()
-}
-
-/// Cosine similarity between the query (with precomputed norm `a_norm`)
-/// and candidate `b`, SIMD-accelerated over 8-wide lanes. Returns 0.0 when
-/// either vector has zero magnitude (degenerate — never a real match).
-fn cosine_prenorm(
-    a: &[f32; SEMANTIC_VECTOR_DIM],
-    a_norm: f32,
-    b: &[f32; SEMANTIC_VECTOR_DIM],
-) -> f32 {
-    use wide::f32x8;
-    let mut dot = f32x8::ZERO;
-    let mut bsq = f32x8::ZERO;
-    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
-        let va = f32x8::from([ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], ca[6], ca[7]]);
-        let vb = f32x8::from([cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]]);
-        dot += va * vb;
-        bsq += vb * vb;
-    }
-    let b_norm = bsq.reduce_add().sqrt();
-    let denom = a_norm * b_norm;
-    if denom <= f32::EPSILON {
-        return 0.0;
-    }
-    dot.reduce_add() / denom
-}
-
 fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {
-    // Mirror brain-metadata::tables::memory::memory_kind_to_u8
-    // (which is `pub(crate)` so we duplicate the 3-arm match
-    // here rather than expose it crate-wide).
+    // The same byte per kind as brain-metadata's memory table.
     match kind {
         brain_core::MemoryKind::Episodic => 0,
         brain_core::MemoryKind::Semantic => 1,
@@ -1070,3 +1472,136 @@ fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hype_union_stage_cost_tests {
+    use super::{HypeQuestionId, HypeUnionContribution, MemoryId, RankedItem, RankedItemId};
+
+    fn merge_memory_hits(
+        direct: &mut Vec<RankedItem>,
+        hits: Vec<(MemoryId, f32)>,
+        top_k: usize,
+    ) -> HypeUnionContribution {
+        let hits = hits
+            .into_iter()
+            .map(|(id, score)| (HypeQuestionId::new(id, 1, 0), score))
+            .collect();
+        super::merge_memory_hits(direct, hits, top_k).0
+    }
+
+    #[must_use]
+    fn direct_memory(id: MemoryId, score: f32) -> RankedItem {
+        RankedItem {
+            id: RankedItemId::Memory(id),
+            rank: 1,
+            score,
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn counts_distinct_novel_and_retained_memories_after_reduction() {
+        let shared = MemoryId::from_raw(1);
+        let stronger = MemoryId::from_raw(2);
+        let weaker = MemoryId::from_raw(3);
+        let mut direct = vec![direct_memory(shared, 0.5)];
+        let contribution = merge_memory_hits(
+            &mut direct,
+            vec![
+                (shared, 0.75),
+                (stronger, 0.6),
+                (stronger, 0.9),
+                (weaker, 0.8),
+            ],
+            2,
+        );
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 3,
+                new_memories: 2,
+                added_memories: 1,
+            },
+        );
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.75);
+        assert_eq!(direct[0].rank, 1);
+        assert_eq!(direct[1].id, RankedItemId::Memory(stronger));
+        assert_eq!(direct[1].score, 0.9);
+        assert_eq!(direct[1].rank, 2);
+        assert!(direct
+            .iter()
+            .all(|hit| hit.id != RankedItemId::Memory(weaker)));
+    }
+
+    #[test]
+    fn full_direct_head_refuses_novel_memories_but_lifts_shared_scores() {
+        let shared = MemoryId::from_raw(1);
+        let novel = MemoryId::from_raw(2);
+        let mut direct = vec![direct_memory(shared, 0.5)];
+        let contribution = merge_memory_hits(&mut direct, vec![(shared, 0.75), (novel, 0.9)], 1);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 2,
+                new_memories: 1,
+                added_memories: 0,
+            },
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.75);
+    }
+
+    #[test]
+    fn shared_memories_have_no_novel_contribution_and_are_never_demoted() {
+        let shared = MemoryId::from_raw(1);
+        let mut direct = vec![direct_memory(shared, 0.9)];
+        let contribution = merge_memory_hits(&mut direct, vec![(shared, 0.5)], 2);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 1,
+                new_memories: 0,
+                added_memories: 0,
+            },
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, RankedItemId::Memory(shared));
+        assert_eq!(direct[0].score, 0.9);
+    }
+
+    #[test]
+    fn zero_budget_refuses_every_memory_without_underflow() {
+        let mut direct = vec![direct_memory(MemoryId::from_raw(1), 0.5)];
+        let contribution = merge_memory_hits(&mut direct, vec![(MemoryId::from_raw(2), 0.9)], 0);
+
+        assert_eq!(
+            contribution,
+            HypeUnionContribution {
+                distinct_memories: 1,
+                new_memories: 1,
+                added_memories: 0,
+            },
+        );
+        assert!(direct.is_empty());
+    }
+
+    #[test]
+    fn empty_hype_reports_no_contribution_and_preserves_the_direct_cut() {
+        let mut direct = vec![direct_memory(MemoryId::from_raw(1), 0.5)];
+        let contribution = merge_memory_hits(&mut direct, Vec::new(), 0);
+
+        assert_eq!(contribution, HypeUnionContribution::default());
+        assert!(direct.is_empty());
+        assert_eq!(
+            merge_memory_hits(&mut direct, Vec::new(), 2),
+            HypeUnionContribution::default(),
+        );
+        assert!(direct.is_empty());
+    }
+}

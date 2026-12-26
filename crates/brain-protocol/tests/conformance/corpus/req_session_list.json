@@ -1,3 +1,7 @@
 {
-  "limit": 50
+  "envelope": {},
+  "body": {
+    "limit": 50,
+    "cursor": []
+  }
 }

@@ -114,51 +114,54 @@ impl PredicateGcWorker {
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
-        let metadata = ctx.ops.executor.metadata.as_ref();
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("predicate gc wtxn: {e}")))?;
+        let mut reclaimed = 0usize;
+        for metadata in ctx.ops.executor.stores.sweep_targets() {
+            let wtxn = metadata
+                .write_txn()
+                .map_err(|e| WorkerError::Internal(format!("predicate gc wtxn: {e}")))?;
 
-        // One bounded pass per cycle. A failure warns and retries next tick
-        // rather than poisoning the scheduler — the txn drops unwritten.
-        let summary: PredicateReclaimSummary = match predicate_reclaim_orphans(
-            &wtxn,
-            now_ns,
-            self.grace_nanos,
-            self.config.batch_size,
-            self.dry_run,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
+            // One bounded pass per cycle. A failure warns and retries next tick
+            // rather than poisoning the scheduler — the txn drops unwritten.
+            let summary: PredicateReclaimSummary = match predicate_reclaim_orphans(
+                &wtxn,
+                now_ns,
+                self.grace_nanos,
+                self.config.batch_size,
+                self.dry_run,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "brain_workers::predicate_gc",
+                        error = %e,
+                        "predicate gc failed; retrying next tick",
+                    );
+                    continue;
+                }
+            };
+            wtxn.commit()
+                .map_err(|e| WorkerError::Internal(format!("predicate gc commit: {e}")))?;
+            reclaimed = reclaimed.saturating_add(summary.reclaimed);
+
+            if summary.reclaimed > 0 {
+                tracing::info!(
                     target: "brain_workers::predicate_gc",
-                    error = %e,
-                    "predicate gc failed; retrying next tick",
+                    examined = summary.examined,
+                    reclaimed = summary.reclaimed,
+                    still_referenced = summary.still_referenced,
+                    dry_run = self.dry_run,
+                    "predicate gc: coined predicates no live statement used",
                 );
-                return Ok(0);
+            } else {
+                tracing::debug!(
+                    target: "brain_workers::predicate_gc",
+                    examined = summary.examined,
+                    still_referenced = summary.still_referenced,
+                    "predicate gc tick (nothing orphaned)",
+                );
             }
-        };
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("predicate gc commit: {e}")))?;
-
-        if summary.reclaimed > 0 {
-            tracing::info!(
-                target: "brain_workers::predicate_gc",
-                examined = summary.examined,
-                reclaimed = summary.reclaimed,
-                still_referenced = summary.still_referenced,
-                dry_run = self.dry_run,
-                "predicate gc: coined predicates no live statement used",
-            );
-        } else {
-            tracing::debug!(
-                target: "brain_workers::predicate_gc",
-                examined = summary.examined,
-                still_referenced = summary.still_referenced,
-                "predicate gc tick (nothing orphaned)",
-            );
         }
-        Ok(summary.reclaimed)
+        Ok(reclaimed)
     }
 }
 

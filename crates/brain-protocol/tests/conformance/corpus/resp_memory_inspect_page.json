@@ -1,0 +1,603 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 40,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "memory_id": 554597137599862185103829696512,
+    "text": "niraj works on brain",
+    "artifact": {
+      "vector": [
+        0.1,
+        -0.2,
+        0.3,
+        0.4
+      ],
+      "record": {
+        "memory_id": 554597137599862185103829696512,
+        "kind": 0,
+        "salience": 0.5,
+        "ingested_at": 1700000000123000000,
+        "created_at": {
+          "value": {
+            "Civil": {
+              "year": 2022,
+              "month": 11,
+              "day": 11,
+              "hour": 0,
+              "minute": 6,
+              "second": 0,
+              "nanosecond": 0
+            }
+          },
+          "precision": "Minute",
+          "zone": null
+        },
+        "vector_dim": 384,
+        "text_len": 20,
+        "lsn": 42
+      },
+      "keyword_fields": [
+        {
+          "field": "memory_text",
+          "terms": [
+            "niraj",
+            "brain",
+            "works"
+          ]
+        }
+      ],
+      "graph": {
+        "nodes": [
+          {
+            "id": [
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68
+            ],
+            "name": "niraj",
+            "kind": "entity",
+            "type_qname": "org:person"
+          }
+        ],
+        "edges": [
+          {
+            "source": [
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68,
+              68
+            ],
+            "target": [
+              0,
+              0,
+              0,
+              7,
+              0,
+              0,
+              0,
+              0,
+              0,
+              42,
+              0,
+              0,
+              0,
+              3,
+              0,
+              0
+            ],
+            "predicate": "org:works_on",
+            "kind": "statement",
+            "confidence": 0.9
+          }
+        ]
+      }
+    },
+    "links": {
+      "rows": [
+        {
+          "kind": 0,
+          "direction": 0,
+          "peer": 33059591799037110662230,
+          "weight": 1.0,
+          "created_at_unix_nanos": 1700000000000000000,
+          "annotation": null
+        },
+        {
+          "kind": 5,
+          "direction": 1,
+          "peer": 33059591799037110662230,
+          "weight": 0.5,
+          "created_at_unix_nanos": 1700000000000000001,
+          "annotation": "manually asserted"
+        }
+      ],
+      "total": 2,
+      "truncated": false
+    },
+    "questions": {
+      "rows": [
+        {
+          "ordinal": 0,
+          "text": "What does niraj work on?",
+          "source": "hyde"
+        }
+      ],
+      "total": 1,
+      "truncated": false
+    },
+    "pending": [
+      "statements",
+      "entities",
+      "relations",
+      "keywords",
+      "indexing",
+      "exchange"
+    ],
+    "source_context": {
+      "created_at": {
+        "value": {
+          "Civil": {
+            "year": 2022,
+            "month": 11,
+            "day": 11,
+            "hour": 0,
+            "minute": 6,
+            "second": 0,
+            "nanosecond": 0
+          }
+        },
+        "precision": "Minute",
+        "zone": null
+      },
+      "creator": "alice",
+      "submitter": "archive-import",
+      "audience": [
+        {
+          "agent": "Bo",
+          "primary": true
+        },
+        {
+          "agent": "Chen",
+          "primary": false
+        }
+      ],
+      "source": {
+        "id": "note-42",
+        "title": "Observations",
+        "part_of": "journal-7"
+      },
+      "attachments": [
+        {
+          "text": "Observation",
+          "media_type": "image/png"
+        }
+      ],
+      "lang": "en",
+      "region": "US",
+      "segments": [
+        {
+          "span": {
+            "start": 0,
+            "end": 20
+          },
+          "created_at": {
+            "value": {
+              "Instant": 1667000000000000000
+            },
+            "precision": "Second",
+            "zone": {
+              "offset": 0
+            }
+          },
+          "creator": "Morgan"
+        }
+      ]
+    },
+    "assertion_inspect": {
+      "assertions": {
+        "rows": [
+          {
+            "assertion_id": {
+              "memory_id": 554597137599862185103829696512,
+              "generation": 5,
+              "ordinal": 1
+            },
+            "schema_generation_id": [
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102
+            ],
+            "text": "Niraj works on Brain.",
+            "span": {
+              "start": 0,
+              "end": 20
+            },
+            "kind": "state",
+            "predicate": {
+              "base_form": "work",
+              "definition": "perform work",
+              "text": "works",
+              "span": {
+                "start": 6,
+                "end": 11
+              },
+              "lang": "en",
+              "resolution": "open",
+              "symmetric": false
+            },
+            "roles": [
+              {
+                "slot": "subject",
+                "value": {
+                  "entity": {
+                    "id": [
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68,
+                      68
+                    ],
+                    "text": "niraj"
+                  }
+                },
+                "citation": {
+                  "span": {
+                    "start": 0,
+                    "end": 5
+                  }
+                },
+                "schema_role": null,
+                "reference": {
+                  "span": {
+                    "start": 0,
+                    "end": 5
+                  },
+                  "label": "named",
+                  "resolution": {
+                    "basis": "composer"
+                  }
+                }
+              }
+            ],
+            "circumstances": [],
+            "polarity": "positive",
+            "modality": "actual",
+            "recurrence": "single",
+            "attribution": [],
+            "links": [],
+            "nested": false,
+            "fallback": "open"
+          }
+        ],
+        "total": 2,
+        "next": [
+          1,
+          0,
+          0,
+          1,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          49,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          46,
+          72,
+          84,
+          81,
+          84,
+          123,
+          72,
+          122,
+          151,
+          0,
+          24,
+          97,
+          48,
+          146,
+          73,
+          119
+        ]
+      },
+      "receipt": {
+        "schema_generation_id": [
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102,
+          102
+        ],
+        "detect": {
+          "completed": {
+            "findings": {
+              "rows": [],
+              "total": 0
+            }
+          }
+        },
+        "compose": {
+          "completed": {
+            "used": {
+              "rows": [],
+              "total": 0
+            },
+            "unused": {
+              "rows": [],
+              "total": 0
+            },
+            "outcomes": {
+              "rows": [
+                {
+                  "ordinal": 1,
+                  "outcome": "decoded"
+                }
+              ],
+              "total": 2,
+              "next": [
+                1,
+                4,
+                0,
+                1,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                49,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                66,
+                145,
+                1,
+                188,
+                1,
+                249,
+                33,
+                29,
+                68,
+                11,
+                181,
+                15,
+                136,
+                84,
+                58,
+                157,
+                166
+              ]
+            }
+          }
+        },
+        "admit": {
+          "completed": {
+            "outcomes": {
+              "rows": [
+                {
+                  "ordinal": 1,
+                  "disposition": {
+                    "admitted": {
+                      "memory_id": 554597137599862185103829696512,
+                      "generation": 5,
+                      "ordinal": 1
+                    }
+                  }
+                }
+              ],
+              "total": 1
+            },
+            "downgrades": {
+              "rows": [],
+              "total": 0
+            },
+            "diagnostics": {
+              "rows": [],
+              "total": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}
