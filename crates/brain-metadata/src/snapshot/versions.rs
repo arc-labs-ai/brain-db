@@ -269,33 +269,93 @@ fn latest_stamp(
         .map(|(key, _)| key.value().1))
 }
 
+struct PublicationWriter<'txn> {
+    table: Table<'txn, PublicationKey, ()>,
+    scope: ScopeKey,
+    frontier: Option<RecordStamp>,
+}
+
+impl<'txn> PublicationWriter<'txn> {
+    fn open(txn: &'txn WriteTransaction, scope: ScopeKey) -> Result<Self, VersionStoreError> {
+        let table = txn.open_table(PUBLICATIONS)?;
+        let frontier = latest_stamp(&table, scope, MAX_STAMP)?.map(stamp);
+        Ok(Self {
+            table,
+            scope,
+            frontier,
+        })
+    }
+
+    fn require_next(&self, record: RecordStamp) -> Result<(), VersionStoreError> {
+        if self
+            .frontier
+            .is_some_and(|last| last.followed_by(record) != Some(record))
+        {
+            return Err(VersionStoreError::OutOfOrder);
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, record: RecordStamp) -> Result<(), StorageError> {
+        self.table.insert((self.scope, stamp_key(record)), ())?;
+        self.frontier = Some(record);
+        Ok(())
+    }
+}
+
+/// Record an applied WAL member that may have no versioned row changes.
+pub fn publish_record(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    record: RecordStamp,
+    retain_from: u64,
+) -> Result<(), VersionStoreError> {
+    let reclaim_due = {
+        let mut publications = PublicationWriter::open(txn, scope_key(scope))?;
+        publications.require_next(record)?;
+        publications.insert(record)?;
+        let mut aged = publications.table.range(publication_range(
+            publications.scope,
+            stamp_key(RecordStamp::wall_cutoff(retain_from)),
+        ))?;
+        // Preserve the newest position at or before the floor.
+        aged.next_back().transpose()?.is_some() && aged.next().transpose()?.is_some()
+    };
+    if reclaim_due {
+        let floor = txn
+            .open_table(FLOORS)?
+            .get(scope_key(scope))?
+            .map_or(retain_from, |floor| floor.value().max(retain_from));
+        // Each applied member adds one publication and pays for one removal.
+        VersionReclaim::through(txn, scope, floor, 1)?;
+    }
+    Ok(())
+}
+
 /// Writes a space's versions inside the caller's metadata transaction.
 /// The caller must abort the transaction on a storage error.
 pub struct VersionWriter<'txn> {
     scope: RowScope,
     key: ScopeKey,
-    frontier: Option<RecordStamp>,
     last_written: Option<RecordStamp>,
     heads: Table<'txn, HeadKey, StampKey>,
     headers: Table<'txn, VersionKey, Header>,
     payloads: Table<'txn, VersionKey, &'static [u8]>,
-    publications: Table<'txn, PublicationKey, ()>,
+    publications: PublicationWriter<'txn>,
     closings: Table<'txn, ClosingKey, ()>,
 }
 
 impl<'txn> VersionWriter<'txn> {
     pub fn open(txn: &'txn WriteTransaction, scope: RowScope) -> Result<Self, VersionStoreError> {
         let key = scope_key(scope);
-        let publications = txn.open_table(PUBLICATIONS)?;
         Ok(Self {
             scope,
             key,
-            frontier: latest_stamp(&publications, key, MAX_STAMP)?.map(stamp),
             last_written: None,
             heads: txn.open_table(HEADS)?,
             headers: txn.open_table(HEADERS)?,
             payloads: txn.open_table(PAYLOADS)?,
-            publications,
+            publications: PublicationWriter::open(txn, key)?,
             closings: txn.open_table(CLOSINGS)?,
         })
     }
@@ -312,12 +372,8 @@ impl<'txn> VersionWriter<'txn> {
         payload: &[u8],
     ) -> Result<VersionId, VersionStoreError> {
         let new_publication = self.last_written != Some(record);
-        if new_publication
-            && self
-                .frontier
-                .is_some_and(|last| last.followed_by(record) != Some(record))
-        {
-            return Err(VersionStoreError::OutOfOrder);
+        if new_publication {
+            self.publications.require_next(record)?;
         }
         if matches!(row, VersionRow::Memory(id) if id.namespace() != self.scope.namespace())
             || matches!(disposition, VersionDisposition::Superseded { by: VersionRow::Memory(id) }
@@ -367,8 +423,7 @@ impl<'txn> VersionWriter<'txn> {
         }
         self.heads.insert(head, start)?;
         if new_publication {
-            self.publications.insert((self.key, start), ())?;
-            self.frontier = Some(record);
+            self.publications.insert(record)?;
             self.last_written = Some(record);
         }
         Ok(id)

@@ -15,7 +15,7 @@ use brain_core::{MemoryId, StatementId};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 
 use crate::checkpoint_durability::CommitMode;
-use crate::snapshot::RecordStamp;
+use crate::snapshot::{publish_record, RecordStamp};
 use crate::tables::{
     apply_memory_count_delta,
     scope::RowScope,
@@ -476,6 +476,8 @@ impl StatementWriteTransaction {
                 None => incoming,
             };
             let at = effective.recorded_at();
+            let retain_from = at.saturating_sub(self.history_retention.max_age_nanos().get());
+            publish_record(&self.txn, scope, effective, retain_from).map_err(storage_error)?;
             self.publication.set(Some(RecordPublication {
                 scope,
                 position: (at, lsn, ordinal),
@@ -868,6 +870,134 @@ mod tests {
     };
     use redb::ReadableTableMetadata;
     use std::sync::Mutex;
+
+    #[test]
+    fn record_cutoff_includes_publications_without_row_images() {
+        use crate::VersionRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.redb");
+        let db = MetadataDb::open(&path).unwrap();
+        let scope = RowScope::from_bytes(1, [1; 16]);
+        let neighbors = [
+            RowScope::from_bytes(2, scope.space_id_bytes),
+            RowScope::from_bytes(scope.namespace_id, [2; 16]),
+        ];
+        let first = db.statement_write_txn().unwrap();
+        first
+            .stage_record_publication(scope, Lsn(4), 0, 10)
+            .unwrap();
+        first.commit().unwrap();
+        let pinned = db.read_txn().unwrap();
+
+        let batch = db.statement_write_txn().unwrap();
+        batch
+            .stage_record_publication(scope, Lsn(5), 0, 20)
+            .unwrap();
+        batch
+            .stage_record_publication(scope, Lsn(5), 2, 20)
+            .unwrap();
+        batch.commit().unwrap();
+        for neighbor in neighbors {
+            let txn = db.statement_write_txn().unwrap();
+            txn.stage_record_publication(neighbor, Lsn(6), 0, 19)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        let pinned_head = VersionRead::open(&pinned, scope, None).unwrap().record();
+        drop(pinned);
+        drop(db);
+        let reopened = MetadataDb::open(&path).unwrap();
+        let read = reopened.read_txn().unwrap();
+        let cutoff = |scope, at| VersionRead::open(&read, scope, Some(at)).unwrap().record();
+        assert_eq!(cutoff(scope, 9), None);
+        assert_eq!(cutoff(scope, 10), Some(RecordStamp::new(10, 4, 0)));
+        assert_eq!(cutoff(scope, 19), pinned_head);
+        assert_eq!(cutoff(scope, 20), Some(RecordStamp::new(20, 5, 2)));
+        assert_eq!(pinned_head, Some(RecordStamp::new(10, 4, 0)));
+        for neighbor in neighbors {
+            assert_eq!(cutoff(neighbor, 18), None);
+            assert_eq!(cutoff(neighbor, 20), Some(RecordStamp::new(19, 6, 0)));
+        }
+    }
+
+    #[test]
+    fn record_cutoff_excludes_aborted_and_clock_only_frames() {
+        use crate::VersionRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let scope = RowScope::from_bytes(1, [1; 16]);
+        let first = db.statement_write_txn().unwrap();
+        first
+            .stage_record_publication(scope, Lsn(1), 0, 10)
+            .unwrap();
+        first.commit().unwrap();
+        let aborted = db.statement_write_txn().unwrap();
+        aborted
+            .stage_record_publication(scope, Lsn(2), 0, 40)
+            .unwrap();
+        aborted.abort().unwrap();
+        db.statement_write_txn()
+            .unwrap()
+            .commit_empty_record_frame(scope, Lsn(3), 30)
+            .unwrap();
+
+        let read = db.read_txn().unwrap();
+        let version = VersionRead::open(&read, scope, None).unwrap();
+        assert_eq!(version.record(), Some(RecordStamp::new(10, 1, 0)));
+
+        let next = db.statement_write_txn().unwrap();
+        assert_eq!(
+            next.stage_record_publication(scope, Lsn(4), 0, 20).unwrap(),
+            30
+        );
+        next.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        let cutoff = |at| VersionRead::open(&read, scope, Some(at)).unwrap().record();
+        assert_eq!(cutoff(29), Some(RecordStamp::new(10, 1, 0)));
+        assert_eq!(cutoff(30), Some(RecordStamp::new(30, 4, 0)));
+        assert_eq!(cutoff(40), Some(RecordStamp::new(30, 4, 0)));
+    }
+
+    #[test]
+    fn publication_retention_keeps_the_cutoff_anchor() {
+        use std::num::{NonZeroU32, NonZeroU64};
+
+        use crate::{VersionRead, VersionStoreError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let retention = HistoryRetention::new(NonZeroU32::MIN, NonZeroU64::new(10).unwrap());
+        let db = MetadataDb::open(dir.path().join("records.redb"))
+            .unwrap()
+            .with_history_retention(retention);
+        let scope = RowScope::from_bytes(1, [1; 16]);
+        for (lsn, at) in [8, 9, 12, 30].into_iter().enumerate() {
+            let txn = db.statement_write_txn().unwrap();
+            txn.stage_record_publication(scope, Lsn(lsn as u64 + 1), 0, at)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let longer = HistoryRetention::new(NonZeroU32::MIN, NonZeroU64::new(18).unwrap());
+        let db = db.with_history_retention(longer);
+        let txn = db.statement_write_txn().unwrap();
+        txn.stage_record_publication(scope, Lsn(5), 0, 31).unwrap();
+        txn.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        assert!(matches!(
+            VersionRead::open(&read, scope, Some(19)),
+            Err(VersionStoreError::BeforeFloor {
+                cutoff: 19,
+                floor: 20
+            })
+        ));
+        let anchor = VersionRead::open(&read, scope, Some(20)).unwrap();
+        assert_eq!(anchor.record(), Some(RecordStamp::new(12, 3, 0)));
+        let head = VersionRead::open(&read, scope, None).unwrap();
+        assert_eq!(head.record(), Some(RecordStamp::new(31, 5, 0)));
+    }
 
     const POSTINGS: TableDefinition<'static, [u8; 16], u32> =
         TableDefinition::new("statement_maintenance_test_postings");
