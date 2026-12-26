@@ -8,6 +8,8 @@
 //! sequence before C5-medium can use it. C5-medium requires the applied
 //! sequence in its records snapshot to equal the pinned view's sequence.
 
+use std::ops::Bound::{Excluded, Unbounded};
+
 use brain_core::MemoryId;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -24,6 +26,10 @@ const MEMORY_IVF_DEAD: TableDefinition<u32, u64> = TableDefinition::new("__memor
 /// Singleton space erasure epoch used to validate manifest publication.
 const MEMORY_IVF_ERASURE_EPOCH: TableDefinition<(), u64> =
     TableDefinition::new("__memory_ivf_erasure_epoch");
+
+/// Pending re-centring work, one row per list with its latest touching epoch.
+const MEMORY_IVF_ERASURE_LISTS: TableDefinition<u32, u64> =
+    TableDefinition::new("__memory_ivf_erasure_lists");
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryIvfListError {
@@ -62,6 +68,7 @@ pub fn materialize(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     wtxn.open_table(MEMORY_IVF_APPLIED)?;
     wtxn.open_table(MEMORY_IVF_DEAD)?;
     wtxn.open_table(MEMORY_IVF_ERASURE_EPOCH)?;
+    wtxn.open_table(MEMORY_IVF_ERASURE_LISTS)?;
     Ok(())
 }
 
@@ -120,6 +127,44 @@ pub fn erasure_epoch_for_write(wtxn: &WriteTransaction) -> Result<u64, MemoryIvf
     let table = wtxn.open_table(MEMORY_IVF_ERASURE_EPOCH)?;
     let epoch = table.get(())?.map_or(0, |row| row.value());
     Ok(epoch)
+}
+
+/// Checkpoint the lists these memories touched before the hard-forget
+/// cascade removes their membership. Repeated touches update one row.
+pub fn checkpoint_erasure_lists(
+    wtxn: &WriteTransaction,
+    memories: &[MemoryId],
+) -> Result<(), MemoryIvfListError> {
+    if memories.is_empty() {
+        return Ok(());
+    }
+    let epoch = erasure_epoch_for_write(wtxn)?;
+    let placements = wtxn.open_table(MEMORY_IVF_LIST)?;
+    let mut pending = wtxn.open_table(MEMORY_IVF_ERASURE_LISTS)?;
+    for memory in memories {
+        if let Some(row) = placements.get(memory.to_be_bytes())? {
+            let (list, _) = row.value();
+            pending.insert(list, epoch)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read a page of pending list IDs and their latest touching epochs in list
+/// order. Finishing the subject sweep leaves these rows for re-centring.
+pub fn pending_erasure_lists(
+    rtxn: &ReadTransaction,
+    after: Option<u32>,
+    limit: usize,
+) -> Result<Vec<(u32, u64)>, MemoryIvfListError> {
+    let table = rtxn.open_table(MEMORY_IVF_ERASURE_LISTS)?;
+    let rows = table.range((after.map_or(Unbounded, Excluded), Unbounded))?;
+    rows.take(limit)
+        .map(|row| {
+            let (list, epoch) = row?;
+            Ok((list.value(), epoch.value()))
+        })
+        .collect()
 }
 
 /// Placements and list rewrites belonging to one published manifest sequence.

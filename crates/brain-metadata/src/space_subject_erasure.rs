@@ -53,7 +53,9 @@ use crate::space_link::{unlink_derived_memory_edges, SpaceLinkError};
 use crate::tables::edge::ScopedEdgeWriter;
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
-use crate::tables::memory_ivf_list::{advance_erasure_epoch, MemoryIvfListError};
+use crate::tables::memory_ivf_list::{
+    advance_erasure_epoch, checkpoint_erasure_lists, MemoryIvfListError,
+};
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::vector_pointer::{mark_reclaim_identity_changed, VectorPointerOpError};
@@ -95,8 +97,8 @@ pub enum SpaceSubjectErasureError {
     Steps { lsn: Lsn },
     #[error("subject erasure progress: {0}")]
     Progress(#[source] redb::Error),
-    #[error("disk IVF erasure epoch: {0}")]
-    IvfEpoch(#[from] MemoryIvfListError),
+    #[error("disk IVF erasure checkpoint: {0}")]
+    IvfCheckpoint(#[from] MemoryIvfListError),
     #[error("memory rows: {0}")]
     Store(#[from] redb::Error),
     #[error("vector reclaim watch: {0}")]
@@ -331,6 +333,7 @@ pub fn space_subject_sweep<R: WriteOnceReplica>(
     let writer =
         ScopedEdgeWriter::new(txn, scope, erased.identity).map_err(SpaceLinkError::from)?;
     let unlinked = unlink_derived_memory_edges(txn, &writer, &named)?;
+    checkpoint_erasure_lists(txn, &named)?;
     hard_forget(records, txn, erased, namespace, &named, position)?;
     unname(txn, scope, &named)?;
     let left = NonZeroUsize::new(limit.get() - named.len());

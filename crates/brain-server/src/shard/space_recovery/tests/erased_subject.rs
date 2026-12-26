@@ -58,7 +58,7 @@ fn subject_encode(
     let mut source = GenerationRootKeys::new(identity, &mut generation, ring.as_ref()).unwrap();
     let keys = PayloadKeys::admit(&mut source, binding, Some(subject())).unwrap();
     let space = identity.space();
-    let request = RequestId::from([5; 16]);
+    let request = RequestId::from(memory.to_be_bytes());
     let write = Write::single(
         WriteId::from_request(request, space),
         space,
@@ -478,23 +478,36 @@ fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
     })
 }
 
-/// A derivation record naming the erased subject in one entry and the space
-/// in another: the boot applies the tenant entry, leaves out the subject's,
-/// and converges to the live erasure's state.
 #[test]
-fn subject_erasure_recovers_from_every_committed_step_with_the_same_epoch() {
-    use brain_metadata::tables::memory_ivf_list::erasure_epoch;
+fn hard_forget_checkpoints_each_touched_ivf_list_once_across_crash_and_replay() {
+    use brain_metadata::tables::memory_ivf_list::{
+        commit_placements, erasure_epoch, pending_erasure_lists, placement, PlacementCommit,
+    };
     use brain_metadata::tables::vector_pointer::memory_vector_pointer_get;
     use brain_metadata::{GenerationSubjectErased, SubjectSweep, SubjectSweepLimit};
 
-    // Two memories with a one-memory bound fill two steps. A third step completes the record.
-    for committed_steps in [None, Some(0), Some(1), Some(2), Some(3)] {
+    // Three placed memories touch two lists; the fourth is still pending.
+    let lists = [Some(2), Some(2), Some(7), None];
+    let steps = lists.len() + 1;
+    for committed_steps in std::iter::once(None).chain((0..=steps).map(Some)) {
         let fixture = Fixture::new();
         let recovery =
             || SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
         let (first, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
-        let second = subject_encode(&fixture, identity, binding, second_memory(&fixture));
-        let lsn = Lsn(3);
+        let ids = [
+            fixture.memory(),
+            second_memory(&fixture),
+            MemoryId::pack(fixture.namespace.raw(), 42, 1),
+            MemoryId::pack(fixture.namespace.raw(), 43, 1),
+        ];
+        let encodes: Vec<_> = std::iter::once(first)
+            .chain(
+                ids[1..]
+                    .iter()
+                    .map(|&id| subject_encode(&fixture, identity, binding, id)),
+            )
+            .collect();
+        let lsn = Lsn(encodes.len() as u64 + 1);
         let erase = SpaceSubjectErasePayload::new(
             identity,
             fixture.namespace,
@@ -504,15 +517,34 @@ fn subject_erasure_recovers_from_every_committed_step_with_the_same_epoch() {
             1,
         )
         .unwrap();
-        let records = [first.wal_record(), second.wal_record(), erase.wal_record()];
         {
             let stores = stores_of(&fixture);
             let replay = recovery();
-            replay.apply(&stores, Lsn(1), &first).unwrap();
-            replay.apply(&stores, Lsn(2), &second).unwrap();
+            for (index, encode) in encodes.iter().enumerate() {
+                replay
+                    .apply(&stores, Lsn(index as u64 + 1), encode)
+                    .unwrap();
+            }
             replay.finish(&stores).unwrap();
         }
-        fixture.write_wal(records.to_vec());
+        with_target(&fixture, |_, db, _, _| {
+            let txn = db.write_txn().unwrap();
+            let mut membership = PlacementCommit::new(1);
+            for (id, list) in ids.into_iter().zip(lists) {
+                if let Some(list) = list {
+                    membership.place(id, list);
+                }
+            }
+            assert_eq!(commit_placements(&txn, &membership).unwrap().placed(), 3);
+            txn.commit().unwrap();
+        });
+        fixture.write_wal(
+            encodes
+                .iter()
+                .map(SpaceEncodePayload::wal_record)
+                .chain(std::iter::once(erase.wal_record()))
+                .collect(),
+        );
 
         if let Some(committed_steps) = committed_steps {
             let destruction = destroy_subject_keys(&fixture, identity, binding);
@@ -551,33 +583,50 @@ fn subject_erasure_recovers_from_every_committed_step_with_the_same_epoch() {
                     })
                     .unwrap()
                     .unwrap();
-                assert_eq!(matches!(swept, SubjectSweep::Done(_)), step == 3);
+                assert_eq!(matches!(swept, SubjectSweep::Done(_)), step == steps);
             }
         }
         with_target(&fixture, |_, db, _, _| {
+            let txn = db.read_txn().unwrap();
+            let committed = committed_steps.unwrap_or_default();
+            assert_eq!(erasure_epoch(&txn).unwrap(), u64::from(committed > 0));
+            let expected: std::collections::BTreeSet<_> = lists
+                .into_iter()
+                .take(committed)
+                .flatten()
+                .map(|list| (list, 1))
+                .collect();
             assert_eq!(
-                erasure_epoch(&db.read_txn().unwrap()).unwrap(),
-                u64::from(committed_steps.is_some_and(|steps| steps > 0)),
-                "epoch at crash after {committed_steps:?} sweep steps"
+                pending_erasure_lists(&txn, None, lists.len()).unwrap(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "list checkpoint at crash after {committed_steps:?} sweep steps"
             );
+            for (index, id) in ids.into_iter().enumerate() {
+                assert_eq!(
+                    placement(&txn, id).unwrap().map(|row| row.list()),
+                    lists[index].filter(|_| index >= committed)
+                );
+            }
         });
         let assert_erased = || {
             with_target(&fixture, |_, db, _, keys| {
                 let txn = db.read_txn().unwrap();
                 assert_eq!(keys.subject_key_state(subject()), SubjectKeyState::Erased);
+                assert_eq!(erasure_epoch(&txn).unwrap(), 1);
                 assert_eq!(
-                    erasure_epoch(&txn).unwrap(),
-                    1,
-                    "crash after {committed_steps:?} steps"
+                    pending_erasure_lists(&txn, None, lists.len()).unwrap(),
+                    [(2, 1), (7, 1)]
                 );
+                assert_eq!(pending_erasure_lists(&txn, Some(2), 1).unwrap(), [(7, 1)]);
                 let next = txn.open_table(NEXT_LSN_TABLE).unwrap();
                 assert_eq!(next.get(()).unwrap().unwrap().value(), lsn.raw() + 1);
                 let memories = txn.open_table(MEMORIES_TABLE).unwrap();
-                for id in [fixture.memory(), second_memory(&fixture)] {
+                for id in ids {
                     let row = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
                     assert!(row.is_hard_forgotten());
                     assert_eq!(row.subject(), None);
                     assert!(memory_vector_pointer_get(&txn, id).unwrap().is_none());
+                    assert!(placement(&txn, id).unwrap().is_none());
                 }
             });
         };
@@ -593,6 +642,9 @@ fn subject_erasure_recovers_from_every_committed_step_with_the_same_epoch() {
     }
 }
 
+/// A derivation record naming the erased subject in one entry and the space
+/// in another: the boot applies the tenant entry, leaves out the subject's,
+/// and converges to the live erasure's state.
 #[test]
 fn derivation_of_an_erased_subject_converges_after_a_crash() {
     let seal =
