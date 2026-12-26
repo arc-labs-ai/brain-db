@@ -737,6 +737,137 @@ fn a_reopened_disk_base_recovers_vectors_committed_while_it_was_offline() {
 }
 
 #[test]
+fn disk_ivf_erasure_removes_resident_tails_and_refuses_a_refresh_of_the_old_prefix() {
+    use super::super::disk_ivf_build::tail_refresh_fixture;
+    use super::super::ivf_files::probe_fixture;
+
+    let fixture = Arc::new(Fixture::new());
+    run_until_complete(move || async move {
+        let (owner, drain) = owner_with(&fixture, budget_short_of_the_memory_index(), false);
+        let vectors = encode_space(&fixture, &owner, &drain).await;
+        let ctx = std::rc::Rc::new(recall_context(&fixture));
+        let refresh = tail_refresh_fixture::observe();
+        recall_until_disk_ready(&owner, &fixture, &ctx, &vectors).await;
+        finish_refresh(&refresh).await;
+
+        let subject = SubjectId::from_bytes([9; 16]);
+        let survivor = MEMORIES + 1;
+        let erased = survivor + 1;
+        let suffix = erased + 1;
+        encode_vector(&fixture, &owner, &drain, (survivor, None), cue_unit()).await;
+        finish_refresh(&refresh).await;
+        encode_vector(
+            &fixture,
+            &owner,
+            &drain,
+            (erased, Some(subject)),
+            cue_unit(),
+        )
+        .await;
+        finish_refresh(&refresh).await;
+        let old = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(old.tails().len(), 2);
+
+        encode_vector(&fixture, &owner, &drain, (suffix, None), cue_unit()).await;
+        observe(&refresh.prepared).await;
+        let probe = probe_fixture::observe();
+        let in_flight = glommio::spawn_local({
+            let (owner, fixture, ctx) = (
+                Arc::clone(&owner),
+                Arc::clone(&fixture),
+                std::rc::Rc::clone(&ctx),
+            );
+            async move { recall(&owner, &fixture, &ctx, traced_request()).await }
+        });
+        observe(&probe.planned).await;
+
+        let erasure = super::subject_erase::erase(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            subject,
+            suffix + 1,
+        )
+        .await;
+        assert_eq!(erasure.memories(), 1);
+        let filtered = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(filtered.tails().len(), 1);
+        assert_eq!(filtered.tails().watermark(), old.tails().watermark());
+        assert_eq!(old.tails().len(), 2);
+
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+        let after_stale_refresh = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(after_stale_refresh.tails().len(), 1);
+        assert_eq!(
+            after_stale_refresh.tails().watermark(),
+            old.tails().watermark()
+        );
+
+        probe.resume.send(()).unwrap();
+        let pinned = in_flight.await;
+        assert_eq!(observe(&probe.scanned).await, 1);
+        let current = recall(&owner, &fixture, &ctx, traced_request()).await;
+        assert_eq!(observe(&probe.scanned).await, 1);
+        for frame in [pinned, current] {
+            assert_eq!(planned(&frame).path, RecallTraceVectorPath::Ivf);
+            let rows = ranked(&frame);
+            for slot in [survivor, suffix] {
+                assert!(rows.iter().any(|(id, _)| *id == fixture.memory(slot).raw()));
+            }
+            assert!(rows
+                .iter()
+                .all(|(id, _)| *id != fixture.memory(erased).raw()));
+        }
+
+        finish_refresh(&refresh).await;
+        assert_eq!(vectors.disk_ivf().pin().unwrap().tails().len(), 2);
+
+        // The next subject has a code in the paused refresh only.
+        let pending_subject = SubjectId::from_bytes([10; 16]);
+        let pending_slot = suffix + 2;
+        encode_vector(
+            &fixture,
+            &owner,
+            &drain,
+            (pending_slot, Some(pending_subject)),
+            cue_unit(),
+        )
+        .await;
+        observe(&refresh.prepared).await;
+        let before_pending_erase = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(before_pending_erase.tails().len(), 2);
+        let erasure = super::subject_erase::erase(
+            &fixture,
+            &owner,
+            &drain,
+            fixture.first,
+            pending_subject,
+            pending_slot + 1,
+        )
+        .await;
+        assert_eq!(erasure.memories(), 1);
+        refresh.resume.send(()).unwrap();
+        observe(&refresh.completed).await;
+        let after_pending_erase = vectors.disk_ivf().pin().unwrap();
+        assert_eq!(
+            after_pending_erase.tails().len(),
+            2,
+            "a stale refresh restored pending subject codes"
+        );
+        assert_eq!(
+            after_pending_erase.tails().watermark(),
+            before_pending_erase.tails().watermark()
+        );
+        finish_refresh(&refresh).await;
+
+        drop((old, filtered, after_stale_refresh, vectors));
+        owner.close().await;
+    });
+}
+
+#[test]
 fn a_recall_in_flight_keeps_the_tails_and_watermark_it_planned() {
     use super::super::disk_ivf_build::tail_refresh_fixture;
     use super::super::ivf_files::probe_fixture;

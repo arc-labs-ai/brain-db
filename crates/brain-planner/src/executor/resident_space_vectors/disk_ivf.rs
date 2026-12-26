@@ -533,6 +533,7 @@ enum State {
 pub struct PinnedIvf {
     view: Arc<DiskIvfView>,
     tails: Arc<DiskIvfTails>,
+    tail_erasure: u64,
 }
 
 impl PinnedIvf {
@@ -595,7 +596,9 @@ impl PinnedIvf {
     }
 
     fn same_pin(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.view, &other.view) && Arc::ptr_eq(&self.tails, &other.tails)
+        Arc::ptr_eq(&self.view, &other.view)
+            && Arc::ptr_eq(&self.tails, &other.tails)
+            && self.tail_erasure == other.tail_erasure
     }
 }
 
@@ -814,6 +817,7 @@ impl DiskIvf {
                 State::Ready(PinnedIvf {
                     view: Arc::new(view),
                     tails,
+                    tail_erasure: 0,
                 })
             }
             None => State::OverBudget { seq, bytes },
@@ -831,6 +835,25 @@ impl DiskIvf {
             State::Ready(pin) => Some(pin.clone()),
             _ => None,
         }
+    }
+
+    /// Remove the subject's codes from the live pin and fence refreshes that
+    /// could have read them, even if the current prefix had none.
+    pub fn forget_tail_domain(&self, domain: KeyDomain) {
+        let retired = {
+            let mut slot = self.slot.lock();
+            let State::Ready(pin) = &mut slot.state else {
+                return;
+            };
+            pin.tail_erasure = pin
+                .tail_erasure
+                .checked_add(1)
+                .expect("tail erasure fence exhausted");
+            pin.tails
+                .without_domain(domain)
+                .map(|tails| std::mem::replace(&mut pin.tails, Arc::new(tails)))
+        };
+        drop(retired);
     }
 
     /// Record an applied change. Only the caller transitioning from idle

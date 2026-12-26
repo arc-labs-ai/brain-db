@@ -6,13 +6,13 @@
 //! Once admitted, one `SpaceSubjectErase` record is synced, and once it
 //! is synced the erasure completes: the subject's payload key in the
 //! generation and every row-key wrapping beneath it are destroyed with signed
-//! records first, then the subject's memories are hard-forgotten and its
-//! mentions, attributions and derived edges removed in steps of at most
-//! [`MAX_SPACE_SUBJECT_ERASE_LIMIT`] memories, each step its own transaction.
-//! Each transaction checkpoints the next step for replay. The last step
-//! clears the checkpoint and advances the generation past the record.
-//! Last, the generation's published read keys drop the
-//! subject's cached ring, so no reader opens the subject's payloads again.
+//! records first. The live generation evicts the subject's cached key ring,
+//! decoded IVF chunks and resident tails. Then the subject's memories are
+//! hard-forgotten and its mentions, attributions and derived edges removed
+//! in steps of at most [`MAX_SPACE_SUBJECT_ERASE_LIMIT`] memories, each step
+//! its own transaction. Each transaction checkpoints the next step for
+//! replay. The last step clears the checkpoint and advances the generation
+//! past the record.
 //!
 //! No other subject, space or generation is touched, and the knowledge-base
 //! subject is refused.
@@ -330,8 +330,9 @@ impl PendingSubjectErase {
             ctx,
             &mut erased,
             |identity, subject| {
-                self.vector_budget
-                    .forget_domain(identity, KeyDomain::Subject(subject));
+                let domain = KeyDomain::Subject(subject);
+                self.vector_budget.forget_domain(identity, domain);
+                ctx.vectors().disk_ivf().forget_tail_domain(domain);
             },
         );
         match sweep {
@@ -431,10 +432,9 @@ impl ErasedGeneration for LaneCtx<'_> {
 }
 
 /// One synced `SpaceSubjectErase` record carried out against its generation:
-/// the subject's payload key and every wrapping beneath it destroyed first,
-/// then the subject's rows swept in steps of at most the record's limit, and
-/// last every cached ring of the subject dropped. Every part repeats to the
-/// same end state, so the live lane and replay run the same erasure.
+/// the subject's payload key and every wrapping beneath it are destroyed,
+/// its resident key ring is cleared, and its rows are swept in steps of at
+/// most the record's limit. Every part repeats to the same end state.
 pub struct SubjectErasure<'a> {
     payload: &'a SpaceSubjectErasePayload,
     signer: &'a LogSigner,

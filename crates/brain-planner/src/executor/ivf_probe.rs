@@ -19,7 +19,7 @@ use brain_storage::vector_index::{ChunkError, ChunkPointer};
 
 use super::resident_space_vectors::{
     open_chunk, BacklogCandidate, BacklogOutcome, ChunkEntry, ChunkKeys, ChunkLevel, ChunkOpen,
-    CorruptCause, DiskIvfView, IndexCorrupt, PendingTier, TailScoreError,
+    CorruptCause, DiskIvfView, IndexCorrupt, KeyDomain, PendingTier, TailScoreError,
 };
 use super::{ChunkKey, VectorBudget};
 
@@ -497,10 +497,16 @@ impl Planned {
         outcome.codes_scored = scorer.codes;
         outcome.samples.seal_open = time_per_unit(open_time, opened);
         outcome.samples.code_score = time_per_unit(scorer.elapsed, scorer.codes);
-        outcome.tail_codes_scored =
-            tails.score(&view, &rotation, &rabitq, &lists, |bounds, memory| {
-                scorer.candidates.push(bounds, memory);
-            })?;
+        outcome.tail_codes_scored = tails.score(
+            &view,
+            &rotation,
+            &rabitq,
+            &lists,
+            |domain| {
+                matches!(domain, KeyDomain::Space) || keys.state(domain) != SubjectKeyState::Erased
+            },
+            |bounds, memory| scorer.candidates.push(bounds, memory),
+        )?;
         ListsRead::locate(
             query,
             k,

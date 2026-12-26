@@ -249,9 +249,16 @@ mod tests {
             let mut rerank = RerankSet::new(NonZeroUsize::new(tails.len()).unwrap());
             assert_eq!(
                 tails
-                    .score(&view, &rotation, &query, &[0, 1], |bounds, memory| {
-                        rerank.push(bounds, memory);
-                    })
+                    .score(
+                        &view,
+                        &rotation,
+                        &query,
+                        &[0, 1],
+                        |_| true,
+                        |bounds, memory| {
+                            rerank.push(bounds, memory);
+                        }
+                    )
                     .unwrap(),
                 tails.len()
             );

@@ -125,9 +125,16 @@ fn a_row_committed_after_the_last_checkpoint_is_found_by_the_next_recall() {
         rerank.push(list.score(&code), MemoryId::from_be_bytes(*key));
     }
     tails
-        .score(&view, &rotation, &query, &[0, 1], |bounds, key| {
-            rerank.push(bounds, key);
-        })
+        .score(
+            &view,
+            &rotation,
+            &query,
+            &[0, 1],
+            |_| true,
+            |bounds, key| {
+                rerank.push(bounds, key);
+            },
+        )
         .unwrap();
     let (backlog, outcome) = tails
         .scan_backlog(&snapshot, bound(1), &query_vector)
@@ -373,7 +380,7 @@ fn a_tail_rebuild_refused_by_the_budget_pins_nothing() {
 }
 
 #[test]
-fn erasing_a_domain_drops_its_tail_codes_and_releases_its_bytes() {
+fn erasing_a_domain_keeps_surviving_tail_codes_shared_until_old_pins_drain() {
     let (view, _) = fixture_view(4, &[]);
     let subject = KeyDomain::Subject(SubjectId::from_bytes([1; 16]));
     let space_row = row(2, (1, 0, 1), KeyDomain::Space);
@@ -387,24 +394,31 @@ fn erasing_a_domain_drops_its_tail_codes_and_releases_its_bytes() {
     };
     let bytes = TailEntry::bytes(bits());
     let budget = VectorBudget::new(3 * bytes);
-    let mut tails =
-        DiskIvfTails::rebuild(&view, &snapshot, budget.as_ref(), bound(3), bits()).unwrap();
-    let watermark = tails.watermark();
+    let old = DiskIvfTails::rebuild(&view, &snapshot, budget.as_ref(), bound(3), bits()).unwrap();
+    let watermark = old.watermark();
     assert_eq!(budget.pinned(), 3 * bytes);
-    assert_eq!(tails.forget_domain(subject), 2);
-    assert_eq!(tails.forget_domain(subject), 0);
+    let tails = old.without_domain(subject).unwrap();
+    assert!(tails.without_domain(subject).is_none());
     assert_eq!(tails.len(), 1);
     assert_eq!(tails.watermark(), watermark);
-    assert_eq!(budget.pinned(), bytes);
+    assert_eq!(budget.pinned(), 3 * bytes);
 
     let rotation = Rotation::from_seed(view.rotation_seed());
     let query = RabitqQuery::new(&[0.0; VECTOR_DIM], &rotation).unwrap();
     let mut rerank = RerankSet::new(NonZeroUsize::new(snapshot.rows.len()).unwrap());
-    tails
-        .score(&view, &rotation, &query, &[0, 1], |bounds, key| {
-            rerank.push(bounds, key);
-        })
+    let scored = old
+        .score(
+            &view,
+            &rotation,
+            &query,
+            &[0, 1],
+            |domain| domain != subject,
+            |bounds, key| {
+                rerank.push(bounds, key);
+            },
+        )
         .unwrap();
+    assert_eq!(scored, 1);
     assert_eq!(
         rerank
             .finish()
@@ -413,6 +427,8 @@ fn erasing_a_domain_drops_its_tail_codes_and_releases_its_bytes() {
             .collect::<Vec<_>>(),
         [space_row.memory()]
     );
+    drop(old);
+    assert_eq!(budget.pinned(), bytes);
     drop(tails);
     assert_eq!(budget.pinned(), 0);
 }

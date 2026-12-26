@@ -6,6 +6,8 @@ use std::mem::size_of;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_index::ivf::squared_distance;
 use brain_index::rabitq::{
@@ -340,13 +342,14 @@ impl TailEntry {
 type ListTails<C> = HashMap<usize, HashMap<KeyDomain, C>>;
 
 /// Pinned tail codes for one view of one resident generation.
+#[derive(Clone)]
 pub struct DiskIvfTails {
     sequence: u64,
     watermark: EncodeWatermark,
     bits: CodeBits,
     len: usize,
-    lists: ListTails<Box<[TailEntry]>>,
-    reservations: HashMap<KeyDomain, PinnedBytes>,
+    lists: ListTails<Arc<[TailEntry]>>,
+    reservations: HashMap<KeyDomain, Arc<PinnedBytes>>,
 }
 
 impl DiskIvfTails {
@@ -456,6 +459,7 @@ impl DiskIvfTails {
         rotation: &Rotation,
         query: &RabitqQuery,
         selected_lists: &[u32],
+        mut can_score: impl FnMut(KeyDomain) -> bool,
         mut push: impl FnMut(DistanceBounds, MemoryId),
     ) -> Result<usize, TailScoreError> {
         if view.sequence() != self.sequence {
@@ -487,7 +491,10 @@ impl DiskIvfTails {
                 .ok_or(TailScoreError::ListUnavailable { list })?;
             let centroid = RotatedCentroid::new(rotation, centroid)?;
             let scorer = ListQuery::new(query, &centroid)?;
-            for entries in domains.values() {
+            for (&domain, entries) in domains {
+                if !can_score(domain) {
+                    continue;
+                }
                 for entries in entries.chunks(BLOCK_CODES) {
                     let mut codes = [&entries[0].code; BLOCK_CODES];
                     for (slot, entry) in codes.iter_mut().zip(entries) {
@@ -507,20 +514,21 @@ impl DiskIvfTails {
         Ok(scored)
     }
 
-    /// Drop the domain's codes before releasing its reservation. The watermark
-    /// still describes the encoded prefix of the original snapshot.
-    pub fn forget_domain(&mut self, domain: KeyDomain) -> usize {
-        let Some(reservation) = self.reservations.remove(&domain) else {
-            return 0;
-        };
+    /// Remove a domain from the encoded prefix and keep its watermark.
+    /// Old pins share surviving code buffers and their reservations.
+    pub fn without_domain(&self, domain: KeyDomain) -> Option<Self> {
+        if !self.reservations.contains_key(&domain) {
+            return None;
+        }
+        let mut filtered = self.clone();
         let mut removed = 0;
-        self.lists.retain(|_, domains| {
+        filtered.lists.retain(|_, domains| {
             removed += domains.remove(&domain).map_or(0, |entries| entries.len());
             !domains.is_empty()
         });
-        self.len -= removed;
-        drop(reservation);
-        removed
+        filtered.len -= removed;
+        filtered.reservations.remove(&domain);
+        Some(filtered)
     }
 
     /// The exact number of pending rows the planner charges as backlog.
@@ -622,7 +630,7 @@ impl TailEncoding<'_> {
                     list,
                     domains
                         .into_iter()
-                        .map(|(domain, rows)| (domain, rows.into_boxed_slice()))
+                        .map(|(domain, rows)| (domain, Arc::<[TailEntry]>::from(rows)))
                         .collect(),
                 )
             })
@@ -669,7 +677,7 @@ fn pin_domains<E: Error + 'static>(
     budget: &dyn ViewBudget,
     bits: CodeBits,
     rows: &[PendingVectorRow],
-) -> Result<HashMap<KeyDomain, PinnedBytes>, TailError<E>> {
+) -> Result<HashMap<KeyDomain, Arc<PinnedBytes>>, TailError<E>> {
     let mut counts = HashMap::<_, u64>::new();
     for row in rows {
         *counts.entry(row.domain()).or_default() += 1;
@@ -683,7 +691,7 @@ fn pin_domains<E: Error + 'static>(
             let pin = budget
                 .pin(bytes)
                 .ok_or(TailError::OverBudget { domain, bytes })?;
-            Ok((domain, pin))
+            Ok((domain, Arc::new(pin)))
         })
         .collect()
 }
