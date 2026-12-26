@@ -361,13 +361,15 @@ pub fn commit_space_claim(
     lsn: Lsn,
     keys: &dyn SubjectDataKeys,
 ) -> Result<SpaceClaimOutcome, SpaceClaimError> {
-    let outcome = apply_space_claim_in_txn(&txn, claim, lsn, keys)?;
+    let outcome =
+        txn.with_statement_versions(|txn| apply_space_claim_in_txn(txn, claim, lsn, keys))?;
     if matches!(outcome, SpaceClaimOutcome::Inserted(_)) {
-        txn.stage_record_publication(
+        txn.stage_statement_publication(
             RowScope::new(claim.namespace, claim.identity.space()),
             lsn,
             0,
             claim.operation_time_unix_nanos,
+            Some(keys),
         )?;
     }
     {
@@ -955,7 +957,9 @@ mod tests {
     }
 
     fn writer() -> ClaimWriter {
-        ClaimWriter::new(2, 7, 9, None, Some([0x44; 16])).unwrap()
+        use crate::tables::entity_mention::FIXTURE_SUBJECT;
+
+        ClaimWriter::new(2, 7, 9, None, Some(FIXTURE_SUBJECT.to_bytes())).unwrap()
     }
 
     fn claim_with(

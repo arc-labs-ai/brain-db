@@ -32,6 +32,11 @@ impl RecordStamp {
         self.recorded_at
     }
 
+    #[must_use]
+    pub const fn wal_order(self) -> (u64, u32) {
+        (self.wal_position, self.ordinal)
+    }
+
     const fn wall_cutoff(recorded_at: u64) -> Self {
         Self::new(recorded_at, u64::MAX, u32::MAX)
     }

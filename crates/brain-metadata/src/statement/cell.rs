@@ -666,8 +666,7 @@ pub fn insert_current(
 ///
 /// `superseded_by` is set only when another claim displaced it; a contesting
 /// claim was displaced by nobody. `valid_to` is written only when the state
-/// change also ended the claim's world-time interval, and never over a
-/// caller-pinned end.
+/// change also shortened the claim's world-time interval.
 pub fn retire(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -697,11 +696,8 @@ pub fn retire(
     if let Some(by) = superseded_by {
         m.superseded_by_bytes = Some(by.to_bytes());
     }
-    if let Some(end) = valid_to {
-        if m.valid_to_unix_nanos.is_none_or(|to| to > end) && m.kind != StatementKind::Event.as_u8()
-        {
-            m.valid_to_unix_nanos = Some(end);
-        }
+    if let Some(end) = valid_to.filter(|_| m.kind != StatementKind::Event.as_u8()) {
+        m.close_for_successor(end);
     }
 
     let (subject_bytes, kind_byte, predicate_id, confidence) =

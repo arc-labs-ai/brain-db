@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 
 use brain_core::derivation_order::{ClaimOrigin, OriginKey};
+use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{
     AuditId, Currency, EntityId, EvidenceEntry, EvidenceRef, MemoryId, NoHierarchy, Predicate,
     PredicateFacts, Refinement, SessionId, Statement, StatementId, StatementKind, TombstoneReason,
@@ -72,6 +73,7 @@ struct Step {
     at: u64,
     entered: StatementMetadata,
     state: Statement,
+    before_displacement: Option<ValidityInterval>,
     row: bool,
     folded_into: Option<usize>,
     ending: Option<CellEnding>,
@@ -448,6 +450,7 @@ fn step_of(
         at,
         entered,
         state,
+        before_displacement: None,
         row: false,
         folded_into: None,
         ending: None,
@@ -657,7 +660,7 @@ fn settle<H: Refinement>(
             for id in &superseded {
                 if let Some(j) = index_of(steps, *id) {
                     retire(
-                        &mut steps[j].state,
+                        &mut steps[j],
                         Currency::Superseded,
                         Some(row.id),
                         Some(closed_at),
@@ -690,7 +693,7 @@ fn settle<H: Refinement>(
         CellVerdict::Contest { with, .. } => {
             for id in &with {
                 if let Some(j) = index_of(steps, *id) {
-                    retire(&mut steps[j].state, Currency::Contested, None, None, now);
+                    retire(&mut steps[j], Currency::Contested, None, None, now);
                 }
             }
             steps[k].state = incoming;
@@ -707,21 +710,27 @@ fn admit(step: &mut Step, mut row: Statement, now: u64) {
 }
 
 fn retire(
-    state: &mut Statement,
+    step: &mut Step,
     currency: Currency,
     superseded_by: Option<StatementId>,
     valid_to: Option<u64>,
     now: u64,
 ) {
+    let state = &mut step.state;
     state.currency = currency;
     state.state_since_unix_nanos = now;
     state.record_invalidated_at_unix_nanos = Some(now);
     if let Some(by) = superseded_by {
         state.superseded_by = Some(by);
     }
-    if let Some(end) = valid_to {
+    if let Some(end) = valid_to.map(|end| end.max(state.valid_from_unix_nanos.unwrap_or_default()))
+    {
         if state.valid_to_unix_nanos.is_none_or(|to| to > end) && state.kind != StatementKind::Event
         {
+            step.before_displacement = Some(ValidityInterval::stored(
+                state.valid_from_unix_nanos,
+                state.valid_to_unix_nanos,
+            ));
             state.valid_to_unix_nanos = Some(end);
         }
     }
@@ -840,6 +849,11 @@ fn write_step(
     m.chain_root_bytes = state.chain_root.to_bytes();
     m.version = state.version;
     m.valid_to_unix_nanos = state.valid_to_unix_nanos;
+    if let Some(before) = step.before_displacement {
+        m.record_displaced_end(before.to());
+    } else {
+        m.clear_displaced_end();
+    }
     m.state_since_unix_nanos = state.state_since_unix_nanos;
     m.record_invalidated_at_unix_nanos = state.record_invalidated_at_unix_nanos;
 

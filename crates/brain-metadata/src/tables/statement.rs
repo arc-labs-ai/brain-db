@@ -33,6 +33,9 @@ use brain_core::{
 use redb::TableDefinition;
 use smallvec::SmallVec;
 
+mod version;
+pub use version::{StatementVersion, StatementVersionError};
+
 // ---------------------------------------------------------------------------
 // Tables.
 // ---------------------------------------------------------------------------
@@ -769,6 +772,7 @@ pub struct StatementMetadata {
     pub extracted_at_unix_nanos: u64,
     pub valid_from_unix_nanos: Option<u64>,
     pub valid_to_unix_nanos: Option<u64>,
+    displaced_end: Option<DisplacedEnd>,
     /// Required for Event kind; `None` otherwise.
     pub event_at_unix_nanos: Option<u64>,
     /// The event's time as its source states it, in its single
@@ -857,6 +861,12 @@ struct OccurredRow {
     end_unix_nanos: i64,
 }
 
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq)]
+struct DisplacedEnd {
+    before: Option<u64>,
+    after: u64,
+}
+
 impl From<OccurredTime> for OccurredRow {
     fn from(time: OccurredTime) -> Self {
         Self {
@@ -898,6 +908,45 @@ fn literal_subject_of(words: &str, label: u8) -> Option<LiteralSubject> {
 }
 
 impl StatementMetadata {
+    #[must_use]
+    pub fn validity_interval(&self) -> brain_core::nodes::relation::ValidityInterval {
+        brain_core::nodes::relation::ValidityInterval::stored(
+            self.valid_from_unix_nanos,
+            self.valid_to_unix_nanos,
+        )
+    }
+
+    /// For a superseded claim, retain the end the successor replaced.
+    pub fn record_displaced_end(&mut self, before: Option<u64>) {
+        self.displaced_end = self
+            .valid_to_unix_nanos
+            .filter(|&after| before.is_none_or(|before| after < before))
+            .map(|after| DisplacedEnd { before, after });
+    }
+
+    pub fn close_for_successor(&mut self, start: u64) {
+        let before = self.valid_to_unix_nanos;
+        let end = start.max(self.valid_from_unix_nanos.unwrap_or_default());
+        self.valid_to_unix_nanos = Some(before.map_or(end, |prior| prior.min(end)));
+        self.record_displaced_end(before);
+    }
+
+    /// Undo only the bound still owned by the displacement being removed.
+    pub fn restore_displaced_end(&mut self) -> bool {
+        let Some(end) = self.displaced_end.take() else {
+            return false;
+        };
+        if self.valid_to_unix_nanos != Some(end.after) {
+            return false;
+        }
+        self.valid_to_unix_nanos = end.before;
+        true
+    }
+
+    pub fn clear_displaced_end(&mut self) {
+        self.displaced_end = None;
+    }
+
     /// The words of a literal subject, when the subject is one.
     #[must_use]
     pub fn literal_subject(&self) -> Option<LiteralSubject> {
@@ -1082,7 +1131,10 @@ impl StatementMetadata {
     }
 }
 
-impl_redb_rkyv_value!(StatementMetadata, "brain_metadata::StatementMetadata");
+impl_redb_rkyv_value!(
+    StatementMetadata,
+    "brain_metadata::StatementMetadata::DisplacedEnd"
+);
 
 /// Overflow row for statements whose inline evidence list outgrew the
 /// `INLINE_EVIDENCE_CAP = 8` inline budget. Five parallel vectors —
@@ -1276,6 +1328,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         extracted_at_unix_nanos: s.extracted_at_unix_nanos,
         valid_from_unix_nanos: s.valid_from_unix_nanos,
         valid_to_unix_nanos: s.valid_to_unix_nanos,
+        displaced_end: None,
         event_at_unix_nanos: s.event_at_unix_nanos,
         event_time: s.event_time.as_ref().map(|time| time.as_str().to_owned()),
         occurred: s.occurred.map(OccurredRow::from),

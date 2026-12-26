@@ -12,7 +12,6 @@ use crate::StatementWriteTransaction;
 use std::future::Future;
 use std::pin::Pin;
 
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::{EntityId, PredicateId, StatementId, StatementKind};
 use brain_core::{Statement, SubjectRef};
 use redb::{ReadTransaction, ReadableTable};
@@ -37,8 +36,8 @@ use super::StatementOpError;
 /// Supersede `old_id` with `new_statement`. Atomic two-step inside
 /// `wtxn`: insert new (and chain row), update old in place + flip
 /// `is_current` bit, move it to `Superseded` with the instant it entered
-/// that state, set `valid_to` from the new row's `valid_from` if not already
-/// pinned, and stamp `record_invalidated_at` to mark when the substrate
+/// that state, bound `valid_to` by the new row's `valid_from`, and
+/// stamp `record_invalidated_at` to mark when the substrate
 /// stopped believing the prior row.
 ///
 /// The ladder decides which claim in a cell survives a *write*
@@ -156,9 +155,6 @@ pub fn statement_supersede(
     let extracted_at = new_to_insert.extracted_at_unix_nanos;
     recompute_confidence_from_evidence(wtxn, scope, &mut new_to_insert, extracted_at)?;
 
-    // Update old in place — flip is_current, set valid_to (Fact /
-    // Preference only) if not already pinned (caller-supplied
-    // valid_to wins).
     let old_subject_bytes = old.subject_entity_bytes;
     let old_kind_byte = old.kind;
     let old_pred = old.predicate_id;
@@ -170,14 +166,12 @@ pub fn statement_supersede(
     // true" always answers "when we were told otherwise". A claim with no
     // declared start became true no later than it was recorded. The
     // displaced claim never ends before its own start.
-    if old.kind != StatementKind::Event.as_u8() && old.valid_to_unix_nanos.is_none() {
-        old.valid_to_unix_nanos = ValidityInterval::open_from(old.valid_from_unix_nanos)
-            .closed_by(
-                new_to_insert
-                    .valid_from_unix_nanos
-                    .unwrap_or(new_to_insert.extracted_at_unix_nanos),
-            )
-            .to();
+    if old.kind != StatementKind::Event.as_u8() {
+        old.close_for_successor(
+            new_to_insert
+                .valid_from_unix_nanos
+                .unwrap_or(new_to_insert.extracted_at_unix_nanos),
+        );
     }
     // Record-time invalidation: the substrate stops believing the prior
     // row at supersession wall-clock. Callers that pass `0` ("did not
@@ -451,6 +445,100 @@ mod question_vector_tests {
         let wtxn = db.statement_write_txn().unwrap();
         statement_create(&wtxn, test_scope(), SessionId::NONE, statement, 1).unwrap();
         wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn supersession_preserves_the_recorded_validity_interval() {
+        use crate::tables::entity_mention::fixture_entity_keys;
+        use crate::tables::statement::StatementVersion;
+        use crate::{RecordStamp, VersionDisposition, VersionRead, VersionRow};
+        use brain_storage::wal::Lsn;
+
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let keys = fixture_entity_keys();
+        let subject = make_entity(&mut db, "subject");
+        let predicate = intern_fact(&mut db, "property");
+        let mut original = fresh_fact(subject, predicate, "original");
+        let at = original.extracted_at_unix_nanos;
+        original.valid_from_unix_nanos = Some(at + 10);
+        original.valid_to_unix_nanos = Some(at + 20);
+        let mut correction = fresh_fact(subject, predicate, "correction");
+        correction.valid_from_unix_nanos = Some(at + 16);
+
+        let txn = db.statement_write_txn().unwrap();
+        txn.with_statement_versions(|txn| {
+            statement_create(txn, scope, SessionId::NONE, &original, at).unwrap();
+        });
+        txn.stage_statement_publication(scope, Lsn(1), 0, at, Some(&keys))
+            .unwrap();
+        txn.commit().unwrap();
+        let pinned = db.read_txn().unwrap();
+
+        let txn = db.statement_write_txn().unwrap();
+        txn.with_statement_versions(|txn| {
+            statement_supersede(txn, scope, SessionId::NONE, original.id, &correction, at).unwrap();
+        });
+        // A correction at the same wall time still has a new WAL position.
+        txn.stage_statement_publication(scope, Lsn(2), 0, at, Some(&keys))
+            .unwrap();
+        txn.commit().unwrap();
+
+        let original_key = VersionRow::Statement(original.id);
+        let successor = VersionRow::Statement(correction.id);
+        let prior = VersionRead::open(&pinned, scope, Some(at)).unwrap();
+        let old = prior.visible(original_key, Some(at + 18)).unwrap().unwrap();
+        assert_eq!(old.header().validity().to(), Some(at + 20));
+        assert_eq!(old.header().recorded_until(), None);
+        assert!(prior.image(successor).unwrap().is_none());
+
+        let read = db.read_txn().unwrap();
+        let revised = VersionRead::open(&read, scope, Some(at)).unwrap();
+        assert_eq!(revised.record(), Some(RecordStamp::new(at, 2, 0)));
+        let prior_business_time = revised
+            .visible(original_key, Some(at + 15))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prior_business_time.header().disposition(),
+            VersionDisposition::Superseded { by: successor }
+        );
+        let version = StatementVersion::open(&prior_business_time, &keys).unwrap();
+        assert_eq!(version.row().valid_to_unix_nanos, Some(at + 16));
+        assert!(revised
+            .visible(original_key, Some(at + 16))
+            .unwrap()
+            .is_none());
+        assert!(revised.visible(successor, Some(at + 16)).unwrap().is_some());
+
+        let txn = db.statement_write_txn().unwrap();
+        txn.with_statement_versions(|txn| {
+            crate::recovery::currency::void_statement(
+                txn,
+                scope,
+                correction.id,
+                Some(at + 16),
+                &[original.id.to_bytes()],
+                at + 1,
+            )
+            .unwrap();
+        });
+        txn.stage_statement_publication(scope, Lsn(3), 0, at + 1, Some(&keys))
+            .unwrap();
+        txn.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let restored = VersionRead::open(&read, scope, None).unwrap();
+        let former = restored
+            .visible(original_key, Some(at + 18))
+            .unwrap()
+            .unwrap();
+        assert_eq!(former.header().validity().to(), Some(at + 20));
+        assert!(restored
+            .visible(original_key, Some(at + 20))
+            .unwrap()
+            .is_none());
+        assert!(restored.visible(successor, None).unwrap().is_none());
     }
 
     #[test]

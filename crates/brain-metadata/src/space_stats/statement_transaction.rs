@@ -15,14 +15,15 @@ use brain_core::{MemoryId, StatementId};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 
 use crate::checkpoint_durability::CommitMode;
-use crate::snapshot::{publish_record, RecordStamp};
+use crate::snapshot::{publish_record, RecordStamp, VersionWriter};
 use crate::tables::{
     apply_memory_count_delta,
+    entity_mention::SubjectDataKeys,
     scope::RowScope,
     space::{space_key, SPACES_TABLE},
     statement::{
         decode_object, evidence_overflow_key, statement_evidence_key, StatementMetadata,
-        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+        StatementVersion, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
     },
     MemoryCountDelta,
 };
@@ -35,7 +36,6 @@ use {
         space_derivation::SourceDerivedTexts,
         tables::{
             entity_class::GenerationTermSources,
-            entity_mention::SubjectDataKeys,
             lexical_postings::{
                 ensure_lexical_key, generation_term_frontier, lexical_key, LexicalPostingsError,
                 LexicalTermKey,
@@ -51,6 +51,8 @@ type EmptyFramePosition = (u64, u64);
 type StoredRecordFrontier = (Option<PublicationPosition>, Option<EmptyFramePosition>);
 const RECORD_PUBLICATIONS: TableDefinition<[u8; 20], StoredRecordFrontier> =
     TableDefinition::new("__space_record_publications");
+const PENDING_STATEMENT_VERSIONS: TableDefinition<[u8; 16], ()> =
+    TableDefinition::new("__pending_statement_versions");
 
 fn frontier_stamp((published, empty_frame): StoredRecordFrontier) -> Option<RecordStamp> {
     if let Some((at, lsn)) = empty_frame {
@@ -79,6 +81,14 @@ enum RecordPublicationError {
         "record publication at WAL position {lsn}:{ordinal} does not advance the space frontier"
     )]
     OutOfOrder { lsn: u64, ordinal: u32 },
+    #[error("statement version has no custody key source")]
+    MissingVersionKeys,
+    #[error("statement version is missing its primary row")]
+    MissingStatement,
+    #[error("statement row identity does not match its key")]
+    StatementIdentity,
+    #[error("physical statement removal requires a maintenance write")]
+    TrackedRemoval,
 }
 
 /// The row images for a single statement write, in transaction write order.
@@ -252,6 +262,7 @@ impl MetadataDb {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WritePurpose {
     Publication,
+    StatementVersion,
     PhysicalMaintenance,
 }
 
@@ -271,6 +282,7 @@ pub struct StatementWriteTransaction {
     commit_mode: CommitMode,
     publication: Cell<Option<RecordPublication>>,
     purpose: Cell<WritePurpose>,
+    pending_statement_versions: Cell<bool>,
     history_retention: HistoryRetention,
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
@@ -304,6 +316,7 @@ impl StatementWriteTransaction {
             commit_mode: commit_mode.clone(),
             publication: Cell::new(None),
             purpose: Cell::new(WritePurpose::Publication),
+            pending_statement_versions: Cell::new(false),
             history_retention,
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
@@ -351,11 +364,74 @@ impl StatementWriteTransaction {
     /// Reclaim and retention work may rewrite physical rows and indexes
     /// without creating logical versions.
     pub fn with_physical_maintenance<T>(&self, apply: impl FnOnce(&Self) -> T) -> T {
+        self.with_purpose(WritePurpose::PhysicalMaintenance, apply)
+    }
+
+    /// Collect the primary rows changed by one applied WAL member.
+    pub fn with_statement_versions<T>(&self, apply: impl FnOnce(&Self) -> T) -> T {
+        self.with_purpose(WritePurpose::StatementVersion, apply)
+    }
+
+    fn with_purpose<T>(&self, purpose: WritePurpose, apply: impl FnOnce(&Self) -> T) -> T {
         let _restore = WritePurposeGuard {
             purpose: &self.purpose,
-            previous: self.purpose.replace(WritePurpose::PhysicalMaintenance),
+            previous: self.purpose.replace(purpose),
         };
         apply(self)
+    }
+
+    #[must_use]
+    pub fn has_statement_version_changes(&self) -> bool {
+        self.pending_statement_versions.get()
+    }
+
+    fn track_statement_version(&self, key: &[u8; 16]) -> Result<(), StorageError> {
+        // Only the final row image of a WAL member is visible. The transaction
+        // keeps its changed keys on disk, and drains them at the member boundary.
+        self.txn
+            .open_table(PENDING_STATEMENT_VERSIONS)
+            .map_err(storage_error)?
+            .insert(key, ())?;
+        self.pending_statement_versions.set(true);
+        Ok(())
+    }
+
+    fn publish_statement_versions(
+        &self,
+        scope: RowScope,
+        record: RecordStamp,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<(), StorageError> {
+        if !self.has_statement_version_changes() {
+            return Ok(());
+        }
+        let keys = keys.ok_or_else(|| storage_error(RecordPublicationError::MissingVersionKeys))?;
+        let rows = self
+            .txn
+            .open_table(STATEMENTS_TABLE)
+            .map_err(storage_error)?;
+        let mut pending = self
+            .txn
+            .open_table(PENDING_STATEMENT_VERSIONS)
+            .map_err(storage_error)?;
+        let mut writer =
+            VersionWriter::at_publication(&self.txn, scope, record).map_err(storage_error)?;
+        let mut changes = pending.extract_if([u8::MIN; 16]..=[u8::MAX; 16], |_, _| true)?;
+        for change in changes.by_ref() {
+            let (key, _) = change?;
+            let row = rows
+                .get(key.value())?
+                .ok_or_else(|| storage_error(RecordPublicationError::MissingStatement))?
+                .value();
+            if row.scope() != scope {
+                return Err(storage_error(RecordPublicationError::MixedScope));
+            }
+            StatementVersion::publish(&self.txn, &mut writer, record, row, keys)
+                .map_err(storage_error)?;
+        }
+        changes.close()?;
+        self.pending_statement_versions.set(false);
+        Ok(())
     }
 
     /// Remove both publication and clock-only progress for an erased scope.
@@ -411,7 +487,7 @@ impl StatementWriteTransaction {
         if self.purpose.get() == WritePurpose::PhysicalMaintenance {
             return Err(storage_error(RecordPublicationError::PhysicalMaintenance).into());
         }
-        if self.publication.get().is_some() {
+        if self.publication.get().is_some() || self.has_statement_version_changes() {
             return Err(storage_error(RecordPublicationError::NonemptyFrame).into());
         }
         let frontier = self.stored_record_frontier(scope)?;
@@ -455,6 +531,18 @@ impl StatementWriteTransaction {
         ordinal: u32,
         prepared_at: u64,
     ) -> Result<u64, StorageError> {
+        self.stage_statement_publication(scope, lsn, ordinal, prepared_at, None)
+    }
+
+    /// Stage an applied member and its statement images at the prepared coordinate.
+    pub fn stage_statement_publication(
+        &self,
+        scope: RowScope,
+        lsn: Lsn,
+        ordinal: u32,
+        prepared_at: u64,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<u64, StorageError> {
         let result = (|| {
             if self.purpose.get() == WritePurpose::PhysicalMaintenance {
                 return Err(storage_error(RecordPublicationError::PhysicalMaintenance));
@@ -478,6 +566,7 @@ impl StatementWriteTransaction {
             let at = effective.recorded_at();
             let retain_from = at.saturating_sub(self.history_retention.max_age_nanos().get());
             publish_record(&self.txn, scope, effective, retain_from).map_err(storage_error)?;
+            self.publish_statement_versions(scope, effective, keys)?;
             self.publication.set(Some(RecordPublication {
                 scope,
                 position: (at, lsn, ordinal),
@@ -516,7 +605,7 @@ impl StatementWriteTransaction {
         self,
         commit: impl FnOnce(&CommitMode, WriteTransaction) -> Result<(), CommitError>,
     ) -> Result<(), CommitError> {
-        if self.failed.get() {
+        if self.failed.get() || self.has_statement_version_changes() {
             return Err(CommitError::TransactionPoisoned);
         }
         if let Some(publication) = self.publication.get() {
@@ -831,7 +920,21 @@ impl StatementRowWriter<'_> {
             if decode_object(&row.object_blob).is_none() {
                 return Err(UndecodableObject::storage_error(row.statement_id_bytes));
             }
+            if row.statement_id_bytes != *key {
+                return Err(storage_error(RecordPublicationError::StatementIdentity));
+            }
             let before = self.rows.insert(key, row)?.map(|previous| previous.value());
+            if self.txn.purpose.get() == WritePurpose::StatementVersion
+                && before.as_ref() != Some(row)
+            {
+                if before
+                    .as_ref()
+                    .is_some_and(|previous| previous.scope() != row.scope())
+                {
+                    return Err(storage_error(RecordPublicationError::MixedScope));
+                }
+                self.txn.track_statement_version(key)?;
+            }
             self.txn.record_statement_change(row);
             self.txn.maintain_evidence(before.as_ref(), Some(row))?;
             crate::set_members::refile_statement(self.txn, before.as_ref(), Some(row))?;
@@ -845,6 +948,9 @@ impl StatementRowWriter<'_> {
         let result = (|| {
             let before = self.rows.get(key)?.map(|previous| previous.value());
             if let Some(before) = before {
+                if self.txn.purpose.get() == WritePurpose::StatementVersion {
+                    return Err(storage_error(RecordPublicationError::TrackedRemoval));
+                }
                 self.txn.maintain_evidence(Some(&before), None)?;
                 self.rows.remove(key)?;
                 self.txn.record_statement_change(&before);

@@ -139,8 +139,16 @@ impl ReplayedStatementPhase {
             .map_err(transient)
     }
 
-    fn publish(&self, txn: &StatementWriteTransaction) -> Result<(), MetadataSinkError> {
-        txn.stage_record_publication(self.scope, self.lsn, 0, self.prepared_at)
+    fn publish(
+        &self,
+        txn: &StatementWriteTransaction,
+        db: &MetadataDb,
+    ) -> Result<(), MetadataSinkError> {
+        let keys = db
+            .entity_keys()
+            .ok()
+            .map(|keys| keys as &dyn crate::SubjectDataKeys);
+        txn.stage_statement_publication(self.scope, self.lsn, 0, self.prepared_at, keys)
             .map_err(transient)?;
         Ok(())
     }
@@ -629,7 +637,7 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
+        wtxn.with_statement_versions(|wtxn| {
             // The overflow row goes in BEFORE the create and OUTSIDE the
             // already-present guard. Before, because `statement_create`
             // reads it — `insert_new_statement` walks it to build
@@ -640,7 +648,7 @@ impl MetadataDb {
             // commit in SEPARATE transactions, so a statement row already
             // being present is no evidence that the row it cites is.
             if let Some((id, entries)) = &overflow {
-                evidence_overflow_put(&wtxn, scope, *id, entries, s.extracted_at_unix_nanos)
+                evidence_overflow_put(wtxn, scope, *id, entries, s.extracted_at_unix_nanos)
                     .map_err(|e| {
                         MetadataSinkError::Corruption(format!("evidence_overflow_put: {e}"))
                     })?;
@@ -658,7 +666,7 @@ impl MetadataDb {
                     // namespace base would plant a space's own vocabulary
                     // where every sibling space resolves it.
                     let pid = predicate_intern_or_get(
-                        &wtxn,
+                        wtxn,
                         DeclScope::space(namespace, scope.space_id_bytes),
                         name,
                         /* first_seen_lsn */ 0,
@@ -702,7 +710,7 @@ impl MetadataDb {
                     .authored_citations(scope, &s, self.entity_keys().ok().map(|keys| keys as _))
                     .and_then(|citations| {
                         let id = statement_create(
-                            &wtxn,
+                            wtxn,
                             scope,
                             b.meta.session(),
                             &s,
@@ -714,9 +722,9 @@ impl MetadataDb {
                 match created {
                     Ok(id) => {
                         if b.predicate_intern_hint.is_some() {
-                            stamp_implicit_predicate(&wtxn, id)?;
+                            stamp_implicit_predicate(wtxn, id)?;
                         }
-                        phase.publish(&wtxn)?;
+                        phase.publish(wtxn, self)?;
                     }
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         // Every rejection the write path can itself produce is
@@ -741,8 +749,9 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -772,13 +781,13 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
+        wtxn.with_statement_versions(|wtxn| {
             // The replacement's overflow evidence, on the same terms as a
             // create's: `statement_supersede` inserts the new row through
             // `insert_new_statement`, which reads it.
             if let Some((id, entries)) = &overflow {
                 evidence_overflow_put(
-                    &wtxn,
+                    wtxn,
                     b.new.scope(),
                     *id,
                     entries,
@@ -806,7 +815,7 @@ impl MetadataDb {
                     )
                     .and_then(|citations| {
                         let id = statement_supersede(
-                            &wtxn,
+                            wtxn,
                             scope,
                             b.new.session(),
                             old_id,
@@ -816,7 +825,7 @@ impl MetadataDb {
                         wtxn.attach_authored_citations(scope, id, &citations)
                     });
                 match updated {
-                    Ok(()) => phase.publish(&wtxn)?,
+                    Ok(()) => phase.publish(wtxn, self)?,
                     Err(e) if statement_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -834,8 +843,9 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -863,7 +873,7 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
+        wtxn.with_statement_versions(|wtxn| {
             let before = {
                 let t = wtxn.open_statement_rows().map_err(transient)?;
                 let row = t.get(&id.to_bytes()).map_err(transient)?;
@@ -880,12 +890,12 @@ impl MetadataDb {
             } else {
                 // A retracted row is physically reclaimed, so the record that
                 // retired it can outlive the row it names.
-                match statement_tombstone(&wtxn, id, reason, b.at_unix_nanos) {
+                match statement_tombstone(wtxn, id, reason, b.at_unix_nanos) {
                     Ok(()) => {
                         let t = wtxn.open_statement_rows().map_err(transient)?;
                         let after = t.get(&id.to_bytes()).map_err(transient)?.map(|g| g.value());
                         if before != after {
-                            phase.publish(&wtxn)?;
+                            phase.publish(wtxn, self)?;
                         }
                     }
                     Err(e) if statement_rejection_is_replayable(&e) => {
@@ -904,8 +914,9 @@ impl MetadataDb {
                     }
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -960,7 +971,7 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
+        wtxn.with_statement_versions(|wtxn| {
             let outcome = {
                 let t = wtxn
                     .open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
@@ -974,14 +985,14 @@ impl MetadataDb {
             match outcome {
                 Some(o) if o == contradiction_outcome::PENDING => {
                     match contest_resolve(
-                        &wtxn,
+                        wtxn,
                         b.scope(),
                         subject,
                         predicate,
                         survivor,
                         b.at_unix_nanos,
                     ) {
-                        Ok(()) => phase.publish(&wtxn)?,
+                        Ok(()) => phase.publish(wtxn, self)?,
                         Err(e) if statement_rejection_is_replayable(&e) => {
                             tracing::warn!(
                                 target: "brain_metadata::recovery",
@@ -1010,8 +1021,9 @@ impl MetadataDb {
                     );
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -1044,16 +1056,16 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
+        wtxn.with_statement_versions(|wtxn| {
             match void_statement(
-                &wtxn,
+                wtxn,
                 b.scope(),
                 id,
                 b.caused_end_unix_nanos,
                 &b.displaced,
                 b.at_unix_nanos,
             ) {
-                Ok(VoidOutcome::Voided { .. }) => phase.publish(&wtxn)?,
+                Ok(VoidOutcome::Voided { .. }) => phase.publish(wtxn, self)?,
                 Ok(VoidOutcome::AlreadyVoided) => {}
                 Err(e) if statement_rejection_is_replayable(&e) => {
                     tracing::warn!(
@@ -1070,8 +1082,9 @@ impl MetadataDb {
                     )));
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
@@ -1107,9 +1120,9 @@ impl MetadataDb {
         if phase.already_published(&wtxn)? {
             return Ok(());
         }
-        {
-            match retier_statement(&wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
-                Ok(RetierOutcome::Retiered { .. }) => phase.publish(&wtxn)?,
+        wtxn.with_statement_versions(|wtxn| {
+            match retier_statement(wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
+                Ok(RetierOutcome::Retiered { .. }) => phase.publish(wtxn, self)?,
                 Ok(RetierOutcome::AlreadyAtTier(_)) => {}
                 Err(e) if statement_rejection_is_replayable(&e) => {
                     tracing::warn!(
@@ -1126,8 +1139,9 @@ impl MetadataDb {
                     )));
                 }
             }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
+            self.bump_next_lsn_in_txn(wtxn, lsn)?;
+            Ok(())
+        })?;
         wtxn.commit().map_err(transient)?;
         Ok(())
     }

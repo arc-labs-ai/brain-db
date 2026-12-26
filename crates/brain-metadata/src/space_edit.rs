@@ -650,9 +650,15 @@ pub fn commit_space_edit(
         },
         None => {
             let mut history = EditHistory::new(edit);
-            let answer = apply_op(&txn, edit, keys, &mut history)?;
-            let recorded_at =
-                txn.stage_record_publication(edit.scope(), lsn, 0, edit.origin.at_unix_nanos)?;
+            let answer =
+                txn.with_statement_versions(|txn| apply_op(txn, edit, keys, &mut history))?;
+            let recorded_at = txn.stage_statement_publication(
+                edit.scope(),
+                lsn,
+                0,
+                edit.origin.at_unix_nanos,
+                Some(keys),
+            )?;
             fact_sources = history.memories();
             history.append(&txn, lsn, recorded_at)?;
             receipt::write(&txn, edit, lsn, &answer)?;
@@ -1124,12 +1130,14 @@ fn already_withdrawn(
 
 #[cfg(test)]
 #[test]
-fn memories_history_fact_retract_image() {
+fn retraction_respects_the_record_cutoff() {
     use crate::schema::predicate::predicate_intern_or_get;
     use crate::space_history::HistorySnapshot;
     use crate::statement::{evidence::pack_evidence_entries, statement_create};
-    use crate::tables::entity_mention::fixture_entity_keys;
+    use crate::tables::entity_mention::{fixture_entity_keys, MentionKeyError, FIXTURE_SUBJECT};
     use crate::tables::scope::DeclScope;
+    use crate::tables::statement::{StatementVersion, StatementVersionError};
+    use crate::{RecordStamp, VersionDisposition, VersionRead, VersionRow};
     use brain_core::{SourceGroup, SpaceId, StatementValue};
     use brain_storage::NamespaceUuid;
     use std::num::NonZeroUsize;
@@ -1144,6 +1152,7 @@ fn memories_history_fact_retract_image() {
     let identity =
         SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
     let txn = db.statement_write_txn().unwrap();
+    let mut keys = fixture_entity_keys();
     let predicate = predicate_intern_or_get(
         &txn,
         DeclScope::space("facts", scope.space_id_bytes),
@@ -1168,7 +1177,7 @@ fn memories_history_fact_retract_image() {
     let reference = pack_evidence_entries(&txn, scope, evidence.clone(), AT).unwrap();
     let id = StatementId::new();
     let object = StatementObject::Value(StatementValue::Text("retracted-fact-object-probe".into()));
-    let claim = Statement::new_root(
+    let mut claim = Statement::new_root(
         id,
         StatementKind::Fact,
         SubjectRef::Memory(evidence[0].memory_id),
@@ -1183,7 +1192,12 @@ fn memories_history_fact_retract_image() {
         AT,
         1,
     );
-    statement_create(&txn, scope, SessionId::NONE, &claim, AT).unwrap();
+    claim.asserted_by = Some(FIXTURE_SUBJECT);
+    txn.with_statement_versions(|txn| {
+        statement_create(txn, scope, SessionId::NONE, &claim, AT).unwrap();
+    });
+    txn.stage_statement_publication(scope, Lsn(1), 0, AT, Some(&keys))
+        .unwrap();
     txn.commit().unwrap();
     // Creation stores the noisy-OR of the evidence confidences, not the claim's own.
     let stored = db
@@ -1221,16 +1235,47 @@ fn memories_history_fact_retract_image() {
         .map(|commit| commit.into_parts().0)
     };
     assert!(matches!(
-        retract(id, 1).unwrap(),
+        retract(id, 2).unwrap(),
         SpaceEditOutcome::Applied(_)
     ));
     let missing = StatementId::new();
     assert!(matches!(
-        retract(missing, 2),
+        retract(missing, 3),
         Err(SpaceEditError::Statement(StatementOpError::NotFound(id))) if id == missing
     ));
 
+    drop(db);
+    let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
     let read = db.read_txn().unwrap();
+    let row_key = VersionRow::Statement(id);
+    let before = VersionRead::open(&read, scope, Some(AT + 1)).unwrap();
+    let former = before.visible(row_key, None).unwrap().unwrap();
+    assert_eq!(
+        former.header().recorded_until(),
+        Some(RecordStamp::new(AT + 2, 2, 0))
+    );
+    let image = StatementVersion::open(&former, &keys).unwrap();
+    assert_eq!(image.row().confidence, stored);
+    assert_eq!(image.overflow().unwrap().to_entries(), evidence);
+    assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+    assert!(matches!(
+        StatementVersion::open(&former, &keys),
+        Err(StatementVersionError::Key(MentionKeyError::NoSubjectKey))
+    ));
+    let after = VersionRead::open(&read, scope, Some(AT + 3)).unwrap();
+    assert_eq!(after.record(), Some(RecordStamp::new(AT + 2, 2, 0)));
+    assert!(after.visible(row_key, None).unwrap().is_none());
+    assert_eq!(
+        after
+            .image(row_key)
+            .unwrap()
+            .unwrap()
+            .header()
+            .disposition(),
+        VersionDisposition::Tombstone {
+            reason: TombstoneReason::Retract.as_u8()
+        },
+    );
     let snapshot = HistorySnapshot::open(&read, db.history_retention(), AT + 2).unwrap();
     let table = read.open_statement_rows().unwrap();
     assert!(table

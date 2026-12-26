@@ -80,9 +80,9 @@ pub enum RetierOutcome {
 /// winner's `valid_from`, so voiding the winner leaves each row it displaced
 /// truncated by an interval that never existed, and both ends of the cell
 /// then read as not current. Each row in `displaced` therefore gets back the
-/// `valid_to` the target wrote — but only when it still carries exactly
-/// `caused_end_unix_nanos`, so an end that came from elsewhere is left
-/// alone — has its `superseded_by` cleared, and returns to `Current`.
+/// `valid_to` it held before the target shortened it, provided it still
+/// carries the bound the target wrote. Its `superseded_by` is cleared and
+/// it returns to `Current`.
 ///
 /// **Then the void.** The target's interval collapses to `[valid_from,
 /// valid_from)`, which is reportable at no `world_t` at all, the
@@ -124,8 +124,7 @@ pub fn void_statement(
         if member.superseded_by_bytes != Some(target_bytes) {
             continue;
         }
-        if caused_end_unix_nanos.is_some() && member.valid_to_unix_nanos == caused_end_unix_nanos {
-            member.valid_to_unix_nanos = None;
+        if member.restore_displaced_end() {
             reverted_valid_to_count = reverted_valid_to_count.saturating_add(1);
         }
         member.superseded_by_bytes = None;

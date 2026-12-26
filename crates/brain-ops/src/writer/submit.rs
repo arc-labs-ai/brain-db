@@ -41,13 +41,14 @@ use brain_core::{EdgeKindRef, MemoryId, MemoryKind, SessionId, SubjectId, VECTOR
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
-use brain_metadata::MetadataDbError;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer, VectorPointerOpError};
+use brain_metadata::{MetadataDbError, RowScope, SubjectDataKeys};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
 use brain_protocol::EventType;
 use brain_storage::frames::pipeline::FrameAppender;
 use brain_storage::frames::writer::FrameKey;
+use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::WalPayload;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
@@ -705,7 +706,7 @@ impl RealWriterHandle {
         } else {
             None
         };
-        let wal_lsns = match tracing::Instrument::instrument(
+        let appended = match tracing::Instrument::instrument(
             wal_append_for_write(self, &write, started_at, entity_keys),
             wal_span,
         )
@@ -717,11 +718,13 @@ impl RealWriterHandle {
                 return Err(e);
             }
         };
-        let lsn_first = wal_lsns.map(|(f, _)| f);
-        let lsn_last = wal_lsns.map(|(_, l)| l);
+        let lsn_first = appended.range.map(|(f, _)| f);
+        let lsn_last = appended.range.map(|(_, l)| l);
         let lsn_reservation = LsnReservation {
             watermark: self.redb_committed_watermark().clone(),
-            range: wal_lsns.map(|(first, last)| (first.raw(), last.raw())),
+            range: appended
+                .range
+                .map(|(first, last)| (first.raw(), last.raw())),
         };
 
         // Frames for the whole Write are sealed and synced off the reactor before
@@ -818,8 +821,30 @@ impl RealWriterHandle {
             // redb work rather than overlap.
             let apply_timer = metrics.stages().start(WriteStage::RedbApply);
             let mut acks = Vec::with_capacity(write.phases.len());
-            for phase in &write.phases {
-                match dispatch(&wtxn, &store, phase, &write) {
+            let mut statements = appended.statements.into_iter().peekable();
+            for (index, phase) in write.phases.iter().enumerate() {
+                let publication = statements.next_if(|publication| publication.index == index);
+                let result = if let Some(publication) = publication {
+                    wtxn.with_statement_versions(|txn| {
+                        let ack = dispatch(txn, &store, phase, &write)?;
+                        if !publication.requires_change || txn.has_statement_version_changes() {
+                            txn.stage_statement_publication(
+                                RowScope::new(write.namespace, write.space_id),
+                                publication.lsn,
+                                0,
+                                started_at,
+                                store
+                                    .entity_keys()
+                                    .ok()
+                                    .map(|keys| keys as &dyn SubjectDataKeys),
+                            )?;
+                        }
+                        Ok(ack)
+                    })
+                } else {
+                    dispatch(&wtxn, &store, phase, &write)
+                };
+                match result {
                     Ok(ack) => acks.push(ack),
                     Err(apply_err) => {
                         metrics.record_apply_error(phase.tag(), apply_err.tag());
@@ -1068,32 +1093,29 @@ fn record_phase_outcomes(
     }
 }
 
-/// Append a Write to the WAL. Returns the `(first, last)` LSN of the
-/// appended records — the first stamps published-event envelopes, the
-/// last drives the post-commit redb-committed watermark.
-///
-/// Only phases that map to a `WalPayload` are appended. Unmapped phases
-/// (opaque-body phases persisted via redb; auto-derived phases
-/// re-derivable from state) are skipped — their durability rides on the
-/// redb commit's fsync. A `tracing::debug!` log surfaces each skip.
-///
-/// Framing:
-/// - Zero mapped phases: no WAL records appended; returns `None`.
-/// - One mapped phase: one typed payload record (no TXN bracket).
-/// - Two or more mapped phases: `TxnBegin` + N payloads + `TxnCommit`.
-///   Recovery's TXN state machine (brain-storage/recovery.rs) buffers
-///   records between TxnBegin and TxnCommit and replays atomically.
-///
-/// Mapped phases reach the WAL in the same order they appear in the
-/// `Write`. Unmapped phases between them are simply skipped.
+#[derive(Default)]
+struct AppendedWrite {
+    range: Option<(Lsn, Lsn)>,
+    statements: Vec<StatementPublication>,
+}
+
+struct StatementPublication {
+    index: usize,
+    lsn: Lsn,
+    requires_change: bool,
+}
+
+/// Append the mapped phases in write order. The first LSN stamps published
+/// events and the last advances the commit watermark. Each statement phase
+/// retains its own LSN, including inside a multi-phase WAL envelope.
 async fn wal_append_for_write(
     writer: &RealWriterHandle,
     write: &Write,
     started_at_unix_nanos: u64,
     keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
-) -> Result<Option<(Lsn, Lsn)>, WriterError> {
+) -> Result<AppendedWrite, WriterError> {
     let Some(sink) = writer.wal_sink_ref() else {
-        return Ok(None);
+        return Ok(AppendedWrite::default());
     };
 
     let space_bytes: [u8; 16] = write.space_id.into();
@@ -1104,7 +1126,8 @@ async fn wal_append_for_write(
     // in logs without raising the alert ceiling.
     let metrics = writer.writer_metrics();
     let mut mapped: Vec<WalPayload> = Vec::with_capacity(write.phases.len());
-    for phase in &write.phases {
+    let mut statement_records = Vec::new();
+    for (index, phase) in write.phases.iter().enumerate() {
         match phase_to_wal_payload(phase, write, keys).map_err(|e| match e {
             WalMapError::EncodeSeal(e) => WriterError::Internal(format!("metadata: {e}")),
             WalMapError::RelationProperties(e) => WriterError::InvalidRequest(format!(
@@ -1116,7 +1139,23 @@ async fn wal_append_for_write(
                 WriterError::Internal(format!("phase mis-shape: {e}"))
             }
         })? {
-            Some(payload) => mapped.push(payload),
+            Some(payload) => {
+                if let WalPayload::PhaseBody(record) = &payload {
+                    match record.kind {
+                        WalRecordKind::StatementCreate | WalRecordKind::StatementSupersede => {
+                            statement_records.push((index, mapped.len(), false));
+                        }
+                        WalRecordKind::StatementTombstone
+                        | WalRecordKind::StatementResolveConflict
+                        | WalRecordKind::StatementVoid
+                        | WalRecordKind::StatementRetier => {
+                            statement_records.push((index, mapped.len(), true));
+                        }
+                        _ => {}
+                    }
+                }
+                mapped.push(payload);
+            }
             None => {
                 metrics.record_wal_skip(phase.write_phase());
                 tracing::debug!(
@@ -1130,7 +1169,7 @@ async fn wal_append_for_write(
     }
 
     if mapped.is_empty() {
-        return Ok(None);
+        return Ok(AppendedWrite::default());
     }
 
     let to_record = |payload: &WalPayload| {
@@ -1147,7 +1186,8 @@ async fn wal_append_for_write(
     // multi-phase write 2 + N channel hops and 2 + N fsyncs; the batched
     // path collapses to 1 channel hop + 1 fsync (group-commit folds the
     // whole batch).
-    let records: Vec<WalRecord> = if mapped.len() == 1 {
+    let envelope = usize::from(mapped.len() > 1);
+    let records: Vec<WalRecord> = if envelope == 0 {
         vec![to_record(&mapped[0])]
     } else {
         use brain_core::TxnId;
@@ -1177,9 +1217,20 @@ async fn wal_append_for_write(
         .stages()
         .record(WriteStage::WalAppend, append_started.elapsed());
     let lsns = append_result.map_err(writer_error_from_wal_sink)?;
-    Ok(match (lsns.first().copied(), lsns.last().copied()) {
-        (Some(first), Some(last)) => Some((first, last)),
-        _ => None,
+    let mut statements = Vec::with_capacity(statement_records.len());
+    for (index, record, requires_change) in statement_records {
+        let lsn = lsns.get(record + envelope).copied().ok_or_else(|| {
+            WriterError::Internal("WAL append returned no LSN for a statement phase".into())
+        })?;
+        statements.push(StatementPublication {
+            index,
+            lsn,
+            requires_change,
+        });
+    }
+    Ok(AppendedWrite {
+        range: lsns.first().copied().zip(lsns.last().copied()),
+        statements,
     })
 }
 

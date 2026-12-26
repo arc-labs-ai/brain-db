@@ -86,7 +86,7 @@ fn fixture() -> Fixture {
 }
 
 fn writer() -> ClaimWriter {
-    ClaimWriter::new(2, 7, 9, None, Some([0x44; 16])).unwrap()
+    ClaimWriter::new(2, 7, 9, None, Some(FIXTURE_SUBJECT.to_bytes())).unwrap()
 }
 
 fn text(value: &str) -> StatementObject {

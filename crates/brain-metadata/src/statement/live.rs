@@ -1,4 +1,3 @@
-use brain_core::nodes::relation::ValidityInterval;
 use brain_core::MemoryId;
 
 use crate::{Snapshot, VersionWindow};
@@ -106,10 +105,7 @@ impl StatementEligibility {
         let version = VersionWindow::new(
             statement.extracted_at_unix_nanos,
             recorded_until,
-            ValidityInterval::stored(
-                statement.valid_from_unix_nanos,
-                statement.valid_to_unix_nanos,
-            ),
+            statement.validity_interval(),
         );
         Snapshot::recorded_at(effective_record_time)
             .sees(version)

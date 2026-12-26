@@ -1315,14 +1315,7 @@ fn split_unmerged_statement_chain(
                         row.is_current = 1;
                         row.state_since_unix_nanos = now_unix_nanos;
                         row.record_invalidated_at_unix_nanos = None;
-                        if row.valid_to_unix_nanos
-                            == Some(
-                                next.valid_from_unix_nanos
-                                    .unwrap_or(next.extracted_at_unix_nanos),
-                            )
-                        {
-                            row.valid_to_unix_nanos = None;
-                        }
+                        row.restore_displaced_end();
                         crate::statement::flip_by_subject_to_current(
                             wtxn,
                             scope,
@@ -1339,6 +1332,8 @@ fn split_unmerged_statement_chain(
                             row.confidence,
                             &row.statement_id_bytes,
                         )?;
+                    } else {
+                        row.clear_displaced_end();
                     }
                 }
             }

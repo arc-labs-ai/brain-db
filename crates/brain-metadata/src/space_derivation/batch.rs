@@ -260,7 +260,9 @@ fn apply_members(
             continue;
         }
         let (outcome, events) = commit_stage(CommitStage::MemberApply, || {
-            apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))
+            txn.with_statement_versions(|txn| {
+                apply_space_derivation_member(txn, &graph, keys, lsn, Some(applied.len() as u32))
+            })
         })
         .map_err(|error| Refusal {
             index: Some(index),
@@ -274,7 +276,7 @@ fn apply_members(
                 })
             })?;
             recorded_at = txn
-                .stage_record_publication(scope, lsn, ordinal, prepared_at)
+                .stage_statement_publication(scope, lsn, ordinal, prepared_at, Some(keys))
                 .map_err(Refusal::batch)?;
         }
         history.extend(events);

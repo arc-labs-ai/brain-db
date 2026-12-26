@@ -386,6 +386,20 @@ impl<'txn> VersionWriter<'txn> {
         })
     }
 
+    /// Attach row images to the latest member staged by this transaction.
+    pub fn at_publication(
+        txn: &'txn WriteTransaction,
+        scope: RowScope,
+        record: RecordStamp,
+    ) -> Result<Self, VersionStoreError> {
+        let mut writer = Self::open(txn, scope)?;
+        if writer.publications.frontier != Some(record) {
+            return Err(VersionStoreError::OutOfOrder);
+        }
+        writer.last_written = Some(record);
+        Ok(writer)
+    }
+
     /// Publish an image at the prepared effective stamp. Several different
     /// rows may share the writer's current stamp. Family codecs must seal
     /// protected fields before passing the payload to this writer.

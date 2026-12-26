@@ -568,6 +568,7 @@ pub fn cell_resettle_revert(
         m.is_current = 1;
         m.superseded_by_bytes = c.superseded_by_before;
         m.valid_to_unix_nanos = c.valid_to_before;
+        m.clear_displaced_end();
         m.state_since_unix_nanos = c.state_since_before;
         m.record_invalidated_at_unix_nanos = c.record_invalidated_at_before;
         {
