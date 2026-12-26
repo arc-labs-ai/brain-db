@@ -1287,7 +1287,11 @@ impl ResidentRecall {
         };
         let facet = speaker
             .or(session)
-            .or_else(|| (!req.kinds.is_empty()).then(kinds))?;
+            .or_else(|| (!req.kinds.is_empty()).then(kinds))
+            .or_else(|| {
+                req.entity
+                    .map(|id| MatchFacet::Entity(brain_core::EntityId::from_bytes(id)))
+            })?;
         let filters = [
             req.speaker.is_some(),
             req.session_filter.is_some(),

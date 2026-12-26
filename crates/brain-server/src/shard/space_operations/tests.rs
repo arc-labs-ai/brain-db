@@ -5143,6 +5143,7 @@ mod derivation_member_refusals;
 mod derived_reads;
 mod disk_ivf_build;
 mod disk_ivf_recall;
+mod entity_filtered_recall;
 mod fact_memory_documents;
 mod isolation;
 mod lexical_publisher;
