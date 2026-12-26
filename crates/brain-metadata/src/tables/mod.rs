@@ -277,6 +277,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
 
     let _ = wtxn.open_table(SPACES_TABLE)?;
     crate::space_stats::materialize(wtxn)?;
+    crate::snapshot::materialize_versions(wtxn)?;
     let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     vector_pointer::materialize_vector_placement_tables(wtxn)?;
     memory_ivf_list::materialize(wtxn)?;

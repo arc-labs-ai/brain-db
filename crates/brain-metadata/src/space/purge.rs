@@ -865,7 +865,6 @@ fn purge_entity_classes(
 // Per-id satellite ranges.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 fn purge_storage_error(error: impl std::error::Error + Send + Sync + 'static) -> SpacePurgeError {
     redb::StorageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)).into()
 }
@@ -957,6 +956,7 @@ fn purge_scoped_indexes(
     crate::space_related::purge_related(wtxn, scope)?;
     crate::space_history::purge_history(wtxn, scope)?;
     StatementWriteTransaction::purge_record_frontier(wtxn, scope)?;
+    crate::snapshot::purge_versions(wtxn, scope).map_err(purge_storage_error)?;
     crate::tables::session::purge_session_ordinals(wtxn, scope)?;
 
     // The contest index. Ranged by scope rather than walked per entity: a

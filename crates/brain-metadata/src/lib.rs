@@ -61,7 +61,10 @@ pub mod schema;
 mod schema_extractor_kind;
 mod scope_merge;
 mod snapshot;
-pub use snapshot::{Snapshot, VersionWindow};
+pub use snapshot::{
+    RecordStamp, Snapshot, VersionDisposition, VersionHeader, VersionId, VersionImage, VersionRead,
+    VersionReclaim, VersionRow, VersionStoreError, VersionWindow, VersionWriter,
+};
 mod set_members;
 pub mod sets;
 pub mod space;
