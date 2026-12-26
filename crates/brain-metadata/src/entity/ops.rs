@@ -164,6 +164,16 @@ pub enum EntityOpError {
     MergeProposal(#[from] super::duplicates::MergeProposalError),
 }
 
+impl From<crate::VersionStoreError> for EntityOpError {
+    fn from(error: crate::VersionStoreError) -> Self {
+        match error {
+            crate::VersionStoreError::Table(error) => Self::Table(error),
+            crate::VersionStoreError::Storage(error) => Self::Storage(error),
+            error => Self::Storage(crate::snapshot::version_storage_error(error)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Normalization.
 // ---------------------------------------------------------------------------
@@ -1437,8 +1447,54 @@ pub fn entity_get_resolved_with_chain(
     keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<Option<(Entity, Vec<EntityId>)>, EntityOpError> {
+    let Some(identity) = entity_identity_get(rtxn, id)? else {
+        return Ok(None);
+    };
+    entity_get_scoped(
+        rtxn,
+        identity.scope(),
+        keys,
+        id,
+        crate::RowVisibility::Retained,
+    )
+}
+
+/// Follow the entity's retained redirects within its admitted scope.
+pub fn entity_get_scoped(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+    visibility: crate::RowVisibility,
+) -> Result<Option<(Entity, Vec<EntityId>)>, EntityOpError> {
+    let versions = crate::VersionRead::open(rtxn, scope, None)?;
     let mut chain = Vec::new();
-    let Some(row) = walk_merge_redirect(rtxn, id, |hop| chain.push(hop))? else {
+    let Some(row) = walk_merge_rows(
+        id,
+        |current| {
+            let row = versions.read_entity(current, visibility)?;
+            if let Some(target) = row.as_ref().and_then(EntityMetadata::merged_into) {
+                let redirect = versions.admitted_header(
+                    crate::VersionRow::EntityRedirect(current),
+                    crate::RowVisibility::Visible,
+                    brain_core::nodes::relation::ValidityFilter::Any,
+                )?;
+                if !redirect.is_some_and(|header| {
+                    header.disposition()
+                        == (crate::VersionDisposition::Superseded {
+                            by: crate::VersionRow::Entity(target),
+                        })
+                }) {
+                    return Err(
+                        crate::VersionStoreError::Corrupt("entity and redirect disagree").into(),
+                    );
+                }
+            }
+            Ok(row)
+        },
+        |hop| chain.push(hop),
+    )?
+    else {
         return Ok(None);
     };
     let mut mentions = entity_mention_views(rtxn, keys, row.entity_id())?;
@@ -1489,11 +1545,19 @@ pub fn resolve_survivor(
 fn walk_merge_redirect(
     rtxn: &ReadTransaction,
     id: EntityId,
-    mut visit_hop: impl FnMut(EntityId),
+    visit: impl FnMut(EntityId),
+) -> Result<Option<EntityMetadata>, EntityOpError> {
+    walk_merge_rows(id, |id| entity_identity_get(rtxn, id), visit)
+}
+
+fn walk_merge_rows(
+    id: EntityId,
+    read: impl Fn(EntityId) -> Result<Option<EntityMetadata>, EntityOpError>,
+    mut visit: impl FnMut(EntityId),
 ) -> Result<Option<EntityMetadata>, EntityOpError> {
     let mut current = id;
     for hops in 0..=MERGE_REDIRECT_MAX_HOPS {
-        let Some(row) = entity_identity_get(rtxn, current)? else {
+        let Some(row) = read(current)? else {
             return Ok(None);
         };
         let Some(next) = row.merged_into() else {
@@ -1502,7 +1566,7 @@ fn walk_merge_redirect(
         if hops == MERGE_REDIRECT_MAX_HOPS {
             break;
         }
-        visit_hop(current);
+        visit(current);
         current = next;
     }
     Err(EntityOpError::MergeRedirectCycle(id))
@@ -1523,7 +1587,22 @@ pub fn entity_lookup_by_name_tag(
     let bytes: Option<[u8; 16]> = t
         .get(&(scope.namespace_id, scope.space_id_bytes, type_id.raw(), tag))?
         .map(|g| g.value());
-    Ok(bytes.map(EntityId::from))
+    let Some(id) = bytes.map(EntityId::from) else {
+        return Ok(None);
+    };
+    let versions = crate::VersionRead::open(rtxn, scope, None)?;
+    Ok(versions
+        .admitted_header(
+            crate::VersionRow::EntityName {
+                entity_type: type_id,
+                name_tag: tag,
+                entity: id,
+            },
+            crate::RowVisibility::Visible,
+            brain_core::nodes::relation::ValidityFilter::Any,
+        )?
+        .is_some()
+        .then_some(id))
 }
 
 /// Resolve a free-text candidate to entities by exact tag match across
@@ -1605,6 +1684,7 @@ pub fn entity_lookup_by_alias(
         tag,
         [0xFFu8; 16],
     );
+    let versions = crate::VersionRead::open(rtxn, scope, None)?;
     let mut out = Vec::new();
     for entry in t.range(lo..=hi)? {
         let (k, _) = entry?;
@@ -1612,12 +1692,24 @@ pub fn entity_lookup_by_alias(
         // Defensive guard: range bounds carry the same scope+type+tag,
         // so any entry inside the range must match all. Skip otherwise to
         // be robust against future key-shape changes.
+        let entity = EntityId::from(k_id);
         if k_ns == scope.namespace_id
             && k_space == scope.space_id_bytes
             && k_type == type_id.raw()
             && k_tag == tag
+            && versions
+                .admitted_header(
+                    crate::VersionRow::Alias {
+                        entity_type: type_id,
+                        name_tag: tag,
+                        entity,
+                    },
+                    crate::RowVisibility::Visible,
+                    brain_core::nodes::relation::ValidityFilter::Any,
+                )?
+                .is_some()
         {
-            out.push(EntityId::from(k_id));
+            out.push(entity);
         }
     }
     Ok(out)
@@ -1906,7 +1998,12 @@ pub fn entity_list_page(
     limit: usize,
 ) -> Result<EntityListPage, EntityOpError> {
     let idx = rtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
-    let primary = rtxn.open_table(ENTITIES_TABLE)?;
+    let versions = crate::VersionRead::open(rtxn, scope, None)?;
+    let visibility = if filter.include_tombstoned {
+        crate::RowVisibility::Retained
+    } else {
+        crate::RowVisibility::Visible
+    };
     let (first_type, last_type) =
         type_id.map_or((0, u32::MAX), |type_id| (type_id.raw(), type_id.raw()));
     let lo: ByTypeKey = match after {
@@ -1956,11 +2053,10 @@ pub fn entity_list_page(
         if after.is_some_and(|after| key <= after) {
             continue;
         }
-        let Some(g) = primary.get(&k_id)? else {
+        let Some(m) = versions.read_entity(EntityId::from(k_id), visibility)? else {
             continue;
         };
-        let m = g.value();
-        if !filter.include_tombstoned && m.flags & flags::TOMBSTONED != 0 {
+        if m.entity_type_id != k_type {
             continue;
         }
         if !filter.include_merged && m.merged_into_bytes.is_some() {

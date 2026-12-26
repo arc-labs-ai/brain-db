@@ -33,22 +33,22 @@ use std::collections::BTreeMap;
 
 use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{
-    Currency, EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, Statement, StatementId,
-    StatementObject, StatementValue, SubjectRef,
+    Currency, EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId, StatementObject,
+    StatementValue, SubjectRef,
 };
-use brain_metadata::relation::filter::RelationFilter;
+use brain_metadata::query_access::MemoryRead;
+use brain_metadata::relation::ops::relation_contributor_admitted;
 use brain_metadata::relation::types::relation_type_get;
 use brain_metadata::schema::predicate::{predicate_get, predicate_surface};
-use brain_metadata::statement::statement_get;
+use brain_metadata::statement::statement_get_scoped;
 use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
-use brain_metadata::tables::entity::{ByTypeKey, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE};
+use brain_metadata::tables::entity::{ByTypeKey, EntityMetadata, ENTITY_BY_TYPE_TABLE};
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_BY_SCOPE_TABLE};
 use brain_metadata::tables::relation::relation_from_metadata;
-use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
-use brain_metadata::RowScope;
 use brain_metadata::TextReader;
+use brain_metadata::{RowScope, RowVisibility, VersionRead};
 use brain_protocol::ops::relation::{
     typed_relation_qualification, RelationIdentity, ValidityFilterWire,
 };
@@ -129,21 +129,51 @@ enum Row {
 
 /// The rows of one page. It gathers one row past `limit` so the page knows
 /// whether another follows without a second walk.
-struct Page<'k> {
+struct Page<'k, 'pin> {
     keys: &'k dyn EntityKeys,
     scope: RowScope,
     include_statements: bool,
     include_memories: bool,
     include_memory_edges: bool,
     include_tombstoned: bool,
-    filter: RelationFilter,
+    versions: VersionRead<'pin>,
+    memories: Option<MemoryRead<'pin>>,
     validity: ValidityFilter,
     capacity: usize,
     rows: Vec<(Row, Position)>,
     qnames: brain_metadata::EntityTypeQnames,
 }
 
-impl Page<'_> {
+impl Page<'_, '_> {
+    fn visibility(&self) -> RowVisibility {
+        if self.include_tombstoned {
+            RowVisibility::Retained
+        } else {
+            RowVisibility::Visible
+        }
+    }
+
+    fn entity(&self, id: EntityId) -> Result<Option<EntityMetadata>, OpError> {
+        Ok(self
+            .versions
+            .read_entity(id, self.visibility())
+            .map_err(graph_read_error)?
+            .filter(|row| row.merged_into().is_none() && !row.is_orphaned()))
+    }
+
+    fn memory(&self, id: MemoryId) -> Result<Option<MemoryMetadata>, OpError> {
+        let Some(memories) = &self.memories else {
+            return Ok(None);
+        };
+        Ok(memories
+            .source(id, self.include_tombstoned)
+            .map_err(graph_read_error)?
+            .filter(|row| {
+                row.subject()
+                    .is_none_or(|subject| self.keys.holds_subject(subject))
+            }))
+    }
+
     fn full(&self) -> bool {
         self.rows.len() >= self.capacity
     }
@@ -203,7 +233,12 @@ pub fn graph_fetch_in(
         include_memories: req.include_memories,
         include_memory_edges: req.include_memory_edges,
         include_tombstoned: req.include_tombstoned,
-        filter: RelationFilter::new::<&str>(validity, &[]),
+        versions: VersionRead::open(rtxn, scope, None).map_err(graph_read_error)?,
+        memories: req
+            .include_memories
+            .then(|| MemoryRead::open(rtxn, scope, None))
+            .transpose()
+            .map_err(graph_read_error)?,
         validity,
         capacity: req.limit as usize + 1,
         rows: Vec::new(),
@@ -308,7 +343,7 @@ fn entity_keys_after(
 
 fn entity_phase(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     after: Option<ByTypeKey>,
 ) -> Result<(), OpError> {
     let scope = page.scope;
@@ -322,7 +357,7 @@ fn entity_phase(
 
 fn relation_phase(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     after: Option<(ByTypeKey, RelationEdgeKey)>,
 ) -> Result<(), OpError> {
     let scope = page.scope;
@@ -342,17 +377,19 @@ fn relation_phase(
 /// The current relations `anchor` is the stored source of, after `after`.
 fn relation_edges(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     anchor: ByTypeKey,
     after: Option<RelationEdgeKey>,
 ) -> Result<(), OpError> {
     let source = EntityId::from_bytes(anchor.3);
-    if !entity_is_exported(rtxn, page, source)? {
+    if page.entity(source)?.is_none() {
         return Ok(());
     }
-    let sidecar = rtxn
-        .open_table(RELATION_METADATA_TABLE)
-        .map_err(|e| OpError::Internal(format!("open relation metadata: {e}")))?;
+    let visibility = if page.include_tombstoned {
+        RowVisibility::RetainedCurrent
+    } else {
+        RowVisibility::Current
+    };
     let mut edges: BTreeMap<RelationEdgeKey, ()> = BTreeMap::new();
     for (kind, other, disamb, _) in walk_outgoing(rtxn, NodeRef::Entity(source), None)
         .map_err(|e| OpError::Internal(format!("walk relation: {e}")))?
@@ -367,34 +404,24 @@ fn relation_edges(
         None => std::ops::Bound::Unbounded,
     };
     for (&(rt_raw, target_bytes, disamb), ()) in edges.range((lower, std::ops::Bound::Unbounded)) {
-        // Tenant wall: the shared edge table is not scope-keyed; the sidecar
-        // carries the owning scope and is the authority.
-        let Some(meta) = sidecar
-            .get(&disamb)
-            .map_err(|e| OpError::Internal(format!("relation sidecar: {e}")))?
-            .map(|g| g.value())
+        let id = brain_core::RelationId::from(disamb);
+        let Some(meta) = page
+            .versions
+            .read_relation(id, visibility, page.validity)
+            .map_err(graph_read_error)?
         else {
             continue;
         };
-        if meta.namespace_id != page.scope.namespace_id
-            || meta.space_id_bytes != page.scope.space_id_bytes
-        {
-            continue;
-        }
-        if meta.superseded_by_bytes.is_some() {
-            continue;
-        }
-        if meta.is_tombstoned() && !page.include_tombstoned {
-            continue;
-        }
-        let relation = relation_from_metadata(brain_core::RelationId::from(disamb), &meta);
-        // A symmetric relation is indexed under both endpoints; it is
-        // exported once, from its stored source.
-        if relation.from_entity != source || !page.filter.admits(&relation) {
-            continue;
-        }
+        let relation = relation_from_metadata(id, &meta);
         let target = EntityId::from_bytes(target_bytes);
-        if !entity_is_exported(rtxn, page, target)? {
+        // Symmetric edges are exported once, from the stored source.
+        if relation.superseded_by.is_some()
+            || relation.from_entity != source
+            || relation.to_entity != target
+            || relation.relation_type.raw() != rt_raw
+            || !relation_contributor_admitted(&meta, page.keys)
+            || page.entity(target)?.is_none()
+        {
             continue;
         }
         let Some(rt) = relation_type_get(rtxn, brain_core::RelationTypeId::from(rt_raw))
@@ -432,7 +459,7 @@ fn relation_edges(
 
 fn statement_phase(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     after: Option<(StmtKey, StatementPart)>,
 ) -> Result<(), OpError> {
     let by_subject = rtxn
@@ -518,21 +545,27 @@ struct StatementRows {
 
 fn statement_rows(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     id: StatementId,
 ) -> Result<Option<StatementRows>, OpError> {
-    let Some(stmt) =
-        statement_get(rtxn, id).map_err(|e| OpError::Internal(format!("statement_get: {e}")))?
+    let Some(stmt) = statement_get_scoped(
+        &page.versions,
+        id,
+        page.keys,
+        page.visibility(),
+        page.validity,
+    )
+    .map_err(graph_read_error)?
     else {
         return Ok(None);
     };
-    if !statement_is_exported(&stmt, page) {
+    if !matches!(stmt.currency, Currency::Current | Currency::Contested) {
         return Ok(None);
     }
     let SubjectRef::Entity(subject) = stmt.subject else {
         return Ok(None);
     };
-    if !entity_is_exported(rtxn, page, subject)? {
+    if page.entity(subject)?.is_none() {
         return Ok(None);
     }
     let predicate = predicate_get(rtxn, stmt.predicate)
@@ -556,7 +589,7 @@ fn statement_rows(
     // exported like a value: a statement node naming the object.
     let value = match &stmt.object {
         StatementObject::Entity(object) if *object != subject => {
-            if !entity_is_exported(rtxn, page, *object)? {
+            if page.entity(*object)?.is_none() {
                 return Ok(None);
             }
             return Ok(Some(StatementRows {
@@ -598,19 +631,6 @@ fn statement_rows(
     }))
 }
 
-/// Current and contested claims are the graph a reader sees; a tombstoned
-/// claim joins them when asked for. Every exported claim passes the validity
-/// filter.
-fn statement_is_exported(stmt: &Statement, page: &Page<'_>) -> bool {
-    if stmt.tombstoned && !page.include_tombstoned {
-        return false;
-    }
-    matches!(stmt.currency, Currency::Current | Currency::Contested)
-        && page
-            .validity
-            .admits(stmt.valid_from_unix_nanos, stmt.valid_to_unix_nanos)
-}
-
 fn statement_edge(
     subject: EntityId,
     to: [u8; 16],
@@ -633,7 +653,7 @@ fn statement_edge(
 
 fn memory_phase(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     after: Option<(MemoryKey, MemoryPart)>,
 ) -> Result<(), OpError> {
     let texts = TextReader::open(rtxn, Some(page.keys), page.scope)
@@ -641,7 +661,7 @@ fn memory_phase(
     // A memory a cursor stopped inside resumes past its last delivered row.
     if let Some((key, part)) = after {
         let memory = MemoryId::from_be_bytes(key.2);
-        if memory_is_exported(rtxn, page, memory)? {
+        if page.memory(memory)?.is_some() {
             let edge_after = match part {
                 MemoryPart::Node => None,
                 MemoryPart::Edge(edge) => Some(edge),
@@ -672,14 +692,14 @@ fn memory_phase(
             continue;
         }
         let memory = MemoryId::from_be_bytes(key.2);
-        if !memory_is_exported(rtxn, page, memory)? {
+        let Some(row) = page.memory(memory)? else {
             continue;
-        }
+        };
         // A memory with no text gets an empty label. A text that exists and
         // does not open refuses: a destroyed subject key must not read as a
         // memory without text.
         let label = texts
-            .get_string(memory)
+            .get_string_of_row(&row)
             .map_err(|e| OpError::Internal(format!("memory text: {e}")))?
             .map(|s| snippet(&s))
             .unwrap_or_default();
@@ -711,7 +731,7 @@ fn memory_phase(
 /// pair.
 fn memory_edges(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     key: MemoryKey,
     after: Option<MemoryEdgeKey>,
 ) -> Result<(), OpError> {
@@ -771,14 +791,14 @@ fn memory_edges(
     for (&edge_key, &(kind, other)) in edges.range((lower, std::ops::Bound::Unbounded)) {
         let edge = match (kind, other) {
             (EdgeKindRef::Mentions, NodeRef::Entity(entity)) => {
-                if !entity_is_exported(rtxn, page, entity)? {
+                if page.entity(entity)?.is_none() {
                     continue;
                 }
                 mention_edge(memory, entity)
             }
             (EdgeKindRef::Builtin(edge_kind), NodeRef::Memory(far)) => {
                 // Tenant wall: the far memory may be another tenant's.
-                if !memory_is_exported(rtxn, page, far)? {
+                if page.memory(far)?.is_none() {
                     continue;
                 }
                 memory_edge(edge_kind, memory, far)
@@ -830,47 +850,14 @@ fn memory_edge(kind: EdgeKind, anchor: MemoryId, far: MemoryId) -> GraphEdge {
 // Rows of the caller's scope.
 // ---------------------------------------------------------------------------
 
-/// Whether `id` is a live entity of the caller's scope: present, owned by the
-/// scope, not merged away, and not tombstoned unless the request asked.
-fn entity_is_exported(
-    rtxn: &redb::ReadTransaction,
-    page: &Page<'_>,
-    id: EntityId,
-) -> Result<bool, OpError> {
-    let entities = rtxn
-        .open_table(ENTITIES_TABLE)
-        .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
-    let Some(meta) = entities
-        .get(&id.to_bytes())
-        .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
-        .map(|g| g.value())
-    else {
-        return Ok(false);
-    };
-    Ok(meta.namespace_id == page.scope.namespace_id
-        && meta.space_id_bytes == page.scope.space_id_bytes
-        && meta.merged_into_bytes.is_none()
-        && (!meta.is_tombstoned() || page.include_tombstoned))
-}
-
 /// The node of an exported entity: its readable name, open kind and declared
 /// type. `None` for an entity the export leaves out.
 fn entity_node(
     rtxn: &redb::ReadTransaction,
-    page: &mut Page<'_>,
+    page: &mut Page<'_, '_>,
     id: EntityId,
 ) -> Result<Option<GraphNode>, OpError> {
-    if !entity_is_exported(rtxn, page, id)? {
-        return Ok(None);
-    }
-    let entities = rtxn
-        .open_table(ENTITIES_TABLE)
-        .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
-    let Some(meta) = entities
-        .get(&id.to_bytes())
-        .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
-        .map(|g| g.value())
-    else {
+    let Some(meta) = page.entity(id)? else {
         return Ok(None);
     };
     let type_qname = page.qnames.resolve(rtxn, meta.entity_type_id);
@@ -898,29 +885,10 @@ fn entity_label(
     )
 }
 
-/// Whether `id` is a memory of the caller's scope, tombstoned only when the
-/// request asked.
-fn memory_is_exported(
-    rtxn: &redb::ReadTransaction,
-    page: &Page<'_>,
-    id: MemoryId,
-) -> Result<bool, OpError> {
-    let t = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| OpError::Internal(format!("open memories: {e}")))?;
-    let Some(meta) = t
-        .get(&id.to_be_bytes())
-        .map_err(|e| OpError::Internal(format!("memory_get: {e}")))?
-        .map(|g| g.value())
-    else {
-        return Ok(false);
-    };
-    Ok(meta.namespace_id == page.scope.namespace_id
-        && meta.space_id_bytes == page.scope.space_id_bytes
-        && (!meta.is_tombstoned() || page.include_tombstoned))
+fn graph_read_error(error: impl std::fmt::Display) -> OpError {
+    OpError::Internal(format!("graph version: {error}"))
 }
 
-/// Human-facing label for a builtin memory edge.
 fn builtin_edge_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Caused => "caused",
@@ -1159,6 +1127,95 @@ mod tests {
 
     fn caller_scope() -> RowScope {
         RowScope::from_bytes(7, [1u8; 16])
+    }
+
+    #[test]
+    fn point_and_graph_reads_agree_on_scoped_versions() {
+        use brain_core::{Entity, SessionId};
+        use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+        use brain_metadata::tables::entity::{flags, EntityVersion};
+        use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+        use brain_metadata::{MetadataDb, RecordStamp, VersionWriter};
+        use brain_protocol::EntityGetRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("graph.redb")).unwrap();
+        let scope = caller_scope();
+        let keys = fixture_entity_keys();
+        let id = EntityId::new();
+        let write = db.write_txn().unwrap();
+        let kind = brain_metadata::test_support::fixture_entity_type(
+            &write,
+            scope.namespace_id,
+            "Artifact",
+        );
+        let entity = Entity::new_active(
+            id,
+            kind,
+            "instrument".into(),
+            normalize_name("instrument"),
+            10,
+        );
+        entity_put_named(
+            &write,
+            &keys,
+            scope,
+            &entity,
+            Some(FIXTURE_SUBJECT),
+            SessionId::NONE,
+            MemoryId::from_raw(0),
+            10,
+        )
+        .unwrap();
+        {
+            use brain_metadata::tables::entity::ENTITIES_TABLE;
+            let table = write.open_table(ENTITIES_TABLE).unwrap();
+            let mut row = table.get(id.to_bytes()).unwrap().unwrap().value();
+            let mut versions = VersionWriter::open(&write, scope).unwrap();
+            EntityVersion::publish(&mut versions, RecordStamp::new(10, 1, 0), &row).unwrap();
+            row.flags |= flags::TOMBSTONED;
+            EntityVersion::publish(&mut versions, RecordStamp::new(20, 2, 0), &row).unwrap();
+        }
+        write.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        let point = |scope| {
+            crate::handlers::entity::entity_get_in(
+                &read,
+                scope,
+                &keys,
+                EntityGetRequest {
+                    entity_id: id.to_bytes(),
+                    act_as: None,
+                },
+            )
+        };
+        let graph = |scope, include_tombstoned| {
+            graph_fetch_in(
+                &read,
+                scope,
+                &keys,
+                GraphFetchRequest {
+                    limit: 10,
+                    cursor: Vec::new(),
+                    include_statements: false,
+                    include_memories: false,
+                    include_memory_edges: false,
+                    include_tombstoned,
+                    validity: ValidityFilterWire::Any,
+                    act_as: None,
+                },
+            )
+            .unwrap()
+        };
+        assert!(
+            point(scope).is_ok(),
+            "inspection retains the entity identity"
+        );
+        assert!(graph(scope, false).nodes.is_empty());
+        assert_eq!(graph(scope, true).nodes[0].id, id.to_bytes());
+        let foreign = RowScope::from_bytes(scope.namespace_id, [2; 16]);
+        assert!(matches!(point(foreign), Err(OpError::NotFound { .. })));
+        assert!(graph(foreign, true).nodes.is_empty());
     }
 
     fn shape(flags: u8) -> CursorShape {

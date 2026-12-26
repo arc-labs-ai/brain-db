@@ -1,21 +1,24 @@
 //! Typed access over one scoped metadata transaction.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{
-    EntityId, EntityTypeId, MemoryId, PredicateId, RelationId, SessionId, StatementId, SubjectId,
+    EntityId, EntityTypeId, MemoryId, PredicateId, RelationId, SessionId, Statement, StatementId,
+    SubjectId,
 };
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::claim_version_postings::ClaimPostings;
-use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+use crate::tables::entity::{EntityMetadata, EntityVersion, ENTITIES_TABLE};
+use crate::tables::entity_mention::MentionKeyError;
 use crate::tables::entity_mention::{EntityKeys, NameTag};
 use crate::tables::memory::{decode_memory_row, MemoryMetadata, MemoryVersion, RAW_MEMORIES_TABLE};
 use crate::tables::relation::{RelationMetadata, RelationVersion};
-use crate::tables::statement::StatementVersionError;
+use crate::tables::statement::{StatementVersion, StatementVersionError};
 use crate::tables::{ArchiveBytes, StoredRowDecodeError};
-use crate::{RecordStamp, RowScope, VersionRead, VersionRow, VersionStoreError};
+use crate::{RecordStamp, RowScope, RowVisibility, VersionRead, VersionRow, VersionStoreError};
 
 mod claims;
 mod cursor;
@@ -73,6 +76,57 @@ pub enum ScopedReadError {
     MentionKey(#[from] crate::tables::entity_mention::MentionKeyError),
     #[error(transparent)]
     Stopped(#[from] CursorStop),
+}
+
+impl VersionRead<'_> {
+    pub fn read_entity(
+        &self,
+        id: EntityId,
+        visibility: RowVisibility,
+    ) -> Result<Option<EntityMetadata>, VersionStoreError> {
+        self.resolve(VersionRow::Entity(id), visibility, ValidityFilter::Any)?
+            .as_ref()
+            .map(EntityVersion::open)
+            .transpose()
+    }
+
+    pub fn read_relation(
+        &self,
+        id: RelationId,
+        visibility: RowVisibility,
+        validity: ValidityFilter,
+    ) -> Result<Option<RelationMetadata>, VersionStoreError> {
+        self.resolve(VersionRow::Relation(id), visibility, validity)?
+            .as_ref()
+            .map(RelationVersion::open)
+            .transpose()
+    }
+
+    pub fn read_statement(
+        &self,
+        id: StatementId,
+        visibility: RowVisibility,
+        validity: ValidityFilter,
+        keys: &dyn crate::SubjectDataKeys,
+    ) -> Result<Option<StatementVersion>, ScopedReadError> {
+        let Some(image) = self.resolve(VersionRow::Statement(id), visibility, validity)? else {
+            return Ok(None);
+        };
+        open_statement_image(&image, keys)
+    }
+}
+
+fn open_statement_image(
+    image: &crate::VersionImage<'_>,
+    keys: &dyn crate::SubjectDataKeys,
+) -> Result<Option<StatementVersion>, ScopedReadError> {
+    match StatementVersion::open(image, keys) {
+        Ok(row) => Ok(Some(row)),
+        Err(StatementVersionError::Key(
+            MentionKeyError::NoSubjectKey | MentionKeyError::NoSpaceKey,
+        )) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Current custody and request authorization are applied to all recorded coordinates.
@@ -228,17 +282,60 @@ impl<'pin> ScopedRead<'pin> {
         budget: &mut CursorBudget,
     ) -> Result<Option<RelationMetadata>, ScopedReadError> {
         budget.lookup()?;
-        let Some(image) = self
+        let validity = self
+            .valid_at
+            .map_or(ValidityFilter::Any, ValidityFilter::AsOf);
+        let Some(row) = self
             .memory
             .versions
-            .visible(VersionRow::Relation(id), self.valid_at)?
+            .read_relation(id, RowVisibility::Visible, validity)?
         else {
             return Ok(None);
         };
-        let row = RelationVersion::open(&image)?;
         Ok((self.admission.holds_key(row.asserted_by())
             && (self.admission.contributor)(row.asserted_by(), row.session()))
         .then_some(row))
+    }
+
+    /// Find the published claims citing one memory in extraction order, newest first.
+    pub fn statements_for_source(
+        &self,
+        memory: MemoryId,
+        limit: usize,
+    ) -> Result<(Vec<Statement>, u64), ScopedReadError> {
+        let key = IndexKey::Source(memory);
+        let mut budget = CursorBudget::new(usize::MAX, usize::MAX, None);
+        if self.source(memory, &mut budget)?.is_none() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut newest = BTreeMap::new();
+        let mut total = 0u64;
+        for candidate in self.claim_candidates(key)? {
+            let Candidate::Claim(id, posted) = candidate? else {
+                continue;
+            };
+            // Retention is bounded per row, while the result only retains a page.
+            // Each candidate has its own scratch and evidence allowance.
+            let mut budget = CursorBudget::new(usize::MAX, usize::MAX, None);
+            let CursorItem::Claim(claim) = self.recorded_claim(key, id, posted, &mut budget)?
+            else {
+                continue;
+            };
+            total += 1;
+            let order = (claim.row().extracted_at_unix_nanos, id.to_bytes());
+            if limit > 0
+                && (newest.len() < limit
+                    || newest
+                        .first_key_value()
+                        .is_some_and(|(first, _)| order > *first))
+            {
+                newest.insert(order, claim.statement()?);
+                if newest.len() > limit {
+                    newest.pop_first();
+                }
+            }
+        }
+        Ok((newest.into_values().rev().collect(), total))
     }
 
     /// Sources share the claim's record pin. Custody and exclusions apply at every cutoff.

@@ -4,7 +4,8 @@
 //! with the claims that contest it; dispatches to the narrowest index for
 //! each query shape.
 
-use brain_core::nodes::relation::ValidityInterval;
+use crate::{RowVisibility, VersionRead, VersionRow};
+use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
 use brain_core::Statement;
 use brain_core::{EntityId, MemoryId, PredicateId, SessionId, StatementId, StatementKind};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
@@ -12,7 +13,9 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
-use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory::MemoryMetadata;
+#[cfg(test)]
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
     cell_index_bounds, statement_from_metadata, OpenStatementRows, StatementMetadata,
     STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
@@ -172,12 +175,21 @@ impl StatementHistoryPage {
         limit: usize,
         include_tombstoned: bool,
     ) -> Result<Self, StatementOpError> {
+        let versions = VersionRead::open(rtxn, scope, None)?;
+        let visibility = list_visibility(false, include_tombstoned);
         let chain_table = rtxn.open_table(STATEMENT_CHAIN_TABLE)?;
         let anchor_bytes = anchor.to_bytes();
         let s_table = rtxn.open_statement_rows()?;
         let chain_root_bytes = if let Some(row) = s_table.get(&anchor_bytes)? {
             let row = row.value();
-            if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes
+            if versions
+                .admitted_header(
+                    VersionRow::Statement(anchor),
+                    RowVisibility::Retained,
+                    ValidityFilter::Any,
+                )?
+                .is_none()
+                || row.scope() != scope
             {
                 return Err(StatementOpError::NotFound(anchor));
             }
@@ -216,6 +228,18 @@ impl StatementHistoryPage {
             let Some(row) = s_table.get(&id)? else {
                 continue;
             };
+            let id = StatementId::from_bytes(id);
+            let Some(header) = versions.admitted_header(
+                VersionRow::Statement(id),
+                RowVisibility::Retained,
+                ValidityFilter::Any,
+            )?
+            else {
+                continue;
+            };
+            if row.value().scope() != scope {
+                continue;
+            }
             total = total.saturating_add(1);
             if !after_cursor {
                 continue;
@@ -224,7 +248,7 @@ impl StatementHistoryPage {
                 continue;
             }
             let row = row.value();
-            if !include_tombstoned && row.is_tombstoned() {
+            if !visibility.admits_header(header, ValidityFilter::Any) {
                 continue;
             }
             if rows.len() == limit {
@@ -232,7 +256,7 @@ impl StatementHistoryPage {
                 continue;
             }
             rows.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
-            last_statement_id = Some(StatementId::from_bytes(id));
+            last_statement_id = Some(id);
         }
 
         Ok(Self {
@@ -350,27 +374,42 @@ pub fn statement_list_accessed(
     let mut visited = 0usize;
     let mut index = ListIndex::PrimaryScan;
 
-    let ids: Vec<[u8; 16]> = match (filter.subject, filter.predicate) {
+    let versions = VersionRead::open(rtxn, scope, None)?;
+    let visibility = list_visibility(filter.current_only, false);
+    let primary = rtxn.open_statement_rows()?;
+    let mut out = Vec::new();
+    let mut push = |row: StatementMetadata| {
+        if row.scope() == scope
+            && filter
+                .subject
+                .is_none_or(|id| row.subject_entity_bytes == id.to_bytes())
+            && filter
+                .predicate
+                .is_none_or(|id| row.predicate_id == id.raw())
+            && filter.kind.is_none_or(|kind| row.kind == kind.as_u8())
+            && filter
+                .min_confidence
+                .is_none_or(|min| row.confidence >= min)
+            && head_admitted(&versions, &row, visibility, filter.current_only)?
+        {
+            out.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
+        }
+        Ok::<_, StatementOpError>(out.len() == cap)
+    };
+    match (filter.subject, filter.predicate) {
         (Some(subject), Some(predicate)) => {
             index = ListIndex::Cell;
             let by_cell = rtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
             let (lo, hi) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
-            let mut ids = Vec::new();
-            // Both `is_current` halves, every kind. Nothing is filtered off
-            // the key here: currency is decided from the primary row, where
-            // the validity window lives, and a declared kind is decided
-            // there too — a cell holds one claim 77.7% of the time, so
-            // narrowing it in the key would buy nothing and cost
-            // addressability.
             for entry in by_cell.range(lo..=hi)? {
-                let (_, v) = entry?;
+                let (_, value) = entry?;
                 visited += 1;
-                ids.push(v.value());
-                if ids.len() >= cap {
-                    break;
+                if let Some(row) = primary.get(value.value())? {
+                    if push(row.value())? {
+                        break;
+                    }
                 }
             }
-            ids
         }
         (Some(subject), None) => {
             index = ListIndex::Subject;
@@ -385,98 +424,39 @@ pub fn statement_list_accessed(
                 u8::MAX,
                 [0xffu8; 16],
             );
-            let mut ids = Vec::new();
             for entry in by_subject.range(lo..=hi)? {
-                let (k, v) = entry?;
+                let (_, value) = entry?;
                 visited += 1;
-                let (_, _, _, k_kind, _, _, _) = k.value();
-                if let Some(want_kind) = filter.kind {
-                    if k_kind != want_kind.as_u8() {
-                        continue;
+                if let Some(row) = primary.get(value.value())? {
+                    if push(row.value())? {
+                        break;
                     }
                 }
-                ids.push(v.value());
-                if ids.len() >= cap {
-                    break;
-                }
             }
-            ids
         }
         (None, Some(predicate)) => {
             index = ListIndex::Predicate;
             let by_predicate = rtxn.open_table(STATEMENTS_BY_PREDICATE_TABLE)?;
             let lo = (ns, ag, predicate.raw(), 0u8, 0u8, [0u8; 16]);
             let hi = (ns, ag, predicate.raw(), u8::MAX, u8::MAX, [0xffu8; 16]);
-            let mut ids = Vec::new();
             for entry in by_predicate.range(lo..=hi)? {
-                let (k, v) = entry?;
+                let (_, value) = entry?;
                 visited += 1;
-                let (_, _, _, k_kind, _, _) = k.value();
-                if let Some(want_kind) = filter.kind {
-                    if k_kind != want_kind.as_u8() {
-                        continue;
+                if let Some(row) = primary.get(value.value())? {
+                    if push(row.value())? {
+                        break;
                     }
                 }
-                ids.push(v.value());
-                if ids.len() >= cap {
-                    break;
-                }
             }
-            ids
         }
         (None, None) => {
-            // No anchoring index — full scan of the primary table,
-            // filtered to the caller's scope on the row itself (the
-            // primary key is scope-agnostic).
-            let t = rtxn.open_statement_rows()?;
-            let mut ids = Vec::new();
-            for entry in t.iter()? {
-                let (k, v) = entry?;
+            for entry in primary.iter()? {
+                let (_, value) = entry?;
                 visited += 1;
-                let m: StatementMetadata = v.value();
-                if m.namespace_id != ns || m.space_id_bytes != ag {
-                    continue;
-                }
-                ids.push(k.value());
-                if ids.len() >= cap {
+                if push(value.value())? {
                     break;
                 }
             }
-            ids
-        }
-    };
-
-    let s_table = rtxn.open_statement_rows()?;
-    let mut out = Vec::with_capacity(ids.len());
-    for sid in ids {
-        let row: Option<StatementMetadata> = s_table.get(&sid)?.map(|g| g.value());
-        if let Some(m) = row {
-            // Unconditional scope wall — a row whose scope differs from
-            // the caller's is never returned, on any index path.
-            if m.namespace_id != ns || m.space_id_bytes != ag {
-                continue;
-            }
-            // Decided from the row, never from an index key: an index bit
-            // records what the substrate believed when the bit was last
-            // written, and the row is what it believes now.
-            if filter.current_only && (m.is_current == 0 || m.is_tombstoned()) {
-                continue;
-            }
-            if let Some(min) = filter.min_confidence {
-                if m.confidence < min {
-                    continue;
-                }
-            }
-            if let Some(want_kind) = filter.kind {
-                if m.kind != want_kind.as_u8() {
-                    continue;
-                }
-            }
-            // A PRESENT row that survives the filters but fails to decode is
-            // corruption, not absence (genuine absence is the `None` from the
-            // get above). Fail-stop rather than silently drop it (invariant #7).
-            let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
-            out.push(s);
         }
     }
     Ok((
@@ -568,6 +548,7 @@ pub fn statement_cell_read(
     }
     let truncated = ids.len() >= cap;
 
+    let versions = VersionRead::open(rtxn, scope, None)?;
     let s_table = rtxn.open_statement_rows()?;
     let mut claims = Vec::with_capacity(ids.len());
     for sid in ids {
@@ -583,6 +564,9 @@ pub fn statement_cell_read(
         // it failed to carry along. It is not this cell's claim and is not
         // reported as one.
         if m.subject_entity_bytes != subject.to_bytes() || m.predicate_id != predicate.raw() {
+            continue;
+        }
+        if !head_admitted(&versions, &m, RowVisibility::Retained, false)? {
             continue;
         }
         claims.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
@@ -624,7 +608,8 @@ pub fn statement_list_in_session(
     let want = session.raw();
     let by_session = rtxn.open_table(STATEMENTS_BY_SESSION_TABLE)?;
     let s_table = rtxn.open_statement_rows()?;
-    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let versions = VersionRead::open(rtxn, scope, None)?;
+    let memories = crate::query_access::MemoryRead::open(rtxn, scope, None)?;
     let lo = (ns, ag, want, [0u8; 16]);
     let hi = (ns, ag, want, [0xffu8; 16]);
     let mut out = Vec::new();
@@ -634,7 +619,9 @@ pub fn statement_list_in_session(
         let Some(m) = s_table.get(&id)?.map(|g| g.value()) else {
             continue;
         };
-        if m.session_id != want || !statement_row_admits(&m, scope, filter, extra, &memories)? {
+        if m.session_id != want
+            || !statement_row_admits(&m, scope, &versions, filter, extra, &memories)?
+        {
             continue;
         }
         out.push(statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?);
@@ -739,22 +726,47 @@ pub fn statement_has_live_citation(
     Ok(false)
 }
 
+fn list_visibility(current_only: bool, include_tombstoned: bool) -> RowVisibility {
+    match (current_only, include_tombstoned) {
+        (true, _) => RowVisibility::Current,
+        (false, true) => RowVisibility::Retained,
+        (false, false) => RowVisibility::Visible,
+    }
+}
+
+fn head_admitted(
+    versions: &VersionRead<'_>,
+    row: &StatementMetadata,
+    visibility: RowVisibility,
+    current_only: bool,
+) -> Result<bool, StatementOpError> {
+    Ok(versions
+        .admitted_header(
+            VersionRow::Statement(row.statement_id()),
+            visibility,
+            ValidityFilter::Any,
+        )?
+        .is_some()
+        && (!current_only || row.currency == super::resolve::currency_byte::CURRENT))
+}
+
 fn statement_row_admits(
     m: &StatementMetadata,
     scope: RowScope,
+    versions: &VersionRead<'_>,
     filter: &StatementListFilter,
     extra: &StatementPageExtra,
-    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    memories: &crate::query_access::MemoryRead<'_>,
 ) -> Result<bool, StatementOpError> {
     if m.scope() != scope {
         return Ok(false);
     }
-    // Tombstoned rows are hidden unless explicitly requested, and always
-    // hidden under current_only.
-    if m.is_tombstoned() && (!extra.include_tombstoned || filter.current_only) {
-        return Ok(false);
-    }
-    if filter.current_only && m.is_current == 0 {
+    if !head_admitted(
+        versions,
+        m,
+        list_visibility(filter.current_only, extra.include_tombstoned),
+        filter.current_only,
+    )? {
         return Ok(false);
     }
     if let Some(subject) = filter.subject {
@@ -784,7 +796,15 @@ fn statement_row_admits(
             return Ok(false);
         }
     }
-    statement_has_live_citation(m, scope, memories)
+    for citation in m.listed_citations() {
+        if memories
+            .source(citation.memory_id(), false)?
+            .is_some_and(|source| citation.end() <= source.text_size)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Keyset (seek) page over the statements matching `filter`, resuming
@@ -834,7 +854,8 @@ pub fn statement_list_page(
     }
 
     let s_table = rtxn.open_statement_rows()?;
-    let memories = rtxn.open_table(MEMORIES_TABLE)?;
+    let versions = VersionRead::open(rtxn, scope, None)?;
+    let memories = crate::query_access::MemoryRead::open(rtxn, scope, None)?;
 
     // Push one admitted row; evaluates to `Ok(true)` when the page is now
     // full and a further admitted row was seen (so the caller should stop).
@@ -849,7 +870,7 @@ pub fn statement_list_page(
     macro_rules! try_push {
         ($m:expr) => {{
             let m: StatementMetadata = $m;
-            if statement_row_admits(&m, scope, filter, extra, &memories)? {
+            if statement_row_admits(&m, scope, &versions, filter, extra, &memories)? {
                 let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
                 if rows.len() == limit {
                     has_more = true;
@@ -1147,44 +1168,67 @@ mod tests {
         row
     }
 
-    #[test]
-    fn a_literal_subject_statement_is_listed_while_its_source_is_live() {
+    fn publish_literal_source(
+        write: &redb::WriteTransaction,
+        memory: &MemoryMetadata,
+        claim: &StatementMetadata,
+        at: u64,
+    ) {
+        let mut versions = crate::VersionWriter::open(write, test_scope()).unwrap();
+        let stamp = crate::RecordStamp::new(at, at, 0);
+        crate::tables::memory::MemoryVersion::publish(&mut versions, stamp, memory).unwrap();
+        crate::tables::statement::StatementVersion::publish(
+            write,
+            &mut versions,
+            stamp,
+            claim.clone(),
+            &fixture_entity_keys(),
+        )
+        .unwrap();
+    }
+
+    fn literal_source_is_listed(forgotten: bool) -> bool {
         let (_dir, db) = open_db();
-        let rtxn = db.read_txn().unwrap();
-        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        assert!(statement_row_admits(
-            &literal_statement_row(),
+        let claim = literal_statement_row();
+        let write = db.write_txn().unwrap();
+        let mut memory = write
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(source_id().to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        memory.set_flag(flags::ACTIVE, !forgotten);
+        publish_literal_source(&write, &memory, &claim, T0);
+        write
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(source_id().to_be_bytes(), &memory)
+            .unwrap();
+        write.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let versions = VersionRead::open(&read, test_scope(), None).unwrap();
+        let memories = crate::query_access::MemoryRead::open(&read, test_scope(), None).unwrap();
+        statement_row_admits(
+            &claim,
             test_scope(),
+            &versions,
             &StatementListFilter::default(),
             &StatementPageExtra::default(),
             &memories,
         )
-        .unwrap());
+        .unwrap()
+    }
+
+    #[test]
+    fn a_literal_subject_statement_is_listed_while_its_source_is_live() {
+        assert!(literal_source_is_listed(false));
     }
 
     #[test]
     fn a_literal_subject_statement_is_hidden_once_its_source_is_forgotten() {
-        let (_dir, db) = open_db();
-        let wtxn = db.write_txn().unwrap();
-        {
-            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            let id = source_id().to_be_bytes();
-            let mut memory = memories.get(id).unwrap().unwrap().value();
-            memory.set_flag(flags::ACTIVE, false);
-            memories.insert(id, memory).unwrap();
-        }
-        wtxn.commit().unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        assert!(!statement_row_admits(
-            &literal_statement_row(),
-            test_scope(),
-            &StatementListFilter::default(),
-            &StatementPageExtra::default(),
-            &memories,
-        )
-        .unwrap());
+        assert!(!literal_source_is_listed(true));
     }
 
     #[test]

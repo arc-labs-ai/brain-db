@@ -14,11 +14,11 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::RecordStamp;
 use crate::space_settlement::{append_history_notices, SettlementError, WriteEvent, WriteKey};
 use crate::statement::{evidence::read_evidence_entries_w, StatementOpError};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{EvidenceEntryRow, StatementMetadata};
+use crate::{RecordStamp, VersionRead, VersionStoreError};
 
 type Stamp = (u64, u64, u16, u16);
 type HistoryKey = (u128, Stamp);
@@ -545,6 +545,9 @@ pub struct HistoryPage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryStoreError {
+    #[error(transparent)]
+    Version(#[from] VersionStoreError),
+
     #[error("history table: {0}")]
     Table(#[from] redb::TableError),
     #[error("history storage: {0}")]
@@ -771,7 +774,8 @@ pub fn oldest_history_stamp(txn: &ReadTransaction) -> Result<Option<u64>, Histor
 }
 
 /// Reads share the exact-space transaction used to inspect authoritative rows.
-pub struct HistorySnapshot {
+pub struct HistorySnapshot<'pin> {
+    txn: &'pin ReadTransaction,
     entries: ReadOnlyTable<&'static [u8], &'static [u8]>,
     timeline: ReadOnlyTable<&'static [u8], ()>,
     sections: ReadOnlyTable<SectionKey, ()>,
@@ -780,13 +784,14 @@ pub struct HistorySnapshot {
     max_entries: NonZeroU32,
 }
 
-impl HistorySnapshot {
+impl<'pin> HistorySnapshot<'pin> {
     pub fn open(
-        txn: &ReadTransaction,
+        txn: &'pin ReadTransaction,
         retention: HistoryRetention,
         now: u64,
     ) -> Result<Self, HistoryStoreError> {
         Ok(Self {
+            txn,
             entries: txn.open_table(ENTRIES)?,
             timeline: txn.open_table(TIMELINE)?,
             sections: txn.open_table(SECTIONS)?,
@@ -937,22 +942,15 @@ impl HistorySnapshot {
         Ok(())
     }
 
-    /// Resolve a link endpoint's activity from its first lifecycle transition after as_of.
-    pub fn link_endpoint_active_as_of(
+    /// Pin the retained row images for a historical inspection.
+    pub fn versions_at(
         &self,
+        scope: RowScope,
         memory: MemoryId,
         as_of: u64,
-        currently_active: bool,
-    ) -> Result<bool, HistoryStoreError> {
+    ) -> Result<VersionRead<'pin>, HistoryStoreError> {
         self.require_as_of(memory, as_of)?;
-        let mut changes =
-            self.section_changes(memory, HistorySection::LinkEndpointLifecycle, as_of)?;
-        match changes.next().transpose()?.map(|entry| entry.event.change) {
-            Some(HistoryChange::Forgotten(_)) => Ok(true),
-            Some(HistoryChange::Restored) => Ok(false),
-            None => Ok(currently_active),
-            Some(_) => Err(HistoryStoreError::InconsistentIndex),
-        }
+        Ok(VersionRead::open(self.txn, scope, Some(as_of))?)
     }
 
     /// Visit section changes after as_of, newest first, to undo them against the

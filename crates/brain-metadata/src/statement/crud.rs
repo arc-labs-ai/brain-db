@@ -50,6 +50,23 @@ pub fn statement_get(
         .map(Some)
 }
 
+/// Read the scoped published claim, including its retained inspection state.
+pub fn statement_get_scoped(
+    versions: &crate::VersionRead<'_>,
+    id: StatementId,
+    keys: &dyn crate::SubjectDataKeys,
+    visibility: crate::RowVisibility,
+    validity: brain_core::nodes::relation::ValidityFilter,
+) -> Result<Option<Statement>, crate::query_access::ScopedReadError> {
+    versions
+        .read_statement(id, visibility, validity, keys)?
+        .map(|version| {
+            statement_from_metadata(version.row())
+                .ok_or(crate::VersionStoreError::Corrupt("invalid statement image").into())
+        })
+        .transpose()
+}
+
 /// Load an evidence-overflow row. Caller passes the id from
 /// [`EvidenceRef::Overflow`] and the owning statement's scope.
 pub fn evidence_overflow_load(

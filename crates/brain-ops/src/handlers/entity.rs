@@ -7,9 +7,8 @@ use brain_core::similarity_calibration::{SimilarityCalibration, SimilarityPopula
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId};
 use brain_metadata::entity::duplicates::merge_proposal_counterparts;
 use brain_metadata::entity::ops::{
-    entity_get, entity_get_resolved_with_chain, entity_identity_get, entity_list_page,
-    entity_lookup_by_alias, entity_lookup_by_name_tag, resolve_survivor, EntityListFilter,
-    EntityListKey, EntityOpError,
+    entity_get, entity_get_scoped, entity_identity_get, entity_list_page, entity_lookup_by_alias,
+    entity_lookup_by_name_tag, resolve_survivor, EntityListFilter, EntityListKey, EntityOpError,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
@@ -39,26 +38,6 @@ pub const ENTITY_RESOLVE_VECTOR_HITS: usize = EMBEDDING_TOP_K * 4;
 /// Maximum number of resolution context characters consumed by tier-3 embedding.
 const RESOLUTION_CONTEXT_EMBED_CHARS: usize = 100;
 
-/// Whether `id`'s primary row belongs to `scope`. The brain-core [`Entity`]
-/// returned by `entity_get` drops the scope (brain-core has no slot for it),
-/// so the tenant wall is enforced here by re-reading the row's
-/// `namespace_id` / `space_id_bytes` from [`ENTITIES_TABLE`]. Returns `false`
-/// (deny) on a missing row or any read error — fail-closed.
-fn entity_id_in_scope(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
-    id: EntityId,
-) -> bool {
-    use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
-    let Ok(t) = rtxn.open_table(ENTITIES_TABLE) else {
-        return false;
-    };
-    let row: Option<EntityMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
-    row.is_some_and(|m| {
-        m.namespace_id == scope.namespace_id && m.space_id_bytes == scope.space_id_bytes
-    })
-}
-
 /// The names and kinds of the entities one read's rows point at, read in the
 /// read's own snapshot so a caption always agrees with the row beside it.
 ///
@@ -84,6 +63,10 @@ impl<'k> EntityCaptions<'k> {
         }
     }
 
+    pub fn keys(&self) -> &dyn EntityKeys {
+        self.keys
+    }
+
     /// The caption of entity `id` as `rtxn` sees it.
     ///
     /// # Errors
@@ -106,17 +89,14 @@ impl<'k> EntityCaptions<'k> {
         rtxn: &redb::ReadTransaction,
         id: EntityId,
     ) -> Result<brain_protocol::EntityCaptionWire, OpError> {
-        let survivor = match resolve_survivor(rtxn, self.keys, id) {
-            Ok(survivor) => survivor,
-            Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
-                return Ok(brain_protocol::EntityCaptionWire::default())
-            }
-            Err(error) => return Err(OpError::from(error)),
-        };
-        if !entity_id_in_scope(rtxn, self.scope, survivor) {
-            return Ok(brain_protocol::EntityCaptionWire::default());
-        }
-        let entity = entity_get(rtxn, self.keys, survivor).map_err(OpError::from)?;
+        let entity = entity_get_scoped(
+            rtxn,
+            self.scope,
+            self.keys,
+            id,
+            brain_metadata::RowVisibility::Visible,
+        )?
+        .map(|(entity, _)| entity);
         Ok(entity.map_or_else(Default::default, |entity| {
             brain_protocol::EntityCaptionWire {
                 name: entity.canonical_name,
@@ -188,12 +168,15 @@ pub fn entity_get_in(
         what: "entity",
         detail: format!("{id:?}"),
     };
-    let (entity, chain) = entity_get_resolved_with_chain(rtxn, keys, id)
-        .map_err(OpError::from)?
-        .ok_or_else(not_found)?;
-    if !entity_id_in_scope(rtxn, scope, id) {
-        return Err(not_found());
-    }
+    let (entity, chain) = entity_get_scoped(
+        rtxn,
+        scope,
+        keys,
+        id,
+        brain_metadata::RowVisibility::Retained,
+    )
+    .map_err(OpError::from)?
+    .ok_or_else(not_found)?;
     let duplicate_candidates = duplicate_candidates_of(rtxn, scope, entity.id)?;
     Ok(EntityGetResponse {
         entity: entity_to_view(&entity),

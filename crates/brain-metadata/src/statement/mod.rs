@@ -49,8 +49,8 @@ pub use crud::{
     cell_index_resubject, cell_index_set_current, evidence_overflow_load,
     flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
     remove_from_session_index, set_occurred_posting, set_predicate_posting, statement_create,
-    statement_create_ordered, statement_create_resolved, statement_get, statement_schema_version,
-    write_statement_rows,
+    statement_create_ordered, statement_create_resolved, statement_get, statement_get_scoped,
+    statement_schema_version, write_statement_rows,
 };
 pub use embed_text::{render_embed_text, render_statement_value};
 pub use evidence::{
@@ -172,4 +172,26 @@ pub enum StatementOpError {
 
     #[error("entity op: {0}")]
     EntityOp(#[from] crate::entity::ops::EntityOpError),
+}
+
+impl From<crate::VersionStoreError> for StatementOpError {
+    fn from(error: crate::VersionStoreError) -> Self {
+        match error {
+            crate::VersionStoreError::Table(error) => Self::Table(error),
+            crate::VersionStoreError::Storage(error) => Self::Storage(error),
+            error => Self::Storage(crate::snapshot::version_storage_error(error)),
+        }
+    }
+}
+
+impl From<crate::query_access::ScopedReadError> for StatementOpError {
+    fn from(error: crate::query_access::ScopedReadError) -> Self {
+        use crate::query_access::ScopedReadError;
+        match error {
+            ScopedReadError::Table(error) => Self::Table(error),
+            ScopedReadError::Storage(error) => Self::Storage(error),
+            ScopedReadError::Version(error) => error.into(),
+            error => Self::Storage(crate::snapshot::version_storage_error(error)),
+        }
+    }
 }

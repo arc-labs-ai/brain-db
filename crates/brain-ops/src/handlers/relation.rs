@@ -3,10 +3,7 @@
 use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
 use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::filter::RelationFilter;
-use brain_metadata::relation::ops::{
-    relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
-    RelationListFilter, RelationOpError,
-};
+use brain_metadata::relation::ops::{relation_get_scoped, relation_page, RelationOpError};
 use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
     traverse, QualifiedEdges, StepDirection, TraversalConfig, TraversalDirection, MAX_DEPTH,
@@ -14,7 +11,7 @@ use brain_metadata::relation::traversal::{
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
 use brain_metadata::schema::store::schema_active;
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::{AssertionProjection, DeclScope};
+use brain_metadata::{AssertionProjection, DeclScope, RowVisibility, VersionRead};
 use brain_protocol::ops::relation::{
     typed_relation_qualification, RelationEvidence, RelationIdentity, StepDirectionWire,
     ValidityFilterWire, MAX_RELATION_EVIDENCE_SOURCES,
@@ -25,7 +22,6 @@ use brain_protocol::{
     RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, TraversalNodeWire,
     TraversalPathWire, TraversalStepWire,
 };
-use redb::ReadableTable;
 
 use crate::error::OpError;
 use crate::handlers::entity::EntityCaptions;
@@ -34,25 +30,6 @@ use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeRe
 
 const LIST_LIMIT_MAX: u32 = 1000;
 const TRAVERSE_MAX_NODES: u32 = 1000;
-
-/// Whether relation `id`'s sidecar row belongs to `scope`. `relation_get`
-/// returns a brain-core `Relation` with the scope dropped, so the tenant wall
-/// is enforced here by re-reading the sidecar's `namespace_id` /
-/// `space_id_bytes`. Fail-closed: a missing row or read error denies.
-fn relation_id_in_scope(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
-    id: RelationId,
-) -> bool {
-    use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
-    let Ok(t) = rtxn.open_table(RELATION_METADATA_TABLE) else {
-        return false;
-    };
-    let row: Option<RelationMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
-    row.is_some_and(|m| {
-        m.namespace_id == scope.namespace_id && m.space_id_bytes == scope.space_id_bytes
-    })
-}
 
 // Upper bound on the `relation_types` filter of a traverse request. Each
 // entry costs a per-qname schema-registry lookup, so cap the count to
@@ -77,25 +54,21 @@ pub fn relation_get_in(
 ) -> Result<RelationGetResponse, OpError> {
     let id = RelationId::from(req.relation_id);
 
-    let (id, returned_via_supersession) = if req.follow_supersession {
-        if !relation_id_in_scope(rtxn, scope, id) {
-            return Err(map_relation_op_error(RelationOpError::NotFound(id)));
-        }
-        let start = relation_get(rtxn, id)
-            .map_err(map_relation_op_error)?
-            .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
-        let (head, followed) = resolve_supersession_head(rtxn, id, start)?;
-        (head.id, followed)
-    } else {
-        (id, false)
-    };
-
-    let mut current = relation_get_with_properties(rtxn, scope, id, keys)
-        .map_err(|err| match err {
+    let versions = VersionRead::open(rtxn, scope, None)
+        .map_err(RelationOpError::from)
+        .map_err(map_relation_op_error)?;
+    let read = |id| {
+        relation_get_scoped(&versions, scope, id, keys).map_err(|error| match error {
             RelationOpError::Properties(cause) => OpError::PermanentFault(cause.to_string()),
             other => map_relation_op_error(other),
-        })?
-        .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
+        })
+    };
+    let current = read(id)?.ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
+    let (mut current, returned_via_supersession) = if req.follow_supersession {
+        resolve_supersession_head(read, id, current)?
+    } else {
+        (current, false)
+    };
     let properties = std::mem::take(&mut current.properties_blob);
     let mut view = project_view(
         rtxn,
@@ -239,57 +212,36 @@ fn run_list(
         }
     };
 
-    let filter = RelationListFilter {
-        relation_type,
-        current_only: !include_superseded && !include_tombstoned,
-        // The page fn takes its page size as an explicit argument; the
-        // struct field is unused on this path.
-        limit: 0,
-    };
-
-    // Each store page asks for exactly the rows still missing, so the edges
-    // the filter admits never overfill this page and the store's last key is
-    // always a correct resume point.
-    let mut out = Vec::new();
-    let mut after: Option<Vec<u8>> = resume_key.map(<[u8]>::to_vec);
-    let mut qnames = RelationTypeQnames::new();
-    let mut next_cursor = Vec::new();
-    loop {
-        let wanted = limit as usize - out.len();
-        let page = if from_side {
-            relation_list_from_page(
-                rtxn,
-                scope,
-                entity,
-                &filter,
-                include_tombstoned,
-                after.as_deref(),
-                wanted,
-            )
-        } else {
-            relation_list_to_page(
-                rtxn,
-                scope,
-                entity,
-                &filter,
-                include_tombstoned,
-                after.as_deref(),
-                wanted,
-            )
-        }
+    let versions = VersionRead::open(rtxn, scope, None)
+        .map_err(RelationOpError::from)
         .map_err(map_relation_op_error)?;
-        for row in page.rows.iter().filter(|row| edge_filter.admits(row)) {
-            out.push(project_view(rtxn, &mut qnames, captions, row)?);
-        }
-        match (page.has_more, page.last_key) {
-            (true, Some(key)) if out.len() == limit as usize => {
-                next_cursor = encode_relation_cursor(scope, &filter_sig, &key);
-                break;
-            }
-            (true, Some(key)) => after = Some(key),
-            _ => break,
-        }
-    }
+    let visibility = match (!include_superseded, include_tombstoned) {
+        (true, _) => RowVisibility::Current,
+        (false, true) => RowVisibility::Retained,
+        (false, false) => RowVisibility::Visible,
+    };
+    let page = relation_page(
+        rtxn,
+        &versions,
+        entity,
+        (relation_type, edge_filter, captions.keys()),
+        visibility,
+        (resume_key, limit as usize),
+        from_side,
+    )
+    .map_err(map_relation_op_error)?;
+    let mut qnames = RelationTypeQnames::new();
+    let out = page
+        .rows
+        .iter()
+        .map(|row| project_view(rtxn, &mut qnames, captions, row))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next_cursor = page
+        .last_key
+        .filter(|_| page.has_more)
+        .map_or_else(Vec::new, |key| {
+            encode_relation_cursor(scope, &filter_sig, &key)
+        });
     let count = out.len() as u32;
     Ok((out, count, next_cursor))
 }
@@ -513,7 +465,7 @@ fn relation_traverse(
     }
 
     let start = EntityId::from(req.start_entity);
-    let mut nodes = vec![traversal_node(rtxn, keys, start)?];
+    let mut nodes = vec![traversal_node(rtxn, scope, keys, start)?];
     // Every named type is unknown to a schemaless space: no edge can match.
     if !req.relation_types.is_empty() && unknown_types == req.relation_types.len() {
         return Ok(RelationTraverseResponseFrame {
@@ -551,19 +503,30 @@ fn relation_traverse(
     // sink the paths around it.
     let mut qnames = RelationTypeQnames::new();
     let mut identities = std::collections::HashMap::new();
+    let versions = VersionRead::open(rtxn, scope, None)
+        .map_err(RelationOpError::from)
+        .map_err(map_relation_op_error)?;
     let mut path_wires = Vec::with_capacity(outcome.paths.len());
     for p in outcome.paths {
         // A path reaches one new entity: its last step's end.
         if let Some(end) = p.end() {
-            nodes.push(traversal_node(rtxn, keys, end)?);
+            nodes.push(traversal_node(rtxn, scope, keys, end)?);
         }
         let mut steps = Vec::with_capacity(p.steps.len());
         for s in p.steps {
             let identity = match identities.get(&s.relation_id) {
                 Some(identity) => Clone::clone(identity),
                 None => {
-                    let relation = relation_get(rtxn, s.relation_id)
+                    let relation = versions
+                        .read_relation(s.relation_id, RowVisibility::Visible, ValidityFilter::Any)
+                        .map_err(RelationOpError::from)
                         .map_err(map_relation_op_error)?
+                        .map(|row| {
+                            brain_metadata::tables::relation::relation_from_metadata(
+                                s.relation_id,
+                                &row,
+                            )
+                        })
                         .ok_or_else(|| {
                             map_relation_op_error(RelationOpError::NotFound(s.relation_id))
                         })?;
@@ -604,10 +567,18 @@ fn relation_traverse(
 /// reply does not describe.
 fn traversal_node(
     rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
     id: EntityId,
 ) -> Result<TraversalNodeWire, OpError> {
-    let entity = brain_metadata::entity::ops::entity_get(rtxn, keys, id).map_err(OpError::from)?;
+    let entity = brain_metadata::entity::ops::entity_get_scoped(
+        rtxn,
+        scope,
+        keys,
+        id,
+        RowVisibility::Visible,
+    )?
+    .map(|(entity, _)| entity);
     Ok(TraversalNodeWire {
         entity_id: id.to_bytes(),
         name: entity.as_ref().and_then(|e| e.canonical_name.clone()),
@@ -658,7 +629,7 @@ const RELATION_SUPERSESSION_MAX_HOPS: usize = 1024;
 /// such a cycle, but a bounded failure prevents malformed state from
 /// spinning forever inside a read that never yields to the executor.
 fn resolve_supersession_head(
-    rtxn: &redb::ReadTransaction,
+    read: impl Fn(RelationId) -> Result<Option<Relation>, OpError>,
     anchor: RelationId,
     start: Relation,
 ) -> Result<(Relation, bool), OpError> {
@@ -669,11 +640,9 @@ fn resolve_supersession_head(
             return Ok((current, followed));
         };
         followed = true;
-        current = relation_get(rtxn, succ)
-            .map_err(map_relation_op_error)?
-            .ok_or_else(|| {
-                OpError::PermanentFault(format!("chain dangling at {succ:?} from {anchor:?}"))
-            })?;
+        current = read(succ)?.ok_or_else(|| {
+            OpError::PermanentFault(format!("chain dangling at {succ:?} from {anchor:?}"))
+        })?;
     }
     Err(OpError::SupersessionChainCycle {
         what: "relation",
@@ -1237,7 +1206,7 @@ mod project_view_tests {
 
 #[cfg(all(test, not(miri)))]
 mod supersession_walk_tests {
-    use super::{resolve_supersession_head, RELATION_SUPERSESSION_MAX_HOPS};
+    use super::{map_relation_op_error, resolve_supersession_head, RELATION_SUPERSESSION_MAX_HOPS};
     use crate::error::OpError;
     use brain_core::{EntityId, ExtractorId, Relation, RelationId, RelationTypeId};
     use brain_metadata::relation::ops::relation_get;
@@ -1304,8 +1273,12 @@ mod supersession_walk_tests {
         let start = relation_get(&rtxn, first.id)
             .expect("relation lookup")
             .expect("starting row");
-        let err = resolve_supersession_head(&rtxn, first.id, start)
-            .expect_err("a cyclic chain must stop with an error");
+        let err = resolve_supersession_head(
+            |id| relation_get(&rtxn, id).map_err(map_relation_op_error),
+            first.id,
+            start,
+        )
+        .expect_err("a cyclic chain must stop with an error");
         assert!(matches!(
             err,
             OpError::SupersessionChainCycle {
@@ -1337,16 +1310,24 @@ mod supersession_walk_tests {
         let start = relation_get(&rtxn, rows[0].id)
             .expect("relation lookup")
             .expect("starting row");
-        let (head, followed) =
-            resolve_supersession_head(&rtxn, rows[0].id, start).expect("legal chain resolves");
+        let (head, followed) = resolve_supersession_head(
+            |id| relation_get(&rtxn, id).map_err(map_relation_op_error),
+            rows[0].id,
+            start,
+        )
+        .expect("legal chain resolves");
         assert_eq!(head.id, rows[RELATION_SUPERSESSION_MAX_HOPS].id);
         assert!(followed);
 
         let current = relation_get(&rtxn, standalone.id)
             .expect("relation lookup")
             .expect("standalone row");
-        let (same, followed) =
-            resolve_supersession_head(&rtxn, standalone.id, current).expect("current row resolves");
+        let (same, followed) = resolve_supersession_head(
+            |id| relation_get(&rtxn, id).map_err(map_relation_op_error),
+            standalone.id,
+            current,
+        )
+        .expect("current row resolves");
         assert_eq!(same.id, standalone.id);
         assert!(!followed);
     }

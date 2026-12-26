@@ -2,9 +2,8 @@
 
 use brain_core::MemoryId;
 use brain_metadata::cascade::ForgetGrace;
-use brain_metadata::tables::memory::{
-    decode_memory_row, restore_deadline, MemoryMetadata, RAW_MEMORIES_TABLE,
-};
+use brain_metadata::query_access::{MemoryRead, ScopedReadError};
+use brain_metadata::tables::memory::{restore_deadline, MemoryMetadata};
 use brain_metadata::tables::memory_source::MemorySourceError;
 use brain_metadata::tables::StoredRowDecodeError;
 use brain_metadata::{
@@ -21,7 +20,6 @@ use brain_protocol::ops::memory::{
 use brain_protocol::ops::space_state::Known;
 use brain_protocol::MemoryListItem;
 use brain_storage::SpaceIdentity;
-use redb::ReadableTable;
 
 use super::memory_list::MemoryRowProjector;
 
@@ -31,8 +29,8 @@ pub enum MemoryDetailError {
     NotFound,
     #[error("memory detail generation is outside the requested space")]
     ScopeMismatch,
-    #[error("memory row identity differs from its storage key")]
-    MemoryKeyMismatch,
+    #[error(transparent)]
+    Version(#[from] ScopedReadError),
     #[error("forgotten memory row has no forget time")]
     MissingForgetTime,
     #[error(transparent)]
@@ -76,22 +74,25 @@ pub fn visible_memory_in(
     grace: ForgetGrace,
     keys: &dyn SubjectDataKeys,
 ) -> Result<VisibleMemory, MemoryDetailError> {
-    if memory.namespace() != scope.namespace() {
-        return Err(MemoryDetailError::NotFound);
-    }
-    let table = txn.open_table(RAW_MEMORIES_TABLE)?;
-    let key = memory.to_be_bytes();
-    let stored = table.get(key)?.ok_or(MemoryDetailError::NotFound)?;
-    let row = decode_memory_row(key, stored.value())?;
-    if row.namespace() != scope.namespace() || row.space_id() != scope.space() {
-        return Err(MemoryDetailError::NotFound);
-    }
-    if row.memory_id() != memory {
-        return Err(MemoryDetailError::MemoryKeyMismatch);
-    }
-    if row.is_hard_forgotten() {
-        return Err(MemoryDetailError::NotFound);
-    }
+    visible_memory(
+        &MemoryRead::open(txn, scope, None)?,
+        memory,
+        now,
+        grace,
+        keys,
+    )
+}
+
+pub fn visible_memory(
+    read: &MemoryRead<'_>,
+    memory: MemoryId,
+    now: u64,
+    grace: ForgetGrace,
+    keys: &dyn SubjectDataKeys,
+) -> Result<VisibleMemory, MemoryDetailError> {
+    let row = read
+        .source(memory, true)?
+        .ok_or(MemoryDetailError::NotFound)?;
     let lifecycle = if row.is_tombstoned() {
         let forgotten_at = row
             .tombstoned_at_unix_nanos

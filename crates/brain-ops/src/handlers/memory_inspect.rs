@@ -21,14 +21,16 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use brain_core::{EdgeKind, EdgeKindRef, EntityId, MemoryId, RelationId, RelationTypeId};
+use brain_core::nodes::relation::ValidityFilter;
+use brain_core::{EdgeKind, EdgeKindRef, EntityId, MemoryId, RelationId};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::entity::{
     ops::{entity_identity_get, entity_rendered_name},
     types::EntityTypeQnames,
 };
+use brain_metadata::query_access::{MemoryRead, ReadAdmission, ScopedRead, ScopedReadError};
 use brain_metadata::relation::{
-    ops::{current_relations_for_memory, relation_before_image},
+    ops::{current_relations_for_memory, relation_contributor_admitted},
     qnames::RelationTypeQnames,
 };
 use brain_metadata::schema::qnames::PredicateQnames;
@@ -43,12 +45,13 @@ use brain_metadata::tables::entity_mention::{
 use brain_metadata::tables::memory::MemoryMetadata;
 use brain_metadata::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData, SourceSpan};
 use brain_metadata::tables::relation::{
-    relation_from_metadata, CURRENT_RELATIONS_BY_MEMORY, RELATION_METADATA_TABLE,
+    relation_from_metadata, RelationMetadata, CURRENT_RELATIONS_BY_MEMORY,
 };
 use brain_metadata::{
     ArtifactReader, GenerationReadKeys, HistoryEntry, HistoryPosition, HistoryRetention,
     HistorySection, HistorySnapshot, HistoryStoreError, PipelineStageState, RelatedCursor,
-    RelatedGroup, RelatedReadError, Stage, TextReader,
+    RelatedGroup, RelatedReadError, RowVisibility, Stage, TextReader, VersionRead,
+    VersionStoreError,
 };
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
@@ -309,7 +312,7 @@ impl<'a> MemoryLifecycleRead<'a> {
             let history =
                 HistorySnapshot::open(self.txn, retention, self.now).map_err(lifecycle_storage)?;
             history
-                .require_as_of(row.memory_id(), as_of)
+                .versions_at(self.scope, row.memory_id(), as_of)
                 .map_err(inspect_history_error)?;
             Some(history)
         } else {
@@ -323,7 +326,7 @@ impl<'a> MemoryLifecycleRead<'a> {
         row: &MemoryMetadata,
         as_of: u64,
         limit: NonZeroUsize,
-        history: Option<&HistorySnapshot>,
+        history: Option<&HistorySnapshot<'_>>,
     ) -> Result<MemoryInspectResponse, OpError> {
         use MemoryInspectSectionName as Section;
 
@@ -402,7 +405,7 @@ impl<'a> MemoryLifecycleRead<'a> {
             None
         };
         let questions = self.questions(row, limit)?;
-        let statements = self.statements(memory, as_of, limit)?;
+        let statements = self.statements(memory, history.map(|_| as_of), limit)?;
         let exchange = self.exchange(row, &text, limit)?;
         let keywords = keywords(&text, limit);
         let counts = IndexCounts {
@@ -482,20 +485,19 @@ impl<'a> MemoryLifecycleRead<'a> {
     fn statements(
         &self,
         memory: MemoryId,
-        as_of: u64,
+        cutoff: Option<u64>,
         limit: usize,
     ) -> Result<MemoryInspectSection<InspectStatementWire>, OpError> {
-        let (statements, total) = brain_metadata::statement::evidence::read_memory_statements_page(
-            self.txn, self.scope, memory, as_of, limit,
-        )
-        .map_err(lifecycle_storage)?;
+        let admission = ReadAdmission::for_payloads(self.keys, &|_, _| true, &|_| true);
+        let read = ScopedRead::open(self.txn, self.scope, cutoff, None, admission)
+            .map_err(scoped_history_error)?;
+        let (statements, total) = read
+            .statements_for_source(memory, limit)
+            .map_err(scoped_history_error)?;
         let mut qnames = PredicateQnames::new();
         let rows = statements
             .into_iter()
             .map(|statement| {
-                let was_current = statement
-                    .record_invalidated_at_unix_nanos
-                    .is_some_and(|at| at > as_of);
                 let view = StatementView::from_statement(
                     &statement,
                     qnames.resolve(self.txn, statement.predicate),
@@ -508,21 +510,10 @@ impl<'a> MemoryLifecycleRead<'a> {
                     polarity: view.polarity,
                     kind: view.kind,
                     confidence: view.confidence,
-                    state: if was_current {
-                        brain_protocol::shared::enums::ClaimStateWire::Current
-                    } else {
-                        view.state
-                    },
+                    state: view.state,
                     valid_from: view.valid_from_unix_nanos,
-                    valid_to: if was_current && statement.superseded_by.is_some() {
-                        None
-                    } else {
-                        statement.valid_to_unix_nanos
-                    },
-                    superseded_by: statement
-                        .superseded_by
-                        .filter(|_| !was_current)
-                        .map(|id| id.to_bytes()),
+                    valid_to: statement.valid_to_unix_nanos,
+                    superseded_by: statement.superseded_by.map(|id| id.to_bytes()),
                     templated_questions: Vec::new(),
                 }
             })
@@ -605,7 +596,7 @@ impl<'a> MemoryLifecycleRead<'a> {
         as_of: u64,
         limit: NonZeroUsize,
         readiness: DerivedReadiness,
-        history: Option<&HistorySnapshot>,
+        history: Option<&HistorySnapshot<'_>>,
     ) -> Result<InspectConnections, OpError> {
         if readiness == DerivedReadiness::Unpublished {
             return Ok((
@@ -618,9 +609,16 @@ impl<'a> MemoryLifecycleRead<'a> {
             ));
         }
         if let Some(history) = history {
-            let relations = self.historical_relations(history, memory, as_of, limit.get())?;
+            let versions = history
+                .versions_at(self.scope, memory, as_of)
+                .map_err(inspect_history_error)?;
+            let sources = MemoryRead::open(self.txn, self.scope, Some(as_of))
+                .map_err(scoped_history_error)?;
+            let relations =
+                self.historical_relations(&versions, history, memory, as_of, limit.get())?;
             let outgoing = self.historical_links(
                 history,
+                &sources,
                 memory,
                 as_of,
                 limit,
@@ -628,6 +626,7 @@ impl<'a> MemoryLifecycleRead<'a> {
             )?;
             let incoming = self.historical_links(
                 history,
+                &sources,
                 memory,
                 as_of,
                 limit,
@@ -654,35 +653,13 @@ impl<'a> MemoryLifecycleRead<'a> {
         .map_err(lifecycle_storage)?;
         let mut rows = Vec::new();
         if !page.ids().is_empty() {
-            let table = self
-                .txn
-                .open_table(RELATION_METADATA_TABLE)
-                .map_err(lifecycle_storage)?;
+            let versions =
+                VersionRead::open(self.txn, self.scope, None).map_err(lifecycle_storage)?;
             let mut qnames = RelationTypeQnames::new();
-            for id in page.ids().iter().take(relation_limit) {
-                let stored = table
-                    .get(id.to_bytes())
-                    .map_err(lifecycle_storage)?
-                    .ok_or_else(|| lifecycle_storage("inspection relation is missing"))?
-                    .value();
-                if stored.namespace_id != self.scope.namespace_id
-                    || stored.space_id_bytes != self.scope.space_id_bytes
-                {
-                    return Err(lifecycle_storage(
-                        "inspection relation scope differs from its index",
-                    ));
+            for &id in page.ids().iter().take(relation_limit) {
+                if let Some(row) = self.inspection_relation(&versions, id)? {
+                    rows.push(self.inspection_relation_wire(id, &row, &mut qnames));
                 }
-                let relation = relation_from_metadata(*id, &stored);
-                rows.push(InspectRelationWire {
-                    id: id.to_bytes(),
-                    subject: relation.from_entity.to_bytes(),
-                    predicate: qnames.resolve(self.txn, relation.relation_type),
-                    object: relation.to_entity.to_bytes(),
-                    valid_from: relation.valid_from_unix_nanos.unwrap_or_default(),
-                    valid_to: relation.valid_to_unix_nanos,
-                    state: InspectRelationStateWire::Active,
-                    polarity: brain_protocol::ops::relation::relation_polarity(relation.polarity),
-                });
             }
         }
         let relations = MemoryInspectSection {
@@ -735,29 +712,67 @@ impl<'a> MemoryLifecycleRead<'a> {
         Ok(page)
     }
 
+    fn inspection_relation(
+        &self,
+        versions: &VersionRead<'_>,
+        id: RelationId,
+    ) -> Result<Option<RelationMetadata>, OpError> {
+        Ok(versions
+            .read_relation(id, RowVisibility::Current, ValidityFilter::Any)
+            .map_err(lifecycle_storage)?
+            .filter(|row| relation_contributor_admitted(row, self.keys)))
+    }
+
+    fn inspection_relation_wire(
+        &self,
+        id: RelationId,
+        row: &RelationMetadata,
+        qnames: &mut RelationTypeQnames,
+    ) -> InspectRelationWire {
+        let relation = relation_from_metadata(id, row);
+        InspectRelationWire {
+            id: id.to_bytes(),
+            subject: relation.from_entity.to_bytes(),
+            predicate: qnames.resolve(self.txn, relation.relation_type),
+            object: relation.to_entity.to_bytes(),
+            valid_from: relation.valid_from_unix_nanos.unwrap_or_default(),
+            valid_to: relation.valid_to_unix_nanos,
+            state: InspectRelationStateWire::Active,
+            polarity: brain_protocol::ops::relation::relation_polarity(relation.polarity),
+        }
+    }
+
     fn historical_relations(
         &self,
-        history: &HistorySnapshot,
+        versions: &VersionRead<'_>,
+        history: &HistorySnapshot<'_>,
         memory: MemoryId,
         as_of: u64,
         limit: usize,
     ) -> Result<MemoryInspectSection<InspectRelationWire>, OpError> {
-        let mut rewound = BTreeMap::new();
+        let mut changed = BTreeMap::new();
         for entry in history
             .section_changes_since(memory, HistorySection::Relations, as_of)
             .map_err(inspect_history_error)?
         {
             let entry = entry.map_err(lifecycle_storage)?;
             if let Some((id, before)) = entry.event.change.relation_before(memory) {
-                rewound.insert(id, before);
+                changed.insert(id, before.is_some());
             }
         }
+
         let mut total = 0;
         let mut rows = BTreeMap::new();
-        for (&id, before) in &rewound {
-            if let Some(before) = before {
+        let mut consider = |id| {
+            if let Some(row) = self.inspection_relation(versions, RelationId::from(id))? {
                 total += 1;
-                retain_first(&mut rows, limit, id, Some(*before));
+                retain_first(&mut rows, limit, id, row);
+            }
+            Ok::<_, OpError>(())
+        };
+        for (&id, &was_member) in &changed {
+            if was_member {
+                consider(id)?;
             }
         }
         match self.txn.open_table(CURRENT_RELATIONS_BY_MEMORY) {
@@ -770,42 +785,14 @@ impl<'a> MemoryLifecycleRead<'a> {
                         id,
                     )
                 };
-                let (counts, dirty) = brain_metadata::read_memory_counts_with_dirty(
-                    self.txn,
-                    self.scope,
-                    self.generation,
-                    self.generation,
-                    memory,
-                )
-                .map_err(lifecycle_storage)?;
-                if !dirty {
-                    let mut unchanged = counts.relations();
-                    for &id in rewound.keys() {
-                        if index.get(key(id)).map_err(lifecycle_storage)?.is_some() {
-                            unchanged = unchanged.checked_sub(1).ok_or_else(|| {
-                                lifecycle_storage(
-                                    "inspection relation count disagrees with its index",
-                                )
-                            })?;
-                        }
-                    }
-                    total += unchanged;
-                }
                 for entry in index
                     .range(key([0; 16])..=key([u8::MAX; 16]))
                     .map_err(lifecycle_storage)?
                 {
                     let (key, _) = entry.map_err(lifecycle_storage)?;
                     let id = key.value().3;
-                    if !dirty
-                        && rows.len() == limit
-                        && rows.last_key_value().is_some_and(|(last, _)| id >= *last)
-                    {
-                        break;
-                    }
-                    if !rewound.contains_key(&id) {
-                        total += u64::from(dirty);
-                        retain_first(&mut rows, limit, id, None);
+                    if !changed.contains_key(&id) {
+                        consider(id)?;
                     }
                 }
             }
@@ -813,51 +800,17 @@ impl<'a> MemoryLifecycleRead<'a> {
             Err(error) => return Err(lifecycle_storage(error)),
         }
         let mut qnames = RelationTypeQnames::new();
-        let table = self
-            .txn
-            .open_table(RELATION_METADATA_TABLE)
-            .map_err(lifecycle_storage)?;
         let rows = rows
             .into_iter()
-            .map(|(id, image)| {
-                let image = match image {
-                    Some(image) => image,
-                    None => {
-                        let stored = table
-                            .get(id)
-                            .map_err(lifecycle_storage)?
-                            .ok_or_else(|| lifecycle_storage("inspection relation is missing"))?
-                            .value();
-                        if stored.namespace_id != self.scope.namespace_id
-                            || stored.space_id_bytes != self.scope.space_id_bytes
-                        {
-                            return Err(lifecycle_storage(
-                                "inspection relation scope differs from its index",
-                            ));
-                        }
-                        relation_before_image(RelationId::from(id), &stored)
-                            .map_err(lifecycle_storage)?
-                    }
-                };
-                Ok(InspectRelationWire {
-                    id,
-                    subject: image.source.id_bytes(),
-                    predicate: qnames
-                        .resolve(self.txn, RelationTypeId::from(image.relation_type_id)),
-                    object: image.target.id_bytes(),
-                    valid_from: image.valid_from.unwrap_or_default(),
-                    valid_to: image.valid_to,
-                    state: InspectRelationStateWire::Active,
-                    polarity: brain_protocol::ops::relation::relation_polarity(image.polarity),
-                })
-            })
-            .collect::<Result<_, OpError>>()?;
+            .map(|(id, row)| self.inspection_relation_wire(RelationId::from(id), &row, &mut qnames))
+            .collect();
         Ok(counted(rows, total))
     }
 
     fn historical_links(
         &self,
-        history: &HistorySnapshot,
+        history: &HistorySnapshot<'_>,
+        sources: &MemoryRead<'_>,
         memory: MemoryId,
         as_of: u64,
         limit: NonZeroUsize,
@@ -900,14 +853,12 @@ impl<'a> MemoryLifecycleRead<'a> {
                 let anchor = match historical_anchor {
                     Some(active) => active,
                     None => {
-                        let active = self.link_endpoint_active_at(history, memory, as_of)?;
+                        let active = self.link_endpoint_active_at(sources, memory)?;
                         historical_anchor = Some(active);
                         active
                     }
                 };
-                if anchor
-                    && (peer == memory || self.link_endpoint_active_at(history, peer, as_of)?)
-                {
+                if anchor && (peer == memory || self.link_endpoint_active_at(sources, peer)?) {
                     retain_first(
                         &mut rows,
                         cap,
@@ -1012,23 +963,16 @@ impl<'a> MemoryLifecycleRead<'a> {
 
     fn link_endpoint_active_at(
         &self,
-        history: &HistorySnapshot,
+        sources: &MemoryRead<'_>,
         memory: MemoryId,
-        as_of: u64,
     ) -> Result<bool, OpError> {
-        match visible_memory_in(
-            self.txn, self.scope, memory, self.now, self.grace, self.keys,
-        ) {
-            Ok(endpoint) if endpoint.row().ingested_at <= as_of => history
-                .link_endpoint_active_as_of(
-                    memory,
-                    as_of,
-                    !matches!(endpoint.lifecycle(), MemoryLifecycleWire::Forgotten { .. }),
-                )
-                .map_err(inspect_history_error),
-            Ok(_) | Err(MemoryDetailError::NotFound) => Ok(false),
-            Err(error) => Err(lifecycle_storage(error)),
-        }
+        Ok(sources
+            .source(memory, false)
+            .map_err(scoped_history_error)?
+            .is_some_and(|row| {
+                row.subject()
+                    .is_none_or(|subject| self.keys.holds_subject(subject))
+            }))
     }
 
     fn exchange(
@@ -1453,9 +1397,17 @@ fn retain_first<K: Ord, V>(rows: &mut BTreeMap<K, V>, limit: usize, key: K, row:
 
 fn inspect_history_error(error: HistoryStoreError) -> OpError {
     match error {
-        HistoryStoreError::Trimmed(_) => {
+        HistoryStoreError::Trimmed(_)
+        | HistoryStoreError::Version(VersionStoreError::BeforeFloor { .. }) => {
             lifecycle_field("as_of", "as_of predates retained history")
         }
+        error => lifecycle_storage(error),
+    }
+}
+
+fn scoped_history_error(error: ScopedReadError) -> OpError {
+    match error {
+        ScopedReadError::Version(error) => inspect_history_error(HistoryStoreError::Version(error)),
         error => lifecycle_storage(error),
     }
 }

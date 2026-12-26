@@ -4,7 +4,10 @@
 //! three reads agree on which edges a question admits.
 
 use brain_core::nodes::relation::ValidityFilter;
-use brain_core::Relation;
+use brain_core::{Relation, RelationId};
+
+use crate::tables::relation::RelationMetadata;
+use crate::{RowVisibility, VersionRead, VersionStoreError};
 
 use crate::schema::predicate::predicate_stem;
 
@@ -51,6 +54,21 @@ impl RelationFilter {
     pub fn admits(&self, relation: &Relation) -> bool {
         let (from, to) = relation.validity_bounds();
         self.validity.admits(from, to) && self.admits_label(relation.open_label_text())
+    }
+
+    /// Evaluate validity against the retained image and labels against its payload.
+    pub fn resolve(
+        &self,
+        versions: &VersionRead<'_>,
+        id: RelationId,
+        visibility: RowVisibility,
+    ) -> Result<Option<RelationMetadata>, VersionStoreError> {
+        Ok(versions
+            .read_relation(id, visibility, self.validity)?
+            .filter(|row| {
+                self.label_stems.is_empty()
+                    || self.admits_label(row.open_label().as_ref().map(|label| label.text.as_str()))
+            }))
     }
 
     fn admits_label(&self, text: Option<&str>) -> bool {

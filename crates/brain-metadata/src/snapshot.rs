@@ -8,8 +8,8 @@ pub use versions::{
     version_storage_error, GraphVersionEdits, VersionSelection,
 };
 pub use versions::{
-    VersionDisposition, VersionHeader, VersionId, VersionImage, VersionRead, VersionReclaim,
-    VersionRow, VersionStoreError, VersionWriter,
+    RowVisibility, VersionDisposition, VersionHeader, VersionId, VersionImage, VersionRead,
+    VersionReclaim, VersionRow, VersionStoreError, VersionWriter,
 };
 
 /// An effective transaction instant with its durable order within a write stream.

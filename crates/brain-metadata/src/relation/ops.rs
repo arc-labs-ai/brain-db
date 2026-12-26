@@ -29,6 +29,8 @@
 
 use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
+use crate::{RowVisibility, VersionRead};
+use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
@@ -150,6 +152,16 @@ pub enum RelationOpError {
     Properties(#[from] RelationPropertyError),
 }
 
+impl From<crate::VersionStoreError> for RelationOpError {
+    fn from(error: crate::VersionStoreError) -> Self {
+        match error {
+            crate::VersionStoreError::Table(error) => Self::Table(error),
+            crate::VersionStoreError::Storage(error) => Self::Storage(error),
+            error => Self::Storage(crate::snapshot::version_storage_error(error)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Filter.
 // ---------------------------------------------------------------------------
@@ -260,19 +272,29 @@ pub fn relation_get(
 }
 
 /// Fetch one relation and open its properties within the supplied scope.
-/// An absent or foreign row returns `None`. A missing subject key leaves
-/// the properties empty.
+/// An absent, foreign or erased contribution returns `None`.
 pub fn relation_get_with_properties(
     rtxn: &ReadTransaction,
     scope: RowScope,
     id: RelationId,
     keys: &dyn SubjectDataKeys,
 ) -> Result<Option<Relation>, RelationOpError> {
-    let t = rtxn.open_table(RELATION_METADATA_TABLE)?;
-    let Some(row) = t.get(&id.to_bytes())?.map(|g| g.value()) else {
+    let versions = VersionRead::open(rtxn, scope, None)?;
+    relation_get_scoped(&versions, scope, id, keys)
+}
+
+pub fn relation_get_scoped(
+    versions: &VersionRead<'_>,
+    scope: RowScope,
+    id: RelationId,
+    keys: &dyn SubjectDataKeys,
+) -> Result<Option<Relation>, RelationOpError> {
+    let Some(row) =
+        versions.read_relation(id, crate::RowVisibility::Retained, ValidityFilter::Any)?
+    else {
         return Ok(None);
     };
-    if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
+    if !relation_contributor_admitted(&row, keys) {
         return Ok(None);
     }
     match relation_with_properties(keys, scope, id, &row) {
@@ -280,6 +302,11 @@ pub fn relation_get_with_properties(
         Err(MentionKeyError::NoSubjectKey) => Ok(Some(relation_from_metadata(id, &row))),
         Err(err) => Err(RelationPropertyError::Key(err).into()),
     }
+}
+
+/// A relation asserted by a subject requires that contributor's current key.
+pub fn relation_contributor_admitted(row: &RelationMetadata, keys: &dyn SubjectDataKeys) -> bool {
+    row.asserted_by().is_none_or(|id| keys.holds_subject(id))
 }
 
 /// Walk a supersession chain. Anchor may be the chain root or any
@@ -317,6 +344,31 @@ pub fn relation_history(
     Ok(chain)
 }
 
+fn relation_visibility(current_only: bool, include_tombstoned: bool) -> RowVisibility {
+    match (current_only, include_tombstoned) {
+        (true, _) => RowVisibility::Current,
+        (false, true) => RowVisibility::Retained,
+        (false, false) => RowVisibility::Visible,
+    }
+}
+
+fn relation_matches_key(row: &RelationMetadata, key: &edge::EdgeKey, outgoing: bool) -> bool {
+    let Ok(source) = row.source_node() else {
+        return false;
+    };
+    let Ok(target) = row.target_node() else {
+        return false;
+    };
+    let (from, to) = if outgoing {
+        (source, target)
+    } else {
+        (target, source)
+    };
+    key.kind == EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id))
+        && ((key.from == from && key.to == to)
+            || (row.is_symmetric() && key.from == to && key.to == from))
+}
+
 /// List relations where `entity` is the `from` endpoint, optionally
 /// filtered by relation type and `current_only`.
 pub fn relation_list_from(
@@ -327,12 +379,12 @@ pub fn relation_list_from(
 ) -> Result<Vec<Relation>, RelationOpError> {
     list_directional(
         rtxn,
-        scope,
+        &VersionRead::open(rtxn, scope, None)?,
         entity,
         filter,
         /* outgoing */ true,
         filter.row_cap(),
-        |_| true,
+        (&super::filter::RelationFilter::default(), |_| true),
     )
 }
 
@@ -345,12 +397,12 @@ pub fn relation_list_to(
 ) -> Result<Vec<Relation>, RelationOpError> {
     list_directional(
         rtxn,
-        scope,
+        &VersionRead::open(rtxn, scope, None)?,
         entity,
         filter,
         /* outgoing */ false,
         filter.row_cap(),
-        |_| true,
+        (&super::filter::RelationFilter::default(), |_| true),
     )
 }
 
@@ -378,23 +430,19 @@ pub fn relation_list_in_session(
     let ag = scope.space_id_bytes;
     let want = session.raw();
     let by_session = rtxn.open_table(RELATIONS_BY_SESSION_TABLE)?;
-    let sidecar = rtxn.open_table(RELATION_METADATA_TABLE)?;
+    let versions = VersionRead::open(rtxn, scope, None)?;
+    let visibility = relation_visibility(filter.current_only, include_tombstoned);
     let lo = (ns, ag, want, [0u8; 16]);
     let hi = (ns, ag, want, [0xffu8; 16]);
     let mut out = Vec::new();
     for entry in by_session.range(lo..=hi)? {
         let (k, _) = entry?;
         let (_, _, _, id_bytes) = k.value();
-        let Some(meta) = sidecar.get(&id_bytes)?.map(|g| g.value()) else {
+        let id = RelationId::from(id_bytes);
+        let Some(meta) = versions.read_relation(id, visibility, ValidityFilter::Any)? else {
             continue;
         };
-        if meta.session_id != want || meta.namespace_id != ns || meta.space_id_bytes != ag {
-            continue;
-        }
-        if meta.is_tombstoned() && !include_tombstoned {
-            continue;
-        }
-        if filter.current_only && !meta.is_current() {
+        if meta.session_id != want {
             continue;
         }
         if let Some(want_type) = filter.relation_type {
@@ -402,7 +450,7 @@ pub fn relation_list_in_session(
                 continue;
             }
         }
-        out.push(relation_from_metadata(RelationId::from(id_bytes), &meta));
+        out.push(relation_from_metadata(id, &meta));
         if out.len() >= cap {
             break;
         }
@@ -415,35 +463,41 @@ pub fn relation_list_in_session(
 /// row to detect whether the directional cap omitted any rows.
 pub fn relation_list_for_expansion(
     rtxn: &ReadTransaction,
-    scope: RowScope,
+    versions: &VersionRead<'_>,
     entity: EntityId,
     filter: &RelationListFilter,
     outgoing: bool,
     type_filter: impl Fn(RelationTypeId) -> bool,
-    qualified: super::traversal::QualifiedEdges,
+    (edge_filter, qualified): (
+        &super::filter::RelationFilter,
+        super::traversal::QualifiedEdges,
+    ),
 ) -> Result<Vec<Relation>, RelationOpError> {
     list_directional(
         rtxn,
-        scope,
+        versions,
         entity,
         filter,
         outgoing,
         filter.row_cap() + 1,
-        |row| {
+        (edge_filter, |row: &RelationMetadata| {
             type_filter(RelationTypeId::from(row.relation_type_id))
                 && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
-        },
+        }),
     )
 }
 
 fn list_directional(
     rtxn: &ReadTransaction,
-    scope: RowScope,
+    versions: &VersionRead<'_>,
     entity: EntityId,
     filter: &RelationListFilter,
     outgoing: bool,
     cap: usize,
-    include: impl Fn(&RelationMetadata) -> bool,
+    (edge_filter, include): (
+        &super::filter::RelationFilter,
+        impl Fn(&RelationMetadata) -> bool,
+    ),
 ) -> Result<Vec<Relation>, RelationOpError> {
     let kind_filter = filter.relation_type.map(EdgeKindRef::Typed);
     let anchor = NodeRef::Entity(entity);
@@ -454,7 +508,7 @@ fn list_directional(
         rtxn.open_table(EDGES_REVERSE_TABLE)?
     };
 
-    let sidecar = rtxn.open_table(RELATION_METADATA_TABLE)?;
+    let visibility = relation_visibility(filter.current_only, false);
     let mut out = Vec::new();
     for entry in table.range(lo.as_slice()..=hi.as_slice())? {
         let (key, _) = entry?;
@@ -465,31 +519,17 @@ fn list_directional(
         if kind_filter.is_some_and(|want| key.kind != want) {
             continue;
         }
-        let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
+        let id = RelationId::from(key.disambiguator);
+        let Some(meta) = edge_filter.resolve(versions, id, visibility)? else {
             continue;
         };
-        // Unconditional scope wall. The shared EDGES_TABLE is not
-        // re-keyed by scope, so the directional walk can surface an edge
-        // owned by another tenant; the sidecar carries the owning scope
-        // and is the authority that filters it out.
-        if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
+        if !relation_matches_key(&meta, &key, outgoing) {
             continue;
-        }
-        if filter.current_only && !meta.is_current() {
-            continue;
-        }
-        if let Some(want) = filter.relation_type {
-            if meta.relation_type_id != want.raw() {
-                continue;
-            }
         }
         if !include(&meta) {
             continue;
         }
-        out.push(relation_from_metadata(
-            RelationId::from(key.disambiguator),
-            &meta,
-        ));
+        out.push(relation_from_metadata(id, &meta));
         if out.len() >= cap {
             break;
         }
@@ -524,12 +564,15 @@ pub fn relation_list_from_page(
 ) -> Result<RelationPage, RelationOpError> {
     list_directional_page(
         rtxn,
-        scope,
+        &VersionRead::open(rtxn, scope, None)?,
         entity,
-        filter,
-        include_tombstoned,
-        after_key,
-        limit,
+        (
+            filter.relation_type,
+            &super::filter::RelationFilter::default(),
+            |_| true,
+        ),
+        relation_visibility(filter.current_only, include_tombstoned),
+        (after_key, limit),
         /* outgoing */ true,
     )
 }
@@ -547,13 +590,43 @@ pub fn relation_list_to_page(
 ) -> Result<RelationPage, RelationOpError> {
     list_directional_page(
         rtxn,
-        scope,
+        &VersionRead::open(rtxn, scope, None)?,
         entity,
-        filter,
-        include_tombstoned,
-        after_key,
-        limit,
+        (
+            filter.relation_type,
+            &super::filter::RelationFilter::default(),
+            |_| true,
+        ),
+        relation_visibility(filter.current_only, include_tombstoned),
+        (after_key, limit),
         /* outgoing */ false,
+    )
+}
+
+/// A scoped directional page whose filter and custody are checked before the limit.
+pub fn relation_page(
+    rtxn: &ReadTransaction,
+    versions: &VersionRead<'_>,
+    entity: EntityId,
+    (relation_type, edge_filter, keys): (
+        Option<RelationTypeId>,
+        &super::filter::RelationFilter,
+        &dyn SubjectDataKeys,
+    ),
+    visibility: RowVisibility,
+    (after_key, limit): (Option<&[u8]>, usize),
+    outgoing: bool,
+) -> Result<RelationPage, RelationOpError> {
+    list_directional_page(
+        rtxn,
+        versions,
+        entity,
+        (relation_type, edge_filter, |row| {
+            relation_contributor_admitted(row, keys)
+        }),
+        visibility,
+        (after_key, limit),
+        outgoing,
     )
 }
 
@@ -572,18 +645,21 @@ pub fn relation_list_to_page(
 #[allow(clippy::too_many_arguments)]
 fn list_directional_page(
     rtxn: &ReadTransaction,
-    scope: RowScope,
+    versions: &VersionRead<'_>,
     entity: EntityId,
-    filter: &RelationListFilter,
-    include_tombstoned: bool,
-    after_key: Option<&[u8]>,
-    limit: usize,
+    (relation_type, edge_filter, admits): (
+        Option<RelationTypeId>,
+        &super::filter::RelationFilter,
+        impl Fn(&RelationMetadata) -> bool,
+    ),
+    visibility: RowVisibility,
+    (after_key, limit): (Option<&[u8]>, usize),
     outgoing: bool,
 ) -> Result<RelationPage, RelationOpError> {
     use std::ops::Bound;
 
     let anchor = NodeRef::Entity(entity);
-    let kind_filter = filter.relation_type.map(EdgeKindRef::Typed);
+    let kind_filter = relation_type.map(EdgeKindRef::Typed);
     let (prefix, hi) = edge::range_bounds(anchor, kind_filter);
 
     let table = if outgoing {
@@ -591,7 +667,6 @@ fn list_directional_page(
     } else {
         rtxn.open_table(EDGES_REVERSE_TABLE)?
     };
-    let sidecar = rtxn.open_table(RELATION_METADATA_TABLE)?;
 
     let lo_bound: Bound<&[u8]> = match after_key {
         Some(k) => Bound::Excluded(k),
@@ -624,24 +699,11 @@ fn list_directional_page(
             continue;
         }
         let id = RelationId::from(key.disambiguator);
-        let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
+        let Some(meta) = edge_filter.resolve(versions, id, visibility)? else {
             continue;
         };
-        // Unconditional scope wall — the shared edge table is not
-        // re-keyed by scope, so the sidecar is the authority.
-        if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
+        if !relation_matches_key(&meta, &key, outgoing) || !admits(&meta) {
             continue;
-        }
-        if filter.current_only && !meta.is_current() {
-            continue;
-        }
-        if !include_tombstoned && meta.is_tombstoned() {
-            continue;
-        }
-        if let Some(want) = filter.relation_type {
-            if meta.relation_type_id != want.raw() {
-                continue;
-            }
         }
 
         // Admitted. If the page is already full, this row proves a next

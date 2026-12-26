@@ -6,48 +6,28 @@ use crate::error::OpError;
 use crate::handlers::entity::EntityCaptions;
 use crate::handlers::limits::{check_byte_len, QNAME_MAX_BYTES, STATEMENT_VALUE_MAX_BYTES};
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
+use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{EntityId, Statement, StatementId, StatementKind, SubjectRef};
+use brain_metadata::query_access::MemoryRead;
 use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::schema::qnames::PredicateQnames;
 use brain_metadata::schema::store::schema_active;
-use brain_metadata::statement::list::statement_has_live_citation;
 use brain_metadata::statement::{
-    evidence_overflow_load, statement_get, statement_list_page, StatementHistoryPage,
+    evidence_overflow_load, statement_get_scoped, statement_list_page, StatementHistoryPage,
     StatementListCursor, StatementListFilter, StatementOpError, StatementPageExtra,
 };
 use brain_metadata::tables::entity_mention::EntityKeys;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::statement::OpenStatementRows;
-use brain_metadata::DeclScope;
+use brain_metadata::{DeclScope, RowVisibility, VersionRead};
 use brain_protocol::{
     EntityCaptionWire, StatementCreateRequest, StatementGetRequest, StatementGetResponse,
     StatementHistoryRequest, StatementHistoryResponseFrame, StatementListRequest,
     StatementListResponseFrame, StatementView,
 };
-use redb::ReadableTable;
 
 /// How long a retracted claim stays on record before it is reclaimed: 30
 /// days, answered as STATEMENT_RETRACT's `will_zero_at_unix_nanos`.
 pub const RETRACT_GRACE_NANOS: u64 = 30 * 24 * 60 * 60 * 1_000_000_000;
 const LIST_LIMIT_MAX: u32 = 1000;
-
-/// Whether statement `id`'s row in `rtxn` belongs to `scope`. Fail-closed:
-/// a missing row or read error denies.
-fn statement_row_in_scope(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
-    id: StatementId,
-) -> bool {
-    use brain_metadata::tables::statement::StatementMetadata;
-    let Ok(t) = rtxn.open_statement_rows() else {
-        return false;
-    };
-    let row: Option<StatementMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
-    match row {
-        Some(m) => m.namespace_id == scope.namespace_id && m.space_id_bytes == scope.space_id_bytes,
-        None => false,
-    }
-}
 
 /// STATEMENT_GET answered from `rtxn` for a caller in `scope`. A statement
 /// of another `(namespace, space)` reads as NotFound.
@@ -62,25 +42,23 @@ pub fn statement_get_in(
 ) -> Result<StatementGetResponse, OpError> {
     let id = StatementId::from(req.statement_id);
 
-    let current = statement_get(rtxn, id)
-        .map_err(OpError::from)?
-        .ok_or_else(|| OpError::NotFound {
-            what: "statement",
-            detail: format!("{id:?}"),
-        })?;
-
-    // Tenant wall (unconditional): a statement named by a foreign
-    // `(namespace, space)`'s id reads as NotFound, indistinguishable
-    // from a genuinely absent row.
-    if !statement_row_in_scope(rtxn, scope, id) {
-        return Err(OpError::NotFound {
-            what: "statement",
-            detail: format!("{id:?}"),
-        });
-    }
-
+    let versions = VersionRead::open(rtxn, scope, None).map_err(StatementOpError::from)?;
+    let read = |id| {
+        statement_get_scoped(
+            &versions,
+            id,
+            keys,
+            RowVisibility::Retained,
+            ValidityFilter::Any,
+        )
+        .map_err(|error| OpError::Internal(format!("statement version: {error}")))
+    };
+    let current = read(id)?.ok_or_else(|| OpError::NotFound {
+        what: "statement",
+        detail: format!("{id:?}"),
+    })?;
     let (current, returned_via_supersession) = if req.follow_supersession {
-        resolve_supersession_head(rtxn, id, current)?
+        resolve_supersession_head(read, id, current)?
     } else {
         (current, false)
     };
@@ -342,18 +320,20 @@ pub fn statement_list_in(
         let (page_rows, has_more, last) = match crate::resolution::declared_cell(subject, predicate)
         {
             Some(cell) => {
-                let statements = rtxn.open_statement_rows().map_err(StatementOpError::from)?;
-                let memories = rtxn
-                    .open_table(MEMORIES_TABLE)
-                    .map_err(StatementOpError::from)?;
+                let versions =
+                    VersionRead::open(rtxn, scope, None).map_err(StatementOpError::from)?;
+                let memories =
+                    MemoryRead::open(rtxn, scope, None).map_err(StatementOpError::from)?;
+                let visibility = if req.include_tombstoned && !req.only_current {
+                    RowVisibility::Retained
+                } else {
+                    RowVisibility::Visible
+                };
                 let citation_error = Cell::new(None);
                 let admits = |st: &Statement| -> bool {
                     if st.subject != SubjectRef::Entity(cell.subject)
                         || st.predicate != cell.predicate
                     {
-                        return false;
-                    }
-                    if st.tombstoned && (!req.include_tombstoned || req.only_current) {
                         return false;
                     }
                     if req.min_confidence > 0.0 && st.confidence < req.min_confidence {
@@ -370,10 +350,27 @@ pub fn statement_list_in(
                         return false;
                     }
                     let canonical = || -> Result<bool, StatementOpError> {
-                        let Some(row) = statements.get(&st.id.to_bytes())? else {
+                        let Some(version) = versions.read_statement(
+                            st.id,
+                            visibility,
+                            ValidityFilter::Any,
+                            keys,
+                        )?
+                        else {
                             return Ok(false);
                         };
-                        statement_has_live_citation(&row.value(), scope, &memories)
+                        for citation in version.row().listed_citations() {
+                            if memories
+                                .source(citation.memory_id(), false)?
+                                .is_some_and(|source| {
+                                    citation.end() <= source.text_size
+                                        && source.subject().is_none_or(|id| keys.holds_subject(id))
+                                })
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
                     };
                     match canonical() {
                         Ok(admitted) => admitted,
@@ -477,7 +474,7 @@ const STATEMENT_SUPERSESSION_MAX_HOPS: usize = 1024;
 /// path can create and which would otherwise spin forever inside a read
 /// that never yields to the executor.
 fn resolve_supersession_head(
-    rtxn: &redb::ReadTransaction,
+    read: impl Fn(StatementId) -> Result<Option<Statement>, OpError>,
     anchor: StatementId,
     start: Statement,
 ) -> Result<(Statement, bool), OpError> {
@@ -488,11 +485,9 @@ fn resolve_supersession_head(
             return Ok((current, followed));
         };
         followed = true;
-        current = statement_get(rtxn, succ)
-            .map_err(OpError::from)?
-            .ok_or_else(|| {
-                OpError::PermanentFault(format!("chain dangling at {succ:?} from {anchor:?}"))
-            })?;
+        current = read(succ)?.ok_or_else(|| {
+            OpError::PermanentFault(format!("chain dangling at {succ:?} from {anchor:?}"))
+        })?;
     }
     Err(OpError::SupersessionChainCycle {
         what: "statement",
@@ -1379,8 +1374,12 @@ mod supersession_walk_tests {
         let start = statement_get(&rtxn, first.id)
             .expect("statement lookup")
             .expect("starting row");
-        let err = resolve_supersession_head(&rtxn, first.id, start)
-            .expect_err("a cyclic chain must stop with an error");
+        let err = resolve_supersession_head(
+            |id| statement_get(&rtxn, id).map_err(OpError::from),
+            first.id,
+            start,
+        )
+        .expect_err("a cyclic chain must stop with an error");
         assert!(matches!(
             err,
             OpError::SupersessionChainCycle {
@@ -1415,16 +1414,24 @@ mod supersession_walk_tests {
         let start = statement_get(&rtxn, rows[0].id)
             .expect("statement lookup")
             .expect("starting row");
-        let (head, followed) =
-            resolve_supersession_head(&rtxn, rows[0].id, start).expect("legal chain resolves");
+        let (head, followed) = resolve_supersession_head(
+            |id| statement_get(&rtxn, id).map_err(OpError::from),
+            rows[0].id,
+            start,
+        )
+        .expect("legal chain resolves");
         assert_eq!(head.id, rows[STATEMENT_SUPERSESSION_MAX_HOPS].id);
         assert!(followed);
 
         let current = statement_get(&rtxn, standalone.id)
             .expect("statement lookup")
             .expect("standalone row");
-        let (same, followed) =
-            resolve_supersession_head(&rtxn, standalone.id, current).expect("current row resolves");
+        let (same, followed) = resolve_supersession_head(
+            |id| statement_get(&rtxn, id).map_err(OpError::from),
+            standalone.id,
+            current,
+        )
+        .expect("current row resolves");
         assert_eq!(same.id, standalone.id);
         assert!(!followed);
     }

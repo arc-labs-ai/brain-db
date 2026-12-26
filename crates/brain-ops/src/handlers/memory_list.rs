@@ -41,7 +41,7 @@ use std::{cell::OnceCell, num::NonZeroUsize, ops::ControlFlow};
 use crate::error::OpError;
 use crate::handlers::cursor::PageBudget;
 use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
-use crate::handlers::memory_detail::{visible_memory_in, MemoryDetailError};
+use crate::handlers::memory_detail::{visible_memory, MemoryDetailError};
 use crate::index::text_indexer::memory::memory_candidate_query;
 
 /// Bytes of the cursor the integrity tag covers:
@@ -157,6 +157,8 @@ pub fn memory_list_with_settings(
     };
 
     let now = crate::clock::now_unix_nanos();
+    let read = brain_metadata::query_access::MemoryRead::open(txn, scope, None)
+        .map_err(list_read_error)?;
     let lifecycle_state = match req.state {
         MemoryListStateWire::Current => None,
         MemoryListStateWire::Superseded => Some(MemoryLifecycleState::Superseded),
@@ -273,18 +275,12 @@ pub fn memory_list_with_settings(
             after,
             settings.visits,
             |position, _| {
-                let result = match visible_memory_in(
-                    txn,
-                    scope,
-                    position.memory_id(),
-                    now,
-                    settings.grace,
-                    keys,
-                ) {
-                    Ok(memory) => emit(memory.row(), memory.lifecycle()),
-                    Err(MemoryDetailError::NotFound) => Ok(ControlFlow::Continue(())),
-                    Err(error) => Err(list_read_error(error)),
-                };
+                let result =
+                    match visible_memory(&read, position.memory_id(), now, settings.grace, keys) {
+                        Ok(memory) => emit(memory.row(), memory.lifecycle()),
+                        Err(MemoryDetailError::NotFound) => Ok(ControlFlow::Continue(())),
+                        Err(error) => Err(list_read_error(error)),
+                    };
                 match result {
                     Ok(flow) => Ok(flow),
                     Err(error) => {
@@ -321,9 +317,21 @@ pub fn memory_list_with_settings(
             after_key.as_ref(),
             settings.visits,
             |_, row| {
-                if !row.is_active() {
-                    return Ok(ControlFlow::Continue(()));
-                }
+                let row = match read.recheck(row.memory_id(), &row, false) {
+                    Ok(Some(row))
+                        if row.subject().is_none_or(|subject| {
+                            keys.subject_key_state(subject)
+                                != brain_metadata::SubjectKeyState::Erased
+                        }) =>
+                    {
+                        row
+                    }
+                    Ok(_) => return Ok(ControlFlow::Continue(())),
+                    Err(error) => {
+                        failure = Some(list_read_error(error));
+                        return Ok(ControlFlow::Break(()));
+                    }
+                };
                 let lifecycle =
                     row.superseded_by()
                         .map_or(MemoryLifecycleWire::Current, |replacement| {
@@ -354,14 +362,7 @@ pub fn memory_list_with_settings(
     } else {
         let mut rows = Vec::with_capacity(req.ids.len());
         for &id in &req.ids {
-            match visible_memory_in(
-                txn,
-                scope,
-                MemoryId::from_raw(id),
-                now,
-                settings.grace,
-                keys,
-            ) {
+            match visible_memory(&read, MemoryId::from_raw(id), now, settings.grace, keys) {
                 Ok(memory) => {
                     let key = space_timeline_key(
                         scope.namespace_id,

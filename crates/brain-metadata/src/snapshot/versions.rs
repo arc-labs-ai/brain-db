@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 
-use brain_core::nodes::relation::ValidityInterval;
+use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
 use brain_core::{EntityId, EntityTypeId, MemoryId, RelationId, StatementId};
 use redb::{
     AccessGuard, ReadOnlyTable, ReadTransaction, ReadableTable, StorageError, Table,
@@ -644,6 +644,31 @@ pub enum VersionSelection<'a> {
     Visible(VersionImage<'a>),
 }
 
+/// Lifecycle selection for a recorded image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowVisibility {
+    Visible,
+    Current,
+    Retained,
+    RetainedCurrent,
+}
+
+impl RowVisibility {
+    pub fn admits_header(self, header: VersionHeader, validity: ValidityFilter) -> bool {
+        self.admits(header.disposition)
+            && validity.admits(header.validity().from(), header.validity().to())
+    }
+
+    fn admits(self, disposition: VersionDisposition) -> bool {
+        match self {
+            Self::Visible => !matches!(disposition, VersionDisposition::Tombstone { .. }),
+            Self::Current => disposition == VersionDisposition::Value,
+            Self::Retained => true,
+            Self::RetainedCurrent => !matches!(disposition, VersionDisposition::Superseded { .. }),
+        }
+    }
+}
+
 /// Retained versions at one scoped, pinned recorded coordinate.
 pub struct VersionRead<'pin> {
     _pin: &'pin ReadTransaction,
@@ -691,9 +716,7 @@ impl<'pin> VersionRead<'pin> {
 
     /// Read the retained row image for lifecycle inspection.
     pub fn image(&self, row: VersionRow) -> Result<Option<VersionImage<'_>>, VersionStoreError> {
-        self.header(row)?
-            .map(|header| self.load(header))
-            .transpose()
+        self.resolve(row, RowVisibility::Retained, ValidityFilter::Any)
     }
 
     /// Read a row image admitted by the recorded and valid coordinates.
@@ -709,22 +732,43 @@ impl<'pin> VersionRead<'pin> {
         }
     }
 
+    pub fn resolve(
+        &self,
+        row: VersionRow,
+        visibility: RowVisibility,
+        validity: ValidityFilter,
+    ) -> Result<Option<VersionImage<'_>>, VersionStoreError> {
+        self.admitted_header(row, visibility, validity)?
+            .map(|header| self.load(header))
+            .transpose()
+    }
+
+    /// Recheck a materialized head or posting before using its fields.
+    pub fn admitted_header(
+        &self,
+        row: VersionRow,
+        visibility: RowVisibility,
+        validity: ValidityFilter,
+    ) -> Result<Option<VersionHeader>, VersionStoreError> {
+        Ok(self
+            .header(row)?
+            .filter(|header| visibility.admits_header(*header, validity)))
+    }
+
     pub fn select(
         &self,
         row: VersionRow,
         posted: Option<RecordStamp>,
         valid_at: Option<u64>,
     ) -> Result<VersionSelection<'_>, VersionStoreError> {
-        let Some((record, header)) = self.record.zip(self.header(row)?) else {
+        let Some(header) = self.header(row)? else {
             return Ok(VersionSelection::Different);
         };
         if posted.is_some_and(|posted| posted != header.id.recorded_from) {
             return Ok(VersionSelection::Different);
         }
-        let snapshot = Snapshot { record, valid_at };
-        if matches!(header.disposition, VersionDisposition::Tombstone { .. })
-            || !snapshot.sees(header.window())
-        {
+        let validity = valid_at.map_or(ValidityFilter::Any, ValidityFilter::AsOf);
+        if !RowVisibility::Visible.admits_header(header, validity) {
             return Ok(VersionSelection::Invisible);
         }
         self.load(header).map(VersionSelection::Visible)

@@ -167,6 +167,7 @@ pub fn traverse(
     direction: TraversalDirection,
     config: &TraversalConfig,
 ) -> Result<TraversalOutcome, RelationOpError> {
+    let versions = crate::VersionRead::open(rtxn, scope, None)?;
     let max_depth = config.clamped_depth();
     let max_nodes = config.clamped_nodes();
 
@@ -185,7 +186,7 @@ pub fn traverse(
         let mut next_frontier: Vec<(EntityId, Vec<TraversalStep>)> = Vec::new();
 
         for (node, partial) in frontier {
-            let expansion = expand(rtxn, scope, node, type_filter, direction, config)?;
+            let expansion = expand(rtxn, &versions, node, type_filter, direction, config)?;
             truncated |= expansion.capped;
 
             for n in expansion.edges {
@@ -258,7 +259,7 @@ struct Expansion {
 
 fn expand(
     rtxn: &redb::ReadTransaction,
-    scope: RowScope,
+    versions: &crate::VersionRead<'_>,
     node: EntityId,
     type_filter: &[RelationTypeId],
     direction: TraversalDirection,
@@ -295,18 +296,15 @@ fn expand(
         }
         let rows = relation_list_for_expansion(
             rtxn,
-            scope,
+            versions,
             node,
             &list_filter,
             outgoing,
             want_type,
-            config.qualified,
+            (&config.filter, config.qualified),
         )?;
         capped |= rows.len() > DEFAULT_LIST_LIMIT;
         for r in rows.into_iter().take(DEFAULT_LIST_LIMIT) {
-            if !config.filter.admits(&r) {
-                continue;
-            }
             let (anchor, opposite) = if outgoing {
                 (r.from_entity, r.to_entity)
             } else {
@@ -351,6 +349,122 @@ mod tests {
     use brain_core::{Entity, EntityType, Relation};
     fn test_scope() -> RowScope {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    #[test]
+    fn scoped_lists_and_history_share_the_visibility_predicate() {
+        use crate::relation::ops::{relation_list_from_page, relation_tombstone};
+        use crate::tables::relation::{RelationVersion, RELATION_METADATA_TABLE};
+        use crate::{HistoryRetention, HistorySnapshot, RecordStamp, RowVisibility, VersionWriter};
+        use brain_core::nodes::relation::ValidityFilter;
+        use brain_core::MemoryId;
+        use redb::ReadableTable;
+
+        let (_dir, mut db) = open_db();
+        let scope = test_scope();
+        let from = make_entity(&mut db, "source");
+        let to = make_entity(&mut db, "target");
+        let kind = intern_type(&mut db, "connects", Cardinality::ManyToMany, false);
+        let id = link(&mut db, kind, from, to, false);
+        let publish = |write: &redb::WriteTransaction, at| {
+            let row = write
+                .open_table(RELATION_METADATA_TABLE)
+                .unwrap()
+                .get(id.to_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            let mut writer = VersionWriter::open(write, scope).unwrap();
+            RelationVersion::publish(&mut writer, RecordStamp::new(at, at, 0), id, row).unwrap();
+        };
+        let write = db.write_txn().unwrap();
+        crate::space_history::initialize_history(&write).unwrap();
+        publish(&write, 10);
+        write.commit().unwrap();
+
+        let filter = RelationListFilter {
+            relation_type: Some(kind),
+            current_only: true,
+            limit: 1,
+        };
+        let config = TraversalConfig {
+            current_only: true,
+            qualified: QualifiedEdges::Every,
+            ..TraversalConfig::default()
+        };
+        let read = db.read_txn().unwrap();
+        assert_eq!(
+            relation_list_from_page(&read, scope, from, &filter, false, None, 1)
+                .unwrap()
+                .rows[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            traverse(
+                &read,
+                scope,
+                from,
+                &[kind],
+                TraversalDirection::Outgoing,
+                &config
+            )
+            .unwrap()
+            .paths[0]
+                .end(),
+            Some(to)
+        );
+        drop(read);
+
+        let write = db.write_txn().unwrap();
+        relation_tombstone(&write, id, 20).unwrap();
+        publish(&write, 20);
+        write.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let history = HistorySnapshot::open(&read, HistoryRetention::default(), 20).unwrap();
+        let anchor = MemoryId::pack(scope.namespace_id, 1, 1);
+        for (at, visible) in [(9, false), (10, true), (19, true), (20, false)] {
+            let versions = history.versions_at(scope, anchor, at).unwrap();
+            assert_eq!(
+                versions
+                    .read_relation(id, RowVisibility::Current, ValidityFilter::Any)
+                    .unwrap()
+                    .is_some(),
+                visible
+            );
+        }
+        assert!(history
+            .versions_at(scope, anchor, 20)
+            .unwrap()
+            .read_relation(id, RowVisibility::Retained, ValidityFilter::Any)
+            .unwrap()
+            .unwrap()
+            .is_tombstoned());
+        assert!(
+            relation_list_from_page(&read, scope, from, &filter, false, None, 1)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(traverse(
+            &read,
+            scope,
+            from,
+            &[kind],
+            TraversalDirection::Outgoing,
+            &config
+        )
+        .unwrap()
+        .paths
+        .is_empty());
+        let foreign = RowScope::from_bytes(scope.namespace_id, [0xBC; 16]);
+        assert!(
+            relation_list_from_page(&read, foreign, from, &filter, false, None, 1)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
     }
 
     fn open_db() -> (tempfile::TempDir, crate::MetadataDb) {
