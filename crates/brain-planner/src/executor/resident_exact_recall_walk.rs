@@ -264,7 +264,7 @@ impl WalkReport {
         self.witness_rejects
     }
 
-    /// Why the walk stopped short, and the one-based depth it did not read.
+    /// Why the walk stopped short, and the first depth affected by that stop.
     #[must_use]
     pub const fn stop(&self) -> Option<(WalkStop, u8)> {
         self.stop
@@ -349,6 +349,7 @@ pub fn walk<G: WalkGraph>(
         reserve: limits.first_reserve,
         report: WalkReport::default(),
         rows_left: limits.rows,
+        rows_truncated_at: None,
         buffer: Vec::new(),
         complete: Vec::new(),
         mismatched: Vec::new(),
@@ -384,11 +385,17 @@ pub fn walk<G: WalkGraph>(
     let elapsed = started.saturating_sub(walker.graph.time_left());
     let Walker {
         mut report,
+        rows_truncated_at,
         complete,
         mismatched,
         ..
     } = walker;
     report.elapsed = elapsed;
+    if let Some(depth) = rows_truncated_at {
+        if !matches!(report.stop, Some((WalkStop::Deadline, _))) {
+            report.stop = Some((WalkStop::Rows, depth));
+        }
+    }
     report.paths = finish(
         chain,
         depth,
@@ -408,6 +415,7 @@ struct Walker<'g, 'c, G> {
     reserve: Duration,
     report: WalkReport,
     rows_left: u32,
+    rows_truncated_at: Option<u8>,
     buffer: Vec<StepEdge>,
     complete: Vec<State>,
     mismatched: Vec<State>,
@@ -424,6 +432,7 @@ impl<G: WalkGraph> Walker<'_, '_, G> {
         depth: usize,
     ) -> Result<Vec<State>, G::Error> {
         let steps_left = u32::try_from(depth - level + 1).unwrap_or(u32::MAX);
+        let depth_number = level_u8(level);
         let allowed = self.rows_left / steps_left;
         let mut depth_left = allowed;
         let mut stats = WalkDepth {
@@ -435,7 +444,7 @@ impl<G: WalkGraph> Walker<'_, '_, G> {
             let waiting = u32::try_from(frontier.len() - position).unwrap_or(u32::MAX);
             if depth_left == 0 {
                 stats.pruned += waiting;
-                self.report.stop = Some((WalkStop::Rows, level_u8(level)));
+                self.rows_truncated_at.get_or_insert(depth_number);
                 break;
             }
             let reads = self.reads_of(state);
@@ -443,12 +452,13 @@ impl<G: WalkGraph> Walker<'_, '_, G> {
             stats.states_expanded += 1;
             for (index, &(bit, sense, end)) in reads.iter().enumerate() {
                 if state_left == 0 {
+                    self.rows_truncated_at.get_or_insert(depth_number);
                     break;
                 }
                 let reads_left = u32::try_from(reads.len() - index).unwrap_or(u32::MAX);
                 let take = (state_left / reads_left).max(1);
                 let Some(outcome) = self.read(state.at, sense, end, take)? else {
-                    self.report.stop = Some((WalkStop::Deadline, level_u8(level)));
+                    self.report.stop = Some((WalkStop::Deadline, depth_number));
                     break;
                 };
                 stats.rows_read += outcome.rows;
@@ -456,6 +466,7 @@ impl<G: WalkGraph> Walker<'_, '_, G> {
                 depth_left = depth_left.saturating_sub(outcome.rows);
                 if outcome.more {
                     stats.truncated += 1;
+                    self.rows_truncated_at.get_or_insert(depth_number);
                 }
                 let edges = std::mem::take(&mut self.buffer);
                 for edge in &edges {

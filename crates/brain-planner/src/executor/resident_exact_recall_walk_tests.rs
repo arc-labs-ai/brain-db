@@ -510,6 +510,105 @@ fn a_hub_step_is_read_to_its_share_and_marked_truncated() {
 }
 
 #[test]
+fn row_truncation_survives_later_exhaustion() {
+    let mut graph = Graph::new();
+    let (anchor, dead_end, bridge, target) = (
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+    );
+    graph.claim(anchor, sense(1), dead_end);
+    graph.claim(anchor, sense(1), bridge);
+    graph.claim(bridge, sense(2), target);
+    let chain = chain(
+        &[(anchor, 1)],
+        (&[sense(1)], StepEnds::Subject),
+        &[(&[sense(2)], StepEnds::Subject)],
+        ChainAnswer::Any,
+    );
+    let report = walk(&mut graph, &chain, limits(2)).unwrap();
+    assert_eq!(report.stop(), Some((WalkStop::Rows, 1)));
+    assert_eq!(
+        report.paths()[0].completion(),
+        WalkCompletion::Partial {
+            reached: 1,
+            of: 2,
+            stop: WalkStop::Rows,
+        }
+    );
+    assert!(report.answer().is_none());
+    assert_eq!(report.rows(), 1);
+
+    let full = walk(&mut graph, &chain, limits(6)).unwrap();
+    assert_eq!(full.stop(), None);
+    assert_eq!(answers(&full), vec![StepFar::Entity(target)]);
+}
+
+#[test]
+fn row_truncation_keeps_a_complete_witness() {
+    let (mut graph, anchor, makers) = hub();
+    let chain = chain(
+        &[(anchor, 1)],
+        (&[sense(1)], StepEnds::Subject),
+        &[(&[sense(2)], StepEnds::Subject)],
+        ChainAnswer::Any,
+    );
+    let report = walk(&mut graph, &chain, limits(2)).unwrap();
+    assert_eq!(report.stop(), Some((WalkStop::Rows, 1)));
+    assert_eq!(report.rows(), 2);
+    let path = report.answer().expect("the first branch has a witness");
+    assert_eq!(path.answer(), Some(&StepFar::Entity(makers[0])));
+    assert!(path.edges().iter().all(|edge| !edge.evidence().is_empty()));
+}
+
+#[test]
+fn unvisited_ranges_are_reported_as_row_truncation() {
+    let mut graph = Graph::new();
+    let (anchor, first, second, target) = (
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+    );
+    graph.claim(anchor, sense(1), first);
+    graph.claim(second, sense(1), anchor);
+    graph.claim(second, sense(2), target);
+    let chain = chain(
+        &[(anchor, 1)],
+        (&[sense(1)], StepEnds::Either),
+        &[(&[sense(2)], StepEnds::Subject)],
+        ChainAnswer::Any,
+    );
+    let report = walk(&mut graph, &chain, limits(2)).unwrap();
+    assert!(report.depths().iter().all(|depth| depth.truncated == 0));
+    assert_eq!(report.stop(), Some((WalkStop::Rows, 1)));
+    assert!(report.answer().is_none());
+
+    let full = walk(&mut graph, &chain, limits(6)).unwrap();
+    assert_eq!(full.stop(), None);
+    assert_eq!(answers(&full), vec![StepFar::Entity(target)]);
+}
+
+#[test]
+fn deadline_takes_precedence_over_an_earlier_row_cap() {
+    let (mut graph, anchor, _) = hub();
+    graph.per_read = Duration::from_millis(10);
+    graph.time_left = Duration::from_millis(20);
+    let chain = chain(
+        &[(anchor, 1)],
+        (&[sense(1)], StepEnds::Subject),
+        &[(&[sense(2)], StepEnds::Subject)],
+        ChainAnswer::Any,
+    );
+    let report = walk(&mut graph, &chain, limits(2)).unwrap();
+    assert_eq!(report.depths()[0].truncated, 1);
+    assert_eq!(report.stop(), Some((WalkStop::Deadline, 2)));
+    assert_eq!(graph.reads.len(), 1);
+    assert!(report.answer().is_none());
+}
+
+#[test]
 fn a_partial_walk_is_marked_and_reserves_no_place() {
     let mut graph = Graph::new();
     let (maria, brandt) = (EntityId::new(), EntityId::new());
