@@ -1146,6 +1146,7 @@ pub fn validate_space_records_transaction(
         return Err(SpaceRecordsError::RecordsFileMismatch);
     }
     crate::space_stats::require_index_count_layout(txn).map_err(MetadataDbError::from)?;
+    crate::claim_version_postings::require_layout(txn).map_err(MetadataDbError::from)?;
     crate::tables::entity_mention::validate_entity_facet_tables(txn)
         .map_err(MetadataDbError::from)?;
     Ok(())

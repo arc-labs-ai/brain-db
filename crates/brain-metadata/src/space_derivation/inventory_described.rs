@@ -95,7 +95,17 @@ impl ScopedRecallInventory<'_> {
         if senses.is_empty() {
             return Ok(Vec::new());
         }
-        let step = StepRead::new(self.txn, self.scope, at, self.admits_source);
+        let step = StepRead::new(
+            self.txn,
+            self.scope,
+            at,
+            crate::query_access::ReadAdmission::new(
+                self.keys,
+                self.admits_mention,
+                self.admits_source,
+            ),
+        )?
+        .with_source_cache(budget.probes_left());
         let entities = self.txn.open_table(ENTITIES_TABLE)?;
         let mut claims = Vec::new();
         for sense in senses {

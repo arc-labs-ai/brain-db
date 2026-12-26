@@ -23,6 +23,8 @@ mod capture_fence;
 pub mod cascade;
 mod checkpoint_durability;
 mod checkpoint_progress;
+#[path = "query_access/claims/postings.rs"]
+mod claim_version_postings;
 pub mod compaction;
 pub mod counting_backend;
 pub mod db;
@@ -51,6 +53,7 @@ pub mod memory_ivf;
 mod memory_kind_byte;
 pub mod namespace;
 pub mod page_cache;
+pub mod query_access;
 pub mod receipt_store;
 mod reclaim_counts;
 pub mod recovery;

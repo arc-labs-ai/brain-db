@@ -11,6 +11,7 @@ use brain_core::{
     Statement, StatementKind, StatementObject, SubjectRef,
 };
 use proptest::prelude::*;
+use redb::ReadableTable;
 
 use super::CueStatement;
 use crate::graph_step::ReadInstant;
@@ -78,10 +79,8 @@ struct Space {
     scope: RowScope,
     entities: Vec<EntityId>,
     senses: Vec<PredicateId>,
-    /// Per generated claim, whether the row the write path stored for it is
-    /// current at [`AT`]: a denial and an affirmation of one object contest,
-    /// and a contest leaves neither current.
-    current: Vec<bool>,
+    /// Per generated claim, whether the stored claim holds at [`AT`].
+    visible: Vec<bool>,
 }
 
 fn space(claims: &[Generated]) -> Space {
@@ -144,59 +143,73 @@ fn space(claims: &[Generated]) -> Space {
     let senses: Vec<PredicateId> = (0..SENSES)
         .map(|n| predicate_intern_open(&wtxn, SPACE, &format!("act{n}"), "act", 7, T0).unwrap())
         .collect();
-    let mut stored = Vec::with_capacity(claims.len());
-    for generated in claims {
-        let object = match &generated.object {
-            Object::Entity(n) => StatementObject::Entity(entities[*n]),
-            Object::Literal(words) => StatementObject::Value(StatementValue::Text(
-                words
-                    .iter()
-                    .map(|word| WORDS[*word])
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )),
-        };
-        let mut claim = Statement::new_root(
-            brain_core::StatementId::new(),
-            StatementKind::Fact,
-            SubjectRef::Entity(entities[generated.subject]),
-            senses[generated.sense],
-            object,
-            if generated.denied {
-                Polarity::Denied
-            } else {
-                Polarity::Affirmed
-            },
-            brain_core::TrustTier::Observed,
-            brain_core::WriterChannel::first_party(1),
-            0.9,
-            EvidenceRef::default(),
-            ExtractorId::from(0),
-            T0,
-            1,
-        );
-        claim.modality = MODALITIES[generated.modality];
-        stored.push(
-            crate::statement::crud::statement_create(
-                &wtxn,
-                scope,
-                brain_core::SessionId(1),
-                &claim,
+    let stored = wtxn.with_statement_versions(|_| {
+        let mut stored = Vec::with_capacity(claims.len());
+        for generated in claims {
+            let object = match &generated.object {
+                Object::Entity(n) => StatementObject::Entity(entities[*n]),
+                Object::Literal(words) => StatementObject::Value(StatementValue::Text(
+                    words
+                        .iter()
+                        .map(|word| WORDS[*word])
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )),
+            };
+            let mut claim = Statement::new_root(
+                brain_core::StatementId::new(),
+                StatementKind::Fact,
+                SubjectRef::Entity(entities[generated.subject]),
+                senses[generated.sense],
+                object,
+                if generated.denied {
+                    Polarity::Denied
+                } else {
+                    Polarity::Affirmed
+                },
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
                 T0,
-            )
-            .unwrap(),
-        );
-    }
+                1,
+            );
+            claim.modality = MODALITIES[generated.modality];
+            stored.push(
+                crate::statement::crud::statement_create(
+                    &wtxn,
+                    scope,
+                    brain_core::SessionId(1),
+                    &claim,
+                    T0,
+                )
+                .unwrap(),
+            );
+        }
+        stored
+    });
+    wtxn.stage_statement_publication(
+        scope,
+        brain_storage::wal::Lsn(1),
+        0,
+        T0,
+        Some(&fixture_entity_keys()),
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     let rtxn = db.read_txn().unwrap();
-    let current = stored
-        .into_iter()
-        .map(|id| {
-            crate::statement::crud::statement_get(&rtxn, id)
-                .unwrap()
-                .is_some_and(|row| row.is_current(AT.unix_nanos()))
-        })
-        .collect();
+    use crate::tables::statement::OpenStatementRows;
+    let visible = {
+        let rows = rtxn.open_statement_rows().unwrap();
+        stored
+            .into_iter()
+            .map(|id| {
+                let row = rows.get(id.to_bytes()).unwrap().unwrap().value();
+                row.is_readable() && row.validity_interval().holds_at(AT.unix_nanos())
+            })
+            .collect()
+    };
     drop(rtxn);
     Space {
         _dir: dir,
@@ -204,7 +217,7 @@ fn space(claims: &[Generated]) -> Space {
         scope,
         entities,
         senses,
-        current,
+        visible,
     }
 }
 
@@ -237,7 +250,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
 
     #[test]
-    fn a_sense_joins_exactly_when_a_current_claim_holds_an_end_the_cue_states_in_one_read_per_sense(
+    fn a_sense_joins_exactly_when_a_visible_claim_holds_an_end_the_cue_states(
         claims in proptest::collection::vec(generated(), 0..12),
         operands in proptest::collection::btree_set(0..ENTITIES, 0..2),
         words in proptest::collection::btree_set(0..WORDS.len(), 0..4),
@@ -265,9 +278,9 @@ proptest! {
                 (sense, link.end())
             })
             .collect();
-        prop_assert_eq!(got, expected(&claims, &space.current, &operands, &words));
+        prop_assert_eq!(got, expected(&claims, &space.visible, &operands, &words));
         for (sense, predicate) in space.senses.iter().enumerate() {
-            let exact: BTreeSet<String> = claims.iter().zip(&space.current)
+            let exact: BTreeSet<String> = claims.iter().zip(&space.visible)
                 .filter(|(claim, current)| **current && claim.sense == sense && !operands.contains(&claim.subject))
                 .filter_map(|(claim, _)| match &claim.object {
                     Object::Literal(literal) if literal.iter().all(|word| words.contains(word)) => {

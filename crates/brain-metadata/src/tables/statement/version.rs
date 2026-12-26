@@ -138,13 +138,14 @@ impl StatementVersion {
             payload,
         })
         .map_err(StatementVersionError::Archive)?;
-        writer.put(
+        let id = writer.put(
             record,
             VersionRow::Statement(statement),
             valid,
             disposition,
             &sealed,
         )?;
+        crate::claim_version_postings::insert(txn, id, &snapshot.row)?;
         Ok(())
     }
 }

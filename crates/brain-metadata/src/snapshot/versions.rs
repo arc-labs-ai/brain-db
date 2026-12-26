@@ -11,6 +11,8 @@ use redb::{
 };
 
 use super::{RecordStamp, Snapshot, VersionWindow};
+use crate::claim_version_postings;
+use crate::query_access::EntityBinding;
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN};
 use crate::tables::{scope::RowScope, space::space_key};
 use crate::HistoryRetention;
@@ -634,6 +636,14 @@ impl<'txn> VersionWriter<'txn> {
     }
 }
 
+// A visible image keeps its Redb guard inline for allocation-free admission.
+#[allow(clippy::large_enum_variant)]
+pub enum VersionSelection<'a> {
+    Different,
+    Invisible,
+    Visible(VersionImage<'a>),
+}
+
 /// Retained versions at one scoped, pinned recorded coordinate.
 pub struct VersionRead<'pin> {
     _pin: &'pin ReadTransaction,
@@ -693,16 +703,63 @@ impl<'pin> VersionRead<'pin> {
         row: VersionRow,
         valid_at: Option<u64>,
     ) -> Result<Option<VersionImage<'_>>, VersionStoreError> {
+        match self.select(row, None, valid_at)? {
+            VersionSelection::Visible(image) => Ok(Some(image)),
+            VersionSelection::Different | VersionSelection::Invisible => Ok(None),
+        }
+    }
+
+    pub fn select(
+        &self,
+        row: VersionRow,
+        posted: Option<RecordStamp>,
+        valid_at: Option<u64>,
+    ) -> Result<VersionSelection<'_>, VersionStoreError> {
         let Some((record, header)) = self.record.zip(self.header(row)?) else {
-            return Ok(None);
+            return Ok(VersionSelection::Different);
         };
+        if posted.is_some_and(|posted| posted != header.id.recorded_from) {
+            return Ok(VersionSelection::Different);
+        }
         let snapshot = Snapshot { record, valid_at };
         if matches!(header.disposition, VersionDisposition::Tombstone { .. })
             || !snapshot.sees(header.window())
         {
-            return Ok(None);
+            return Ok(VersionSelection::Invisible);
         }
-        self.load(header).map(Some)
+        self.load(header).map(VersionSelection::Visible)
+    }
+
+    pub fn entity_candidates(
+        &self,
+        binding: Option<EntityBinding>,
+    ) -> Result<impl Iterator<Item = Result<VersionRow, StorageError>> + '_, VersionStoreError>
+    {
+        let scope = scope_key(self.scope);
+        let row = move |id| {
+            let entity = EntityId::from_bytes(id);
+            match binding {
+                None => VersionRow::Entity(entity),
+                Some(EntityBinding::Name(entity_type, name_tag)) => VersionRow::EntityName {
+                    entity_type,
+                    name_tag,
+                    entity,
+                },
+                Some(EntityBinding::Alias(entity_type, name_tag)) => VersionRow::Alias {
+                    entity_type,
+                    name_tag,
+                    entity,
+                },
+                Some(EntityBinding::SubjectName(name_tag)) => {
+                    VersionRow::SubjectName { name_tag, entity }
+                }
+            }
+        };
+        let bounds = (scope, row([u8::MIN; 16]).key())..=(scope, row([u8::MAX; 16]).key());
+        Ok(self.heads.range(bounds)?.map(move |entry| {
+            let (key, _) = entry?;
+            Ok(row(key.value().1 .2))
+        }))
     }
 
     /// Candidate identities for a type-independent spelling in this scope.
@@ -848,6 +905,7 @@ impl VersionReclaim {
         floor: u64,
         limit: usize,
     ) -> Result<Self, VersionStoreError> {
+        let row_scope = scope;
         let scope = scope_key(scope);
         let mut floors = txn.open_table(FLOORS)?;
         check_floor(floors.get(scope)?.map(|floor| floor.value()), floor)?;
@@ -869,6 +927,9 @@ impl VersionReclaim {
             let (_, end, row, start) = closed?.0.value();
             if end == start {
                 heads.remove((scope, row))?;
+            }
+            if let VersionRow::Statement(id) = VersionRow::from_key(row)? {
+                claim_version_postings::remove(txn, row_scope, id, stamp(start))?;
             }
             headers.remove((scope, row, start))?;
             payloads.remove((scope, row, start))?;
@@ -896,6 +957,7 @@ impl VersionReclaim {
 
 /// Materialize the mandatory version tables of a records store.
 pub fn materialize_versions(txn: &WriteTransaction) -> Result<(), TableError> {
+    claim_version_postings::materialize(txn)?;
     txn.open_table(HEADS)?;
     txn.open_table(HEADERS)?;
     txn.open_table(PAYLOADS)?;
@@ -912,6 +974,11 @@ pub fn purge_row_versions(
     scope: RowScope,
     row: VersionRow,
 ) -> Result<(), VersionStoreError> {
+    let row_scope = scope;
+    let statement = match row {
+        VersionRow::Statement(id) => Some(id),
+        _ => None,
+    };
     let scope = scope_key(scope);
     let erasable = row.is_erasable_binding();
     let row = row.key();
@@ -931,6 +998,9 @@ pub fn purge_row_versions(
         } else if erasable && stored.3 .1.is_some() {
             closings.remove((scope, key.2, row, key.2))?;
         }
+        if let Some(id) = statement {
+            claim_version_postings::remove(txn, row_scope, id, stamp(key.2))?;
+        }
         payloads.remove(key)?;
     }
     versions.close()?;
@@ -940,6 +1010,7 @@ pub fn purge_row_versions(
 
 /// Erase the exact scope's retained images, indexes and retention floor.
 pub fn purge_versions(txn: &WriteTransaction, scope: RowScope) -> Result<(), redb::Error> {
+    claim_version_postings::purge(txn, scope)?;
     let scope = scope_key(scope);
     let version_range = (scope, MIN_ROW, MIN_STAMP)..=(scope, MAX_ROW, MAX_STAMP);
     txn.open_table(HEADS)?

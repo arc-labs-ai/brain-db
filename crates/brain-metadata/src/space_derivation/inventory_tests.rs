@@ -614,40 +614,50 @@ impl Clinic {
         let prescribe = open("prescribe", "order a medicine for a patient");
         let treat = open("treat", "give medical care to");
         let have = open("have", "possess");
-        for (subject, predicate, object) in [
-            (maria, prescribe, StatementObject::Entity(metformin)),
-            (lee, treat, StatementObject::Entity(maria)),
-            (
-                lee,
-                have,
-                StatementObject::Value(StatementValue::Text("a pager".into())),
-            ),
-            (ward, holds, StatementObject::Entity(pump)),
-        ] {
-            let claim = Statement::new_root(
-                brain_core::StatementId::new(),
-                StatementKind::Fact,
-                SubjectRef::Entity(subject),
-                predicate,
-                object,
-                brain_core::Polarity::Affirmed,
-                brain_core::TrustTier::Observed,
-                brain_core::WriterChannel::first_party(1),
-                0.9,
-                EvidenceRef::default(),
-                ExtractorId::from(0),
-                T0,
-                1,
-            );
-            crate::statement::crud::statement_create(
-                &wtxn,
-                scope,
-                brain_core::SessionId(1),
-                &claim,
-                T0,
-            )
-            .unwrap();
-        }
+        wtxn.with_statement_versions(|_| {
+            for (subject, predicate, object) in [
+                (maria, prescribe, StatementObject::Entity(metformin)),
+                (lee, treat, StatementObject::Entity(maria)),
+                (
+                    lee,
+                    have,
+                    StatementObject::Value(StatementValue::Text("a pager".into())),
+                ),
+                (ward, holds, StatementObject::Entity(pump)),
+            ] {
+                let claim = Statement::new_root(
+                    brain_core::StatementId::new(),
+                    StatementKind::Fact,
+                    SubjectRef::Entity(subject),
+                    predicate,
+                    object,
+                    brain_core::Polarity::Affirmed,
+                    brain_core::TrustTier::Observed,
+                    brain_core::WriterChannel::first_party(1),
+                    0.9,
+                    EvidenceRef::default(),
+                    ExtractorId::from(0),
+                    T0,
+                    1,
+                );
+                crate::statement::crud::statement_create(
+                    &wtxn,
+                    scope,
+                    brain_core::SessionId(1),
+                    &claim,
+                    T0,
+                )
+                .unwrap();
+            }
+        });
+        wtxn.stage_statement_publication(
+            scope,
+            brain_storage::wal::Lsn(1),
+            0,
+            T0,
+            Some(&fixture_entity_keys()),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         Self {
             _dir: dir,

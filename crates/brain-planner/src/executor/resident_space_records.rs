@@ -146,6 +146,8 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     Records(#[from] SpaceRecordsError),
     #[error(transparent)]
+    ScopedRead(#[from] brain_metadata::query_access::ScopedReadError),
+    #[error(transparent)]
     Access(#[from] SpaceAccessError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),

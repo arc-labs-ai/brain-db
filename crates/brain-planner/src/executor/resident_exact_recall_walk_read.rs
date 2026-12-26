@@ -14,7 +14,8 @@ use brain_metadata::tables::entity_mention::{
 };
 use brain_metadata::tables::memory::MemoryMetadata;
 use brain_metadata::{
-    MentionPayload, ReadInstant, StepEdge, StepEnd, StepError, StepOutcome, StepRead,
+    query_access::ReadAdmission, MentionPayload, ReadInstant, StepEdge, StepEnd, StepError,
+    StepOutcome, StepRead,
 };
 use redb::ReadableTable;
 
@@ -102,12 +103,14 @@ impl WalkGraph for WalkRead<'_, '_> {
         take: u32,
         out: &mut Vec<StepEdge>,
     ) -> Result<StepOutcome, StepError> {
+        let admits_contributor = |subject, session| self.read.admits_contributor(subject, session);
         StepRead::new(
             self.read.transaction(),
             self.read.scope(),
             ReadInstant::at_unix_nanos(self.read.read_at()),
-            self.admits,
-        )
+            ReadAdmission::new(self.read.entity_keys(), &admits_contributor, self.admits),
+        )?
+        .with_source_cache(take as usize)
         .edges(entity, sense, end, take, out)
     }
 

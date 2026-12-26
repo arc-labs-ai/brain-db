@@ -843,7 +843,17 @@ impl<'a> ScopedRecallInventory<'a> {
         if senses.is_empty() {
             return Ok(Vec::new());
         }
-        let step = StepRead::new(self.txn, self.scope, at, self.admits_source);
+        let step = StepRead::new(
+            self.txn,
+            self.scope,
+            at,
+            crate::query_access::ReadAdmission::new(
+                self.keys,
+                self.admits_mention,
+                self.admits_source,
+            ),
+        )?
+        .with_source_cache(budget.probes_left());
         let entities = self.txn.open_table(ENTITIES_TABLE)?;
         let mut edges = Vec::new();
         for (end, link) in [
@@ -901,7 +911,17 @@ impl<'a> ScopedRecallInventory<'a> {
         let Some(holds) = crate::sets::HoldsPredicate::resolve(self.txn)? else {
             return Ok(Vec::new());
         };
-        let step = StepRead::new(self.txn, self.scope, at, self.admits_source);
+        let step = StepRead::new(
+            self.txn,
+            self.scope,
+            at,
+            crate::query_access::ReadAdmission::new(
+                self.keys,
+                self.admits_mention,
+                self.admits_source,
+            ),
+        )?
+        .with_source_cache(budget.probes_left());
         let mut edges = Vec::new();
         let take = u32::try_from(budget.probes_left()).unwrap_or(u32::MAX);
         let read = step.edges(holder, holds.id(), StepEnd::Subject, take, &mut edges)?;

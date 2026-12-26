@@ -1714,6 +1714,7 @@ fn step_fault(error: brain_metadata::StepError) -> QueryExecutionError {
     match error {
         brain_metadata::StepError::Table(error) => ResidentSpaceRecordsError::from(error),
         brain_metadata::StepError::Storage(error) => ResidentSpaceRecordsError::from(error),
+        brain_metadata::StepError::Read(error) => ResidentSpaceRecordsError::from(error),
     }
     .into()
 }
