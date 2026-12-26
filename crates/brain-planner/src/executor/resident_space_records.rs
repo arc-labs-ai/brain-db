@@ -78,8 +78,9 @@ use brain_metadata::{
     },
     tables::entity_mention::{
         citation_key_of_by_memory, mention_key_of_by_memory, mentions_of_memory_bounds,
-        ScopedRecallInventory, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
-        ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE, RELATIONS_BY_SUBJECT_TABLE,
+        EntityFacetReader, ScopedRecallInventory, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+        ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+        RELATIONS_BY_SUBJECT_TABLE,
     },
     tables::memory::{MemoryMetadata, MEMORIES_TABLE},
     tables::next_lsn::NEXT_LSN_TABLE,
@@ -869,9 +870,15 @@ impl RecordsPhaseSnapshot<'_> {
         .with_current_kinds(current))
     }
 
-    /// Candidate IDs from the facet's indexed slots, in ascending key order.
-    /// If any dimension is unindexed, a full scan is required.
-    pub fn facet_matches(
+    fn entity_facet(
+        &self,
+        entity: EntityId,
+    ) -> Result<EntityFacetReader<'_>, ResidentSpaceRecordsError> {
+        Ok(EntityFacetReader::open(self.txn, self.scope(), entity)?)
+    }
+
+    /// Materialized candidate IDs from slot and speaker indexes, in ascending key order.
+    fn facet_matches(
         &self,
         facet: MatchFacet,
     ) -> Result<Option<Vec<MemoryId>>, ResidentSpaceRecordsError> {
@@ -882,6 +889,7 @@ impl RecordsPhaseSnapshot<'_> {
             MatchFacet::Forgotten => (None, Some(StatsDimension::Tombstoned)),
             MatchFacet::Session(session) => (None, Some(StatsDimension::Session(session.raw()))),
             MatchFacet::Day(day) => (None, Some(StatsDimension::Day(day))),
+            MatchFacet::Entity(_) => return Ok(None),
             MatchFacet::Speaker(speaker) => {
                 return Ok(
                     brain_metadata::tables::lexical_postings::speaker_posting_members(

@@ -3491,21 +3491,31 @@ impl ResidentSpaceUse {
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
                         let mut share_from = lane.share_from;
-                        let ids = match lane.rows {
+                        let entity_reader;
+                        let materialized_ids;
+                        let rows = match lane.rows {
                             VectorRows::Matches { members: facet } => {
                                 share_from.get_or_insert_with(Instant::now);
-                                snapshot.facet_matches(facet)?
-                            }
-                            _ => None,
-                        };
-                        let rows = match lane.rows {
-                            VectorRows::Matches { .. } => match ids.as_deref() {
-                                Some(members) => VectorRows::Matches { members },
-                                None => {
-                                    tracing::debug!("vector match set unindexed; scanning");
-                                    VectorRows::Scan
+                                let members = match facet {
+                                    MatchFacet::Entity(entity) => {
+                                        entity_reader = snapshot.entity_facet(entity)?;
+                                        Some(VectorFacetMembers::Entity(&entity_reader))
+                                    }
+                                    facet => {
+                                        materialized_ids = snapshot.facet_matches(facet)?;
+                                        materialized_ids
+                                            .as_deref()
+                                            .map(VectorFacetMembers::Materialized)
+                                    }
+                                };
+                                match members {
+                                    Some(members) => VectorRows::Matches { members },
+                                    None => {
+                                        tracing::debug!("vector match set unindexed; scanning");
+                                        VectorRows::Scan
+                                    }
                                 }
-                            },
+                            }
                             VectorRows::Scan => VectorRows::Scan,
                             VectorRows::Ann { graph, ef } => VectorRows::Ann { graph, ef },
                             VectorRows::Prepared(lane) => VectorRows::Prepared(lane),
@@ -5349,7 +5359,7 @@ fn admits_vector_row(row: &MemoryMetadata, restorable_tombstones: bool, model: [
 
 /// The snapshot rows covered by a validated vector path.
 #[derive(Clone, Copy)]
-enum VectorRows<'a, M = &'a [MemoryId]> {
+enum VectorRows<'a, M = VectorFacetMembers<'a>> {
     Scan,
     Matches {
         members: M,
@@ -5359,6 +5369,12 @@ enum VectorRows<'a, M = &'a [MemoryId]> {
         ef: NonZeroUsize,
     },
     Prepared(&'a PreparedVectorLane),
+}
+
+#[derive(Clone, Copy)]
+enum VectorFacetMembers<'a> {
+    Materialized(&'a [MemoryId]),
+    Entity(&'a EntityFacetReader<'a>),
 }
 
 impl<'a> VectorRows<'a, MatchFacet> {
@@ -5404,7 +5420,12 @@ impl VectorRows<'_> {
     fn estimated_visits(self, table: &MemoryTable) -> RecallResult<u64> {
         Ok(match self {
             Self::Scan => table.len().map_err(ResidentSpaceRecordsError::from)?,
-            Self::Matches { members } => members.len() as u64,
+            Self::Matches { members } => match members {
+                VectorFacetMembers::Materialized(ids) => ids.len() as u64,
+                VectorFacetMembers::Entity(reader) => {
+                    reader.total().map_err(ResidentSpaceRecordsError::from)?
+                }
+            },
             Self::Ann { ef, .. } => ef.get() as u64,
             Self::Prepared(lane) => lane.candidates().len() as u64,
         })
@@ -5499,13 +5520,25 @@ fn run_vector_path(
                 }
             }
         }
-        VectorRows::Matches { members } => {
-            for &id in members {
-                if !visit(id, None)? {
-                    break;
+        VectorRows::Matches { members } => match members {
+            VectorFacetMembers::Materialized(ids) => {
+                for &id in ids {
+                    if !visit(id, None)? {
+                        break;
+                    }
                 }
             }
-        }
+            VectorFacetMembers::Entity(reader) => {
+                let members = reader
+                    .members_after(None)
+                    .map_err(ResidentSpaceRecordsError::from)?;
+                for id in members {
+                    if !visit(id.map_err(ResidentSpaceRecordsError::from)?, None)? {
+                        break;
+                    }
+                }
+            }
+        },
         VectorRows::Ann { graph, ef } => {
             for id in graph.probe(plan.query, ef) {
                 if !visit(id, None)? {

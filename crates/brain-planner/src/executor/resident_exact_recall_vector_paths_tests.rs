@@ -556,6 +556,109 @@ fn a_selective_speaker_filter_plans_over_matches_and_returns_the_scan_answer() {
 }
 
 #[test]
+fn a_selective_entity_filter_streams_distinct_members_and_returns_the_scan_answer() {
+    use super::super::planning::predicate_matches_tests::build_facets;
+    use crate::executor::resident_space_vectors::fixture::entity;
+    use brain_metadata::statement::evidence::EntityEvidenceReader;
+    use brain_metadata::tables::entity_mention::{
+        put_mention_and_citation, EntityMentionRow, MentionAad, MentionCitation,
+        MentionCitationRow, MentionIdentity, MentionPayload, MentionSequence,
+    };
+    use brain_metadata::SubjectDataKeys;
+
+    let (memories, query, expected) = kind_fixture();
+    let (records, _dir, placement) = resident_with_facets(&memories, "fixture");
+    let identity = records.identity();
+    let scope = RowScope::new(NAMESPACE, identity.space());
+    let cited_entity = entity(1);
+    let unrelated_entity = entity(2);
+    let archived = memories[5].0;
+    let keys = keys();
+    records
+        .try_write(identity)
+        .unwrap()
+        .resident()
+        .commit_with_records(placement, std::convert::identity, |_, txn| {
+            for (memory, _) in &memories {
+                let id = id(memory.slot);
+                let matches = expected.contains(&id) || memory.slot == archived.slot;
+                let entity = if matches {
+                    cited_entity
+                } else {
+                    unrelated_entity
+                };
+                for sequence in 0..=u128::from(matches) {
+                    let sequence = MentionSequence::from_key_bytes(sequence.to_be_bytes());
+                    let mention = || MentionIdentity::new(scope, entity, memory.at, sequence, None);
+                    let cited = || MentionCitation::new(id, SessionId(memory.session), memory.at);
+                    let aad = MentionAad::stable(scope, entity, None, memory.at, sequence);
+                    let name = MentionPayload::named("entity").encode();
+                    let row = EntityMentionRow::new(
+                        mention(),
+                        keys.seal_mention(None, &aad, &name).unwrap(),
+                    );
+                    let aad = MentionAad::citation(mention(), cited());
+                    let attributes = MentionPayload::named("").encode();
+                    let citation = MentionCitationRow::new(
+                        &row,
+                        cited(),
+                        keys.seal_mention(None, &aad, &attributes).unwrap(),
+                    );
+                    put_mention_and_citation(&txn, scope, Some(identity), &row, &citation).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    build_facets(&records);
+    soft_forget(&records, placement, id(archived.slot), archived.at + 1);
+
+    let read = records.try_read(identity).unwrap();
+    let facet = MatchFacet::Entity(cited_entity);
+    let members = expected.len() as u64 + 1;
+    assert_eq!(
+        read.predicate_matches(facet.into()),
+        PredicateMatches::at_most(members)
+    );
+    let eligible = |txn: &redb::ReadTransaction, row: &MemoryMetadata| {
+        Ok(EntityEvidenceReader::open(txn, scope, cited_entity)
+            .unwrap()
+            .contains(row.memory_id())
+            .unwrap())
+    };
+    let inputs = || {
+        ExactRecallInputs::new("cue", Some((MODEL, &query)), 0.0)
+            .with_eligibility(identity, &eligible)
+    };
+    let indexed = plan_filtered_vector_recall(
+        &read,
+        inputs().with_vector_match_facet(facet),
+        memories.len(),
+        |_| true,
+    );
+    let scan = plan_filtered_vector_recall(&read, inputs(), memories.len(), |_| true);
+    let indexed_work = indexed.vector_outcome().unwrap();
+    let scan_work = scan.vector_outcome().unwrap();
+    let indexed = hits(indexed);
+    assert_eq!(indexed, hits(scan));
+    assert_eq!(
+        indexed.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        indexed_work.regime,
+        VectorRegime::OverMatches { matches: members }
+    );
+    assert_eq!(indexed_work.rows_visited(), members);
+    assert_eq!(indexed_work.rows_scored(), expected.len() as u64);
+    assert!(indexed_work.complete());
+    assert_eq!(scan_work.regime, VectorRegime::ScanFiltered);
+    assert_eq!(scan_work.rows_visited(), memories.len() as u64);
+    assert!(scan_work.complete());
+}
+
+#[test]
 fn a_selective_kind_filter_plans_over_matches_and_returns_the_scan_answer() {
     let (memories, query, admitted) = kind_fixture();
     let (records, _dir, _placement) = resident_with_facets(&memories, "fixture");

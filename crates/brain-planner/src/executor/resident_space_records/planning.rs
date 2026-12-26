@@ -78,6 +78,8 @@ pub enum MatchFacet {
     Session(SessionId),
     /// Current memories ingested on one UTC day since the Unix epoch.
     Day(u32),
+    /// Memories with citations of this exact entity ID, including archived citations.
+    Entity(EntityId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +215,10 @@ impl PlanningCounts {
                 Self::kinds_count(kinds, self.kind_counts)
             }
             MatchFacet::Forgotten => self.tombstoned,
-            MatchFacet::Speaker(_) | MatchFacet::Session(_) | MatchFacet::Day(_) => None,
+            MatchFacet::Speaker(_)
+            | MatchFacet::Session(_)
+            | MatchFacet::Day(_)
+            | MatchFacet::Entity(_) => None,
         };
         upper.map_or_else(PredicateMatches::unknown, PredicateMatches::at_most)
     }
@@ -437,14 +442,13 @@ impl SpacePlanning {
             }
             MatchFacet::Kinds(_) | MatchFacet::Forgotten => counts.predicate_matches(facet),
             _ if matches!(predicate, FacetPredicate::OtherState(_)) => PredicateMatches::unknown(),
-            _ => self
-                .facets
-                .read()
-                .served
-                .as_ref()
-                .map_or_else(PredicateMatches::unknown, |(_, facets)| {
-                    facets.predicate_matches(facet)
-                }),
+            _ => self.facets.read().served.as_ref().map_or_else(
+                PredicateMatches::unknown,
+                |(_, facets)| match facet {
+                    MatchFacet::Entity(entity) => facets.entity_matches(entity),
+                    _ => facets.predicate_matches(facet),
+                },
+            ),
         };
         predicate.qualify(matches)
     }
@@ -458,19 +462,9 @@ impl SpacePlanning {
             .speaker_facet(normalized)
     }
 
-    /// Upper bound on Current memories that cite this exact entity ID.
+    #[cfg(test)]
     pub fn entity_matches(&self, entity: EntityId) -> PredicateMatches {
-        let counts = self.counts.read();
-        if counts.is_stale() {
-            return PredicateMatches::unknown();
-        }
-        self.facets
-            .read()
-            .served
-            .as_ref()
-            .map_or_else(PredicateMatches::unknown, |(_, facets)| {
-                facets.entity_matches(entity)
-            })
+        self.predicate_matches(MatchFacet::Entity(entity).into())
     }
 
     pub fn facets_wanted(&self) -> bool {
