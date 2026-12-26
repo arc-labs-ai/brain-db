@@ -121,7 +121,7 @@ pub fn fuse<'a>(
             };
             *remaining -= 1;
             let mut out = ProjectedRow::new(plan.contract(), budget)?
-                .with_proof(entry.evidence.finish(budget)?);
+                .with_proof(entry.evidence.finish(false, budget)?);
             for value in entry.first.row().values() {
                 budget.charge(1)?;
                 out.push(value)?;

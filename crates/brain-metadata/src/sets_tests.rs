@@ -814,8 +814,6 @@ mod properties {
     use proptest::prelude::*;
 
     use super::*;
-    use std::collections::HashMap;
-    use std::time::Instant;
 
     /// Holders, relations, values and classes small enough to collide often.
     const HOLDERS: std::ops::Range<u8> = 1..4;
