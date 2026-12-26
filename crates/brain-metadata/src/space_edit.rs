@@ -651,8 +651,10 @@ pub fn commit_space_edit(
         None => {
             let mut history = EditHistory::new(edit);
             let answer = apply_op(&txn, edit, keys, &mut history)?;
+            let recorded_at =
+                txn.stage_record_publication(edit.scope(), lsn, 0, edit.origin.at_unix_nanos)?;
             fact_sources = history.memories();
-            history.append(&txn, lsn)?;
+            history.append(&txn, lsn, recorded_at)?;
             receipt::write(&txn, edit, lsn, &answer)?;
             if let SpaceEditAnswer::Superseded { new, .. } = answer {
                 track_lexical_change(
@@ -677,7 +679,6 @@ pub fn commit_space_edit(
 
 struct EditHistory {
     scope: RowScope,
-    record_time: u64,
     actor: Option<HistoryActor>,
     events: HashMap<MemoryId, Vec<HistoryEvent>>,
 }
@@ -686,7 +687,6 @@ impl EditHistory {
     fn new(edit: &SpaceEdit) -> Self {
         Self {
             scope: edit.scope(),
-            record_time: edit.origin.at_unix_nanos,
             actor: edit
                 .origin
                 .subject
@@ -776,12 +776,17 @@ impl EditHistory {
         memories
     }
 
-    fn append(self, txn: &StatementWriteTransaction, lsn: Lsn) -> Result<(), SpaceEditError> {
+    fn append(
+        self,
+        txn: &StatementWriteTransaction,
+        lsn: Lsn,
+        recorded_at: u64,
+    ) -> Result<(), SpaceEditError> {
         for (memory, events) in self.events {
             append_history(
                 txn,
                 memory,
-                self.record_time,
+                recorded_at,
                 lsn.raw(),
                 &events,
                 txn.history_retention(),

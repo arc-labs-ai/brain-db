@@ -28,7 +28,7 @@ use crate::StatementWriteTransaction;
 use super::{
     advance_next_lsn, apply_space_derivation_member, open_derivation_text, DerivationHistory,
     DerivationOrigin, DerivationSeal, SpaceDerivation, SpaceDerivationApplied,
-    SpaceDerivationError, SpaceDerivationInvalid,
+    SpaceDerivationError, SpaceDerivationInvalid, SpaceDerivationOutcome,
 };
 use crate::entity::ops::EntityOpError;
 use crate::extraction::queue::ExtractionQueueError;
@@ -40,6 +40,7 @@ use crate::tables::edge::EdgeOpError;
 use crate::tables::entity_mention::{
     EntityKeys, MentionKeyError, MentionStorageError, SubjectId, SubjectKeyState,
 };
+use crate::tables::scope::RowScope;
 
 /// The placeholder LSN for a standalone graph check.
 pub const CHECK_LSN: Lsn = Lsn(1);
@@ -164,7 +165,7 @@ fn apply_members(
     lsn: Lsn,
     skipped: &HashSet<usize>,
 ) -> Result<Vec<(usize, SpaceDerivationApplied)>, Refusal> {
-    let (count, batch_owner) = match batch {
+    let (count, batch_owner, prepared_at) = match batch {
         SpaceDerivationBatch::Graphs(graphs) => (
             graphs.len(),
             owner(
@@ -172,10 +173,16 @@ fn apply_members(
                     .first()
                     .ok_or(Refusal::batch(SpaceDerivationInvalid::EmptyBatch))?,
             ),
+            graphs
+                .iter()
+                .map(SpaceDerivation::at_unix_nanos)
+                .max()
+                .unwrap_or_default(),
         ),
         SpaceDerivationBatch::Record(record) => (
             record.entries().len(),
             (record.identity(), record.local_namespace()),
+            record.recorded_at_unix_nanos(),
         ),
     };
     if lsn.raw() == 0 {
@@ -184,7 +191,8 @@ fn apply_members(
     let mut seen = HashSet::with_capacity(count);
     let mut applied = Vec::new();
     let mut history = DerivationHistory::default();
-    let mut record_time = 0;
+    let scope = RowScope::new(batch_owner.1, batch_owner.0.space());
+    let mut recorded_at = prepared_at;
     let mut erased = 0;
     for index in 0..count {
         let graph = match batch {
@@ -259,15 +267,25 @@ fn apply_members(
             index: Some(index),
             error,
         })?;
+        if !matches!(outcome.outcome(), SpaceDerivationOutcome::ExactRepeat(_)) {
+            let ordinal = u32::try_from(index).map_err(|_| {
+                Refusal::batch(SpaceDerivationInvalid::TooMany {
+                    what: "derivation members",
+                    limit: u32::MAX as usize,
+                })
+            })?;
+            recorded_at = txn
+                .stage_record_publication(scope, lsn, ordinal, prepared_at)
+                .map_err(Refusal::batch)?;
+        }
         history.extend(events);
-        record_time = record_time.max(graph.at_unix_nanos());
         applied.push((index, outcome));
     }
     if erased + skipped.len() != count {
         commit_stage(
             CommitStage::History,
             || -> Result<(), SpaceDerivationError> {
-                history.append(&txn, record_time, lsn)?;
+                history.append(&txn, recorded_at, lsn)?;
                 advance_next_lsn(&txn, lsn)?;
                 Ok(())
             },
@@ -343,4 +361,103 @@ fn is_store_fault(error: &SpaceDerivationError) -> bool {
                     | crate::space_schema::SpaceSchemaError::Table(_)
             ))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space_derivation::DerivationSettlement;
+    use crate::tables::entity_mention::fixture_entity_keys;
+    use crate::{FailureCause, MetadataDb, OwnerRefusal};
+    use brain_core::derivation_order::{DerivationStamp, OriginKey};
+    use brain_core::{MemoryId, SessionId, SpaceId};
+    use brain_storage::NamespaceUuid;
+
+    #[test]
+    fn refused_members_leave_no_publication_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.redb");
+        let db = MetadataDb::open(&path).unwrap();
+        let namespace = NamespaceId::from(7);
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let scope = RowScope::new(namespace, identity.space());
+        let keys = fixture_entity_keys();
+        let txn = db.write_txn().unwrap();
+        let graphs = [
+            (1, 17, SessionId::NONE),
+            (2, 31, SessionId(2)),
+            (3, 23, SessionId::NONE),
+        ]
+        .map(|(slot, at, session)| {
+            let memory = MemoryId::pack(namespace.raw(), slot, 1);
+            crate::test_support::write_memory(&txn, scope, memory).unwrap();
+            SpaceDerivation::new(
+                identity,
+                namespace,
+                DerivationOrigin::Extraction { memory_id: memory },
+                None,
+                session,
+                DerivationStamp::new(OriginKey::new(1).unwrap(), at).unwrap(),
+                DerivationSettlement::Abandoned {
+                    cause: FailureCause::InvalidData,
+                    reason: "source revision declined".into(),
+                },
+            )
+            .unwrap()
+        });
+        txn.commit().unwrap();
+        let lsn = Lsn(7);
+        assert!(matches!(
+            commit_space_derivations(db.statement_write_txn().unwrap(), &graphs, &keys, lsn),
+            Err(SpaceDerivationError::Assertion(OwnerRefusal::WrongScope)),
+        ));
+        drop(db);
+        let db = MetadataDb::open(&path).unwrap();
+        let frontier = |scope| {
+            StatementWriteTransaction::published_record(&db.read_txn().unwrap(), scope).unwrap()
+        };
+        assert_eq!(frontier(scope), None);
+
+        let outcomes = commit_space_derivations_settling(
+            || Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap()),
+            &graphs,
+            &keys,
+            lsn,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [
+                Ok(_),
+                Err(SpaceDerivationError::Assertion(OwnerRefusal::WrongScope)),
+                Ok(_)
+            ]
+        ));
+        assert_eq!(
+            frontier(scope),
+            Some((31, 7, 2)),
+            "WAL coordinates of the final survivor"
+        );
+        assert_eq!(
+            frontier(RowScope::new(NamespaceId::from(8), scope.space())),
+            None
+        );
+
+        let repeats = commit_space_derivations(
+            db.statement_write_txn().unwrap(),
+            &[graphs[0].clone(), graphs[2].clone()],
+            &keys,
+            Lsn(8),
+        )
+        .unwrap();
+        assert!(repeats
+            .iter()
+            .all(|member| matches!(member.outcome(), SpaceDerivationOutcome::ExactRepeat(_))));
+        assert_eq!(frontier(scope), Some((31, 7, 2)));
+    }
 }

@@ -362,6 +362,14 @@ pub fn commit_space_claim(
     keys: &dyn SubjectDataKeys,
 ) -> Result<SpaceClaimOutcome, SpaceClaimError> {
     let outcome = apply_space_claim_in_txn(&txn, claim, lsn, keys)?;
+    if matches!(outcome, SpaceClaimOutcome::Inserted(_)) {
+        txn.stage_record_publication(
+            RowScope::new(claim.namespace, claim.identity.space()),
+            lsn,
+            0,
+            claim.operation_time_unix_nanos,
+        )?;
+    }
     {
         let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
         let current = table.get(&())?.map_or(0, |value| value.value());
@@ -986,6 +994,63 @@ mod tests {
         table: TableDefinition<K, V>,
     ) -> u64 {
         rtxn.open_table(table).unwrap().len().unwrap()
+    }
+
+    #[test]
+    fn graph_publication_uses_the_prepared_stamp() {
+        use crate::space_edit::{commit_space_edit, SpaceEdit, SpaceEditOp, SpaceEditOrigin};
+        use crate::space_history::{HistoryChange, HistorySnapshot};
+        use crate::tables::entity_mention::fixture_entity_keys;
+        use std::num::NonZeroUsize;
+
+        let (_dir, db, identity, namespace, scope, evidence) = fixture(Some(likes_predicate()));
+        let claim = claim_with(
+            identity,
+            namespace,
+            evidence,
+            StatementObject::Entity(OBJECT),
+            writer(),
+        );
+        let keys = fixture_entity_keys();
+        let commit_claim = |lsn| {
+            commit_space_claim(db.statement_write_txn().unwrap(), &claim, Lsn(lsn), &keys).unwrap()
+        };
+        let frontier =
+            || StatementWriteTransaction::published_record(&db.read_txn().unwrap(), scope).unwrap();
+        let claim_lsn = 3;
+        let at = claim.operation_time_unix_nanos;
+        let sid = commit_claim(claim_lsn).receipt().stored_statement_id();
+        assert_eq!(frontier(), Some((at, claim_lsn, 0)), "claim record time");
+        assert!(matches!(commit_claim(4), SpaceClaimOutcome::ExactRepeat(_)));
+        assert_eq!(frontier(), Some((at, claim_lsn, 0)));
+
+        let edit = SpaceEdit::new(
+            SpaceEditOrigin {
+                identity,
+                namespace,
+                request_id: RequestId::new(),
+                request_digest: [2; 32],
+                at_unix_nanos: at - 1,
+                writer: writer(),
+                subject: None,
+            },
+            SpaceEditOp::Retract { id: sid },
+        )
+        .unwrap();
+        let edit_lsn = 5;
+        for lsn in [edit_lsn, edit_lsn + 1] {
+            commit_space_edit(db.statement_write_txn().unwrap(), &edit, &keys, Lsn(lsn)).unwrap();
+            assert_eq!(frontier(), Some((at, edit_lsn, 0)));
+        }
+        let read = db.read_txn().unwrap();
+        let history = HistorySnapshot::open(&read, db.history_retention(), at).unwrap();
+        let page = history
+            .page(evidence, None, NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        let retraction = page.items.iter().find(|item| {
+            matches!(&item.event.change, HistoryChange::FactRetracted(image) if image.id == sid.to_bytes())
+        }).unwrap();
+        assert_eq!(retraction.position.parts(), (at, edit_lsn, 0));
     }
 
     #[test]

@@ -12,9 +12,10 @@ use redb::{
 use super::{maintain_put, maintain_remove, records_identity};
 
 use brain_core::{MemoryId, StatementId};
-use brain_storage::SpaceIdentity;
+use brain_storage::{wal::Lsn, SpaceIdentity};
 
 use crate::checkpoint_durability::CommitMode;
+use crate::snapshot::RecordStamp;
 use crate::tables::{
     apply_memory_count_delta,
     scope::RowScope,
@@ -39,9 +40,28 @@ use {
         },
         LexicalAnalyzer,
     },
-    brain_storage::wal::Lsn,
     std::collections::BTreeMap,
 };
+
+type PublicationPosition = (u64, u64, u32);
+const RECORD_PUBLICATIONS: TableDefinition<[u8; 20], PublicationPosition> =
+    TableDefinition::new("__space_record_publications");
+
+#[derive(Clone, Copy)]
+struct RecordPublication {
+    scope: RowScope,
+    position: PublicationPosition,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RecordPublicationError {
+    #[error("record publication transaction spans more than one space")]
+    MixedScope,
+    #[error(
+        "record publication at WAL position {lsn}:{ordinal} does not advance the space frontier"
+    )]
+    OutOfOrder { lsn: u64, ordinal: u32 },
+}
 
 /// The row images for a single statement write, in transaction write order.
 pub struct StatementChange {
@@ -199,6 +219,7 @@ impl MetadataDb {
 pub struct StatementWriteTransaction {
     txn: WriteTransaction,
     commit_mode: CommitMode,
+    publication: Cell<Option<RecordPublication>>,
     history_retention: HistoryRetention,
     maintainers: Option<Arc<StatementMaintainers>>,
     resident: RefCell<Option<ResidentStatementChanges>>,
@@ -230,6 +251,7 @@ impl StatementWriteTransaction {
         Ok(Self {
             txn: commit_mode.begin(db)?,
             commit_mode: commit_mode.clone(),
+            publication: Cell::new(None),
             history_retention,
             maintainers: maintainers.cloned(),
             resident: RefCell::new(None),
@@ -274,6 +296,64 @@ impl StatementWriteTransaction {
         self.history_retention
     }
 
+    /// Stage one applied member at its prepared WAL coordinate. Returns the
+    /// effective recorded instant for history published by that record.
+    pub fn stage_record_publication(
+        &self,
+        scope: RowScope,
+        lsn: Lsn,
+        ordinal: u32,
+        prepared_at: u64,
+    ) -> Result<u64, StorageError> {
+        let result = (|| {
+            let previous = match self.publication.get() {
+                Some(staged) if staged.scope == scope => Some(staged.position),
+                Some(_) => return Err(storage_error(RecordPublicationError::MixedScope)),
+                None => {
+                    let table = self
+                        .txn
+                        .open_table(RECORD_PUBLICATIONS)
+                        .map_err(storage_error)?;
+                    let key = space_key(scope.namespace_id, scope.space_id_bytes);
+                    let stored = table.get(key)?;
+                    stored.map(|value| value.value())
+                }
+            };
+            let lsn = lsn.raw();
+            let incoming = RecordStamp::new(prepared_at, lsn, ordinal);
+            let effective = match previous {
+                Some((at, wal, member)) => RecordStamp::new(at, wal, member)
+                    .followed_by(incoming)
+                    .ok_or_else(|| {
+                        storage_error(RecordPublicationError::OutOfOrder { lsn, ordinal })
+                    })?,
+                None => incoming,
+            };
+            let at = effective.recorded_at();
+            self.publication.set(Some(RecordPublication {
+                scope,
+                position: (at, lsn, ordinal),
+            }));
+            Ok(at)
+        })();
+        result.inspect_err(|_| self.failed.set(true))
+    }
+
+    #[cfg(test)]
+    pub fn published_record(
+        txn: &ReadTransaction,
+        scope: RowScope,
+    ) -> Result<Option<PublicationPosition>, TableError> {
+        let table = match txn.open_table(RECORD_PUBLICATIONS) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let key = space_key(scope.namespace_id, scope.space_id_bytes);
+        let stored = table.get(key)?;
+        Ok(stored.map(|value| value.value()))
+    }
+
     pub fn commit(self) -> Result<(), CommitError> {
         self.finish(|_, txn| txn.commit())
     }
@@ -290,6 +370,16 @@ impl StatementWriteTransaction {
     ) -> Result<(), CommitError> {
         if self.failed.get() {
             return Err(CommitError::TransactionPoisoned);
+        }
+        if let Some(publication) = self.publication.into_inner() {
+            let key = space_key(
+                publication.scope.namespace_id,
+                publication.scope.space_id_bytes,
+            );
+            self.txn
+                .open_table(RECORD_PUBLICATIONS)
+                .map_err(storage_error)?
+                .insert(key, publication.position)?;
         }
         #[cfg(target_os = "linux")]
         if let Some(advance) = self.generation_terms {
