@@ -1090,7 +1090,14 @@ fn apply(
         let receipts = txn.open_table(RECEIPTS)?;
         let stored = receipts
             .get(record.batch)?
-            .map(|v| decode_receipt(v.value(), record.identity, record.batch))
+            .map(|v| {
+                decode_receipt(
+                    v.value(),
+                    record.identity,
+                    record.batch,
+                    MAX_ENTITY_VECTORS_PER_RECORD,
+                )
+            })
             .transpose()?;
         stored
     };
@@ -1418,7 +1425,7 @@ pub fn read_space_entity_vectors_receipt(
 ) -> Result<Option<SpaceEntityVectorsReceipt>, SpaceEntityVectorsError> {
     txn.open_table(RECEIPTS)?
         .get(batch)?
-        .map(|v| decode_receipt(v.value(), identity, batch))
+        .map(|v| decode_receipt(v.value(), identity, batch, MAX_ENTITY_VECTORS_PER_RECORD))
         .transpose()
 }
 
@@ -1974,6 +1981,7 @@ fn decode_receipt(
     bytes: &[u8],
     identity: SpaceIdentity,
     batch: [u8; 16],
+    max_entries: usize,
 ) -> Result<SpaceEntityVectorsReceipt, SpaceEntityVectorsError> {
     let corrupt = || SpaceEntityVectorsError::from(SpaceEntityVectorsCorruption::ReceiptEncoding);
     if bytes.len() != RECEIPT_LEN || bytes[..4] != RECEIPT_TAG {
@@ -1998,11 +2006,7 @@ fn decode_receipt(
     let lsn = Lsn(r.u64().ok_or_else(corrupt)?);
     let entries = r.u16().ok_or_else(corrupt)?;
     let stored = r.u16().ok_or_else(corrupt)?;
-    if lsn.raw() == 0
-        || entries == 0
-        || usize::from(entries) > MAX_ENTITY_VECTORS_PER_RECORD
-        || stored > entries
-    {
+    if lsn.raw() == 0 || entries == 0 || usize::from(entries) > max_entries || stored > entries {
         return Err(corrupt());
     }
     Ok(SpaceEntityVectorsReceipt {

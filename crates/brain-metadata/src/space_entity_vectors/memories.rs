@@ -513,7 +513,14 @@ fn apply(
     let previous = txn
         .open_table(RECEIPTS)?
         .get(record.batch())?
-        .map(|row| decode_receipt(row.value(), record.identity(), record.batch()))
+        .map(|row| {
+            decode_receipt(
+                row.value(),
+                record.identity(),
+                record.batch(),
+                MAX_MEMORY_VECTORS_PER_RECORD,
+            )
+        })
         .transpose()?;
     if let Some(receipt) = previous {
         if receipt.namespace != record.namespace() {
