@@ -26,7 +26,9 @@
 //! - Sensor log "Sensor T-12 now reads 36.1 C" → `Sensor T-12 · temperature reading · 37.5 C`.
 //! - Chat "Priya moved to Amsterdam" → `Priya (Priya Raman) · place of residence · Berlin (place)`.
 
-use brain_core::nodes::{KnownProperties, KnownProperty, StatementObject, StatementValue};
+use brain_core::nodes::{
+    KnownProperties, KnownProperty, KnownRelation, KnownRelations, StatementObject, StatementValue,
+};
 use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable};
 
@@ -95,25 +97,7 @@ pub fn known_properties(
     text: &str,
     actors: &[&str],
 ) -> Result<KnownProperties, KnownPropertiesError> {
-    let mut holders: Vec<NamedHolder> = Vec::new();
-    for &actor in actors {
-        if holders.len() >= MAX_KNOWN_HOLDERS {
-            break;
-        }
-        if let Some(entity) = live_entity_named(txn, keys, scope, entity_types, actor)? {
-            if !holders.iter().any(|(known, _, _)| *known == entity) {
-                holders.push((entity, actor.to_owned(), None));
-            }
-        }
-    }
-    for (entity, spelling, word) in named_holders(txn, keys, scope, entity_types, text)? {
-        if holders.len() >= MAX_KNOWN_HOLDERS {
-            break;
-        }
-        if !holders.iter().any(|(known, _, _)| *known == entity) {
-            holders.push((entity, spelling, word));
-        }
-    }
+    let holders = memory_holders(txn, keys, scope, entity_types, text, actors)?;
     if holders.is_empty() {
         return Ok(KnownProperties::default());
     }
@@ -197,6 +181,133 @@ pub fn known_properties(
         known.append(&mut denied);
     }
     Ok(KnownProperties::new(known))
+}
+
+/// The memory's declared actors, then the space entities `text` names, in
+/// the order the memory first names them, at most [`MAX_KNOWN_HOLDERS`].
+fn memory_holders(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_types: &[EntityTypeId],
+    text: &str,
+    actors: &[&str],
+) -> Result<Vec<NamedHolder>, KnownPropertiesError> {
+    let mut holders: Vec<NamedHolder> = Vec::new();
+    for &actor in actors {
+        if holders.len() >= MAX_KNOWN_HOLDERS {
+            break;
+        }
+        if let Some(entity) = live_entity_named(txn, keys, scope, entity_types, actor)? {
+            if !holders.iter().any(|(known, _, _)| *known == entity) {
+                holders.push((entity, actor.to_owned(), None));
+            }
+        }
+    }
+    for (entity, spelling, word) in named_holders(txn, keys, scope, entity_types, text)? {
+        if holders.len() >= MAX_KNOWN_HOLDERS {
+            break;
+        }
+        if !holders.iter().any(|(known, _, _)| *known == entity) {
+            holders.push((entity, spelling, word));
+        }
+    }
+    Ok(holders)
+}
+
+/// Cell-index rows read per holder for its relations.
+pub const MAX_KNOWN_RELATION_ROWS_PER_HOLDER: usize = 2_048;
+
+/// The open relations the space's claims already use with the memory's
+/// declared actors or the entities `text` names as their subject, most used
+/// first, bounded by [`KnownRelations::MAX`]: the senses an open assertion
+/// was filed under, each offered by the base form its name records and the
+/// definition its row records. Declared predicates, system predicates and
+/// the predicates stated properties are filed under are not offered: the
+/// schema and the known properties offer those.
+///
+/// - Chat, Leah has said "I'm allergic to most reptiles" → `allergy trigger ·
+///   substance or animal that causes an allergic reaction`.
+/// - Ticket log naming build 41, which "is blocked by the cert rotation" →
+///   `block · prevent from proceeding`.
+///
+/// # Errors
+/// Storage and key errors from the snapshot.
+pub fn known_relations(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_types: &[EntityTypeId],
+    text: &str,
+    actors: &[&str],
+) -> Result<KnownRelations, KnownPropertiesError> {
+    let holders = memory_holders(txn, keys, scope, entity_types, text, actors)?;
+    if holders.is_empty() {
+        return Ok(KnownRelations::default());
+    }
+    let by_cell = txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+    let predicates = txn.open_table(PREDICATES_TABLE)?;
+    // (predicate, uses, first offer position): uses rank the offer; ties keep
+    // the order the holders and their cells were read in.
+    let mut uses: Vec<(u32, usize, usize)> = Vec::new();
+    let mut at: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (holder, _, _) in holders {
+        let subject = holder.to_bytes();
+        let low = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            subject,
+            0,
+            0,
+            [0; 16],
+        );
+        let high = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            subject,
+            u32::MAX,
+            u8::MAX,
+            [0xff; 16],
+        );
+        for entry in by_cell
+            .range(low..=high)?
+            .take(MAX_KNOWN_RELATION_ROWS_PER_HOLDER)
+        {
+            let (key, _) = entry?;
+            let (_, _, _, predicate, _, _) = key.value();
+            match at.get(&predicate) {
+                Some(&index) => uses[index].1 += 1,
+                None => {
+                    at.insert(predicate, uses.len());
+                    uses.push((predicate, 1, uses.len()));
+                }
+            }
+        }
+    }
+    uses.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    let mut offered: Vec<KnownRelation> = Vec::new();
+    for (predicate, _, _) in uses {
+        if offered.len() >= KnownRelations::MAX {
+            break;
+        }
+        let Some(row) = predicates.get(&predicate)?.map(|row| row.value()) else {
+            continue;
+        };
+        if row.is_stateful
+            || row.origin().is_schema_declared()
+            || row.namespace != crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
+        {
+            continue;
+        }
+        let surface = crate::schema::predicate::predicate_surface(&row.name);
+        if surface == row.name {
+            continue;
+        }
+        if let Some(relation) = KnownRelation::new(&surface.replace('_', " "), &row.description) {
+            offered.push(relation);
+        }
+    }
+    Ok(KnownRelations::new(offered))
 }
 
 /// `cell` with the value its current affirming claim states: a value's

@@ -152,9 +152,16 @@ impl SetReading {
 }
 
 /// One cue span's readings: a member satisfies the span when any reading
-/// holds it.
+/// holds it. A relation span also records its breadth: how many relations of
+/// the space the cue's words for it name before any is joined to a holder.
+/// A broader span is a weaker key — words a source writes for many relations
+/// ("is", "have") name many — and a relaxed read drops broader spans before
+/// narrower ones.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SetSpan(Vec<SetReading>);
+pub struct SetSpan {
+    readings: Vec<SetReading>,
+    breadth: Option<usize>,
+}
 
 /// A span or query with nothing to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -177,18 +184,38 @@ impl SetSpan {
         if distinct.is_empty() {
             return Err(EmptySetQuery::Span);
         }
-        Ok(Self(distinct))
+        Ok(Self {
+            readings: distinct,
+            breadth: None,
+        })
+    }
+
+    /// The span as a relation span whose words name `breadth` relations of
+    /// the space.
+    #[must_use]
+    pub fn with_breadth(mut self, breadth: usize) -> Self {
+        self.breadth = Some(breadth);
+        self
     }
 
     #[must_use]
     pub fn readings(&self) -> &[SetReading] {
-        &self.0
+        &self.readings
+    }
+
+    /// How many relations of the space the span's words name; `None` for a
+    /// span whose breadth is not recorded, which no relaxation orders.
+    #[must_use]
+    pub const fn breadth(&self) -> Option<usize> {
+        self.breadth
     }
 
     /// Whether every reading is a class: the span constrains a member's
     /// class and is checked per member rather than read as a range.
     pub fn classes_only(&self) -> bool {
-        self.0.iter().all(|r| matches!(r, SetReading::Class(_)))
+        self.readings
+            .iter()
+            .all(|r| matches!(r, SetReading::Class(_)))
     }
 }
 

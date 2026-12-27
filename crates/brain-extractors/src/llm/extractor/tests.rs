@@ -905,6 +905,7 @@ fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
                 source: memory.source_context.as_ref(),
                 ingested_at: memory.ingested_at,
                 known: brain_core::nodes::KnownProperties::none(),
+                relations: brain_core::nodes::KnownRelations::none(),
                 preceding: brain_core::nodes::PrecedingTurns::none(),
             },
             &findings,
@@ -2459,6 +2460,7 @@ fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            relations: brain_core::nodes::KnownRelations::none(),
             preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
@@ -2583,6 +2585,7 @@ async fn compose_provider_request(
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            relations: brain_core::nodes::KnownRelations::none(),
             preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
@@ -2760,6 +2763,7 @@ fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each
                     source: None,
                     ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                     known,
+                    relations: brain_core::nodes::KnownRelations::none(),
                     preceding: brain_core::nodes::PrecedingTurns::none(),
                 },
                 &findings,
@@ -2833,6 +2837,7 @@ fn an_entity_valued_cell_is_offered_by_its_recorded_name_and_kind_and_a_restated
                 source: None,
                 ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 known,
+                relations: brain_core::nodes::KnownRelations::none(),
                 preceding: brain_core::nodes::PrecedingTurns::none(),
             },
             &findings,
@@ -2921,6 +2926,7 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
                 source: None,
                 ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                 known: brain_core::nodes::KnownProperties::none(),
+                relations: brain_core::nodes::KnownRelations::none(),
                 preceding,
             },
             &findings,
@@ -3008,4 +3014,102 @@ fn a_memorys_windows_compose_at_once_within_its_tenants_share_and_the_keys_waite
         composer.window_parallelism().get(),
         share.min(1 + WAITERS_PER_SLOT)
     );
+}
+
+#[test]
+fn the_compose_task_offers_the_known_relations_of_the_memorys_referents_in_each_domain() {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    // Chat allergy, clinical medication and ticket dependency.
+    let cases = [
+        (
+            "I'm allergic to cockroaches as well.",
+            "allergy trigger",
+            "substance or animal that causes an allergic reaction",
+        ),
+        (
+            "She is on lisinopril too.",
+            "take",
+            "use a medication regularly",
+        ),
+        (
+            "The outage held up the release.",
+            "block",
+            "prevent from proceeding",
+        ),
+    ];
+    for (text, base_form, definition) in cases {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let findings = DetectInput {
+            memory_id: memory(text).id,
+            text,
+            schema: &schema,
+            deadline,
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 1,
+            },
+        }
+        .complete(Vec::new())
+        .unwrap();
+        let relations =
+            brain_core::nodes::KnownRelations::new([brain_core::nodes::KnownRelation::new(
+                base_form, definition,
+            )
+            .unwrap()]);
+        let task = |relations| {
+            let input = ComposeInput::new(
+                text,
+                MemoryOrigin {
+                    source: None,
+                    ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+                    known: brain_core::nodes::KnownProperties::none(),
+                    relations,
+                    preceding: brain_core::nodes::PrecedingTurns::none(),
+                },
+                &findings,
+                &schema,
+                deadline,
+                ComposeStageLimits {
+                    max_document_bytes: 1024,
+                    candidates: ComposeLimits {
+                        max_candidates: 4,
+                        max_roles: 4,
+                    },
+                },
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(&super::compose_message(&input).unwrap()).unwrap()
+        };
+        let offered = task(&relations);
+        assert_eq!(
+            offered["known_relations"],
+            serde_json::json!([{"id": "r1", "base_form": base_form, "definition": definition}]),
+            "{text}"
+        );
+        assert!(
+            offered["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("predicate.known"),
+            "{text}: the composer is told how to cite one"
+        );
+        let unoffered = task(brain_core::nodes::KnownRelations::none());
+        assert!(
+            unoffered.get("known_relations").is_none(),
+            "{text}: nothing offered when the space records nothing"
+        );
+        assert!(!unoffered["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("known_relations"));
+    }
 }

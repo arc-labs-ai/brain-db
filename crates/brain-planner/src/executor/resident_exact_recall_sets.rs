@@ -791,6 +791,12 @@ impl MemberRead<'_> {
             let mut best = None;
             let mut subset: Vec<_> = (0..len).collect();
             loop {
+                if !keeps_narrower(self.query.spans(), &subset) {
+                    if !next_subset(&mut subset, all.len()) {
+                        break;
+                    }
+                    continue;
+                }
                 let Members::Count(count) = self.execute(&subset, true, budget)? else {
                     unreachable!("count plan produces a scalar");
                 };
@@ -840,6 +846,25 @@ impl MemberRead<'_> {
             return Err(RecallSetsError::IncompleteBinding);
         }
         Ok(repeated)
+    }
+}
+
+/// Whether `kept` drops no relation span narrower than one it keeps: a
+/// relaxed read gives up the broadest keys first, so a span whose words name
+/// many relations never displaces one whose words name few. Spans with no
+/// recorded breadth are kept or dropped freely.
+fn keeps_narrower(spans: &[SetSpan], kept: &[usize]) -> bool {
+    let widest_kept = kept
+        .iter()
+        .filter_map(|&index| spans[index].breadth())
+        .max();
+    let narrowest_dropped = (0..spans.len())
+        .filter(|index| !kept.contains(index))
+        .filter_map(|index| spans[index].breadth())
+        .min();
+    match (widest_kept, narrowest_dropped) {
+        (Some(kept), Some(dropped)) => kept <= dropped,
+        _ => true,
     }
 }
 

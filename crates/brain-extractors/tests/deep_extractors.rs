@@ -100,6 +100,7 @@ fn compose(
             source: Some(&source),
             ingested_at: IngestedAt::from_commit_clock(0),
             known: KnownProperties::none(),
+            relations: brain_core::nodes::KnownRelations::none(),
             preceding: PrecedingTurns::none(),
         },
         &findings,

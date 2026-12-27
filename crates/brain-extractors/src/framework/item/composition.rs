@@ -599,6 +599,21 @@ struct Predicate {
     text: Option<Box<str>>,
     /// Whether the relation holds the same with its participants swapped.
     symmetric: bool,
+    /// The key of the known relation this fact states.
+    #[serde(default)]
+    known: Option<Box<str>>,
+}
+
+impl Predicate {
+    /// The base form and definition the fact is filed under: those of the
+    /// known relation it cites, else its own. A key that names no offered
+    /// relation cites nothing.
+    fn filed(self, known: &brain_core::nodes::KnownRelations) -> (Box<str>, Box<str>) {
+        match self.known.as_deref().and_then(|key| known.cited(key)) {
+            Some(cited) => (cited.base_form().into(), cited.definition().into()),
+            None => (self.base_form, self.definition),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -868,9 +883,11 @@ impl Fact {
         } else {
             Definition
         };
+        let symmetric = self.predicate.symmetric;
+        let (base_form, definition) = self.predicate.filed(input.known_relations());
         let sense = AssertionPredicate::new(
-            self.predicate.base_form,
-            self.predicate.definition,
+            base_form,
+            definition,
             surface_text,
             surface,
             input
@@ -882,7 +899,7 @@ impl Fact {
             input.memory_text(),
         )
         .map_err(|_| predicate_path.refuse_at(predicate_field, ComposeReason::InvalidPredicate))?
-        .with_symmetric(self.predicate.symmetric);
+        .with_symmetric(symmetric);
         let declared = input.declared_predicate(sense.base_form(), sense.definition());
         // The compose instruction's output convention names this exact sense
         // for quoted material kept without asserting a predicate: a token of

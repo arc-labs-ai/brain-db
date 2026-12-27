@@ -162,6 +162,29 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
             task["instruction"] = json!(instruction);
         }
     }
+    let relations = input.known_relations();
+    if !relations.is_empty() {
+        task["known_relations"] = Value::Array(
+            relations
+                .as_slice()
+                .iter()
+                .enumerate()
+                .map(|(index, relation)| {
+                    json!({
+                        "id": brain_core::nodes::KnownRelations::key(index),
+                        "base_form": relation.base_form(),
+                        "definition": relation.offered_definition(),
+                    })
+                })
+                .collect(),
+        );
+        let instruction = format!(
+            "{} {}",
+            task["instruction"].as_str().unwrap_or_default(),
+            KNOWN_RELATIONS_INSTRUCTION
+        );
+        task["instruction"] = json!(instruction);
+    }
     if !input.schema().predicates().is_empty() {
         task["predicates"] = Value::Array(input.schema().predicates().iter().map(|predicate| json!({
             "id": predicate.id, "key": predicate.key, "definition": predicate.description, "aliases": predicate.aliases,
@@ -177,6 +200,10 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
     }
     serde_json::to_string(&task).map_err(|_| ComposeFailure::InvalidOutput)
 }
+
+/// Told to a composition offered the relations the space already records:
+/// one relation told in other words is filed under the relation it states.
+const KNOWN_RELATIONS_INSTRUCTION: &str = "known_relations lists relations the memory store already records for the people and things this memory names. When a fact states one of them — the same relation in the same sense, whatever words the memory uses for it, including the same relation seen from the other participant's side with the roles kept as the relation defines them — set predicate.known to that relation's id. Set it to null when the fact states a relation none of them is, and give the fact its own base_form and definition as usual.";
 
 /// Told to a composition whose offer marks a known property restated: an
 /// earlier composition of the same memory stated or denied that property's

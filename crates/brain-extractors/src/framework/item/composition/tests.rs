@@ -114,6 +114,7 @@ fn compose_knowing(
         ingested_at,
         named,
         known,
+        brain_core::nodes::KnownRelations::none(),
         brain_core::nodes::PrecedingTurns::none(),
     )
 }
@@ -128,6 +129,7 @@ fn compose_in_session(
     ingested_at: u64,
     named: &[&str],
     known: &brain_core::nodes::KnownProperties,
+    relations: &brain_core::nodes::KnownRelations,
     preceding: &brain_core::nodes::PrecedingTurns,
 ) -> ComposedAssertions {
     let groups = if named.is_empty() {
@@ -218,6 +220,7 @@ fn compose_in_session(
             source: Some(&source),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(ingested_at),
             known,
+            relations,
             preceding,
         },
         &findings,
@@ -2821,6 +2824,7 @@ fn compose_after_turns(
         0,
         &[],
         brain_core::nodes::KnownProperties::none(),
+        brain_core::nodes::KnownRelations::none(),
         &preceding,
     )
 }
@@ -3203,5 +3207,130 @@ fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_th
             fact.fields().next().is_some(),
             "fact {index} keeps its role"
         );
+    }
+}
+
+/// Composes `quote` as one fact whose predicate is `predicate`, offered
+/// `relations`.
+fn compose_relating(
+    text: &str,
+    predicate: Value,
+    relations: &brain_core::nodes::KnownRelations,
+) -> ComposedAssertions {
+    let mut row = fact(text.trim_end_matches('.'));
+    row["predicate"] = predicate;
+    compose_in_session(
+        text,
+        json!({"assertions": [row]}),
+        Box::default(),
+        None,
+        0,
+        &[],
+        brain_core::nodes::KnownProperties::none(),
+        relations,
+        brain_core::nodes::PrecedingTurns::none(),
+    )
+}
+
+fn decoded_sense(output: &ComposedAssertions) -> (String, String) {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+        panic!("decoded: {:?}", output.as_slice()[0].outcome)
+    };
+    let sense = &candidate
+        .parts()
+        .predicate
+        .as_ref()
+        .expect("a predicate")
+        .sense;
+    (sense.base_form().to_owned(), sense.definition().to_owned())
+}
+
+/// One relation told in new words, with the relation the space records.
+struct Retold {
+    text: &'static str,
+    base_form: &'static str,
+    definition: &'static str,
+    known_base_form: &'static str,
+    known_definition: &'static str,
+}
+
+const RETOLD: [Retold; 3] = [
+    Retold {
+        text: "Leah is allergic to cockroaches as well.",
+        base_form: "allergen",
+        definition: "substance that triggers an allergy",
+        known_base_form: "allergy trigger",
+        known_definition: "substance or animal that causes an allergic reaction",
+    },
+    Retold {
+        text: "The patient is on lisinopril too.",
+        base_form: "be on",
+        definition: "regularly use a medication",
+        known_base_form: "take",
+        known_definition: "use a medication regularly",
+    },
+    Retold {
+        text: "The outage held up the release.",
+        base_form: "hold up",
+        definition: "delay or stop from going ahead",
+        known_base_form: "block",
+        known_definition: "prevent from proceeding",
+    },
+];
+
+#[test]
+fn a_fact_citing_a_known_relation_is_filed_under_that_relation_in_each_domain() {
+    for retold in &RETOLD {
+        let relations = brain_core::nodes::KnownRelations::new([
+            brain_core::nodes::KnownRelation::new("visit", "go to see a place").unwrap(),
+            brain_core::nodes::KnownRelation::new(retold.known_base_form, retold.known_definition)
+                .unwrap(),
+        ]);
+        let output = compose_relating(
+            retold.text,
+            json!({"base_form": retold.base_form, "definition": retold.definition,
+                   "text": null, "symmetric": false, "known": "r2"}),
+            &relations,
+        );
+        assert_eq!(
+            decoded_sense(&output),
+            (
+                retold.known_base_form.to_owned(),
+                retold.known_definition.to_owned()
+            ),
+            "{}",
+            retold.text
+        );
+    }
+}
+
+#[test]
+fn a_fact_citing_no_offered_relation_keeps_its_own_relation() {
+    for retold in &RETOLD {
+        let relations =
+            brain_core::nodes::KnownRelations::new([brain_core::nodes::KnownRelation::new(
+                retold.known_base_form,
+                retold.known_definition,
+            )
+            .unwrap()]);
+        for cited in [
+            Value::Null,
+            json!("r9"),
+            json!("p1"),
+            json!(retold.known_base_form),
+        ] {
+            let output = compose_relating(
+                retold.text,
+                json!({"base_form": retold.base_form, "definition": retold.definition,
+                       "text": null, "symmetric": false, "known": cited}),
+                &relations,
+            );
+            assert_eq!(
+                decoded_sense(&output),
+                (retold.base_form.to_owned(), retold.definition.to_owned()),
+                "{} {cited}",
+                retold.text
+            );
+        }
     }
 }

@@ -202,7 +202,10 @@ impl AggregateOperator {
                     .map(|relation| relation.spans())
                     .unwrap_or_default()
                     .iter()
-                    .filter_map(|span| relation_span(span.senses(), direction))
+                    .filter_map(|span| {
+                        relation_span(span.senses(), direction)
+                            .map(|set| set.with_breadth(span.named()))
+                    })
                     .collect();
                 spans.extend(classes.iter().cloned());
                 SetQuery::new(holder, spans).ok()

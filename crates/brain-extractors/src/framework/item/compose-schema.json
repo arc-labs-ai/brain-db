@@ -108,13 +108,25 @@
             "symmetric": {
               "type": "boolean",
               "description": "True when the relation holds the same with its two participants swapped, so stating it one way states it both ways (two drugs interacting, two firms merging); false when swapping changes the fact (a dependency, an ownership, a reporting line)."
+            },
+            "known": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The id of the known relation this fact states, when it states that relation in the same sense whatever words the memory uses; null otherwise."
             }
           },
           "required": [
             "base_form",
             "definition",
             "text",
-            "symmetric"
+            "symmetric",
+            "known"
           ],
           "additionalProperties": false
         },

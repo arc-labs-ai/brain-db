@@ -212,6 +212,7 @@ impl StepEnds {
 pub struct RelationSpan {
     tokens: Range<usize>,
     senses: Vec<PredicateId>,
+    named: usize,
     ends: StepEnds,
 }
 
@@ -226,6 +227,13 @@ impl RelationSpan {
     #[must_use]
     pub fn senses(&self) -> &[PredicateId] {
         &self.senses
+    }
+
+    /// How many relations of the space the span's words name before any is
+    /// joined to an operand: the span's breadth as a key.
+    #[must_use]
+    pub const fn named(&self) -> usize {
+        self.named
     }
 
     /// The end of the joining claims a bound operand or the cue's own words
@@ -1882,6 +1890,7 @@ impl Binding<'_, '_> {
                     join.spans.push(RelationSpan {
                         tokens,
                         senses: joined,
+                        named: senses.len(),
                         ends,
                     });
                 }

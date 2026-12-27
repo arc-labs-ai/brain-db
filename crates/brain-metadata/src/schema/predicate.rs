@@ -1194,9 +1194,10 @@ const OPEN_PREDICATE_SEPARATOR: &str = "--";
 ///
 /// The name is `<stem>--<digest>`: the stem is the base form lowercased with
 /// every run of non-alphanumerics folded to `_`, and the digest is 16 hex
-/// digits of a keyed BLAKE3 hash over the exact base form and definition. The
-/// same base form and definition always give the same name; two senses that
-/// share a stem keep distinct names. The name fits the registry's 64-character
+/// digits of a keyed BLAKE3 hash over that stem and the exact definition. Two
+/// spellings of one base form with the same definition give the same name, so
+/// a fact citing a known relation by its recorded base form files under it;
+/// two senses that share a stem keep distinct names. The name fits the registry's 64-character
 /// limit.
 ///
 /// - Chat "I moved to Velsa" (`move to`, "relocate one's home to a place") →
@@ -1214,9 +1215,10 @@ impl OpenPredicateName {
 
     #[must_use]
     pub fn new(base_form: &str, definition: &str) -> Self {
+        let stem = predicate_stem(base_form);
         let mut hash = blake3::Hasher::new_derive_key("brain:open-predicate-sense");
-        hash.update(&(base_form.len() as u64).to_be_bytes());
-        hash.update(base_form.as_bytes());
+        hash.update(&(stem.len() as u64).to_be_bytes());
+        hash.update(stem.as_bytes());
         hash.update(definition.as_bytes());
         Self::digested(base_form, &hash)
     }

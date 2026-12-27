@@ -430,6 +430,7 @@ pub struct DerivationAttemptContext {
     ingested_at: IngestedAt,
     schema: Arc<AssertionSchema>,
     known: crate::nodes::KnownProperties,
+    relations: crate::nodes::KnownRelations,
     preceding: crate::nodes::PrecedingTurns,
 }
 
@@ -448,6 +449,7 @@ impl DerivationAttemptContext {
             ingested_at,
             schema,
             known: crate::nodes::KnownProperties::default(),
+            relations: crate::nodes::KnownRelations::default(),
             preceding: crate::nodes::PrecedingTurns::default(),
         })
     }
@@ -464,6 +466,20 @@ impl DerivationAttemptContext {
     #[must_use]
     pub const fn known_properties(&self) -> &crate::nodes::KnownProperties {
         &self.known
+    }
+
+    /// The attempt with the open relations the space records for the
+    /// referents the memory names, offered to its composition.
+    #[must_use]
+    pub fn with_known_relations(mut self, relations: crate::nodes::KnownRelations) -> Self {
+        self.relations = relations;
+        self
+    }
+
+    /// The open relations offered to the memory's composition.
+    #[must_use]
+    pub const fn known_relations(&self) -> &crate::nodes::KnownRelations {
+        &self.relations
     }
 
     /// The attempt with the earlier turns of the memory's session, offered

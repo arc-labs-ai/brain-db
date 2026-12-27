@@ -7,6 +7,7 @@ use crate::time::Span;
 use super::assertion_derivation::{AssertionId, SchemaGenerationId};
 
 mod known;
+mod known_relations;
 mod preceding;
 mod property;
 mod source;
@@ -15,6 +16,7 @@ mod validate;
 mod value;
 
 pub use known::{KnownProperties, KnownProperty};
+pub use known_relations::{KnownRelation, KnownRelations};
 pub use preceding::{PrecedingTurn, PrecedingTurns};
 pub use property::{PropertyError, PropertyValues, StateProperty};
 pub use source::{

@@ -130,8 +130,8 @@ pub use hype_graph::{
     MAX_QUESTIONS_PER_ENTITY, MAX_QUESTION_ENTITIES,
 };
 pub use known_properties::{
-    known_properties, KnownPropertiesError, MAX_KNOWN_HOLDERS, MAX_KNOWN_ROWS_PER_HOLDER,
-    MAX_KNOWN_SCAN_WORDS,
+    known_properties, known_relations, KnownPropertiesError, MAX_KNOWN_HOLDERS,
+    MAX_KNOWN_RELATION_ROWS_PER_HOLDER, MAX_KNOWN_ROWS_PER_HOLDER, MAX_KNOWN_SCAN_WORDS,
 };
 pub use lexical_publication::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,

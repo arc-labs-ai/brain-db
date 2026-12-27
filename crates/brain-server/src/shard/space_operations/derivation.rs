@@ -733,6 +733,15 @@ impl SpaceOperations {
                     &actors,
                 )
                 .map_err(port_unavailable)?;
+                let relations = brain_metadata::known_relations(
+                    txn,
+                    read.keys(),
+                    scope,
+                    &entity_types,
+                    &text,
+                    &actors,
+                )
+                .map_err(port_unavailable)?;
                 let mut turns = Vec::with_capacity(PrecedingTurns::MAX);
                 for earlier in
                     session_predecessors(txn, memory, &row, PrecedingTurns::MAX)
@@ -774,6 +783,7 @@ impl SpaceOperations {
                 )
                 .map_err(port_unavailable)?
                 .with_known_properties(known)
+                .with_known_relations(relations)
                 .with_preceding_turns(PrecedingTurns::new(turns));
                 inputs.push(
                     SpaceDerivationInput::new(

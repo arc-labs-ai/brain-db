@@ -6,7 +6,7 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
     StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::sets::{SetReading, SetsReadError};
+use brain_metadata::sets::{RelationSenses, SetReading, SetSpan, SetsReadError};
 use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
@@ -17,7 +17,8 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::{
-    quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetClaim, SetScope,
+    keeps_narrower, quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetClaim,
+    SetScope,
 };
 use crate::executor::QueryDeadline;
 use crate::plan::recall::{AggregateOperator, AnswerTypeCandidate, RecallSlotInput, SlotInventory};
@@ -1717,4 +1718,33 @@ mod exact_projection {
             PageOutcome::Incomplete(PageIncomplete::Stopped(QueryStop::Frontier))
         ));
     }
+}
+
+fn relation_span_of(breadth: usize) -> SetSpan {
+    SetSpan::new(vec![SetReading::Relation(
+        RelationSenses::new(&[PredicateId::from(OWN)]).unwrap(),
+    )])
+    .unwrap()
+    .with_breadth(breadth)
+}
+
+/// A relaxed read gives up the broadest relation spans first: a span whose
+/// words name many relations ("is", "have") never displaces one whose words
+/// name few, while spans of equal breadth and class spans stay free to drop.
+#[test]
+fn a_relaxed_read_never_keeps_a_broad_relation_span_over_a_narrow_one() {
+    let broad_then_narrow = [relation_span_of(40), relation_span_of(2)];
+    assert!(keeps_narrower(&broad_then_narrow, &[0, 1]));
+    assert!(keeps_narrower(&broad_then_narrow, &[1]));
+    assert!(!keeps_narrower(&broad_then_narrow, &[0]));
+
+    let equal = [relation_span_of(3), relation_span_of(3)];
+    assert!(keeps_narrower(&equal, &[0]));
+    assert!(keeps_narrower(&equal, &[1]));
+
+    let class = SetSpan::new(vec![SetReading::Class(EntityTypeId::from(APP))]).unwrap();
+    let with_class = [relation_span_of(9), class, relation_span_of(1)];
+    assert!(keeps_narrower(&with_class, &[1, 2]));
+    assert!(keeps_narrower(&with_class, &[2]));
+    assert!(!keeps_narrower(&with_class, &[0, 1]));
 }

@@ -467,3 +467,105 @@ fn the_speakers_cells_are_offered_to_a_first_person_memory_that_never_names_them
         [("user", "charity 5k personal best time", Some("27:12"))]
     );
 }
+
+/// One domain's earlier relation, told about a named holder.
+struct Related {
+    label: &'static str,
+    text: &'static str,
+    holder: &'static str,
+    other: &'static str,
+    surface: &'static str,
+    later: &'static str,
+}
+
+const RELATED: [Related; 3] = [
+    Related {
+        label: "person",
+        text: "Leah avoids reptiles.",
+        holder: "Leah",
+        other: "reptiles",
+        surface: "avoids",
+        later: "Leah steers clear of cockroaches as well.",
+    },
+    Related {
+        label: "thing",
+        text: "Build 41 blocks the release.",
+        holder: "Build 41",
+        other: "the release",
+        surface: "blocks",
+        later: "Build 41 also held up the hotfix.",
+    },
+    Related {
+        label: "organization",
+        text: "Acme Corp supplies the hospital.",
+        holder: "Acme Corp",
+        other: "the hospital",
+        surface: "supplies",
+        later: "Acme Corp now provides the clinic too.",
+    },
+];
+
+fn offered_relations(db: &crate::MetadataDb, text: &str) -> brain_core::nodes::KnownRelations {
+    known_relations(
+        &db.read_txn().unwrap(),
+        &keys(),
+        scope(),
+        &[OPEN_ASSERTION_ENTITY_TYPE],
+        text,
+        &[],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_memory_is_offered_the_relations_the_space_records_for_the_entities_it_names_in_each_domain() {
+    for related in &RELATED {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let mut input = FixtureExtraction::new(
+            &vocabulary,
+            related.text,
+            &[(related.holder, related.label), (related.other, "thing")],
+        );
+        input.candidate(
+            brain_core::nodes::AssertionKind::State,
+            related.surface,
+            &[related.holder, related.other],
+        );
+        input.publish(&db, first, 10);
+        let offered = offered_relations(&db, related.later);
+        let senses: Vec<_> = offered
+            .as_slice()
+            .iter()
+            .map(|relation| (relation.base_form(), relation.definition()))
+            .collect();
+        assert_eq!(
+            senses,
+            [(related.surface, "fixture predicate")],
+            "{}",
+            related.later
+        );
+        assert!(
+            offered_relations(&db, "Nothing here names a known referent.").is_empty(),
+            "a memory naming no entity is offered no relation"
+        );
+    }
+}
+
+#[test]
+fn a_single_valued_property_is_offered_as_a_cell_and_not_as_a_relation() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let domain = &DOMAINS[0];
+    publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        domain.label,
+        &domain.earlier,
+        one(domain.earlier.property),
+    );
+    assert!(!offered(&db, domain.later.text).is_empty());
+    assert!(offered_relations(&db, domain.later.text).is_empty());
+}

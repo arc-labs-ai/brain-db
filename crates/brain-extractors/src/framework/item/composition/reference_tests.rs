@@ -91,6 +91,7 @@ fn compose(text: &str, creator: &str, audience: &[&str], facts: Vec<Value>) -> A
             source: Some(&source),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: KnownProperties::none(),
+            relations: brain_core::nodes::KnownRelations::none(),
             preceding: PrecedingTurns::none(),
         },
         &findings,

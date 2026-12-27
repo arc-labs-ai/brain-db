@@ -116,7 +116,7 @@ impl FactFieldPath {
                     | Holding
             )] | [
                 Field(Predicate),
-                Field(BaseForm | Definition | Text | Symmetric)
+                Field(BaseForm | Definition | Text | Symmetric | Known)
             ] | [Field(Property), Field(Name | Values | Known)]
                 | [
                     Field(Time),
