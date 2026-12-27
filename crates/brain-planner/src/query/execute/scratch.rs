@@ -171,6 +171,39 @@ impl<T> Iterator for ScratchDrain<T> {
     }
 }
 
+pub fn sort_by<T, E>(
+    items: &mut [T],
+    mut compare: impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<(), E> {
+    for start in (0..items.len() / 2).rev() {
+        sift_down(items, start, &mut compare)?;
+    }
+    for end in (1..items.len()).rev() {
+        items.swap(0, end);
+        sift_down(&mut items[..end], 0, &mut compare)?;
+    }
+    Ok(())
+}
+
+pub fn sift_down<T, E>(
+    heap: &mut [T],
+    mut parent: usize,
+    mut compare: impl FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<(), E> {
+    while parent < heap.len() / 2 {
+        let mut child = parent * 2 + 1;
+        if child + 1 < heap.len() && compare(&heap[child + 1], &heap[child])? == Ordering::Greater {
+            child += 1;
+        }
+        if compare(&heap[child], &heap[parent])? != Ordering::Greater {
+            break;
+        }
+        heap.swap(child, parent);
+        parent = child;
+    }
+    Ok(())
+}
+
 const EMPTY: usize = usize::MAX;
 
 struct Entry<T> {

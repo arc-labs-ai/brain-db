@@ -1,8 +1,9 @@
 //! Scoped member queries and recall evidence projection.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::{size_of, size_of_val};
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -30,6 +31,86 @@ use crate::query::{
     RelationOccurrence, RowContract, RowIdentity, RowLoweringError, RowPlanError, RowPull,
     RowSource, RowStep, Scalar, VersionedRow, Witness, WorkBudget, EXACT_RECALL_BUDGET,
 };
+
+/// An exact set publishes rows only after its checked root and every reading exhaust.
+pub struct ExactSetRows {
+    outcome: crate::query::ReadOutcome,
+    rows: VecDeque<PulledRow>,
+    _memory: Option<FrontierReservation>,
+}
+
+impl ExactSetRows {
+    pub fn outcome(&self) -> &crate::query::ReadOutcome {
+        &self.outcome
+    }
+
+    pub fn rows(&self) -> &VecDeque<PulledRow> {
+        &self.rows
+    }
+
+    pub fn pop_front(&mut self) -> Option<PulledRow> {
+        self.rows.pop_front()
+    }
+
+    pub fn into_outcome(self) -> crate::query::ReadOutcome {
+        self.outcome
+    }
+}
+
+/// The union inside the root streams every reading under the same required grant.
+pub fn execute_exact_set(
+    plan: &crate::query::PhysicalRowPlan,
+    domain: crate::query::ReadDomain,
+    source: impl crate::query::RequiredRowSource,
+    budget: &mut WorkBudget,
+) -> ExactSetRows {
+    use crate::query::{
+        execute_required_rows, BranchId, ReadDeclaration, ReadStatus, RequiredBranch,
+        RowConsumption,
+    };
+
+    let branch = BranchId(0);
+    let declaration = ReadDeclaration::new(
+        domain,
+        Box::new([RequiredBranch::new(
+            branch,
+            plan.contract().occurrences().into(),
+        )]),
+    );
+    let mut rows = VecDeque::new();
+    let mut memory = None;
+    let outcome = execute_required_rows(
+        declaration,
+        budget,
+        |_| Ok(source),
+        |_, _| Ok(plan),
+        |_, row, budget| {
+            if rows.len() == rows.capacity() {
+                let grow = rows.capacity().max(1);
+                let bytes = rows
+                    .capacity()
+                    .checked_add(grow)
+                    .and_then(|slots| slots.checked_mul(size_of::<PulledRow>()))
+                    .ok_or(QueryStop::Frontier)?;
+                let reservation = budget.reserve(bytes)?;
+                // The old allocation stays charged until growth has completed.
+                rows.reserve_exact(grow);
+                memory = Some(reservation);
+            }
+            rows.push_back(row);
+            Ok(RowConsumption::Continue)
+        },
+    );
+    if !matches!(outcome.status(), ReadStatus::ExhaustedExact(_)) {
+        rows = VecDeque::new();
+        memory = None;
+    }
+    ExactSetRows {
+        outcome,
+        rows,
+        _memory: memory,
+    }
+}
 
 /// The sets of one recall, in plan order, with the quote of each member.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,6 +143,7 @@ impl RecallSets {
 pub struct RecalledSet {
     query: SetQuery,
     relaxed: Vec<usize>,
+    candidate_window: Option<NonZeroUsize>,
     occurrences: Vec<Option<OccurrenceCounts>>,
     members: Vec<ListedMember>,
     total: u32,
@@ -69,6 +151,11 @@ pub struct RecalledSet {
 }
 
 impl RecalledSet {
+    /// The candidate grant for the approximate suggestion after dropping conjuncts.
+    pub fn candidate_window(&self) -> Option<NonZeroUsize> {
+        self.candidate_window
+    }
+
     #[must_use]
     pub const fn holder(&self) -> EntityId {
         self.query.holder()
@@ -770,6 +857,7 @@ fn read_sets(
             deadline,
             refused: Cell::new(false),
         };
+        let candidate_window = NonZeroUsize::new(budget.remaining_rows());
         let kept = match reader.relaxation(&mut budget) {
             Ok(kept) => kept,
             Err(
@@ -827,6 +915,7 @@ fn read_sets(
             stopped,
             members,
             occurrences,
+            candidate_window: candidate_window.filter(|_| kept.len() < query.spans().len()),
             relaxed: (0..query.spans().len())
                 .filter(|index| !kept.contains(index))
                 .collect(),

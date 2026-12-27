@@ -24,11 +24,11 @@ use super::{
     SlotStop,
 };
 use crate::query::{
-    AggregateExpr, CandidateCoverage, ClaimCell, Comparison, Depth, Direction, EvidenceProjection,
-    Expansion, Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, OccurrenceTimePredicate,
-    Operand, PathSemantics, Projection, QueryScope, ReadSource, RelationOccurrence, RowOperator,
-    RowPlan, RowPlanError, RowPredicateSummary, RowShape, Scalar, ScalarType, SeekConstraint,
-    SortDirection, SortKey, TimeAxis, TimeForm, TimeRange, UnknownTime, Var,
+    CandidateCoverage, ClaimCell, Comparison, Depth, Direction, EvidenceProjection, Expansion,
+    Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, OccurrenceTimePredicate, Operand,
+    PathSemantics, Projection, QueryScope, ReadSource, RelationOccurrence, RowOperator, RowPlan,
+    RowPlanError, RowPredicateSummary, RowShape, Scalar, ScalarType, SeekConstraint, SortDirection,
+    SortKey, TimeAxis, TimeForm, TimeRange, UnknownTime, Var,
 };
 
 /// An inventory witness for one operand, vocabulary sense and stored endpoint.
@@ -337,19 +337,15 @@ pub fn bind_members(
         });
     }
     let input = input.expect("a member query has a ranged span");
-    if count {
-        let aggregate = RowPlan::new(
-            scope,
-            RowOperator::Aggregate {
-                group: Box::new([]),
-                values: Box::new([(MEMBER_TOTAL, AggregateExpr::Count { value: None })]),
-            },
-            vec![input],
-        )?;
-        project(scope, aggregate, vec![MEMBER_TOTAL])
+    let projection = if count {
+        super::SetProjection::Count {
+            output: MEMBER_TOTAL,
+            present: Some(first),
+        }
     } else {
-        project(scope, input, vec![first])
-    }
+        super::SetProjection::List
+    };
+    super::SetIntent::new(vec![input], vec![], vec![first], projection)?.into_plan(vec![])
 }
 
 #[derive(Clone, Copy)]

@@ -655,3 +655,664 @@ fn complete_member_totals_survive_payload_paging() {
     assert_eq!(fitted[0].truncation(), Some(SetTruncationWire::Budget));
     assert_eq!(fitted[0].total(), 2);
 }
+
+mod exact_projection {
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use super::{
+        Duration, Instant, NamespaceUuid, QueryDeadline, QueryScope, RecordStamp, SpaceId,
+        SpaceIdentity, Uuid,
+    };
+    use crate::executor::{
+        execute_exact_set, execute_read_page, PageAccessError, PageAccessPhase, PageBinding,
+        PageIncomplete, PageOutcome, PageRequest,
+    };
+    use crate::plan::recall::{SetIntent, SetProjection};
+    use crate::query::*;
+
+    const GROUP: Var = Var(0);
+    const MEMBER: Var = Var(1);
+    const ELIGIBLE: Var = Var(2);
+    const TOTAL: Var = Var(3);
+    const GRANT: OperatorBudget = OperatorBudget::new(1_024, 100_000, 1_048_576, 1_024);
+
+    #[derive(Clone)]
+    struct Entry {
+        group: Option<u64>,
+        member: Option<i64>,
+        recorded: u64,
+        citation: u8,
+        eligible: bool,
+    }
+
+    impl Entry {
+        fn new(group: Option<u64>, member: Option<i64>, recorded: u64, citation: u8) -> Self {
+            Self {
+                group,
+                member,
+                recorded,
+                citation,
+                eligible: true,
+            }
+        }
+
+        fn scalar(&self, var: Var) -> Scalar {
+            match var {
+                GROUP => self
+                    .group
+                    .map_or(Scalar::Null(ScalarType::Unsigned), Scalar::Unsigned),
+                MEMBER => self
+                    .member
+                    .map_or(Scalar::Null(ScalarType::Integer), Scalar::Integer),
+                ELIGIBLE => Scalar::Bool(self.eligible),
+                _ => panic!("unknown fixture field"),
+            }
+        }
+    }
+
+    struct Readings {
+        domain: ReadDomain,
+        rows: Vec<Vec<Entry>>,
+        interrupt: Option<RelationOccurrence>,
+    }
+
+    impl RowSource for Readings {
+        fn scope(&self) -> QueryScope {
+            self.domain.scope()
+        }
+
+        fn open<'a>(
+            &'a self,
+            request: ReadRequest<'a, '_>,
+            _: &mut WorkBudget,
+        ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+            let occurrence = request.source().occurrence();
+            let mut rows = self.rows[occurrence.0 as usize].iter();
+            let contract = request.contract();
+            Ok(Box::new(move |budget: &mut WorkBudget| {
+                let Some(entry) = rows.next() else {
+                    return Ok(if self.interrupt == Some(occurrence) {
+                        RowStep::Stopped(QueryStop::Work)
+                    } else {
+                        RowStep::Exhausted
+                    });
+                };
+                budget.candidate()?;
+                let stamp = RecordStamp::new(entry.recorded, 1, 0);
+                let claim = VersionedRow {
+                    scope: self.scope(),
+                    kind: IdentityType::Claim,
+                    id: [1; 16],
+                    recorded_from: stamp,
+                };
+                let citation = VersionedRow {
+                    kind: IdentityType::Memory,
+                    id: [entry.citation; 16],
+                    ..claim
+                };
+                let mut projected = ProjectedRow::new(contract, budget)?;
+                for field in contract.shape().fields() {
+                    projected.push(&entry.scalar(field.var()))?;
+                }
+                projected.witness(
+                    Witness::reference(occurrence, claim, citation).unwrap(),
+                    budget,
+                )?;
+                Ok(RowStep::Row(projected.finish(RowIdentity::Stored(claim))?))
+            }))
+        }
+    }
+
+    impl RequiredRowSource for Readings {
+        fn read_domain(&self) -> ReadDomain {
+            self.domain
+        }
+
+        fn validate_witness(&self, _: Witness, budget: &mut WorkBudget) -> Result<(), PullError> {
+            budget.charge(1)?;
+            Ok(())
+        }
+    }
+
+    fn domain() -> ReadDomain {
+        let scope = QueryScope::from_authorized(
+            SpaceIdentity::new(
+                NamespaceUuid::allocate(),
+                SpaceId(Uuid::from_u128(1)),
+                Uuid::from_u128(1),
+            )
+            .unwrap(),
+        );
+        ReadDomain::new(
+            scope,
+            ReadPinIdentity::new(1),
+            Some(RecordStamp::new(1_000, 1, 0)),
+            Some(17),
+        )
+    }
+
+    fn deadline() -> QueryDeadline {
+        QueryDeadline::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn sort(var: Var) -> SortKey {
+        SortKey {
+            var,
+            direction: SortDirection::Ascending,
+            nulls: NullOrder::Last,
+        }
+    }
+
+    fn scan(scope: QueryScope, occurrence: u32, ordered: bool) -> RowPlan {
+        let shape = RowShape::new(vec![
+            Field::optional(GROUP, ScalarType::Unsigned),
+            Field::optional(MEMBER, ScalarType::Integer),
+            Field::required(ELIGIBLE, ScalarType::Bool),
+        ])
+        .unwrap();
+        let source = ReadSource::new(
+            "declared input",
+            RelationOccurrence(occurrence),
+            shape,
+            if ordered {
+                vec![sort(GROUP), sort(MEMBER)]
+            } else {
+                vec![]
+            },
+        )
+        .unwrap();
+        RowPlan::new(scope, RowOperator::Scan(source), vec![]).unwrap()
+    }
+
+    fn reading(scope: QueryScope, occurrence: u32, ordered: bool) -> RowPlan {
+        let predicate = Expr::And(Box::new([
+            Expr::Compare(
+                Comparison::Equal,
+                Operand::Field(ELIGIBLE),
+                Operand::Literal(Scalar::Bool(true)),
+            ),
+            Expr::Or(Box::new([
+                Expr::IsNull(Operand::Field(MEMBER)),
+                Expr::Compare(
+                    Comparison::Greater,
+                    Operand::Field(MEMBER),
+                    Operand::Literal(Scalar::Integer(-4)),
+                ),
+            ])),
+        ]));
+        RowPlan::new(
+            scope,
+            RowOperator::Filter(predicate),
+            vec![scan(scope, occurrence, ordered)],
+        )
+        .unwrap()
+    }
+
+    fn set_plan(
+        domain: ReadDomain,
+        inputs: u32,
+        group: Vec<Var>,
+        projection: SetProjection,
+        order: Vec<SortKey>,
+    ) -> RowPlan {
+        let readings = (0..inputs)
+            .map(|index| reading(domain.scope(), index, inputs == 1))
+            .collect();
+        SetIntent::new(readings, group, vec![MEMBER], projection)
+            .unwrap()
+            .into_plan(order)
+            .unwrap()
+    }
+
+    fn exact(plan: &RowPlan, source: Readings) -> crate::executor::ExactSetRows {
+        let deadline = deadline();
+        let PhysicalPlan::Rows(plan) =
+            PhysicalPlan::lower_rows(plan, None, QueryBudget::new(GRANT), deadline.expires_at())
+                .unwrap()
+        else {
+            panic!("expected checked row plan")
+        };
+        let mut work = WorkBudget::new(
+            GRANT.rows() as usize,
+            GRANT.candidates() as usize,
+            GRANT.bytes() as usize,
+            deadline,
+        )
+        .unwrap();
+        execute_exact_set(&plan, source.domain, source, &mut work)
+    }
+
+    fn scalar_rows<'a>(rows: impl IntoIterator<Item = &'a PulledRow>, var: Var) -> Vec<Scalar> {
+        rows.into_iter()
+            .map(|row| row.row().value(var).unwrap().clone())
+            .collect()
+    }
+
+    fn candidates(size: u8, reverse: bool) -> Vec<Vec<Entry>> {
+        let mut first = (0..size)
+            .map(|index| {
+                Entry::new(
+                    Some(u64::from(index % 3)),
+                    Some(i64::from(index % 5)),
+                    u64::from(index / 2 + 1),
+                    index + 1,
+                )
+            })
+            .collect::<Vec<_>>();
+        first.push(Entry::new(None, None, 9, 40));
+        let mut rejected = Entry::new(Some(2), Some(6), 10, 42);
+        rejected.eligible = false;
+        first.push(rejected);
+        let mut second = first
+            .iter()
+            .take(usize::from(size / 2))
+            .cloned()
+            .collect::<Vec<_>>();
+        second.push(Entry::new(None, Some(-1), 8, 41));
+        if reverse {
+            first.reverse();
+            second.reverse();
+        }
+        vec![first, second]
+    }
+
+    #[test]
+    fn exact_set_reduction_precedes_display_and_requires_exhaustion() {
+        let domain = domain();
+        let count = SetProjection::Count {
+            output: TOTAL,
+            present: Some(MEMBER),
+        };
+        for size in [0, 1, 2, 8, 17, 31] {
+            let rows = candidates(size, false);
+            let plan = set_plan(domain, 2, vec![], count, vec![]);
+            let result = exact(
+                &plan,
+                Readings {
+                    domain,
+                    rows: rows.clone(),
+                    interrupt: None,
+                },
+            );
+            assert!(matches!(
+                result.outcome().status(),
+                ReadStatus::ExhaustedExact(_)
+            ));
+            let expected = u64::from(size.min(5)) + 1;
+            assert_eq!(
+                scalar_rows(result.rows().iter().take(1), TOTAL),
+                [Scalar::Unsigned(expected)]
+            );
+            let stopped = exact(
+                &plan,
+                Readings {
+                    domain,
+                    rows,
+                    interrupt: Some(RelationOccurrence(1)),
+                },
+            );
+            assert!(matches!(
+                stopped.outcome().status(),
+                ReadStatus::Incomplete(_)
+            ));
+            assert!(stopped.rows().is_empty());
+        }
+        let conjunction = RowPlan::new(
+            domain.scope(),
+            RowOperator::Join {
+                kind: JoinKind::Inner,
+                keys: [GROUP, MEMBER, ELIGIBLE]
+                    .map(|var| JoinKey {
+                        left: var,
+                        right: var,
+                    })
+                    .into(),
+                residual: None,
+            },
+            vec![
+                reading(domain.scope(), 0, true),
+                reading(domain.scope(), 1, true),
+            ],
+        )
+        .unwrap();
+        let plan = SetIntent::new(vec![conjunction], vec![], vec![MEMBER], count)
+            .unwrap()
+            .into_plan(vec![])
+            .unwrap();
+        let interrupted = exact(
+            &plan,
+            Readings {
+                domain,
+                rows: vec![vec![], vec![Entry::new(Some(1), Some(2), 3, 4)]],
+                interrupt: Some(RelationOccurrence(1)),
+            },
+        );
+        assert!(
+            matches!(interrupted.outcome().status(), ReadStatus::Incomplete(_)),
+            "{:?}",
+            interrupted.outcome().status()
+        );
+        assert!(interrupted.rows().is_empty());
+        for projection in [
+            count,
+            SetProjection::Min {
+                output: TOTAL,
+                value: MEMBER,
+            },
+            SetProjection::Max {
+                output: TOTAL,
+                value: MEMBER,
+            },
+        ] {
+            let empty = exact(
+                &set_plan(domain, 1, vec![], projection, vec![]),
+                Readings {
+                    domain,
+                    rows: vec![vec![]],
+                    interrupt: None,
+                },
+            );
+            let scalar = if projection == count {
+                Scalar::Unsigned(0)
+            } else {
+                Scalar::Null(ScalarType::Integer)
+            };
+            assert_eq!(scalar_rows(empty.rows(), TOTAL), [scalar]);
+            let plan = set_plan(domain, 1, vec![GROUP], projection, vec![sort(GROUP)]);
+            let empty_groups = exact(
+                &plan,
+                Readings {
+                    domain,
+                    rows: vec![vec![]],
+                    interrupt: None,
+                },
+            );
+            assert!(empty_groups.rows().is_empty());
+            let grouped = exact(
+                &plan,
+                Readings {
+                    domain,
+                    rows: vec![vec![
+                        Entry::new(Some(0), Some(-3), 7, 2),
+                        Entry::new(Some(0), Some(-3), 8, 3),
+                        Entry::new(Some(0), Some(2), 9, 4),
+                        Entry::new(None, None, 10, 5),
+                    ]],
+                    interrupt: None,
+                },
+            );
+            assert_eq!(
+                scalar_rows(grouped.rows(), GROUP),
+                [Scalar::Unsigned(0), Scalar::Null(ScalarType::Unsigned)]
+            );
+            let first = match projection {
+                SetProjection::Count { .. } => Scalar::Unsigned(2),
+                SetProjection::Min { .. } => Scalar::Integer(-3),
+                SetProjection::Max { .. } => Scalar::Integer(2),
+                SetProjection::List => unreachable!(),
+            };
+            let last = if projection == count {
+                Scalar::Unsigned(0)
+            } else {
+                Scalar::Null(ScalarType::Integer)
+            };
+            assert_eq!(scalar_rows(grouped.rows(), TOTAL), [first, last]);
+        }
+    }
+
+    #[test]
+    fn typed_members_and_parallel_witnesses_have_stable_order() {
+        let domain = domain();
+        let plan = set_plan(
+            domain,
+            2,
+            vec![GROUP],
+            SetProjection::List,
+            vec![sort(GROUP)],
+        );
+        for size in [0, 1, 3, 9, 17, 31] {
+            let project = |permuted| {
+                let result = exact(
+                    &plan,
+                    Readings {
+                        domain,
+                        rows: candidates(size, permuted),
+                        interrupt: None,
+                    },
+                );
+                assert!(matches!(
+                    result.outcome().status(),
+                    ReadStatus::ExhaustedExact(_)
+                ));
+                let mut evidence = WorkBudget::new(0, 100_000, 1_048_576, deadline()).unwrap();
+                result
+                    .rows()
+                    .iter()
+                    .map(|row| {
+                        let mut witnesses = Vec::new();
+                        assert!(!row.visit_witnesses(&mut evidence, |witness| {
+                            witnesses.push((
+                                witness.occurrence().0,
+                                witness.row().recorded_from,
+                                witness.source().unwrap().id,
+                            ));
+                        }));
+                        (
+                            row.row().value(GROUP).unwrap().clone(),
+                            row.row().value(MEMBER).unwrap().clone(),
+                            witnesses,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let stable = project(false);
+            assert_eq!(stable, project(true));
+            assert_eq!(
+                stable
+                    .iter()
+                    .map(|(_, _, proof)| proof.len())
+                    .sum::<usize>(),
+                usize::from(size + size / 2) + 2
+            );
+        }
+    }
+
+    fn start(
+        query: &Arc<RowPlan>,
+        domain: ReadDomain,
+        binding: PageBinding,
+        size: u8,
+        page: usize,
+        reverse: bool,
+        expires: Instant,
+    ) -> PageOutcome<()> {
+        let request = deadline();
+        let request = PageRequest::new(query, binding, NonZeroUsize::new(page).unwrap(), &request);
+        execute_read_page(
+            (),
+            expires,
+            request,
+            GRANT,
+            Readings {
+                domain,
+                rows: candidates(size, reverse),
+                interrupt: None,
+            },
+            |_, _| Ok(binding),
+        )
+    }
+
+    #[test]
+    fn concatenated_pages_equal_the_one_shot_stable_projection() {
+        let domain = domain();
+        let binding = PageBinding::new(domain, [7; 32], Some([3; 32]), 1);
+        let query = Arc::new(set_plan(
+            domain,
+            2,
+            vec![GROUP],
+            SetProjection::List,
+            vec![sort(GROUP)],
+        ));
+        let expires = deadline().expires_at();
+        for size in [0, 1, 3, 7, 17, 31] {
+            let expected = exact(
+                &query,
+                Readings {
+                    domain,
+                    rows: candidates(size, false),
+                    interrupt: None,
+                },
+            );
+            for limit in [1, 2, 5, 64] {
+                let request_deadline = deadline();
+                let mut page = start(&query, domain, binding, size, limit, true, expires);
+                let mut projected = Vec::new();
+                loop {
+                    let (rows, next) = match page {
+                        PageOutcome::Pending { page, next } => (page, Some(next)),
+                        PageOutcome::Final(page) => (page, None),
+                        _ => panic!("stable retained projection should publish"),
+                    };
+                    projected.extend(scalar_rows(rows.rows(), MEMBER));
+                    let Some(next) = next else { break };
+                    assert_eq!(rows.rows().len(), limit);
+                    page = next.resume(
+                        PageRequest::new(
+                            &query,
+                            binding,
+                            NonZeroUsize::new(limit).unwrap(),
+                            &request_deadline,
+                        ),
+                        |_, _| Ok(binding),
+                    );
+                }
+                assert_eq!(projected, scalar_rows(expected.rows(), MEMBER));
+            }
+        }
+    }
+
+    #[test]
+    fn proof_display_limits_do_not_shift_a_page_boundary() {
+        let domain = domain();
+        let binding = PageBinding::new(domain, [7; 32], Some([3; 32]), 1);
+        let query = Arc::new(set_plan(
+            domain,
+            2,
+            vec![GROUP],
+            SetProjection::List,
+            vec![sort(GROUP)],
+        ));
+        let expires = deadline().expires_at();
+        let resume_deadline = deadline();
+        let page_request =
+            |query, binding| PageRequest::new(query, binding, NonZeroUsize::MIN, &resume_deadline);
+        for size in [0, 1, 3, 7, 17, 31] {
+            let PageOutcome::Pending { page, next } =
+                start(&query, domain, binding, size, 1, false, expires)
+            else {
+                panic!("first page has a continuation")
+            };
+            let mut quotes = WorkBudget::new(0, 0, 4_096, deadline()).unwrap();
+            assert!(page.rows()[0].visit_witnesses(&mut quotes, |_| panic!("no display work")));
+            let (PageOutcome::Pending { page: second, .. } | PageOutcome::Final(second)) =
+                next.resume(page_request(&query, binding), |_, _| Ok(binding))
+            else {
+                panic!("display pressure does not alter read progress")
+            };
+            let exact = exact(
+                &query,
+                Readings {
+                    domain,
+                    rows: candidates(size, true),
+                    interrupt: None,
+                },
+            );
+            assert_eq!(
+                scalar_rows(second.rows(), MEMBER),
+                scalar_rows(exact.rows().iter().skip(1).take(1), MEMBER)
+            );
+        }
+        let altered = Arc::new(set_plan(
+            domain,
+            2,
+            vec![GROUP],
+            SetProjection::List,
+            vec![sort(MEMBER)],
+        ));
+        let other_pin = ReadDomain::new(
+            domain.scope(),
+            ReadPinIdentity::new(2),
+            domain.record(),
+            domain.valid_at(),
+        );
+        let changed = [
+            (&altered, binding),
+            (
+                &query,
+                PageBinding::new(other_pin, [7; 32], Some([3; 32]), 1),
+            ),
+            (&query, PageBinding::new(domain, [7; 32], Some([3; 32]), 2)),
+            (&query, PageBinding::new(domain, [7; 32], Some([4; 32]), 1)),
+        ];
+        for (requested, changed_binding) in changed {
+            let PageOutcome::Pending { next, .. } =
+                start(&query, domain, binding, 7, 1, false, expires)
+            else {
+                panic!("pending")
+            };
+            assert!(matches!(
+                next.resume(page_request(requested, changed_binding), |_, _| Ok(
+                    changed_binding
+                )),
+                PageOutcome::Incomplete(PageIncomplete::BindingChanged)
+            ));
+        }
+        assert!(matches!(
+            start(&query, domain, binding, 7, 1, false, Instant::now()),
+            PageOutcome::Incomplete(PageIncomplete::Expired)
+        ));
+        let PageOutcome::Pending { next, .. } =
+            start(&query, domain, binding, 7, 1, false, expires)
+        else {
+            panic!("pending")
+        };
+        let checked = Cell::new(false);
+        let result = next.resume(page_request(&query, binding), |_, phase| match phase {
+            PageAccessPhase::Resume => {
+                checked.set(true);
+                Ok(binding)
+            }
+            PageAccessPhase::Publish(rows) => {
+                assert!(checked.get());
+                assert_eq!(rows.len(), 1);
+                Err(PageAccessError::Aborted)
+            }
+        });
+        assert!(matches!(
+            result,
+            PageOutcome::Incomplete(PageIncomplete::TransactionAborted)
+        ));
+        let tiny = OperatorBudget::new(GRANT.rows(), GRANT.candidates(), 1, GRANT.fanout());
+        assert!(matches!(
+            execute_read_page(
+                (),
+                expires,
+                page_request(&query, binding),
+                tiny,
+                Readings {
+                    domain,
+                    rows: candidates(7, false),
+                    interrupt: None
+                },
+                |_, _| Ok(binding)
+            ),
+            PageOutcome::Incomplete(PageIncomplete::Stopped(QueryStop::Frontier))
+        ));
+    }
+}

@@ -510,10 +510,6 @@ pub fn payload_bytes(value: &Scalar) -> usize {
 }
 
 impl<'a> Engine<'a> {
-    pub fn requires_proof(self) -> bool {
-        self.required.is_some()
-    }
-
     fn new(
         plan: &'a PhysicalRowPlan,
         source: &'a dyn RowSource,
@@ -524,6 +520,10 @@ impl<'a> Engine<'a> {
             traced_plan: tracing::enabled!(tracing::Level::TRACE).then_some(plan),
             required,
         }
+    }
+
+    pub fn is_required(self) -> bool {
+        self.required.is_some()
     }
 
     pub fn open(
@@ -614,6 +614,7 @@ impl<'a> Engine<'a> {
                         keys,
                         residual,
                     } => join::open(self, plan, *kind, keys, residual.as_ref(), budget),
+                    RowOperator::UnionAll => self.union(plan, budget),
                     RowOperator::Distinct(keys) => reduce::distinct(self, plan, keys, budget),
                     RowOperator::Aggregate { group, values } => {
                         reduce::aggregate(self, plan, group, values, budget)
@@ -636,7 +637,7 @@ impl<'a> Engine<'a> {
                                 let RowStep::Row(row) = step else {
                                     return Ok(step);
                                 };
-                                let proof = if !self.requires_proof()
+                                let proof = if !self.is_required()
                                     && projection.evidence == EvidenceProjection::None
                                 {
                                     Default::default()
@@ -658,7 +659,7 @@ impl<'a> Engine<'a> {
                                             budget.reserve(size_of_val(occurrences.as_ref()))?;
                                         projected.selected = Some((occurrences.clone(), memory));
                                     }
-                                    EvidenceProjection::None if self.requires_proof() => {
+                                    EvidenceProjection::None if self.is_required() => {
                                         projected.selected =
                                             Some((Box::new([]), budget.reserve(0)?));
                                     }
@@ -673,6 +674,30 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+
+    fn union(
+        self,
+        plan: &'a PhysicalRowPlan,
+        budget: &mut WorkBudget,
+    ) -> Result<Pull<'a>, PullError> {
+        let mut inputs = plan.inputs().iter();
+        let mut active = None;
+        Pull::new(
+            move |budget: &mut WorkBudget| loop {
+                if active.is_none() {
+                    let Some(plan) = inputs.next() else {
+                        return Ok(RowStep::Exhausted);
+                    };
+                    active = Some(self.open(plan, budget)?);
+                }
+                match active.as_mut().expect("union input is open").pull(budget)? {
+                    RowStep::Exhausted => active = None,
+                    step => return Ok(step),
+                }
+            },
+            budget,
+        )
     }
 
     fn leaf(

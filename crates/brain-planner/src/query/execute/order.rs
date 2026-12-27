@@ -2,13 +2,17 @@ use std::cmp::Ordering;
 
 use crate::query::{NullOrder, SortDirection, SortKey};
 
-use super::runner::{value, Engine, Pull};
-use super::scratch::Scratch;
+use super::runner::{payload_bytes, value, Engine, Pull};
+use super::scratch::{sift_down, Scratch};
 use super::{
-    identity, PhysicalRowPlan, PullError, PulledRow, RowPull, RowStep, Scalar, WorkBudget,
+    identity, FrontierReservation, PhysicalRowPlan, PullError, PulledRow, QueryFault, RowIdentity,
+    RowPull, RowStep, Scalar, WorkBudget,
 };
 
 pub fn scalar_order(left: &Scalar, right: &Scalar, key: SortKey) -> Result<Ordering, PullError> {
+    left.require_derived()?;
+    right.require_derived()?;
+    left.scalar_type().require(right.scalar_type())?;
     let null = match key.nulls {
         NullOrder::First => Ordering::Less,
         NullOrder::Last => Ordering::Greater,
@@ -27,10 +31,74 @@ pub fn scalar_order(left: &Scalar, right: &Scalar, key: SortKey) -> Result<Order
     })
 }
 
+/// The complete position of a row in a declared exact order.
+pub struct PagePosition {
+    values: Scratch<Scalar>,
+    member: RowIdentity,
+    proof: super::provenance::Proof,
+    _payload: FrontierReservation,
+}
+
+impl PagePosition {
+    pub fn new(
+        row: &PulledRow,
+        keys: &[SortKey],
+        budget: &mut WorkBudget,
+    ) -> Result<Self, PullError> {
+        let mut payload = budget.reserve(0)?;
+        let mut values = Scratch::default();
+        values.ensure(keys.len(), budget)?;
+        for key in keys {
+            budget.charge(1)?;
+            let value = value(row.row(), key.var)?;
+            value.require_derived()?;
+            payload.grow(payload_bytes(value))?;
+            values.push(value.clone(), budget)?;
+        }
+        let identity = row.row().identity();
+        if let RowIdentity::Derived(bytes) = identity {
+            payload.grow(bytes.len())?;
+        }
+        Ok(Self {
+            values,
+            member: identity.clone(),
+            proof: row.proof.clone(),
+            _payload: payload,
+        })
+    }
+
+    pub fn compare(
+        &self,
+        other: &Self,
+        keys: &[SortKey],
+        budget: &mut WorkBudget,
+    ) -> Result<Ordering, PullError> {
+        if self.values.len() != keys.len() || other.values.len() != keys.len() {
+            return Err(QueryFault::SourceContract.into());
+        }
+        for ((left, right), &key) in self.values.iter().zip(other.values.iter()).zip(keys) {
+            budget.charge(1)?;
+            let order = scalar_order(left, right, key)?;
+            if order != Ordering::Equal {
+                return Ok(order);
+            }
+        }
+        budget.charge(1)?;
+        let member = identity::compare(&self.member, &other.member);
+        if member != Ordering::Equal {
+            return Ok(member);
+        }
+        self.proof
+            .compare_required(&other.proof, budget)
+            .map_err(Into::into)
+    }
+}
+
 fn compare(
     left: &PulledRow,
     right: &PulledRow,
     keys: &[SortKey],
+    canonical: bool,
     budget: &mut WorkBudget,
 ) -> Result<Ordering, PullError> {
     for &key in keys {
@@ -45,10 +113,14 @@ fn compare(
         }
     }
     budget.charge(1)?;
-    Ok(identity::compare(
-        left.row().identity(),
-        right.row().identity(),
-    ))
+    let member = identity::compare(left.row().identity(), right.row().identity());
+    if member == Ordering::Equal && canonical {
+        left.proof
+            .compare_required(&right.proof, budget)
+            .map_err(Into::into)
+    } else {
+        Ok(member)
+    }
 }
 
 pub fn open<'a>(
@@ -60,7 +132,7 @@ pub fn open<'a>(
 ) -> Result<Pull<'a>, PullError> {
     let source = &plan.inputs()[0];
     let mut input = engine.open(source, budget)?;
-    if keys.is_empty() || keys == source.contract().order() {
+    if !engine.is_required() && (keys.is_empty() || keys == source.contract().order()) {
         let mut remaining = limit;
         return Pull::new(
             move |budget: &mut WorkBudget| {
@@ -76,13 +148,14 @@ pub fn open<'a>(
             budget,
         );
     }
-    sort(input, keys, limit, budget)
+    sort(input, keys, limit, engine.is_required(), budget)
 }
 
 pub fn sort<'a>(
     mut input: Pull<'a>,
     keys: &'a [SortKey],
     limit: Option<usize>,
+    canonical: bool,
     budget: &WorkBudget,
 ) -> Result<Pull<'a>, PullError> {
     let mut heap = Scratch::<PulledRow>::default();
@@ -97,17 +170,19 @@ pub fn sort<'a>(
                         stopped @ RowStep::Stopped(_) => return Ok(stopped),
                     };
                     if limit == Some(heap.len()) {
-                        if compare(&row, &heap[0], keys, budget)? == Ordering::Less {
+                        if compare(&row, &heap[0], keys, canonical, budget)? == Ordering::Less {
                             heap[0] = row;
                             let len = heap.len();
-                            sift_down(&mut heap, len, keys, budget)?;
+                            sift_down(&mut heap[..len], 0, |left, right| {
+                                compare(left, right, keys, canonical, budget)
+                            })?;
                         }
                     } else {
                         let mut child = heap.len();
                         heap.push(row, budget)?;
                         while child > 0 {
                             let parent = (child - 1) / 2;
-                            if compare(&heap[child], &heap[parent], keys, budget)?
+                            if compare(&heap[child], &heap[parent], keys, canonical, budget)?
                                 != Ordering::Greater
                             {
                                 break;
@@ -121,7 +196,9 @@ pub fn sort<'a>(
                 // the resulting order needs neither another heap nor a row copy.
                 for end in (1..heap.len()).rev() {
                     heap.swap(0, end);
-                    sift_down(&mut heap, end, keys, budget)?;
+                    sift_down(&mut heap[..end], 0, |left, right| {
+                        compare(left, right, keys, canonical, budget)
+                    })?;
                 }
                 heap.reverse();
                 ready = true;
@@ -130,27 +207,4 @@ pub fn sort<'a>(
         },
         budget,
     )
-}
-
-fn sift_down(
-    heap: &mut [PulledRow],
-    len: usize,
-    keys: &[SortKey],
-    budget: &mut WorkBudget,
-) -> Result<(), PullError> {
-    let mut parent = 0;
-    while parent < len / 2 {
-        let mut child = parent * 2 + 1;
-        if child + 1 < len
-            && compare(&heap[child + 1], &heap[child], keys, budget)? == Ordering::Greater
-        {
-            child += 1;
-        }
-        if compare(&heap[child], &heap[parent], keys, budget)? != Ordering::Greater {
-            break;
-        }
-        heap.swap(child, parent);
-        parent = child;
-    }
-    Ok(())
 }

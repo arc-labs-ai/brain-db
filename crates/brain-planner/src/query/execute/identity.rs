@@ -7,16 +7,17 @@ use super::{QueryStop, RowIdentity, Scalar, WorkBudget};
 
 pub fn compare(left: &RowIdentity, right: &RowIdentity) -> Ordering {
     match (left, right) {
-        (RowIdentity::Stored(left), RowIdentity::Stored(right)) => (
-            kind(left.kind),
-            left.id,
-            left.recorded_from,
-        )
-            .cmp(&(kind(right.kind), right.id, right.recorded_from)),
+        (RowIdentity::Stored(left), RowIdentity::Stored(right)) => {
+            version_key(*left).cmp(&version_key(*right))
+        }
         (RowIdentity::Derived(left), RowIdentity::Derived(right)) => left.cmp(right),
         (RowIdentity::Stored(_), RowIdentity::Derived(_)) => Ordering::Less,
         (RowIdentity::Derived(_), RowIdentity::Stored(_)) => Ordering::Greater,
     }
+}
+
+fn version_key(row: crate::query::VersionedRow) -> (u8, [u8; 16], brain_metadata::RecordStamp) {
+    (kind(row.kind), row.id, row.recorded_from)
 }
 
 pub enum IdentityDomain {

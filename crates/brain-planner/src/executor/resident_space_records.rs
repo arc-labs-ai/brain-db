@@ -7,8 +7,8 @@ pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
     ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane,
-    RecallEvidence, RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage, VectorLaneOutcome,
-    WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    RecallEvidence, RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage,
+    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
@@ -1200,7 +1200,8 @@ impl<'a> ResidentRecallRead<'a> {
         {
             return Err(Error::Publication);
         }
-        if coordinates.overlay() == OverlayVisibility::IncludePending && self.has_required_overlay() {
+        if coordinates.overlay() == OverlayVisibility::IncludePending && self.has_required_overlay()
+        {
             return Err(Error::PendingDerivations);
         }
         Ok(())

@@ -24,7 +24,7 @@ pub fn open<'a>(
         kind,
         keys,
         residual,
-        required: engine.requires_proof(),
+        required: engine.is_required(),
     };
     match plan.strategy() {
         RowStrategy::Direct => join.nested(engine, InputSide::Left, None, budget),
@@ -208,11 +208,18 @@ impl<'a> Join<'a> {
         let mut outer = engine.open(self.input(side), budget)?;
         let inner = self.input(opposite(side));
         let mut probe = None;
+        let mut checked_inner = false;
         Pull::new(
             move |budget: &mut WorkBudget| loop {
                 if probe.is_none() {
                     let step = outer.pull(budget)?;
                     let RowStep::Row(row) = step else {
+                        if matches!(step, RowStep::Exhausted)
+                            && engine.is_required()
+                            && !checked_inner
+                        {
+                            return drain(&mut engine.open(inner, budget)?, budget);
+                        }
                         return Ok(step);
                     };
                     if !self.valid_key(row.row(), side, budget)? {
@@ -235,6 +242,7 @@ impl<'a> Join<'a> {
                     } else {
                         engine.open(inner, budget)?
                     };
+                    checked_inner = true;
                     probe = Some((row, cursor, None));
                 }
                 let (row, cursor, best) = probe.as_mut().expect("join probe is open");
@@ -297,7 +305,11 @@ impl<'a> Join<'a> {
                     }
                 }
                 if table.is_empty() {
-                    return Ok(RowStep::Exhausted);
+                    return if engine.is_required() {
+                        drain(&mut outer, budget)
+                    } else {
+                        Ok(RowStep::Exhausted)
+                    };
                 }
                 loop {
                     if probe.is_none() {
@@ -384,6 +396,10 @@ impl<'a> Join<'a> {
                 if current.is_none() {
                     let step = left.pull(budget)?;
                     let RowStep::Row(row) = step else {
+                        if matches!(step, RowStep::Exhausted) && engine.is_required() && !right_done
+                        {
+                            return drain(&mut right, budget);
+                        }
                         return Ok(step);
                     };
                     if !self.valid_key(row.row(), InputSide::Left, budget)? {
@@ -429,7 +445,11 @@ impl<'a> Join<'a> {
                     }
                 }
                 let Some(candidate) = lookahead.as_ref() else {
-                    return Ok(RowStep::Exhausted);
+                    return if engine.is_required() {
+                        drain(&mut left, budget)
+                    } else {
+                        Ok(RowStep::Exhausted)
+                    };
                 };
                 match self.merge_keys(row.row(), candidate.row(), InputSide::Left, budget)? {
                     Ordering::Less => current = None,
@@ -464,5 +484,14 @@ impl<'a> Join<'a> {
             },
             budget,
         )
+    }
+}
+
+fn drain(input: &mut Pull<'_>, budget: &mut WorkBudget) -> Result<RowStep, PullError> {
+    loop {
+        match input.pull(budget)? {
+            RowStep::Row(_) => {}
+            terminal => return Ok(terminal),
+        }
     }
 }

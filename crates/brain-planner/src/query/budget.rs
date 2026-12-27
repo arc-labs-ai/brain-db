@@ -218,6 +218,11 @@ impl WorkBudget {
         self.operator_trace.as_mut()?.get_mut(position)
     }
 
+    /// A retained cursor keeps its remaining grant across request deadlines.
+    pub fn resume_deadline(&mut self, deadline: QueryDeadline) {
+        self.deadline = deadline;
+    }
+
     pub fn check(&self) -> Result<(), QueryStop> {
         self.deadline.check().map_err(|stop| {
             self.frontier.record_stop(match stop {

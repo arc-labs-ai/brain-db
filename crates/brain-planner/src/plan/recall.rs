@@ -16,7 +16,7 @@ mod aggregate;
 mod bind;
 mod said_at_window;
 mod slots;
-pub use aggregate::AggregateOperator;
+pub use aggregate::{AggregateOperator, SetIntent, SetProjection};
 pub use bind::{
     bind_cell, bind_members, event_fields, member_field, BindingOutcome, BoundRecall,
     CueProjection, DeclaredHop, DeclaredOccurrence, EventDistinctProjection, EventOperand,

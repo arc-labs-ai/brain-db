@@ -276,6 +276,7 @@ pub enum RowOperator {
         keys: Box<[JoinKey]>,
         residual: Option<Expr>,
     },
+    UnionAll,
     Distinct(Box<[Var]>),
     Aggregate {
         group: Box<[Var]>,
@@ -366,7 +367,7 @@ impl RowContract {
     }
 
     fn require_complete_set(&self) -> Result<(), RowPlanError> {
-        if self.coverage.display_limited {
+        if self.coverage.display_limited || self.coverage.approximate {
             return Err(RowPlanError::IncompleteSetInput);
         }
         Ok(())
@@ -438,6 +439,7 @@ impl RowOperator {
                 },
                 [left, right],
             ) => ("Join", join(left, right, *kind, keys, residual.as_ref())?),
+            (Self::UnionAll, [first, rest @ ..]) => ("UnionAll", union(first, rest)?),
             (Self::Distinct(keys), [input]) => {
                 input.require_rows()?;
                 input.require_complete_set()?;
@@ -493,6 +495,7 @@ impl RowOperator {
                 | Self::Filter(_)
                 | Self::Expand(_)
                 | Self::Join { .. }
+                | Self::UnionAll
                 | Self::Distinct(_)
                 | Self::Aggregate { .. }
                 | Self::Order(_)
@@ -711,9 +714,36 @@ fn aggregate(
     }
     Ok(RowContract {
         shape: Arc::new(RowShape::new(fields)?),
-        order: Arc::from([]),
+        order: if groups_are_contiguous(input.order(), group) {
+            order_prefix(input, group)
+        } else {
+            Arc::from([])
+        },
         ..input.clone()
     })
+}
+
+pub fn groups_are_contiguous(order: &[SortKey], keys: &[Var]) -> bool {
+    order
+        .get(..keys.len())
+        .is_some_and(|prefix| prefix.iter().all(|key| keys.contains(&key.var)))
+}
+
+fn union(first: &RowContract, rest: &[&RowContract]) -> Result<RowContract, RowPlanError> {
+    first.require_rows()?;
+    let mut output = first.clone();
+    if !rest.is_empty() {
+        output.order = Arc::from([]);
+    }
+    for input in rest {
+        input.require_rows()?;
+        if input.shape != first.shape {
+            return Err(RowPlanError::IncompatibleUnionInputs);
+        }
+        output.occurrences = combine_occurrences(&output, input);
+        output.coverage = combine_coverage(&output, input);
+    }
+    Ok(output)
 }
 
 fn fuse(first: &RowContract, rest: &[&RowContract]) -> Result<RowContract, RowPlanError> {
@@ -779,6 +809,8 @@ pub enum RowPlanError {
     InvalidExpansion,
     #[error("inputs must have the same ranked shape and identity key")]
     IncompatibleRankedInputs,
+    #[error("union inputs must have the same row shape")]
+    IncompatibleUnionInputs,
     #[error("a read needs a named relation or index")]
     UnnamedSource,
     #[error("seek keys must follow the source's ordered prefix")]

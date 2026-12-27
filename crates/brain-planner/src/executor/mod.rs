@@ -34,6 +34,7 @@ mod vector_access_costs;
 mod vector_cache;
 pub mod writer;
 
+pub use crate::query::PagePosition;
 pub use context::{
     BackfillControl, ExecutorContext, PendingMemorySnapshot, SharedMetadataDb, TxnSnapshot,
 };
@@ -51,7 +52,13 @@ pub use resident_event_query::{
     execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
     EventPageValue,
 };
-pub use resident_exact_recall_sets::{recall_sets, RecallSets, RecallSetsError, RecalledSet};
+pub use resident_event_query::{
+    execute_read_page, PageAccessError, PageAccessPhase, PageBinding, PageFault, PageIncomplete,
+    PageOutcome, PageRequest, ReadContinuation, ReadPage,
+};
+pub use resident_exact_recall_sets::{
+    execute_exact_set, recall_sets, ExactSetRows, RecallSets, RecallSetsError, RecalledSet,
+};
 pub use resident_hype_scorer::ResidentHypeScorer;
 pub use resident_question_subject_scorer::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};
 pub use resident_space_links::{
@@ -65,12 +72,11 @@ pub use resident_space_records::{
     PathEdge, PinnedRecordsSnapshot, PlannedSpaceRecall, PlanningCounts, PreparedVectorLane,
     ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy,
     RecallSnapshot, RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, RequiredCoverage,
-    RequiredResidentReadError,
-    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentReadFamily, ResidentRecallRead,
-    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
-    ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob, TermSummaryInstall,
-    TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop,
-    WeighingAccount,
+    RequiredResidentReadError, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentReadFamily,
+    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
+    ResidentSpaceUse, ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob,
+    TermSummaryInstall, TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath,
+    WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,

@@ -305,6 +305,17 @@ impl Planner<'_> {
             (RowOperator::Expand(expansion), [seed, relation]) => {
                 self.expand(*expansion, seed, relation, &logical.inputs()[1], hints)?
             }
+            (RowOperator::UnionAll, _) => {
+                let rows = children
+                    .iter()
+                    .map(|child| child.rows)
+                    .fold(Cardinality::bounded(0, 0), Cardinality::plus);
+                let cost = children
+                    .iter()
+                    .map(|child| child.cost)
+                    .fold(Cost::streaming(Some(0), Some(0)), Cost::plus);
+                PlanChoice::new(RowStrategy::Direct, rows, cost)
+            }
             (operator, [input]) => unary_choice(operator, input),
             (
                 RowOperator::Fuse {
@@ -629,14 +640,7 @@ fn unary_choice(operator: &RowOperator, input: &Planned) -> PlanChoice {
             bytes = row_storage(input.plan.contract(), rows.upper());
         }
         RowOperator::Distinct(keys) | RowOperator::Aggregate { group: keys, .. }
-            if !input
-                .plan
-                .contract()
-                .order()
-                .iter()
-                .map(|key| key.var)
-                .take(keys.len())
-                .eq(keys.iter().copied()) =>
+            if !crate::query::groups_are_contiguous(input.plan.contract().order(), keys) =>
         {
             bytes = row_storage(input.plan.contract(), rows.upper());
         }

@@ -31,6 +31,7 @@ pub use completion::{
     ReadDeclaration, ReadDomain, ReadFailure, ReadOutcome, ReadPinIdentity, ReadStatus,
     RequiredBranch, RowConsumption,
 };
+pub use order::PagePosition;
 pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, OperatorTrace, ReadRequest, RequiredRowSource, RowSource};

@@ -25,7 +25,106 @@ use brain_core::EntityId;
 use brain_metadata::sets::{RelationSenses, SetQuery, SetReading, SetSpan};
 
 use super::{AnswerTypeCandidate, RecallSlots, SlotResolution, TraversalDirection};
-use crate::query::RowPredicateSummary;
+use crate::query::{
+    AggregateExpr, EvidenceProjection, Projection, RowOperator, RowPlan, RowPlanError,
+    RowPredicateSummary, SortKey, Var,
+};
+
+/// Exact set projection. A count over a presence field skips members with a
+/// null in that field. A count over the key counts every distinct tuple.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetProjection {
+    List,
+    Count { output: Var, present: Option<Var> },
+    Min { output: Var, value: Var },
+    Max { output: Var, value: Var },
+}
+
+/// Group and member keys use typed equality. Nulls of the same declared type
+/// form one key. Versions and occurrences stay in proof, outside that key.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SetIntent {
+    plan: RowPlan,
+}
+
+impl SetIntent {
+    /// Each reading is a checked conjunction, with typed filters and joins.
+    /// All readings must have the same row shape and generation.
+    pub fn new(
+        mut readings: Vec<RowPlan>,
+        group: Vec<Var>,
+        member: Vec<Var>,
+        projection: SetProjection,
+    ) -> Result<Self, RowPlanError> {
+        let scope = readings
+            .first()
+            .ok_or(RowPlanError::Arity)?
+            .contract()
+            .scope();
+        if member.is_empty() {
+            return Err(RowPlanError::EmptyKey);
+        }
+        let mut plan = if readings.len() == 1 {
+            readings.pop().expect("one reading")
+        } else {
+            RowPlan::new(scope, RowOperator::UnionAll, readings)?
+        };
+        let keys: Box<_> = group.iter().chain(&member).copied().collect();
+        if !matches!(plan.operator(), RowOperator::Distinct(existing) if **existing == *keys) {
+            plan = RowPlan::new(scope, RowOperator::Distinct(keys), vec![plan])?;
+        }
+        let expression = match projection {
+            SetProjection::List => None,
+            SetProjection::Count { output, present } => {
+                Some((output, AggregateExpr::Count { value: present }))
+            }
+            SetProjection::Min { output, value } => Some((output, AggregateExpr::Min(value))),
+            SetProjection::Max { output, value } => Some((output, AggregateExpr::Max(value))),
+        };
+        if let Some(expression) = expression {
+            plan = RowPlan::new(
+                scope,
+                RowOperator::Aggregate {
+                    group: group.into_boxed_slice(),
+                    values: Box::new([expression]),
+                },
+                vec![plan],
+            )?;
+        }
+        Ok(Self { plan })
+    }
+
+    /// The order is applied after semantic reduction. Display consumes this plan.
+    pub fn into_plan(self, order: Vec<SortKey>) -> Result<RowPlan, RowPlanError> {
+        let scope = self.plan.contract().scope();
+        let values = self
+            .plan
+            .contract()
+            .shape()
+            .fields()
+            .iter()
+            .map(|field| field.var())
+            .collect();
+        let rows = if order.is_empty() {
+            self.plan
+        } else {
+            RowPlan::new(
+                scope,
+                RowOperator::Order(order.into_boxed_slice()),
+                vec![self.plan],
+            )?
+        };
+        RowPlan::new(
+            scope,
+            RowOperator::Project(Projection {
+                values,
+                premise: Box::new([]),
+                evidence: EvidenceProjection::All,
+            }),
+            vec![rows],
+        )
+    }
+}
 
 /// The set reads a recall plans beside its ranked page, one per holder in
 /// cue order, each with the cue's relation spans first and its class spans

@@ -17,8 +17,8 @@ pub use budget::{
 };
 pub use execute::{
     attach_reach, entity_occurrences, execute_rows, fuse_admitted, read_error, AdmittedRow,
-    Completion, EventAdjacency, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
-    ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep,
+    Completion, EventAdjacency, PagePosition, ProjectedRow, PullError, PulledRow, QueryFault,
+    Reach, ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep,
     ScopedCandidate, ScopedProjection, ScopedRowSource, ScopedSeek, SeekEnd, SeekObservation,
 };
 pub use execute::{

@@ -22,6 +22,13 @@ use crate::query::{
     EXACT_RECALL_BUDGET,
 };
 
+#[path = "resident_read_page.rs"]
+mod read_page;
+pub use read_page::{
+    execute_read_page, PageAccessError, PageAccessPhase, PageBinding, PageFault, PageIncomplete,
+    PageOutcome, PageRequest, ReadContinuation, ReadPage,
+};
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct EventPageValue {
     key: EventDistinctKey,

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::query::AggregateExpr;
+use crate::query::{groups_are_contiguous, AggregateExpr};
 
 use super::identity::{Identity, IdentityDomain};
 use super::provenance::{Proof, Samples};
@@ -19,20 +19,21 @@ pub fn distinct<'a>(
 ) -> Result<Pull<'a>, PullError> {
     let source = &plan.inputs()[0];
     let input = engine.open(source, budget)?;
-    let order = source.contract().order();
     let reduction = Reduction::Distinct(keys);
-    if order.len() >= keys.len()
-        && order[..keys.len()]
-            .iter()
-            .all(|key| keys.contains(&key.var))
-    {
-        return reduction.sorted(input, plan.contract(), engine.requires_proof(), budget);
+    if groups_are_contiguous(source.contract().order(), keys) {
+        return reduction.sorted(input, plan.contract(), engine.is_required(), budget);
     }
-    let reduced = reduction.hash(input, plan.contract(), engine.requires_proof(), budget)?;
+    let reduced = reduction.hash(input, plan.contract(), engine.is_required(), budget)?;
     if plan.contract().order().is_empty() {
         Ok(reduced)
     } else {
-        order::sort(reduced, plan.contract().order(), None, budget)
+        order::sort(
+            reduced,
+            plan.contract().order(),
+            None,
+            engine.is_required(),
+            budget,
+        )
     }
 }
 
@@ -43,13 +44,14 @@ pub fn aggregate<'a>(
     values: &'a [(Var, AggregateExpr)],
     budget: &mut WorkBudget,
 ) -> Result<Pull<'a>, PullError> {
-    let input = engine.open(&plan.inputs()[0], budget)?;
-    Reduction::Aggregate { group, values }.hash(
-        input,
-        plan.contract(),
-        engine.requires_proof(),
-        budget,
-    )
+    let source = &plan.inputs()[0];
+    let input = engine.open(source, budget)?;
+    let reduction = Reduction::Aggregate { group, values };
+    if groups_are_contiguous(source.contract().order(), group) {
+        reduction.sorted(input, plan.contract(), engine.is_required(), budget)
+    } else {
+        reduction.hash(input, plan.contract(), engine.is_required(), budget)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -154,11 +156,24 @@ impl<'a> Reduction<'a> {
         budget: &WorkBudget,
     ) -> Result<Pull<'a>, PullError> {
         let mut current: Option<Group> = None;
+        let mut done = false;
         Pull::new(
             move |budget: &mut WorkBudget| loop {
+                if done {
+                    return Ok(RowStep::Exhausted);
+                }
                 let row = match input.pull(budget)? {
                     RowStep::Row(row) => row,
                     RowStep::Exhausted => {
+                        done = true;
+                        if matches!(self, Self::Aggregate { .. }) {
+                            if !budget.incomplete().is_empty() {
+                                return Ok(RowStep::Exhausted);
+                            }
+                            if current.is_none() && self.keys().is_empty() {
+                                current = Some(Group::new(self, None, required, budget)?);
+                            }
+                        }
                         return match current.take() {
                             Some(group) => group.finish(self, contract, budget),
                             None => Ok(RowStep::Exhausted),
@@ -247,6 +262,7 @@ impl Group {
         for &var in reduction.keys() {
             budget.charge(1)?;
             let scalar = value(row.ok_or(QueryFault::SourceContract)?, var)?;
+            scalar.require_derived()?;
             payload.grow(payload_bytes(scalar))?;
             key.push(scalar.clone(), budget)?;
         }
@@ -278,7 +294,9 @@ impl Group {
     ) -> Result<bool, PullError> {
         for (&var, expected) in keys.iter().zip(self.key.iter()) {
             budget.charge(1)?;
-            if value(row, var)? != expected {
+            let actual = value(row, var)?;
+            actual.require_derived()?;
+            if actual != expected {
                 return Ok(false);
             }
         }
@@ -296,11 +314,11 @@ impl Group {
             budget.charge(1)?;
             match (expr, accumulator) {
                 (AggregateExpr::Count { value: var }, Accumulator::Count(count)) => {
-                    if var
-                        .map(|var| value(row.row(), var))
-                        .transpose()?
-                        .is_none_or(|scalar| !scalar.is_null())
-                    {
+                    let member = var.map(|var| value(row.row(), var)).transpose()?;
+                    if let Some(member) = member {
+                        member.require_derived()?;
+                    }
+                    if member.is_none_or(|scalar| !scalar.is_null()) {
                         *count = count.checked_add(1).ok_or(QueryFault::CountOverflow)?;
                     }
                 }
@@ -309,6 +327,7 @@ impl Group {
                     Accumulator::Extreme(current),
                 ) => {
                     let candidate = value(row.row(), var)?;
+                    candidate.require_derived()?;
                     if candidate.is_null() {
                         continue;
                     }

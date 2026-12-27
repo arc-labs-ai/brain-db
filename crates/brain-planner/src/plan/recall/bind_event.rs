@@ -6,6 +6,7 @@ use brain_metadata::{EventLookup, EventPosting, EventProjection};
 use brain_protocol::ops::memory::{EVENT_MAX_FILTERS_PER_KIND, EVENT_MAX_INTERSECT_OPERANDS};
 
 use super::*;
+use crate::plan::recall::{SetIntent, SetProjection};
 
 /// Each filter set accepts any of its IDs. An operand must match both sets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -173,6 +174,20 @@ impl EventOperator {
         scope: QueryScope,
         after: Option<&EventDistinctKey>,
     ) -> Result<RowPlan, RowPlanError> {
+        self.bind_projection(scope, after, false)
+    }
+
+    /// A complete event projection can feed the generic exact lease.
+    pub fn bind_exact(&self, scope: QueryScope) -> Result<RowPlan, RowPlanError> {
+        self.bind_projection(scope, None, true)
+    }
+
+    fn bind_projection(
+        &self,
+        scope: QueryScope,
+        after: Option<&EventDistinctKey>,
+        stable_order: bool,
+    ) -> Result<RowPlan, RowPlanError> {
         let key = event_fields(0).0;
         let mut input = None;
         for (index, _) in self.operands().iter().enumerate() {
@@ -240,21 +255,19 @@ impl EventOperator {
             });
         }
         let input = input.expect("validated event operands are nonempty");
-        if self.is_count() {
-            let count = RowPlan::new(
-                scope,
-                RowOperator::Aggregate {
-                    group: Box::new([]),
-                    values: Box::new([(
-                        EVENT_COUNT,
-                        crate::query::AggregateExpr::Count { value: None },
-                    )]),
-                },
-                vec![input],
-            )?;
-            project(scope, count, vec![EVENT_COUNT])
+        let projection = if self.is_count() {
+            SetProjection::Count {
+                output: EVENT_COUNT,
+                present: Some(key),
+            }
         } else {
-            project(scope, input, vec![key])
-        }
+            SetProjection::List
+        };
+        let order = if stable_order && !self.is_count() {
+            vec![order(key)]
+        } else {
+            vec![]
+        };
+        SetIntent::new(vec![input], vec![], vec![key], projection)?.into_plan(order)
     }
 }
