@@ -142,6 +142,13 @@ pub fn reverse_candidates(
     })
 }
 
+/// The reverse discovery lane preserves its cue-wide floor. Required rows
+/// supply typed time operands to their occurrence's filter.
+fn discovery_time_matches(time: RecallTimeConstraint, event_at: Option<u64>) -> bool {
+    time.event_from_unix_nanos
+        .is_none_or(|floor| event_at.is_some_and(|at| at >= floor))
+}
+
 struct ReverseLane<'a, 'read, 'trace> {
     read: &'a ResidentRecallRead<'read>,
     slots: &'a RecallSlots,
@@ -216,11 +223,7 @@ impl ReverseLane<'_, '_, '_> {
                 self.refuse(RecallTraceRefusal::SubjectMismatch);
                 continue;
             }
-            if self
-                .time
-                .event_from_unix_nanos
-                .is_some_and(|floor| claim.row().event_at_unix_nanos.is_none_or(|at| at < floor))
-            {
+            if !discovery_time_matches(self.time, super::said_at::claim_event_at(claim.row())) {
                 self.refuse(RecallTraceRefusal::OutsideTime);
                 continue;
             }

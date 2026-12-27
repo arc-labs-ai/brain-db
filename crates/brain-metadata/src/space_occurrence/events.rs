@@ -1445,6 +1445,17 @@ impl EventPosting {
         })
     }
 
+    /// Recheck the complete posting image in the pinned member relation.
+    pub fn matches_member(&self, txn: &ReadTransaction) -> StorageResult<bool> {
+        let Some(members) = open_written(txn, MEMBERS)? else {
+            return Ok(false);
+        };
+        let Some(row) = members.get(self.key)? else {
+            return Ok(false);
+        };
+        Ok(EventMember::decode(row.value())? == self.member)
+    }
+
     pub fn is_current(
         &self,
         txn: &ReadTransaction,
@@ -1544,6 +1555,14 @@ impl EventPosting {
     /// authored resolved time, or the known instant bounds of its assertion.
     pub fn event_interval(&self) -> StorageResult<Option<EventInterval>> {
         self.member.time.indexed_interval()
+    }
+
+    /// A suspended time lost access to one of its provenance sources.
+    pub const fn time_source_withdrawn(&self) -> bool {
+        matches!(
+            self.member.time,
+            EventMemberTime::Authored(StoredTime::Suspended { .. })
+        )
     }
 
     pub const fn unresolved_reason(&self) -> Option<UnresolvedEventTimeReason> {

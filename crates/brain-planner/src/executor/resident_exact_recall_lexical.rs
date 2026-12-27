@@ -5,12 +5,18 @@ use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
     SpaceAddress,
 };
+use brain_metadata::query_access::{ReadBudget, ScopedRead};
+use brain_metadata::VersionId;
 use brain_protocol::ops::memory::{
     RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence, RecallTraceLane,
     RecallTraceLaneBudget, RecallTraceStop, RecallTraceWork, TracePostingField, TraceReadBackend,
 };
+use brain_storage::wal::Lsn;
 
-use crate::executor::{QueryExecutionError, RecallTraceSink, TraceRow};
+use crate::executor::{
+    QueryExecutionError, RecallTraceSink, RecordsPhaseSnapshot, RequiredResidentReadError,
+    ResidentReadFamily, ResidentRecallRead, TraceRow,
+};
 use crate::plan::recall::RecallSlots;
 use crate::retrieval::{fusion::FusedItem, router::Retriever};
 
@@ -26,6 +32,53 @@ use super::{
 };
 
 use brain_index::tantivy_shard::{MAX_CONTENT_TERMS, MAX_CONTENT_TERM_BYTES};
+
+/// A covered lexical reader can nominate candidates for primary recheck.
+pub struct CoveredLexicalRead<'a, 'pin> {
+    pin: &'a ScopedRead<'pin>,
+    through: u64,
+}
+
+impl CoveredLexicalRead<'_, '_> {
+    pub fn recheck(
+        &self,
+        id: MemoryId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<VersionId>, RequiredResidentReadError> {
+        let Some((version, row)) = self.pin.required_source(id, budget)? else {
+            return Ok(None);
+        };
+        if row.encoded_at_lsn == 0 || row.encoded_at_lsn > self.through {
+            return Err(RequiredResidentReadError::Publication);
+        }
+        Ok(Some(version))
+    }
+}
+
+impl<'pin> ResidentRecallRead<'pin> {
+    pub fn covered_lexical_reader(
+        &self,
+        phase: &RecordsPhaseSnapshot<'_>,
+        frontier: LexicalFrontier,
+    ) -> Result<CoveredLexicalRead<'_, 'pin>, RequiredResidentReadError> {
+        let owner = phase.identity();
+        let identity = LexicalGenerationIdentity::new(
+            *owner.namespace().as_bytes(),
+            *owner.space().0.as_bytes(),
+            *owner.generation().as_bytes(),
+        )
+        .map_err(|_| RequiredResidentReadError::WrongGeneration)?;
+        if frontier.identity() != identity {
+            return Err(RequiredResidentReadError::WrongGeneration);
+        }
+        let through = frontier.through_lsn();
+        self.current_accelerator(phase, owner, Lsn(through))?;
+        Ok(CoveredLexicalRead {
+            pin: self.required_pin(ResidentReadFamily::Sources)?,
+            through,
+        })
+    }
+}
 
 /// The committed memories a pending encode of `overlay` rewrites: their
 /// committed text no longer counts in the transaction's view.

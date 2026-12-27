@@ -2275,7 +2275,7 @@ mod premise_support_guarantee {
 }
 
 #[test]
-fn evidence_and_premise_use_the_same_version() {
+fn historical_required_reads_use_retained_rows_and_current_custody() {
     use std::sync::{atomic::AtomicBool, Arc};
     use std::time::{Duration, Instant};
 
@@ -2283,6 +2283,7 @@ fn evidence_and_premise_use_the_same_version() {
         EvidenceEntry, EvidenceRef, ExtractorId, SourceGroup, Statement, StatementKind,
         StatementObject, SubjectRef, TrustTier, WriterChannel,
     };
+    use brain_metadata::query_access::{CursorItem, IndexKey, ReadAdmission, ScopedRead};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
     use brain_metadata::{RecordStamp, RowScope, VersionWriter};
@@ -2293,7 +2294,10 @@ fn evidence_and_premise_use_the_same_version() {
     use crate::executor::resident_space_vectors::fixture::{
         id, keys, space, Generation, Memory, AT, NAMESPACE,
     };
-    use crate::executor::{QueryDeadline, RecallReadPolicy, ResidentRecallRead};
+    use crate::executor::{
+        QueryDeadline, RecallReadPolicy, RecordsPhaseSnapshot, RequiredResidentReadError,
+        ResidentReadFamily, ResidentRecallRead,
+    };
 
     let generation = Generation::new(1);
     generation.add(&[Memory::new(1, [1.0; brain_core::VECTOR_DIM])]);
@@ -2333,6 +2337,7 @@ fn evidence_and_premise_use_the_same_version() {
             let mut row = metadata_from_statement(&claim, scope);
             row.object_blob =
                 brain_metadata::tables::statement::encode_object(&StatementObject::Entity(object));
+            row.event_at_unix_nanos = Some(at);
             StatementVersion::publish(
                 &write,
                 &mut writer,
@@ -2359,14 +2364,72 @@ fn evidence_and_premise_use_the_same_version() {
         event_at_unix_nanos: None,
         polarity: brain_core::nodes::Polarity::Positive,
     }];
-    for (cutoff, expected) in [(Some(AT), original), (None, revised)] {
-        let read = ResidentRecallRead::open(
+    let phase = RecordsPhaseSnapshot {
+        txn: &txn,
+        identity: generation.identity,
+        namespace: NAMESPACE,
+    };
+    let custody = std::cell::Cell::new(true);
+    let admit = |_: &_| custody.get();
+    for (cutoff, expected) in [
+        (Some(AT), original),
+        (Some(AT + 1), revised),
+        (None, revised),
+    ] {
+        custody.set(true);
+        let pin = ScopedRead::open(
             &txn,
             scope,
-            RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, AT + 1)
-                .with_record_as_of(cutoff),
+            cutoff,
+            Some(AT + 1),
+            ReadAdmission::new(&keys, &|_, _| true, &admit)
+                .with_evidence_limit(brain_core::INLINE_EVIDENCE_CAP),
         )
         .unwrap();
+        let read = ResidentRecallRead::from_pin(
+            &phase,
+            &pin,
+            RecallReadPolicy::new(&keys, &|_, _| true, &admit, &deadline, AT + 1),
+        )
+        .unwrap();
+        assert_eq!(read.scoped().identity(), pin.identity());
+        assert_eq!(read.record_cutoff(), cutoff);
+        let mut budget = read.cursor_budget(8, 128);
+        let CursorItem::Claim(selected) = pin
+            .claim(IndexKey::Claim(statement), statement, None, &mut budget)
+            .unwrap()
+        else {
+            panic!("selected claim should be available");
+        };
+        assert_eq!(selected.object().as_entity(), Some(expected));
+        let (source, _) = pin.required_source(memory, &mut budget).unwrap().unwrap();
+        let premise = read
+            .required_premise(selected.id(), source, &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(premise.id(), selected.id());
+        use crate::query::{Scalar, TimeAxis, TimeForm};
+        assert_eq!(
+            read.required_claim_time(selected.id(), TimeAxis::Event, TimeForm::Point, &mut budget)
+                .unwrap(),
+            Some(Scalar::Time(
+                TimeAxis::Event,
+                selected.id().recorded_from().recorded_at()
+            ))
+        );
+        if cutoff.is_some() {
+            for family in [
+                ResidentReadFamily::Events,
+                ResidentReadFamily::Classes,
+                ResidentReadFamily::Frames,
+                ResidentReadFamily::PremiseDerivation,
+            ] {
+                assert!(matches!(
+                    read.required_pin(family),
+                    Err(RequiredResidentReadError::HistoryUnavailable(found)) if found == family
+                ));
+            }
+        }
         let weigher = RecallWeigher::open(&txn, scope, &ExactRecallInputs::new("", None, 0.0))
             .unwrap()
             .with_claims(Some(read.scoped()), deadline.expires_at());
@@ -2386,5 +2449,12 @@ fn evidence_and_premise_use_the_same_version() {
         let premise = Claim::of(held.claims()[0].clone(), SubjectBasis::Unrecorded).unwrap();
         assert_eq!(premise.statement, statement);
         assert_eq!(premise.object, Some(expected));
+
+        custody.set(false);
+        assert!(read.reopen_source(source, &mut budget).unwrap().is_none());
+        assert!(read
+            .required_premise(selected.id(), source, &mut budget)
+            .unwrap()
+            .is_none());
     }
 }

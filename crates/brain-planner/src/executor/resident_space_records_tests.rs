@@ -851,3 +851,83 @@ mod frame_handles {
 
 #[path = "resident_space_records_corrections_tests.rs"]
 mod corrections;
+
+#[test]
+fn a_future_accelerator_cannot_supply_historical_membership() {
+    use crate::executor::resident_space_vectors::fixture::{id, keys, Generation, Memory, AT};
+
+    let generation = Generation::new(1);
+    let owner = generation.identity;
+    generation.add(&[Memory::new(1, [1.0; VECTOR_DIM])]);
+    let write = generation.db.write_txn().unwrap();
+    write
+        .open_table(NEXT_LSN_TABLE)
+        .unwrap()
+        .insert((), 4)
+        .unwrap();
+    write.commit().unwrap();
+    let txn = generation.db.read_txn().unwrap();
+    let phase = RecordsPhaseSnapshot {
+        txn: &txn,
+        identity: owner,
+        namespace: NAMESPACE,
+    };
+    let scope = phase.scope();
+    let keys = keys();
+    let deadline = QueryDeadline::new(
+        Instant::now() + Duration::from_secs(10),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let policy = || RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, AT);
+    let at =
+        |cutoff| ResidentRecallRead::open(&txn, scope, policy().with_record_as_of(cutoff)).unwrap();
+    let current = at(None);
+    let historical = at(Some(AT));
+    assert!(current.current_accelerator(&phase, owner, Lsn(3)).is_ok());
+    for through in [2, 4] {
+        assert!(matches!(
+            current.current_accelerator(&phase, owner, Lsn(through)),
+            Err(RequiredResidentReadError::Publication)
+        ));
+    }
+    assert!(matches!(
+        historical.current_accelerator(&phase, owner, Lsn(3)),
+        Err(RequiredResidentReadError::Publication)
+    ));
+    assert!(matches!(
+        current.current_accelerator(&phase, fixture_identity(), Lsn(3)),
+        Err(RequiredResidentReadError::WrongGeneration)
+    ));
+
+    let mut budget = historical.cursor_budget(8, 128);
+    let primary = historical
+        .required_pin(ResidentReadFamily::Sources)
+        .unwrap();
+    assert!(primary
+        .required_source(id(1), &mut budget)
+        .unwrap()
+        .is_some());
+    assert!(matches!(
+        primary.required_source(id(2), &mut budget),
+        Err(ScopedReadError::MissingSource(_))
+    ));
+
+    let forgotten = std::collections::HashSet::from([id(1)]);
+    let pin = ScopedRead::open(
+        &txn,
+        scope,
+        None,
+        None,
+        ReadAdmission::new(&keys, &|_, _| true, &|_| true).excluding(Some(&forgotten)),
+    )
+    .unwrap();
+    let overlay_read = ResidentRecallRead::from_pin(&phase, &pin, policy()).unwrap();
+    assert!(overlay_read
+        .current_accelerator(&phase, owner, Lsn(3))
+        .is_ok());
+    assert!(overlay_read
+        .scoped()
+        .required_source(id(1), &mut budget)
+        .unwrap()
+        .is_none());
+}

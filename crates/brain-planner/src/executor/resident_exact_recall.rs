@@ -101,6 +101,7 @@ mod gate;
 mod hop;
 #[path = "resident_exact_recall_lexical.rs"]
 mod lexical;
+pub use lexical::CoveredLexicalRead;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
 #[path = "resident_exact_recall_paths.rs"]

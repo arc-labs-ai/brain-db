@@ -426,6 +426,24 @@ impl<'a> StoredLexicon<'a> {
     }
 }
 
+impl super::ResidentRecallRead<'_> {
+    /// A premise over a required proof reads the same admitted claim and source images.
+    pub fn required_premise(
+        &self,
+        claim: brain_metadata::VersionId,
+        source: brain_metadata::VersionId,
+        budget: &mut impl brain_metadata::query_access::ReadBudget,
+    ) -> Result<
+        Option<brain_metadata::query_access::VisibleClaim>,
+        crate::executor::RequiredResidentReadError,
+    > {
+        let Some(row) = self.reopen_source(source, budget)? else {
+            return Ok(None);
+        };
+        self.reopen_claim(claim, Some(row.memory_id()), budget)
+    }
+}
+
 impl PremiseLexicon for StoredLexicon<'_> {
     fn spelled(&self, predicate: PredicateId) -> Option<SpelledRelation> {
         predicate_get(self.txn, predicate)

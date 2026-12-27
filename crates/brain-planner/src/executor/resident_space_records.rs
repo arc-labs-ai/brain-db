@@ -5,9 +5,9 @@
 mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
-    ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
-    HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane, RecallEvidence,
-    RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage, VectorLaneOutcome,
+    ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
+    ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane,
+    RecallEvidence, RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage, VectorLaneOutcome,
     WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
@@ -35,9 +35,15 @@ mod tests;
 use brain_index::tantivy_shard::LexicalFrontier;
 use brain_index::LexicalGenerationIdentity;
 use brain_metadata::db::StoreRead;
-use brain_metadata::query_access::{CursorBudget, ReadAdmission, ScopedRead};
+use brain_metadata::query_access::{
+    CandidateRefusal, CursorBudget, CursorItem, IndexKey, ReadAdmission, ReadBudget, ScopedRead,
+    ScopedReadError, VisibleClaim,
+};
 use brain_metadata::tables::lexical_postings::{GenerationTermError, GenerationTermReader};
 use brain_metadata::StatementWriteTransaction;
+use brain_metadata::{
+    OverlayVisibility, ReadCoordinates, RecordedSelection, VersionId, VersionRow,
+};
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock};
@@ -1048,11 +1054,48 @@ impl<'a> RecallReadPolicy<'a> {
     }
 }
 
+/// Resident families whose membership has different retention and publication contracts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentReadFamily {
+    Claims,
+    Entities,
+    Sources,
+    Events,
+    Classes,
+    Frames,
+    PremiseDerivation,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequiredResidentReadError {
+    #[error("retained membership is unavailable for {0:?}")]
+    HistoryUnavailable(ResidentReadFamily),
+    #[error("required membership is unsupported for {0:?}")]
+    Unsupported(ResidentReadFamily),
+    #[error("pending writes have no published derivations")]
+    PendingDerivations,
+    #[error("the accelerator belongs to another generation")]
+    WrongGeneration,
+    #[error("the accelerator does not cover the selected publication")]
+    Publication,
+    #[error(transparent)]
+    Read(#[from] ScopedReadError),
+    #[error(transparent)]
+    Records(ResidentSpaceRecordsError),
+    #[error(transparent)]
+    Time(#[from] crate::query::BindingError),
+    #[error(transparent)]
+    Event(#[from] SpaceDerivationError),
+}
+
+enum RecallPin<'a> {
+    Owned(Box<ScopedRead<'a>>),
+    Borrowed(&'a ScopedRead<'a>),
+}
+
 pub struct ResidentRecallRead<'a> {
-    txn: &'a redb::ReadTransaction,
-    scope: RowScope,
     policy: RecallReadPolicy<'a>,
-    scoped: ScopedRead<'a>,
+    pin: RecallPin<'a>,
 }
 
 impl<'a> ResidentRecallRead<'a> {
@@ -1077,25 +1120,202 @@ impl<'a> ResidentRecallRead<'a> {
             admission,
         )?;
         Ok(Self {
-            txn,
-            scope,
             policy,
-            scoped,
+            pin: RecallPin::Owned(Box::new(scoped)),
         })
+    }
+
+    /// Adapt the caller's admission without resolving another record or valid selector.
+    pub fn from_pin(
+        phase: &RecordsPhaseSnapshot<'a>,
+        pin: &'a ScopedRead<'a>,
+        policy: RecallReadPolicy<'a>,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        if !std::ptr::eq(phase.transaction(), pin.transaction())
+            || phase.scope() != pin.scope()
+            || pin
+                .generation()
+                .is_some_and(|owner| owner != phase.identity())
+        {
+            return Err(ResidentSpaceRecordsError::RecallSnapshotMismatch);
+        }
+        Ok(Self {
+            policy,
+            pin: RecallPin::Borrowed(pin),
+        })
+    }
+
+    /// A required access path must establish coverage before opening its first cursor.
+    pub fn required_pin(
+        &self,
+        family: ResidentReadFamily,
+    ) -> Result<&ScopedRead<'a>, RequiredResidentReadError> {
+        use RequiredResidentReadError as Error;
+        use ResidentReadFamily as Family;
+
+        let coordinates = self.coordinates();
+        if matches!(
+            family,
+            Family::Events | Family::Classes | Family::Frames | Family::PremiseDerivation
+        ) && !matches!(coordinates.recorded(), RecordedSelection::Current(_))
+        {
+            return Err(Error::HistoryUnavailable(family));
+        }
+        if family == Family::Frames {
+            return Err(Error::Unsupported(family));
+        }
+        if coordinates.overlay() == OverlayVisibility::IncludePending
+            && self.has_required_overlay()
+            && family != Family::Sources
+        {
+            return Err(Error::PendingDerivations);
+        }
+        Ok(self.scoped())
+    }
+
+    /// Check a generation-head accelerator before using any of its candidates.
+    /// Exact coverage still requires an exhaustive cursor and a primary recheck of every hit.
+    pub fn current_accelerator(
+        &self,
+        phase: &RecordsPhaseSnapshot<'_>,
+        owner: SpaceIdentity,
+        through: Lsn,
+    ) -> Result<(), RequiredResidentReadError> {
+        use RequiredResidentReadError as Error;
+        if phase.identity() != owner
+            || phase.scope() != self.scope()
+            || !std::ptr::eq(phase.transaction(), self.transaction())
+        {
+            return Err(Error::WrongGeneration);
+        }
+
+        let coordinates = self.coordinates();
+        let frontier = phase.frontier().map_err(Error::Records)?;
+        if !matches!(coordinates.recorded(), RecordedSelection::Current(_))
+            || frontier.next_lsn() == 0
+            || frontier.applied_lsn() != through.raw()
+            || coordinates
+                .applied()
+                .is_some_and(|stamp| stamp.wal_order().0 > through.raw())
+        {
+            return Err(Error::Publication);
+        }
+        if coordinates.overlay() == OverlayVisibility::IncludePending && self.has_required_overlay() {
+            return Err(Error::PendingDerivations);
+        }
+        Ok(())
+    }
+
+    /// Retained schema type is available from the entity image. Additional
+    /// class memberships require the current class relation.
+    pub fn required_class(
+        &self,
+        entity: &brain_metadata::query_access::VisibleEntity,
+        class: u32,
+        budget: &mut impl ReadBudget,
+    ) -> Result<bool, RequiredResidentReadError> {
+        let pin = self.required_pin(ResidentReadFamily::Entities)?;
+        let canonical = entity.canonical();
+        if canonical.pin() != pin.identity() {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        }
+        if canonical.row().entity_type().raw() == class {
+            return Ok(true);
+        }
+        let pin = self.required_pin(ResidentReadFamily::Classes)?;
+        budget.lookup()?;
+        let scope = pin.scope();
+        let classes = pin
+            .transaction()
+            .open_table(brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE)
+            .map_err(ScopedReadError::from)?;
+        let member = classes
+            .get((
+                scope.namespace_id,
+                scope.space_id_bytes,
+                canonical.key().id().to_bytes(),
+                class,
+            ))
+            .map_err(ScopedReadError::from)?
+            .is_some();
+        Ok(member)
+    }
+
+    pub fn coordinates(&self) -> ReadCoordinates {
+        self.scoped().coordinates()
+    }
+
+    /// Reopen the exact claim image used by a required proof or premise.
+    pub fn reopen_claim(
+        &self,
+        expected: VersionId,
+        citation: Option<MemoryId>,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<VisibleClaim>, RequiredResidentReadError> {
+        let VersionRow::Statement(id) = expected.row() else {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        };
+        if expected.scope() != self.scope() {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        }
+        let key = citation.map_or(IndexKey::Claim(id), IndexKey::Source);
+        let pin = self.required_pin(ResidentReadFamily::Claims)?;
+        match pin.claim(key, id, Some(expected.recorded_from()), budget)? {
+            CursorItem::Claim(claim) if claim.id() == expected => Ok(Some(claim)),
+            CursorItem::Refused(CandidateRefusal::NotAdmitted) => Ok(None),
+            CursorItem::Refused(CandidateRefusal::UnavailableSources) => {
+                Err(RequiredResidentReadError::Publication)
+            }
+            _ => Err(ScopedReadError::WitnessMismatch.into()),
+        }
+    }
+
+    /// Hydrate source metadata only from the version carried by the proof.
+    pub fn reopen_source(
+        &self,
+        expected: VersionId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<MemoryMetadata>, RequiredResidentReadError> {
+        Ok(self
+            .required_pin(ResidentReadFamily::Sources)?
+            .reopen_source(expected, budget)?)
+    }
+
+    /// Reopen evidence text against the same live custody and retained source image.
+    pub fn reopen_source_text(
+        &self,
+        expected: VersionId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<String>, RequiredResidentReadError> {
+        let pin = self.required_pin(ResidentReadFamily::Sources)?;
+        let Some(row) = pin.reopen_source(expected, budget)? else {
+            return Ok(None);
+        };
+        budget.lookup()?;
+        budget.retain_bytes(row.text_size as usize)?;
+        let text = pin
+            .source_text_reader()
+            .map_err(ResidentSpaceRecordsError::from)
+            .map_err(RequiredResidentReadError::Records)?;
+        text.get_string_of_row(&row)
+            .map_err(ResidentSpaceRecordsError::from)
+            .map_err(RequiredResidentReadError::Records)?
+            .map(Some)
+            .ok_or_else(|| ScopedReadError::MissingSource(row.memory_id()).into())
     }
 
     pub fn with_inventory<T>(&self, plan: impl FnOnce(&ScopedRecallInventory<'_>) -> T) -> T {
         let admits_source = |row: &MemoryMetadata| self.admits_source(row);
-        let inventory = MetadataDb::generation_records(self.txn, self.scope).recall_inventory(
-            self.policy.keys,
-            self.policy.admits_mention,
-            &admits_source,
-        );
+        let inventory = MetadataDb::generation_records(self.transaction(), self.scope())
+            .recall_inventory(self.policy.keys, self.policy.admits_mention, &admits_source);
         plan(&inventory)
     }
 
     pub fn scoped(&self) -> &ScopedRead<'a> {
-        &self.scoped
+        match &self.pin {
+            RecallPin::Owned(pin) => pin,
+            RecallPin::Borrowed(pin) => pin,
+        }
     }
 
     pub fn cursor_budget(&self, rows: usize, work: usize) -> CursorBudget {
@@ -1103,7 +1323,7 @@ impl<'a> ResidentRecallRead<'a> {
     }
 
     pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
-        self.scoped
+        self.scoped()
             .source(row.memory_id(), &mut self.cursor_budget(0, usize::MAX))
             .is_ok_and(|row| row.is_some())
     }
@@ -1127,15 +1347,19 @@ impl<'a> ResidentRecallRead<'a> {
     }
 
     pub fn scope(&self) -> RowScope {
-        self.scope
+        self.scoped().scope()
     }
 
     pub fn transaction(&self) -> &'a redb::ReadTransaction {
-        self.txn
+        self.scoped().transaction()
     }
 
     pub fn record_cutoff(&self) -> Option<u64> {
-        self.policy.record_as_of
+        match self.coordinates().recorded() {
+            RecordedSelection::Current(_) => None,
+            RecordedSelection::Through(cutoff) => Some(cutoff),
+            RecordedSelection::ThroughStamp(stamp) => Some(stamp.recorded_at()),
+        }
     }
 
     pub fn read_at(&self) -> u64 {
@@ -1167,12 +1391,12 @@ impl<'a> ResidentRecallRead<'a> {
         relation: RelationId,
         subject: SubjectId,
     ) -> Result<bool, ResidentSpaceRecordsError> {
-        let table = self.txn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+        let table = self.transaction().open_table(RELATIONS_BY_SUBJECT_TABLE)?;
         Ok(work.probe(ReverseReadStage::Relation)
             && table
                 .get((
-                    self.scope.namespace_id,
-                    self.scope.space_id_bytes,
+                    self.scope().namespace_id,
+                    self.scope().space_id_bytes,
                     subject.to_bytes(),
                     relation.to_bytes(),
                 ))?
@@ -1191,8 +1415,10 @@ impl<'a> ResidentRecallRead<'a> {
         Option<brain_metadata::tables::entity_mention::MentionByMemoryKey>,
         ResidentSpaceRecordsError,
     > {
-        let postings = self.txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
-        let (lo, hi) = mentions_of_memory_bounds(self.scope, source.memory_id());
+        let postings = self
+            .transaction()
+            .open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        let (lo, hi) = mentions_of_memory_bounds(self.scope(), source.memory_id());
         let scope_entity = (lo.0, lo.1, lo.2, entity.to_bytes());
         let mut cursor = postings.range(
             (
@@ -1212,9 +1438,13 @@ impl<'a> ResidentRecallRead<'a> {
                     hi.5,
                 ),
         )?;
-        let spellings = self.txn.open_table(ENTITY_MENTIONS_TABLE)?;
-        let subject_postings = self.txn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
-        let citations = self.txn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+        let spellings = self.transaction().open_table(ENTITY_MENTIONS_TABLE)?;
+        let subject_postings = self
+            .transaction()
+            .open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+        let citations = self
+            .transaction()
+            .open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
         while let Some(entry) = work.next(ReverseReadStage::Mention, &mut cursor) {
             let posting = entry?.0.value();
             let spelling_key = mention_key_of_by_memory(posting);
@@ -1284,15 +1514,20 @@ impl<'a> ResidentRecallRead<'a> {
         id: RelationId,
         row: &brain_metadata::tables::relation::RelationMetadata,
     ) -> bool {
-        brain_metadata::tables::relation::relation_properties(self.policy.keys, self.scope, id, row)
-            .is_ok()
+        brain_metadata::tables::relation::relation_properties(
+            self.policy.keys,
+            self.scope(),
+            id,
+            row,
+        )
+        .is_ok()
     }
 
     pub fn source_text_reader(&self) -> Result<TextReader<'a>, ResidentSpaceRecordsError> {
         Ok(TextReader::open(
-            self.txn,
+            self.transaction(),
             Some(self.policy.keys),
-            self.scope,
+            self.scope(),
         )?)
     }
 }

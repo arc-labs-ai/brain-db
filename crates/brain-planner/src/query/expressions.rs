@@ -87,6 +87,15 @@ impl TimeRange {
         Ok(Self { axis, start, end })
     }
 
+    /// A retained validity window can have been closed at its own start.
+    pub fn empty(axis: TimeAxis) -> Self {
+        Self {
+            axis,
+            start: Some(0),
+            end: Some(0),
+        }
+    }
+
     pub fn said_at(start: Option<i64>, end: Option<i64>) -> Result<Self, BindingError> {
         Self::new(
             TimeAxis::SaidAt,
@@ -108,13 +117,20 @@ impl TimeRange {
     }
 
     fn overlaps(self, other: Self) -> bool {
-        self.start
-            .zip(other.end)
-            .is_none_or(|(start, end)| start < end)
+        !self.is_empty()
+            && !other.is_empty()
+            && self
+                .start
+                .zip(other.end)
+                .is_none_or(|(start, end)| start < end)
             && other
                 .start
                 .zip(self.end)
                 .is_none_or(|(start, end)| start < end)
+    }
+
+    fn is_empty(self) -> bool {
+        self.start.is_some() && self.start == self.end
     }
 }
 

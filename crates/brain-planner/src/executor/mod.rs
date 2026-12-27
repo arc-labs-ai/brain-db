@@ -59,16 +59,18 @@ pub use resident_space_links::{
 };
 pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
-    BuildTicket, ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, EvidenceOmissions,
-    ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, FacetBuildJob, FacetBuildTicket,
-    FacetPredicate, FinishedTermSummary, HitRowSource, KindSet, MatchFacet, PathEdge,
-    PinnedRecordsSnapshot, PlannedSpaceRecall, PlanningCounts, PreparedVectorLane,
+    BuildTicket, ClaimOutcome, ClosedSpaceRecords, CoveredLexicalRead, DrainingSpaceRecords,
+    EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, FacetBuildJob,
+    FacetBuildTicket, FacetPredicate, FinishedTermSummary, HitRowSource, KindSet, MatchFacet,
+    PathEdge, PinnedRecordsSnapshot, PlannedSpaceRecall, PlanningCounts, PreparedVectorLane,
     ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallPlanning, RecallReadPolicy,
     RecallSnapshot, RecalledWalk, RecordsFrontier, RecordsPhaseSnapshot, RequiredCoverage,
-    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead,
-    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
-    SpacePlanning, StampedEncode, TermSummaryBuildJob, TermSummaryInstall, TermSummaryState,
-    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    RequiredResidentReadError,
+    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentReadFamily, ResidentRecallRead,
+    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    ResidentSpaceWrite, SpacePlanning, StampedEncode, TermSummaryBuildJob, TermSummaryInstall,
+    TermSummaryState, VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop,
+    WeighingAccount,
 };
 pub use resident_space_vectors::{
     ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, with_vector_snapshot_on,

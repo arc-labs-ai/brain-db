@@ -23,17 +23,132 @@ use std::num::NonZeroUsize;
 
 use brain_core::MemoryId;
 use brain_index::RankedItemId;
+use brain_metadata::query_access::{
+    CandidateRefusal, CursorItem, IndexKey, ReadBudget, ScopedReadError,
+};
 use brain_metadata::tables::memory::{memories_said_between, SaidAtIndexError};
 use brain_metadata::tables::statement::{
     evidence_overflow_key, statements_occurred_between, OccurredIndexError, OpenStatementRows,
     StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
 };
-use brain_metadata::RowScope;
+use brain_metadata::{EventPosting, RowScope, VersionId};
 use redb::{ReadTransaction, ReadableTable};
 
-use crate::executor::ResidentSpaceRecordsError;
+use crate::executor::{
+    RequiredResidentReadError, ResidentReadFamily, ResidentRecallRead, ResidentSpaceRecordsError,
+};
 use crate::plan::recall::SaidAtWindow;
+use crate::query::{Scalar, ScalarType, TimeAxis, TimeForm, TimeRange};
 use crate::retrieval::fusion::{sort_by_fused_score, FusedItem};
+
+/// The event point of the selected claim image.
+pub fn claim_event_at(row: &StatementMetadata) -> Option<u64> {
+    row.event_at_unix_nanos
+}
+
+fn point(axis: TimeAxis, time: Option<u64>) -> Scalar {
+    time.map_or(Scalar::Null(ScalarType::Time(axis)), |value| {
+        Scalar::Time(axis, value)
+    })
+}
+
+impl ResidentRecallRead<'_> {
+    /// Resolve a time operand from the same source version used by the row.
+    pub fn required_source_time(
+        &self,
+        source: VersionId,
+        axis: TimeAxis,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<Scalar>, RequiredResidentReadError> {
+        Ok(self.reopen_source(source, budget)?.map(|row| match axis {
+            TimeAxis::SaidAt => point(axis, row.said_at_unix_nanos().map(TimeAxis::said_at_key)),
+            TimeAxis::Asserted => Scalar::Time(axis, row.ingested_at),
+            _ => Scalar::MissingTime(axis, TimeForm::Point),
+        }))
+    }
+
+    /// Resolve claim time from its selected retained image.
+    pub fn required_claim_time(
+        &self,
+        claim: VersionId,
+        axis: TimeAxis,
+        form: TimeForm,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<Scalar>, RequiredResidentReadError> {
+        let Some(claim) = self.reopen_claim(claim, None, budget)? else {
+            return Ok(None);
+        };
+        let row = claim.row();
+        let validity = row.validity_interval();
+        Ok(Some(match (axis, form) {
+            (TimeAxis::Event, TimeForm::Point) => point(axis, claim_event_at(row)),
+            (TimeAxis::Valid, TimeForm::Point) => point(axis, validity.from()),
+            (TimeAxis::Valid, TimeForm::Interval) => Scalar::Interval(if validity.is_empty() {
+                TimeRange::empty(axis)
+            } else {
+                TimeRange::new(axis, validity.from(), validity.to())?
+            }),
+            _ => Scalar::MissingTime(axis, form),
+        }))
+    }
+
+    /// Resolve the time of an event member after rechecking the posting, fact,
+    /// citing source, and every source used to derive the time on this pin.
+    pub fn required_event_time(
+        &self,
+        posting: &EventPosting,
+        form: TimeForm,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<Scalar>, RequiredResidentReadError> {
+        let pin = self.required_pin(ResidentReadFamily::Events)?;
+        budget.lookup()?;
+        if !posting.matches_member(pin.transaction())? {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        }
+
+        let witness = posting.witness();
+        let source = witness.memory();
+        let fact = posting.fact_id();
+        match pin.claim(IndexKey::Source(source), fact, None, budget)? {
+            CursorItem::Claim(claim) if claim.row().predicate_id == posting.predicate().raw() => {}
+            CursorItem::Refused(CandidateRefusal::NotAdmitted | CandidateRefusal::Invisible) => {
+                return Ok(None);
+            }
+            CursorItem::Refused(CandidateRefusal::UnavailableSources) => {
+                return Err(ScopedReadError::MissingSource(source).into());
+            }
+            _ => return Err(ScopedReadError::WitnessMismatch.into()),
+        }
+
+        let Some((_, row)) = pin.required_source(source, budget)? else {
+            return Ok(None);
+        };
+        if witness.end() > row.text_size {
+            return Err(ScopedReadError::WitnessMismatch.into());
+        }
+        let axis = TimeAxis::Event;
+        if posting.time_source_withdrawn() {
+            return Ok(Some(Scalar::MissingTime(axis, form)));
+        }
+        if let Some((_, _, time_source)) = posting.resolved_time()? {
+            for source in time_source.memories().into_iter().flatten() {
+                if pin.required_source(source, budget)?.is_none() {
+                    return Ok(Some(Scalar::MissingTime(axis, form)));
+                }
+            }
+        }
+        let interval = posting.event_interval()?;
+        Ok(Some(match (form, interval) {
+            (TimeForm::Point, time) => point(axis, time.map(|time| time.start_unix_nanos())),
+            (TimeForm::Interval, Some(time)) => Scalar::Interval(TimeRange::new(
+                axis,
+                Some(time.start_unix_nanos()),
+                Some(time.end_unix_nanos()),
+            )?),
+            (TimeForm::Interval, None) => Scalar::Null(ScalarType::Interval(axis)),
+        }))
+    }
+}
 
 /// The fused memories said inside `window`.
 ///

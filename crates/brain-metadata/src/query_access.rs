@@ -406,6 +406,24 @@ impl<'pin> ScopedRead<'pin> {
             .map(|source| source.row))
     }
 
+    /// Open source text with the keys of this admission.
+    pub fn source_text_reader(&self) -> Result<crate::TextReader<'pin>, crate::MemoryPayloadError> {
+        crate::TextReader::open(self.txn, Some(self.admission.keys), self.scope())
+    }
+
+    /// Resolve a required source, distinguishing unavailable history from denied custody.
+    pub fn required_source(
+        &self,
+        id: MemoryId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Option<(VersionId, MemoryMetadata)>, ScopedReadError> {
+        match self.select_source(id, budget)? {
+            Ok(source) => Ok(Some((source.version, source.row))),
+            Err(SourceRefusal::Unavailable) => Err(ScopedReadError::MissingSource(id)),
+            Err(SourceRefusal::Denied | SourceRefusal::Excluded) => Ok(None),
+        }
+    }
+
     /// Reopen an exact source image under current admission. A policy denial removes the witness.
     pub fn reopen_source(
         &self,

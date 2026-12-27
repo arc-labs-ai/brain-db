@@ -78,9 +78,9 @@ mod space_derivation;
 mod space_occurrence;
 pub use space_occurrence::{
     event_postings, event_time_postings, forget_event_fact, forget_event_source, publish_event,
-    EventLookup, EventPosting, EventPostingCursor, EventPostingPage, EventPostingStart,
-    EventPostingTime, EventProjection, EventTimeSource, EventWitness, OccurrencePage,
-    OccurrenceProjection, MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS,
+    withdraw_event_source, EventLookup, EventPosting, EventPostingCursor, EventPostingPage,
+    EventPostingStart, EventPostingTime, EventProjection, EventTimeSource, EventWitness,
+    OccurrencePage, OccurrenceProjection, MAX_OCCURRENCE_LOOKUP, MAX_OCCURRENCE_RECORDS,
 };
 pub mod space_edit;
 mod space_encode_receipt;
