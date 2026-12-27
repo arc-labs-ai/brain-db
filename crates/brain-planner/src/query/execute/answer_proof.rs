@@ -570,6 +570,12 @@ fn required_value(value: Option<&Scalar>, field: Field) -> Result<&Scalar, PullE
     Ok(value)
 }
 
+fn occurrence_field(fields: &[(Var, Scalar)], var: Var) -> Option<&Scalar> {
+    fields
+        .iter()
+        .find_map(|(field, value)| (*field == var).then_some(value))
+}
+
 impl<'a> Projection<'a> {
     fn new(branch: &'a AnswerBranch, budget: &WorkBudget) -> Result<Self, PullError> {
         let mut frames = Scratch::default();
@@ -611,14 +617,9 @@ impl<'a> Projection<'a> {
         let mut roles = Scratch::default();
         roles.ensure(requirement.roles().len(), budget)?;
         let mut payload = budget.reserve(0)?;
-        let field_value = |var| {
-            fields
-                .iter()
-                .find_map(|(field, value)| (*field == var).then_some(value))
-        };
         for role in requirement.roles() {
             budget.charge(fields.len().saturating_add(1))?;
-            let value = required_value(field_value(role.field().var()), role.field())?;
+            let value = required_value(occurrence_field(fields, role.field().var()), role.field())?;
             let bytes = payload_bytes(value);
             budget.charge(bytes)?;
             payload.grow(bytes)?;
@@ -627,7 +628,7 @@ impl<'a> Projection<'a> {
         for &(var, predicate) in requirement.time() {
             budget.charge(fields.len().saturating_add(1))?;
             let expression = Expr::OccurrenceTime(predicate, var);
-            if expression.evaluate(|var| field_value(var))? != Truth::True {
+            if expression.evaluate(|var| occurrence_field(fields, var))? != Truth::True {
                 return Err(QueryFault::SourceContract.into());
             }
         }
@@ -637,7 +638,8 @@ impl<'a> Projection<'a> {
             if let AnswerValueSource::ClaimObject { occurrence, claim } = value.source() {
                 if occurrence == id {
                     budget.charge(fields.len())?;
-                    let Some(Scalar::Identity(IdentityType::Claim, claim)) = field_value(claim)
+                    let Some(Scalar::Identity(IdentityType::Claim, claim)) =
+                        occurrence_field(fields, claim)
                     else {
                         return Err(QueryFault::SourceContract.into());
                     };
