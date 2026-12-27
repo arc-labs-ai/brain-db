@@ -991,14 +991,8 @@ pub fn apply_prepared_assertion_set(
                 modality: assertion.modality(),
                 recurrence: assertion.recurrence(),
             };
-            let label = OpenRelationLabel::projected(
-                sense.text().unwrap_or(sense.base_form()).to_owned(),
-                sense.definition().to_owned(),
-                edge.to_role,
-                predicate,
-            )
-            .map_err(|_| OwnerRefusal::EffectsMismatch)?
-            .with_source_role(edge.from_role);
+            let label =
+                OpenRelationLabel::from_assertion(sense, predicate, edge.from_role, edge.to_role);
             let mut relation = Relation::new_root(
                 id,
                 relation_type,

@@ -1294,6 +1294,59 @@ fn a_self_report_commits_its_claim_and_anothers_account_files_none() {
     }
 }
 
+#[test]
+fn self_reported_nested_claims_with_entity_roles_publish_without_standalone_edges() {
+    use brain_core::nodes::assertion_derivation::{CandidateCitation, CandidateRef, CandidateSlot};
+    use brain_core::nodes::StructuralSlot;
+
+    let teller = "Unit Alpha";
+    for (target, slot) in [
+        ("Unit Beta", StructuralSlot::Object),
+        ("Unit Gamma", StructuralSlot::Destination),
+        ("Unit Delta", StructuralSlot::Recipient),
+        ("Unit Epsilon", StructuralSlot::Participant),
+        ("Unit Zeta", StructuralSlot::Object),
+    ] {
+        let content = format!("{teller} linked {target}");
+        let text = format!("{teller} reports {content}.");
+        let (_dir, db, memory) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, &text, &[(teller, "individual"), (target, "thing")]);
+        let report = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            CandidateRole::Content {
+                value: CandidateSlot::Assertion {
+                    target: CandidateRef::Local(2),
+                    citation: CandidateCitation::Quote(CitationRef::Text(citation(
+                        &text, &content,
+                    ))),
+                },
+                question: None,
+            },
+        ];
+        let linked = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            input.slot_role(slot, target),
+        ];
+        input.push(AssertionKind::Event, "reports", report, Vec::new(), None);
+        input.push(AssertionKind::Event, "linked", linked, Vec::new(), None);
+
+        let (published, rows) = input.publish(&db, memory, 10);
+        assert!(rows.assertions().iter().any(|row| row.nested()));
+        assert!(published.relations().is_empty(), "{slot:?}");
+        let [claim] = statements(&db)
+            .try_into()
+            .unwrap_or_else(|rows: Vec<Statement>| {
+                panic!("expected one claim, got {}", rows.len())
+            });
+        assert!(
+            matches!(claim.object, StatementObject::Entity(_)),
+            "{slot:?}"
+        );
+    }
+}
+
 /// A told fact that cites no time of its own is dated by the time its telling
 /// cites: a symptom, a move and a payment told "on 2023-03-06".
 #[test]

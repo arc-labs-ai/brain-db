@@ -562,6 +562,11 @@ fn project_row<'a, 's: 'a>(
     } else {
         (Vec::new(), Vec::new())
     };
+    let edges = if assertion.nested() {
+        Vec::new()
+    } else {
+        edges
+    };
     let literal = match assertion
         .predicate()
         .map(|predicate| predicate.resolution())

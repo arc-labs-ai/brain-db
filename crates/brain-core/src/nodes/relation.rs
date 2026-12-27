@@ -127,10 +127,21 @@ impl OpenRelationLabel {
         })
     }
 
-    /// Preserve the ordered role bindings of an assertion edge.
-    pub fn with_source_role(mut self, role: RelationRole) -> Self {
-        self.source_role = Some(role);
-        self
+    /// Preserve a sealed assertion's cited wording and ordered role bindings.
+    #[must_use]
+    pub fn from_assertion(
+        sense: &AssertionPredicate,
+        predicate: PredicateId,
+        from_role: RelationRole,
+        to_role: RelationRole,
+    ) -> Self {
+        Self {
+            text: sense.text().unwrap_or(sense.base_form()).into(),
+            definition: sense.definition().into(),
+            role: Some(to_role),
+            source_role: Some(from_role),
+            predicate: Some(predicate),
+        }
     }
 
     /// Whether the edge reads the same from either endpoint. Only a
@@ -799,6 +810,36 @@ pub fn canonical_pair(a: EntityId, b: EntityId) -> (EntityId, EntityId) {
 mod tests {
     use super::*;
     use crate::ids::{EntityId, ExtractorId, RelationId, RelationTypeId};
+
+    #[test]
+    fn assertion_labels_preserve_valid_cited_surface_bytes() {
+        for surface in [
+            " relayed",
+            "relayed ",
+            "re\nlayed",
+            "re\tlayed",
+            "re\r\nlayed",
+        ] {
+            let span = crate::time::Span::new(0, surface.len().try_into().unwrap()).unwrap();
+            let sense = AssertionPredicate::new(
+                "relay".into(),
+                "send a signal onward".into(),
+                Some(surface.into()),
+                Some(span),
+                "und".into(),
+                PredicateResolution::Open,
+                surface,
+            )
+            .unwrap();
+            let label = OpenRelationLabel::from_assertion(
+                &sense,
+                PredicateId::from(1),
+                RelationRole::new(GenericRelationSlot::Subject, None).unwrap(),
+                RelationRole::new(GenericRelationSlot::Object, None).unwrap(),
+            );
+            assert_eq!(label.text, surface);
+        }
+    }
 
     fn rid(byte: u8) -> RelationId {
         let mut b = [0u8; 16];
