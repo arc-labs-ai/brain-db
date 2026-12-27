@@ -1824,8 +1824,11 @@ fn render(
         let Some(claim) = CitedClaim::new(&assertion, memory, source_text) else {
             return Ok(None);
         };
-        let event_at_unix_nanos = time.and_then(|time| match time.start() {
-            AssertionTimeBound::Known(TimePoint::Instant(start)) => u64::try_from(start).ok(),
+        let event_at_unix_nanos = time.and_then(|time| match (time.start(), time.end()) {
+            (
+                AssertionTimeBound::Known(TimePoint::Instant(start)),
+                AssertionTimeBound::Known(TimePoint::Instant(end)),
+            ) if start.checked_add(1) == Some(end) => u64::try_from(start).ok(),
             _ => None,
         });
         return Ok(Some(RenderedStatement {
@@ -2223,7 +2226,16 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             for edge in path.edges() {
                 self.relation(edge.predicate())?;
                 let citing = edge.evidence().first().copied().or(cited);
-                if let (Some(citing), false) = (citing, claims.contains_key(&edge.statement())) {
+                if let Some(citing) = citing {
+                    self.entity(edge.from(), citing)?;
+                    if let StepFar::Entity(entity) = edge.to() {
+                        self.entity(*entity, citing)?;
+                    }
+                }
+                if let (Some(citing), Some(statement)) = (
+                    citing,
+                    edge.statement().filter(|id| !claims.contains_key(id)),
+                ) {
                     let proof = edge.proof().iter().find(|witness| {
                         witness
                             .source()
@@ -2240,10 +2252,10 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
                             .map_err(index_error)?;
                             self.describe_claim(visible, citing)?
                         }
-                        None => self.claim(edge.statement(), citing)?,
+                        None => self.claim(statement, citing)?,
                     };
                     if let Some(claim) = claim {
-                        claims.insert(edge.statement(), claim);
+                        claims.insert(statement, claim);
                     }
                 }
                 let far = match edge.to() {

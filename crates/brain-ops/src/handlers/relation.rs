@@ -1,7 +1,7 @@
 //! Exact-space relation reads and relation-create request validation.
 
 use brain_core::nodes::relation::{ValidityFilter, ValidityInterval};
-use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
+use brain_core::{Cardinality, EntityId, MemoryId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::filter::RelationFilter;
 use brain_metadata::relation::ops::{relation_get_scoped, relation_page, RelationOpError};
 use brain_metadata::relation::qnames::RelationTypeQnames;
@@ -789,7 +789,35 @@ pub fn relation_evidence(
     let assertions = AssertionProjection::Relation(r.id)
         .sources(rtxn, listed, MAX_RELATION_EVIDENCE_SOURCES)
         .map_err(|error| OpError::Internal(format!("relation evidence: {error}")))?;
-    Ok(RelationEvidence::new(&r.evidence, &assertions))
+    let mut evidence = RelationEvidence::new(&r.evidence, &assertions);
+    evidence.assertion_times = cited_assertion_times(
+        rtxn,
+        AssertionProjection::Relation(r.id),
+        listed.iter().copied(),
+        MAX_RELATION_EVIDENCE_SOURCES,
+    )?;
+    Ok(evidence)
+}
+
+pub fn cited_assertion_times(
+    txn: &redb::ReadTransaction,
+    row: AssertionProjection,
+    sources: impl IntoIterator<Item = MemoryId>,
+    limit: usize,
+) -> Result<Vec<brain_protocol::ops::statement::CitedAssertionTime>, OpError> {
+    row.cited_times(txn, sources, limit)
+        .map_err(|error| OpError::Internal(format!("assertion time: {error}")))
+        .map(|times| {
+            times
+                .into_iter()
+                .map(|time| brain_protocol::ops::statement::CitedAssertionTime {
+                    assertion_id: time.assertion,
+                    citation: time.citation,
+                    time: time.time,
+                    recorded_at_unix_nanos: time.recorded_at_unix_nanos,
+                })
+                .collect()
+        })
 }
 
 /// BLAKE3 over the canonical RELATION_CREATE request fields. Excludes

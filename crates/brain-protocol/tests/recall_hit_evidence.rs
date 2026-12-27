@@ -636,7 +636,9 @@ fn retriever_decode_refuses_unknown_discriminants() {
 
 fn path_edge(from: EntityRefWire, to: ClaimValueWire, memory_id: u128) -> PathEdgeWire {
     PathEdgeWire {
-        statement: [0x5a; 16],
+        evidence: brain_protocol::ops::memory::PathEdgeEvidenceWire::Claim {
+            statement_id: [0x5a; 16],
+        },
         relation: ClaimRelationWire {
             label: "prescribes".into(),
             class: RelationClassWire::Sense,

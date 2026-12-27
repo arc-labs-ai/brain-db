@@ -104,6 +104,7 @@ impl RawGraphRow for RelationMetadata {
         before: Option<&Self>,
         after: Option<&Self>,
     ) -> Result<(), StorageError> {
+        crate::relation::refile_assertion_edges(txn, *key, before, after)?;
         let before = relation_contributions(before);
         let after = relation_contributions(after);
         if before == after {

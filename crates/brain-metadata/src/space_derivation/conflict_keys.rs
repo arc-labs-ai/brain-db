@@ -166,8 +166,8 @@ pub fn result_keys(
         for edge in &effects.edges {
             let relation = match (&edge.relation, &named) {
                 (ProjectedRelation::Declared(id), _) => id.raw().to_le_bytes().to_vec(),
-                (ProjectedRelation::Related(_), Some(name)) => name.as_str().as_bytes().to_vec(),
-                (ProjectedRelation::Related(_), None) => Vec::new(),
+                (ProjectedRelation::Sense, Some(name)) => name.as_str().as_bytes().to_vec(),
+                (ProjectedRelation::Sense, None) => Vec::new(),
             };
             set.write(edge_key(&relation, edge.from, edge.to));
         }

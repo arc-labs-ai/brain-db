@@ -877,8 +877,14 @@ fn seed_event_assertions(
             )],
         )
         .expect("event fixture");
-        EventPosting::publish_assertion(&txn, scope, &event, assertion, Some(bounds))
-            .expect("publish assertion posting");
+        EventPosting::publish_assertion(
+            &txn,
+            scope,
+            &event,
+            assertion,
+            EventPostingTime::new(assertion, Some(bounds)).unwrap(),
+        )
+        .expect("publish assertion posting");
     }
     let keys = fixture_payload_keys(path, identity, source_row.subject());
     SpaceAssertionTable::for_generation(identity, scope.namespace(), &keys)

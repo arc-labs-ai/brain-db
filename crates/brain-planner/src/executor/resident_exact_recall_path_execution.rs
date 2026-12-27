@@ -1,8 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use brain_core::time::Span;
+use brain_core::nodes::{AssertionTimeAxis, AssertionTimeBound, ProjectedAssertionTime};
+use brain_core::time::{Span, TimePoint};
+use brain_core::RelationId;
 use brain_core::{StatementObject, StatementValue};
+use brain_metadata::query_access::IndexKey;
+use brain_metadata::relation::{
+    seek_assertion_edges, AssertionEdgeEnd, AssertionEdgePrefix, AssertionEdgeSeek,
+};
 use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
 use brain_metadata::statement::resolve::{modality_byte, polarity_byte};
 use brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE;
@@ -13,13 +19,16 @@ use brain_metadata::{MentionPayload, StepEnd, StepFar, VersionRow};
 
 use super::super::required::{enroll_source, ClaimBindings};
 use super::super::*;
-use super::{PathAnchor, PathEdge, WalkCompletion, WalkPath, WalkReport, WalkStop};
+use super::{
+    AssertionPathEdge, PathAnchor, PathEdge, PathEvidence, WalkCompletion, WalkPath, WalkReport,
+    WalkStop,
+};
 use crate::query::{
     present_alternatives, read_error, AdmittedRow, IdentityType, IncompleteCause, IncompleteReason,
     JoinKind, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
     QueryStop, ReadFailure, ReadGrant, ReadRequest, RelationOccurrence, RowAccessCatalog,
     RowIdentity, RowOperator, RowPhysicalRange, RowPlan, RowPull, RowSource, RowStep, Scalar,
-    ScalarType, ScopedSeek, SeekConstraint, TimeAxis, VersionedRow, Witness, WorkBudget,
+    ScalarType, ScopedSeek, SeekConstraint, TimeAxis, TimeRange, VersionedRow, Witness, WorkBudget,
 };
 
 pub fn execute_paths(
@@ -173,7 +182,7 @@ impl PathShape {
             enroll_source(source, ClaimBindings::Stored, catalog, memory, budget)?;
             match source.name() {
                 // protocol-token: the logical edge relation in a path plan.
-                "claims" => {
+                "assertion relations" | "path literal claims" => {
                     memory.grow(std::mem::size_of::<RelationOccurrence>())?;
                     edges.push(source.occurrence());
                 }
@@ -270,7 +279,7 @@ impl RowSource for PathRead<'_, '_> {
     fn open<'a>(
         &'a self,
         request: ReadRequest<'a, '_>,
-        _: &mut WorkBudget,
+        budget: &mut WorkBudget,
     ) -> Result<Box<dyn RowPull + 'a>, PullError> {
         let range = self
             .catalog
@@ -298,43 +307,51 @@ impl RowSource for PathRead<'_, '_> {
             .edges
             .iter()
             .position(|occurrence| *occurrence == request.source().occurrence());
-        let mut input = ScopedSeek::pull_effective(
-            self.recall.scoped(),
-            key,
-            request.contract(),
-            move |admitted, row, budget| match admitted {
-                AdmittedRow::Claim(claim) => self.claim(claim, row, budget),
-                AdmittedRow::Entity(visible) => {
-                    let VersionRow::Entity(id) = visible.id().row() else {
-                        return Err(QueryFault::InvalidVersion.into());
-                    };
-                    row.push(&entity_value(id))?;
-                    if let Some(class) = class {
-                        let scope = self.recall.scope();
-                        budget.charge(1)?;
-                        if visible.row().entity_type().raw() != class
-                            && self
-                                .recall
-                                .transaction()
-                                .open_table(CLASSES_BY_ENTITY_TABLE)
-                                .map_err(read_fault)?
-                                .get((
-                                    scope.namespace_id,
-                                    scope.space_id_bytes,
-                                    id.to_bytes(),
-                                    class,
-                                ))
-                                .map_err(read_fault)?
-                                .is_none()
-                        {
-                            return Ok(false);
+        let mut input: Box<dyn RowPull + 'a> = match key {
+            IndexKey::AssertionRelations => self.open_relations(None, request, budget)?,
+            IndexKey::AssertionEndpoint {
+                end,
+                entity,
+                predicate,
+            } => self.open_relations(Some((end, entity, predicate)), request, budget)?,
+            _ => Box::new(ScopedSeek::pull_effective(
+                self.recall.scoped(),
+                key,
+                request.contract(),
+                move |admitted, row, budget| match admitted {
+                    AdmittedRow::Claim(claim) => self.claim(claim, row, budget),
+                    AdmittedRow::Entity(visible) => {
+                        let VersionRow::Entity(id) = visible.id().row() else {
+                            return Err(QueryFault::InvalidVersion.into());
+                        };
+                        row.push(&entity_value(id))?;
+                        if let Some(class) = class {
+                            let scope = self.recall.scope();
+                            budget.charge(1)?;
+                            if visible.row().entity_type().raw() != class
+                                && self
+                                    .recall
+                                    .transaction()
+                                    .open_table(CLASSES_BY_ENTITY_TABLE)
+                                    .map_err(read_fault)?
+                                    .get((
+                                        scope.namespace_id,
+                                        scope.space_id_bytes,
+                                        id.to_bytes(),
+                                        class,
+                                    ))
+                                    .map_err(read_fault)?
+                                    .is_none()
+                            {
+                                return Ok(false);
+                            }
+                            row.push(&Scalar::Unsigned(u64::from(class)))?;
                         }
-                        row.push(&Scalar::Unsigned(u64::from(class)))?;
+                        Ok(true)
                     }
-                    Ok(true)
-                }
-            },
-        );
+                },
+            )),
+        };
         {
             let mut report = self.report.borrow_mut();
             report.reads += 1;
@@ -412,29 +429,73 @@ impl RowSource for PathRead<'_, '_> {
         });
         for group in &mut groups {
             let version = group[0].row();
-            let id = StatementId::from_bytes(version.id);
-            let claim = super::super::statements::reopen_proof_claim(
-                self.recall.scoped(),
-                version,
-                None,
-                &mut ReadGrant::new(budget)?,
-            )?;
-            let subject = claim
-                .subject()
-                .as_entity()
-                .ok_or(QueryFault::SourceContract)?;
-            let (end, to) = if from == subject {
-                let far = match claim.object() {
-                    StatementObject::Entity(entity) => StepFar::Entity(*entity),
-                    StatementObject::Value(value) => StepFar::Value(StoredValue::of(value)),
-                    _ => return Err(QueryFault::SourceContract.into()),
-                };
-                (StepEnd::Subject, far)
-            } else {
-                if !matches!(claim.object(), StatementObject::Entity(id) if *id == from) {
-                    return Err(QueryFault::SourceContract.into());
+            let (stored, predicate, subject, object, support) = match version.kind {
+                IdentityType::Relation => {
+                    let id = RelationId::from_bytes(version.id);
+                    let read = self.recall.scoped();
+                    let relation = read
+                        .relation(id, &mut ReadGrant::new(budget)?)
+                        .map_err(read_error)?
+                        .ok_or(QueryFault::InvalidVersion)?;
+                    let (from, to) = relation
+                        .entity_endpoints()
+                        .ok_or(QueryFault::SourceContract)?;
+                    let label = relation.open_label().ok_or(QueryFault::SourceContract)?;
+                    let predicate = label.predicate.ok_or(QueryFault::SourceContract)?;
+                    let source = group[0].source().ok_or(QueryFault::InvalidVersion)?;
+                    let packed =
+                        self.relation_time(id, MemoryId::from_be_bytes(source.id), budget)?;
+                    let time = packed.projected().map_err(|_| QueryFault::SourceContract)?;
+                    let edge = PathEvidence::Relation(Box::new(AssertionPathEdge {
+                        id,
+                        from_role: label.source_role.ok_or(QueryFault::SourceContract)?,
+                        to_role: label.role.ok_or(QueryFault::SourceContract)?,
+                        time,
+                    }));
+                    (
+                        edge,
+                        predicate,
+                        from,
+                        StepFar::Entity(to),
+                        f64::from(relation.confidence),
+                    )
                 }
+                IdentityType::Claim => {
+                    let id = StatementId::from_bytes(version.id);
+                    let claim = super::super::statements::reopen_proof_claim(
+                        self.recall.scoped(),
+                        version,
+                        None,
+                        &mut ReadGrant::new(budget)?,
+                    )?;
+                    let subject = claim
+                        .subject()
+                        .as_entity()
+                        .ok_or(QueryFault::SourceContract)?;
+                    let far = match claim.object() {
+                        StatementObject::Entity(entity) => StepFar::Entity(*entity),
+                        StatementObject::Value(value) => StepFar::Value(StoredValue::of(value)),
+                        _ => return Err(QueryFault::SourceContract.into()),
+                    };
+                    let support = f64::from(claim.evidence().count().max(1));
+                    let score = f64::from(claim.row().confidence.clamp(0.0, 1.0)) * support
+                        / (support + 1.0);
+                    (
+                        PathEvidence::Claim(id),
+                        PredicateId::from(claim.row().predicate_id),
+                        subject,
+                        far,
+                        score,
+                    )
+                }
+                _ => return Err(QueryFault::InvalidVersion.into()),
+            };
+            let (end, to) = if from == subject {
+                (StepEnd::Subject, object)
+            } else if object == StepFar::Entity(from) {
                 (StepEnd::Object, StepFar::Entity(subject))
+            } else {
+                return Err(QueryFault::SourceContract.into());
             };
             let evidence: Vec<_> = group
                 .iter()
@@ -458,8 +519,8 @@ impl RowSource for PathRead<'_, '_> {
             }
             last_source = next_source;
             path.edges.push(PathEdge {
-                statement: id,
-                predicate: PredicateId::from(claim.row().predicate_id),
+                row: stored,
+                predicate,
                 end,
                 from,
                 to,
@@ -467,9 +528,7 @@ impl RowSource for PathRead<'_, '_> {
                 proof: group.to_vec(),
                 truncated: omitted || refused,
             });
-            let support = f64::from(claim.evidence().count().max(1));
-            path.score *=
-                f64::from(claim.row().confidence.clamp(0.0, 1.0)) * support / (support + 1.0);
+            path.score *= support;
             match path.edges.last().expect("edge just appended").to {
                 StepFar::Entity(entity) => from = entity,
                 StepFar::Value(_) => break,
@@ -499,6 +558,136 @@ impl RowSource for PathRead<'_, '_> {
 }
 
 impl PathRead<'_, '_> {
+    fn open_relations<'a>(
+        &'a self,
+        endpoint: Option<(AssertionEdgeEnd, EntityId, Option<PredicateId>)>,
+        request: ReadRequest<'a, '_>,
+        budget: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        budget.charge(1)?;
+        let read = self.recall.scoped();
+        let contract = request.contract();
+        let occurrence = request.source().occurrence();
+        let mut candidates = seek_assertion_edges(
+            read.transaction(),
+            read.scope(),
+            endpoint.map(|(end, entity, predicate)| {
+                AssertionEdgeSeek::new(
+                    end,
+                    entity,
+                    predicate.map_or(
+                        AssertionEdgePrefix::Endpoint,
+                        AssertionEdgePrefix::Predicate,
+                    ),
+                )
+            }),
+        )
+        .map_err(read_error)?;
+        Ok(Box::new(move |budget: &mut WorkBudget| {
+            loop {
+                budget.charge(1)?;
+                let Some(id) = candidates.next().transpose().map_err(read_fault)? else {
+                    return Ok(RowStep::Exhausted);
+                };
+                budget.candidate()?;
+                let Some(record) = read
+                    .relation(id, &mut ReadGrant::new(budget)?)
+                    .map_err(read_error)?
+                else {
+                    continue;
+                };
+                if !matches!(
+                    record.polarity(),
+                    brain_core::nodes::assertion::Polarity::Affirmed
+                ) || !matches!(
+                    record.modality(),
+                    brain_core::nodes::assertion::Modality::Actual
+                        | brain_core::nodes::assertion::Modality::Habitual
+                ) {
+                    continue;
+                }
+                let Some((from, to)) = record.entity_endpoints() else {
+                    continue;
+                };
+                let Some(label) = record.open_label() else {
+                    continue;
+                };
+                let Some(predicate) = label.predicate.filter(|_| label.source_role.is_some())
+                else {
+                    continue;
+                };
+                if endpoint.is_some_and(|(end, entity, expected)| {
+                    let actual = match end {
+                        AssertionEdgeEnd::From => from,
+                        AssertionEdgeEnd::To => to,
+                    };
+                    entity != actual || expected.is_some_and(|expected| predicate != expected)
+                }) {
+                    continue;
+                }
+                // Assertion edges have one originating memory, which must be admitted at this pin.
+                let Some(&source) = record.evidence_inline.first() else {
+                    continue;
+                };
+                let memory = MemoryId::from_be_bytes(source);
+                let Some(source) = read
+                    .admitted_source_version(memory, &mut ReadGrant::new(budget)?)
+                    .map_err(read_error)?
+                else {
+                    continue;
+                };
+                let Some(identity) = read
+                    .visible_version(VersionRow::Relation(id), &mut ReadGrant::new(budget)?)
+                    .map_err(read_error)?
+                else {
+                    continue;
+                };
+                let version = VersionedRow {
+                    scope: self.scope,
+                    kind: IdentityType::Relation,
+                    id: id.to_bytes(),
+                    recorded_from: identity.recorded_from(),
+                };
+                let packed = self.relation_time(id, memory, budget)?;
+                let time = packed.projected().map_err(|_| QueryFault::SourceContract)?;
+                let source = VersionedRow {
+                    scope: self.scope,
+                    kind: IdentityType::Memory,
+                    id: memory.to_be_bytes(),
+                    recorded_from: source.recorded_from(),
+                };
+                let span = packed.citation().map_err(|_| QueryFault::SourceContract)?;
+                let mut row = ProjectedRow::new(contract, budget)?;
+                row.push(&Scalar::Identity(IdentityType::Relation, version.id))?;
+                row.push(&entity_value(from))?;
+                row.push(&entity_value(to))?;
+                row.push(&Scalar::Unsigned(u64::from(predicate.raw())))?;
+                row.text(&label.text)?;
+                row.push(&Scalar::Null(ScalarType::Text))?;
+                row.push(&as_event_interval(time))?;
+                row.witness(
+                    Witness::new(occurrence, version, source, span).map_err(QueryFault::from)?,
+                    budget,
+                )?;
+                return row.finish(RowIdentity::Stored(version)).map(RowStep::Row);
+            }
+        }))
+    }
+
+    fn relation_time(
+        &self,
+        id: RelationId,
+        source: MemoryId,
+        budget: &mut WorkBudget,
+    ) -> Result<brain_metadata::EventPostingTime, PullError> {
+        budget.charge(1)?;
+        brain_metadata::AssertionProjection::Relation(id)
+            .time_for_source(self.recall.transaction(), source, |_| true)
+            .map_err(|error| read_error(Box::new(error).into()))?
+            .map(|(_, time)| time)
+            .ok_or_else(|| QueryFault::InvalidVersion.into())
+    }
+
     fn claim(
         &self,
         claim: &VisibleClaim,
@@ -550,13 +739,15 @@ impl PathRead<'_, '_> {
         } else {
             row.push(&Scalar::Null(ScalarType::Text))?;
         }
-        row.push(
-            &header
-                .event_at_unix_nanos
-                .map_or(Scalar::Null(ScalarType::Time(TimeAxis::Event)), |time| {
-                    Scalar::Time(TimeAxis::Event, time)
-                }),
-        )?;
+        let interval = header.occurred().and_then(|time| {
+            let start = time.start_after_epoch()?;
+            let end = time.end_unix_nanos().map(u64::try_from).transpose().ok()?;
+            TimeRange::new(TimeAxis::Event, Some(start), end).ok()
+        });
+        row.push(&interval.map_or(
+            Scalar::Null(ScalarType::Interval(TimeAxis::Event)),
+            Scalar::Interval,
+        ))?;
         let occurrence = row.contract().occurrences()[0];
         let samples = &claim.evidence().sample()[..claim
             .evidence()
@@ -637,4 +828,25 @@ impl PathRead<'_, '_> {
             .ok()
             .map(|payload| brain_core::word_set(&payload.spelling)))
     }
+}
+
+fn as_event_interval(time: ProjectedAssertionTime) -> Scalar {
+    let unknown = Scalar::Null(ScalarType::Interval(TimeAxis::Event));
+    let ProjectedAssertionTime::Stated {
+        axis: AssertionTimeAxis::Occurred,
+        bounds,
+        ..
+    } = time
+    else {
+        return unknown;
+    };
+    let endpoint = |bound| match bound {
+        AssertionTimeBound::Known(TimePoint::Instant(value)) => u64::try_from(value).ok().map(Some),
+        AssertionTimeBound::Open => Some(None),
+        _ => None,
+    };
+    endpoint(bounds.start())
+        .zip(endpoint(bounds.end()))
+        .and_then(|(start, end)| TimeRange::new(TimeAxis::Event, start, end).ok())
+        .map_or(unknown, Scalar::Interval)
 }

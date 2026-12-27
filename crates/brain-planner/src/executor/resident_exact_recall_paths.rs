@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use brain_core::{EntityId, MemoryId, PredicateId, StatementId};
+use brain_core::nodes::{relation::RelationRole, ProjectedAssertionTime};
+use brain_core::{EntityId, MemoryId, PredicateId, RelationId, StatementId};
 use brain_metadata::{RefusalCounts, StepEnd, StepFar};
 
 /// The admitted operand that anchors a path.
@@ -34,10 +35,39 @@ pub enum WalkStop {
     KindMismatch,
 }
 
-/// One claim a path crossed.
+/// The stored proof of a relation or a terminal literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathEvidence {
+    Relation(Box<AssertionPathEdge>),
+    Claim(StatementId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssertionPathEdge {
+    id: RelationId,
+    from_role: RelationRole,
+    to_role: RelationRole,
+    time: ProjectedAssertionTime,
+}
+
+impl AssertionPathEdge {
+    pub const fn id(&self) -> RelationId {
+        self.id
+    }
+
+    pub const fn roles(&self) -> (&RelationRole, &RelationRole) {
+        (&self.from_role, &self.to_role)
+    }
+
+    pub const fn time(&self) -> ProjectedAssertionTime {
+        self.time
+    }
+}
+
+/// One stored witness a path crossed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathEdge {
-    statement: StatementId,
+    row: PathEvidence,
     predicate: PredicateId,
     end: StepEnd,
     from: EntityId,
@@ -49,8 +79,15 @@ pub struct PathEdge {
 
 impl PathEdge {
     #[must_use]
-    pub const fn statement(&self) -> StatementId {
-        self.statement
+    pub const fn statement(&self) -> Option<StatementId> {
+        match self.row {
+            PathEvidence::Claim(id) => Some(id),
+            PathEvidence::Relation(_) => None,
+        }
+    }
+
+    pub const fn stored(&self) -> &PathEvidence {
+        &self.row
     }
 
     #[must_use]

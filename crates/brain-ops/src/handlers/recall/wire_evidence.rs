@@ -299,14 +299,30 @@ fn path_view(
 ) -> Option<Result<PathView, EvidenceBoundError>> {
     let labels = evidence.labels();
     let mut edges = Capped::default();
+    use brain_planner::executor::PathEvidence;
+    use brain_protocol::ops::memory::{AssertionPathEdgeWire, PathEdgeEvidenceWire};
+
     for edge in path.edges() {
-        let claim = evidence.claim(edge.statement())?;
+        let witness = match edge.stored() {
+            PathEvidence::Claim(id) => PathEdgeEvidenceWire::Claim {
+                statement_id: id.to_bytes(),
+            },
+            PathEvidence::Relation(edge) => {
+                let (from_role, to_role) = edge.roles();
+                PathEdgeEvidenceWire::AssertionRelation(Box::new(AssertionPathEdgeWire {
+                    relation_id: edge.id().to_bytes(),
+                    from_role: from_role.clone(),
+                    to_role: to_role.clone(),
+                    time: edge.time(),
+                }))
+            }
+        };
         let to = match edge.to() {
             StepFar::Entity(entity) => claim_value(&StatementObject::Entity(*entity), "", labels),
-            StepFar::Value(_) => claim_value(&claim.value, "", labels),
+            StepFar::Value(_) => claim_value(&evidence.claim(edge.statement()?)?.value, "", labels),
         };
         let wire = PathEdgeWire {
-            statement: edge.statement().to_bytes(),
+            evidence: witness,
             relation: relation(edge.predicate(), labels)?,
             direction: match edge.end() {
                 StepEnd::Subject => PathDirectionWire::Forward,

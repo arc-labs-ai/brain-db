@@ -501,36 +501,55 @@ pub struct RelationMetadata {
 
 /// An open label as stored: text, definition, the projected role's slot tag
 /// and name, and the canonical predicate the edge states.
-type StoredOpenLabel = (String, String, Option<(u8, Option<String>)>, Option<u32>);
+pub type StoredRole = (u8, Option<String>);
+type StoredOpenLabel = (
+    String,
+    String,
+    Option<StoredRole>,
+    Option<StoredRole>,
+    Option<u32>,
+);
+
+fn stored_role(role: &RelationRole) -> StoredRole {
+    (role.slot().tag(), role.name().map(str::to_owned))
+}
+
+fn open_role((tag, name): &StoredRole) -> Option<RelationRole> {
+    RelationRole::new(
+        GenericRelationSlot::from_tag(*tag)?,
+        name.as_deref().map(Into::into),
+    )
+    .ok()
+}
 
 fn stored_open_label(label: &OpenRelationLabel) -> StoredOpenLabel {
     (
         label.text.clone(),
         label.definition.clone(),
-        label
-            .role
-            .as_ref()
-            .map(|role| (role.slot().tag(), role.name().map(str::to_owned))),
+        label.role.as_ref().map(stored_role),
+        label.source_role.as_ref().map(stored_role),
         label.predicate.map(PredicateId::raw),
     )
 }
 
 impl RelationMetadata {
+    pub fn assertion_roles(&self) -> Option<(u32, &StoredRole, &StoredRole)> {
+        let (_, _, to, from, predicate) = self.open_label.as_ref()?;
+        Some(((*predicate)?, from.as_ref()?, to.as_ref()?))
+    }
+
     pub fn open_label(&self) -> Option<OpenRelationLabel> {
         self.open_label
             .as_ref()
-            .map(|(text, definition, role, predicate)| OpenRelationLabel {
-                text: text.clone(),
-                definition: definition.clone(),
-                role: role.as_ref().and_then(|(tag, name)| {
-                    RelationRole::new(
-                        GenericRelationSlot::from_tag(*tag)?,
-                        name.as_deref().map(Into::into),
-                    )
-                    .ok()
-                }),
-                predicate: predicate.map(PredicateId::from),
-            })
+            .map(
+                |(text, definition, role, source_role, predicate)| OpenRelationLabel {
+                    text: text.clone(),
+                    definition: definition.clone(),
+                    role: role.as_ref().and_then(open_role),
+                    source_role: source_role.as_ref().and_then(open_role),
+                    predicate: predicate.map(PredicateId::from),
+                },
+            )
     }
 
     /// Whether the row's label names the same relation as `label`: projected
@@ -783,6 +802,7 @@ mod qualification_codec {
         Required,
         Counterfactual,
         Recommended,
+        Asked,
     }
 
     impl From<ModalityTag> for Modality {
@@ -800,6 +820,7 @@ mod qualification_codec {
                 ModalityTag::Required => Self::Required,
                 ModalityTag::Counterfactual => Self::Counterfactual,
                 ModalityTag::Recommended => Self::Recommended,
+                ModalityTag::Asked => Self::Asked,
             }
         }
     }

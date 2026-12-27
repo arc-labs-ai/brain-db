@@ -82,6 +82,9 @@ pub struct OpenRelationLabel {
     /// Email “Ana is the lead at Vega” → `role={slot: qualifier, name: organization}` on the edge to Vega.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RelationRole>,
+    /// The source endpoint’s role when the edge projects an assertion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_role: Option<RelationRole>,
     /// The canonical predicate the edge states: the predicate its
     /// assertion's statement is filed under (the declared predicate, the
     /// stated property, or the space's open predicate for the sense). Two
@@ -110,6 +113,7 @@ impl OpenRelationLabel {
             text,
             definition,
             role: None,
+            source_role: None,
             predicate: None,
         })
     }
@@ -127,6 +131,12 @@ impl OpenRelationLabel {
             predicate: Some(predicate),
             ..Self::new(text, definition)?
         })
+    }
+
+    /// Preserve the ordered role bindings of an assertion edge.
+    pub fn with_source_role(mut self, role: RelationRole) -> Self {
+        self.source_role = Some(role);
+        self
     }
 
     /// Whether the edge reads the same from either endpoint. Only a
@@ -150,7 +160,9 @@ impl OpenRelationLabel {
     #[must_use]
     pub fn same_relation(&self, other: &Self) -> bool {
         match (self.predicate, other.predicate) {
-            (Some(left), Some(right)) => left == right && self.role == other.role,
+            (Some(left), Some(right)) => {
+                left == right && self.role == other.role && self.source_role == other.source_role
+            }
             _ => self == other,
         }
     }
@@ -241,6 +253,14 @@ pub enum GenericRelationSlot {
     Origin = 5,
     /// A labelled qualifier; its label names the role.
     Qualifier = 6,
+    Subject = 7,
+    Content = 8,
+    About = 9,
+    Time = 10,
+    Reason = 11,
+    Manner = 12,
+    Condition = 13,
+    Quantity = 14,
 }
 
 impl GenericRelationSlot {
@@ -266,6 +286,25 @@ impl GenericRelationSlot {
         })
     }
 
+    /// The exact role or circumstance in a sealed assertion.
+    #[must_use]
+    pub const fn of_binding(slot: StructuralSlot) -> Self {
+        match slot {
+            StructuralSlot::Subject => Self::Subject,
+            StructuralSlot::Content => Self::Content,
+            StructuralSlot::About => Self::About,
+            StructuralSlot::Time => Self::Time,
+            StructuralSlot::Reason => Self::Reason,
+            StructuralSlot::Manner => Self::Manner,
+            StructuralSlot::Condition => Self::Condition,
+            StructuralSlot::Quantity => Self::Quantity,
+            slot => match Self::from_structural_slot(slot) {
+                Some(role) => role,
+                None => unreachable!(),
+            },
+        }
+    }
+
     #[must_use]
     pub const fn structural_slot(self) -> StructuralSlot {
         match self {
@@ -276,6 +315,14 @@ impl GenericRelationSlot {
             Self::Location => StructuralSlot::Location,
             Self::Origin => StructuralSlot::Origin,
             Self::Qualifier => StructuralSlot::Qualifiers,
+            Self::Quantity => StructuralSlot::Quantity,
+            Self::Condition => StructuralSlot::Condition,
+            Self::Manner => StructuralSlot::Manner,
+            Self::Reason => StructuralSlot::Reason,
+            Self::Time => StructuralSlot::Time,
+            Self::About => StructuralSlot::About,
+            Self::Content => StructuralSlot::Content,
+            Self::Subject => StructuralSlot::Subject,
         }
     }
 
@@ -296,6 +343,14 @@ impl GenericRelationSlot {
             4 => Self::Location,
             5 => Self::Origin,
             6 => Self::Qualifier,
+            7 => Self::Subject,
+            8 => Self::Content,
+            9 => Self::About,
+            10 => Self::Time,
+            11 => Self::Reason,
+            12 => Self::Manner,
+            13 => Self::Condition,
+            14 => Self::Quantity,
             _ => return None,
         })
     }
@@ -587,8 +642,7 @@ impl Relation {
         self.open_label.as_ref().map(|label| label.text.as_str())
     }
 
-    /// The relation qualified as the assertion stating it, or `None` when the
-    /// assertion is asked: a question states no relation.
+    /// The polarity and modality of the projecting assertion.
     #[must_use]
     pub fn with_assertion_qualification(
         mut self,
@@ -614,7 +668,7 @@ impl Relation {
             AssertionModality::Permitted => Modality::Permitted,
             AssertionModality::Counterfactual => Modality::Counterfactual,
             AssertionModality::Recommended => Modality::Recommended,
-            AssertionModality::Asked => return None,
+            AssertionModality::Asked => Modality::Asked,
         };
         Some(self)
     }

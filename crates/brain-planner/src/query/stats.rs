@@ -37,6 +37,12 @@ pub enum RowAccessBounds<'a> {
 /// The storage coordinates supplied by an adapter for one relation occurrence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowAccessKey {
+    AssertionRelations,
+    AssertionEndpoint {
+        end: brain_metadata::relation::AssertionEdgeEnd,
+        entity: Var,
+        predicate: Option<Var>,
+    },
     Claims,
     Claim(Var),
     Predicate(Var),
@@ -70,10 +76,13 @@ impl RowAccessKey {
         let unsigned = |var| Some((var, ScalarType::Unsigned));
         let bytes = |var| Some((var, ScalarType::Bytes));
         match self {
-            Self::Claims | Self::Entities => [None, None],
+            Self::Claims | Self::Entities | Self::AssertionRelations => [None, None],
             Self::Claim(var) => [identity(var, IdentityType::Claim), None],
             Self::Predicate(var) => [unsigned(var), None],
             Self::RawEndpoint {
+                entity, predicate, ..
+            }
+            | Self::AssertionEndpoint {
                 entity, predicate, ..
             } => [
                 identity(entity, IdentityType::Entity),
@@ -126,6 +135,15 @@ impl RowAccessKey {
         };
         Some(match self {
             Self::Claims => IndexKey::Claims,
+            Self::AssertionRelations => IndexKey::AssertionRelations,
+            Self::AssertionEndpoint { end, predicate, .. } => IndexKey::AssertionEndpoint {
+                end,
+                entity: EntityId::from_bytes(id(0, IdentityType::Entity)?),
+                predicate: match predicate {
+                    Some(_) => Some(PredicateId::from(unsigned(1)?)),
+                    None => None,
+                },
+            },
             Self::Claim(_) => IndexKey::Claim(StatementId::from_bytes(id(0, IdentityType::Claim)?)),
             Self::Predicate(_) => IndexKey::Predicate(PredicateId::from(unsigned(0)?)),
             Self::RawEndpoint { end, predicate, .. } => IndexKey::Endpoint {

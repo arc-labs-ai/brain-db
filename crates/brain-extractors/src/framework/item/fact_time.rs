@@ -110,6 +110,7 @@ impl FactTime {
             .and_then(written_offset)
             .or_else(|| reference.and_then(|reference| created_offset(reference.at())))
             .map_or(Zone::Floating, Zone::Offset);
+        let mut positioned_by_reference = anchor.is_some();
         let repeats = rule.is_some() || recurrence == Recurrence::Recurring;
         let (value, precision, rule) = if repeats {
             let rule = rule.or_else(|| value.as_deref().and_then(RecurrenceRule::from_unspecified));
@@ -129,10 +130,12 @@ impl FactTime {
                     if let Some(day) =
                         weekday_from_reference(&value, at.value(), created_offset(at), side)
                     {
+                        positioned_by_reference = true;
                         Some(day)
                     } else {
                         match year_from_reference(&value, at.value(), created_offset(at), side) {
                             Some(dated) => {
+                                positioned_by_reference = true;
                                 notes.push(TimeNote::new(TimeYearFromReference, FactField::Value));
                                 Some(dated)
                             }
@@ -158,7 +161,13 @@ impl FactTime {
         match checked {
             Ok(time) => {
                 let explained = time
-                    .with_explanation(precision, anchor, reference.map(ReferenceTime::basis))
+                    .with_explanation(
+                        precision,
+                        anchor,
+                        reference
+                            .filter(|_| positioned_by_reference)
+                            .map(ReferenceTime::basis),
+                    )
                     .and_then(|time| match rule.clone() {
                         Some(rule) => time.with_rule(rule),
                         None => Ok(time),

@@ -954,10 +954,18 @@ pub fn relation_create_ordered(
     // writer read its predicate as holding the same both ways (`r.is_symmetric`
     // on a labelled edge: "Tom is Leah's friend"); the type's symmetry governs
     // an unlabelled association.
-    let is_symmetric = declared.is_symmetric
-        && r.open_label
-            .as_ref()
-            .is_none_or(|label| label.is_symmetric() || r.is_symmetric);
+    let projected = r
+        .open_label
+        .as_ref()
+        .is_some_and(|label| label.source_role.is_some());
+    let is_symmetric = if projected {
+        declared.is_symmetric || r.is_symmetric
+    } else {
+        declared.is_symmetric
+            && r.open_label
+                .as_ref()
+                .is_none_or(|label| label.is_symmetric() || r.is_symmetric)
+    };
 
     // Declared endpoint types are enforced on write, exactly like the
     // declared cardinality below. Checked before the symmetric
@@ -1018,6 +1026,18 @@ pub fn relation_create_ordered(
         let (a, b) = canonical_pair(to_insert.from_entity, to_insert.to_entity);
         to_insert.from_entity = a;
         to_insert.to_entity = b;
+    }
+
+    if projected {
+        insert_new_relation(
+            wtxn,
+            scope,
+            attribution,
+            session,
+            &to_insert,
+            now_unix_nanos,
+        )?;
+        return Ok((to_insert.id, None));
     }
 
     let RelationOrder::Origin {
@@ -1550,7 +1570,12 @@ fn resolve_endpoint_direction(
     }
 
     if let (Some(want_from), Some(want_to)) = (declared.from_type, declared.to_type) {
-        if want_from == to_actual && want_to == from_actual {
+        if want_from == to_actual
+            && want_to == from_actual
+            && r.open_label
+                .as_ref()
+                .is_none_or(|label| label.source_role.is_none())
+        {
             return Ok(EndpointDirection::Swapped);
         }
     }

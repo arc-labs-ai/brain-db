@@ -146,7 +146,7 @@
         "schema_version": 3,
         "valid_from_unix_nanos": 1767139200000000000,
         "valid_to_unix_nanos": 1767225600000000000,
-        "event_at_unix_nanos": 0,
+        "event_at_unix_nanos": null,
         "version": 1,
         "superseded_by": [
           146,
@@ -520,7 +520,7 @@
         "schema_version": 5,
         "valid_from_unix_nanos": 1767229200000000000,
         "valid_to_unix_nanos": 1768435200000000000,
-        "event_at_unix_nanos": 0,
+        "event_at_unix_nanos": null,
         "version": 3,
         "superseded_by": [
           0,

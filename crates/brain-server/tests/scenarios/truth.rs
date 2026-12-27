@@ -40,7 +40,7 @@ use crate::harness::{
 
 /// Whether a claim's validity window is still open.
 fn window_open(statement: &StatementView) -> bool {
-    matches!(statement.valid_to_unix_nanos, 0 | u64::MAX)
+    statement.valid_to_unix_nanos.is_none()
 }
 
 /// Whether a claim affirms its value as holding now: current, affirmed, open.

@@ -1509,8 +1509,9 @@ async fn generated_native_structured_and_cue_reads_follow_the_same_truth() {
                                 .proof
                                 .iter()
                                 .zip(path.edges())
-                                .all(|(proof, edge)| fixture.claims[&proof.fact].0
-                                    == edge.statement
+                                .all(|(proof, edge)| matches!(edge.evidence,
+                                    brain_protocol::ops::memory::PathEdgeEvidenceWire::Claim { statement_id }
+                                    if fixture.claims[&proof.fact].0 == statement_id)
                                     && edge
                                         .memories
                                         .iter()

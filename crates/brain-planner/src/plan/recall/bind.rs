@@ -763,7 +763,7 @@ impl Binder {
                     predicate,
                     Expr::Not(Box::new(Expr::IsNull(Operand::Field(fields.object)))),
                 ])),
-                fields.scan(self.scope)?,
+                fields.path_scan(self.scope, true)?,
             )?;
             input = RowPlan::new(
                 self.scope,
@@ -792,8 +792,13 @@ impl Binder {
         } else {
             span.literal_predicate(fields)
         };
-        let claims = filter(self.scope, predicate, fields.scan(self.scope)?)?;
-        let claims = self.event_filter(fields, claims, UnknownTime::Include)?;
+        let claims = filter(
+            self.scope,
+            predicate,
+            fields.path_scan(self.scope, span.stated_texts.is_empty())?,
+        )?;
+        let claims =
+            self.event_filter_with_form(fields, claims, UnknownTime::Include, TimeForm::Interval)?;
         let input = RowPlan::new(
             self.scope,
             RowOperator::Join {
@@ -824,12 +829,22 @@ impl Binder {
         input: RowPlan,
         unknown: UnknownTime,
     ) -> Result<RowPlan, RowPlanError> {
+        self.event_filter_with_form(fields, input, unknown, TimeForm::Point)
+    }
+
+    fn event_filter_with_form(
+        &self,
+        fields: ClaimFields,
+        input: RowPlan,
+        unknown: UnknownTime,
+        form: TimeForm,
+    ) -> Result<RowPlan, RowPlanError> {
         let Some(from) = self.time.event_from_unix_nanos else {
             return Ok(input);
         };
         let range = TimeRange::new(TimeAxis::Event, Some(from), None)?;
-        let predicate = OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Point)?
-            .with_unknown(unknown);
+        let predicate =
+            OccurrenceTimePredicate::new(fields.occurrence, range, form)?.with_unknown(unknown);
         filter(
             self.scope,
             Expr::OccurrenceTime(predicate, fields.event),
@@ -977,6 +992,38 @@ impl ClaimFields {
 
     fn scan(self, scope: QueryScope) -> Result<RowPlan, RowPlanError> {
         self.scan_claims(scope, Field::required(self.subject, ENTITY), None)
+    }
+
+    fn path_scan(self, scope: QueryScope, typed: bool) -> Result<RowPlan, RowPlanError> {
+        let kind = if typed {
+            IdentityType::Relation
+        } else {
+            IdentityType::Claim
+        };
+        let source = ReadSource::new(
+            if typed {
+                "assertion relations"
+            } else {
+                "path literal claims"
+            },
+            self.occurrence,
+            RowShape::new(vec![
+                Field::required(self.claim, ScalarType::Identity(kind)),
+                Field::required(self.subject, ENTITY),
+                Field::optional(self.object, ENTITY),
+                Field::required(self.predicate, ScalarType::Unsigned),
+                Field::required(self.label, ScalarType::Text),
+                Field::optional(self.text, ScalarType::Text),
+                Field::time(
+                    self.event,
+                    self.occurrence,
+                    TimeAxis::Event,
+                    TimeForm::Interval,
+                ),
+            ])?,
+            Vec::new(),
+        )?;
+        RowPlan::new(scope, RowOperator::Scan(source), Vec::new())
     }
 
     fn scan_claims(

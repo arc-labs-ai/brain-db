@@ -50,3 +50,6 @@ mod stages;
 mod time;
 #[path = "scenarios/truth.rs"]
 mod truth;
+
+#[path = "scenarios/typed_paths.rs"]
+mod typed_paths;

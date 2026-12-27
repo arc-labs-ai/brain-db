@@ -661,8 +661,8 @@ async fn one_fact_in_several_memories_is_one_relation_with_the_statement_times()
             assert_eq!(
                 (edge.valid_from_unix_nanos, edge.valid_to_unix_nanos),
                 (
-                    statement.valid_from_unix_nanos,
-                    statement.valid_to_unix_nanos
+                    statement.valid_from_unix_nanos.unwrap_or_default(),
+                    statement.valid_to_unix_nanos.unwrap_or_default()
                 ),
                 "relation and statement times agree: {edge:?} {statement:?}"
             );

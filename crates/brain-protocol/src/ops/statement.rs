@@ -529,6 +529,16 @@ use smallvec::SmallVec;
 // StatementView — read-side projection.
 // ---------------------------------------------------------------------------
 
+/// The interval and citation of a particular assertion witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CitedAssertionTime {
+    #[serde(with = "crate::ops::assertion_read::assertion_id")]
+    pub assertion_id: brain_core::nodes::assertion_derivation::AssertionId,
+    pub citation: brain_core::time::Span,
+    pub time: brain_core::nodes::ProjectedAssertionTime,
+    pub recorded_at_unix_nanos: u64,
+}
+
 /// Wire-domain projection of `brain_core::Statement`.
 /// Optional value-side fields collapse to sentinel zero (`[0; 16]` for
 /// ids, `0` for nanos) — same convention as `EntityView`.
@@ -572,9 +582,11 @@ pub struct StatementView {
     pub extractor_id: u32,
     pub extracted_at_unix_nanos: u64,
     pub schema_version: u32,
-    pub valid_from_unix_nanos: u64,
-    pub valid_to_unix_nanos: u64,
-    pub event_at_unix_nanos: u64,
+    pub valid_from_unix_nanos: Option<u64>,
+    pub valid_to_unix_nanos: Option<u64>,
+    pub event_at_unix_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertion_times: Vec<CitedAssertionTime>,
     /// When an event happened as its source states it (`"T10:05"`,
     /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
     /// instant; absent for a claim that is no event or states no time.
@@ -856,10 +868,11 @@ impl StatementView {
             extractor_id: s.extractor_id.raw(),
             extracted_at_unix_nanos: s.extracted_at_unix_nanos,
             schema_version: s.schema_version,
-            valid_from_unix_nanos: s.valid_from_unix_nanos.unwrap_or(0),
-            valid_to_unix_nanos: s.valid_to_unix_nanos.unwrap_or(0),
-            event_at_unix_nanos: s.event_at_unix_nanos.unwrap_or(0),
+            valid_from_unix_nanos: s.valid_from_unix_nanos,
+            valid_to_unix_nanos: s.valid_to_unix_nanos,
+            event_at_unix_nanos: s.event_at_unix_nanos,
             event_time: s.event_time.clone(),
+            assertion_times: Vec::new(),
             version: s.version,
             superseded_by: s
                 .superseded_by
@@ -955,9 +968,9 @@ impl StatementView {
             extractor_id: ExtractorId::from(self.extractor_id),
             extracted_at_unix_nanos: self.extracted_at_unix_nanos,
             schema_version: self.schema_version,
-            valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
-            valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
-            event_at_unix_nanos: opt_nz(self.event_at_unix_nanos),
+            valid_from_unix_nanos: self.valid_from_unix_nanos,
+            valid_to_unix_nanos: self.valid_to_unix_nanos,
+            event_at_unix_nanos: self.event_at_unix_nanos,
             event_time: self.event_time.clone(),
             // The view carries no occurred time.
             occurred: None,

@@ -6,9 +6,10 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::nodes::relation::RelationQualification;
 use brain_core::nodes::statement::{EvidenceSpan, FactObjectKey, FactValidationError};
 use brain_core::nodes::{
-    AnchorRelation, AssertionKind, AssertionTimeBound, AssertionTimeBounds, EpisodeId,
-    EventDistinctKey, EventId, EventIdentity, EventInterval, EventRecord, EventRole, EventTime,
-    EventTimeBasis, EventTimePrecision, Modality, OccurrenceStanding, Polarity, Recurrence,
+    AnchorRelation, AssertionKind, AssertionTimeAnchor, AssertionTimeAxis, AssertionTimeBound,
+    AssertionTimeBounds, EpisodeId, EventDistinctKey, EventId, EventIdentity, EventInterval,
+    EventRecord, EventRole, EventTime, EventTimeBasis, EventTimePrecision, Modality,
+    OccurrenceStanding, Polarity, ProjectedAssertionTime, Recurrence, ReferenceBasis,
     StatedInterval, UnresolvedEventTimeReason,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
@@ -114,7 +115,7 @@ const ANCHOR_RELATIONS: [AnchorRelation; 6] = [
 ];
 
 impl EventPostingTime {
-    pub const ENCODED_LEN: usize = 56;
+    pub const ENCODED_LEN: usize = 76;
     const ABSENT: [u8; Self::ENCODED_LEN] = [0; Self::ENCODED_LEN];
     const BOUND_TAG: u8 = 0b111;
     const CIVIL: u8 = 1 << 6;
@@ -125,10 +126,25 @@ impl EventPostingTime {
         row: AssertionRowRef<'_>,
         bounds: Option<AssertionTimeBounds>,
     ) -> StorageResult<Self> {
+        Self::with_reference(row, bounds, None)
+    }
+
+    pub fn with_reference(
+        row: AssertionRowRef<'_>,
+        bounds: Option<AssertionTimeBounds>,
+        reference: Option<TimePoint>,
+    ) -> StorageResult<Self> {
         let id = row.id();
         let mut bytes = Self::ABSENT;
+        bytes[48] = match row.assertion().kind() {
+            AssertionKind::Event => 0,
+            AssertionKind::State => 1,
+        };
         bytes[..8].copy_from_slice(&id.generation().get().to_le_bytes());
         bytes[8..12].copy_from_slice(&id.ordinal().to_le_bytes());
+        let citation = row.assertion().span();
+        bytes[68..72].copy_from_slice(&citation.start().to_le_bytes());
+        bytes[72..76].copy_from_slice(&citation.end().to_le_bytes());
         match (row.assertion().time(), bounds) {
             (None, None) => {}
             (Some(time), Some(bounds)) => {
@@ -168,6 +184,20 @@ impl EventPostingTime {
                     .position(|&precision| precision == time.precision())
                     .ok_or(crate::SpaceDerivationInvalid::Event)? as u8;
                 bytes[53] = flags;
+                if time.anchor().is_none() {
+                    bytes[49] = match time.explanation().and_then(|value| value.reference) {
+                        Some(ReferenceBasis::SaidAt) => 1,
+                        Some(ReferenceBasis::IngestedAt) => 2,
+                        None => 0,
+                    };
+                    if let Some(reference) = reference.filter(|_| bytes[49] != 0) {
+                        bytes[50] = match reference {
+                            TimePoint::Instant(_) => 1,
+                            TimePoint::Civil(_) => 2,
+                        };
+                        bytes[56..68].copy_from_slice(&Self::pack_bound(reference)?);
+                    }
+                }
             }
             _ => return Err(crate::SpaceDerivationInvalid::Event.into()),
         }
@@ -208,7 +238,8 @@ impl EventPostingTime {
         if value.ordinal() == 0 {
             return Err(corruption());
         }
-        value.event_time()?;
+        value.projected()?;
+        value.citation()?;
         Ok(value)
     }
 
@@ -230,17 +261,70 @@ impl EventPostingTime {
             .map_err(|_| corruption())
     }
 
+    pub fn citation(self) -> StorageResult<Span> {
+        Span::new(
+            u32::from_le_bytes(self.0[68..72].try_into().unwrap()),
+            u32::from_le_bytes(self.0[72..76].try_into().unwrap()),
+        )
+        .map_err(|_| corruption())
+    }
+
+    pub fn projected(self) -> StorageResult<ProjectedAssertionTime> {
+        let axis = match self.0[48] {
+            0 => AssertionTimeAxis::Occurred,
+            1 => AssertionTimeAxis::Valid,
+            _ => return Err(corruption()),
+        };
+        let Some(time) = self.event_time()? else {
+            return Ok(ProjectedAssertionTime::Unknown { axis });
+        };
+        let reference = match self.0[50] {
+            0 => None,
+            tag @ (1 | 2) => Some(Self::unpack_bound(
+                self.0[56..68].try_into().unwrap(),
+                tag == 2,
+            )?),
+            _ => return Err(corruption()),
+        };
+        let anchor = match (time.anchor, self.0[49], reference) {
+            (Some((ordinal, relation)), 0, None) => {
+                AssertionTimeAnchor::Assertion { ordinal, relation }
+            }
+            (None, 0, None) => AssertionTimeAnchor::Absolute,
+            (None, 1, reference) => AssertionTimeAnchor::SourceCreated(reference),
+            (None, 2, reference) => AssertionTimeAnchor::SourceRecorded(reference),
+            _ => return Err(corruption()),
+        };
+        Ok(ProjectedAssertionTime::Stated {
+            axis,
+            bounds: time.bounds,
+            precision: time.precision,
+            approximate: time.approximate,
+            anchor,
+        })
+    }
+
     pub fn event_time(self) -> StorageResult<Option<PostedAssertionTime>> {
         let bytes = &self.0;
         let flags = bytes[53];
         if flags == 0 {
-            return if bytes[12..].iter().all(|&byte| byte == 0) {
+            return if bytes[12..48]
+                .iter()
+                .chain(&bytes[49..68])
+                .all(|&byte| byte == 0)
+            {
                 Ok(None)
             } else {
                 Err(corruption())
             };
         }
-        if bytes[48..52] != [0; 4] || bytes[55] != 0 {
+        if bytes[48] > 1
+            || bytes[49] > 2
+            || bytes[50] > 2
+            || bytes[51] != 0
+            || bytes[55] != 0
+            || (bytes[50] == 0 && bytes[56..68] != [0; 12])
+        {
             return Err(corruption());
         }
         let civil = flags & Self::CIVIL != 0;
@@ -1399,11 +1483,13 @@ impl EventPosting {
         scope: RowScope,
         event: &EventRecord,
         row: AssertionRowRef<'_>,
-        bounds: Option<AssertionTimeBounds>,
+        packed: EventPostingTime,
     ) -> StorageResult<()> {
         let assertion = row.assertion();
         let span = assertion.span();
-        if assertion.kind() != AssertionKind::Event
+        if packed.assertion_id(row.id().memory_id())? != row.id()
+            || packed.citation()? != span
+            || assertion.kind() != AssertionKind::Event
             || assertion.nested()
             || event.witnesses().any(|(witness, _)| {
                 witness.memory_id() != row.id().memory_id()
@@ -1414,7 +1500,7 @@ impl EventPosting {
             return Err(crate::SpaceDerivationInvalid::Event.into());
         }
         let time = EventMemberTime::Assertion {
-            packed: EventPostingTime::new(row, bounds)?,
+            packed,
             qualifications: RelationQualification {
                 polarity: assertion.polarity(),
                 modality: assertion.modality(),

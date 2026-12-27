@@ -54,12 +54,32 @@ pub struct PathMemoryWire {
     pub quote: Option<OccurrenceQuote>,
 }
 
-/// One claim a path crossed.
+/// The stored row and temporal evidence of a path edge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PathEdgeEvidenceWire {
+    Claim {
+        #[serde(with = "crate::cbor::byte_array16")]
+        statement_id: WireUuid,
+    },
+    AssertionRelation(Box<AssertionPathEdgeWire>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssertionPathEdgeWire {
+    #[serde(with = "crate::cbor::byte_array16")]
+    pub relation_id: WireUuid,
+    pub from_role: brain_core::nodes::relation::RelationRole,
+    pub to_role: brain_core::nodes::relation::RelationRole,
+    pub time: brain_core::nodes::ProjectedAssertionTime,
+}
+
+/// One relation or terminal claim a path crossed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathEdgeWire {
-    #[serde(with = "crate::cbor::byte_array16")]
-    pub statement: WireUuid,
+    pub evidence: PathEdgeEvidenceWire,
     pub relation: ClaimRelationWire,
     pub direction: PathDirectionWire,
     pub from: EntityRefWire,

@@ -157,7 +157,9 @@ pub use premise::{
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
-pub use paths::{PathEdge, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop};
+pub use paths::{
+    PathEdge, PathEvidence, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop,
+};
 pub use relevance::Relevance;
 use relevance::{
     HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, StatementVectorReads,

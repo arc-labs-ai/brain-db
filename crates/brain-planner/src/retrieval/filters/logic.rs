@@ -130,9 +130,11 @@ pub fn posted_time_matches(
     let Some(time) = time else {
         return Ok(false);
     };
-    Ok(time
-        .event_time()?
-        .is_some_and(|time| assertion_time_matches(time.bounds, from, through)))
+    use brain_core::nodes::{AssertionTimeAxis, ProjectedAssertionTime};
+
+    Ok(matches!(time.projected()?, ProjectedAssertionTime::Stated {
+        axis: AssertionTimeAxis::Occurred, bounds, ..
+    } if assertion_time_matches(bounds, from, through)))
 }
 
 fn compare_time(left: TimePoint, right: TimePoint) -> Option<Ordering> {

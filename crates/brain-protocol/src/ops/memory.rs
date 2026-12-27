@@ -1376,8 +1376,10 @@ pub struct InspectStatementWire {
     pub kind: crate::ops::statement::StatementKindWire,
     pub confidence: f32,
     pub state: ClaimStateWire,
-    pub valid_from: u64,
+    pub valid_from: Option<u64>,
     pub valid_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertion_times: Vec<crate::ops::statement::CitedAssertionTime>,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub superseded_by: Option<WireUuid>,
     pub templated_questions: Vec<String>,
@@ -1406,8 +1408,10 @@ pub struct InspectRelationWire {
     pub predicate: String,
     #[serde(with = "crate::cbor::byte_array16")]
     pub object: WireUuid,
-    pub valid_from: u64,
+    pub valid_from: Option<u64>,
     pub valid_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertion_times: Vec<crate::ops::statement::CitedAssertionTime>,
     pub state: InspectRelationStateWire,
     /// Whether the source affirms the relation or denies it.
     #[serde(with = "crate::ops::assertion_read::PolarityCodec")]

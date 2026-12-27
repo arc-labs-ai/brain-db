@@ -8,9 +8,9 @@ pub use exact_recall::install_required_cue_proof_observer;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PremiseUncertainty,
-    PremiseWitness, PreparedVectorLane, RecallEvidence, RecallLaneMetrics, RecallPlanning,
-    RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises,
+    ExactRecallOutput, HitRowSource, PathEdge, PathEvidence, PlannedSpaceRecall,
+    PremiseUncertainty, PremiseWitness, PreparedVectorLane, RecallEvidence, RecallLaneMetrics,
+    RecallPlanning, RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises,
     ResidentProofDisposition, ResidentProofPage, ResidentProofPremise, ResidentProofRead,
     ResidentProofRequest, ResidentProofResult, ResidentRankedContext, VectorLaneOutcome,
     WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,

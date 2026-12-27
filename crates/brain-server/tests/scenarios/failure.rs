@@ -226,7 +226,10 @@ async fn time_words_without_a_value_keep_the_fact_with_an_unresolved_time() {
     let person = lab.entity("Ines Okafor").await;
     let claims = lab.claims_of(person.entity_id).await;
     assert_eq!(claims.len(), 1, "{claims:?}");
-    assert_eq!(claims[0].event_at_unix_nanos, 0, "no instant is invented");
+    assert_eq!(
+        claims[0].event_at_unix_nanos, None,
+        "no instant is invented"
+    );
     let assertions = lab.assertions(written.memory).await;
     let time = assertions[0]["circumstances"]
         .as_array()

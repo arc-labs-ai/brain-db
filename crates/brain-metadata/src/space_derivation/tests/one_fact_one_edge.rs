@@ -1,7 +1,3 @@
-//! One referent, one entity; one fact, one edge; reciprocal predicates read
-//! both ways; one start for present-tense claims — as a memory's facts
-//! project into the graph.
-
 use super::liveness::{citation, vocabulary, FixtureExtraction};
 use super::*;
 use crate::tables::relation::relation_from_metadata;
@@ -55,10 +51,9 @@ struct Circumstance {
     label: &'static str,
 }
 
-/// Sensor log, clinic and legal office: every fact placing the subject at
-/// the circumstance, and the association of the pair, are one edge.
+/// Distinct predicates can bind the same roles and entities.
 #[test]
-fn a_memory_placing_its_subject_in_one_circumstance_projects_one_edge() {
+fn distinct_assertions_about_the_same_endpoints_keep_their_own_senses() {
     let domains = [
         Circumstance {
             text: "Sensor T-12 in Warehouse B read 37.5 C and rose above the threshold.",
@@ -100,25 +95,28 @@ fn a_memory_placing_its_subject_in_one_circumstance_projects_one_edge() {
         ];
         input.push_association(roles);
         input.publish(&db, first, 10);
-        let [edge] = relations(&db)
-            .try_into()
-            .unwrap_or_else(|edges: Vec<_>| panic!("{}: {} edges", domain.label, edges.len()));
-        let label = edge.open_label.unwrap();
-        assert_eq!(label.text, domain.label);
-        assert_eq!(
-            label.role.unwrap().slot(),
-            GenericRelationSlot::Qualifier,
-            "{}",
-            domain.label
-        );
+        let edges = relations(&db);
+        assert_eq!(edges.len(), 3, "{}", domain.label);
+        let labels: Vec<_> = edges
+            .iter()
+            .filter_map(|edge| edge.open_label.as_ref())
+            .collect();
+        assert_eq!(labels.len(), edges.len());
+        for surface in domain.events {
+            assert!(
+                labels.iter().any(|label| {
+                    label.text == surface
+                        && label.role.as_ref().and_then(|role| role.name()) == Some(domain.label)
+                }),
+                "{surface}: {labels:?}"
+            );
+        }
     }
 }
 
-/// Friendship, paired equipment and a business partnership, each stated from
-/// one side in one memory and from the other in the next: one relation,
-/// readable from both. A directed predicate (reporting line) stays two.
+/// Reciprocity does not collapse two separately cited edges.
 #[test]
-fn a_reciprocal_predicate_is_one_relation_stated_from_either_side() {
+fn reciprocal_assertions_keep_each_original_direction_and_source() {
     let domains = [
         (
             ["Tom is Leah's friend.", "Leah is Tom's friend."],
@@ -164,23 +162,19 @@ fn a_reciprocal_predicate_is_one_relation_stated_from_either_side() {
                 input.publish(&db, memory_id, 10 + slot as u64);
             }
             let edges = relations(&db);
-            if symmetric {
-                let [edge] = edges.try_into().unwrap();
-                assert!(edge.is_symmetric, "{surface}");
-                assert_eq!(edge.evidence, vec![first, memory(2)], "{surface}");
-            } else {
-                assert_eq!(edges.len(), 2, "{surface}: a directed predicate");
-                assert!(edges.iter().all(|edge| !edge.is_symmetric));
-            }
+            assert_eq!(edges.len(), 2, "{surface}");
+            assert!(edges.iter().all(|edge| edge.is_symmetric == symmetric));
+            assert!(edges.iter().any(|edge| edge.evidence == [first]));
+            assert!(edges.iter().any(|edge| edge.evidence == [memory(2)]));
+            assert_eq!(edges[0].from_entity, edges[1].to_entity);
+            assert_eq!(edges[0].to_entity, edges[1].from_entity);
         }
     }
 }
 
-/// Friendship, paired equipment and a business partnership, each stated from
-/// both sides in one memory: the two facts' edges fold into one stored
-/// relation, which the derivation counts and publishes once.
+/// Both projections are counted when one memory supplies two assertions.
 #[test]
-fn two_edges_of_one_memory_folding_into_one_relation_count_once() {
+fn every_assertion_edge_of_one_memory_is_counted() {
     let domains = [
         (
             "Tom is Leah's friend and Leah is Tom's friend.",
@@ -210,13 +204,14 @@ fn two_edges_of_one_memory_folding_into_one_relation_count_once() {
         input.candidate(AssertionKind::State, surface, &[right, left]);
         let (mut applied, rows) = input.publish(&db, first, 10);
         assert_eq!(rows.assertions().len(), 2, "{surface}: both facts admitted");
-        let [edge] = relations(&db)
-            .try_into()
-            .unwrap_or_else(|edges: Vec<_>| panic!("{surface}: {} stored relations", edges.len()));
-        assert_eq!(applied.relations(), [edge.id], "{surface}");
+        let edges = relations(&db);
+        assert_eq!(edges.len(), 2, "{surface}");
+        assert!(edges
+            .iter()
+            .all(|edge| applied.relations().contains(&edge.id)));
         assert_eq!(
             applied.outcome().receipt().counts().relations,
-            1,
+            2,
             "{surface}"
         );
         let created: Vec<_> = applied
@@ -226,7 +221,7 @@ fn two_edges_of_one_memory_folding_into_one_relation_count_once() {
             .filter(|object| matches!(object, CommittedObject::RelationCreated { .. }))
             .cloned()
             .collect();
-        assert_eq!(created.len(), 1, "{surface}: {created:?}");
+        assert_eq!(created.len(), 2, "{surface}: {created:?}");
     }
 }
 
@@ -357,7 +352,7 @@ fn a_later_memory_naming_only_the_code_means_the_same_entity() {
 /// planned and later as done: one relation whose modality is the later
 /// statement's, the earlier kept on record as superseded.
 #[test]
-fn a_relation_restated_with_another_modality_is_one_relation_with_the_latest_modality() {
+fn relation_restatements_keep_each_sources_modality() {
     let domains = [
         (
             [
@@ -395,18 +390,16 @@ fn a_relation_restated_with_another_modality_is_one_relation_with_the_latest_mod
             let memory_id = if slot == 0 { first } else { memory(2) };
             input.publish(&db, memory_id, 10 + slot as u64);
         }
-        let [edge] = relations(&db)
-            .try_into()
-            .unwrap_or_else(|edges: Vec<_>| panic!("{surface}: {} current edges", edges.len()));
-        assert_eq!(
-            edge.modality,
-            brain_core::nodes::assertion::Modality::Actual,
-            "{surface}"
-        );
-        assert!(
-            edge.supersedes.is_some(),
-            "{surface}: the plan stays on record"
-        );
+        let edges = relations(&db);
+        assert_eq!(edges.len(), 2, "{surface}");
+        for (source, modality) in [
+            (first, brain_core::nodes::assertion::Modality::Planned),
+            (memory(2), brain_core::nodes::assertion::Modality::Actual),
+        ] {
+            assert!(edges
+                .iter()
+                .any(|edge| edge.evidence == [source] && edge.modality == modality));
+        }
     }
 }
 
@@ -470,14 +463,11 @@ struct Replacement {
     names: &'static [(&'static str, &'static str)],
     held: Option<(&'static str, &'static str, &'static str, &'static str)>,
     denied: (&'static str, &'static str, &'static str, &'static str),
-    negative: &'static [(&'static str, &'static str)],
 }
 
-/// A denied fact that an affirmed fact of the memory replaces denies only
-/// the role its replacer fills differently (prescription, delivery, notice);
-/// a plain denial and a replaced subject keep their whole denied relation.
+/// The assertion's polarity qualifies every role pair it supplied.
 #[test]
-fn a_replaced_value_denies_only_the_value_it_replaces() {
+fn denied_sources_retain_their_original_role_pairs() {
     use brain_core::nodes::assertion_derivation::{CandidateLink, CandidateRef};
     use brain_core::nodes::{LinkKind, Polarity};
     // (subject, verb, label of the shared qualifier, shared filler), with the
@@ -493,7 +483,6 @@ fn a_replaced_value_denies_only_the_value_it_replaces() {
             ],
             held: Some(("Dr. Imani", "prescribed", "amlodipine", "patient")),
             denied: ("Dr. Imani", "prescribed", "lisinopril", "patient"),
-            negative: &[("Dr. Imani", "lisinopril")],
         },
         Replacement {
             text: "FreightCo delivered the pallets to warehouse B instead of warehouse A.",
@@ -505,7 +494,6 @@ fn a_replaced_value_denies_only_the_value_it_replaces() {
             ],
             held: Some(("FreightCo", "delivered", "warehouse B", "pallets")),
             denied: ("FreightCo", "delivered", "warehouse A", "pallets"),
-            negative: &[("FreightCo", "warehouse A")],
         },
         Replacement {
             text: "The tenant never gave notice to the landlord.",
@@ -516,7 +504,6 @@ fn a_replaced_value_denies_only_the_value_it_replaces() {
             ],
             held: None,
             denied: ("tenant", "gave", "notice", "landlord"),
-            negative: &[("tenant", "notice"), ("tenant", "landlord")],
         },
         Replacement {
             text: "The truck from Reno, not the truck from Fresno, unloaded at dock 3.",
@@ -528,7 +515,6 @@ fn a_replaced_value_denies_only_the_value_it_replaces() {
             ],
             held: Some(("truck from Reno", "unloaded", "dock 3", "dock 3")),
             denied: ("truck from Fresno", "unloaded", "dock 3", "dock 3"),
-            negative: &[("truck from Fresno", "dock 3")],
         },
     ];
     for case in &cases {
@@ -581,11 +567,12 @@ fn a_replaced_value_denies_only_the_value_it_replaces() {
             .map(|edge| (name(edge.from_entity), name(edge.to_entity)))
             .collect();
         negative.sort();
-        let mut want: Vec<(String, String)> = case
-            .negative
-            .iter()
-            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
-            .collect();
+        let (subject, _, object, shared) = case.denied;
+        let mut want = vec![(subject.to_owned(), object.to_owned())];
+        if shared != object {
+            want.push((subject.to_owned(), shared.to_owned()));
+            want.push((object.to_owned(), shared.to_owned()));
+        }
         want.sort();
         assert_eq!(negative, want, "{}", case.text);
     }

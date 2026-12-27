@@ -368,7 +368,10 @@ fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
         AccessStrategy::Vector(access) => render_vector_access(output, access),
         AccessStrategy::GenerationPostings => write!(output, "Access strategy=GenerationPostings"),
         AccessStrategy::StatementPostings => write!(output, "Access strategy=StatementPostings"),
-        AccessStrategy::Graph => write!(output, "Access strategy=Graph"),
+        AccessStrategy::Graph => write!(
+            output,
+            "Access strategy=Graph relations=assertion-role-and-predicate-index occurrences=participant-role-index"
+        ),
         AccessStrategy::Claim => write!(output, "Access strategy=Claim"),
     }
 }

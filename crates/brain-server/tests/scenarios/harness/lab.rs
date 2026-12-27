@@ -354,6 +354,36 @@ impl Lab {
         .expect("connect the pinned SDK to the native listener")
     }
 
+    pub async fn sdk_wire_client(&self) -> brain_db_sdk::MuxConnection<tokio::net::TcpStream> {
+        use brain_db_sdk::wire::types::{
+            AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+        };
+        let token = self.server.mint(
+            SPACE.namespace,
+            SPACE.id(),
+            brain_metadata::api_keys::bits::RECALL,
+        );
+        let stream = tokio::net::TcpStream::connect(self.server.data_plane_addr)
+            .await
+            .unwrap();
+        let (client, _) = brain_db_sdk::MuxConnection::handshake(
+            stream,
+            HelloPayload {
+                client_id: "assertion graph fixture".into(),
+                protocol_version: brain_protocol::connection::handshake::PROTOCOL_VERSION,
+                capabilities: HelloCapabilities { streaming: true },
+            },
+            AuthPayload {
+                method: AuthMethod::Token,
+                credentials: AuthCredentials::Token(token),
+            },
+            Some(WRITE_DEADLINE),
+        )
+        .await
+        .unwrap();
+        client
+    }
+
     /// Renew the primary connections after the previous batch has settled.
     pub async fn renew_primary_connections(&mut self) {
         self.client = Client::connect(&self.server, &[NAMESPACE]).await;

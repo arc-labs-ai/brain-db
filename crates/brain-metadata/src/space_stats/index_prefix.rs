@@ -32,6 +32,7 @@ pub enum TimeIndex {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexPrefix {
     Endpoint(PostingEnd, Option<([u8; 16], Option<PredicateId>)>),
+    AssertionEndpoint(PostingEnd, Option<([u8; 16], Option<PredicateId>)>),
     Predicate(Option<PredicateId>),
     EntityName(Option<(EntityTypeId, Option<NameTag>)>),
     EntityAlias(Option<(EntityTypeId, Option<NameTag>)>),
@@ -64,6 +65,8 @@ enum Keyspace {
     Said,
     Occurred,
     EventStart,
+    AssertionForward,
+    AssertionReverse,
 }
 
 impl TimeIndex {
@@ -112,10 +115,16 @@ impl Key {
 impl IndexPrefix {
     fn key(self, scope: RowScope) -> (Key, usize) {
         match self {
-            Self::Endpoint(end, endpoint) => {
-                let space = match end {
-                    PostingEnd::Forward => Keyspace::Forward,
-                    PostingEnd::Reverse => Keyspace::Reverse,
+            Self::Endpoint(end, endpoint) | Self::AssertionEndpoint(end, endpoint) => {
+                let space = match (self, end) {
+                    (Self::AssertionEndpoint(..), PostingEnd::Forward) => {
+                        Keyspace::AssertionForward
+                    }
+                    (Self::AssertionEndpoint(..), PostingEnd::Reverse) => {
+                        Keyspace::AssertionReverse
+                    }
+                    (_, PostingEnd::Forward) => Keyspace::Forward,
+                    (_, PostingEnd::Reverse) => Keyspace::Reverse,
                 };
                 let first = endpoint.map(|(id, _)| id);
                 let first = first.as_slice().as_flattened();
@@ -345,6 +354,33 @@ impl<'pin> PrefixReader<'pin> {
                 CountPopulation::PointProbes,
                 observe_range(grant, Some(1), || Ok(std::iter::once(Ok(()))))?,
             ),
+            IndexKey::AssertionRelations | IndexKey::AssertionEndpoint { .. } => {
+                use crate::relation::AssertionEdgeEnd;
+                let prefix = match key {
+                    IndexKey::AssertionEndpoint {
+                        end,
+                        entity,
+                        predicate,
+                    } => {
+                        let end = match end {
+                            AssertionEdgeEnd::From => PostingEnd::Forward,
+                            AssertionEdgeEnd::To => PostingEnd::Reverse,
+                        };
+                        IndexPrefix::AssertionEndpoint(end, Some((entity.to_bytes(), predicate)))
+                    }
+                    _ => IndexPrefix::AssertionEndpoint(PostingEnd::Forward, None),
+                };
+                grant.charge()?;
+                let counts = IndexCounts {
+                    scope: self.pin.scope,
+                    record: self.pin.publication.applied,
+                    counts: self.pin.transaction.open_table(COUNTS)?,
+                };
+                (
+                    CountPopulation::RetainedCandidates,
+                    ObservedPrefixCount::Exact(counts.count(prefix)?),
+                )
+            }
             IndexKey::Entities | IndexKey::Binding(_) => {
                 let binding = match key {
                     IndexKey::Binding(binding) => Some(binding),
@@ -653,7 +689,8 @@ impl<'txn> PrefixWriter<'txn> {
     ) -> Result<(), StorageError> {
         let (key, length) = leaf.key(scope);
         let parent = match leaf {
-            IndexPrefix::Endpoint(_, Some((_, Some(_)))) => size_of::<[u8; 16]>(),
+            IndexPrefix::Endpoint(_, Some((_, Some(_))))
+            | IndexPrefix::AssertionEndpoint(_, Some((_, Some(_)))) => size_of::<[u8; 16]>(),
             IndexPrefix::EntityName(Some((_, Some(_))))
             | IndexPrefix::EntityAlias(Some((_, Some(_)))) => size_of::<u32>(),
             _ => 0,

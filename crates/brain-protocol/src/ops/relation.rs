@@ -297,6 +297,8 @@ pub struct RelationEvidence {
     /// each assertion that projected the relation, or the memory alone when
     /// no assertion did.
     pub sources: Vec<RelationSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertion_times: Vec<crate::ops::statement::CitedAssertionTime>,
 }
 
 /// One memory, and the assertion of it when one projected the relation.
@@ -346,6 +348,7 @@ impl RelationEvidence {
         Self {
             count: u32::try_from(memories.len()).unwrap_or(u32::MAX),
             sources,
+            assertion_times: Vec::new(),
         }
     }
 }
@@ -432,6 +435,7 @@ pub const fn typed_relation_qualification(
             StoredModality::Permitted => Modality::Permitted,
             StoredModality::Counterfactual => Modality::Counterfactual,
             StoredModality::Recommended => Modality::Recommended,
+            StoredModality::Asked => Modality::Asked,
         },
         recurrence: match modality {
             StoredModality::Habitual => Recurrence::Recurring,

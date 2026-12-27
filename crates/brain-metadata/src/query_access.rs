@@ -49,6 +49,12 @@ pub enum EntityBinding {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndexKey {
+    AssertionRelations,
+    AssertionEndpoint {
+        end: crate::relation::AssertionEdgeEnd,
+        entity: EntityId,
+        predicate: Option<PredicateId>,
+    },
     Claim(StatementId),
     Claims,
     Source(MemoryId),
@@ -380,7 +386,7 @@ impl<'pin> ScopedRead<'pin> {
     pub fn relation(
         &self,
         id: RelationId,
-        budget: &mut CursorBudget,
+        budget: &mut impl ReadBudget,
     ) -> Result<Option<RelationMetadata>, ScopedReadError> {
         budget.lookup()?;
         let validity = self.coordinates().validity().filter();

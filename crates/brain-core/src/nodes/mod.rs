@@ -20,18 +20,18 @@ pub use default_assertion::{
 pub use default_assertion::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use default_assertion::{
     Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
-    AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
-    Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
-    CitationOrigin, CitedValue, CreatedAt, DeclaredAgent, Entity as AssertionEntity,
-    EntityType as AssertionEntityType, EntityTypeResolution, Fallback, IdentityRule, IngestedAt,
-    KnownProperties, KnownProperty, Link, LinkKind, Modality, Polarity, PrecedingTurn,
-    PrecedingTurns, Predicate as AssertionPredicate, PredicateResolution, PropertyError,
-    PropertyValues, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
-    ReferenceResolution, ReferenceTime, Role, RoleReference, SegmentSource, Source, SourceContext,
-    SourceContextError, SourceContextParts, StateProperty, StructuralSlot, TimeAnchor,
-    TimeExplanationRef, Value, ValueError, YearSide, Zone, STATED_TIME_VALUE,
-    UNNAMED_QUANTITY_KINDS,
+    AssertionTime, AssertionTimeAnchor, AssertionTimeAxis, AssertionTimeBound, AssertionTimeBounds,
+    AssertionTimeError, Attachment, Attribution, AttributionAgent, AttributionBasis,
+    AudienceMember, Circumstance, Citation, CitationOrigin, CitedValue, CreatedAt, DeclaredAgent,
+    Entity as AssertionEntity, EntityType as AssertionEntityType, EntityTypeResolution, Fallback,
+    IdentityRule, IngestedAt, KnownProperties, KnownProperty, Link, LinkKind, Modality, Polarity,
+    PrecedingTurn, PrecedingTurns, Predicate as AssertionPredicate, PredicateResolution,
+    ProjectedAssertionTime, PropertyError, PropertyValues, Quantity, QuantityBound, QuantityOf,
+    QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence,
+    ReferenceBasis, ReferenceLabel, ReferenceResolution, ReferenceTime, Role, RoleReference,
+    SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts, StateProperty,
+    StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone,
+    STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{

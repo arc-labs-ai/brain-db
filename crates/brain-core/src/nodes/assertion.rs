@@ -51,4 +51,5 @@ pub enum Modality {
     Required,
     Counterfactual,
     Recommended,
+    Asked,
 }

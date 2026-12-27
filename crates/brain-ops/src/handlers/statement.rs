@@ -698,7 +698,19 @@ fn project_view(
         brain_core::StatementObject::Entity(id) => captions.caption(rtxn, id)?,
         _ => EntityCaptionWire::default(),
     };
-    Ok(StatementView::from_statement(&s, qname).with_captions(subject, object))
+    let mut view = StatementView::from_statement(&s, qname).with_captions(subject, object);
+    if let brain_core::EvidenceRef::Inline(entries) = &s.evidence {
+        view.assertion_times = crate::handlers::relation::cited_assertion_times(
+            rtxn,
+            brain_metadata::AssertionProjection::Statement(s.id),
+            entries.iter().map(|entry| entry.memory_id),
+            brain_core::INLINE_EVIDENCE_CAP,
+        )?;
+    }
+    if !view.assertion_times.is_empty() {
+        view.event_at_unix_nanos = None;
+    }
+    Ok(view)
 }
 
 #[cfg(test)]

@@ -25,8 +25,9 @@ pub use source::{
 pub use source::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use time::{is_time_value, names_calendar_point, weekday_from_reference, year_from_reference};
 pub use time::{
-    AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeBound, AssertionTimeBounds,
-    AssertionTimeError, TimeAnchor, TimeExplanationRef, YearSide, Zone,
+    AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeAnchor, AssertionTimeAxis,
+    AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, ProjectedAssertionTime,
+    TimeAnchor, TimeExplanationRef, YearSide, Zone,
 };
 pub use validate::AssertionError;
 pub use value::{

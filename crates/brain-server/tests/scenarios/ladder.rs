@@ -252,7 +252,7 @@ fn is_origin(relation: &brain_protocol::RelationView) -> bool {
 }
 
 fn open_window(claim: &StatementView) -> bool {
-    matches!(claim.valid_to_unix_nanos, 0 | u64::MAX)
+    claim.valid_to_unix_nanos.is_none()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

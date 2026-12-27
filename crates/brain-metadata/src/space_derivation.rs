@@ -104,8 +104,6 @@ mod batch;
 mod committed;
 mod conflict_keys;
 mod documents;
-mod edge_ends;
-mod edge_plan;
 mod hype;
 mod hype_graph;
 mod known_properties;
@@ -4562,7 +4560,6 @@ mod tests {
         STATEMENT_CHAIN_TABLE,
     };
     use brain_core::nodes::assertion_derivation::{AdmissionDisposition, ComposeReason};
-    use brain_core::nodes::relation::GenericRelationSlot;
     use brain_core::nodes::{AssertionKind, EntityKind};
     use brain_core::truth::Polarity;
     use brain_core::{MemoryKind, PredicateId, TrustTier};
@@ -5610,7 +5607,12 @@ mod tests {
         let edge = crate::relation::ops::relation_get(&rtxn, relation)
             .unwrap()
             .unwrap();
-        assert!(edge.open_label.is_none(), "the declared edge: {edge:?}");
+        assert!(
+            edge.open_label
+                .as_ref()
+                .is_some_and(|label| label.predicate.is_some() && label.source_role.is_some()),
+            "the declared edge: {edge:?}"
+        );
         assert_eq!(edge.evidence, vec![memory_id]);
         assert_eq!(
             read_space_derivation_receipt(&rtxn, identity(), derivation.origin()).unwrap(),
@@ -7398,6 +7400,7 @@ mod tests {
     mod known_properties;
     mod literal_subject;
     mod liveness;
+    mod lossless_projection;
     mod memory_links;
     mod naming;
     mod occurred_time;

@@ -11,7 +11,7 @@ pub use events::{
 
 use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
 use brain_core::nodes::{
-    Assertion, AttributionAgent, Citation, EventParticipant, EventRole, ReferenceLabel,
+    Assertion, AttributionAgent, Citation, EventParticipant, EventRole, ReferenceLabel, Role,
     StructuralSlot, Value,
 };
 use brain_core::time::Span;
@@ -19,6 +19,7 @@ use brain_core::{EntityId, MemoryId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError};
 
 use crate::relation::ops::{assertion_source_is_live, relation_endpoint_is_live};
+use crate::space_assertion::AssertionProjection;
 use crate::space_stats::{IndexPrefix, PrefixWriter};
 use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
@@ -80,26 +81,37 @@ impl<'a> OccurrenceProjection<'a> {
     }
 
     pub fn witnesses(&self) -> impl Iterator<Item = OccurrenceWitness> + 'a {
-        let roles = self
-            .assertion
-            .roles()
-            .iter()
-            .map(|role| (role.slot(), role.filler()));
+        let roles = self.assertion.roles().iter().map(|role| {
+            let qualifier = match role {
+                Role::Qualifier { label, .. } => Some(label.as_ref()),
+                _ => None,
+            };
+            (role.slot(), role.filler(), qualifier)
+        });
         let circumstances = self
             .assertion
             .circumstances()
             .iter()
-            .map(|item| (item.slot(), item.filler()));
-        let slots = roles.chain(circumstances).filter_map(|(slot, filler)| {
-            let Value::Entity { id, .. } = &filler.value else {
-                return None;
-            };
-            Some(OccurrenceWitness {
-                entity: *id,
-                slot: Some(slot),
-                citation: filler.citation,
-            })
-        });
+            .map(|item| (item.slot(), item.filler(), None));
+        let slots = roles
+            .chain(circumstances)
+            .filter_map(|(slot, filler, qualifier)| {
+                let Value::Entity { id, .. } = &filler.value else {
+                    return None;
+                };
+                let bound = qualifier != Some(crate::space_assertion::REFERENT_QUALIFIER);
+                Some(OccurrenceWitness {
+                    entity: *id,
+                    slot: bound.then_some(slot),
+                    role_name: filler
+                        .schema_role
+                        .as_deref()
+                        .or(qualifier)
+                        .filter(|_| bound)
+                        .map(Into::into),
+                    citation: filler.citation,
+                })
+            });
         let attribution = self.assertion.attribution().iter().filter_map(|step| {
             let (AttributionAgent::Entity(entity), Some(span)) = (&step.agent, step.span) else {
                 return None;
@@ -107,6 +119,7 @@ impl<'a> OccurrenceProjection<'a> {
             Some(OccurrenceWitness {
                 entity: *entity,
                 slot: None,
+                role_name: None,
                 citation: Citation::Span(span),
             })
         });
@@ -143,20 +156,21 @@ impl<'a> OccurrenceProjection<'a> {
             }
             let entity = witness.entity.to_bytes();
             let position = u32::try_from(position).map_err(|_| corruption())?;
-            let value = encode_occurrence(witness)?;
+            let value = encode_occurrence(&witness)?;
+            let role = (value.0, witness.role_name.as_deref().unwrap_or_default());
             if let Some(previous) = by_origin.get((owner, origin, position))? {
-                if previous.value() != entity
+                if previous.value() != (entity, role)
                     || !by_entity
-                        .get((owner, entity, origin, position))?
+                        .get((owner, entity, role, origin, position))?
                         .is_some_and(|row| row.value() == value)
                 {
                     return Err(corruption());
                 }
                 continue;
             }
-            by_origin.insert((owner, origin, position), entity)?;
+            by_origin.insert((owner, origin, position), (entity, role))?;
             if by_entity
-                .insert((owner, entity, origin, position), value)?
+                .insert((owner, entity, role, origin, position), value)?
                 .is_some()
             {
                 return Err(corruption());
@@ -185,9 +199,9 @@ impl<'a> OccurrenceProjection<'a> {
         for row in by_origin.extract_if(first..=last, |_, _| true)? {
             let (key, entity) = row?;
             let (_, origin, position) = key.value();
-            let entity = entity.value();
+            let (entity, slot) = entity.value();
             if by_entity
-                .remove((owner, entity, origin, position))?
+                .remove((owner, entity, slot, origin, position))?
                 .is_none()
             {
                 return Err(corruption());
@@ -219,6 +233,42 @@ impl<'a> OccurrenceProjection<'a> {
         limit: usize,
         visits: usize,
     ) -> StorageResult<OccurrencePage> {
+        Self::lookup_prefix(txn, scope, entity, None, limit, visits)
+    }
+
+    /// Seek the occurrences where an entity filled exactly this structural role.
+    pub fn lookup_role(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        entity: EntityId,
+        role: StructuralSlot,
+        limit: usize,
+        visits: usize,
+    ) -> StorageResult<OccurrencePage> {
+        Self::lookup_prefix(txn, scope, entity, Some((role, None)), limit, visits)
+    }
+
+    /// Seek a named schema or qualifier role within its structural slot.
+    pub fn lookup_named_role(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        entity: EntityId,
+        role: StructuralSlot,
+        name: &str,
+        limit: usize,
+        visits: usize,
+    ) -> StorageResult<OccurrencePage> {
+        Self::lookup_prefix(txn, scope, entity, Some((role, Some(name))), limit, visits)
+    }
+
+    fn lookup_prefix(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        entity: EntityId,
+        role: Option<(StructuralSlot, Option<&str>)>,
+        limit: usize,
+        visits: usize,
+    ) -> StorageResult<OccurrencePage> {
         let limit = limit.min(MAX_OCCURRENCE_LOOKUP);
         let mut result = OccurrencePage::default();
         if limit == 0 {
@@ -235,12 +285,30 @@ impl<'a> OccurrenceProjection<'a> {
         let memories = txn.open_table(MEMORIES_TABLE)?;
         let owner = (scope.namespace_id, scope.space_id_bytes);
         let id = entity.to_bytes();
-        let first = (owner, id, ([0; 16], 0, 0), 0);
-        let last = (owner, id, ([255; 16], u64::MAX, u32::MAX), u32::MAX);
-        for row in by_entity.range(first..=last)?.take(visits) {
+        use std::ops::Bound::{Excluded, Included};
+        let low = ([0; 16], 0, 0);
+        let high = ([255; 16], u64::MAX, u32::MAX);
+        let (first, last) = match role {
+            Some((role, Some(name))) => {
+                let key = (Some(role as u8), name);
+                (
+                    Included((owner, id, key, low, 0)),
+                    Included((owner, id, key, high, u32::MAX)),
+                )
+            }
+            Some((role, None)) => (
+                Included((owner, id, (Some(role as u8), ""), low, 0)),
+                Excluded((owner, id, (Some(role as u8 + 1), ""), low, 0)),
+            ),
+            None => (
+                Included((owner, id, (None, ""), low, 0)),
+                Excluded((owner, id, (Some(u8::MAX), ""), low, 0)),
+            ),
+        };
+        for row in by_entity.range((first, last))?.take(visits) {
             result.visited += 1;
             let (key, value) = row?;
-            let (_, _, (memory, generation, ordinal), _) = key.value();
+            let (_, _, (_, role_name), (memory, generation, ordinal), _) = key.value();
             let memory = MemoryId::from_be_bytes(memory);
             if !assertion_source_is_live(&memories, scope, memory)? {
                 continue;
@@ -251,13 +319,71 @@ impl<'a> OccurrenceProjection<'a> {
                 .assertion_id(ordinal);
             result
                 .rows
-                .push((origin, decode_occurrence(entity, value.value())?));
+                .push((origin, decode_occurrence(entity, role_name, value.value())?));
             if result.rows.len() == limit {
                 break;
             }
         }
         Ok(result)
     }
+    /// Read each role binding of this occurrence and its shared typed time.
+    pub fn participants(
+        txn: &ReadTransaction,
+        scope: RowScope,
+        occurrence: AssertionId,
+    ) -> StorageResult<Option<OccurrenceParticipants>> {
+        let source = occurrence.memory_id();
+        if !assertion_source_is_live(&txn.open_table(MEMORIES_TABLE)?, scope, source)? {
+            return Ok(None);
+        }
+        let by_origin = match txn.open_table(ASSERTION_OCCURRENCES_BY_ORIGIN) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let by_entity = txn.open_table(ASSERTION_OCCURRENCES_BY_ENTITY)?;
+        let owner = (scope.namespace_id, scope.space_id_bytes);
+        let key = (
+            source.to_be_bytes(),
+            occurrence.generation().get(),
+            occurrence.ordinal(),
+        );
+        let entities = txn.open_table(ENTITIES_TABLE)?;
+        let mut rows = Vec::new();
+        for row in by_origin.range((owner, key, 0)..=(owner, key, u32::MAX))? {
+            let (binding, entity_slot) = row?;
+            let (entity, slot) = entity_slot.value();
+            if slot.0.is_none() {
+                continue;
+            }
+            let position = binding.value().2;
+            let id = EntityId::from_bytes(entity);
+            if !relation_endpoint_is_live(&entities, scope, id)? {
+                continue;
+            }
+            let record = by_entity
+                .get((owner, entity, slot, key, position))?
+                .ok_or_else(corruption)?;
+            rows.push(decode_occurrence(id, slot.1, record.value())?);
+        }
+        let Some((id, time)) =
+            AssertionProjection::Occurrence(occurrence).time_for_source(txn, source, |_| true)?
+        else {
+            return Ok(None);
+        };
+        if id != occurrence {
+            return Ok(None);
+        }
+        Ok(Some(OccurrenceParticipants {
+            time: time.projected()?,
+            rows,
+        }))
+    }
+}
+
+pub struct OccurrenceParticipants {
+    pub time: brain_core::nodes::ProjectedAssertionTime,
+    pub rows: Vec<OccurrenceWitness>,
 }
 
 #[derive(Default)]
@@ -267,25 +393,35 @@ pub struct OccurrencePage {
 }
 
 /// A grounded entity occurrence. Attribution witnesses have no structural slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OccurrenceWitness {
     pub entity: EntityId,
     pub slot: Option<StructuralSlot>,
+    pub role_name: Option<Box<str>>,
     pub citation: Citation,
 }
 
 type OccurrenceOwner = (u32, [u8; 16]);
 type OccurrenceOrigin = ([u8; 16], u64, u32);
 type OccurrenceOriginKey = (OccurrenceOwner, OccurrenceOrigin, u32);
-type OccurrenceEntityKey = (OccurrenceOwner, [u8; 16], OccurrenceOrigin, u32);
+type OccurrenceRole<'a> = (Option<u8>, &'a str);
+type OccurrenceEntityKey<'a> = (
+    OccurrenceOwner,
+    [u8; 16],
+    OccurrenceRole<'a>,
+    OccurrenceOrigin,
+    u32,
+);
 type OccurrenceValue = (Option<u8>, u8, u32, u32);
 
-const ASSERTION_OCCURRENCES_BY_ORIGIN: TableDefinition<OccurrenceOriginKey, [u8; 16]> =
-    TableDefinition::new("assertion_occurrences_by_origin");
-const ASSERTION_OCCURRENCES_BY_ENTITY: TableDefinition<OccurrenceEntityKey, OccurrenceValue> =
+const ASSERTION_OCCURRENCES_BY_ORIGIN: TableDefinition<
+    OccurrenceOriginKey,
+    ([u8; 16], OccurrenceRole<'_>),
+> = TableDefinition::new("assertion_occurrences_by_origin");
+const ASSERTION_OCCURRENCES_BY_ENTITY: TableDefinition<OccurrenceEntityKey<'_>, OccurrenceValue> =
     TableDefinition::new("assertion_occurrences_by_entity");
 
-fn encode_occurrence(witness: OccurrenceWitness) -> StorageResult<OccurrenceValue> {
+fn encode_occurrence(witness: &OccurrenceWitness) -> StorageResult<OccurrenceValue> {
     let slot = witness.slot.map(|slot| slot as u8);
     match witness.citation {
         Citation::Span(span) => Ok((slot, 0, span.start(), span.end())),
@@ -297,6 +433,7 @@ fn encode_occurrence(witness: OccurrenceWitness) -> StorageResult<OccurrenceValu
 
 fn decode_occurrence(
     entity: EntityId,
+    role_name: &str,
     (slot, citation, start, end): OccurrenceValue,
 ) -> StorageResult<OccurrenceWitness> {
     use StructuralSlot::*;
@@ -329,6 +466,7 @@ fn decode_occurrence(
     Ok(OccurrenceWitness {
         entity,
         slot,
+        role_name: (!role_name.is_empty()).then(|| role_name.into()),
         citation,
     })
 }

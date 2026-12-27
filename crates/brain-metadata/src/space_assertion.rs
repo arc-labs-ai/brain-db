@@ -1,7 +1,6 @@
 //! An exact-space records generation holds one active assertion set per memory.
 
 use brain_core::nodes::assertion_derivation::{AssertionSetRows, StageState};
-use brain_core::nodes::relation::{GenericRelationSlot, RelationRole};
 use brain_core::nodes::{
     Assertion, AssertionTimeError, CitedValue, Role, StructuralSlot, Value, ValueError,
 };
@@ -292,16 +291,6 @@ pub fn entity(filler: &CitedValue) -> Option<EntityId> {
     }
 }
 
-/// An entity an assertion links to its entity subject, and the role it fills.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntityLink {
-    /// The position of the linking filler among the assertion's roles and
-    /// circumstances, which keys the edges the link projects.
-    pub ordinal: u32,
-    pub role: RelationRole,
-    pub entity: EntityId,
-}
-
 /// The entity subject of an assertion: its first entity `subject` filler.
 pub fn subject_entity(assertion: &Assertion) -> Option<EntityId> {
     assertion.roles().iter().find_map(|role| match role {
@@ -341,65 +330,6 @@ pub fn co_subjects(assertion: &Assertion) -> Vec<(u32, EntityId)> {
 // protocol-token: qualifier label of Brain's compose output schema
 pub const REFERENT_QUALIFIER: &str = "referent";
 
-/// Every distinct (role, entity) pair the assertion links to `subject`, in
-/// slot order: each entity filler of a participant slot (see
-/// [`GenericRelationSlot`]), named by its qualifier label or bound schema
-/// role. A [`REFERENT_QUALIFIER`] names an entity the quote only mentions: it
-/// stays a mention and links nothing. The subject itself is never its own
-/// link. The fact's entity subject links each of its [`co_subjects`] as a
-/// participant ("Ana and Kai married" → Ana links Kai); a co-subject links
-/// the fact's other participants, never another subject. This is the one rule
-/// for which roles link entities; every projected relation reads it.
-pub fn entity_links(
-    assertion: &Assertion,
-    subject: EntityId,
-) -> Result<Vec<EntityLink>, ValueError> {
-    let primary = subject_entity(assertion) == Some(subject);
-    let roles = assertion.roles().iter().map(|role| {
-        let label = match role {
-            Role::Qualifier { label, .. } => Some(label),
-            _ => None,
-        };
-        let slot = match role.slot() {
-            StructuralSlot::Subject if primary => StructuralSlot::Participant,
-            slot => slot,
-        };
-        (slot, label, role.filler())
-    });
-    let circumstances = assertion
-        .circumstances()
-        .iter()
-        .map(|circumstance| (circumstance.slot(), None, circumstance.filler()));
-    let mut links: Vec<EntityLink> = Vec::new();
-    for (ordinal, (slot, label, filler)) in roles.chain(circumstances).enumerate() {
-        if label.is_some_and(|label| &**label == REFERENT_QUALIFIER) {
-            continue;
-        }
-        let (Some(slot), Some(to)) = (
-            GenericRelationSlot::from_structural_slot(slot),
-            entity(filler),
-        ) else {
-            continue;
-        };
-        if to == subject {
-            continue;
-        }
-        let name = label.or(filler.schema_role.as_ref()).cloned();
-        let role = RelationRole::new(slot, name)?;
-        if !links
-            .iter()
-            .any(|link| (&link.role, link.entity) == (&role, to))
-        {
-            links.push(EntityLink {
-                ordinal: ordinal as u32,
-                role,
-                entity: to,
-            });
-        }
-    }
-    Ok(links)
-}
-
 fn check_stored_size(bytes: &[u8]) -> Result<(), AssertionTableError> {
     if bytes.len() > MAX_DERIVATION_RECORD_BYTES {
         return Err(AssertionTableError::SetTooLarge);
@@ -415,6 +345,15 @@ const TIMES: TableDefinition<ProjectionKey, ProjectionRows> =
     TableDefinition::new("__assertion_projection_times");
 const TIMES_BY_SOURCE: MultimapTableDefinition<[u8; 16], ProjectionOrigin> =
     MultimapTableDefinition::new("__assertion_projection_times_by_source");
+
+/// One source assertion's time and citation on a derived row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CitedProjectionTime {
+    pub assertion: AssertionId,
+    pub citation: Span,
+    pub time: brain_core::nodes::ProjectedAssertionTime,
+    pub recorded_at_unix_nanos: u64,
+}
 
 #[derive(Clone, Copy)]
 pub enum AssertionProjection {
@@ -551,6 +490,43 @@ impl AssertionProjection {
                     .assertion_id(source)
                     .map_err(AssertionTableError::projection)?;
                 found.push((source, assertion));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Project each admitted source's interval, in source and assertion order.
+    pub fn cited_times(
+        self,
+        txn: &ReadTransaction,
+        sources: impl IntoIterator<Item = MemoryId>,
+        limit: usize,
+    ) -> Result<Vec<CitedProjectionTime>, AssertionTableError> {
+        let (kind, id) = self.key();
+        let table = match txn.open_table(TIMES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut found = Vec::new();
+        for source in sources {
+            let address = source.to_be_bytes();
+            for entry in table.range((kind, id, address, 0)..=(kind, id, address, u32::MAX))? {
+                if found.len() == limit {
+                    return Ok(found);
+                }
+                let (_, value) = entry?;
+                let (packed, recorded_at_unix_nanos) = value.value();
+                let time = EventPostingTime::from_bytes(packed)
+                    .map_err(AssertionTableError::projection)?;
+                found.push(CitedProjectionTime {
+                    assertion: time
+                        .assertion_id(source)
+                        .map_err(AssertionTableError::projection)?,
+                    citation: time.citation().map_err(AssertionTableError::projection)?,
+                    time: time.projected().map_err(AssertionTableError::projection)?,
+                    recorded_at_unix_nanos,
+                });
             }
         }
         Ok(found)

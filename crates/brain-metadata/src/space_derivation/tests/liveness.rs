@@ -190,6 +190,7 @@ pub struct FixtureExtraction<'a> {
     candidates: Vec<ComposedCandidate>,
     resolved_subject: Option<&'a str>,
     ingested_at: u64,
+    source: Option<brain_core::nodes::SourceContext>,
     symmetric: bool,
     modality: Modality,
     polarity: Polarity,
@@ -221,6 +222,7 @@ impl<'a> FixtureExtraction<'a> {
             findings: DetectedSpans::new(matches, labels, text, names.len()).unwrap(),
             candidates: Vec::new(),
             ingested_at: 0,
+            source: None,
             resolved_subject: None,
             symmetric: false,
             modality: Modality::Actual,
@@ -229,6 +231,11 @@ impl<'a> FixtureExtraction<'a> {
             window: 0,
             window_facts: 0,
         }
+    }
+
+    pub fn with_source(mut self, source: brain_core::nodes::SourceContext) -> Self {
+        self.source = Some(source);
+        self
     }
 
     /// Every candidate pushed from now on is a fact of compose window
@@ -640,9 +647,42 @@ impl<'a> FixtureExtraction<'a> {
             .unwrap()
             .unwrap()
             .value();
+        let row = if self.source.is_some() {
+            MemoryMetadata::new_active(
+                memory_id,
+                NAMESPACE,
+                identity().space(),
+                row.session(),
+                memory_id.slot(),
+                memory_id.version(),
+                row.subject()
+                    .map(|id| crate::tables::memory::MemorySubject::new(id).unwrap()),
+                row.tier().unwrap(),
+                row.kind().unwrap(),
+                [0; 16],
+                0.5,
+                self.text.len() as u32,
+                row.ingested_at,
+            )
+        } else {
+            row
+        };
+        let sealed = crate::recovery::memory::seal_encode_source_context(
+            Some(&keys),
+            scope(),
+            memory_id,
+            row.subject()
+                .map(|id| crate::tables::memory::MemorySubject::new(id).unwrap()),
+            self.source.as_ref(),
+        )
+        .unwrap();
+        let row = row
+            .with_encoded_at_lsn(1)
+            .with_sealed_source_context(sealed)
+            .with_said_at(self.source.as_ref());
         txn.open_table(MEMORIES_TABLE)
             .unwrap()
-            .insert(memory_id.to_be_bytes(), row.with_encoded_at_lsn(1))
+            .insert(memory_id.to_be_bytes(), row)
             .unwrap();
     }
 
@@ -656,7 +696,7 @@ impl<'a> FixtureExtraction<'a> {
         let attempt = DerivationAttemptContext::new(
             DerivationKey::new(memory_id, DerivationGeneration::new(generation).unwrap()).unwrap(),
             1,
-            None,
+            self.source,
             brain_core::nodes::IngestedAt::from_commit_clock(self.ingested_at),
             Arc::clone(self.vocabulary.schema()),
         )

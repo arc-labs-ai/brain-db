@@ -587,7 +587,10 @@ async fn extraction_fills_the_space_graph() {
         .iter()
         .find(|statement| evidence_of(statement) == vec![memory_bytes(memory)])
         .expect("the composed dated fact cites the memory");
-    assert_ne!(event.event_at_unix_nanos, 0, "the Event carries its time");
+    assert!(
+        !event.assertion_times.is_empty(),
+        "the event carries its source time"
+    );
 
     assert!(
         svc.entities(SIBLING).await.is_empty(),

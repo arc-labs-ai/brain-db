@@ -12,6 +12,44 @@ pub use resolve::{
 };
 pub use yearless::{weekday_from_reference, year_from_reference, YearSide};
 
+/// The clock to which the projected interval applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionTimeAxis {
+    Occurred,
+    Valid,
+    Recorded,
+}
+
+/// The source of a projected interval's position on its clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionTimeAnchor {
+    Absolute,
+    SourceCreated(Option<crate::time::TimePoint>),
+    SourceRecorded(Option<crate::time::TimePoint>),
+    Assertion {
+        ordinal: u32,
+        relation: AnchorRelation,
+    },
+}
+
+/// An assertion's time in a derived result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectedAssertionTime {
+    Unknown {
+        axis: AssertionTimeAxis,
+    },
+    Stated {
+        axis: AssertionTimeAxis,
+        bounds: AssertionTimeBounds,
+        precision: TimePrecision,
+        approximate: bool,
+        anchor: AssertionTimeAnchor,
+    },
+}
+
 /// The time interval containing an event or during which a state holds.
 ///
 /// - Ticket "Deploy on April 2, 2026" → `text=April 2, 2026, value=2026-04-02`.
@@ -140,7 +178,8 @@ pub struct TimeAnchor {
 ///
 /// - Ticket "Deploy after backup" → `relation=after`.
 /// - Clinical note "Pain until discharge" → `relation=until`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AnchorRelation {
     /// The assertion time lies before the anchor interval.
     ///

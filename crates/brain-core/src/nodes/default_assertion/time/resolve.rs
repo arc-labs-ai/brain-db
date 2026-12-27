@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Serialize};
+
 use crate::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use crate::nodes::assertion_derivation::AssertionId;
 use crate::time::{
@@ -45,7 +47,8 @@ pub enum AssertionTimeError {
 }
 
 /// An inclusive lower or exclusive upper time bound, with its known status.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AssertionTimeBound {
     Known(TimePoint),
     Uncertain(TimePoint),
@@ -77,10 +80,25 @@ impl AssertionTimeBound {
 }
 
 /// A state hold interval or an event containing interval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "TimeBoundsFields")]
 pub struct AssertionTimeBounds {
     start: AssertionTimeBound,
     end: AssertionTimeBound,
+}
+
+#[derive(Deserialize)]
+struct TimeBoundsFields {
+    start: AssertionTimeBound,
+    end: AssertionTimeBound,
+}
+
+impl TryFrom<TimeBoundsFields> for AssertionTimeBounds {
+    type Error = AssertionTimeError;
+
+    fn try_from(fields: TimeBoundsFields) -> Result<Self, Self::Error> {
+        Self::new(fields.start, fields.end)
+    }
 }
 
 impl AssertionTimeBounds {

@@ -1,9 +1,9 @@
-use brain_core::nodes::EventId;
+use brain_core::nodes::{EventId, EventRole};
 use brain_core::time::TimePoint;
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::tables::entity_mention::{
-    citations_of_entity_bounds, mentions_of_entity_bounds, mentions_of_memory_bounds,
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    mentions_of_entity_bounds, mentions_of_memory_bounds, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTIONS_TABLE,
 };
 use brain_metadata::{
     event_postings, AssertionProjection, EventLookup, EventPosting, EventPostingStart,
@@ -266,22 +266,31 @@ impl OccurrenceWalk {
 
 #[derive(Clone, Copy)]
 enum WalkSeed {
-    Entity { operand: usize, entity: EntityId },
-    Memory { source: MemoryId, event: EventId },
+    Entity {
+        operand: usize,
+        entity: EntityId,
+        role: Option<EventRole>,
+    },
+    Memory {
+        source: MemoryId,
+        event: EventId,
+    },
 }
 
 impl WalkSeed {
     fn lookup(self) -> EventLookup {
         match self {
-            Self::Entity { entity, .. } => EventLookup::Participant(entity, None),
+            Self::Entity { entity, role, .. } => EventLookup::Participant(entity, role),
             Self::Memory { event, .. } => EventLookup::Event(event),
         }
     }
 
     fn check(self, posting: &EventPosting) -> Result<(), VoteRefusal> {
         match self {
-            Self::Entity { entity, .. }
-                if !posting.participants().iter().any(|&(id, _)| id == entity) =>
+            Self::Entity { entity, role, .. }
+                if !posting.participants().iter().any(|&(id, stored)| {
+                    id == entity && role.is_none_or(|role| role == stored)
+                }) =>
             {
                 Err(VoteRefusal::SubjectMismatch)
             }
@@ -666,7 +675,7 @@ impl Walker<'_, '_, '_> {
         Ok(self.walk.first_stop.is_none())
     }
 
-    fn follow_generic<K, F>(
+    fn follow_cited_roles<K, F>(
         &mut self,
         entity: EntityId,
         peers_left: usize,
@@ -692,11 +701,11 @@ impl Walker<'_, '_, '_> {
         .map_err(storage)?;
         self.charge(page.visited);
         let mut seen = HashSet::new();
-        for (id, _) in page.rows {
+        for (id, witness) in page.rows {
             if !self.ready()? {
                 break;
             }
-            if !seen.insert(id) {
+            if witness.slot.is_none() || !seen.insert(id) {
                 continue;
             }
             let source_id = id.memory_id();
@@ -1050,18 +1059,20 @@ where
                 .map(|(entity, direction)| (entity, Some(direction))),
             WalkMode::RelevanceOnly(_) => operand.entity().resolved().map(|&entity| (entity, None)),
         };
-        if let Some(key @ (entity, _)) = entity.filter(|key| !entities.contains(key)) {
+        if let Some(key @ (entity, direction)) = entity.filter(|key| !entities.contains(key)) {
             entities.push(key);
             let visited = walker.follow(
                 WalkSeed::Entity {
                     operand: position,
                     entity,
+                    role: matches!(direction, Some(TraversalDirection::Outgoing))
+                        .then_some(EventRole::Actor),
                 },
                 top,
                 keys,
                 weigher,
             )?;
-            walker.follow_generic(entity, walker.fanout - visited, top, keys, weigher)?;
+            walker.follow_cited_roles(entity, walker.fanout - visited, top, keys, weigher)?;
         }
     }
     for item in seeds.iter().take(memory_seeds) {
@@ -1260,25 +1271,6 @@ where
         if !self.walker.ready()? {
             return Ok(found);
         }
-        let citations = self
-            .txn()
-            .open_table(ENTITY_MENTION_CITATIONS_TABLE)
-            .map_err(storage)?;
-        let (low, high) = citations_of_entity_bounds(self.walker.scope, entity);
-        for entry in citations
-            .range(low..=high)
-            .map_err(storage)?
-            .take(MAX_OCCURRENCE_LOOKUP)
-        {
-            if found.len() == limit {
-                return Ok(found);
-            }
-            let (_, row) = entry.map_err(storage)?;
-            let row = row.value();
-            if !row.is_archived() && !found.contains(&row.memory_id()) {
-                found.push(row.memory_id());
-            }
-        }
         let remaining = self.walker.walk.entry_limit - self.walker.walk.trace.visited;
         let occurrences = entity_occurrences(
             self.txn(),
@@ -1289,7 +1281,10 @@ where
         )
         .map_err(storage)?;
         self.walker.charge(occurrences.visited);
-        for (assertion, _) in occurrences.rows {
+        for (assertion, witness) in occurrences.rows {
+            if witness.slot.is_none() {
+                continue;
+            }
             if found.len() == limit {
                 break;
             }

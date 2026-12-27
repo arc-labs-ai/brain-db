@@ -10,15 +10,15 @@ use brain_core::nodes::assertion_derivation::{AdmissionDisposition, AssertionId,
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
 use brain_core::nodes::{
-    AssertionKind, AssertionTimeBound, AssertionTimeBounds, EntityKind, EventContribution, EventId,
-    EventRecord, EventSourceKey, EventTime, EventTimes, MentionParticipant, OccurrenceMention,
-    OccurrenceStanding, Polarity as AssertionPolarity, PredicateResolution,
-    UnresolvedEventTimeReason,
+    AssertionKind, AssertionTimeBound, AssertionTimeBounds, EventContribution, EventId,
+    EventRecord, EventSourceKey, EventTime, EventTimes, IngestedAt, MentionParticipant,
+    OccurrenceMention, OccurrenceStanding, Polarity as AssertionPolarity, PredicateResolution,
+    ReferenceTime, UnresolvedEventTimeReason,
 };
 use brain_core::truth::{ClaimModality, Polarity, WriterChannel};
 use brain_core::{
-    EntityId, ExtractorId, MemoryId, PredicateId, Relation, RelationId, RelationTypeId, Statement,
-    StatementId, StatementKind, StatementObject, SubjectRef, TombstoneReason,
+    EntityId, ExtractorId, MemoryId, PredicateId, Relation, RelationId, Statement, StatementId,
+    StatementKind, StatementObject, SubjectRef, TombstoneReason,
 };
 use brain_storage::wal::Lsn;
 use redb::{ReadableTable, WriteTransaction};
@@ -30,11 +30,11 @@ use crate::entity::duplicates::{
 };
 use crate::entity::ops::{
     entity_identity_get_inside_wtxn, entity_mention_record_ordered, entity_record_kind_evidence,
-    entity_record_resolved_alias, normalize_name, put_assertion_entity_ordered,
-    put_kind_qualified_entity, EntityOpError, MentionOrder, MentionWrite,
+    entity_record_resolved_alias, put_assertion_entity_ordered, put_kind_qualified_entity,
+    EntityOpError, MentionOrder, MentionWrite,
 };
 use crate::relation::ops::relation_create_ordered;
-use crate::relation::types::relation_type_system_declared;
+use crate::relation::types::relation_type_intern_or_get;
 use crate::relation::RelationOrder;
 use crate::space_assertion::{AssertionProjection, SpaceAssertionTable};
 use crate::space_forget_cascade::{
@@ -47,7 +47,7 @@ use crate::statement::{pack_evidence_ids, StatementOpError};
 use crate::tables::entity_mention::{EntityKeys, MentionPayload};
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::relation::RelationAttribution;
-use crate::tables::scope::RowScope;
+use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::OpenStatementRows;
 use crate::StatementWriteTransaction;
 
@@ -55,15 +55,13 @@ use super::assertion_projection::{
     decode_assertion_effects, value_is_cited_time, ClassEffect, MentionEffect, ProjectedPredicate,
     ProjectedRelation, ReplayAssertionEffects,
 };
-use super::edge_ends::EdgeEnds;
 use super::{
-    assertion_projection, citation_text_error, documents, edge_plan, entity_name, hype,
-    live_entity_in, memory_links, open_source_text, record_relation_supersession, relation_request,
-    restatement, schema_rebuild_error, source_str, statement_objects, table_error,
-    AssertionPredecessor, CommittedObject, DerivationHistory, DerivedDocumentPath,
-    DerivedSearchDocument, GraphRows, RecordedAssertionSet, SpaceDerivation,
-    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
-    SpaceStatementDocument, ASSERTION_LIMITS, GENERIC_RELATION_TYPE,
+    assertion_projection, citation_text_error, documents, entity_name, hype, live_entity_in,
+    memory_links, open_source_text, record_relation_supersession, relation_request, restatement,
+    schema_rebuild_error, source_str, statement_objects, table_error, AssertionPredecessor,
+    CommittedObject, DerivationHistory, DerivedDocumentPath, DerivedSearchDocument, GraphRows,
+    RecordedAssertionSet, SpaceDerivation, SpaceDerivationCorruption, SpaceDerivationError,
+    SpaceDerivationInvalid, SpaceStatementDocument, ASSERTION_LIMITS,
 };
 use own_ends::OwnEnds;
 
@@ -320,8 +318,7 @@ pub fn apply_prepared_assertion_set(
         Ok::<(), SpaceDerivationError>(())
     };
     let mut aliases = Vec::new();
-    let mut open_vocabulary = OpenVocabulary::default();
-    let edges = LabelledEdges::of(txn, derivation, &open_vocabulary, &effects.assertions, at)?;
+    let open_vocabulary = OpenVocabulary;
     let holds = crate::sets::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
     let mut holding_range = None;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
@@ -353,7 +350,6 @@ pub fn apply_prepared_assertion_set(
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
-    let mut edge_ends = EdgeEnds::default();
     let mut refused = [0_u32; ClaimRefusal::ALL.len()];
     let short_form_spans: Vec<(EntityId, brain_core::time::Span)> = effects
         .assertions
@@ -383,11 +379,28 @@ pub fn apply_prepared_assertion_set(
         }
         rows.counts.claims_unbound += u32::from(effects.refused == Some(ClaimRefusal::Unbound));
         // Nested content projects only the claim of a self-report.
-        if assertion.nested() && effects.statement.is_none() && effects.literal.is_none() {
+        if assertion.nested()
+            && effects.statement.is_none()
+            && effects.literal.is_none()
+            && effects.edges.is_empty()
+        {
             continue;
         }
         let resolved_time = times[&id.ordinal()];
-        let posting_time = crate::space_occurrence::EventPostingTime::new(row, resolved_time)?;
+        let reference = assertion.time().and_then(|time| {
+            let basis = time.explanation()?.reference?;
+            let reference = ReferenceTime::for_citation(
+                source_context.as_ref(),
+                IngestedAt::from_commit_clock(source.ingested_at),
+                time.span().unwrap_or(span),
+            )?;
+            (basis == reference.basis()).then(|| reference.at().value())
+        });
+        let posting_time = crate::space_occurrence::EventPostingTime::with_reference(
+            row,
+            resolved_time,
+            reference,
+        )?;
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
         let kind = assertion.kind();
         let property = states_open_property(assertion);
@@ -583,7 +596,6 @@ pub fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
-            edge_ends.record(stored, &ending);
             fact_ids.push(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
@@ -672,7 +684,7 @@ pub fn apply_prepared_assertion_set(
                     scope,
                     &record,
                     row,
-                    resolved_time,
+                    posting_time,
                 )?;
                 event_id = Some(telling.identity().id());
             }
@@ -949,44 +961,44 @@ pub fn apply_prepared_assertion_set(
         }
 
         let mut primary = None;
+        let edge_sense = match (assertion.predicate(), effects.edges.is_empty()) {
+            (Some(sense), false) => {
+                Some((sense, open_vocabulary.sense(txn, derivation, sense, at)?))
+            }
+            _ => None,
+        };
+        let mut sense_type = None;
         for edge in effects.edges {
-            let stated = edges.stated(id, edge.holder, edge.ordinal);
+            let (sense, predicate) = edge_sense.ok_or(OwnerRefusal::EffectsMismatch)?;
             let id = RelationId::from_bytes(relation_projection_id(id, edge.holder, edge.ordinal));
-            let (relation_type, open_label, is_primary, qualification, symmetric) =
-                match edge.relation {
-                    ProjectedRelation::Declared(relation_type) => (
-                        relation_type,
-                        None,
-                        true,
-                        RelationQualification {
-                            polarity: assertion.polarity(),
-                            modality: assertion.modality(),
-                            recurrence: assertion.recurrence(),
-                        },
-                        false,
-                    ),
-                    ProjectedRelation::Related(role) => {
-                        // An edge another fact of the memory already states
-                        // is not projected again (see `edge_plan`).
-                        let Some(stated) = stated.ok_or(OwnerRefusal::EffectsMismatch)? else {
-                            continue;
-                        };
-                        let label = OpenRelationLabel::projected(
-                            stated.text.clone(),
-                            stated.definition.clone(),
-                            stated.edge.role.clone(),
-                            stated.edge.canonical,
-                        )
-                        .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-                        (
-                            open_vocabulary.related_to(txn)?,
-                            Some(label),
-                            role.slot() == GenericRelationSlot::Object,
-                            stated.edge.qualification,
-                            stated.edge.symmetric,
-                        )
-                    }
-                };
+            let relation_type = match edge.relation {
+                ProjectedRelation::Declared(relation_type) => relation_type,
+                ProjectedRelation::Sense => match sense_type {
+                    Some(relation_type) => relation_type,
+                    None => *sense_type.insert(relation_type_intern_or_get(
+                        txn,
+                        DeclScope::space("brain", derivation.scope().space_id_bytes),
+                        &format!("predicate_{}", predicate.raw()),
+                        origin.lsn(),
+                        at,
+                    )?),
+                },
+            };
+            let is_primary = matches!(edge.relation, ProjectedRelation::Declared(_))
+                || edge.to_role.slot() == GenericRelationSlot::Object;
+            let qualification = RelationQualification {
+                polarity: assertion.polarity(),
+                modality: assertion.modality(),
+                recurrence: assertion.recurrence(),
+            };
+            let label = OpenRelationLabel::projected(
+                sense.text().unwrap_or(sense.base_form()).to_owned(),
+                sense.definition().to_owned(),
+                edge.to_role,
+                predicate,
+            )
+            .map_err(|_| OwnerRefusal::EffectsMismatch)?
+            .with_source_role(edge.from_role);
             let mut relation = Relation::new_root(
                 id,
                 relation_type,
@@ -996,11 +1008,11 @@ pub fn apply_prepared_assertion_set(
                 vec![memory],
                 extractor,
                 at,
-                symmetric,
+                sense.is_symmetric(),
             )
             .with_assertion_qualification(qualification)
             .ok_or(OwnerRefusal::EffectsMismatch)?;
-            relation.open_label = open_label;
+            relation.open_label = Some(label);
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) = validity.edge_window();
             if source_claims
                 .as_ref()
@@ -1075,11 +1087,6 @@ pub fn apply_prepared_assertion_set(
         )?;
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
-    }
-    // Every edge stating a value this memory's claims filed or ended holds
-    // as long as the cell holds that value.
-    if !edge_ends.is_empty() {
-        edge_ends.apply(txn, scope, open_vocabulary.related_to(txn)?)?;
     }
     for mention in &effects.participants {
         write_mention(&mut rows, mention, false)?;
@@ -1610,12 +1617,8 @@ fn record_cell_ending(
     Ok(())
 }
 
-/// The open vocabulary one assertion set projects into: the space's open
-/// predicates and the system `related_to` type, looked up once per set.
-#[derive(Default)]
-struct OpenVocabulary {
-    related_to: Option<RelationTypeId>,
-}
+/// The predicate identities used when publishing an assertion.
+struct OpenVocabulary;
 
 impl OpenVocabulary {
     /// The space's predicate for this open sense, coined on first use, with
@@ -1707,281 +1710,20 @@ impl OpenVocabulary {
         }))
     }
 
-    /// The system `related_to` relation type.
-    fn related_to(
-        &mut self,
-        txn: &WriteTransaction,
-    ) -> Result<RelationTypeId, SpaceDerivationError> {
-        if let Some(id) = self.related_to {
-            return Ok(id);
-        }
-        let id = relation_type_system_declared(txn, GENERIC_RELATION_TYPE)?.ok_or_else(|| {
-            SpaceDerivationInvalid::UnknownRelationType("brain:related_to".to_owned())
-        })?;
-        Ok(*self.related_to.insert(id))
-    }
-}
-
-/// A labelled edge as the memory states it: the plan's reading and the label
-/// words it projects under.
-struct StatedEdge {
-    edge: edge_plan::LabelledEdge,
-    text: String,
-    definition: String,
-}
-
-/// The labelled edges of one memory's facts and the relation each projects
-/// ([`edge_plan`]).
-struct LabelledEdges {
-    edges: Vec<StatedEdge>,
-    positions: HashMap<(u32, Option<u32>, Option<u32>), usize>,
-    plan: Vec<Option<usize>>,
-}
-
-impl LabelledEdges {
-    fn of(
+    /// The predicate sense used by a graph edge, independent of the cell
+    /// holding a property's value.
+    fn sense(
+        &self,
         txn: &WriteTransaction,
         derivation: &SpaceDerivation,
-        vocabulary: &OpenVocabulary,
-        assertions: &[ReplayAssertionEffects<'_>],
+        sense: &brain_core::nodes::AssertionPredicate,
         at: u64,
-    ) -> Result<Self, SpaceDerivationError> {
-        let association = brain_core::nodes::AssertionPredicate::association();
-        let mut association_id = None;
-        let mut edges = Vec::new();
-        let mut positions = HashMap::new();
-        let replaced = ReplacedRoles::of(assertions);
-        let mut unstated = Vec::new();
-        for projected in assertions {
-            let assertion = projected.row.assertion();
-            let related = projected
-                .effects
-                .edges
-                .iter()
-                .filter_map(|edge| match &edge.relation {
-                    ProjectedRelation::Related(role) => Some((edge, role)),
-                    ProjectedRelation::Declared(_) => None,
-                });
-            let (Some(sense), false) = (assertion.predicate(), assertion.nested()) else {
-                continue;
-            };
-            let mut canonical = None;
-            for (edge, role) in related {
-                let circumstance = edge_plan::LabelledEdge::is_circumstance(
-                    role,
-                    filler_kind(txn, assertions, edge.to)?.as_ref(),
-                );
-                let (stated_sense, predicate) = if circumstance {
-                    let id = match association_id {
-                        Some(id) => id,
-                        None => *association_id.insert(vocabulary.predicate(
-                            txn,
-                            derivation,
-                            &association,
-                            at,
-                        )?),
-                    };
-                    (&association, id)
-                } else {
-                    let id = match canonical {
-                        Some(id) => id,
-                        None => *canonical.insert(
-                            vocabulary
-                                .canonical(txn, derivation, assertion, at)?
-                                .ok_or(OwnerRefusal::EffectsMismatch)?,
-                        ),
-                    };
-                    (sense, id)
-                };
-                let text = if circumstance {
-                    circumstance_name(role).to_owned()
-                } else {
-                    sense.text().unwrap_or(sense.base_form()).to_owned()
-                };
-                let symmetric = role.slot() == GenericRelationSlot::Participant
-                    || (role.slot() == GenericRelationSlot::Object && sense.is_symmetric());
-                if replaced.shares(assertion, projected.row.id().ordinal(), role, edge.to) {
-                    unstated.push(edges.len());
-                }
-                positions.insert(
-                    (projected.row.id().ordinal(), edge.holder, edge.ordinal),
-                    edges.len(),
-                );
-                edges.push(StatedEdge {
-                    edge: edge_plan::LabelledEdge {
-                        from: edge.from,
-                        to: edge.to,
-                        role: role.clone(),
-                        sense: (
-                            normalize_name(stated_sense.base_form()),
-                            normalize_name(stated_sense.definition()),
-                        ),
-                        association: stated_sense.is_association()
-                            || normalize_name(stated_sense.base_form())
-                                == normalize_name(association.base_form()),
-                        canonical: predicate,
-                        symmetric,
-                        qualification: RelationQualification {
-                            polarity: assertion.polarity(),
-                            modality: assertion.modality(),
-                            recurrence: assertion.recurrence(),
-                        },
-                        quote: assertion.span(),
-                        circumstance,
-                    },
-                    text,
-                    definition: stated_sense.definition().to_owned(),
-                });
-            }
+    ) -> Result<PredicateId, SpaceDerivationError> {
+        match sense.resolution() {
+            PredicateResolution::Declared(id) => Ok(id),
+            PredicateResolution::Open => self.predicate(txn, derivation, sense, at),
         }
-        let mut plan = edge_plan::plan(
-            &edges
-                .iter()
-                .map(|stated| stated.edge.clone())
-                .collect::<Vec<_>>(),
-        );
-        for index in unstated {
-            plan[index] = None;
-        }
-        Ok(Self {
-            edges,
-            positions,
-            plan,
-        })
     }
-
-    /// The edge whose label and qualification the assertion's labelled edge
-    /// projects: `Some(None)` when it projects none, `None` when the edge is
-    /// unknown to the plan.
-    fn stated(
-        &self,
-        assertion: AssertionId,
-        holder: Option<u32>,
-        edge: Option<u32>,
-    ) -> Option<Option<&StatedEdge>> {
-        let position = *self.positions.get(&(assertion.ordinal(), holder, edge))?;
-        Some(self.plan[position].map(|winner| &self.edges[winner]))
-    }
-}
-
-/// What a denied fact that an affirmed fact of the same memory replaces
-/// (`corrects`, `instead_of`) does not deny: every role filler the replacing
-/// fact holds for the same subject. "The landlord accepts 30 days notice from
-/// the tenant instead of 60" denies the 60 days, never that the landlord
-/// accepts notice from the tenant; a replaced subject ("the truck from
-/// Fresno, not the one from Reno") shares no subject, so its whole fact stays
-/// denied, and a plain denial ("never gave notice to the landlord") is
-/// replaced by nothing.
-struct ReplacedRoles(HashMap<u32, Replacement>);
-
-/// The subject a replacing fact states and every (role, entity) filler it
-/// holds.
-struct Replacement {
-    subject: EntityId,
-    held: Vec<(brain_core::nodes::relation::RelationRole, EntityId)>,
-}
-
-impl ReplacedRoles {
-    fn of(assertions: &[ReplayAssertionEffects<'_>]) -> Self {
-        let mut replaced: HashMap<u32, Replacement> = HashMap::new();
-        for projected in assertions {
-            let replacer = projected.row.assertion();
-            if replacer.nested() || replacer.polarity() != AssertionPolarity::Positive {
-                continue;
-            }
-            let Some(subject) = crate::space_assertion::subject_entity(replacer) else {
-                continue;
-            };
-            let memory = projected.row.id().memory_id();
-            let Ok(links) = crate::space_assertion::entity_links(replacer, subject) else {
-                continue;
-            };
-            for link in replacer.links() {
-                if !link.kind.replaces_target() || link.target.memory_id() != memory {
-                    continue;
-                }
-                let replacement =
-                    replaced
-                        .entry(link.target.ordinal())
-                        .or_insert_with(|| Replacement {
-                            subject,
-                            held: Vec::new(),
-                        });
-                if replacement.subject != subject {
-                    continue;
-                }
-                for link in &links {
-                    let pair = (link.role.clone(), link.entity);
-                    if !replacement.held.contains(&pair) {
-                        replacement.held.push(pair);
-                    }
-                }
-            }
-        }
-        Self(replaced)
-    }
-
-    /// Whether a denied fact's edge in `role` to `to` is a filler its
-    /// replacer holds too, so the denial does not reach it.
-    fn shares(
-        &self,
-        assertion: &brain_core::nodes::Assertion,
-        ordinal: u32,
-        role: &brain_core::nodes::relation::RelationRole,
-        to: EntityId,
-    ) -> bool {
-        if assertion.polarity() != AssertionPolarity::Negative {
-            return false;
-        }
-        let Some(replacement) = self.0.get(&ordinal) else {
-            return false;
-        };
-        crate::space_assertion::subject_entity(assertion) == Some(replacement.subject)
-            && replacement
-                .held
-                .iter()
-                .any(|(held_role, entity)| held_role == role && *entity == to)
-    }
-}
-
-/// The name of the circumstance a circumstance edge's filler is: the
-/// qualifier's label, else its slot's name.
-/// The kind of `entity` as the memory's effects create or settle it, else
-/// as the space holds it.
-fn filler_kind(
-    txn: &WriteTransaction,
-    assertions: &[ReplayAssertionEffects<'_>],
-    entity: EntityId,
-) -> Result<Option<EntityKind>, SpaceDerivationError> {
-    let stated = assertions
-        .iter()
-        .flat_map(|projected| &projected.effects.mentions)
-        .filter(|mention| mention.entity == entity)
-        .find_map(|mention| {
-            mention
-                .creation
-                .as_ref()
-                .and_then(|creation| creation.kind.clone())
-                .or_else(|| mention.kind.as_deref().cloned())
-        });
-    if stated.is_some() {
-        return Ok(stated);
-    }
-    Ok(entity_identity_get_inside_wtxn(txn, entity)?
-        .and_then(|row| row.kind)
-        .and_then(|kind| EntityKind::new(&kind)))
-}
-
-fn circumstance_name(role: &brain_core::nodes::relation::RelationRole) -> &str {
-    role.name().unwrap_or(match role.slot() {
-        GenericRelationSlot::Location => "location",
-        GenericRelationSlot::Qualifier => "qualifier",
-        GenericRelationSlot::Object => "object",
-        GenericRelationSlot::Recipient => "recipient",
-        GenericRelationSlot::Participant => "participant",
-        GenericRelationSlot::Destination => "destination",
-        GenericRelationSlot::Origin => "origin",
-    })
 }
 
 /// Each edge an assertion projects has its own identity: the declared

@@ -349,6 +349,7 @@ pub fn enroll_source(
             }
         }
         ("claims", _) => return Err(QueryFault::SourceContract.into()),
+        ("assertion relations" | "path literal claims", 7) => {}
         ("claim cell", 3) | ("entities", 1) | ("entity_classes", 2) => {}
         _ => return Ok(()),
     }
@@ -406,6 +407,60 @@ pub fn enroll_source(
                 }
             }
             Ok(())
+        }
+        ("assertion relations", 7) => {
+            use brain_metadata::relation::AssertionEdgeEnd;
+            add(
+                "assertion relations",
+                Vec::new(),
+                RowAccessKey::AssertionRelations,
+            )?;
+            for (end, endpoint, name, typed) in [
+                (
+                    AssertionEdgeEnd::From,
+                    1,
+                    "assertion relations by source role",
+                    "assertion relations by source role and predicate",
+                ),
+                (
+                    AssertionEdgeEnd::To,
+                    2,
+                    "assertion relations by target role",
+                    "assertion relations by target role and predicate",
+                ),
+            ] {
+                add(
+                    name,
+                    vec![order(endpoint)],
+                    RowAccessKey::AssertionEndpoint {
+                        end,
+                        entity: fields[endpoint].var(),
+                        predicate: None,
+                    },
+                )?;
+                add(
+                    typed,
+                    vec![order(endpoint), order(3)],
+                    RowAccessKey::AssertionEndpoint {
+                        end,
+                        entity: fields[endpoint].var(),
+                        predicate: Some(fields[3].var()),
+                    },
+                )?;
+            }
+            Ok(())
+        }
+        ("path literal claims", 7) => {
+            add("path literal claims", Vec::new(), RowAccessKey::Claims)?;
+            add(
+                "path literal claims by subject",
+                vec![order(1)],
+                RowAccessKey::RawEndpoint {
+                    end: ClaimEnd::Subject,
+                    entity: fields[1].var(),
+                    predicate: None,
+                },
+            )
         }
         ("claim cell", 3) => add("claim cell scan", Vec::new(), RowAccessKey::Claims),
         ("entities", 1) => {

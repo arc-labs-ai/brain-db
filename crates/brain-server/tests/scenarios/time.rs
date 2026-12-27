@@ -169,7 +169,7 @@ async fn a_state_dated_as_of_its_source_keeps_the_said_at_day() {
     assert!(
         claims
             .iter()
-            .any(|claim| claim.valid_from_unix_nanos == noon_nanos("2025-01-06")),
+            .any(|claim| claim.valid_from_unix_nanos == Some(noon_nanos("2025-01-06"))),
         "the residence holds from the said-at day: {claims:#?}"
     );
     lab.stop().await;
@@ -203,7 +203,7 @@ async fn a_recurring_time_is_never_stored_as_a_single_date() {
         }
         for claim in lab.statements().await {
             assert_eq!(
-                claim.event_at_unix_nanos, 0,
+                claim.event_at_unix_nanos, None,
                 "no claim of a recurring fact happens at one instant: {claim:#?}"
             );
         }
@@ -303,7 +303,7 @@ async fn the_said_at_day_does_not_redate_an_explicitly_dated_past_event() {
     for claim in lab.statements().await {
         for at in [claim.event_at_unix_nanos, claim.valid_from_unix_nanos] {
             assert!(
-                at == 0 || at.abs_diff(said_at) >= day,
+                at.is_none_or(|at| at.abs_diff(said_at) >= day),
                 "no claim of the 14 March event is dated on the said-at day: {claim:#?}"
             );
         }

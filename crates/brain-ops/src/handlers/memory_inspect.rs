@@ -502,7 +502,7 @@ impl<'a> MemoryLifecycleRead<'a> {
                     &statement,
                     qnames.resolve(self.txn, statement.predicate),
                 );
-                InspectStatementWire {
+                Ok(InspectStatementWire {
                     id: view.statement_id,
                     subject: view.subject,
                     predicate: view.predicate,
@@ -513,11 +513,17 @@ impl<'a> MemoryLifecycleRead<'a> {
                     state: view.state,
                     valid_from: view.valid_from_unix_nanos,
                     valid_to: statement.valid_to_unix_nanos,
+                    assertion_times: super::relation::cited_assertion_times(
+                        self.txn,
+                        brain_metadata::AssertionProjection::Statement(statement.id),
+                        [memory],
+                        brain_core::INLINE_EVIDENCE_CAP,
+                    )?,
                     superseded_by: statement.superseded_by.map(|id| id.to_bytes()),
                     templated_questions: Vec::new(),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, OpError>>()?;
         Ok(counted(rows, total))
     }
 
@@ -658,7 +664,7 @@ impl<'a> MemoryLifecycleRead<'a> {
             let mut qnames = RelationTypeQnames::new();
             for &id in page.ids().iter().take(relation_limit) {
                 if let Some(row) = self.inspection_relation(&versions, id)? {
-                    rows.push(self.inspection_relation_wire(id, &row, &mut qnames));
+                    rows.push(self.inspection_relation_wire(id, &row, &mut qnames, memory)?);
                 }
             }
         }
@@ -728,18 +734,25 @@ impl<'a> MemoryLifecycleRead<'a> {
         id: RelationId,
         row: &RelationMetadata,
         qnames: &mut RelationTypeQnames,
-    ) -> InspectRelationWire {
+        memory: MemoryId,
+    ) -> Result<InspectRelationWire, OpError> {
         let relation = relation_from_metadata(id, row);
-        InspectRelationWire {
+        Ok(InspectRelationWire {
             id: id.to_bytes(),
             subject: relation.from_entity.to_bytes(),
             predicate: qnames.resolve(self.txn, relation.relation_type),
             object: relation.to_entity.to_bytes(),
-            valid_from: relation.valid_from_unix_nanos.unwrap_or_default(),
+            valid_from: relation.valid_from_unix_nanos,
             valid_to: relation.valid_to_unix_nanos,
+            assertion_times: super::relation::cited_assertion_times(
+                self.txn,
+                brain_metadata::AssertionProjection::Relation(id),
+                [memory],
+                brain_protocol::ops::relation::MAX_RELATION_EVIDENCE_SOURCES,
+            )?,
             state: InspectRelationStateWire::Active,
             polarity: brain_protocol::ops::relation::relation_polarity(relation.polarity),
-        }
+        })
     }
 
     fn historical_relations(
@@ -802,8 +815,10 @@ impl<'a> MemoryLifecycleRead<'a> {
         let mut qnames = RelationTypeQnames::new();
         let rows = rows
             .into_iter()
-            .map(|(id, row)| self.inspection_relation_wire(RelationId::from(id), &row, &mut qnames))
-            .collect();
+            .map(|(id, row)| {
+                self.inspection_relation_wire(RelationId::from(id), &row, &mut qnames, memory)
+            })
+            .collect::<Result<Vec<_>, OpError>>()?;
         Ok(counted(rows, total))
     }
 

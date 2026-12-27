@@ -5,7 +5,7 @@ use std::{
 };
 
 use brain_core::derivation_timing::ClaimRefusal;
-use brain_core::nodes::relation::RelationRole;
+use brain_core::nodes::relation::{GenericRelationSlot, RelationRole};
 use brain_core::{
     nodes::{
         assertion_derivation::{
@@ -32,7 +32,7 @@ use crate::assertion_ports::{
 };
 use crate::sets::HoldsPredicate;
 use crate::space_assertion::{
-    co_subjects, entity, entity_links, fillers, subject_entity, validate_assertion_citations,
+    co_subjects, entity, fillers, subject_entity, validate_assertion_citations,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -191,24 +191,19 @@ pub struct ClassEffect {
 /// The relation type a projected edge carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectedRelation {
-    /// The relation type the declared predicate names.
     Declared(RelationTypeId),
-    /// The system `related_to` type labelled with the assertion's predicate
-    /// surface, definition and the role the target fills.
-    Related(RelationRole),
+    Sense,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EdgeEffect {
-    /// The edge's identity among the assertion's projections: the linking
-    /// filler's position, or none for the declared relation.
     pub ordinal: Option<u32>,
-    /// The position of the co-subject filler the edge leaves from (see
-    /// [`co_subjects`]); none when it leaves the fact's entity subject.
     pub holder: Option<u32>,
     pub relation: ProjectedRelation,
     pub from: EntityId,
     pub to: EntityId,
+    pub from_role: RelationRole,
+    pub to_role: RelationRole,
 }
 
 /// Every effect in the row inherits the assertion's evidence, time and
@@ -557,7 +552,7 @@ fn project_row<'a, 's: 'a>(
     // statement, evidence of what was said that never supports the fact.
     // Content its subject reports of itself files its statement and links
     // nothing. A fact the source asks about states nothing: it files no claim,
-    // holding or edge, and only its assertion is stored.
+    // or holding. Its graph evidence retains the asked modality.
     let asked = assertion.modality() == Modality::Asked;
     let asserted = assertion.modality().is_asserted();
     // A fact that tells a self-report files no claim beside the told one.
@@ -566,11 +561,6 @@ fn project_row<'a, 's: 'a>(
         (shared, roles)
     } else {
         (Vec::new(), Vec::new())
-    };
-    let edges = if assertion.nested() || asked {
-        Vec::new()
-    } else {
-        edges
     };
     let literal = match assertion
         .predicate()
@@ -744,8 +734,7 @@ fn names_measure(property: &str, quote: &str) -> bool {
 }
 
 /// A declared predicate projects its statement and declared edge from its
-/// bound roles; every other entity link of the subject projects a labelled
-/// `related_to` edge.
+/// bound roles. Other pairs preserve their assertion sense and roles.
 fn project_predicate(
     predicate: &AssertionPredicateDef,
     assertion: &Assertion,
@@ -776,19 +765,27 @@ fn project_predicate(
         .zip(subject)
         .zip(object.and_then(entity))
         .filter(|((_, from), to)| from != to)
-        .map(|((relation, from), to)| EdgeEffect {
-            ordinal: None,
-            holder: None,
-            relation: ProjectedRelation::Declared(relation.relation_type),
-            from,
-            to,
-        });
-    let mut edges = related_edges(assertion, |from, to| {
-        declared
-            .as_ref()
-            .is_some_and(|edge| (edge.from, edge.to) == (from, to))
-    })?;
-    edges.splice(0..0, declared);
+        .map(|((relation, from), to)| {
+            let role = |ordinal: usize| {
+                let definition = &predicate.roles[ordinal];
+                RelationRole::new(
+                    GenericRelationSlot::of_binding(definition.structural_slot()),
+                    Some(definition.name.as_ref().into()),
+                )
+                .map_err(|_| AdmissionReason::InvalidRoleShape)
+            };
+            Ok::<_, AdmissionReason>(EdgeEffect {
+                ordinal: None,
+                holder: None,
+                relation: ProjectedRelation::Declared(relation.relation_type),
+                from,
+                to,
+                from_role: role(usize::from(relation.from_role.ordinal()))?,
+                to_role: role(usize::from(relation.to_role.ordinal()))?,
+            })
+        })
+        .transpose()?;
+    let edges = role_edges(assertion, declared)?;
     let statement = subject
         .zip(object)
         .and_then(|(subject, object)| Some((subject, object_about(subject, object, text)?)))
@@ -844,8 +841,7 @@ fn shared_statements(
 }
 
 /// An open sense projects a statement about its entity subject (the one
-/// [`subject_entity`] names) and a labelled `related_to` edge to every entity
-/// link of that subject.
+/// [`subject_entity`] names) and typed edges between entity-role bindings.
 ///
 /// A fact that only names its subject by an unnamed possessor and a relational
 /// noun ("my sister Leah", "Tomás is my uncle") projects no statement: the
@@ -863,7 +859,7 @@ fn shared_statements(
 /// value is typed so two statements of one value compare equal however the
 /// source wrote it (see [`stated_value`]).
 fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, AdmissionReason> {
-    let edges = related_edges(assertion, |_, _| false)?;
+    let edges = role_edges(assertion, None)?;
     let (subject, undergoer) = match (subject_entity(assertion), undergoer(assertion)) {
         (Some(subject), _) => (subject, false),
         (None, Some(undergoer)) => (undergoer, true),
@@ -1028,40 +1024,61 @@ fn project_literal(assertion: &Assertion, text: &str) -> Option<LiteralEffect> {
     })
 }
 
-/// One `related_to` edge from the entity subject, and from each of its
-/// co-subjects ([`co_subjects`]), to each entity link the caller has not
-/// already projected under a declared type: every referent a coordinated
-/// subject names reaches the fact's participants ("Priya and Tomasz have a
-/// book club call" → Priya and Tomasz each reach the call, and Priya reaches
-/// Tomasz as a participant).
-fn related_edges(
+/// Preserve each pair of entity bindings, ordered by structural slot and then
+/// by source position. The declared pair uses the schema's direction.
+fn role_edges(
     assertion: &Assertion,
-    declared: impl Fn(EntityId, EntityId) -> bool,
+    declared: Option<EdgeEffect>,
 ) -> Result<Vec<EdgeEffect>, AdmissionReason> {
-    let Some(subject) = subject_entity(assertion) else {
-        return Ok(Vec::new());
-    };
-    let holders = std::iter::once((None, subject)).chain(
-        co_subjects(assertion)
-            .into_iter()
-            .map(|(position, co)| (Some(position), co)),
-    );
-    let mut edges = Vec::new();
-    for (holder, from) in holders {
-        let links = entity_links(assertion, from).map_err(|_| AdmissionReason::InvalidRoleShape)?;
-        edges.extend(
-            links
-                .into_iter()
-                .filter(|link| !declared(from, link.entity))
-                .map(|link| EdgeEffect {
-                    ordinal: Some(link.ordinal),
-                    holder,
-                    relation: ProjectedRelation::Related(link.role),
-                    from,
-                    to: link.entity,
-                }),
-        );
+    let mut bindings = Vec::new();
+    for (position, (slot, filler)) in (0u32..).zip(fillers(assertion)) {
+        let Some(entity) = entity(filler) else {
+            continue;
+        };
+        let qualifier = match assertion.roles().get(position as usize) {
+            Some(Role::Qualifier { label, .. }) => Some(label),
+            _ => None,
+        };
+        if qualifier.is_some_and(|name| &**name == crate::space_assertion::REFERENT_QUALIFIER) {
+            continue;
+        }
+        let role = RelationRole::new(
+            GenericRelationSlot::of_binding(slot),
+            filler.schema_role.as_ref().or(qualifier).cloned(),
+        )
+        .map_err(|_| AdmissionReason::InvalidRoleShape)?;
+        bindings.push((slot as u8, position, entity, role));
     }
+    bindings.sort_by_key(|binding| (binding.0, binding.1));
+    let mut edges = Vec::new();
+    for (index, (_, holder, from, from_role)) in bindings.iter().enumerate() {
+        for (_, ordinal, to, to_role) in &bindings[index + 1..] {
+            if from == to
+                || declared.as_ref().is_some_and(|edge| {
+                    (edge.from == *from
+                        && edge.to == *to
+                        && edge.from_role == *from_role
+                        && edge.to_role == *to_role)
+                        || (edge.to == *from
+                            && edge.from == *to
+                            && edge.to_role == *from_role
+                            && edge.from_role == *to_role)
+                })
+            {
+                continue;
+            }
+            edges.push(EdgeEffect {
+                ordinal: Some(*ordinal),
+                holder: Some(*holder),
+                relation: ProjectedRelation::Sense,
+                from: *from,
+                to: *to,
+                from_role: from_role.clone(),
+                to_role: to_role.clone(),
+            });
+        }
+    }
+    edges.splice(0..0, declared);
     Ok(edges)
 }
 
@@ -1557,7 +1574,7 @@ fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>)
                 None,
                 None,
                 Some(PredicateResolution::Declared(_))
-            ) | (ProjectedRelation::Related(_), Some(_), _, Some(_))
+            ) | (ProjectedRelation::Sense, Some(_), Some(_), Some(_))
         )
     });
     statement && shared && edges
