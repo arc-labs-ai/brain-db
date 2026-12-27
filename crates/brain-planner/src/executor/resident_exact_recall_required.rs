@@ -363,22 +363,20 @@ fn project(
     output: &mut ScopedProjection<'_, '_>,
     budget: &mut WorkBudget,
 ) -> Result<bool, PullError> {
-    match (candidate.source().name(), candidate.row()) {
-        ("claims" | "claim versions" | "claims by predicate", AdmittedRow::Claim(claim)) => {
+    match (candidate.source().shape().fields(), candidate.row()) {
+        ([_, _, _, _, _, _, _], AdmittedRow::Claim(claim)) => {
             project_claim(read, claim, false, output, budget)
         }
-        ("claim cell scan", AdmittedRow::Claim(claim)) => {
-            project_claim(read, claim, true, output, budget)
-        }
-        ("entities" | "entity scan", AdmittedRow::Entity(entity)) => {
+        ([_, _, _], AdmittedRow::Claim(claim)) => project_claim(read, claim, true, output, budget),
+        ([_], AdmittedRow::Entity(entity)) => {
             output.push(&entity_value(entity.canonical().key().id()))?;
             Ok(true)
         }
-        ("class membership scan" | "entity in class", AdmittedRow::Entity(entity)) => {
+        ([_, class], AdmittedRow::Entity(entity)) => {
             let Some(SeekConstraint::Prefix(fixed)) = candidate.constraint() else {
                 return Err(QueryFault::UncoveredDomain.into());
             };
-            let class = candidate.source().shape().fields()[1].var();
+            let class = class.var();
             let Some((_, Scalar::Unsigned(kind))) = fixed.iter().find(|(var, _)| *var == class)
             else {
                 return Err(QueryFault::UncoveredDomain.into());

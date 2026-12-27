@@ -172,11 +172,13 @@ impl PathShape {
                          budget: &mut WorkBudget| {
             enroll_source(source, ClaimBindings::Stored, catalog, memory, budget)?;
             match source.name() {
+                // protocol-token: the logical edge relation in a path plan.
                 "claims" => {
                     memory.grow(std::mem::size_of::<RelationOccurrence>())?;
                     edges.push(source.occurrence());
                 }
                 "entity_classes" => class_checked = true,
+                // protocol-token: the logical starting relation in a path plan.
                 "entities" => {
                     if let Some(SeekConstraint::Prefix(prefix)) = seek {
                         anchor = prefix.first().and_then(|(_, value)| entity(value));

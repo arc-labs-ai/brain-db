@@ -379,6 +379,7 @@ impl RowStatistics for EventCatalog {
     }
 
     fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
+        // protocol-token: the logical relation enrolled by the event plan.
         source.name() == "event postings"
             && matches!(
                 bounds,
