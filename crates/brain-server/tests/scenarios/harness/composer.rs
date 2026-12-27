@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -32,6 +33,7 @@ pub enum Reply {
 #[derive(Default)]
 struct Book {
     replies: HashMap<String, Vec<Reply>>,
+    delay: HashMap<String, Duration>,
     calls: HashMap<String, usize>,
     /// The known properties each compose call for a memory text offered,
     /// in call order.
@@ -95,6 +97,15 @@ impl Composer {
             .expect("provider book")
             .replies
             .insert(text.to_owned(), replies);
+    }
+
+    /// Assign the same simulated service time to every reply for this memory.
+    pub fn delay(&self, text: &str, duration: Duration) {
+        self.book
+            .lock()
+            .expect("provider book")
+            .delay
+            .insert(text.to_owned(), duration);
     }
 
     /// The known properties each compose call for `text` offered, in call
@@ -215,6 +226,7 @@ fn empty_document() -> Value {
 
 async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
     let request = read_request(&mut stream).await;
+    let mut delay = Duration::ZERO;
     let reply = match compose_call(&request) {
         Some(Call { followup: true, .. }) => Reply::Document(json!({"assertions": []})),
         Some(Call {
@@ -225,6 +237,7 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
             ..
         }) => {
             let mut book = book.lock().expect("provider book");
+            delay = book.delay.get(&text).copied().unwrap_or_default();
             let calls = book.calls.entry(text.clone()).or_default();
             *calls += 1;
             let turn = *calls - 1;
@@ -255,6 +268,9 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
         }
         None => Reply::Document(empty_document()),
     };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let (status, body) = match reply {
         Reply::Document(document) => (200, completion(&document.to_string())),
         Reply::Content(content) => (200, completion(&content)),

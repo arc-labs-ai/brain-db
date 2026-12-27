@@ -48,7 +48,7 @@ impl SpacePermitLimits {
     pub fn from_bounds(bounds: &MachineBounds) -> Self {
         Self {
             tenant: TenantSlots::Adaptive,
-            bytes: bounds.derivation_preparation_bytes.max(BYTE_UNIT),
+            bytes: (bounds.derivation_preparation_bytes / BYTE_UNIT).max(1) * BYTE_UNIT,
         }
     }
 
@@ -65,7 +65,10 @@ impl SpacePermitLimits {
     /// [`preparation_bytes`], and never more than the whole budget, so a
     /// memory larger than the budget still runs, alone.
     pub fn charge(&self, text_bytes: usize) -> u64 {
-        preparation_bytes(text_bytes).min(self.bytes)
+        preparation_bytes(text_bytes)
+            .div_ceil(BYTE_UNIT)
+            .saturating_mul(BYTE_UNIT)
+            .min(self.bytes)
     }
 
     pub fn new_pool(&self, probing: bool) -> SpacePermits {
@@ -87,7 +90,7 @@ impl SpacePermitLimits {
     pub fn fixture(tenant: usize, bytes: u64) -> Self {
         Self {
             tenant: TenantSlots::Fixed(tenant),
-            bytes: bytes.max(BYTE_UNIT),
+            bytes: (bytes / BYTE_UNIT).max(1) * BYTE_UNIT,
         }
     }
 
@@ -196,29 +199,59 @@ impl SpacePermits {
             .unwrap_or(u32::MAX)
             .clamp(1, self.byte_units);
         let reserved = self.bytes.acquire_many(units).await.ok()?;
-        let tenant = tenant.admit().await?;
-        let gate = self.gate.acquire().await.ok()?;
-        if self.gate.is_closed() {
-            return None;
-        }
+        let call = self.reserve_call(tenant).await?;
         let resident = self.resident.get() + 1;
         self.resident.set(resident);
         self.peak.set(self.peak.get().max(resident));
-        let calls = self.calls.get() + 1;
-        self.calls.set(calls);
-        self.calls_peak.set(self.calls_peak.get().max(calls));
         Some(AttemptPermits {
-            call: CallPermit {
-                pool: self,
-                _tenant: tenant,
-                _gate: gate,
-            },
+            call,
             memory: PreparationPermit {
                 pool: self,
                 _bytes: reserved,
                 _metric: InFlight::Window.reserve(1),
             },
         })
+    }
+
+    async fn reserve_call<'a, 't>(
+        &'a self,
+        tenant: &'t ProviderSlots,
+    ) -> Option<CallPermit<'a, 't>> {
+        if self.closed() {
+            return None;
+        }
+        let tenant = tenant.admit().await?;
+        let gate = self.gate.acquire().await.ok()?;
+        if self.closed() {
+            return None;
+        }
+        let calls = self.calls.get() + 1;
+        self.calls.set(calls);
+        self.calls_peak.set(self.calls_peak.get().max(calls));
+        Some(CallPermit {
+            pool: self,
+            _tenant: tenant,
+            _gate: gate,
+        })
+    }
+
+    /// A preparation already owns its bytes. Refreshing takes only a call seat.
+    pub async fn refresh<T>(
+        &self,
+        tenant: &ProviderSlots,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        futures_lite::future::or(
+            async {
+                let _ = self.closed.acquire().await;
+                None
+            },
+            async {
+                let _call = self.reserve_call(tenant).await?;
+                Some(work.await)
+            },
+        )
+        .await
     }
 
     pub fn close_admission(&self) {

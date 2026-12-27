@@ -1385,9 +1385,11 @@ struct SpaceLane {
     /// Resident bytes of every active row the lane scheduled, snapshot and
     /// refills.
     scheduled_bytes: Cell<u64>,
-    /// Launched rows whose results settlement has not yet consumed.
+    /// Rows still waiting to settle, including completed preparations.
     unsettled: Cell<usize>,
-    /// Resident bytes of the launched rows settlement has not yet consumed.
+    /// Resident results that no longer need first-pass admission.
+    prepared: Cell<usize>,
+    /// Resident bytes of the launched rows that have not settled.
     unsettled_bytes: Cell<u64>,
     /// Refills the feed sent and the scheduling loop has not yet received;
     /// the lane stays open for them.
@@ -1419,6 +1421,7 @@ impl SpaceLane {
             refill_tail: Cell::new(None),
             scheduled_bytes: Cell::new(bytes),
             unsettled: Cell::new(0),
+            prepared: Cell::new(0),
             unsettled_bytes: Cell::new(0),
             refills: Cell::new(0),
             closing: Cell::new(false),
@@ -2739,20 +2742,130 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             LocalBoxFuture<'s, (Rc<ActiveDerivationInput>, SpaceTaskResult<'s>)>,
         > = FuturesUnordered::new();
         let mut holds: HashMap<MemoryId, PreparationHold<'s>> = HashMap::new();
+        let mut ready = ReadySettlements::default();
+        let mut refreshing = None;
+        let mut refreshed = None;
         let mut launching = true;
         let mut settled = Ok(SpaceProgress::Advanced);
         'lane: loop {
-            let next = if running.is_empty() {
-                if !launching {
-                    break 'lane;
+            if self.ctx.is_shutdown() {
+                settled = Ok(SpaceProgress::Blocked);
+                break;
+            }
+            if let Some(result) = refreshed.take() {
+                ready.insert_refreshed(&mut scheduler, result);
+            }
+            if refreshing.is_none() {
+                for (_, settle) in scheduler.take_ready_behind(ready.first_offer()) {
+                    ready.insert(settle);
                 }
-                LaneEvent::Launched(receivers.recv_async().await.ok())
-            } else if launching {
-                async { LaneEvent::Launched(receivers.recv_async().await.ok()) }
-                    .or(async { LaneEvent::Finished(running.next().await.map(Box::new)) })
+            }
+            let offer_frontier = scheduler.offer_frontier();
+            if let Some(mut batch) = ready.group(refreshing.is_none(), offer_frontier) {
+                if let Some(offer) = batch.offer.as_ref().filter(|settle| settle.check_offer()) {
+                    if let Some(fresh) = fresh_offer(self.port, lane.target, offer).await {
+                        let offer = batch.offer.take().expect("checked offer");
+                        if let Some(origin) = input_origin(&offer.input) {
+                            scheduler.launched(origin);
+                        }
+                        report.offers_refreshed += 1;
+                        refreshing = Some(PendingRefresh::new(self, lane.target, offer, fresh));
+                    }
+                }
+                let members = batch.members();
+                if members.is_empty() {
+                    continue;
+                }
+                let charges: Vec<_> = members
+                    .iter()
+                    .map(|settle| (settle.input.memory_id(), self.charge(&settle.input)))
+                    .collect();
+                let gate = scheduler.gate(ready.first_offer());
+                let mut held = Vec::new();
+                let progress = while_refreshing(
+                    &mut refreshing,
+                    &mut refreshed,
+                    commit_space_round(
+                        self.worker,
+                        self.ctx,
+                        self.port,
+                        lane.target,
+                        Round {
+                            members,
+                            gate,
+                            held: &mut held,
+                        },
+                        &self.now,
+                        report,
+                    ),
+                )
+                .await;
+                for (id, bytes) in charges {
+                    if !held
+                        .iter()
+                        .any(|(settle, _, _)| settle.input.memory_id() == id)
+                    {
+                        holds.remove(&id);
+                        lane.prepared.set(lane.prepared.get() - 1);
+                        self.release(lane, 1, bytes);
+                    }
+                }
+                for (settle, cause, keys) in held {
+                    match input_origin(&settle.input) {
+                        Some(origin) => scheduler.hold(origin, cause, keys, settle),
+                        None => keep_member(self.worker, lane.target, &settle.input, settle.member),
+                    }
+                }
+                if !matches!(progress, Ok(SpaceProgress::Advanced)) {
+                    settled = progress;
+                    break;
+                }
+                continue;
+            }
+            if refreshing.is_none()
+                && lane.prepared.get() != 0
+                && lane.unsettled.get() == lane.prepared.get()
+                && lane.refills.get() == 0
+            {
+                break;
+            }
+            if !launching && running.is_empty() {
+                let Some(pending) = refreshing.take() else {
+                    break;
+                };
+                ready.insert_refreshed(&mut scheduler, pending.finish().await);
+                continue;
+            }
+            let next = async {
+                if launching {
+                    LaneEvent::Launched(receivers.recv_async().await.ok())
+                } else {
+                    std::future::pending().await
+                }
+            }
+            .or(async {
+                if running.is_empty() {
+                    std::future::pending().await
+                } else {
+                    LaneEvent::Finished(running.next().await.map(Box::new))
+                }
+            });
+            let next = if let Some(pending) = refreshing.as_mut() {
+                match futures_util::future::select(pending.running.as_mut(), std::pin::pin!(next))
                     .await
+                {
+                    futures_util::future::Either::Left((result, _)) => {
+                        let pending = refreshing.take().expect("completed offer refresh");
+                        ready.insert_refreshed(
+                            &mut scheduler,
+                            PendingRefresh::choose(pending.original, result),
+                        );
+                        continue;
+                    }
+                    futures_util::future::Either::Right((event, _)) => event,
+                }
             } else {
-                LaneEvent::Finished(running.next().await.map(Box::new))
+                next.await
             };
             let mut finished = Vec::new();
             match next {
@@ -2763,14 +2876,14 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     running.push(Box::pin(async move {
                         (input, receive.await.unwrap_or(SpaceTaskResult::Deferred))
                     }));
-                    continue 'lane;
+                    continue;
                 }
                 LaneEvent::Launched(None) => {
                     launching = false;
-                    continue 'lane;
+                    continue;
                 }
                 LaneEvent::Finished(Some(result)) => finished.push(*result),
-                LaneEvent::Finished(None) => continue 'lane,
+                LaneEvent::Finished(None) => continue,
             }
             while let Some(Some(result)) = futures_util::FutureExt::now_or_never(running.next()) {
                 finished.push(result);
@@ -2778,19 +2891,14 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             if self.ctx.is_shutdown() {
                 self.keep_all_unsettled(lane.target, finished);
                 settled = Ok(SpaceProgress::Blocked);
-                break 'lane;
+                break;
             }
-            let mut ready = Vec::new();
             for (input, result) in finished {
-                // A consumed result leaves the lane's unsettled rows; a
-                // prepared one keeps its preparation permit until it commits
-                // or is kept.
-                self.release(lane, 1, self.charge(&input));
                 let origin = input_origin(&input);
                 if let Some(origin) = origin {
                     scheduler.finished(origin);
                 }
-                let uncommitted = match result {
+                match result {
                     SpaceTaskResult::Prepared {
                         member,
                         ordered,
@@ -2802,7 +2910,13 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                             scheduler.left_uncommitted(origin);
                         }
                         holds.insert(input.memory_id(), hold);
-                        ready.push((input, *member, ordered));
+                        lane.prepared.set(lane.prepared.get() + 1);
+                        ready.insert(SpaceSettle {
+                            input,
+                            member: *member,
+                            timing: ordered,
+                            refresh: OfferRefresh::Allowed,
+                        });
                         continue;
                     }
                     SpaceTaskResult::Deferred => {
@@ -2810,78 +2924,36 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                         if settled.is_ok() {
                             settled = Ok(SpaceProgress::Blocked);
                         }
-                        true
                     }
-                    SpaceTaskResult::Skipped => {
-                        report.deferred += 1;
-                        true
-                    }
-                    SpaceTaskResult::BackingOff => {
-                        report.backing_off += 1;
-                        true
-                    }
+                    SpaceTaskResult::Skipped => report.deferred += 1,
+                    SpaceTaskResult::BackingOff => report.backing_off += 1,
                     SpaceTaskResult::Fault(error) => {
                         lane.admission.close();
                         settled = Err(error);
-                        true
                     }
-                };
-                if let (true, Some(origin)) = (uncommitted, origin) {
+                }
+                self.release(lane, 1, self.charge(&input));
+                if let Some(origin) = origin {
                     scheduler.left_uncommitted(origin);
                 }
             }
             if settled.is_err() {
-                for (input, member, _) in ready {
-                    keep_member(self.worker, lane.target, &input, member);
-                    holds.remove(&input.memory_id());
-                }
                 break 'lane;
             }
-            loop {
-                ready.extend(scheduler.take_ready().into_iter().map(|(_, settle)| settle));
-                if ready.is_empty() {
-                    break;
-                }
-                ready.sort_by_key(|(input, _, _)| input_origin(input));
-                let batch: Vec<_> = ready
-                    .drain(..ready.len().min(MAX_DERIVATIONS_PER_RECORD))
-                    .collect();
-                let members: Vec<_> = batch
-                    .iter()
-                    .map(|(input, _, _)| input.memory_id())
-                    .collect();
-                let gate = scheduler.gate();
-                let mut held = Vec::new();
-                let progress =
-                    commit_space_batch(self, lane.target, batch, &gate, &mut held, report).await;
-                let held_ids: HashSet<MemoryId> = held
-                    .iter()
-                    .map(|((input, _, _), _, _): &HeldSettle<'_>| input.memory_id())
-                    .collect();
-                for ((settle, cause, keys), origin) in held.into_iter().map(|held| {
-                    let origin = input_origin(&held.0 .0);
-                    (held, origin)
-                }) {
-                    match origin {
-                        Some(origin) => scheduler.hold(origin, cause, keys, settle),
-                        None => keep_member(self.worker, lane.target, &settle.0, settle.1),
-                    }
-                }
-                for id in members {
-                    if !held_ids.contains(&id) {
-                        holds.remove(&id);
-                    }
-                }
-                if !matches!(progress, Ok(SpaceProgress::Advanced)) {
-                    lane.admission.close();
-                    settled = progress;
-                    for (input, member, _) in ready {
-                        keep_member(self.worker, lane.target, &input, member);
-                        holds.remove(&input.memory_id());
-                    }
-                    break 'lane;
-                }
-            }
+        }
+        lane.admission.close();
+        if (scheduler.holds() || !ready.is_empty())
+            && matches!(settled, Ok(SpaceProgress::Advanced))
+        {
+            settled = Ok(SpaceProgress::Blocked);
+        }
+        for settle in ready
+            .into_iter()
+            .chain(refreshed)
+            .chain(refreshing.map(|pending| pending.original))
+            .chain(scheduler.take_all())
+        {
+            keep_member(self.worker, lane.target, &settle.input, settle.member);
         }
         // Results that finished behind the point where settlement stopped
         // are kept for the members' next attempt.
@@ -2890,12 +2962,6 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         {
             self.keep_unsettled(lane.target, &input, result);
             self.release(lane, 1, self.charge(&input));
-        }
-        if scheduler.holds() && matches!(settled, Ok(SpaceProgress::Advanced)) {
-            settled = Ok(SpaceProgress::Blocked);
-        }
-        for (input, member, _) in scheduler.take_all() {
-            keep_member(self.worker, lane.target, &input, member);
         }
         drop(holds);
         settled
@@ -3360,25 +3426,153 @@ struct Round<'h, 'a> {
 /// preparation reported.
 type HeldSettle<'a> = (SpaceSettle<'a>, HeldBack, ConflictKeys);
 
-/// `gate` with the results a batch already held back: a later member waits
-/// for them as for the lane's held results.
-fn held_gate(gate: &CommitGate, held: &[HeldSettle<'_>]) -> CommitGate {
-    gate.holding(
-        held.iter()
-            .filter_map(|((input, _, _), _, keys)| Some((input_origin(input)?, keys.clone()))),
-    )
-}
-
 /// The write a row derives from: its source revision.
 fn input_origin(input: &ActiveDerivationInput) -> Option<OriginKey> {
     OriginKey::new(input.attempt().source_revision())
 }
 
-type SpaceSettle<'a> = (
-    Rc<ActiveDerivationInput>,
-    SpaceDerivationMember,
-    OrderedTiming<'a>,
-);
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OfferRefresh {
+    Allowed,
+    Used,
+}
+
+struct SpaceSettle<'a> {
+    input: Rc<ActiveDerivationInput>,
+    member: SpaceDerivationMember,
+    timing: OrderedTiming<'a>,
+    refresh: OfferRefresh,
+}
+
+impl SpaceSettle<'_> {
+    fn reads_offer(&self) -> bool {
+        match self.member.stages() {
+            SpaceDerivationStages::Completed { composed, .. } => reads_offer(
+                self.input.kind(),
+                composed,
+                memory_words(&self.input, &self.member),
+            ),
+            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => false,
+        }
+    }
+
+    fn check_offer(&self) -> bool {
+        self.refresh == OfferRefresh::Allowed
+    }
+
+    fn order(&self) -> (Option<OriginKey>, MemoryId) {
+        (input_origin(&self.input), self.input.memory_id())
+    }
+}
+
+type ReadyByOrigin<'a> = BTreeMap<(Option<OriginKey>, MemoryId), SpaceSettle<'a>>;
+
+#[derive(Default)]
+struct ReadySettlements<'a> {
+    independent: ReadyByOrigin<'a>,
+    offers: ReadyByOrigin<'a>,
+}
+
+impl<'a> ReadySettlements<'a> {
+    fn insert(&mut self, settle: SpaceSettle<'a>) {
+        let queue = if settle.reads_offer() || settle.refresh == OfferRefresh::Used {
+            &mut self.offers
+        } else {
+            &mut self.independent
+        };
+        queue.insert(settle.order(), settle);
+    }
+
+    fn insert_refreshed(
+        &mut self,
+        scheduler: &mut CommitScheduler<SpaceSettle<'a>>,
+        result: SpaceSettle<'a>,
+    ) {
+        if let Some(origin) = input_origin(&result.input) {
+            scheduler.finished(origin);
+        }
+        self.insert(result);
+    }
+
+    fn first_offer(&self) -> Option<OriginKey> {
+        self.offers
+            .first_key_value()
+            .and_then(|((origin, _), _)| *origin)
+    }
+
+    fn group(
+        &mut self,
+        offer_available: bool,
+        frontier: Option<OriginKey>,
+    ) -> Option<ReadyGroup<'a>> {
+        let first = self.offers.first_key_value().map(|(key, _)| *key);
+        let earlier_independent = first.is_some_and(|offer| {
+            self.independent
+                .first_key_value()
+                .is_some_and(|(key, _)| *key < offer)
+        });
+        let mut cut = None;
+        let offer = if offer_available
+            && !earlier_independent
+            && self
+                .first_offer()
+                .is_some_and(|origin| frontier.is_none_or(|before| before >= origin))
+        {
+            let offer = self.offers.pop_first().map(|(_, settle)| settle);
+            cut = self.offers.first_key_value().map(|(key, _)| *key);
+            offer
+        } else {
+            if offer_available && earlier_independent {
+                cut = first;
+            }
+            None
+        };
+        let mut independent = Vec::new();
+        let limit = MAX_DERIVATIONS_PER_RECORD - usize::from(offer.is_some());
+        while independent.len() < limit {
+            let Some((key, _)) = self.independent.first_key_value() else {
+                break;
+            };
+            if cut.is_some_and(|cut| *key >= cut) {
+                break;
+            }
+            independent.push(self.independent.pop_first().expect("available member").1);
+        }
+        if offer.is_none() && independent.is_empty() {
+            return None;
+        }
+        Some(ReadyGroup { offer, independent })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.independent.is_empty() && self.offers.is_empty()
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = SpaceSettle<'a>> {
+        self.independent
+            .into_values()
+            .chain(self.offers.into_values())
+    }
+}
+
+struct ReadyGroup<'a> {
+    offer: Option<SpaceSettle<'a>>,
+    independent: Vec<SpaceSettle<'a>>,
+}
+
+impl<'a> ReadyGroup<'a> {
+    fn members(self) -> Vec<SpaceSettle<'a>> {
+        let Self {
+            offer,
+            mut independent,
+        } = self;
+        if let Some(offer) = offer {
+            let at = independent.partition_point(|member| member.order() <= offer.order());
+            independent.insert(at, offer);
+        }
+        independent
+    }
+}
 
 enum CommitTiming {
     Skipped,
@@ -3535,171 +3729,23 @@ async fn commit_stale_batch(
     })
 }
 
-/// Settle completed attempts even after the cycle stops admitting new work,
-/// in order, each member that reads its offer after every earlier member
-/// that states a single-valued property has committed: the batch is cut
-/// before such a member. A member whose offer is stale is composed once more
-/// against the current cells, starting as soon as it is found stale and
-/// running while the rest of the batch commits; that composition commits at
-/// the end of the batch without another check ([`offer_check`]), so an
-/// attempt composes at most twice.
-async fn commit_space_batch<'a, F: Fn() -> u64>(
-    cycle: &'a SpaceCycle<'_, F>,
-    target: SpaceDerivationTarget,
-    round: Vec<SpaceSettle<'a>>,
-    gate: &CommitGate,
-    held: &mut Vec<HeldSettle<'a>>,
-    report: &mut SpacePhaseReport,
-) -> Result<SpaceProgress, SpaceDerivationPortError> {
-    let SpaceCycle {
-        worker, ctx, port, ..
-    } = cycle;
-    let mut rest = round.into_iter().enumerate().peekable();
-    let mut running: Recomposing<'a> = FuturesUnordered::new();
-    let mut recomposed = Vec::new();
-    while rest.peek().is_some() {
-        let mut sub_round = Vec::new();
-        let mut states_property = false;
-        while let Some((_, (input, member, _))) = rest.peek() {
-            let reads = member_reads_offer(input, member);
-            if reads && states_property {
-                break;
-            }
-            states_property |= reads;
-            sub_round.extend(rest.next());
-        }
-        let (sub_round, stale) = while_recomposing(
-            &mut running,
-            &mut recomposed,
-            split_stale_offers(*port, target, sub_round),
-        )
-        .await;
-        for (position, settle, fresh) in stale {
-            report.offers_refreshed += 1;
-            running.push(Box::pin(async move {
-                (position, recompose(cycle, target, settle, fresh).await)
-            })
-                as Pin<Box<dyn Future<Output = (usize, SpaceSettle<'a>)> + 'a>>);
-        }
-        if sub_round.is_empty() {
-            continue;
-        }
-        let progress = while_recomposing(
-            &mut running,
-            &mut recomposed,
-            commit_space_round(
-                worker,
-                ctx,
-                *port,
-                target,
-                Round {
-                    members: sub_round,
-                    gate: held_gate(gate, held),
-                    held: &mut *held,
-                },
-                &cycle.now,
-                report,
-            ),
-        )
-        .await;
-        if !matches!(progress, Ok(SpaceProgress::Advanced)) {
-            recomposed.extend(running.collect::<Vec<_>>().await);
-            let unsettled = rest
-                .map(|(_, settle)| settle)
-                .chain(recomposed.into_iter().map(|(_, settle)| settle));
-            for (input, member, _) in unsettled {
-                report.deferred += 1;
-                keep_member(worker, target, &input, member);
-            }
-            return progress;
-        }
-    }
-    recomposed.extend(running.collect::<Vec<_>>().await);
-    if recomposed.is_empty() {
-        return Ok(SpaceProgress::Advanced);
-    }
-    recomposed.sort_unstable_by_key(|(position, _)| *position);
-    let recomposed = recomposed.into_iter().map(|(_, settle)| settle).collect();
-    commit_space_round(
-        worker,
-        ctx,
-        *port,
-        target,
-        Round {
-            members: recomposed,
-            gate: held_gate(gate, held),
-            held,
-        },
-        &cycle.now,
-        report,
-    )
-    .await
-}
-
-type Recomposing<'a> =
-    FuturesUnordered<Pin<Box<dyn Future<Output = (usize, SpaceSettle<'a>)> + 'a>>>;
-
-/// Awaits `work` while driving the running recompositions, collecting each
-/// one that finishes into `done`.
-async fn while_recomposing<'a, T>(
-    running: &mut Recomposing<'a>,
-    done: &mut Vec<(usize, SpaceSettle<'a>)>,
-    work: impl Future<Output = T>,
-) -> T {
-    let mut work = std::pin::pin!(work);
-    loop {
-        if running.is_empty() {
-            return work.await;
-        }
-        match futures_util::future::select(running.next(), work.as_mut()).await {
-            futures_util::future::Either::Left((finished, _)) => done.extend(finished),
-            futures_util::future::Either::Right((value, _)) => return value,
-        }
-    }
-}
-
-/// Whether the member's composition states a single-valued property and so
-/// read the cells it was offered.
-fn member_reads_offer(input: &ActiveDerivationInput, member: &SpaceDerivationMember) -> bool {
-    match member.stages() {
-        SpaceDerivationStages::Completed { composed, .. } => {
-            reads_offer(input.kind(), composed, memory_words(input, member))
-        }
-        SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => false,
-    }
-}
-
-/// `round` split into the members whose offer is still current and the
-/// members whose offer is stale, each with its input as loaded now. Every
-/// member that reads its offer is offered again from the current snapshot.
-/// A failed read keeps every member as composed.
-async fn split_stale_offers<'a>(
+/// Recheck an offer against the owner's current snapshot.
+async fn fresh_offer(
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    round: Vec<(usize, SpaceSettle<'a>)>,
-) -> (
-    Vec<SpaceSettle<'a>>,
-    Vec<(usize, SpaceSettle<'a>, ActiveDerivationInput)>,
-) {
-    let checked: Vec<MemoryId> = round
-        .iter()
-        .filter(|(_, (input, member, _))| member_reads_offer(input, member))
-        .map(|(_, (input, _, _))| input.memory_id())
-        .collect();
-    if checked.is_empty() {
-        return (
-            round.into_iter().map(|(_, settle)| settle).collect(),
-            Vec::new(),
-        );
-    }
-    let mut current: Vec<ActiveDerivationInput> = match port.load_tracked(target, checked).await {
-        Ok(current) => current
-            .into_iter()
-            .filter_map(|input| match input {
-                SpaceDerivationInput::Active(input) => Some(input),
-                SpaceDerivationInput::Stale(_) => None,
-            })
-            .collect(),
+    settle: &SpaceSettle<'_>,
+) -> Option<ActiveDerivationInput> {
+    let SpaceDerivationStages::Completed { composed, .. } = settle.member.stages() else {
+        return None;
+    };
+    let input = &settle.input;
+    let fresh = match port.load_tracked(target, vec![input.memory_id()]).await {
+        Ok(current) => current.into_iter().find_map(|item| match item {
+            SpaceDerivationInput::Active(item) if item.memory_id() == input.memory_id() => {
+                Some(item)
+            }
+            _ => None,
+        })?,
         Err(error) => {
             debug!(
                 target: "brain_workers::extractor",
@@ -3708,64 +3754,29 @@ async fn split_stale_offers<'a>(
                 %error,
                 "exact-space offer check read failed",
             );
-            return (
-                round.into_iter().map(|(_, settle)| settle).collect(),
-                Vec::new(),
-            );
+            return None;
         }
     };
-    let mut kept = Vec::with_capacity(round.len());
-    let mut stale = Vec::new();
-    for (position, settle) in round {
-        let (input, member, _) = &settle;
-        let fresh = match member.stages() {
-            SpaceDerivationStages::Completed { composed, .. } => {
-                let offered = member.attempt().known_properties();
-                let restated = uncited_restatements(offered, composed, memory_words(input, member));
-                current
-                    .iter()
-                    .position(|fresh| {
-                        fresh.memory_id() == input.memory_id()
-                            && (!restated.is_empty()
-                                || offer_is_stale(
-                                    offered,
-                                    fresh.attempt().known_properties(),
-                                    composed,
-                                    memory_words(input, member),
-                                ))
-                    })
-                    .map(|index| {
-                        let fresh = current.swap_remove(index);
-                        if restated.is_empty() {
-                            fresh
-                        } else {
-                            debug!(
-                                target: "brain_workers::extractor",
-                                memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
-                                space = %target.space().0,
-                                restated = restated.len(),
-                                "exact-space member stated an offered cell's value without citing it",
-                            );
-                            offering_restated(fresh, &restated)
-                        }
-                    })
-            }
-            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => None,
-        };
-        match fresh {
-            Some(fresh) => {
-                debug!(
-                    target: "brain_workers::extractor",
-                    memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
-                    space = %target.space().0,
-                    "exact-space member offered a stale cell set; recomposing",
-                );
-                stale.push((position, settle, fresh));
-            }
-            None => kept.push(settle),
-        }
+    let original = input.attempt();
+    let current = fresh.attempt();
+    if (
+        original.key(),
+        original.source_revision(),
+        original.schema_generation_id(),
+    ) != (
+        current.key(),
+        current.source_revision(),
+        current.schema_generation_id(),
+    ) {
+        return None;
     }
-    (kept, stale)
+    let offered = settle.member.attempt().known_properties();
+    let words = memory_words(input, &settle.member);
+    let restated = uncited_restatements(offered, composed, words);
+    if !restated.is_empty() {
+        return Some(offering_restated(fresh, &restated));
+    }
+    offer_is_stale(offered, fresh.attempt().known_properties(), composed, words).then_some(fresh)
 }
 
 /// The member's words, findings and its creator's declared name, as the
@@ -3807,73 +3818,114 @@ fn offering_restated(
     }
 }
 
-/// The member composed once more from `fresh`, the input loaded with the
-/// current cells. The first composition commits instead when the second does
-/// not complete or decodes fewer facts than the first ([`replaces_first`]).
-/// A composition that commits still stating an offered cell's value outside
-/// the cell is counted ([`derivation_timing::uncited_restatement`]).
-async fn recompose<'a, F: Fn() -> u64>(
-    cycle: &SpaceCycle<'_, F>,
-    target: SpaceDerivationTarget,
-    settle: SpaceSettle<'a>,
-    fresh: ActiveDerivationInput,
-) -> SpaceSettle<'a> {
-    let fresh = Rc::new(fresh);
-    let verdict = restate_before_horizon(cycle, target, &fresh).await;
-    let second = match verdict {
-        Ok(SpaceVerdict::Settle(member)) => match (settle.1.stages(), member.stages()) {
-            (
+type RefreshResult = (Rc<ActiveDerivationInput>, Option<SpaceVerdict>);
+
+/// A validated first composition and its optional replacement in flight.
+struct PendingRefresh<'a> {
+    original: SpaceSettle<'a>,
+    running: LocalBoxFuture<'a, RefreshResult>,
+}
+
+impl<'a> PendingRefresh<'a> {
+    fn new(
+        cycle: &'a SpaceCycle<'_, impl Fn() -> u64>,
+        target: SpaceDerivationTarget,
+        original: SpaceSettle<'a>,
+        fresh: ActiveDerivationInput,
+    ) -> Self {
+        let deadline = CycleDeadline::new(
+            Instant::now(),
+            cycle
+                .horizon
+                .remaining()
+                .min(cycle.worker.space_stage_timeouts.compose),
+        );
+        let running = Box::pin(async move {
+            let fresh = Rc::new(fresh);
+            let verdict = restate_before_deadline(cycle, target, &fresh, deadline).await;
+            (fresh, verdict)
+        });
+        Self { original, running }
+    }
+
+    async fn finish(self) -> SpaceSettle<'a> {
+        Self::choose(self.original, self.running.await)
+    }
+
+    fn choose(mut original: SpaceSettle<'a>, (fresh, verdict): RefreshResult) -> SpaceSettle<'a> {
+        original.refresh = OfferRefresh::Used;
+        if let Some(SpaceVerdict::Settle(second)) = verdict {
+            if let (
                 SpaceDerivationStages::Completed {
                     composed: first, ..
                 },
-                SpaceDerivationStages::Completed {
-                    composed: second, ..
-                },
-            ) if replaces_first(first, second) => Some(member),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(member) = second else {
-        debug!(
-            target: "brain_workers::extractor",
-            memory_id = %format_args!("{:032x}", u128::from(fresh.memory_id())),
-            space = %target.space().0,
-            "exact-space recomposition failed or decoded fewer facts; the first composition commits",
+                SpaceDerivationStages::Completed { composed: next, .. },
+            ) = (original.member.stages(), second.stages())
+            {
+                if replaces_first(first, next) {
+                    count_uncited_restatement(&fresh, &second, UncitedRestatement::StillUncited);
+                    return SpaceSettle {
+                        input: fresh,
+                        member: *second,
+                        ..original
+                    };
+                }
+            }
+        }
+        count_uncited_restatement(
+            &original.input,
+            &original.member,
+            UncitedRestatement::RetryUnusable,
         );
-        count_uncited_restatement(&settle.0, &settle.1, UncitedRestatement::RetryUnusable);
-        return settle;
-    };
-    count_uncited_restatement(&fresh, &member, UncitedRestatement::StillUncited);
-    let (_, _, timing) = settle;
-    (fresh, *member, timing)
+        original
+    }
 }
 
-/// Optional offer refreshes finish within the run that admitted their original
-/// preparation. The owner can settle the first validated result on expiry.
-async fn restate_before_horizon<F: Fn() -> u64>(
-    cycle: &SpaceCycle<'_, F>,
+async fn while_refreshing<'a, T>(
+    pending: &mut Option<PendingRefresh<'a>>,
+    done: &mut Option<SpaceSettle<'a>>,
+    work: impl Future<Output = T>,
+) -> T {
+    let Some(refresh) = pending.as_mut() else {
+        return work.await;
+    };
+    let work = std::pin::pin!(work);
+    match futures_util::future::select(refresh.running.as_mut(), work).await {
+        futures_util::future::Either::Left((result, work)) => {
+            let pending = pending.take().expect("completed offer refresh");
+            *done = Some(PendingRefresh::choose(pending.original, result));
+            work.await
+        }
+        futures_util::future::Either::Right((result, _)) => result,
+    }
+}
+
+/// Refresh admission and execution share one deadline, capped by the run.
+async fn restate_before_deadline(
+    cycle: &SpaceCycle<'_, impl Fn() -> u64>,
     target: SpaceDerivationTarget,
     fresh: &ActiveDerivationInput,
-) -> Result<SpaceVerdict, ComposeFailure> {
-    let remaining = cycle.horizon.remaining();
+    deadline: CycleDeadline,
+) -> Option<SpaceVerdict> {
+    let remaining = deadline.remaining();
     if !remaining.is_zero() {
-        let result = async {
+        let tenant = cycle.tenant(target, fresh);
+        let outcome = async {
             sleep(remaining).await;
             Err(ComposeFailure::Deadline)
         }
         .or(async {
-            Ok(Box::pin(derive_space_member(
-                cycle,
-                target,
-                fresh,
-                SpaceAttemptKind::Restatement,
-            ))
-            .await)
+            Ok(cycle
+                .permits
+                .refresh(
+                    &tenant,
+                    derive_space_member(cycle, target, fresh, SpaceAttemptKind::Restatement),
+                )
+                .await)
         })
         .await;
-        if result.is_ok() {
-            return result;
+        if let Ok(outcome) = outcome {
+            return outcome;
         }
     }
     cycle.port.observe_stage(
@@ -3886,7 +3938,7 @@ async fn restate_before_horizon<F: Fn() -> u64>(
             outcome: TimingOutcome::Deadline,
         },
     );
-    Err(ComposeFailure::Deadline)
+    None
 }
 
 /// Counts `member` as `outcome` when the composition it commits still states
@@ -3936,14 +3988,20 @@ async fn commit_space_round<'a>(
     while !round.is_empty() {
         if ctx.is_shutdown() {
             report.deferred += round.len();
-            for (input, member, _) in round {
-                keep_member(worker, target, &input, member);
+            for settle in round {
+                keep_member(worker, target, &settle.input, settle.member);
             }
             return Ok(SpaceProgress::Blocked);
         }
         let mut pending = Vec::with_capacity(round.len());
         let mut members = Vec::with_capacity(round.len());
-        for (input, member, mut timing) in round {
+        for SpaceSettle {
+            input,
+            member,
+            mut timing,
+            refresh,
+        } in round
+        {
             timing.start_commit();
             let receipt = match member.stages() {
                 SpaceDerivationStages::Completed { findings, composed } => {
@@ -3957,7 +4015,7 @@ async fn commit_space_round<'a>(
                 }
                 SpaceDerivationStages::DetectionCatchUp(_) => CommitReceipt::DetectionCatchUp,
             };
-            pending.push((input, receipt, timing));
+            pending.push((input, receipt, timing, refresh));
             members.push(member);
         }
         report.batches += 1;
@@ -3970,7 +4028,7 @@ async fn commit_space_round<'a>(
                     TimingOutcome::Failed
                 };
                 let at = Instant::now();
-                for (_, _, timing) in &mut pending {
+                for (_, _, timing, _) in &mut pending {
                     timing.finish(at, outcome);
                 }
                 if matches!(
@@ -3980,7 +4038,7 @@ async fn commit_space_round<'a>(
                     let now = now();
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     report.backing_off += pending.len();
-                    for (input, receipt, _) in pending {
+                    for (input, receipt, _, _) in pending {
                         if receipt.needs_catch_up(&input) {
                             worker.space_retries.lock().pace(target, &input, now, 1);
                             continue;
@@ -4022,7 +4080,7 @@ async fn commit_space_round<'a>(
         report.deferred += unanswered;
         round = Vec::new();
         let at = Instant::now();
-        for (index, (input, _, timing)) in pending.iter_mut().enumerate() {
+        for (index, (input, _, timing, _)) in pending.iter_mut().enumerate() {
             port.collect_post_timings(
                 target,
                 input.memory_id(),
@@ -4038,7 +4096,7 @@ async fn commit_space_round<'a>(
             timing.finish(at, outcome);
         }
         let mut cleanup = SettledApplyAttempts::default();
-        for ((input, receipt, _), outcome) in pending.iter().zip(&outcomes) {
+        for ((input, receipt, _, _), outcome) in pending.iter().zip(&outcomes) {
             if matches!(outcome, DerivationMemberOutcome::Stale)
                 || (matches!(outcome, DerivationMemberOutcome::Committed(_))
                     && !matches!(receipt, CommitReceipt::DetectionCatchUp))
@@ -4047,7 +4105,7 @@ async fn commit_space_round<'a>(
             }
         }
         cleanup.clear(ctx).await;
-        for ((input, receipt, timing), outcome) in pending.into_iter().zip(outcomes) {
+        for ((input, receipt, timing, refresh), outcome) in pending.into_iter().zip(outcomes) {
             let id = input.memory_id();
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
@@ -4080,7 +4138,16 @@ async fn commit_space_round<'a>(
                     keys,
                     member,
                 } => {
-                    held.push(((input, *member, timing), cause, keys));
+                    held.push((
+                        SpaceSettle {
+                            input,
+                            member: *member,
+                            timing,
+                            refresh,
+                        },
+                        cause,
+                        keys,
+                    ));
                 }
                 DerivationMemberOutcome::Refused(reason) => {
                     warn!(
@@ -4124,7 +4191,12 @@ async fn commit_space_round<'a>(
                                 .space_retries
                                 .lock()
                                 .plan_abandonment(target, &input, receipt, now)?;
-                            round.push((input, failed, timing));
+                            round.push(SpaceSettle {
+                                input,
+                                member: failed,
+                                timing,
+                                refresh,
+                            });
                         }
                         CommitReceipt::DetectionCatchUp => unreachable!("catch-up backed off"),
                     }
@@ -17873,6 +17945,82 @@ define kind audit_entry {
             let seen = composer.commits_seen.borrow();
             let second = seen.iter().filter(|(slot, _)| *slot == 2).nth(1).unwrap();
             assert_eq!(second.1, 1, "{seen:?}");
+        }
+
+        #[test]
+        fn ready_groups_keep_settling_while_an_offer_refresh_waits() {
+            struct HeldRefresh {
+                inner: PropertyComposer,
+                release_refresh: flume::Receiver<()>,
+                release_suffix: flume::Receiver<()>,
+                refreshing: Cell<bool>,
+            }
+
+            impl ComposePort for HeldRefresh {
+                fn compose<'a>(
+                    &'a self,
+                    input: ComposeInput<'a>,
+                ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+                {
+                    Box::pin(async move {
+                        if input.followup().is_none() {
+                            let (_, slot) = input.memory_text().rsplit_once('(').unwrap();
+                            let slot: u64 = slot.trim_end_matches(')').parse().unwrap();
+                            if slot > 2 {
+                                self.release_suffix.recv_async().await.unwrap();
+                            } else if slot == 2 && !input.known_properties().as_slice().is_empty() {
+                                self.refreshing.set(true);
+                                self.release_refresh.recv_async().await.unwrap();
+                            }
+                        }
+                        self.inner.compose(input).await
+                    })
+                }
+            }
+
+            for count in [3, 5, 8] {
+                let mut env = setup(None);
+                env.worker.space_permit_limits =
+                    SpacePermitLimits::fixture(count, memories(count as u64));
+                let (send_refresh, release_refresh) = flume::bounded(1);
+                let (send_suffix, release_suffix) = flume::bounded(count - 2);
+                let composer = Rc::new(HeldRefresh {
+                    inner: PropertyComposer {
+                        properties: BTreeMap::from([(1, "frequency"), (2, "repetition rate")]),
+                        ..PropertyComposer::default()
+                    },
+                    release_refresh,
+                    release_suffix,
+                    refreshing: Cell::new(false),
+                });
+                env.worker.space_composer = Some(composer.clone());
+                let rows: Vec<_> = (1..=count as u64)
+                    .map(|slot| input_with_text(slot, format!("Generated signal sample ({slot})")))
+                    .collect();
+                let origin = rows[0].memory_id();
+                let refresh_id = rows[1].memory_id();
+                let port = FakePort::new(env.running.clone(), vec![(target(), rows)]);
+                let known = brain_core::nodes::KnownProperties::new([
+                    brain_core::nodes::KnownProperty::new("Signal", "frequency", Some("4"))
+                        .unwrap(),
+                ]);
+                port.offers_after_commit
+                    .borrow_mut()
+                    .insert(origin, (refresh_id, known));
+
+                glommio::LocalExecutor::default().run(async {
+                    let mut phase = std::pin::pin!(run_phase(&env, &port, now_unix_nanos));
+                    poll_until(phase.as_mut(), || composer.refreshing.get()).await;
+                    for _ in 2..count {
+                        send_suffix.try_send(()).unwrap();
+                    }
+                    poll_until(phase.as_mut(), || port.commits().len() == count - 1).await;
+                    assert!(!port.commits().iter().any(|(id, _, _)| *id == refresh_id));
+                    send_refresh.try_send(()).unwrap();
+                    assert_eq!(phase.await.settled, count);
+                });
+                assert!(port.queued(target()).is_empty());
+            }
         }
 
         /// A second composition that states nothing never replaces a first

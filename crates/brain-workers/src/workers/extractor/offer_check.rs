@@ -7,17 +7,16 @@
 //! an update composed beside the fact it updates files its value under its own
 //! wording, and the earlier value stays current.
 //!
-//! Before a member that states a single-valued property commits, its offer is
-//! read again from the snapshot every earlier member has committed into. A
-//! cell it was not offered, and does not itself state a value of (the same
-//! property for a holder of the same name), makes its composition stale: the
-//! member is composed once more, with the current cells offered, starting as
-//! soon as it is found stale and running while the rest of its batch commits;
-//! that composition commits without another check, unless it decodes fewer
-//! facts than the first, which then commits. The composer, not this check, decides whether a fact states the
-//! same property as a cell. An attempt composes at most twice; nothing is
-//! recorded, so the bound holds across restarts and leaves the retry ledger
-//! untouched.
+//! Before a member that states a single-valued property commits, the lane
+//! rereads its offer after earlier members that can affect it have settled.
+//! A cell it was not offered, and does not itself state a value of (the
+//! same property for a holder of the same name), makes its composition
+//! stale. The lane composes it again with the fresh offer while independent
+//! members continue through the owner's conflict gate. If that attempt
+//! expires or decodes fewer facts, the first validated composition commits.
+//! The composer decides whether a fact states the same property as a cell.
+//! Refresh keeps the prepared member's byte reservation and leaves the retry
+//! ledger untouched.
 //!
 //! A composition can also state, change or deny the very value an offered
 //! cell holds without citing the cell: a single-valued fact whose subject

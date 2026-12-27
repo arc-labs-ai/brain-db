@@ -253,6 +253,58 @@ fn every_compose_window_and_followup_share_one_deadline() {
 }
 
 #[test]
+fn settled_detection_and_composition_share_the_attempt_deadline() {
+    struct RecordingDetector {
+        deadline: Cell<Option<Instant>>,
+        detector: Detector,
+    }
+
+    impl DetectPort for RecordingDetector {
+        fn detect<'a>(
+            &'a self,
+            input: DetectInput<'a>,
+        ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
+            self.deadline.set(Some(input.deadline));
+            self.detector.detect(input)
+        }
+    }
+
+    let schema = schema();
+    let ledger = Ledger::default();
+    let detector = RecordingDetector {
+        deadline: Cell::new(None),
+        detector: Detector,
+    };
+    let settings = plan_settings();
+    let (findings, composed) = block_on(extract_with_settled_detection(
+        Some(&detector),
+        DetectInput {
+            memory_id: MemoryId::pack(1, 1, 1),
+            text: TEXT,
+            schema: &schema,
+            deadline: Instant::now() + settings.timeout.saturating_mul(2),
+            limits: DetectLimits {
+                max_group_windows: WINDOWS,
+                max_findings: WINDOWS,
+            },
+        },
+        &composer(WINDOWS, reversed, &ledger),
+        origin(),
+        settings,
+        never_fires,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(findings.value().as_slice().len(), 1);
+    assert_eq!(composed.unwrap().value().as_slice().len(), WINDOWS);
+    let attempts = ledger.deadlines.borrow();
+    assert_eq!(attempts.len(), WINDOWS + 1);
+    assert!(attempts
+        .iter()
+        .all(|deadline| Some(*deadline) == detector.deadline.get()));
+}
+
+#[test]
 fn the_plan_gives_every_sentence_its_own_window() {
     assert_eq!(
         plan(TEXT, ComposeWindowLimits::for_prompt(1, 1))

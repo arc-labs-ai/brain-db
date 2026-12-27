@@ -147,7 +147,7 @@ pub async fn extract_assertions_observed<F: Future<Output = ()>>(
     .await
 }
 
-/// Compose a publishable derivation only after the configured detector settles.
+/// Compose a publishable derivation after detection, within the same attempt deadline.
 pub async fn extract_with_settled_detection<F: Future<Output = ()>>(
     detector: Option<&dyn DetectPort>,
     detect: DetectInput<'_>,
@@ -181,9 +181,16 @@ async fn extract<F: Future<Output = ()>>(
     observation: Option<ExtractionObservation<'_>>,
     require_detection: bool,
 ) -> Result<AttemptOutput, DetectFailure> {
+    let Some(deadline) = Instant::now().checked_add(settings.timeout) else {
+        return Err(DetectFailure::LimitExceeded);
+    };
+    let detect_deadline = detect.deadline.min(deadline);
+    let detect = DetectInput {
+        deadline: detect_deadline,
+        ..detect
+    };
     let schema = detect.schema;
     let text = detect.text;
-    let deadline = detect.deadline;
     let fallback = DetectInput {
         memory_id: detect.memory_id,
         text,
@@ -213,7 +220,7 @@ async fn extract<F: Future<Output = ()>>(
         Box::pin(async move {
             let timer = observation.map(|obs| obs.timing.start(Stage::Detect));
             let result = or(detect_windows(detector, detect, windows), async {
-                sleep(deadline.saturating_duration_since(Instant::now())).await;
+                sleep(detect_deadline.saturating_duration_since(Instant::now())).await;
                 Err(DetectFailure::Deadline)
             })
             .await;
@@ -234,7 +241,7 @@ async fn extract<F: Future<Output = ()>>(
     let output = {
         let input = ComposeInput::new(text, origin, &fallback, schema, deadline, settings.compose)
             .map_err(|_| DetectFailure::InvalidOutput)?;
-        let mut compose = std::pin::pin!(compose_windows(
+        let mut compose = std::pin::pin!(compose_windows_until(
             composer,
             ComposeInput {
                 detection: Some(&settled),
@@ -243,7 +250,7 @@ async fn extract<F: Future<Output = ()>>(
                 ..input
             },
             settings.windows,
-            settings.timeout,
+            deadline,
             &sleep,
         ));
         poll_fn(|cx| {
@@ -329,7 +336,17 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ComposeFailure::LimitExceeded)?;
-    let first = compose_once(composer, input, limits, deadline, &sleep).await?;
+    compose_windows_until(composer, input, limits, deadline, &sleep).await
+}
+
+async fn compose_windows_until<F: Future<Output = ()>>(
+    composer: &dyn ComposePort,
+    input: ComposeInput<'_>,
+    limits: ComposeWindowLimits,
+    deadline: Instant,
+    sleep: &impl Fn(Duration) -> F,
+) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
+    let first = compose_once(composer, input, limits, deadline, sleep).await?;
     let misfiled = action_roles::misfiled_objects(&input, first.value().as_slice());
     if misfiled.is_empty() {
         return Ok(first);
@@ -338,7 +355,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         misfiled: &misfiled,
         ..input
     };
-    let second = compose_once(composer, again, limits, deadline, &sleep).await;
+    let second = compose_once(composer, again, limits, deadline, sleep).await;
     Ok(action_roles::settle(&input, first, second))
 }
 

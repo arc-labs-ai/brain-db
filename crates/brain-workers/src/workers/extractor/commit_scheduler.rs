@@ -94,17 +94,25 @@ impl<T> CommitScheduler<T> {
     /// Takes every held result that may commit now, in origin order: one that
     /// waits on order once no write before it is unseen, and any one that
     /// reads no key a result still held before it writes and writes none one
-    /// reads.
-    pub fn take_ready(&mut self) -> Vec<(OriginKey, T)> {
-        let unseen = self.unseen_from();
+    /// reads. A read of a key in this group's earlier writes waits for the next
+    /// group, so the owner prepares it after that write is visible.
+    pub fn take_ready_behind(&mut self, pending_offer: Option<OriginKey>) -> Vec<(OriginKey, T)> {
+        let unseen = self.unseen_from().into_iter().chain(pending_offer).min();
         let mut kept: Vec<&ConflictKeys> = Vec::new();
+        let mut next_writes: Vec<&ConflictKeys> = Vec::new();
         let mut ready = Vec::new();
         for (&(origin, hold), held) in &self.held {
             let waits_on_order =
                 held.cause == HeldBack::Order && unseen.is_some_and(|unseen| unseen < origin);
-            if waits_on_order || kept.iter().any(|keys| keys.depends_either_way(&held.keys)) {
+            if waits_on_order
+                || kept.iter().any(|keys| keys.depends_either_way(&held.keys))
+                || next_writes
+                    .iter()
+                    .any(|keys| held.keys.reads_writes_of(keys))
+            {
                 kept.push(&held.keys);
             } else {
+                next_writes.push(&held.keys);
                 ready.push((origin, hold));
             }
         }
@@ -114,11 +122,19 @@ impl<T> CommitScheduler<T> {
             .collect()
     }
 
+    /// The earliest outstanding origin whose publication can change the offer.
+    pub fn offer_frontier(&self) -> Option<OriginKey> {
+        self.unseen_from()
+            .into_iter()
+            .chain(self.held.keys().next().map(|key| key.0))
+            .min()
+    }
+
     /// What a batch commits behind: the earliest unseen write and every
     /// result still held.
-    pub fn gate(&self) -> CommitGate {
+    pub fn gate(&self, pending_offer: Option<OriginKey>) -> CommitGate {
         CommitGate::new(
-            self.unseen_from(),
+            self.unseen_from().into_iter().chain(pending_offer).min(),
             self.held
                 .iter()
                 .map(|((origin, _), held)| (*origin, held.keys.clone()))
@@ -174,10 +190,13 @@ mod tests {
         scheduler.launched(origin(2));
         scheduler.finished(origin(2));
         scheduler.hold(origin(2), HeldBack::Order, keys(&[1], &[]), "second");
-        assert!(scheduler.take_ready().is_empty(), "write 1 is unseen");
-        assert!(scheduler.gate().unseen_before(origin(2)));
+        assert!(
+            scheduler.take_ready_behind(None).is_empty(),
+            "write 1 is unseen"
+        );
+        assert!(scheduler.gate(None).unseen_before(origin(2)));
         scheduler.finished(origin(1));
-        assert_eq!(scheduler.take_ready(), [(origin(2), "second")]);
+        assert_eq!(scheduler.take_ready_behind(None), [(origin(2), "second")]);
         assert_eq!(scheduler.entries(), 0, "the state drains to empty");
     }
 
@@ -187,8 +206,8 @@ mod tests {
         scheduler.left_uncommitted(origin(3));
         scheduler.hold(origin(5), HeldBack::Order, keys(&[1], &[]), "later");
         scheduler.hold(origin(2), HeldBack::Order, keys(&[1], &[]), "earlier");
-        assert_eq!(scheduler.take_ready(), [(origin(2), "earlier")]);
-        assert!(scheduler.take_ready().is_empty());
+        assert_eq!(scheduler.take_ready_behind(None), [(origin(2), "earlier")]);
+        assert!(scheduler.take_ready_behind(None).is_empty());
         assert_eq!(scheduler.take_all(), ["later"]);
     }
 
@@ -199,14 +218,21 @@ mod tests {
         scheduler.hold(origin(2), HeldBack::Order, keys(&[7], &[8]), "reader");
         scheduler.hold(origin(3), HeldBack::Conflict, keys(&[8], &[]), "dependent");
         scheduler.hold(origin(4), HeldBack::Conflict, keys(&[9], &[]), "unrelated");
-        assert_eq!(scheduler.take_ready(), [(origin(4), "unrelated")]);
-        let gate = scheduler.gate();
+        assert_eq!(
+            scheduler.take_ready_behind(None),
+            [(origin(4), "unrelated")]
+        );
+        let gate = scheduler.gate(None);
         assert_eq!(gate.held_before(origin(9)).count(), 2);
         scheduler.finished(origin(1));
         assert_eq!(
-            scheduler.take_ready(),
-            [(origin(2), "reader"), (origin(3), "dependent")],
-            "both may go once nothing before them waits; the owner orders the pair"
+            scheduler.take_ready_behind(None),
+            [(origin(2), "reader")],
+            "a dependent member waits until the earlier group commits"
+        );
+        assert_eq!(
+            scheduler.take_ready_behind(None),
+            [(origin(3), "dependent")]
         );
     }
 
@@ -217,7 +243,7 @@ mod tests {
         scheduler.hold(origin(5), HeldBack::RecordBytes, keys(&[], &[4]), "full");
         scheduler.hold(origin(6), HeldBack::Conflict, keys(&[], &[5]), "met");
         assert_eq!(
-            scheduler.take_ready(),
+            scheduler.take_ready_behind(None),
             [(origin(5), "full"), (origin(6), "met")]
         );
     }
@@ -316,12 +342,17 @@ mod tests {
                 finished.push(lsn);
                 let mut ready = vec![origin(lsn)];
                 loop {
-                    ready.extend(scheduler.take_ready().into_iter().map(|(at, ())| at));
+                    ready.extend(
+                        scheduler
+                            .take_ready_behind(None)
+                            .into_iter()
+                            .map(|(at, ())| at),
+                    );
                     if ready.is_empty() {
                         break;
                     }
                     ready.sort_unstable();
-                    let gate = scheduler.gate();
+                    let gate = scheduler.gate(None);
                     let waiting: Vec<(OriginKey, HeldBack)> = scheduler
                         .held
                         .iter()
