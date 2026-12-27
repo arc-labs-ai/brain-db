@@ -217,7 +217,7 @@ fn unrelated_names_do_not_dedup_via_fuzzy() {
         &wtxn,
         &mctx(&keys()),
         test_scope(),
-        "Zelda",
+        "Vorda",
         "fixture:Person",
         0.9,
         NOW + 1,

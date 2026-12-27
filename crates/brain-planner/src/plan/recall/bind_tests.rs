@@ -172,8 +172,8 @@ struct Domain {
 const DOMAINS: [Domain; 4] = [
     Domain {
         name: "medical",
-        cue: "Which drug was prescribed by the doctor who saw Maria?",
-        anchor: "maria",
+        cue: "Which drug was prescribed by the doctor who saw Neria?",
+        anchor: "neria",
         first: "saw",
         pending: "prescribed",
         anchor_end: LinkEnd::Subject,

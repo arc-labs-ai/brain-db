@@ -48,16 +48,16 @@ const KEYWORDS: &[(&str, usize)] = &[("warehouse", 1), ("report", 2)];
 /// place adverb, a legal note with a pronoun for a thing, and a German chat
 /// turn with a pronoun and a place adverb.
 const OPERATIONS: &str = "Warehouse B is managed by Priya, who also owns the on-call rotation.";
-const REPORTING: &str = "Maria Chen is the procurement lead and reports to David Park.";
+const REPORTING: &str = "Neria Chen is the procurement lead and reports to David Park.";
 const CLINICAL: &str = "Dr. Imani examined the patient, and she prescribed amlodipine.";
 const CHAT: &str = "Leah moved to Denver last year, and Tom joined her there.";
 const LEGAL: &str = "Northwind Holdings signed the Harbor lease; it ends in May.";
 const GERMAN: &str = "Anna leitet das Labor in Berlin, und sie wohnt dort gern.";
-/// Two more operations notes about Priya and a contract note about Maria Chen,
+/// Two more operations notes about Priya and a contract note about Neria Chen,
 /// each answering a "Who" question.
 const ROLLBACK: &str = "Priya rolled back payments-api to v3.8.1 during INC-2041.";
 const LEAK: &str = "Priya also fixed the payments-api connection-pool leak in INC-2055.";
-const SIGNING: &str = "Maria Chen signed the Acme Corp contract on March 3.";
+const SIGNING: &str = "Neria Chen signed the Acme Corp contract on March 3.";
 
 const PERSON_PROMPT: &str = "named person";
 const PLACE_PROMPT: &str = "named place";
@@ -68,7 +68,7 @@ const ORGANISATION_PROMPT: &str = "named organisation or group";
 const DETECTED: &[(&str, &str)] = &[
     ("Warehouse B", PLACE_PROMPT),
     ("Priya", PERSON_PROMPT),
-    ("Maria Chen", PERSON_PROMPT),
+    ("Neria Chen", PERSON_PROMPT),
     ("David Park", PERSON_PROMPT),
     ("Dr. Imani", PERSON_PROMPT),
     ("amlodipine", THING_PROMPT),
@@ -87,10 +87,10 @@ const DETECTED: &[(&str, &str)] = &[
 /// The questions each memory answers: (memory, question, answer quote).
 const QUESTIONS: &[(&str, &str, &str)] = &[
     (OPERATIONS, "Who manages Warehouse B?", "Priya"),
-    (REPORTING, "Who is the procurement lead?", "Maria Chen"),
+    (REPORTING, "Who is the procurement lead?", "Neria Chen"),
     (ROLLBACK, "Who rolled back payments-api?", "Priya"),
     (LEAK, "Who fixed the connection-pool leak?", "Priya"),
-    (SIGNING, "Who signed the Acme Corp contract?", "Maria Chen"),
+    (SIGNING, "Who signed the Acme Corp contract?", "Neria Chen"),
 ];
 
 /// Each quoted word that only refers to a referent, with the name the
@@ -187,18 +187,18 @@ fn facts(text: &str) -> Vec<Value> {
         ],
         REPORTING => vec![
             fact(
-                "Maria Chen is the procurement lead",
+                "Neria Chen is the procurement lead",
                 ("be", "hold a position in an organization"),
                 json!([
-                    quoted("subject", "Maria Chen"),
+                    quoted("subject", "Neria Chen"),
                     quoted("object", "the procurement lead")
                 ]),
             ),
             fact(
-                "Maria Chen is the procurement lead and reports to David Park",
+                "Neria Chen is the procurement lead and reports to David Park",
                 ("report to", "be directly managed by"),
                 json!([
-                    quoted("subject", "Maria Chen"),
+                    quoted("subject", "Neria Chen"),
                     quoted("object", "David Park")
                 ]),
             ),
@@ -289,10 +289,10 @@ fn facts(text: &str) -> Vec<Value> {
             ]),
         )],
         SIGNING => vec![fact(
-            "Maria Chen signed the Acme Corp contract on March 3",
+            "Neria Chen signed the Acme Corp contract on March 3",
             ("sign", "put one's signature on a document"),
             json!([
-                quoted("subject", "Maria Chen"),
+                quoted("subject", "Neria Chen"),
                 quoted("object", "the Acme Corp contract")
             ]),
         )],
@@ -517,7 +517,7 @@ async fn a_relative_clause_never_makes_its_referent_answer_every_who_question() 
     // a memory of Priya, whom a relative clause once called "who"; the
     // question about Priya's warehouse still recalls hers first.
     let (priya, _) = client.extracted_entity(SPACE, "Priya").await;
-    let (maria, _) = client.extracted_entity(SPACE, "Maria Chen").await;
+    let (neria, _) = client.extracted_entity(SPACE, "Neria Chen").await;
     let asked = recall(&mut client, "Who is the procurement lead?").await;
     assert!(
         !cue_subjects(&asked).contains(&priya),
@@ -528,8 +528,8 @@ async fn a_relative_clause_never_makes_its_referent_answer_every_who_question() 
             .contains(&priya)
     );
     assert!(
-        cue_subjects(&recall(&mut client, "Whom does Maria Chen report to?").await)
-            .contains(&maria)
+        cue_subjects(&recall(&mut client, "Whom does Neria Chen report to?").await)
+            .contains(&neria)
     );
     for (cue, expected) in [
         ("Who is the procurement lead?", reporting),

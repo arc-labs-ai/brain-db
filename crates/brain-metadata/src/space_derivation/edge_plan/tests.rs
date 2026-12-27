@@ -150,7 +150,7 @@ fn one_sense_between_one_pair_is_one_relation_with_one_modality() {
 }
 
 /// Chat "Leah works with Tom … Tom works with Leah" (co-participants), versus
-/// org chart "Maria reports to David … David reports to Maria" (directed),
+/// org chart "Neria reports to David … David reports to Neria" (directed),
 /// and a denial "Ana did not sign the lease … Ana signed the lease".
 #[test]
 fn only_symmetric_edges_fold_across_directions_and_a_denial_never_folds() {
@@ -177,7 +177,7 @@ fn only_symmetric_edges_fold_across_directions_and_a_denial_never_folds() {
     );
 }
 
-/// Ops "Inês works at Hospital de Santa Maria" (location circumstance of the
+/// Ops "Inês works at Hospital de Santa Neria" (location circumstance of the
 /// work fact beside "work at" object), schedule "the review moves to room 3B
 /// … takes place in room 3B", logistics "pallet damaged at dock 7 … stored at
 /// dock 7": a verb edge states the pair's relation, so the circumstance edge

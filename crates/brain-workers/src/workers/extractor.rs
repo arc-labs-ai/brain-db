@@ -9931,7 +9931,7 @@ mod object_normalize_tests {
     fn stmt(object: &str, object_is_entity: bool, confidence: f32) -> ExtractedItem {
         ExtractedItem::StatementMention(StatementMention {
             kind: 1,
-            subject_text: Some("Caroline".into()),
+            subject_text: Some("Coravine".into()),
             predicate_qname: "brain:keen_on".into(),
             object_text: Some(object.into()),
             confidence,
@@ -10062,7 +10062,7 @@ mod object_normalize_tests {
         let metrics = ExtractorMetrics::new();
         let items = vec![ExtractedItem::EntityMention(EntityMention {
             entity_type_qname: "fixture:Person".into(),
-            text: "Caroline".into(),
+            text: "Coravine".into(),
             start: 0,
             end: 8,
             confidence: 0.9,
@@ -12513,7 +12513,7 @@ mod tests {
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
-        let source = "Priya reports to Dana and partners with Acme. Melanie's kids like dinosaurs.";
+        let source = "Priya reports to Dana and partners with Acme. Veyrana's kids like dinosaurs.";
         let classifier = fixture_classifier_id(&metadata);
         let mention = |text: &str, qn: &str| {
             let start = source.find(text).unwrap();
@@ -12538,7 +12538,7 @@ mod tests {
                 mention("Priya", "fixture:Person"),
                 mention("Dana", "fixture:Person"),
                 mention("Acme", "fixture:Organization"),
-                mention("Melanie's kids", "fixture:Person"),
+                mention("Veyrana's kids", "fixture:Person"),
                 // Emitted as a statement with an open predicate. Even though
                 // `fixture:managed_by` also exists as a relation type,
                 // open-vocab apply is axis-faithful: it writes the statement
@@ -12592,7 +12592,7 @@ mod tests {
                 // The schema declares the kind of this predicate.
                 ExtractedItem::StatementMention(StatementMention {
                     kind: statement_kind_to_byte(StatementKind::Fact),
-                    subject_text: Some("Melanie's kids".into()),
+                    subject_text: Some("Veyrana's kids".into()),
                     subject_is_memory: false,
                     predicate_qname: "brain:likes".into(),
                     object_text: Some("dinosaurs".into()),
@@ -12786,7 +12786,7 @@ mod tests {
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope,
-            "Melanie's kids",
+            "Veyrana's kids",
         )
         .unwrap();
         assert_eq!(kids.len(), 1, "the cited subject should resolve once");
@@ -12876,7 +12876,7 @@ mod tests {
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
-        let source = "李明 collaborates with Sam, works with warfarin and traveled to Shanghai.";
+        let source = "李明 collaborates with Vem, works with warfarin and traveled to Shanghai.";
         let classifier = fixture_classifier_id(&metadata);
         let mention = |text: &str, qn: &str| {
             let start = source.find(text).unwrap();
@@ -12917,7 +12917,7 @@ mod tests {
             provider: Default::default(),
             items: vec![
                 mention("李明", "fixture:Person"),
-                mention("Sam", "fixture:Person"),
+                mention("Vem", "fixture:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
                 // the whole memory.
                 stmt("李明", "brain:作用于", "warfarin", StatementKind::Fact),
@@ -12936,7 +12936,7 @@ mod tests {
                 ExtractedItem::RelationMention(RelationMention {
                     relation_type_qname: "brain:collaborates_with".into(),
                     subject_text: "李明".into(),
-                    object_text: "Sam".into(),
+                    object_text: "Vem".into(),
                     confidence: 0.9,
                     extractor_id: 3,
                 }),
@@ -13055,7 +13055,7 @@ mod tests {
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                "Sam"
+                "Vem"
             )
             .unwrap()
             .is_empty(),
@@ -17738,7 +17738,7 @@ define kind audit_entry {
                     vec![
                         row(1, "Acme Corp renewed the contract at $48,000 per year"),
                         row(2, "Acme Corp later reduced the renewal to $45,000 per year"),
-                        row(3, "Maria Chen met Bob Smith"),
+                        row(3, "Neria Chen met Bob Smith"),
                     ],
                 )],
             );

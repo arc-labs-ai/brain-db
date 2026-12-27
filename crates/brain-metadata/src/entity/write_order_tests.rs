@@ -237,7 +237,7 @@ fn arb_contribution() -> impl Strategy<Value = Contribution> {
     (
         prop::option::of(prop::sample::select(vec!["person", "pet", "place"])),
         prop::collection::vec(
-            prop::sample::select(vec!["Mel", "Mellie", "M. Smith"]),
+            prop::sample::select(vec!["Vey", "Mellie", "M. Smith"]),
             0..3,
         ),
     )
@@ -262,8 +262,8 @@ proptest! {
                 (Just(contributions), Just(strict(n)).prop_shuffle())
             })
     ) {
-        let in_order = settle("Melanie", &contributions, &strict(contributions.len()));
-        let shuffled = settle("Melanie", &contributions, &arrival);
+        let in_order = settle("Veyrana", &contributions, &strict(contributions.len()));
+        let shuffled = settle("Veyrana", &contributions, &arrival);
         prop_assert_eq!(shuffled, in_order, "arrival order {:?}", arrival);
     }
 }

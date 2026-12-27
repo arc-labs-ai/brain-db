@@ -3395,11 +3395,11 @@ pub mod tests {
         ids.iter().copied().collect()
     }
 
-    fn melanie() -> EntityId {
+    fn veyrana() -> EntityId {
         EntityId::from_bytes([0xA1; 16])
     }
 
-    fn caroline() -> EntityId {
+    fn coravine() -> EntityId {
         EntityId::from_bytes([0xC2; 16])
     }
 
@@ -3465,12 +3465,12 @@ pub mod tests {
         };
         use brain_metadata::attribution::statement_admits;
 
-        let about_caroline = Statement::new_root(
+        let about_coravine = Statement::new_root(
             StatementId::new(),
             StatementKind::Attribute,
-            SubjectRef::Entity(caroline()),
+            SubjectRef::Entity(coravine()),
             PredicateId::from(42),
-            StatementObject::Value(StatementValue::Text("hand-painted bowl".into())),
+            StatementObject::Value(StatementValue::Text("hand-carved tray".into())),
             Polarity::Affirmed,
             TrustTier::Asserted,
             WriterChannel::first_party(1),
@@ -3481,24 +3481,24 @@ pub mod tests {
             1,
         );
         assert!(statement_admits(
-            &about_caroline,
-            &anchor_set(&[caroline()])
+            &about_coravine,
+            &anchor_set(&[coravine()])
         ));
         assert!(!statement_admits(
-            &about_caroline,
-            &anchor_set(&[melanie()])
+            &about_coravine,
+            &anchor_set(&[veyrana()])
         ));
         assert!(
-            statement_admits(&about_caroline, &HashSet::new()),
+            statement_admits(&about_coravine, &HashSet::new()),
             "an unanchored cue admits every claim"
         );
 
-        let told_melanie = Statement::new_root(
+        let told_veyrana = Statement::new_root(
             StatementId::new(),
             StatementKind::Attribute,
-            SubjectRef::Entity(caroline()),
+            SubjectRef::Entity(coravine()),
             PredicateId::from(43),
-            StatementObject::Entity(melanie()),
+            StatementObject::Entity(veyrana()),
             Polarity::Affirmed,
             TrustTier::Asserted,
             WriterChannel::first_party(1),
@@ -3509,7 +3509,7 @@ pub mod tests {
             1,
         );
         assert!(
-            statement_admits(&told_melanie, &anchor_set(&[melanie()])),
+            statement_admits(&told_veyrana, &anchor_set(&[veyrana()])),
             "an entity OBJECT is a role, so it binds"
         );
     }
@@ -3525,7 +3525,7 @@ pub mod tests {
         use brain_core::SubjectRef;
         use brain_metadata::attribution::subject_is_entity;
 
-        assert!(subject_is_entity(SubjectRef::Entity(melanie())));
+        assert!(subject_is_entity(SubjectRef::Entity(veyrana())));
         assert!(!subject_is_entity(SubjectRef::Memory(MemoryId::from_raw(
             7
         ))));

@@ -26,7 +26,7 @@ pub enum ContentHolder {
     Agent,
     /// No agent holds it: the source itself presents the content as what happened.
     ///
-    /// - Clinical note "It turned out Maria's biopsy was benign".
+    /// - Clinical note "It turned out Neria's biopsy was benign".
     /// - Chat "Something great happened: I taught a class on my cooking show".
     Source,
 }
@@ -51,7 +51,7 @@ impl PropositionLink {
     /// A link whose parent frame `holder` holds: content the source presents as what actually
     /// happened, in a positive, actual frame no agent holds, commits like a commitment does.
     ///
-    /// - Clinical note "It turned out Maria's biopsy was benign" → turn out (no holder) to
+    /// - Clinical note "It turned out Neria's biopsy was benign" → turn out (no holder) to
     ///   "was benign" (actual): commits.
     /// - Email "Mia says the gate failed" → say (Mia holds it) to "failed" (actual): does not.
     #[must_use]
@@ -211,7 +211,7 @@ mod tests {
         let nested = nested_ordinals(
             [2, 4, 6, 8, 10, 12],
             [
-                // Clinical note "It turned out Maria's biopsy was benign".
+                // Clinical note "It turned out Neria's biopsy was benign".
                 frame((1, Positive, Actual), ContentHolder::Source, (2, Actual)),
                 // Email "Mia says the gate failed": Mia holds it.
                 frame((3, Positive, Actual), ContentHolder::Agent, (4, Actual)),

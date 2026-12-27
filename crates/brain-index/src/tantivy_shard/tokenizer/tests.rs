@@ -360,8 +360,8 @@ fn registered_analyzer_matches_the_index_side_tokenisation() {
         "ticket ACME-1247 broke",
         "กรุงเทพ",
         "see https://example.com/foo now",
-        "Joanna's favorite movie",
-        "Joanna\u{2019}s favorite movie",
+        "Jivara's favorite movie",
+        "Jivara\u{2019}s favorite movie",
     ] {
         let mut stream = registered.token_stream(input);
         let mut query_side = Vec::new();
@@ -552,24 +552,24 @@ fn mixed_script_document_is_reachable_by_either_side_of_the_boundary() {
 #[test]
 fn a_possessive_is_one_word_stemmed_to_its_owner() {
     assert_eq!(
-        tokens_for("english", "Joanna's favorite movie"),
-        ["joanna", "favorit", "movi"]
+        tokens_for("english", "Jivara's favorite movie"),
+        ["jivara", "favorit", "movi"]
     );
     assert_eq!(
-        tokens_for("english", "Joanna\u{2019}s favorite movie"),
-        ["joanna", "favorit", "movi"],
+        tokens_for("english", "Jivara\u{2019}s favorite movie"),
+        ["jivara", "favorit", "movi"],
         "a typographic apostrophe reads as the ASCII one"
     );
 }
 
 #[test]
 fn query_terms_keep_a_possessive_whole() {
-    let terms = lexical_query_terms("Joanna's favorite movie");
-    assert_eq!(terms, ["favorite", "joanna's", "movie"]);
+    let terms = lexical_query_terms("Jivara's favorite movie");
+    assert_eq!(terms, ["favorite", "jivara's", "movie"]);
     assert!(!terms.contains(&"s".to_owned()), "{terms:?}");
     assert_eq!(
-        lexical_query_terms("Joanna\u{2019}s"),
-        ["joanna's"],
+        lexical_query_terms("Jivara\u{2019}s"),
+        ["jivara's"],
         "every apostrophe form is indexed as U+0027"
     );
 }
@@ -598,7 +598,7 @@ fn a_separator_at_a_word_edge_or_between_kinds_breaks_the_word() {
         tokens_for("none", "the students' books"),
         ["the", "students", "books"]
     );
-    assert_eq!(tokens_for("none", "Joanna 's"), ["joanna", "s"]);
+    assert_eq!(tokens_for("none", "Jivara 's"), ["jivara", "s"]);
     assert_eq!(tokens_for("none", "v'2 7'x"), ["v", "2", "7", "x"]);
     assert_eq!(tokens_for("none", "end. Start"), ["end", "start"]);
     assert_eq!(tokens_for("none", "a''b"), ["a", "b"]);

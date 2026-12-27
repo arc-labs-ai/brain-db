@@ -2064,14 +2064,14 @@ mod tests {
     #[test]
     fn a_degraded_reply_that_is_fenced_json_is_unwrapped() {
         let resp = decode_openai_response(
-            text_reply("```json\n{\"entities\":[\"Caroline\"]}\n```"),
+            text_reply("```json\n{\"entities\":[\"Coravine\"]}\n```"),
             &schema_request(),
             Features::of(Feature::SchemaEnforcement),
         )
         .expect("decodes");
         let parsed: serde_json::Value =
             serde_json::from_str(&resp.content).expect("content must be valid JSON");
-        assert_eq!(parsed["entities"][0], "Caroline");
+        assert_eq!(parsed["entities"][0], "Coravine");
     }
 
     /// Prose on the degraded path reaches the caller exactly as the model

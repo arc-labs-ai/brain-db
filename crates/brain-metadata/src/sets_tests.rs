@@ -150,51 +150,51 @@ fn entities(view: &SetView) -> Vec<Option<EntityId>> {
 #[test]
 fn a_relation_set_lists_only_the_holders_affirmed_claims_in_its_space_across_its_senses() {
     let (_dir, db) = open();
-    let (nate, joanna) = (entity(1), entity(2));
-    let mut denied = claim(nate, 10, StatementObject::Entity(entity(9)));
+    let (velk, jivara) = (entity(1), entity(2));
+    let mut denied = claim(velk, 10, StatementObject::Entity(entity(9)));
     denied.polarity = Polarity::Denied;
     put(
         &db,
         scope(),
         &[
-            claim(nate, 10, StatementObject::Entity(entity(3))),
-            claim(nate, 11, StatementObject::Entity(entity(4))),
-            claim(nate, 12, StatementObject::Entity(entity(5))),
-            claim(joanna, 10, StatementObject::Entity(entity(6))),
+            claim(velk, 10, StatementObject::Entity(entity(3))),
+            claim(velk, 11, StatementObject::Entity(entity(4))),
+            claim(velk, 12, StatementObject::Entity(entity(5))),
+            claim(jivara, 10, StatementObject::Entity(entity(6))),
             denied,
         ],
     );
     put(
         &db,
         other_space(),
-        &[claim(nate, 10, StatementObject::Entity(entity(7)))],
+        &[claim(velk, 10, StatementObject::Entity(entity(7)))],
     );
 
-    let view = read(&db, nate, vec![relation(&[10, 11])]);
+    let view = read(&db, velk, vec![relation(&[10, 11])]);
     assert_eq!(entities(&view), vec![Some(entity(3)), Some(entity(4))]);
     assert_eq!(view.total(), 2);
     assert!(!view.stopped());
     assert!(view.relaxed().is_empty());
-    assert_eq!(view.holder(), nate);
+    assert_eq!(view.holder(), velk);
 }
 
 #[test]
 fn a_member_carries_its_currency_and_a_withdrawn_or_future_claim_is_no_member() {
     let (_dir, db) = open();
-    let nate = entity(1);
-    let current = claim(nate, 10, StatementObject::Entity(entity(3)));
-    let mut ended = claim(nate, 10, StatementObject::Entity(entity(4)));
+    let velk = entity(1);
+    let current = claim(velk, 10, StatementObject::Entity(entity(3)));
+    let mut ended = claim(velk, 10, StatementObject::Entity(entity(4)));
     ended.valid_to_unix_nanos = Some(NOW - 1);
-    let mut superseded = claim(nate, 10, StatementObject::Entity(entity(5)));
+    let mut superseded = claim(velk, 10, StatementObject::Entity(entity(5)));
     superseded.superseded_by = Some(current.id);
     superseded.currency = Currency::Superseded;
-    let mut contested = claim(nate, 10, StatementObject::Entity(entity(6)));
+    let mut contested = claim(velk, 10, StatementObject::Entity(entity(6)));
     contested.currency = Currency::Contested;
-    let mut retracted = claim(nate, 10, StatementObject::Entity(entity(7)));
+    let mut retracted = claim(velk, 10, StatementObject::Entity(entity(7)));
     retracted.currency = Currency::Retracted;
-    let mut future = claim(nate, 10, StatementObject::Entity(entity(8)));
+    let mut future = claim(velk, 10, StatementObject::Entity(entity(8)));
     future.valid_from_unix_nanos = Some(NOW + DAY);
-    let mut intended = claim(nate, 10, StatementObject::Entity(entity(9)));
+    let mut intended = claim(velk, 10, StatementObject::Entity(entity(9)));
     intended.modality = ClaimModality::Intended;
     put(
         &db,
@@ -210,7 +210,7 @@ fn a_member_carries_its_currency_and_a_withdrawn_or_future_claim_is_no_member() 
         ],
     );
 
-    let view = read(&db, nate, vec![relation(&[10])]);
+    let view = read(&db, velk, vec![relation(&[10])]);
     let of = |id: StatementId| {
         view.members()
             .iter()
@@ -236,21 +236,21 @@ fn a_member_carries_its_currency_and_a_withdrawn_or_future_claim_is_no_member() 
 #[test]
 fn every_member_is_listed_and_counted_whatever_the_set_size() {
     let (_dir, db) = open();
-    let nate = entity(1);
+    let velk = entity(1);
     let claims: Vec<Statement> = (0..200u8)
         .map(|i| {
             claim(
-                nate,
+                velk,
                 10,
                 StatementObject::Entity(entity(i.wrapping_add(20))),
             )
         })
-        .filter(|statement| statement.object.as_entity() != Some(nate))
+        .filter(|statement| statement.object.as_entity() != Some(velk))
         .collect();
     let expected = claims.len();
     put(&db, scope(), &claims);
 
-    let view = read(&db, nate, vec![relation(&[10])]);
+    let view = read(&db, velk, vec![relation(&[10])]);
     assert_eq!(view.members().len(), expected);
     assert_eq!(view.total() as usize, expected);
     assert!(!view.stopped());
@@ -259,18 +259,18 @@ fn every_member_is_listed_and_counted_whatever_the_set_size() {
 #[test]
 fn a_passed_deadline_stops_the_read_before_any_row_and_says_so() {
     let (_dir, db) = open();
-    let nate = entity(1);
+    let velk = entity(1);
     put(
         &db,
         scope(),
-        &[claim(nate, 10, StatementObject::Entity(entity(3)))],
+        &[claim(velk, 10, StatementObject::Entity(entity(3)))],
     );
     let rtxn = db.read_txn().unwrap();
     let mut budget = SetReadBudget::new(Some(Instant::now()));
     let view = read_set(
         &rtxn,
         scope(),
-        &query(nate, vec![relation(&[10])]),
+        &query(velk, vec![relation(&[10])]),
         NOW,
         &mut budget,
         &mut Undated,
@@ -329,8 +329,8 @@ fn citations_on_one_day_are_one_occurrence_and_days_apart_are_separate() {
 #[test]
 fn an_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested() {
     let (_dir, db) = open();
-    let nate = entity(1);
-    let mut hiking = claim(nate, 10, StatementObject::Entity(entity(3)));
+    let velk = entity(1);
+    let mut hiking = claim(velk, 10, StatementObject::Entity(entity(3)));
     hiking.evidence = cite(&[(1, NOW), (2, NOW + 1), (3, NOW + 2)]);
     put(&db, scope(), &[hiking]);
     let happened = |slot: u64| NOW - 400 * DAY + slot * 7 * DAY;
@@ -340,7 +340,7 @@ fn an_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested()
     let view = read_set(
         &rtxn,
         scope(),
-        &query(nate, vec![relation(&[10])]),
+        &query(velk, vec![relation(&[10])]),
         NOW,
         &mut SetReadBudget::new(None),
         &mut sources,
@@ -364,7 +364,7 @@ fn an_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested()
          each dated by when its memory happened"
     );
 
-    let undated = read(&db, nate, vec![relation(&[10])]);
+    let undated = read(&db, velk, vec![relation(&[10])]);
     assert_eq!(
         undated.members()[0]
             .occurrences
@@ -385,8 +385,8 @@ fn a_member_with_an_event_time_is_dated_by_the_event_without_reading_when_memori
         }
     }
     let (_dir, db) = open();
-    let nate = entity(1);
-    let mut won = claim(nate, 10, StatementObject::Entity(entity(3)));
+    let velk = entity(1);
+    let mut won = claim(velk, 10, StatementObject::Entity(entity(3)));
     won.event_at_unix_nanos = Some(NOW - 30 * DAY);
     won.evidence = cite(&[(1, NOW), (2, NOW + DAY)]);
     put(&db, scope(), &[won]);
@@ -395,7 +395,7 @@ fn a_member_with_an_event_time_is_dated_by_the_event_without_reading_when_memori
     let view = read_set(
         &rtxn,
         scope(),
-        &query(nate, vec![relation(&[10])]),
+        &query(velk, vec![relation(&[10])]),
         NOW,
         &mut SetReadBudget::new(None),
         &mut Refuses,
@@ -409,9 +409,9 @@ fn a_member_with_an_event_time_is_dated_by_the_event_without_reading_when_memori
 #[test]
 fn a_member_lists_every_distinct_occurrence() {
     let (_dir, db) = open();
-    let nate = entity(1);
+    let velk = entity(1);
     let days: Vec<(u64, u64)> = (0..40u64).map(|d| (d + 1, NOW + d * DAY)).collect();
-    let mut many = claim(nate, 10, StatementObject::Entity(entity(3)));
+    let mut many = claim(velk, 10, StatementObject::Entity(entity(3)));
     many.evidence = cite(&days);
     put(&db, scope(), &[many]);
     let mut sources = Happened(days.iter().map(|(slot, at)| (memory(*slot), *at)).collect());
@@ -420,7 +420,7 @@ fn a_member_lists_every_distinct_occurrence() {
     let view = read_set(
         &rtxn,
         scope(),
-        &query(nate, vec![relation(&[10])]),
+        &query(velk, vec![relation(&[10])]),
         NOW,
         &mut SetReadBudget::new(None),
         &mut sources,
@@ -433,7 +433,7 @@ fn a_member_lists_every_distinct_occurrence() {
 fn a_class_set_keeps_the_holders_claims_about_entities_of_that_class() {
     const TOURNAMENT: u32 = 900;
     let (_dir, db) = open();
-    let (nate, joanna) = (entity(1), entity(2));
+    let (velk, jivara) = (entity(1), entity(2));
     let (tournament_a, tournament_b, dog) = (entity(3), entity(4), entity(5));
     tag(&db, scope(), tournament_a, TOURNAMENT);
     tag(&db, scope(), tournament_b, TOURNAMENT);
@@ -442,24 +442,24 @@ fn a_class_set_keeps_the_holders_claims_about_entities_of_that_class() {
         &db,
         scope(),
         &[
-            claim(nate, 10, StatementObject::Entity(tournament_a)),
-            claim(nate, 11, StatementObject::Entity(tournament_b)),
-            claim(nate, 12, StatementObject::Entity(dog)),
+            claim(velk, 10, StatementObject::Entity(tournament_a)),
+            claim(velk, 11, StatementObject::Entity(tournament_b)),
+            claim(velk, 12, StatementObject::Entity(dog)),
             claim(
-                nate,
+                velk,
                 13,
                 StatementObject::Value(StatementValue::Text("chess".into())),
             ),
-            claim(joanna, 10, StatementObject::Entity(tournament_a)),
+            claim(jivara, 10, StatementObject::Entity(tournament_a)),
         ],
     );
-    let view = read(&db, nate, vec![class(TOURNAMENT)]);
+    let view = read(&db, velk, vec![class(TOURNAMENT)]);
     assert_eq!(
         entities(&view),
         vec![Some(tournament_a), Some(tournament_b)]
     );
     assert_eq!(view.total(), 2);
-    assert_eq!(read(&db, joanna, vec![class(TOURNAMENT)]).total(), 1);
+    assert_eq!(read(&db, jivara, vec![class(TOURNAMENT)]).total(), 1);
 }
 
 /// The rows a read spends are its members' rows: a holder with two hundred
@@ -468,18 +468,18 @@ fn a_class_set_keeps_the_holders_claims_about_entities_of_that_class() {
 fn a_class_read_touches_only_its_members_whatever_else_the_holder_has() {
     const GAME: u32 = 901;
     let (_dir, db) = open();
-    let (nate, joanna) = (entity(1), entity(2));
+    let (velk, jivara) = (entity(1), entity(2));
     tag(&db, scope(), entity(100), GAME);
     tag(&db, scope(), entity(101), GAME);
     let mut claims = vec![
-        claim(nate, 10, StatementObject::Entity(entity(100))),
-        claim(joanna, 10, StatementObject::Entity(entity(101))),
+        claim(velk, 10, StatementObject::Entity(entity(100))),
+        claim(jivara, 10, StatementObject::Entity(entity(101))),
     ];
     for i in 0..200u32 {
         let mut bytes = [0x50; 16];
         bytes[12..].copy_from_slice(&i.to_be_bytes());
         claims.push(claim(
-            joanna,
+            jivara,
             11,
             StatementObject::Entity(EntityId::from_bytes(bytes)),
         ));
@@ -501,7 +501,7 @@ fn a_class_read_touches_only_its_members_whatever_else_the_holder_has() {
         assert_eq!(view.total(), 1);
         budget.rows_read()
     };
-    assert_eq!(spent(nate), spent(joanna));
+    assert_eq!(spent(velk), spent(jivara));
 }
 
 #[test]
@@ -513,17 +513,17 @@ fn a_holds_set_and_the_holdings_of_a_thing_read_only_current_holds_claims() {
             .unwrap()
             .expect("brain:holds seeded")
     };
-    let (nate, joanna, turtles) = (entity(1), entity(2), entity(3));
-    let mut held = claim(nate, holds.id().raw(), StatementObject::Entity(turtles));
+    let (velk, jivara, ferrets) = (entity(1), entity(2), entity(3));
+    let mut held = claim(velk, holds.id().raw(), StatementObject::Entity(ferrets));
     held.evidence = cite(&[(1, NOW), (2, NOW + DAY), (2, NOW + DAY)]);
-    let loves = claim(joanna, 10, StatementObject::Entity(turtles));
-    let mut ended = claim(joanna, holds.id().raw(), StatementObject::Entity(turtles));
+    let loves = claim(jivara, 10, StatementObject::Entity(ferrets));
+    let mut ended = claim(jivara, holds.id().raw(), StatementObject::Entity(ferrets));
     ended.valid_to_unix_nanos = Some(NOW - 1);
     put(&db, scope(), &[held, loves, ended]);
 
     let view = read(
         &db,
-        nate,
+        velk,
         vec![SetSpan::new(vec![SetReading::Holds(holds)]).unwrap()],
     );
     assert_eq!(view.members().len(), 1);
@@ -531,20 +531,20 @@ fn a_holds_set_and_the_holdings_of_a_thing_read_only_current_holds_claims() {
 
     let rtxn = db.read_txn().unwrap();
     assert_eq!(
-        holds_claims(&rtxn, scope(), turtles, holds, NOW, 16),
+        holds_claims(&rtxn, scope(), ferrets, holds, NOW, 16),
         vec![HoldingClaim {
-            holder: nate,
+            holder: velk,
             denied: false,
             modality: ClaimModality::Actual,
         }]
     );
-    assert!(holds_claims(&rtxn, other_space(), turtles, holds, NOW, 16).is_empty());
-    assert!(holds_claims(&rtxn, scope(), turtles, holds, NOW, 0).is_empty());
+    assert!(holds_claims(&rtxn, other_space(), ferrets, holds, NOW, 16).is_empty());
+    assert!(holds_claims(&rtxn, scope(), ferrets, holds, NOW, 0).is_empty());
 }
 
 #[test]
 fn a_thing_the_holder_holds_and_acts_on_is_one_member_with_every_claims_occurrences() {
-    const TURTLE: u32 = 903;
+    const FERRET: u32 = 903;
     let (_dir, db) = open();
     let holds = {
         let rtxn = db.read_txn().unwrap();
@@ -553,8 +553,8 @@ fn a_thing_the_holder_holds_and_acts_on_is_one_member_with_every_claims_occurren
             .expect("brain:holds seeded")
     };
     let (owner, shell0, shell1) = (entity(1), entity(30), entity(31));
-    tag(&db, scope(), shell0, TURTLE);
-    tag(&db, scope(), shell1, TURTLE);
+    tag(&db, scope(), shell0, FERRET);
+    tag(&db, scope(), shell1, FERRET);
     let mut held0 = claim(owner, holds.id().raw(), StatementObject::Entity(shell0));
     held0.evidence = cite(&[(1, NOW)]);
     let mut fed0 = claim(owner, 10, StatementObject::Entity(shell0));
@@ -566,7 +566,7 @@ fn a_thing_the_holder_holds_and_acts_on_is_one_member_with_every_claims_occurren
     let claims = [held0.id, fed0.id, held1.id, fed1.id];
     put(&db, scope(), &[held0, fed0, held1, fed1]);
 
-    let view = read(&db, owner, vec![class(TURTLE)]);
+    let view = read(&db, owner, vec![class(FERRET)]);
     assert_eq!(view.total(), 2, "two animals, four claims");
     let member = |animal: EntityId| {
         view.members()
@@ -595,19 +595,19 @@ fn a_thing_the_holder_holds_and_acts_on_is_one_member_with_every_claims_occurren
 #[test]
 fn literals_differing_only_in_case_and_spacing_are_one_member() {
     let (_dir, db) = open();
-    let nate = entity(1);
+    let velk = entity(1);
     let text = |value: &str| StatementObject::Value(StatementValue::Text(value.into()));
-    let mut first = claim(nate, 10, text("Rock  climbing"));
+    let mut first = claim(velk, 10, text("Rock  climbing"));
     first.evidence = cite(&[(1, NOW)]);
-    let mut second = claim(nate, 10, text("rock climbing"));
+    let mut second = claim(velk, 10, text("rock climbing"));
     second.evidence = cite(&[(2, NOW + DAY)]);
     put(
         &db,
         scope(),
-        &[first, second, claim(nate, 10, text("chess"))],
+        &[first, second, claim(velk, 10, text("chess"))],
     );
 
-    let view = read(&db, nate, vec![relation(&[10])]);
+    let view = read(&db, velk, vec![relation(&[10])]);
     assert_eq!(view.total(), 2);
     let climbing = view
         .members()
@@ -620,15 +620,15 @@ fn literals_differing_only_in_case_and_spacing_are_one_member() {
 #[test]
 fn two_holders_of_one_value_under_the_same_spans_mark_it_shared() {
     let (_dir, db) = open();
-    let (nate, joanna, other) = (entity(1), entity(2), entity(3));
+    let (velk, jivara, other) = (entity(1), entity(2), entity(3));
     let (board_game, chess) = (entity(4), entity(5));
     put(
         &db,
         scope(),
         &[
-            claim(nate, 10, StatementObject::Entity(board_game)),
-            claim(nate, 10, StatementObject::Entity(chess)),
-            claim(joanna, 10, StatementObject::Entity(board_game)),
+            claim(velk, 10, StatementObject::Entity(board_game)),
+            claim(velk, 10, StatementObject::Entity(chess)),
+            claim(jivara, 10, StatementObject::Entity(board_game)),
             claim(other, 11, StatementObject::Entity(chess)),
         ],
     );
@@ -638,14 +638,14 @@ fn two_holders_of_one_value_under_the_same_spans_mark_it_shared() {
             .find(|m| m.value.as_entity() == Some(value))
             .map(|m| m.shared)
     };
-    let mut a = read(&db, nate, vec![relation(&[10])]);
-    let mut b = read(&db, joanna, vec![relation(&[10])]);
+    let mut a = read(&db, velk, vec![relation(&[10])]);
+    let mut b = read(&db, jivara, vec![relation(&[10])]);
     mark_shared(&mut a, &mut b);
     assert_eq!(shared(&a, board_game), Some(true));
     assert_eq!(shared(&a, chess), Some(false));
     assert_eq!(shared(&b, board_game), Some(true));
 
-    let mut a = read(&db, nate, vec![relation(&[10])]);
+    let mut a = read(&db, velk, vec![relation(&[10])]);
     let mut c = read(&db, other, vec![relation(&[11])]);
     mark_shared(&mut a, &mut c);
     assert!(a.members().iter().all(|m| !m.shared));
@@ -704,7 +704,7 @@ fn an_unsatisfiable_span_is_dropped_and_reported_relaxed() {
     const DEVICE: u32 = 921;
     const PRESCRIBE: u32 = 30;
     let (_dir, db) = open();
-    let maria = entity(1);
+    let neria = entity(1);
     let (metformin, insulin, pump) = (entity(10), entity(11), entity(12));
     tag(&db, scope(), metformin, DRUG);
     tag(&db, scope(), insulin, DRUG);
@@ -713,18 +713,18 @@ fn an_unsatisfiable_span_is_dropped_and_reported_relaxed() {
         &db,
         scope(),
         &[
-            claim(maria, PRESCRIBE, StatementObject::Entity(metformin)),
-            claim(maria, PRESCRIBE, StatementObject::Entity(insulin)),
-            claim(maria, 31, StatementObject::Entity(pump)),
+            claim(neria, PRESCRIBE, StatementObject::Entity(metformin)),
+            claim(neria, PRESCRIBE, StatementObject::Entity(insulin)),
+            claim(neria, 31, StatementObject::Entity(pump)),
         ],
     );
-    let view = read(&db, maria, vec![relation(&[PRESCRIBE]), class(DEVICE)]);
+    let view = read(&db, neria, vec![relation(&[PRESCRIBE]), class(DEVICE)]);
     assert_eq!(view.relaxed(), &[1]);
     assert_eq!(entities(&view), vec![Some(metformin), Some(insulin)]);
 
     let view = read(
         &db,
-        maria,
+        neria,
         vec![class(DEVICE), relation(&[PRESCRIBE]), class(DRUG)],
     );
     assert_eq!(

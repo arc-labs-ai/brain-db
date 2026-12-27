@@ -893,13 +893,13 @@ async fn assertion_links_refuse_invalid_targets_without_dropping_evidence() {
 
 #[tokio::test]
 async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() {
-    const TEXT: &str = "Sam arrived. Lee told Sam the pump stopped. The vendor changed the seal. Sam suspected a leak.";
+    const TEXT: &str = "Vem arrived. Lee told Vem the pump stopped. The vendor changed the seal. Vem suspected a leak.";
     let script = Script::new().await;
     script.set(TEXT, &[], |_| {
-        let mut report = clause("Lee told Sam the pump stopped", "told");
+        let mut report = clause("Lee told Vem the pump stopped", "told");
         report["id"] = json!("report");
         report["roles"] = json!([
-            {"role": "recipient", "quote": "Sam"},
+            {"role": "recipient", "quote": "Vem"},
             {"role": "content", "quote": "the pump"}
         ]);
         report["links"] = json!([
@@ -915,7 +915,7 @@ async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() 
         ]);
         let mut rejected = clause("The vendor changed the missing valve", "changed");
         rejected["id"] = json!("rejected");
-        let mut orphan = clause("Sam suspected a leak", "suspected");
+        let mut orphan = clause("Vem suspected a leak", "suspected");
         orphan["links"] = json!([{"relation": "content_of", "target": "rejected"}]);
         vec![report, stoppage, rejected, orphan]
     });
@@ -941,7 +941,7 @@ async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() 
             .count(),
         2
     );
-    let inside = TEXT.find("Sam the pump").unwrap() as u32;
+    let inside = TEXT.find("Vem the pump").unwrap() as u32;
     assert!(report.roles().iter().any(|filler| {
         filler.slot == StructuralSlot::Recipient
             && matches!(filler.citation, Citation::Span(span) if span.start() == inside)

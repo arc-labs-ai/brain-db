@@ -58,7 +58,7 @@ pub struct Predicate {
     /// as the composer reads the sense.
     ///
     /// - Chat "Tom is Leah's friend" → `symmetric=true` (Leah is Tom's friend).
-    /// - Org chart "Maria reports to David" → `symmetric=false`.
+    /// - Org chart "Neria reports to David" → `symmetric=false`.
     symmetric: bool,
 }
 

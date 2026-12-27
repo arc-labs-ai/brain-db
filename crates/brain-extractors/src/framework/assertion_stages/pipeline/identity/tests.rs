@@ -602,8 +602,8 @@ fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_e
             kinded("object", "the 10:05 deploy", "deploy", ""),
         ),
         (
-            "Maria Chen negotiated a discount.",
-            vec![detected("Maria Chen", 0, "person", 1.0)],
+            "Neria Chen negotiated a discount.",
+            vec![detected("Neria Chen", 0, "person", 1.0)],
             ("a discount", "discount"),
             role("object", "a discount", "discount"),
         ),
@@ -1097,14 +1097,14 @@ fn a_name_labelled_a_person_and_a_thing_in_one_memory_is_one_referent() {
 fn a_spelling_the_roles_give_one_kind_stays_one_referent() {
     // Chat: the detector labels the second span a place, but no role gives
     // the name another kind, so both spans are the one person.
-    let text = "Jordan called Sam, and later Jordan wrote back.";
+    let text = "Jordan called Vem, and later Jordan wrote back.";
     let facts = vec![
         fact(
-            "Jordan called Sam",
+            "Jordan called Vem",
             "call",
             json!([
                 {"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"},
-                {"role": "object", "quote": "Sam", "name": "Sam", "kind": "person"}
+                {"role": "object", "quote": "Vem", "name": "Vem", "kind": "person"}
             ]),
             None,
         ),
@@ -1122,7 +1122,7 @@ fn a_spelling_the_roles_give_one_kind_stays_one_referent() {
             detected("Jordan", 1, "place", 0.6),
         ],
         facts,
-        json!([{"name": "Jordan", "kind": "person"}, {"name": "Sam", "kind": "person"}]),
+        json!([{"name": "Jordan", "kind": "person"}, {"name": "Vem", "kind": "person"}]),
     );
     assert_eq!(
         identities(&slots, |cited| cited == "Jordan"),
@@ -1251,27 +1251,27 @@ fn every_occurrence_of_a_short_name_the_roles_name_one_way_is_that_referent() {
 fn a_short_name_the_roles_name_as_two_people_joins_neither() {
     // Office notes: two people share a first name, and each role quoting the
     // first name is named by a different full name.
-    let text = "Maria Chen and Maria Lopez share an office. Maria waters the plants and Maria orders lunch.";
+    let text = "Neria Chen and Neria Lopez share an office. Neria waters the plants and Neria orders lunch.";
     let facts = vec![
         fact(
-            "Maria Chen and Maria Lopez share an office",
+            "Neria Chen and Neria Lopez share an office",
             "share",
             json!([
-                {"role": "subject", "quote": "Maria Chen", "name": "Maria Chen", "kind": "person"},
-                {"role": "participant", "quote": "Maria Lopez", "name": "Maria Lopez", "kind": "person"}
+                {"role": "subject", "quote": "Neria Chen", "name": "Neria Chen", "kind": "person"},
+                {"role": "participant", "quote": "Neria Lopez", "name": "Neria Lopez", "kind": "person"}
             ]),
             None,
         ),
         fact(
-            "Maria waters the plants",
+            "Neria waters the plants",
             "water",
-            json!([{"role": "subject", "quote": "Maria", "name": "Maria Chen", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Neria", "name": "Neria Chen", "kind": "person"}]),
             None,
         ),
         fact(
-            "Maria orders lunch",
+            "Neria orders lunch",
             "order",
-            json!([{"role": "subject", "quote": "Maria", "name": "Maria Lopez", "kind": "person"}]),
+            json!([{"role": "subject", "quote": "Neria", "name": "Neria Lopez", "kind": "person"}]),
             None,
         ),
     ];
@@ -1280,27 +1280,27 @@ fn a_short_name_the_roles_name_as_two_people_joins_neither() {
         &[],
         facts,
         json!([
-            {"name": "Maria Chen", "kind": "person"},
-            {"name": "Maria Lopez", "kind": "person"},
-            {"name": "Maria", "kind": "person"}
+            {"name": "Neria Chen", "kind": "person"},
+            {"name": "Neria Lopez", "kind": "person"},
+            {"name": "Neria", "kind": "person"}
         ]),
     );
     assert_eq!(
-        identities(&slots, |cited| cited == "Maria Chen"),
-        vec![("Maria Chen".to_owned(), Some("person"))],
+        identities(&slots, |cited| cited == "Neria Chen"),
+        vec![("Neria Chen".to_owned(), Some("person"))],
         "{slots:?}"
     );
     assert_eq!(
-        identities(&slots, |cited| cited == "Maria Lopez"),
-        vec![("Maria Lopez".to_owned(), Some("person"))],
+        identities(&slots, |cited| cited == "Neria Lopez"),
+        vec![("Neria Lopez".to_owned(), Some("person"))],
         "{slots:?}"
     );
     let named: Vec<_> = slots
         .iter()
-        .filter(|slot| slot.cited == "Maria" && slot.name != "Maria")
+        .filter(|slot| slot.cited == "Neria" && slot.name != "Neria")
         .map(|slot| slot.name.as_str())
         .collect();
-    assert_eq!(named, vec!["Maria Chen", "Maria Lopez"], "{slots:?}");
+    assert_eq!(named, vec!["Neria Chen", "Neria Lopez"], "{slots:?}");
 }
 
 /// A memory, its detections, the role composed over it, the words the role
@@ -1315,7 +1315,7 @@ type PersonCase = (
 
 #[test]
 fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
-    // Live LoCoMo shapes: the detector labels a sentence-initial pronoun and
+    // The detector labels a sentence-initial pronoun and
     // group nouns `person`, and a composer names them so. Real names keep
     // the kind: written as a name mid-sentence, only ever capitalised, a
     // definite description of one individual, or a script without case.
@@ -1328,7 +1328,7 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
             None,
         ),
         (
-            "Writing and hanging with friends! I have a good time with people.",
+            "Sketching and hiking with friends! I trade trail notes with people.",
             vec![
                 detected("friends", 0, "person", 0.83),
                 detected("people", 0, "person", 0.77),
@@ -1345,10 +1345,10 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
             None,
         ),
         (
-            "Hey Nate! Long time no see!",
+            "Hey Velk! Glad you're back!",
             vec![],
-            kinded("recipient", "Nate", "Nate", "person"),
-            "Nate",
+            kinded("recipient", "Velk", "Velk", "person"),
+            "Velk",
             Some("person"),
         ),
         (
@@ -1403,11 +1403,11 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
 fn a_lowercase_name_is_a_person_when_an_earlier_turn_or_the_source_declares_it() {
     // Chat in lowercase: an earlier turn's speaker and a participant the
     // source declares are individuals; a name nothing declares stays words.
-    let text = "we watched it with sam, priya and lee.";
+    let text = "we watched it with vem, priya and lee.";
     let source = SourceContext::new(
         brain_core::nodes::SourceContextParts {
             created_at: None,
-            creator: Some(brain_core::nodes::SourceIdentity::new("nate".into()).unwrap()),
+            creator: Some(brain_core::nodes::SourceIdentity::new("velk".into()).unwrap()),
             submitter: None,
             audience: Vec::new(),
             source: None,
@@ -1427,7 +1427,7 @@ fn a_lowercase_name_is_a_person_when_an_earlier_turn_or_the_source_declares_it()
         .unwrap(),
     );
     let preceding = brain_core::nodes::PrecedingTurns::new(brain_core::nodes::PrecedingTurn::new(
-        Some("sam"),
+        Some("vem"),
         "want to watch a movie?",
     ));
     let role = |quote: &str| kinded("participant", quote, quote, "person");
@@ -1439,12 +1439,12 @@ fn a_lowercase_name_is_a_person_when_an_earlier_turn_or_the_source_declares_it()
         vec![fact(
             text.trim_end_matches('.'),
             "watch",
-            json!([role("sam"), role("priya"), role("lee")]),
+            json!([role("vem"), role("priya"), role("lee")]),
             None,
         )],
         json!([]),
     );
-    assert_eq!(kinds_of(&slots, "sam"), [Some("person")], "{slots:#?}");
+    assert_eq!(kinds_of(&slots, "vem"), [Some("person")], "{slots:#?}");
     assert_eq!(kinds_of(&slots, "priya"), [Some("person")], "{slots:#?}");
     assert_eq!(kinds_of(&slots, "lee"), [None], "{slots:#?}");
 }
@@ -1455,28 +1455,28 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
     // by carries a kind once another role refers back to it by other words,
     // even classed by its own noun ("a plan … pitched it"); alone it stays a
     // description without one.
-    let text = "The turtles might be small, but both sure have big personalities.";
+    let text = "The ferrets look quite small, but both seem to have strong preferences.";
     let slots = ground(
         text,
         &[],
         vec![
             fact(
-                "The turtles might be small",
+                "The ferrets look quite small",
                 "be small",
-                json!([kinded("subject", "The turtles", "turtles", "thing")]),
+                json!([kinded("subject", "The ferrets", "ferrets", "thing")]),
                 None,
             ),
             fact(
-                "both sure have big personalities",
+                "both seem to have strong preferences",
                 "have",
-                json!([{"role": "subject", "quote": "both", "name": "turtles", "kind": "thing", "ref": "pro_form"}]),
+                json!([{"role": "subject", "quote": "both", "name": "ferrets", "kind": "thing", "ref": "pro_form"}]),
                 None,
             ),
         ],
         json!([]),
     );
     assert_eq!(
-        kinds_of(&slots, "The turtles"),
+        kinds_of(&slots, "The ferrets"),
         [Some("thing")],
         "{slots:#?}"
     );
@@ -1577,10 +1577,10 @@ type SpellingFixture = (
 /// sentence-initial word and inside a longer description.
 const SPELLING_FIXTURES: [SpellingFixture; 7] = [
     (
-        "Maria started lisinopril after the {W} review.",
+        "Neria started lisinopril after the {W} review.",
         &[("{W}", 0, "person", 0.9)],
-        r#"[{"id": null, "quote": "Maria started lisinopril after the {W} review", "roles":
-            [{"role": "subject", "quote": "Maria", "name": "Maria", "kind": "person"},
+        r#"[{"id": null, "quote": "Neria started lisinopril after the {W} review", "roles":
+            [{"role": "subject", "quote": "Neria", "name": "Neria", "kind": "person"},
              {"role": "object", "quote": "lisinopril", "name": "lisinopril", "kind": "thing"}]}]"#,
         "[]",
     ),
@@ -1730,24 +1730,24 @@ proptest::proptest! {
 
 #[test]
 fn a_held_common_noun_is_its_holders_individual() {
-    // Chat: Joanna's turtles are her individual turtles, though classed as
-    // turtle.
-    let text = "Joanna's turtles love the lake.";
+    // Chat: Jivara's ferrets are her individual ferrets, though classed as
+    // ferret.
+    let text = "Jivara's ferrets love the lake.";
     let slots = ground(
         text,
-        &[detected("turtles", 0, "thing", 0.9)],
+        &[detected("ferrets", 0, "thing", 0.9)],
         vec![fact(
-            "Joanna's turtles love the lake",
+            "Jivara's ferrets love the lake",
             "love",
-            json!([{"role": "subject", "quote": "Joanna's turtles", "name": "turtles", "kind": "thing",
-                "ref": "described", "class": "turtle",
-                "holder": {"quote": "Joanna", "ref": "named", "name": "Joanna"}}]),
+            json!([{"role": "subject", "quote": "Jivara's ferrets", "name": "ferrets", "kind": "thing",
+                "ref": "described", "class": "ferret",
+                "holder": {"quote": "Jivara", "ref": "named", "name": "Jivara"}}]),
             None,
         )],
         json!([]),
     );
     assert!(
-        kinds_of(&slots, "turtles").contains(&Some("thing")),
+        kinds_of(&slots, "ferrets").contains(&Some("thing")),
         "{slots:#?}"
     );
 }
@@ -1773,12 +1773,12 @@ fn a_definite_common_noun_classed_by_itself_stays_a_description_of_no_kind() {
 
 #[test]
 fn a_common_noun_a_possessive_or_definite_article_singles_out_is_an_individual() {
-    // Chat and pet-care notes: "my turtles" and "the turtles" of class turtle
-    // name particular turtles even with no holder marked, unlike "pets" in
+    // Chat and pet-care notes: "my ferrets" and "the ferrets" of class ferret
+    // name particular ferrets even with no holder marked, unlike "pets" in
     // "allergic to pets".
     for (text, quote) in [
-        ("I took my turtles to the lake this morning.", "my turtles"),
-        ("Joanna feeds the turtles at the pond.", "the turtles"),
+        ("I led my ferrets by the pond this morning.", "my ferrets"),
+        ("Jivara feeds the ferrets at the pond.", "the ferrets"),
     ] {
         let slots = ground(
             text,
@@ -1786,15 +1786,15 @@ fn a_common_noun_a_possessive_or_definite_article_singles_out_is_an_individual()
             vec![fact(
                 text.trim_end_matches('.'),
                 "act",
-                json!([classed("object", quote, "turtles", "turtle")]),
+                json!([classed("object", quote, "ferrets", "ferret")]),
                 None,
             )],
-            json!([{"name": "turtles", "kind": "thing"}]),
+            json!([{"name": "ferrets", "kind": "thing"}]),
         );
         assert!(
             slots
                 .iter()
-                .any(|slot| slot.cited == "turtles" && slot.kind == Some("thing")),
+                .any(|slot| slot.cited == "ferrets" && slot.kind == Some("thing")),
             "{text}: {slots:#?}"
         );
     }
@@ -1806,14 +1806,14 @@ fn a_single_word_proper_name_still_names_an_entity() {
     // writes mid-sentence, and a lowercase drug classed by another noun.
     let cases = [
         (
-            "Yesterday we played Catan for hours.",
-            classed("object", "Catan", "Catan", "game"),
-            "Catan",
+            "Yesterday we played Dovar for hours.",
+            classed("object", "Dovar", "Dovar", "game"),
+            "Dovar",
         ),
         (
-            "I named her Tilly and she sleeps on my bed.",
-            classed("object", "Tilly", "Tilly", "toy"),
-            "Tilly",
+            "I called her Vixie and she sleeps on my bed.",
+            classed("object", "Vixie", "Vixie", "toy"),
+            "Vixie",
         ),
         (
             "The nurse gave amlodipine at noon.",
@@ -1897,8 +1897,8 @@ fn a_short_form_of_a_declared_participants_name_stays_its_own_referent_in_each_l
     for (text, creator, participants, short) in [
         (
             "Sounds great, Dan!",
-            "Nate",
-            &["Daniela", "Nate"][..],
+            "Velk",
+            &["Daniela", "Velk"][..],
             "Dan",
         ),
         (
@@ -1936,10 +1936,10 @@ fn a_detected_span_no_composed_role_cites_stays_a_mention_in_each_domain() {
     // cited by a role of another fact is a referent.
     let cases = [
         (
-            "Maria started metformin after the Okafor review.",
-            "Maria started metformin after the Okafor review",
+            "Neria started metformin after the Okafor review.",
+            "Neria started metformin after the Okafor review",
             json!([
-                kinded("subject", "Maria", "Maria", "person"),
+                kinded("subject", "Neria", "Neria", "person"),
                 kinded("object", "metformin", "metformin", "thing")
             ]),
             "Okafor",
@@ -2030,11 +2030,11 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
     // owner's detected name is a referent, never a mention.
     let cases = [
         (
-            "Joanna walked Nate's dog.",
-            "Joanna walked Nate's dog",
-            "Nate's dog",
+            "Jivara walked Velk's dog.",
+            "Jivara walked Velk's dog",
+            "Velk's dog",
             ("dog", "dog", "thing"),
-            ("Nate's", "Nate", "person"),
+            ("Velk's", "Velk", "person"),
         ),
         (
             "Acme's subsidiary Globex reported record revenue.",
@@ -2044,11 +2044,11 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
             ("Acme's", "Acme", "organization"),
         ),
         (
-            "Joanna paseó el perro de Nate.",
-            "Joanna paseó el perro de Nate",
-            "el perro de Nate",
+            "Jivara paseó el perro de Velk.",
+            "Jivara paseó el perro de Velk",
+            "el perro de Velk",
             ("perro", "perro", "thing"),
-            ("Nate", "Nate", "person"),
+            ("Velk", "Velk", "person"),
         ),
     ];
     for (text, quote, filler, (held, held_name, held_kind), (holder, owner, owner_kind)) in cases {
@@ -2123,11 +2123,11 @@ fn a_pro_form_binds_the_referent_its_memory_or_an_earlier_turn_spells_in_any_dom
     // pro-form, the composer names its antecedent.
     let cases = [
         (
-            "Maria Lopez was admitted on Monday; she reports less pain today.",
+            "Neria Lopez was admitted on Monday; she reports less pain today.",
             "she reports less pain today",
             "report",
             ("she", 0),
-            "Maria Lopez",
+            "Neria Lopez",
             "person",
             &[][..],
         ),
@@ -2155,7 +2155,7 @@ fn a_pro_form_binds_the_referent_its_memory_or_an_earlier_turn_spells_in_any_dom
         let preceding = brain_core::nodes::PrecedingTurns::new(
             turns
                 .iter()
-                .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Nate"), turn)),
+                .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Velk"), turn)),
         );
         let slots = ground_in(
             text,

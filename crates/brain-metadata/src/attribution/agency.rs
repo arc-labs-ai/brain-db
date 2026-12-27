@@ -142,7 +142,7 @@ impl HoldingRange {
     /// Whether a holder recorded as `holder` may hold an entity recorded as
     /// `held`. A side with no recorded kind never violates the range.
     ///
-    /// - "Writing holds Joanna", Writing a `thing`, Joanna a `person` → refused.
+    /// - "Writing holds Jivara", Writing a `thing`, Jivara a `person` → refused.
     /// - "The tart holds raspberries", both `thing` → admitted.
     /// - "The ward holds Dr. Imani", the ward with no recorded kind → admitted.
     #[must_use]

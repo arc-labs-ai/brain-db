@@ -1105,44 +1105,44 @@ async fn an_unrelated_question_or_one_about_another_person_never_matches_the_mem
     }
 }
 
-const GENRE_CUE: &str = "What genre is Joanna's first screenplay?";
-const GENRE_ANSWER: &str = "It's a mix of drama and romance!";
+const GENRE_CUE: &str = "What genre is Jivara's first manuscript?";
+const GENRE_ANSWER: &str = "It's a blend of farce and mystery!";
 const DRAFTS: [(&str, &str, &str); 4] = [
     (
-        "Joanna finished her first screenplay draft on Friday.",
-        "finished her first screenplay draft",
-        "When did Joanna finish the draft?",
+        "Jivara finished her first manuscript draft on Friday.",
+        "finished her first manuscript draft",
+        "When did Jivara finish the draft?",
     ),
     (
-        "Joanna printed her first screenplay at the library.",
-        "printed her first screenplay",
-        "Where did Joanna print the pages?",
+        "Jivara printed her first manuscript at the library.",
+        "printed her first manuscript",
+        "Where did Jivara print the pages?",
     ),
     (
-        "Joanna mailed her first screenplay to a festival.",
-        "mailed her first screenplay",
+        "Jivara mailed her first manuscript to a festival.",
+        "mailed her first manuscript",
         "Which festival got the mailed pages?",
     ),
     (
-        "Joanna rewrote the opening scene of her first screenplay.",
-        "rewrote the opening scene of her first screenplay",
+        "Jivara rewrote the opening scene of her first manuscript.",
+        "rewrote the opening scene of her first manuscript",
         "Which scene was rewritten?",
     ),
 ];
 
-/// A memory naming Joanna's first screenplay in the cue's own words, which
+/// A memory naming Jivara's first manuscript in the cue's own words, which
 /// every broad lane ranks above the elliptical answer.
 fn draft((text, quote, question): (&str, &str, &str)) -> (Memory, Composition) {
     (
         Memory::new(text),
         Composition::new()
             .fact(
-                Fact::new(&format!("Joanna {quote}"), "work on", "work on a piece")
-                    .subject(Role::named("Joanna", Kind::Person))
-                    .object(Role::literal("her first screenplay")),
+                Fact::new(&format!("Jivara {quote}"), "work on", "work on a piece")
+                    .subject(Role::named("Jivara", Kind::Person))
+                    .object(Role::literal("her first manuscript")),
             )
-            .name("Joanna", Kind::Person)
-            .question(question, "Joanna")
+            .name("Jivara", Kind::Person)
+            .question(question, "Jivara")
             .contrast("Which train goes to the airport?"),
     )
 }
@@ -1153,8 +1153,8 @@ fn genre() -> (Memory, Composition) {
     (
         Memory::new(GENRE_ANSWER),
         Composition::new()
-            .question(GENRE_CUE, "a mix of drama and romance")
-            .question("Which genres does the screenplay mix?", "drama and romance")
+            .question(GENRE_CUE, "a blend of farce and mystery")
+            .question("Which genres does the manuscript mix?", "farce and mystery")
             .contrast("How many players are on a rugby team?"),
     )
 }

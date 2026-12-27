@@ -153,7 +153,7 @@ mod tests {
         InventoryBudget, InventoryLookupError, InventoryMatch,
     };
 
-    const MARIA: EntityId = EntityId::from_bytes([2; 16]);
+    const NERIA: EntityId = EntityId::from_bytes([2; 16]);
     const LEE: EntityId = EntityId::from_bytes([3; 16]);
     const KIM: EntityId = EntityId::from_bytes([4; 16]);
     const PRESCRIBE: u32 = 11;
@@ -176,7 +176,7 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "maria" => InventoryMatch::Unique(MARIA),
+                "neria" => InventoryMatch::Unique(NERIA),
                 "lee" => InventoryMatch::Unique(LEE),
                 "kim" => InventoryMatch::Unique(KIM),
                 _ => InventoryMatch::Unknown,
@@ -298,11 +298,11 @@ mod tests {
 
     #[test]
     fn a_bound_holder_reads_the_conjunction_of_its_relation_and_class_spans() {
-        let aggregate = plan("Which drugs has Maria prescribed?").expect("holder and spans bound");
+        let aggregate = plan("Which drugs has Neria prescribed?").expect("holder and spans bound");
         assert_eq!(
             aggregate.reads(),
             [read(
-                MARIA,
+                NERIA,
                 vec![subject_of(&[PRESCRIBE, PRESCRIBE_FOR]), class(DRUG)]
             )],
             "the stem's two senses are one span's readings, and the plural binds the class"
@@ -313,11 +313,11 @@ mod tests {
     fn the_same_binding_plans_the_same_reads_whatever_words_ask_for_it() {
         // No question word is read: a count, a list and a bare statement that
         // bind the same holder and spans plan the same reads.
-        let expected = plan("How many drugs has Maria prescribed?").expect("bound");
+        let expected = plan("How many drugs has Neria prescribed?").expect("bound");
         for cue in [
-            "List the drugs Maria prescribed",
-            "Maria prescribed drugs",
-            "drugs Maria prescribed",
+            "List the drugs Neria prescribed",
+            "Neria prescribed drugs",
+            "drugs Neria prescribed",
         ] {
             assert_eq!(plan(cue).as_ref(), Some(&expected), "{cue}");
         }
@@ -325,18 +325,18 @@ mod tests {
 
     #[test]
     fn a_possessor_is_a_holder_of_the_class_its_cue_names() {
-        let aggregate = plan("What are Maria's pumps?").expect("possessor and class bound");
-        assert_eq!(aggregate.reads(), [read(MARIA, vec![class(PUMP)])]);
+        let aggregate = plan("What are Neria's pumps?").expect("possessor and class bound");
+        assert_eq!(aggregate.reads(), [read(NERIA, vec![class(PUMP)])]);
     }
 
     #[test]
     fn every_bound_holder_gets_its_own_read_however_many_the_cue_names() {
         let aggregate =
-            plan("Which drugs do Maria, Lee and Kim take?").expect("three holders bound");
+            plan("Which drugs do Neria, Lee and Kim take?").expect("three holders bound");
         assert_eq!(
             aggregate.reads(),
             [
-                read(MARIA, vec![subject_of(&[TAKE]), class(DRUG)]),
+                read(NERIA, vec![subject_of(&[TAKE]), class(DRUG)]),
                 read(LEE, vec![subject_of(&[TAKE]), class(DRUG)]),
                 read(KIM, vec![object_of(&[TAKE]), class(DRUG)]),
             ]
@@ -363,9 +363,9 @@ mod tests {
 
     #[test]
     fn a_holder_without_a_bound_span_plans_no_aggregate() {
-        assert_eq!(plan("What did Maria say yesterday?"), None);
+        assert_eq!(plan("What did Neria say yesterday?"), None);
         // A hierarchy answer type is not a class.
-        assert_eq!(plan("What therapy does Maria have?"), None);
+        assert_eq!(plan("What therapy does Neria have?"), None);
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn ranked_work_carries_the_aggregate_its_slots_plan() {
-        let slots = bind("Which drugs has Maria prescribed?");
+        let slots = bind("Which drugs has Neria prescribed?");
         let expected = AggregateOperator::plan(&slots);
         let work = RankedRecallPlan::new(
             StatementKindBudgets::new(0),

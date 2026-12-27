@@ -25,7 +25,7 @@ pub struct SourceContext {
 
     /// Who takes part in the content and what kind of content it is.
     ///
-    /// - Chat "I moved" by Nate to Joanna → `utterance.source_kind=conversation_turn`.
+    /// - Chat "I moved" by Velk to Jivara → `utterance.source_kind=conversation_turn`.
     /// - Policy "We require badges" → `utterance.organization=Acme`.
     ///
     /// `None` when the writer declared none; most contexts carry none.

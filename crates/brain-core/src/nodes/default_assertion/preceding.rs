@@ -2,15 +2,15 @@
 //! memory's composition as context for its references.
 //!
 //! A turn of a conversation often refers back to something an earlier turn
-//! named: "I've had them for 3 years" says nothing on its own about what
+//! named: "I've kept them for 3 years" says nothing on its own about what
 //! "them" is. Before composing a memory that belongs to a session, the owner
 //! reads the most recent earlier memories of that session and offers their
 //! words, oldest first, so the composer can give a reference the name of what
 //! it refers to. They are context only: every fact still quotes the memory
 //! itself, and a name taken from them must be spelled there.
 //!
-//! - Chat session, earlier turn "I just got two turtles!"; this turn "I've had
-//!   them for 3 years" → the role quoting "them" is named `turtles`.
+//! - Chat session, earlier turn "I just got two ferrets!"; this turn "I've kept
+//!   them for 3 years" → the role quoting "them" is named `ferrets`.
 //! - Support thread, earlier message "The router on floor 3 keeps rebooting";
 //!   this message "It came back after the firmware update" → "It" is the
 //!   router.
@@ -106,16 +106,16 @@ mod tests {
 
     #[test]
     fn a_long_turn_keeps_its_last_words_at_a_character_boundary() {
-        let text = format!("{}é the turtles", "a".repeat(PrecedingTurn::MAX_TEXT_BYTES));
-        let turn = PrecedingTurn::new(Some("Nate"), &text).unwrap();
+        let text = format!("{}é the ferrets", "a".repeat(PrecedingTurn::MAX_TEXT_BYTES));
+        let turn = PrecedingTurn::new(Some("Velk"), &text).unwrap();
         assert!(turn.text().len() <= PrecedingTurn::MAX_TEXT_BYTES);
-        assert!(turn.text().ends_with("é the turtles"));
-        assert_eq!(turn.speaker(), Some("Nate"));
+        assert!(turn.text().ends_with("é the ferrets"));
+        assert_eq!(turn.speaker(), Some("Velk"));
     }
 
     #[test]
     fn a_blank_turn_is_not_offered_and_a_blank_speaker_is_unnamed() {
-        assert!(PrecedingTurn::new(Some("Nate"), "  ").is_none());
+        assert!(PrecedingTurn::new(Some("Velk"), "  ").is_none());
         assert_eq!(PrecedingTurn::new(Some(" "), "hi").unwrap().speaker(), None);
     }
 

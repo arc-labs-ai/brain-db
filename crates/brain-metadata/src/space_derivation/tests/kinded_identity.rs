@@ -409,7 +409,7 @@ fn a_name_one_entity_holds_and_another_is_cited_by_raises_one_review_proposal() 
 #[test]
 fn words_cited_for_several_entities_and_naming_none_raise_no_proposal() {
     // A clinical note, a chat and a review: "she" is cited for two different
-    // people, "Maria" for Maria Chen and Maria Lopez, and "Leah's bakery" for
+    // people, "Neria" for Neria Chen and Neria Lopez, and "Leah's bakery" for
     // Rise and Crumb while Leah is an entity of her own. No entity is named
     // by the words that denote another, so nothing is proposed.
     let (_dir, db, _) = fixture();
@@ -417,8 +417,8 @@ fn words_cited_for_several_entities_and_naming_none_raise_no_proposal() {
     for (slot, text, quote, name) in [
         (1, "she started metformin.", "she", "Ana Ruiz"),
         (2, "she stopped insulin.", "she", "Lena Ortiz"),
-        (3, "Maria called back.", "Maria", "Maria Chen"),
-        (4, "Maria signed the form.", "Maria", "Maria Lopez"),
+        (3, "Neria called back.", "Neria", "Neria Chen"),
+        (4, "Neria signed the form.", "Neria", "Neria Lopez"),
         (5, "Leah baked bread.", "Leah", "Leah"),
         (
             6,

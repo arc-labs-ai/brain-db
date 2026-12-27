@@ -513,14 +513,14 @@ fn fresh_db_in() -> (tempfile::TempDir, redb::Database) {
     (dir, db)
 }
 
-/// A clinical space: Maria was prescribed metformin, Dr Lee treats Maria,
+/// A clinical space: Neria was prescribed metformin, Dr Lee treats Neria,
 /// Dr Lee has a pager, and the ward holds an infusion pump. Its claims were
 /// stated directly.
 struct Clinic {
     _dir: tempfile::TempDir,
     db: crate::MetadataDb,
     scope: RowScope,
-    maria: brain_core::EntityId,
+    neria: brain_core::EntityId,
     lee: brain_core::EntityId,
     ward: brain_core::EntityId,
     pump: brain_core::EntityId,
@@ -589,7 +589,7 @@ impl Clinic {
             .unwrap();
             id
         };
-        let maria = entity("Maria", EntityType::PERSON_ID);
+        let neria = entity("Neria", EntityType::PERSON_ID);
         let lee = entity("Dr Lee", EntityType::PERSON_ID);
         let metformin = entity("metformin", drug);
         let interned = |name: &str, code: u8| {
@@ -616,8 +616,8 @@ impl Clinic {
         let have = open("have", "possess");
         wtxn.with_statement_versions(|_| {
             for (subject, predicate, object) in [
-                (maria, prescribe, StatementObject::Entity(metformin)),
-                (lee, treat, StatementObject::Entity(maria)),
+                (neria, prescribe, StatementObject::Entity(metformin)),
+                (lee, treat, StatementObject::Entity(neria)),
                 (
                     lee,
                     have,
@@ -663,7 +663,7 @@ impl Clinic {
             _dir: dir,
             db,
             scope,
-            maria,
+            neria,
             lee,
             ward,
             pump,
@@ -718,7 +718,7 @@ fn an_entity_holds_only_what_a_live_holds_claim_names_it_holding() {
         clinic.holdings(clinic.lee).is_empty(),
         "treating a patient or having a pager is no stored holding"
     );
-    assert!(clinic.holdings(clinic.maria).is_empty());
+    assert!(clinic.holdings(clinic.neria).is_empty());
     assert!(
         clinic.holdings(clinic.pump).is_empty(),
         "the held end holds nothing"
@@ -729,7 +729,7 @@ fn an_entity_holds_only_what_a_live_holds_claim_names_it_holding() {
 fn a_relation_links_an_entity_only_through_a_claim_stored_at_either_of_its_ends() {
     use super::{LinkEnd, RelationLink, StoredEntityClass, StoredValue};
     let clinic = Clinic::new();
-    let links = clinic.links(&[clinic.prescribe, clinic.treat, clinic.have], clinic.maria);
+    let links = clinic.links(&[clinic.prescribe, clinic.treat, clinic.have], clinic.neria);
     let mut expected = vec![
         RelationLink::new(
             clinic.prescribe,
@@ -751,9 +751,9 @@ fn a_relation_links_an_entity_only_through_a_claim_stored_at_either_of_its_ends(
     expected.sort_by_key(RelationLink::predicate);
     assert_eq!(
         links, expected,
-        "`have` is stored, but never with Maria at either end"
+        "`have` is stored, but never with Neria at either end"
     );
-    assert!(clinic.links(&[clinic.have], clinic.maria).is_empty());
+    assert!(clinic.links(&[clinic.have], clinic.neria).is_empty());
 }
 
 #[test]

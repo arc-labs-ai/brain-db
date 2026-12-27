@@ -190,7 +190,7 @@ pub fn proposition_links<'a>(
 /// pro-form), or when either attribution names a holder other than the source's creator or
 /// presents the claim as reported or inferred; otherwise the source itself.
 ///
-/// - Clinical note "It turned out Maria's biopsy was benign" → the source.
+/// - Clinical note "It turned out Neria's biopsy was benign" → the source.
 /// - Email "Mia says the gate failed" → Mia, an agent.
 fn content_holder(frame: &Assertion, content: &Assertion) -> ContentHolder {
     let names_agent = frame.roles().iter().any(|role| match role {

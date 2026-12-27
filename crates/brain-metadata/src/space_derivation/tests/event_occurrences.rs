@@ -365,17 +365,17 @@ fn an_admission_dated_the_same_day_in_two_notes_is_one_occurrence() {
 #[test]
 fn a_listener_restating_the_win_without_a_date_joins_the_dated_win() {
     let (_dir, db, _) = fixture();
-    let names = [("Jo Park", "person")];
+    let names = [("Zu Park", "person")];
     let first = turn(&db, 2, 4, 1);
     publish(
         &db,
         first,
         12,
-        "Jo Park won the chess final on 2023-06-04.",
+        "Zu Park won the chess final on 2023-06-04.",
         &names,
         &[dated(
             "won",
-            "Jo Park",
+            "Zu Park",
             Some("the chess final"),
             "2023-06-04",
             TimePrecision::Day,
@@ -386,9 +386,9 @@ fn a_listener_restating_the_win_without_a_date_joins_the_dated_win() {
         &db,
         second,
         13,
-        "Congratulations, Jo Park won the chess final!",
+        "Congratulations, Zu Park won the chess final!",
         &names,
-        &[told("won", "Jo Park", Some("the chess final"))],
+        &[told("won", "Zu Park", Some("the chess final"))],
     );
     let (holder, sense) = holder_and_sense(&db, first);
     assert_eq!(witnesses(&db, first)[0].0, witnesses(&db, second)[0].0);
@@ -598,8 +598,8 @@ fn japanese_note_restating_a_deploy_failure_is_one_occurrence() {
 #[test]
 fn rederiving_a_memory_keeps_its_occurrence_ids() {
     let (_dir, db, _) = fixture();
-    let names = [("Jo Park", "person")];
-    let text = "Jo Park won the chess final on 2023-06-04.";
+    let names = [("Zu Park", "person")];
+    let text = "Zu Park won the chess final on 2023-06-04.";
     let first = turn(&db, 2, 4, 1);
     publish(
         &db,
@@ -609,7 +609,7 @@ fn rederiving_a_memory_keeps_its_occurrence_ids() {
         &names,
         &[dated(
             "won",
-            "Jo Park",
+            "Zu Park",
             Some("the chess final"),
             "2023-06-04",
             TimePrecision::Day,
@@ -620,9 +620,9 @@ fn rederiving_a_memory_keeps_its_occurrence_ids() {
         &db,
         second,
         13,
-        "So Jo Park won the chess final.",
+        "So Zu Park won the chess final.",
         &names,
-        &[told("won", "Jo Park", Some("the chess final"))],
+        &[told("won", "Zu Park", Some("the chess final"))],
     );
     let event = witnesses(&db, first)[0].0;
     let vocabulary = vocabulary(&db);
@@ -632,7 +632,7 @@ fn rederiving_a_memory_keeps_its_occurrence_ids() {
         text,
         &dated(
             "won",
-            "Jo Park",
+            "Zu Park",
             Some("the chess final"),
             "2023-06-04",
             TimePrecision::Day,
@@ -659,7 +659,7 @@ fn framed(
     content: &str,
 ) {
     let vocabulary = vocabulary(db);
-    let mut names = vec![("Jo Park", "person")];
+    let mut names = vec![("Zu Park", "person")];
     names.extend(holder.map(|holder| (holder, "person")));
     let mut input = FixtureExtraction::new(&vocabulary, text, &names);
     let mut frame_roles: Vec<CandidateRole> = holder
@@ -677,7 +677,7 @@ fn framed(
     push(
         &mut input,
         text,
-        &told("won", "Jo Park", Some("the chess final")),
+        &told("won", "Zu Park", Some("the chess final")),
     );
     input.publish(db, id, 9);
 }
@@ -688,10 +688,10 @@ fn a_win_told_inside_an_evaluation_is_an_occurrence() {
     framed(
         &db,
         first,
-        "Something great happened: Jo Park won the chess final.",
+        "Something great happened: Zu Park won the chess final.",
         "happened",
         None,
-        "Jo Park won the chess final",
+        "Zu Park won the chess final",
     );
     let won: Vec<_> = witnesses(&db, first)
         .into_iter()
@@ -707,10 +707,10 @@ fn a_reported_win_is_not_an_occurrence() {
     framed(
         &db,
         first,
-        "Priya Nair says Jo Park won the chess final.",
+        "Priya Nair says Zu Park won the chess final.",
         "says",
         Some("Priya Nair"),
-        "Jo Park won the chess final",
+        "Zu Park won the chess final",
     );
     let told = witnesses(&db, first);
     assert!(

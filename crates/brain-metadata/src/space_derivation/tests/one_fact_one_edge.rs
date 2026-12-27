@@ -230,7 +230,7 @@ fn two_edges_of_one_memory_folding_into_one_relation_count_once() {
     }
 }
 
-/// Facilities "Priya manages Warehouse B", HR "Maria Chen leads Acme Corp"
+/// Facilities "Priya manages Warehouse B", HR "Neria Chen leads Acme Corp"
 /// and clinic "Ravi Kumar takes Amlodipine", with no time stated: the state
 /// holds from the instant it was said, exactly as a stated property value of
 /// the same memory does.
@@ -245,9 +245,9 @@ fn a_present_tense_state_starts_when_it_was_said() {
             ("Warehouse B", "place"),
         ),
         (
-            "Maria Chen leads Acme Corp.",
+            "Neria Chen leads Acme Corp.",
             "leads",
-            ("Maria Chen", "person"),
+            ("Neria Chen", "person"),
             ("Acme Corp", "organization"),
         ),
         (

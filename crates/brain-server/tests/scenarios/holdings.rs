@@ -1,10 +1,10 @@
 //! A composed holder or a stated holding is stored as a `brain:holds` claim of
 //! the holder, and a composed class tags the entity it names.
 //!
-//! - "my turtles" in Nate's turn → Nate holds the turtles, affirmed, actual;
-//!   the turtles carry the class "turtle".
-//! - "Nate's dog" → Nate holds the dog; whoever walks it holds nothing.
-//! - "I have two turtles" (a stated holding) → the speaker holds them, with
+//! - "my ferrets" in Velk's turn → Velk holds the ferrets, affirmed, actual;
+//!   the ferrets carry the class "ferret".
+//! - "Velk's dog" → Velk holds the dog; whoever walks it holds nothing.
+//! - "I have two ferrets" (a stated holding) → the speaker holds them, with
 //!   the fact's polarity: "I don't have a dog" files a denied holding.
 //! - "I never fed your dog" → the addressee holds the dog, affirmed: a
 //!   possessive is presupposed whatever the fact denies.
@@ -13,8 +13,8 @@
 //! - Organizations hold too: "Acme's subsidiary Globex" → Acme holds Globex;
 //!   "Initech owns the Riverside warehouse" → Initech holds the warehouse.
 //! - The possessor is kept wherever the fact places it, in any language:
-//!   "Nate's dog", "the dog of Nate", "el perro de Nate" and "犬はネイトの"
-//!   each file Nate (ネイト) holding the dog.
+//!   "Velk's dog", "the dog of Velk", "el perro de Velk" and "犬はヴェクの"
+//!   each file Velk (ヴェク) holding the dog.
 //! - A holder that is absent, garbled, quoted outside its fact or quoting
 //!   another role's words stores no holding; the fact is stored exactly as
 //!   without it.
@@ -38,9 +38,9 @@ use crate::harness::{
 /// The system predicate holdings are filed under.
 const HOLDS: &str = "brain:holds";
 
-const MY_TURTLES: &str = "I took my turtles to the lake this morning.";
-const NATES_DOG: &str = "Joanna walked Nate's dog in the park.";
-const TWO_TURTLES: &str = "I have two turtles at home.";
+const MY_FERRETS: &str = "I led my ferrets by the pond this morning.";
+const VELKS_DOG: &str = "Jivara walked Velk's dog in the park.";
+const TWO_FERRETS: &str = "I have two ferrets at home.";
 const GOT_DOG: &str = "I got a dog last week.";
 const GOT_CAT: &str = "I got a cat as well.";
 const NO_DOG: &str = "I don't have a dog.";
@@ -122,40 +122,40 @@ fn recalled_holdings(recalled: &Recalled) -> Vec<&HitClaim> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn my_turtles_in_a_speakers_turn_files_the_speaker_holding_the_turtles_of_class_turtle() {
+async fn my_ferrets_in_a_speakers_turn_files_the_speaker_holding_the_ferrets_of_class_ferret() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new(MY_TURTLES)
-            .turn("Nate", "Joanna")
+        &Memory::new(MY_FERRETS)
+            .turn("Velk", "Jivara")
             .said_on("2022-03-01"),
         &Composition::new()
             .fact(
-                Fact::new("I took my turtles to the lake", "take", "bring along")
+                Fact::new("I led my ferrets by the pond", "take", "bring along")
                     .subject(speaker("I"))
                     .object(
-                        described("my turtles", "turtles", "turtle").held_by("my", "speaker", None),
+                        described("my ferrets", "ferrets", "ferret").held_by("my", "speaker", None),
                     ),
             )
-            .name("turtles", Kind::Thing)
-            .question("Where did Nate take his turtles?", "to the lake")
-            .contrast("What did Joanna write?"),
+            .name("ferrets", Kind::Thing)
+            .question("Where did Velk take his ferrets?", "to the lake")
+            .contrast("What did Jivara write?"),
     )
     .await
     .settled();
-    affirmed_holding(&mut lab, "Nate", "turtles").await;
-    let turtles = lab.entity("turtles").await.entity_id;
-    let recalled = lab.recall("Which turtles does Nate have?").await;
+    affirmed_holding(&mut lab, "Velk", "ferrets").await;
+    let ferrets = lab.entity("ferrets").await.entity_id;
+    let recalled = lab.recall("Which ferrets does Velk have?").await;
     let claims = recalled_holdings(&recalled);
     let claim = claims
         .iter()
         .find(|claim| {
-            matches!(&claim.value, ClaimValueWire::Entity { entity, .. } if entity.id == turtles)
+            matches!(&claim.value, ClaimValueWire::Entity { entity, .. } if entity.id == ferrets)
         })
-        .unwrap_or_else(|| panic!("the turtles holding is recalled: {:?}", recalled.frame));
+        .unwrap_or_else(|| panic!("the ferrets holding is recalled: {:?}", recalled.frame));
     let ClaimValueWire::Entity { classes, .. } = &claim.value else {
         unreachable!("matched an entity value");
     };
-    assert_eq!(classes.to_vec(), ["turtle"], "{claim:?}");
+    assert_eq!(classes.to_vec(), ["ferret"], "{claim:?}");
     assert_eq!(claim.polarity, Polarity::Positive, "{claim:?}");
     assert_eq!(claim.modality, Modality::Actual, "{claim:?}");
     lab.stop().await;
@@ -165,34 +165,34 @@ async fn my_turtles_in_a_speakers_turn_files_the_speaker_holding_the_turtles_of_
 async fn a_named_possessor_holds_the_dog_and_the_one_walking_it_holds_nothing() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new(NATES_DOG).said_on("2022-03-02"),
+        &Memory::new(VELKS_DOG).said_on("2022-03-02"),
         &Composition::new()
             .fact(
-                Fact::new("Joanna walked Nate's dog", "walk", "take for a walk")
-                    .subject(person("Joanna"))
-                    .object(described("Nate's dog", "dog", "dog").held_by(
-                        "Nate's",
+                Fact::new("Jivara walked Velk's dog", "walk", "take for a walk")
+                    .subject(person("Jivara"))
+                    .object(described("Velk's dog", "dog", "dog").held_by(
+                        "Velk's",
                         "named",
-                        Some("Nate"),
+                        Some("Velk"),
                     )),
             )
-            .name("Joanna", Kind::Person)
-            .name("Nate", Kind::Person)
+            .name("Jivara", Kind::Person)
+            .name("Velk", Kind::Person)
             .name("dog", Kind::Thing)
-            .question("Whose dog did Joanna walk?", "Nate's dog")
-            .contrast("What did Nate write?"),
+            .question("Whose dog did Jivara walk?", "Velk's dog")
+            .contrast("What did Velk write?"),
     )
     .await
     .settled();
-    affirmed_holding(&mut lab, "Nate", "dog").await;
-    let joanna = lab.entity("Joanna").await.entity_id;
+    affirmed_holding(&mut lab, "Velk", "dog").await;
+    let jivara = lab.entity("Jivara").await.entity_id;
     let dog = lab.entity("dog").await.entity_id;
     assert!(
-        holdings_of(&mut lab, joanna, dog).await.is_empty(),
+        holdings_of(&mut lab, jivara, dog).await.is_empty(),
         "walking a dog is no holding of it"
     );
     assert!(
-        !lab.claims_between(joanna, dog).await.is_empty(),
+        !lab.claims_between(jivara, dog).await.is_empty(),
         "the walk itself is stored"
     );
     lab.stop().await;
@@ -202,25 +202,25 @@ async fn a_named_possessor_holds_the_dog_and_the_one_walking_it_holds_nothing() 
 async fn a_stated_holding_files_the_speaker_holding_with_the_facts_polarity() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new(TWO_TURTLES)
-            .turn("Nate", "Joanna")
+        &Memory::new(TWO_FERRETS)
+            .turn("Velk", "Jivara")
             .said_on("2022-03-03"),
         &Composition::new()
             .fact(
-                Fact::new("I have two turtles", "have", "own")
+                Fact::new("I have two ferrets", "have", "own")
                     .subject(speaker("I"))
-                    .object(described("two turtles", "turtles", "turtle"))
+                    .object(described("two ferrets", "ferrets", "ferret"))
                     .holding(),
             )
-            .name("turtles", Kind::Thing)
-            .question("How many turtles does Nate have?", "two")
-            .contrast("What did Joanna write?"),
+            .name("ferrets", Kind::Thing)
+            .question("How many ferrets does Velk have?", "two")
+            .contrast("What did Jivara write?"),
     )
     .await
     .settled();
     lab.write(
         &Memory::new(NO_DOG)
-            .turn("Nate", "Joanna")
+            .turn("Velk", "Jivara")
             .said_on("2022-03-04"),
         &Composition::new()
             .fact(
@@ -231,15 +231,15 @@ async fn a_stated_holding_files_the_speaker_holding_with_the_facts_polarity() {
                     .holding(),
             )
             .name("dog", Kind::Thing)
-            .question("Does Nate have a dog?", "no")
-            .contrast("What did Joanna write?"),
+            .question("Does Velk have a dog?", "no")
+            .contrast("What did Jivara write?"),
     )
     .await
     .settled();
-    affirmed_holding(&mut lab, "Nate", "turtles").await;
-    let nate = lab.entity("Nate").await.entity_id;
+    affirmed_holding(&mut lab, "Velk", "ferrets").await;
+    let velk = lab.entity("Velk").await.entity_id;
     let dog = lab.entity("dog").await.entity_id;
-    let denied = holdings_of(&mut lab, nate, dog).await;
+    let denied = holdings_of(&mut lab, velk, dog).await;
     assert_eq!(denied.len(), 1, "{denied:?}");
     assert!(!is_affirmed(&denied[0]), "a denied holding: {denied:?}");
     lab.stop().await;
@@ -249,17 +249,17 @@ async fn a_stated_holding_files_the_speaker_holding_with_the_facts_polarity() {
 async fn a_second_thing_held_never_contests_or_retires_the_first() {
     let mut lab = Lab::boot(Setup::default()).await;
     for (text, quote, name, day) in [
-        (TWO_TURTLES, "I have two turtles", "turtles", "2022-03-03"),
+        (TWO_FERRETS, "I have two ferrets", "ferrets", "2022-03-03"),
         (GOT_DOG, "I got a dog", "dog", "2022-03-03"),
         (GOT_CAT, "I got a cat", "cat", "2022-05-10"),
     ] {
         let object = match name {
-            "turtles" => described("two turtles", "turtles", "turtle"),
+            "ferrets" => described("two ferrets", "ferrets", "ferret"),
             "dog" => described("a dog", "dog", "dog"),
             _ => described("a cat", "cat", "cat"),
         };
         lab.write(
-            &Memory::new(text).turn("Nate", "Joanna").said_on(day),
+            &Memory::new(text).turn("Velk", "Jivara").said_on(day),
             &Composition::new()
                 .fact(
                     Fact::new(quote, "have", "own")
@@ -268,14 +268,14 @@ async fn a_second_thing_held_never_contests_or_retires_the_first() {
                         .holding(),
                 )
                 .name(name, Kind::Thing)
-                .question("What pets does Nate have?", name)
-                .contrast("What did Joanna write?"),
+                .question("What pets does Velk have?", name)
+                .contrast("What did Jivara write?"),
         )
         .await
         .settled();
     }
-    for held in ["turtles", "dog", "cat"] {
-        affirmed_holding(&mut lab, "Nate", held).await;
+    for held in ["ferrets", "dog", "cat"] {
+        affirmed_holding(&mut lab, "Velk", held).await;
     }
     lab.stop().await;
 }
@@ -285,7 +285,7 @@ async fn your_dog_in_a_denied_fact_still_files_the_addressee_holding_the_dog_aff
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
         &Memory::new(NEVER_FED)
-            .turn("Joanna", "Nate")
+            .turn("Jivara", "Velk")
             .said_on("2022-03-05"),
         &Composition::new()
             .fact(
@@ -295,16 +295,16 @@ async fn your_dog_in_a_denied_fact_still_files_the_addressee_holding_the_dog_aff
                     .negative(),
             )
             .name("dog", Kind::Thing)
-            .question("Did Joanna feed Nate's dog?", "never")
-            .contrast("What did Nate write?"),
+            .question("Did Jivara feed Velk's dog?", "never")
+            .contrast("What did Velk write?"),
     )
     .await
     .settled();
-    affirmed_holding(&mut lab, "Nate", "dog").await;
-    let joanna = lab.entity("Joanna").await.entity_id;
+    affirmed_holding(&mut lab, "Velk", "dog").await;
+    let jivara = lab.entity("Jivara").await.entity_id;
     let dog = lab.entity("dog").await.entity_id;
-    assert!(holdings_of(&mut lab, joanna, dog).await.is_empty());
-    let fed = lab.claims_between(joanna, dog).await;
+    assert!(holdings_of(&mut lab, jivara, dog).await.is_empty());
+    let fed = lab.claims_between(jivara, dog).await;
     assert!(
         !fed.is_empty() && fed.iter().all(|claim| !is_affirmed(claim)),
         "the feeding stays denied: {fed:?}"
@@ -317,7 +317,7 @@ async fn a_holding_stated_only_as_a_plan_keeps_the_intended_modality() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
         &Memory::new(PLANNED_DOG)
-            .turn("Nate", "Joanna")
+            .turn("Velk", "Jivara")
             .said_on("2022-03-06"),
         &Composition::new()
             .fact(
@@ -328,16 +328,16 @@ async fn a_holding_stated_only_as_a_plan_keeps_the_intended_modality() {
                     .holding(),
             )
             .name("dog", Kind::Thing)
-            .question("What does Nate plan to get?", "a dog")
-            .contrast("What did Joanna write?"),
+            .question("What does Velk plan to get?", "a dog")
+            .contrast("What did Jivara write?"),
     )
     .await
     .settled();
-    let nate = lab.entity("Nate").await.entity_id;
+    let velk = lab.entity("Velk").await.entity_id;
     let dog = lab.entity("dog").await.entity_id;
-    let planned = holdings_of(&mut lab, nate, dog).await;
+    let planned = holdings_of(&mut lab, velk, dog).await;
     assert_eq!(planned.len(), 1, "{planned:?}");
-    let recalled = lab.recall("Which dog does Nate have?").await;
+    let recalled = lab.recall("Which dog does Velk have?").await;
     let claims = recalled_holdings(&recalled);
     assert!(!claims.is_empty(), "{:?}", recalled.frame);
     for claim in claims {
@@ -399,44 +399,44 @@ async fn a_possessor_before_after_or_apart_from_the_held_words_files_its_holding
     // (memory, fact, held words, held name, holder words, holder name)
     for (text, fact, held, thing, holder, owner) in [
         (
-            "Joanna walked Nate's dog.",
-            "Joanna walked Nate's dog",
-            "Nate's dog",
+            "Jivara walked Velk's dog.",
+            "Jivara walked Velk's dog",
+            "Velk's dog",
             "dog",
-            "Nate's",
-            "Nate",
+            "Velk's",
+            "Velk",
         ),
         (
-            "Joanna walked the dog of Nate.",
-            "Joanna walked the dog of Nate",
+            "Jivara walked the dog of Velk.",
+            "Jivara walked the dog of Velk",
             "the dog",
             "dog",
-            "Nate",
-            "Nate",
+            "Velk",
+            "Velk",
         ),
         (
-            "Joanna paseó el perro de Nate.",
-            "Joanna paseó el perro de Nate",
+            "Jivara paseó el perro de Velk.",
+            "Jivara paseó el perro de Velk",
             "el perro",
             "perro",
-            "Nate",
-            "Nate",
+            "Velk",
+            "Velk",
         ),
         (
-            "犬はネイトのです。",
-            "犬はネイトのです",
+            "犬はヴェクのです。",
+            "犬はヴェクのです",
             "犬",
             "犬",
-            "ネイト",
-            "ネイト",
+            "ヴェク",
+            "ヴェク",
         ),
     ] {
         let dog = described(held, thing, "dog").held_by(holder, "named", Some(owner));
-        // The walk in the chats; the predicative "the dog is ネイト's" holds
+        // The walk in the chats; the predicative "the dog is ヴェク's" holds
         // the dog as its subject.
-        let fact = if text.contains("Joanna") {
+        let fact = if text.contains("Jivara") {
             Fact::new(fact, "walk", "take for a walk")
-                .subject(person("Joanna"))
+                .subject(person("Jivara"))
                 .object(dog)
         } else {
             Fact::new(fact, "belong", "be the property of").subject(dog)
@@ -446,7 +446,7 @@ async fn a_possessor_before_after_or_apart_from_the_held_words_files_its_holding
             &Memory::new(text).said_on("2022-03-02"),
             &Composition::new()
                 .fact(fact)
-                .name("Joanna", Kind::Person)
+                .name("Jivara", Kind::Person)
                 .name(owner, Kind::Person)
                 .name(thing, Kind::Thing)
                 .question("Whose dog is it?", holder)
@@ -531,30 +531,30 @@ async fn an_absent_garbled_outside_or_participant_holder_stores_the_fact_and_no_
     }
 }
 
-/// Nate keeps `count` turtles named in one memory each, every one marked
-/// "my <name>" and of class "turtle".
-async fn named_turtles(count: usize) -> Lab {
+/// Velk keeps `count` ferrets named in one memory each, every one marked
+/// "my <name>" and of class "ferret".
+async fn named_ferrets(count: usize) -> Lab {
     let mut lab = Lab::boot(Setup::default()).await;
     for index in 0..count {
         let name = format!("Shell{index}");
-        let text = format!("I fed my turtle {name} this morning.");
-        let quote = format!("my turtle {name}");
+        let text = format!("I fed my ferret {name} this morning.");
+        let quote = format!("my ferret {name}");
         let composition = Composition::new()
             .fact(
-                Fact::new(&format!("I fed my turtle {name}"), "feed", "give food to")
+                Fact::new(&format!("I fed my ferret {name}"), "feed", "give food to")
                     .subject(speaker("I"))
                     .object(
                         Role::resolved(&quote, &name, Kind::Thing)
-                            .class("turtle")
+                            .class("ferret")
                             .held_by("my", "speaker", None),
                     ),
             )
             .name(&name, Kind::Thing)
-            .question("Which turtle did Nate feed?", &name)
-            .contrast("What did Joanna write?");
+            .question("Which ferret did Velk feed?", &name)
+            .contrast("What did Jivara write?");
         lab.write(
             &Memory::new(text)
-                .turn("Nate", "Joanna")
+                .turn("Velk", "Jivara")
                 .said_on("2022-04-01"),
             &composition,
         )
@@ -580,7 +580,7 @@ fn class_set(recalled: &Recalled, holder: [u8; 16]) -> &SetView {
                             .any(|reading| reading.kind == SetReadingKindWire::Class)
                 })
         })
-        .unwrap_or_else(|| panic!("Nate's turtles set: {:?}", recalled.frame.sets))
+        .unwrap_or_else(|| panic!("Velk's ferrets set: {:?}", recalled.frame.sets))
 }
 
 fn omitted_evidence(recalled: &Recalled) -> usize {
@@ -593,20 +593,20 @@ fn omitted_evidence(recalled: &Recalled) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_current_sourced_set() {
-    let mut lab = named_turtles(2).await;
-    let nate = lab.entity("Nate").await.entity_id;
-    let recalled = lab.recall("Which turtles does Nate have?").await;
-    let set = class_set(&recalled, nate);
+    let mut lab = named_ferrets(2).await;
+    let velk = lab.entity("Velk").await.entity_id;
+    let recalled = lab.recall("Which ferrets does Velk have?").await;
+    let set = class_set(&recalled, velk);
     assert!(set
         .spans()
         .iter()
         .flat_map(|span| &span.readings)
-        .any(|reading| reading.label == "turtle"));
+        .any(|reading| reading.label == "ferret"));
     assert_eq!(set.truncation(), None);
     assert_eq!(set.total() as usize, set.members().len());
-    // A member is a value: each turtle is one member, whether told through
+    // A member is a value: each ferret is one member, whether told through
     // its feeding, its holding or both.
-    let mut turtles: Vec<[u8; 16]> = set
+    let mut ferrets: Vec<[u8; 16]> = set
         .members()
         .iter()
         .filter_map(|member| match &member.claim().value {
@@ -614,10 +614,10 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
             _ => None,
         })
         .collect();
-    turtles.sort_unstable();
-    assert_eq!(turtles.len(), 2, "{set:?}");
-    turtles.dedup();
-    assert_eq!(turtles.len(), 2, "one member per turtle: {set:?}");
+    ferrets.sort_unstable();
+    assert_eq!(ferrets.len(), 2, "{set:?}");
+    ferrets.dedup();
+    assert_eq!(ferrets.len(), 2, "one member per ferret: {set:?}");
     for member in set.members() {
         assert_eq!(
             member.claim().currency,
@@ -628,8 +628,8 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
         assert_eq!(member.occurrences().len(), 1, "{member:?}");
     }
     assert_eq!(omitted_evidence(&recalled), 0);
-    for turtle in ["Shell0", "Shell1"] {
-        affirmed_holding(&mut lab, "Nate", turtle).await;
+    for ferret in ["Shell0", "Shell1"] {
+        affirmed_holding(&mut lab, "Velk", ferret).await;
     }
     lab.stop().await;
 }
@@ -637,10 +637,10 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_set_keeps_its_exact_total_within_one_payload_and_is_never_omitted() {
     let count = 34;
-    let mut lab = named_turtles(count).await;
-    let nate = lab.entity("Nate").await.entity_id;
-    let recalled = lab.recall("Which turtles does Nate have?").await;
-    let set = class_set(&recalled, nate);
+    let mut lab = named_ferrets(count).await;
+    let velk = lab.entity("Velk").await.entity_id;
+    let recalled = lab.recall("Which ferrets does Velk have?").await;
+    let set = class_set(&recalled, velk);
     assert_eq!(set.total() as usize, count, "{}", set.total());
     assert!(set.members().len() <= count);
     assert_eq!(
@@ -663,17 +663,17 @@ async fn a_large_set_keeps_its_exact_total_within_one_payload_and_is_never_omitt
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recalled_holding_names_its_holder_and_the_memories_citing_it() {
-    let mut lab = named_turtles(1).await;
-    let nate = lab.entity("Nate").await.entity_id;
+    let mut lab = named_ferrets(1).await;
+    let velk = lab.entity("Velk").await.entity_id;
     let shell = lab.entity("Shell0").await.entity_id;
-    let recalled = lab.recall("Which turtles does Nate have?").await;
+    let recalled = lab.recall("Which ferrets does Velk have?").await;
     let claim = recalled_holdings(&recalled)
         .into_iter()
         .find(|claim| {
             matches!(&claim.value, ClaimValueWire::Entity { entity, .. } if entity.id == shell)
         })
-        .unwrap_or_else(|| panic!("Nate's holding of Shell0 is recalled: {:?}", recalled.frame));
-    assert_eq!(claim.holder.as_ref().map(|holder| holder.id), Some(nate));
+        .unwrap_or_else(|| panic!("Velk's holding of Shell0 is recalled: {:?}", recalled.frame));
+    assert_eq!(claim.holder.as_ref().map(|holder| holder.id), Some(velk));
     assert_eq!(claim.currency, ClaimCurrencyWire::Current);
     assert_eq!(claim.sources.count(), 1);
     assert_eq!(claim.sources.first().len(), 1);

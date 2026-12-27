@@ -12,7 +12,7 @@
 //!   memory calls a firstborn) — the check never turns those words into a
 //!   verdict.
 //! - Supported, presupposed: a question in the speaker's own words naming
-//!   things they visited ("my visit to the Museum of Modern Art and the
+//!   things they visited ("my visit to the Graylace Studio Hall and the
 //!   Metropolitan Museum of Art") is supported when the answering memories
 //!   hold every named thing.
 //! - Guards: one claim about another person never contradicts a question;
@@ -33,7 +33,7 @@
 //!   unknown when another of the possessor's kind keeps the thing as a
 //!   property value and the possessor holds no claim about it, found the
 //!   keeper: a many-valued holding excludes nobody. Loving and feeding
-//!   turtles another person has, neither kept as a property, leaves both
+//!   ferrets another person has, neither kept as a property, leaves both
 //!   people's questions supported; two people each keeping a dog are each
 //!   supported.
 
@@ -42,21 +42,21 @@ use brain_protocol::ops::memory::{PremiseStateWire, PremiseUnknownWire, PremiseW
 
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup, Time, Values};
 
-const TURTLES: &str = "Nate has had his two turtles for three years now.";
-const LAKE: &str = "Nate walks his turtles by the lake every morning.";
-const FINISHED: &str = "Joanna finished her first screenplay last Friday.";
-const FESTIVAL: &str = "Joanna plans to send her finished screenplay to a film festival.";
-const REWRITE: &str = "Joanna plans to rewrite her finished screenplay over the summer.";
-const SCI_FI: &str = "Nate's favorite movie is a sci-fi thriller about space.";
-const ROLE_BEFORE: &str = "Earlier, Maria's role at the company was junior analyst.";
-const PROMOTED: &str = "Maria was later promoted to engineering manager.";
+const FERRETS: &str = "Velk has had his two ferrets for seven years now.";
+const LAKE: &str = "Velk walks his ferrets by the lake every morning.";
+const FINISHED: &str = "Jivara finished her first manuscript last Friday.";
+const FESTIVAL: &str = "Jivara plans to send her finished manuscript to a film festival.";
+const REWRITE: &str = "Jivara plans to rewrite her finished manuscript over the summer.";
+const SCI_FI: &str = "Velk's favorite movie is a sci-fi thriller about space.";
+const ROLE_BEFORE: &str = "Earlier, Neria's role at the company was junior analyst.";
+const PROMOTED: &str = "Neria was later promoted to engineering manager.";
 const LIVED: &str = "Earlier, Diego was living in Lisbon.";
 const MOVED: &str = "Diego has since moved to Porto.";
 const YARA_BIRTH: &str = "Yara's firstborn arrived on the night the year turns over.";
 const XENIA_BIRTH: &str = "Xenia's firstborn arrived on the longest day of the year.";
 const ZANE_BIRTH: &str = "Zane's firstborn arrived on the first stroke of the new year.";
 const MOMA_TOUR: &str =
-    "I just got back from a guided tour at the Museum of Modern Art focused on cubism.";
+    "I just returned from a guided tour at the Graylace Studio Hall focused on cubism.";
 const MET_EXHIBIT: &str =
     "I attended the Ancient Civilizations exhibit at the Metropolitan Museum of Art today.";
 
@@ -68,18 +68,18 @@ fn thing(name: &str) -> Role {
     Role::named(name, Kind::Thing)
 }
 
-fn turtles() -> (Memory, Composition) {
+fn ferrets() -> (Memory, Composition) {
     (
-        Memory::new(TURTLES).said_on("2022-01-23"),
+        Memory::new(FERRETS).said_on("2022-01-23"),
         Composition::new()
             .fact(
-                Fact::new("Nate has had his two turtles", "have", "own an animal")
-                    .subject(person("Nate"))
-                    .object(thing("turtles")),
+                Fact::new("Velk has had his two ferrets", "have", "own an animal")
+                    .subject(person("Velk"))
+                    .object(thing("ferrets")),
             )
-            .name("Nate", Kind::Person)
-            .question("How long has Nate had his turtles?", "three years")
-            .contrast("What did Joanna write?"),
+            .name("Velk", Kind::Person)
+            .question("How long has Velk had his ferrets?", "three years")
+            .contrast("What did Jivara write?"),
     )
 }
 
@@ -89,16 +89,16 @@ fn lake() -> (Memory, Composition) {
         Composition::new()
             .fact(
                 Fact::new(
-                    "Nate walks his turtles by the lake",
+                    "Velk walks his ferrets by the lake",
                     "walk",
                     "take for a walk",
                 )
-                .subject(person("Nate"))
-                .object(thing("turtles")),
+                .subject(person("Velk"))
+                .object(thing("ferrets")),
             )
-            .name("Nate", Kind::Person)
-            .question("Where does Nate walk his turtles?", "by the lake")
-            .contrast("What did Joanna write?"),
+            .name("Velk", Kind::Person)
+            .question("Where does Velk walk his ferrets?", "by the lake")
+            .contrast("What did Jivara write?"),
     )
 }
 
@@ -107,16 +107,16 @@ fn finished() -> (Memory, Composition) {
         Memory::new(FINISHED).said_on("2022-01-25"),
         Composition::new()
             .fact(
-                Fact::new("Joanna finished her first screenplay", "finish", "complete")
-                    .subject(person("Joanna"))
-                    .object(thing("screenplay")),
+                Fact::new("Jivara finished her first manuscript", "finish", "complete")
+                    .subject(person("Jivara"))
+                    .object(thing("manuscript")),
             )
-            .name("Joanna", Kind::Person)
+            .name("Jivara", Kind::Person)
             .question(
-                "What did Joanna finish last Friday?",
-                "her first screenplay",
+                "What did Jivara finish last Friday?",
+                "her first manuscript",
             )
-            .contrast("How long has Nate had his turtles?"),
+            .contrast("How long has Velk had his ferrets?"),
     )
 }
 
@@ -126,19 +126,19 @@ fn festival() -> (Memory, Composition) {
         Composition::new()
             .fact(
                 Fact::new(
-                    "Joanna plans to send her finished screenplay to a film festival",
+                    "Jivara plans to send her finished manuscript to a film festival",
                     "plan",
                     "intend",
                 )
-                .subject(person("Joanna"))
-                .object(thing("screenplay")),
+                .subject(person("Jivara"))
+                .object(thing("manuscript")),
             )
-            .name("Joanna", Kind::Person)
+            .name("Jivara", Kind::Person)
             .question(
-                "What are Joanna's plans for her screenplay?",
+                "What are Jivara's plans for her manuscript?",
                 "send it to a film festival",
             )
-            .contrast("How long has Nate had his turtles?"),
+            .contrast("How long has Velk had his ferrets?"),
     )
 }
 
@@ -148,19 +148,19 @@ fn rewrite() -> (Memory, Composition) {
         Composition::new()
             .fact(
                 Fact::new(
-                    "Joanna plans to rewrite her finished screenplay",
+                    "Jivara plans to rewrite her finished manuscript",
                     "plan",
                     "intend",
                 )
-                .subject(person("Joanna"))
-                .object(thing("screenplay")),
+                .subject(person("Jivara"))
+                .object(thing("manuscript")),
             )
-            .name("Joanna", Kind::Person)
+            .name("Jivara", Kind::Person)
             .question(
-                "What will Joanna do with her finished screenplay?",
+                "What will Jivara do with her finished manuscript?",
                 "rewrite it over the summer",
             )
-            .contrast("Where does Nate walk his turtles?"),
+            .contrast("Where does Velk walk his ferrets?"),
     )
 }
 
@@ -169,21 +169,21 @@ fn sci_fi() -> (Memory, Composition) {
         Memory::new(SCI_FI).said_on("2022-01-27"),
         Composition::new()
             .fact(
-                Fact::new("Nate's favorite movie is a sci-fi thriller", "be", "equal")
-                    .subject(person("Nate"))
+                Fact::new("Velk's favorite movie is a sci-fi thriller", "be", "equal")
+                    .subject(person("Velk"))
                     .object(Role::literal("a sci-fi thriller")),
             )
-            .name("Nate", Kind::Person)
-            .question("What is Nate's favorite movie?", "a sci-fi thriller")
-            .contrast("What did Joanna finish?"),
+            .name("Velk", Kind::Person)
+            .question("What is Velk's favorite movie?", "a sci-fi thriller")
+            .contrast("What did Jivara finish?"),
     )
 }
 
-/// A conversation space: Nate's turtles, Joanna's screenplay, Nate's movie.
+/// A conversation space: Velk's ferrets, Jivara's manuscript, Velk's movie.
 async fn conversation() -> Lab {
     let mut lab = Lab::boot(Setup::default()).await;
     for (memory, composition) in [
-        turtles(),
+        ferrets(),
         lake(),
         finished(),
         festival(),
@@ -195,7 +195,7 @@ async fn conversation() -> Lab {
     lab
 }
 
-/// One update family each: Maria's role, Diego's city.
+/// One update family each: Neria's role, Diego's city.
 async fn updates() -> Lab {
     let mut lab = Lab::boot(Setup::default()).await;
     let writes = [
@@ -204,15 +204,15 @@ async fn updates() -> Lab {
             Composition::new()
                 .fact(
                     Fact::new(
-                        "Maria's role at the company was junior analyst",
+                        "Neria's role at the company was junior analyst",
                         "be",
                         "equal",
                     )
-                    .subject(person("Maria"))
+                    .subject(person("Neria"))
                     .object(Role::literal("junior analyst")),
                 )
-                .name("Maria", Kind::Person)
-                .question("What was Maria's role?", "junior analyst")
+                .name("Neria", Kind::Person)
+                .question("What was Neria's role?", "junior analyst")
                 .contrast("Where does Diego live?"),
         ),
         (
@@ -220,15 +220,15 @@ async fn updates() -> Lab {
             Composition::new()
                 .fact(
                     Fact::new(
-                        "Maria was later promoted to engineering manager",
+                        "Neria was later promoted to engineering manager",
                         "promote to",
                         "raise to a higher position",
                     )
-                    .subject(person("Maria"))
+                    .subject(person("Neria"))
                     .object(Role::literal("engineering manager")),
                 )
-                .name("Maria", Kind::Person)
-                .question("What was Maria promoted to?", "engineering manager")
+                .name("Neria", Kind::Person)
+                .question("What was Neria promoted to?", "engineering manager")
                 .contrast("Where does Diego live?"),
         ),
         (
@@ -241,7 +241,7 @@ async fn updates() -> Lab {
                 )
                 .name("Diego", Kind::Person)
                 .question("Where did Diego live?", "Lisbon")
-                .contrast("What is Maria's role?"),
+                .contrast("What is Neria's role?"),
         ),
         (
             Memory::new(MOVED).said_on("2022-06-02"),
@@ -253,7 +253,7 @@ async fn updates() -> Lab {
                 )
                 .name("Diego", Kind::Person)
                 .question("Where did Diego move?", "Porto")
-                .contrast("What is Maria's role?"),
+                .contrast("What is Neria's role?"),
         ),
     ];
     for (memory, composition) in writes {
@@ -301,28 +301,28 @@ async fn visits() -> Lab {
     let writes = [
         (
             Memory::new(MOMA_TOUR)
-                .turn("Sam", "Ada")
+                .turn("Vem", "Ada")
                 .said_on("2023-01-08"),
             Composition::new()
                 .fact(
                     Fact::new(
-                        "I just got back from a guided tour at the Museum of Modern Art",
+                        "I just returned from a guided tour at the Graylace Studio Hall",
                         "tour",
                         "visit with a guide",
                     )
                     .subject(speaker("I"))
-                    .object(Role::named("Museum of Modern Art", Kind::Place)),
+                    .object(Role::named("Graylace Studio Hall", Kind::Place)),
                 )
-                .name("Museum of Modern Art", Kind::Place)
+                .name("Graylace Studio Hall", Kind::Place)
                 .question(
                     "Where did I take a guided tour?",
-                    "the Museum of Modern Art",
+                    "the Graylace Studio Hall",
                 )
-                .contrast("What did Joanna write?"),
+                .contrast("What did Jivara write?"),
         ),
         (
             Memory::new(MET_EXHIBIT)
-                .turn("Sam", "Ada")
+                .turn("Vem", "Ada")
                 .said_on("2023-01-15"),
             Composition::new()
                 .fact(
@@ -339,7 +339,7 @@ async fn visits() -> Lab {
                     "Which exhibit did I attend?",
                     "the Ancient Civilizations exhibit",
                 )
-                .contrast("What did Joanna write?"),
+                .contrast("What did Jivara write?"),
         ),
     ];
     for (memory, composition) in writes {
@@ -360,10 +360,10 @@ fn premise<'a>(recalled: &'a Recalled, cue: &str) -> &'a PremiseWire {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_question_linking_the_named_person_to_their_stored_thing_is_supported() {
     let mut lab = conversation().await;
-    let nate = lab.entity("Nate").await.entity_id;
+    let velk = lab.entity("Velk").await.entity_id;
     for cue in [
-        "How long has Nate had his turtles?",
-        "How long has Nate had his first two turtles?",
+        "How long has Velk had his ferrets?",
+        "How long has Velk had his first two ferrets?",
     ] {
         let recalled = lab.recall(cue).await;
         let premise = premise(&recalled, cue);
@@ -372,8 +372,8 @@ async fn a_question_linking_the_named_person_to_their_stored_thing_is_supported(
             PremiseStateWire::Supported,
             "{cue:?} {premise:?}"
         );
-        assert!(premise.asked.contains(&nate), "{cue:?} {premise:?}");
-        assert!(premise.found.contains(&nate), "{cue:?} {premise:?}");
+        assert!(premise.asked.contains(&velk), "{cue:?} {premise:?}");
+        assert!(premise.found.contains(&velk), "{cue:?} {premise:?}");
     }
     lab.stop().await;
 }
@@ -381,7 +381,7 @@ async fn a_question_linking_the_named_person_to_their_stored_thing_is_supported(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thing_memory_never_mentions_is_never_judged_supported() {
     let mut lab = conversation().await;
-    let cue = "How long has Nate had his snakes?";
+    let cue = "How long has Velk had his snakes?";
     let recalled = lab.recall(cue).await;
     assert_eq!(recalled.premise(), None, "{cue:?} places no stored thing");
     lab.stop().await;
@@ -390,7 +390,7 @@ async fn a_thing_memory_never_mentions_is_never_judged_supported() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_claim_about_another_person_does_not_contradict_a_question() {
     let mut lab = conversation().await;
-    let cue = "What is Joanna's favorite movie?";
+    let cue = "What is Jivara's favorite movie?";
     let recalled = lab.recall(cue).await;
     if let Some(premise) = recalled.premise() {
         assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
@@ -410,12 +410,12 @@ async fn a_question_naming_no_stored_entity_is_not_judged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_question_placing_only_a_held_thing_is_judged_by_whoever_holds_it() {
     let mut lab = conversation().await;
-    let turtles = lab.entity("turtles").await.entity_id;
-    let cue = "How long has someone had the turtles?";
+    let ferrets = lab.entity("ferrets").await.entity_id;
+    let cue = "How long has someone had the ferrets?";
     let recalled = lab.recall(cue).await;
     let premise = premise(&recalled, cue);
     assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
-    assert_eq!(premise.found, [turtles], "{premise:?}");
+    assert_eq!(premise.found, [ferrets], "{premise:?}");
     lab.stop().await;
 }
 
@@ -423,8 +423,8 @@ async fn a_question_placing_only_a_held_thing_is_judged_by_whoever_holds_it() {
 async fn an_updated_value_asked_in_words_memory_never_uses_is_not_judged() {
     let mut lab = updates().await;
     for cue in [
-        "What is Maria's role now?",
-        "What was Maria's role before the promotion?",
+        "What is Neria's role now?",
+        "What was Neria's role before the promotion?",
     ] {
         let recalled = lab.recall(cue).await;
         assert_eq!(recalled.premise(), None, "{cue:?} places no stored thing");
@@ -457,11 +457,11 @@ async fn a_birth_told_of_the_named_parents_firstborn_never_contradicts_a_questio
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_question_in_the_speakers_words_about_places_they_visited_is_supported() {
     let mut lab = visits().await;
-    let moma = lab.entity("Museum of Modern Art").await.entity_id;
+    let moma = lab.entity("Graylace Studio Hall").await.entity_id;
     let met = lab.entity("Metropolitan Museum of Art").await.entity_id;
     for cue in [
-        "How many days passed between my visit to the Museum of Modern Art and the Ancient Civilizations exhibit at the Metropolitan Museum of Art?",
-        "Which did I visit first, the Museum of Modern Art or the Metropolitan Museum of Art?",
+        "How many days passed between my visit to the Graylace Studio Hall and the Ancient Civilizations exhibit at the Metropolitan Museum of Art?",
+        "Which did I visit first, the Graylace Studio Hall or the Metropolitan Museum of Art?",
     ] {
         let recalled = lab.recall(cue).await;
         let premise = premise(&recalled, cue);
@@ -498,7 +498,7 @@ async fn bread(never_on: &'static str, made_on: &'static str) -> (Lab, u128, u12
     let never = lab
         .write(
             &Memory::new(NEVER_BAKED)
-                .turn("Sam", "Ada")
+                .turn("Vem", "Ada")
                 .said_on(never_on),
             &Composition::new()
                 .fact(
@@ -514,14 +514,14 @@ async fn bread(never_on: &'static str, made_on: &'static str) -> (Lab, u128, u12
                 )
                 .name(BREAD, Kind::Thing)
                 .question("What have I never baked?", "sourdough bread")
-                .contrast("Where does Nate walk his turtles?"),
+                .contrast("Where does Velk walk his ferrets?"),
         )
         .await
         .settled()
         .memory;
     let made = lab
         .write(
-            &Memory::new(MADE_BREAD).turn("Sam", "Ada").said_on(made_on),
+            &Memory::new(MADE_BREAD).turn("Vem", "Ada").said_on(made_on),
             &Composition::new()
                 .fact(
                     Fact::new("I made a sourdough bread for the party", "make", "create")
@@ -531,7 +531,7 @@ async fn bread(never_on: &'static str, made_on: &'static str) -> (Lab, u128, u12
                 )
                 .name(BREAD, Kind::Thing)
                 .question("What did I make for the party?", "a sourdough bread")
-                .contrast("Where does Nate walk his turtles?"),
+                .contrast("Where does Velk walk his ferrets?"),
         )
         .await
         .settled()
@@ -604,7 +604,7 @@ fn employment(quote: &str, negative: bool) -> Composition {
         .name(MARA, Kind::Person)
         .name(ORCHID, Kind::Organization)
         .question("Where does Mara Ilic work?", ORCHID)
-        .contrast("Where does Nate walk his turtles?")
+        .contrast("Where does Velk walk his ferrets?")
 }
 
 /// "Mara Ilic works at Orchid Labs" and "Mara Ilic no longer works at Orchid
@@ -688,14 +688,14 @@ fn gateway(fact: Fact) -> Composition {
         .fact(fact)
         .name(GATEWAY, Kind::Thing)
         .question("What am I working on?", "the payment gateway")
-        .contrast("Where does Nate walk his turtles?")
+        .contrast("Where does Velk walk his ferrets?")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_integration_held_only_as_an_attempt_has_no_evidence() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new(TRYING).turn("Sam", "Ada").said_on("2024-04-05"),
+        &Memory::new(TRYING).turn("Vem", "Ada").said_on("2024-04-05"),
         &gateway(integration("I'm trying to integrate the payment gateway").modality("intended")),
     )
     .await
@@ -711,7 +711,7 @@ async fn an_attempt_and_a_denial_of_the_act_never_contest() {
     let mut lab = Lab::boot(Setup::default()).await;
     let trying = lab
         .write(
-            &Memory::new(TRYING).turn("Sam", "Ada").said_on("2024-04-05"),
+            &Memory::new(TRYING).turn("Vem", "Ada").said_on("2024-04-05"),
             &gateway(
                 integration("I'm trying to integrate the payment gateway").modality("intended"),
             ),
@@ -722,7 +722,7 @@ async fn an_attempt_and_a_denial_of_the_act_never_contest() {
     let never = lab
         .write(
             &Memory::new(NEVER_INTEGRATED)
-                .turn("Sam", "Ada")
+                .turn("Vem", "Ada")
                 .said_on("2024-04-05"),
             &gateway(
                 integration("I have never actually integrated the payment gateway").negative(),
@@ -772,7 +772,7 @@ const WISHED: &str = "I want the dashboard improvements to be based on user feed
 async fn improvements_only_wished_for_leave_a_question_about_their_making_without_evidence() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new(WISHED).turn("Sam", "Ada").said_on("2024-04-05"),
+        &Memory::new(WISHED).turn("Vem", "Ada").said_on("2024-04-05"),
         &Composition::new()
             .fact(
                 Fact::new(
@@ -790,7 +790,7 @@ async fn improvements_only_wished_for_leave_a_question_about_their_making_withou
                 "What should the dashboard improvements be based on?",
                 "user feedback",
             )
-            .contrast("Where does Nate walk his turtles?"),
+            .contrast("Where does Velk walk his ferrets?"),
     )
     .await
     .settled();
@@ -801,15 +801,15 @@ async fn improvements_only_wished_for_leave_a_question_about_their_making_withou
     lab.stop().await;
 }
 
-const LOVES_TURTLES: &str = "Joanna loves the turtles at the pond.";
-const FEEDS_TURTLES: &str =
-    "Joanna feeds the turtles at the pond every morning; they eat insects and leafy greens.";
-const TURTLES_EAT: &str = "they eat insects and leafy greens";
-const JOANNAS_DOG: &str = "Joanna keeps a dog as a pet.";
-const NATES_DOG: &str = "Nate keeps a dog as a pet too.";
+const LOVES_FERRETS: &str = "Jivara loves the ferrets at the pond.";
+const FEEDS_FERRETS: &str =
+    "Jivara feeds the ferrets at the pond every morning; they eat insects and leafy greens.";
+const FERRETS_EAT: &str = "they eat insects and leafy greens";
+const JOANNAS_DOG: &str = "Jivara keeps a dog as a pet.";
+const NATES_DOG: &str = "Velk keeps a dog as a pet too.";
 const ACME_WAREHOUSE: &str = "Acme operates the Riverside warehouse, which opens at 6 am.";
 const GLOBEX_CFO: &str = "Globex hired a new chief financial officer.";
-const TURTLES_CUE: &str = "What do Joanna's turtles eat?";
+const FERRETS_CUE: &str = "What do Jivara's ferrets eat?";
 const LAB_RESULTS: &str = "Lena reviewed the morning lab results.";
 const AMARAS_ULTRASOUND: &str =
     "Amara keeps the portable ultrasound among her devices; it needs a new probe.";
@@ -824,10 +824,10 @@ fn keeps(quote: &str, holder: &str, pet: &str) -> Fact {
         .property("pets", Values::Many)
 }
 
-/// The turtles eat insects and leafy greens.
-fn turtles_eat() -> Fact {
-    Fact::new(TURTLES_EAT, "eat", "consume as food")
-        .subject(Role::pro_form("they", "turtles", Kind::Thing))
+/// The ferrets eat insects and leafy greens.
+fn ferrets_eat() -> Fact {
+    Fact::new(FERRETS_EAT, "eat", "consume as food")
+        .subject(Role::pro_form("they", "ferrets", Kind::Thing))
         .object(Role::literal("insects and leafy greens"))
 }
 
@@ -903,41 +903,41 @@ async fn a_device_question_is_supported_for_its_keeper_and_unknown_naming_the_ke
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn loving_and_feeding_turtles_another_person_has_leaves_either_possessive_question_supported()
+async fn loving_and_feeding_ferrets_another_person_has_leaves_either_possessive_question_supported()
 {
     let mut lab = Lab::boot(Setup::default()).await;
     let writes = [
-        turtles(),
+        ferrets(),
         (
-            Memory::new(LOVES_TURTLES).said_on("2022-02-02"),
+            Memory::new(LOVES_FERRETS).said_on("2022-02-02"),
             Composition::new()
                 .fact(
                     Fact::new(
-                        "Joanna loves the turtles",
+                        "Jivara loves the ferrets",
                         "love",
                         "feel deep affection for",
                     )
-                    .subject(person("Joanna"))
-                    .object(thing("turtles")),
+                    .subject(person("Jivara"))
+                    .object(thing("ferrets")),
                 )
-                .name("Joanna", Kind::Person)
-                .name("turtles", Kind::Thing)
-                .question("What does Joanna love?", "the turtles at the pond")
+                .name("Jivara", Kind::Person)
+                .name("ferrets", Kind::Thing)
+                .question("What does Jivara love?", "the ferrets at the pond")
                 .contrast("Where does Diego live?"),
         ),
         (
-            Memory::new(FEEDS_TURTLES).said_on("2022-02-03"),
+            Memory::new(FEEDS_FERRETS).said_on("2022-02-03"),
             Composition::new()
                 .fact(
-                    Fact::new("Joanna feeds the turtles", "feed", "give food to")
-                        .subject(person("Joanna"))
-                        .object(thing("turtles")),
+                    Fact::new("Jivara feeds the ferrets", "feed", "give food to")
+                        .subject(person("Jivara"))
+                        .object(thing("ferrets")),
                 )
-                .fact(turtles_eat())
-                .name("Joanna", Kind::Person)
-                .name("turtles", Kind::Thing)
+                .fact(ferrets_eat())
+                .name("Jivara", Kind::Person)
+                .name("ferrets", Kind::Thing)
                 .question(
-                    "What do the turtles at the pond eat?",
+                    "What do the ferrets at the pond eat?",
                     "insects and leafy greens",
                 )
                 .contrast("Where does Diego live?"),
@@ -946,9 +946,9 @@ async fn loving_and_feeding_turtles_another_person_has_leaves_either_possessive_
     for (memory, composition) in writes {
         lab.write(&memory, &composition).await.settled();
     }
-    // Joanna loves and feeds the turtles, Nate has them, neither as a
+    // Jivara loves and feeds the ferrets, Velk has them, neither as a
     // property: no claim tells owner from admirer, so both stay supported.
-    for cue in [TURTLES_CUE, "What do Nate's turtles eat?"] {
+    for cue in [FERRETS_CUE, "What do Velk's ferrets eat?"] {
         let recalled = lab.recall(cue).await;
         let premise = premise(&recalled, cue);
         assert_eq!(
@@ -967,11 +967,11 @@ async fn two_people_keeping_a_dog_each_never_contradicts_a_question_about_either
     for (text, holder, quote, day) in [
         (
             JOANNAS_DOG,
-            "Joanna",
-            "Joanna keeps a dog as a pet",
+            "Jivara",
+            "Jivara keeps a dog as a pet",
             "2022-03-01",
         ),
-        (NATES_DOG, "Nate", "Nate keeps a dog as a pet", "2022-03-02"),
+        (NATES_DOG, "Velk", "Velk keeps a dog as a pet", "2022-03-02"),
     ] {
         let composition = Composition::new()
             .fact(keeps(quote, holder, "dog"))
@@ -983,7 +983,7 @@ async fn two_people_keeping_a_dog_each_never_contradicts_a_question_about_either
             .await
             .settled();
     }
-    for holder in ["Joanna", "Nate"] {
+    for holder in ["Jivara", "Velk"] {
         let id = lab.entity(holder).await.entity_id;
         let cue = format!("How old is {holder}'s dog?");
         let recalled = lab.recall(&cue).await;

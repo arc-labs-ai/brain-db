@@ -1214,7 +1214,7 @@ fn tombstoned_mutations_leave_mentions_and_resolver_indexes_untouched() {
     wtxn.commit().unwrap();
 
     let wtxn = db.write_txn().unwrap();
-    let update = mention(alice(), 2, NOW + SEC, "Zelda Quartz");
+    let update = mention(alice(), 2, NOW + SEC, "Vorda Quartz");
     assert!(matches!(
         entity_mention_record(&wtxn, keys.as_ref(), id, &update),
         Err(EntityOpError::Tombstoned(retired)) if retired == id
@@ -1228,10 +1228,10 @@ fn tombstoned_mutations_leave_mentions_and_resolver_indexes_untouched() {
     let rtxn = db.read_txn().unwrap();
     assert_eq!(entity_mentions(&rtxn, id).unwrap().len(), 1);
     let aliases =
-        entity_lookup_by_alias(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap();
+        entity_lookup_by_alias(&rtxn, keys.as_ref(), scope(), person(), "Vorda Quartz").unwrap();
     assert!(aliases.is_empty());
     assert!(
-        candidates_for_query(&rtxn, scope(), person(), "zelda quartz")
+        candidates_for_query(&rtxn, scope(), person(), "vorda quartz")
             .unwrap()
             .is_empty()
     );
@@ -1264,7 +1264,7 @@ fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
     wtxn.commit().unwrap();
 
     let wtxn = db.write_txn().unwrap();
-    let rename = mention(alice(), 2, NOW + 2 * SEC, "Zelda Quartz");
+    let rename = mention(alice(), 2, NOW + 2 * SEC, "Vorda Quartz");
     assert!(matches!(
         entity_rename(&wtxn, keys.as_ref(), source, &rename),
         Err(EntityOpError::Merged { id, into }) if id == source && into == target
@@ -1273,7 +1273,7 @@ fn renaming_a_merged_entity_leaves_its_identity_tag_unchanged() {
 
     let rtxn = db.read_txn().unwrap();
     assert_eq!(
-        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Zelda Quartz").unwrap(),
+        entity_lookup_by_name_tag(&rtxn, keys.as_ref(), scope(), person(), "Vorda Quartz").unwrap(),
         None
     );
     assert_eq!(entity_mentions(&rtxn, source).unwrap().len(), 1);

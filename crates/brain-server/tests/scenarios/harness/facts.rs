@@ -93,14 +93,14 @@ impl Role {
     }
 
     /// The referent the role's own words `quote` mark as having the filler
-    /// ("my", "Nate's", "your"), as `reference` labels them; `name` names it,
+    /// ("my", "Velk's", "your"), as `reference` labels them; `name` names it,
     /// `None` for a speaker or an addressee.
     pub fn held_by(mut self, quote: &str, reference: &str, name: Option<&str>) -> Self {
         self.value["holder"] = json!({"quote": quote, "ref": reference, "name": name});
         self
     }
 
-    /// The plainest generic noun for what the referent is ("turtle",
+    /// The plainest generic noun for what the referent is ("ferret",
     /// "subsidiary").
     pub fn class(mut self, class: &str) -> Self {
         self.value["class"] = json!(class);

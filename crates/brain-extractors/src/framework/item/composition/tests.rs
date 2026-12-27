@@ -329,7 +329,7 @@ fn malformed_ordered_relays_are_refused_at_the_source_field() {
     let mut repeated = blank.clone();
     repeated["source"]["relayed_by"][1] = json!("lee");
     let mut wrong_creator = blank.clone();
-    wrong_creator["source"]["relayed_by"] = json!(["Pat", "Jo"]);
+    wrong_creator["source"]["relayed_by"] = json!(["Pat", "Ji"]);
     let mut wrong_type = blank.clone();
     wrong_type["source"]["relayed_by"][1] = json!(17);
     let output = fixture(
@@ -661,9 +661,9 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
     let cases = [
         // Contract: a signing date with no year, written in a non-EDTF form.
         Case {
-            text: "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.",
-            quote: "Maria Chen signed it on March 3",
-            roles: json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
+            text: "Acme Corp agreed to renew the contract; Neria Chen signed it on March 3.",
+            quote: "Neria Chen signed it on March 3",
+            roles: json!([{"role": "subject", "quote": "Neria Chen"}, {"role": "object", "quote": "it"}]),
             time: json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
@@ -732,10 +732,10 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
 #[test]
 fn a_yearless_date_without_a_said_at_takes_its_year_from_the_ingestion_time() {
     // No said-at: the reference is the recorded ingestion time, 2026-12-16.
-    let text = "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.";
+    let text = "Acme Corp agreed to renew the contract; Neria Chen signed it on March 3.";
     let row = timed_fact(
-        "Maria Chen signed it on March 3",
-        json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
+        "Neria Chen signed it on March 3",
+        json!([{"role": "subject", "quote": "Neria Chen"}, {"role": "object", "quote": "it"}]),
         json!({"value": "XXXX-03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
         "actual",
     );
@@ -763,7 +763,7 @@ fn a_yearless_date_without_a_said_at_takes_its_year_from_the_ingestion_time() {
             "facts[0].time.value".to_owned()
         )]
     );
-    assert_eq!(cited_fields(&output, 0, text), ["Maria Chen", "it"]);
+    assert_eq!(cited_fields(&output, 0, text), ["Neria Chen", "it"]);
 }
 
 #[test]
@@ -771,8 +771,8 @@ fn a_yearless_date_takes_its_year_from_the_reference_time_on_the_modality_side()
     // Reference: 2025-06-12T09:40Z.
     for (text, quote, value, modality, expected) in [
         (
-            "Maria Chen signed the lease on March 3.",
-            "Maria Chen signed the lease on March 3",
+            "Neria Chen signed the lease on March 3.",
+            "Neria Chen signed the lease on March 3",
             "XXXX-03-03",
             "actual",
             "2025-03-03?",
@@ -1102,13 +1102,13 @@ fn nested_flags(text: &str, document: Value) -> Vec<bool> {
 
 #[test]
 fn a_stated_fact_another_fact_gives_as_its_reason_stays_asserted() {
-    let mut win = fact("I won my first video game tournament last week");
+    let mut win = fact("I won my first table game tournament last week");
     win["id"] = json!("win");
-    let mut excite = fact("so exciting");
+    let mut excite = fact("quite a finish");
     excite["links"] = json!([{"relation": "reason", "target": "win"}]);
     assert_eq!(
         nested_flags(
-            "I won my first video game tournament last week - so exciting!",
+            "I won my first table game tournament last week - quite a finish!",
             json!({"assertions": [win, excite]}),
         ),
         [false, false]
@@ -2363,10 +2363,10 @@ fn the_composer_marks_whether_a_relation_reads_the_same_both_ways() {
             true,
         ),
         (
-            "Maria reports to David.",
-            "Maria reports to David",
+            "Neria reports to David.",
+            "Neria reports to David",
             "report to",
-            [("subject", "Maria"), ("object", "David")],
+            [("subject", "Neria"), ("object", "David")],
             false,
         ),
     ] {
@@ -2811,7 +2811,7 @@ fn compose_after_turns(
     let preceding = brain_core::nodes::PrecedingTurns::new(
         turns
             .iter()
-            .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Nate"), turn)),
+            .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Velk"), turn)),
     );
     compose_in_session(
         text,
@@ -2841,18 +2841,18 @@ fn role_names(output: &ComposedAssertions, index: usize) -> Vec<String> {
 
 #[test]
 fn a_pro_form_takes_the_name_an_earlier_turn_of_its_session_spells() {
-    let text = "I've had them for 3 years.";
+    let text = "I've kept them for 3 years.";
     let output = compose_after_turns(
         text,
-        "I've had them for 3 years",
+        "I've kept them for 3 years",
         json!([
             {"role": "subject", "quote": "I", "ref": "speaker"},
-            {"role": "object", "quote": "them", "name": "turtles", "kind": "thing", "ref": "pro_form"}
+            {"role": "object", "quote": "them", "name": "ferrets", "kind": "thing", "ref": "pro_form"}
         ]),
-        &["Here's a photo of my turtles!"],
+        &["Here is a sketch of my ferrets!"],
     );
     assert!(rejections(&output).is_empty());
-    assert_eq!(role_names(&output, 0), ["turtles"]);
+    assert_eq!(role_names(&output, 0), ["ferrets"]);
     assert!(!has_diagnostic(
         &output,
         AdmissionDiagnosticKind::UnresolvedReference,
@@ -2862,15 +2862,15 @@ fn a_pro_form_takes_the_name_an_earlier_turn_of_its_session_spells() {
 
 #[test]
 fn a_pro_form_no_turn_names_is_left_out_and_the_fact_kept() {
-    let text = "I've had them for 3 years.";
+    let text = "I've kept them for 3 years.";
     // No earlier turn, and a name neither this memory nor any turn spells.
     for (turns, name) in [
-        (&[][..], "turtles"),
-        (&["Here's a photo of my turtles!"][..], "tortoises"),
+        (&[][..], "ferrets"),
+        (&["Here is a sketch of my ferrets!"][..], "tortoises"),
     ] {
         let output = compose_after_turns(
             text,
-            "I've had them for 3 years",
+            "I've kept them for 3 years",
             json!([
                 {"role": "subject", "quote": "I", "ref": "speaker"},
                 {"role": "object", "quote": "them", "name": name, "kind": "thing", "ref": "pro_form"}
@@ -2902,7 +2902,7 @@ fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
             text,
             "They are so cute",
             json!([subject]),
-            &["Here's a photo of my turtles!"],
+            &["Here is a sketch of my ferrets!"],
         );
         assert!(rejections(&output).is_empty());
         assert!(role_names(&output, 0).is_empty());
@@ -2922,7 +2922,7 @@ fn a_pro_form_whose_antecedent_no_memory_or_turn_spells_stays_unresolved_in_any_
         (
             "She reports less pain today.",
             "She",
-            "Maria Lopez",
+            "Neria Lopez",
             &["The ward round starts at nine."][..],
         ),
         ("We restarted it at noon.", "it", "payments-api", &[][..]),
@@ -2964,8 +2964,8 @@ fn a_pro_form_may_name_a_referent_this_memory_spells_or_a_source_agent() {
             "kayak",
         ),
         (
-            "She has had them for 3 years.",
-            "She has had them for 3 years",
+            "She has kept them for 3 years.",
+            "She has kept them for 3 years",
             "She",
             "Ana",
         ),
@@ -3062,32 +3062,32 @@ fn a_possessor_is_carried_wherever_the_fact_places_it_in_each_language() {
     // quote, never by how many words lie between it and the held thing.
     for (text, quote, filler) in [
         (
-            "Joanna walked Nate's dog.",
-            "Joanna walked Nate's dog",
+            "Jivara walked Velk's dog.",
+            "Jivara walked Velk's dog",
             "dog",
         ),
         (
-            "Joanna walked the dog of Nate.",
-            "Joanna walked the dog of Nate",
+            "Jivara walked the dog of Velk.",
+            "Jivara walked the dog of Velk",
             "the dog",
         ),
         (
-            "Joanna paseó el perro de Nate.",
-            "Joanna paseó el perro de Nate",
+            "Jivara paseó el perro de Velk.",
+            "Jivara paseó el perro de Velk",
             "el perro",
         ),
-        ("犬はネイトのです。", "犬はネイトのです", "犬"),
+        ("犬はヴェクのです。", "犬はヴェクのです", "犬"),
     ] {
-        let holder = if text.contains("ネイト") {
-            "ネイト"
+        let holder = if text.contains("ヴェク") {
+            "ヴェク"
         } else {
-            "Nate"
+            "Velk"
         };
         let output = fixture(
             text,
             json!({"assertions": [fact_with_roles(quote, json!([
                 {"role": "object", "quote": filler, "ref": "described", "class": null,
-                    "holder": {"quote": holder, "ref": "named", "name": "Nate"}}
+                    "holder": {"quote": holder, "ref": "named", "name": "Velk"}}
             ]))]}),
         );
         assert!(
@@ -3099,7 +3099,7 @@ fn a_possessor_is_carried_wherever_the_fact_places_it_in_each_language() {
             .holder_of(span_of(text, filler))
             .unwrap_or_else(|| panic!("{text}: {filler} has a holder"));
         assert_eq!(marked.quote(), span_of(text, holder), "{text}");
-        assert_eq!(marked.holder().resolved_name(), Some("Nate"), "{text}");
+        assert_eq!(marked.holder().resolved_name(), Some("Velk"), "{text}");
     }
 }
 
@@ -3143,10 +3143,10 @@ proptest::proptest! {
 
 #[test]
 fn a_pro_form_holder_binds_the_name_an_earlier_turn_spells() {
-    let text = "His car broke down.";
+    let text = "His car conked out.";
     let output = compose_after_turns(
         text,
-        "His car broke down",
+        "His car conked out",
         json!([{"role": "subject", "quote": "His car", "ref": "described", "class": "car",
             "holder": {"quote": "His", "ref": "pro_form", "name": "Omar"}}]),
         &["Omar drove to work today."],

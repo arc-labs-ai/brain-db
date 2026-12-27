@@ -12,8 +12,8 @@
 //! per memory citing them (`support_compose::facts`).
 //!
 //! A composed fact may fill its subject or object twice, with the verbatim
-//! surface ("I", "my first video game tournament") and the referent resolved
-//! from context (the creator, "Nate’s first video game tournament"). The
+//! surface ("I", "my first table game tournament") and the referent resolved
+//! from context (the creator, "Velk’s first table game tournament"). The
 //! statement reads the resolved referent. Every entity the fact links to its
 //! subject — in any participant role, such as a greeting's recipient, a move's
 //! origin and destination, an employment's organization qualifier or a
@@ -540,13 +540,13 @@ async fn each_space_coins_its_own_open_predicate() {
     server.stop().await;
 }
 
-/// A chat turn from Nate to Joanna.
+/// A chat turn from Velk to Jivara.
 const TOURNAMENT_TURN: &str =
-    "Hey Joanna! That's cool! I won my first video game tournament last week - so exciting!";
-const CREATOR: &str = "Nate";
-const AUDIENCE: &str = "Joanna";
-const RESOLVED_TOURNAMENT: &str = "Nate’s first video game tournament";
-const RESOLVED_WIN: &str = "winning Nate’s first video game tournament";
+    "Hey Jivara! That's neat! I won my first table game tournament last week - quite a finish!";
+const CREATOR: &str = "Velk";
+const AUDIENCE: &str = "Jivara";
+const RESOLVED_TOURNAMENT: &str = "Velk’s first table game tournament";
+const RESOLVED_WIN: &str = "winning Velk’s first table game tournament";
 
 fn tournament_source() -> SourceContext {
     let identity = |name: &str| SourceIdentity::new(name.into()).expect("valid source identity");
@@ -609,12 +609,12 @@ fn tournament_facts() -> Vec<Value> {
     let tournament_roles = json!([
         {"role": "subject", "quote": "I"},
         {"role": "subject", "value": CREATOR},
-        {"role": "object", "quote": "my first video game tournament"},
+        {"role": "object", "quote": "my first table game tournament"},
         {"role": "object", "value": RESOLVED_TOURNAMENT}
     ]);
     let mut compete = tournament_fact(
         None,
-        "I won my first video game tournament last week",
+        "I won my first table game tournament last week",
         ("compete", "take part as a contestant in a competition"),
         tournament_roles.clone(),
         json!([]),
@@ -623,20 +623,20 @@ fn tournament_facts() -> Vec<Value> {
     compete["basis"] = json!("inferred");
     let mut excitement = tournament_fact(
         None,
-        "so exciting!",
+        "quite a finish!",
         (
             "find",
             "experience something as having a particular quality",
         ),
         json!([{"role": "subject", "value": CREATOR}, {"role": "object", "value": RESOLVED_WIN}]),
-        json!([{"kind": "evaluation", "quote": "so exciting"}]),
+        json!([{"kind": "evaluation", "quote": "quite a finish"}]),
         today("as of message creation"),
     );
     excitement["links"] = json!([{"relation": "reason", "target": "f3"}]);
     vec![
         tournament_fact(
             None,
-            "Hey Joanna!",
+            "Hey Jivara!",
             ("greet", "address someone with a salutation"),
             json!([{"role": "subject", "value": CREATOR}, {"role": "recipient", "value": AUDIENCE}]),
             json!([]),
@@ -644,15 +644,15 @@ fn tournament_facts() -> Vec<Value> {
         ),
         tournament_fact(
             None,
-            "That's cool!",
+            "That's neat!",
             ("be", "have a quality in the speaker’s judgment"),
-            json!([{"role": "subject", "quote": "That"}, {"role": "object", "quote": "cool"}]),
+            json!([{"role": "subject", "quote": "That"}, {"role": "object", "quote": "neat"}]),
             json!([{"kind": "coreference", "value": "The referent of “That” is not identified in this memory."}]),
             today("as of message creation"),
         ),
         tournament_fact(
             Some("f3"),
-            "I won my first video game tournament last week",
+            "I won my first table game tournament last week",
             ("win", "finish as the victor in a competition"),
             tournament_roles,
             json!([{"kind": "ordinal", "quote": "first"}]),
@@ -713,12 +713,12 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
         panic!("ENCODE of the tournament turn failed: {reply:?}");
     };
     events.wait_for_extraction(&[encoded.memory_id]).await;
-    let (nate, _) = client.extracted_entity(PEOPLE, CREATOR).await;
-    let (joanna, _) = client.extracted_entity(PEOPLE, AUDIENCE).await;
+    let (velk, _) = client.extracted_entity(PEOPLE, CREATOR).await;
+    let (jivara, _) = client.extracted_entity(PEOPLE, AUDIENCE).await;
 
-    // The win and taking part are statements about Nate with their resolved
-    // objects: the win is stated by Nate even though the excitement gives it
-    // as its reason. The greeting states its recipient, Joanna, as its value.
+    // The win and taking part are statements about Velk with their resolved
+    // objects: the win is stated by Velk even though the excitement gives it
+    // as its reason. The greeting states its recipient, Jivara, as its value.
     // The unresolved evaluation is listed as a statement about its subject's
     // words. The excitement's object is a value the memory never spells, so it
     // is left out as ungrounded and the fact cites no time to state instead.
@@ -748,19 +748,19 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
         vec![
             (
                 "compete".to_owned(),
-                nate,
+                velk,
                 text(RESOLVED_TOURNAMENT),
                 StatementKindWire::Event
             ),
             (
                 "greet".to_owned(),
-                nate,
-                StatementObjectWire::EntityRef(joanna),
+                velk,
+                StatementObjectWire::EntityRef(jivara),
                 StatementKindWire::Event
             ),
             (
                 "win".to_owned(),
-                nate,
+                velk,
                 text(RESOLVED_TOURNAMENT),
                 StatementKindWire::Event
             ),
@@ -772,7 +772,7 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
     let (base_form, subject, object, kind) = claim(statement);
     assert_eq!(
         (base_form.as_str(), object, kind),
-        ("be", text("cool"), StatementKindWire::Fact)
+        ("be", text("neat"), StatementKindWire::Fact)
     );
     let (_, reply) = client
         .call(RequestBody::EntityGet(EntityGetRequest {
@@ -785,20 +785,20 @@ async fn resolved_subject_and_object_project_a_statement_and_a_recipient_a_label
         "the evaluation's subject names no entity: {reply:?}"
     );
 
-    // The greeting links Nate to Joanna through its recipient role, as one
+    // The greeting links Velk to Jivara through its recipient role, as one
     // labelled `related_to` relation.
     assert_eq!(
-        role_links(&relations_from(&mut client, PEOPLE, nate).await),
-        vec![(joanna, GenericRelationSlot::Recipient, None)]
+        role_links(&relations_from(&mut client, PEOPLE, velk).await),
+        vec![(jivara, GenericRelationSlot::Recipient, None)]
     );
     drop(client);
     server.stop().await;
 
-    // The win (ordinal 3) is an occurrence of Nate alongside the greeting,
+    // The win (ordinal 3) is an occurrence of Velk alongside the greeting,
     // taking part and the excitement.
     let scratch = tempfile::tempdir().expect("scratch for the records copy");
     assert_eq!(
-        occurrence_ordinals(data.path(), PEOPLE, scratch.path(), encoded.memory_id, nate),
+        occurrence_ordinals(data.path(), PEOPLE, scratch.path(), encoded.memory_id, velk),
         [1, 3, 4, 5]
     );
 }

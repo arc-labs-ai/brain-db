@@ -601,14 +601,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = fresh_db(&dir);
         mention(&db, mem(1), "Priya");
-        mention(&db, mem(2), "Sam");
+        mention(&db, mem(2), "Vem");
 
         let forward = fetch(&db, &[mem(1), mem(2)]);
         assert_eq!(forward[0].entities[0].name.as_deref(), Some("Priya"));
-        assert_eq!(forward[1].entities[0].name.as_deref(), Some("Sam"));
+        assert_eq!(forward[1].entities[0].name.as_deref(), Some("Vem"));
 
         let reversed = fetch(&db, &[mem(2), mem(1)]);
-        assert_eq!(reversed[0].entities[0].name.as_deref(), Some("Sam"));
+        assert_eq!(reversed[0].entities[0].name.as_deref(), Some("Vem"));
         assert_eq!(reversed[1].entities[0].name.as_deref(), Some("Priya"));
     }
 
@@ -675,12 +675,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = fresh_db(&dir);
         mention(&db, mem(1), "Priya");
-        mention(&db, mem(2), "Sam");
+        mention(&db, mem(2), "Vem");
 
         let out = fetch(&db, &[mem(1), mem(2)]);
         assert_eq!(out[0].entities.len(), 1);
         assert_eq!(out[0].entities[0].name.as_deref(), Some("Priya"));
         assert_eq!(out[1].entities.len(), 1);
-        assert_eq!(out[1].entities[0].name.as_deref(), Some("Sam"));
+        assert_eq!(out[1].entities[0].name.as_deref(), Some("Vem"));
     }
 }

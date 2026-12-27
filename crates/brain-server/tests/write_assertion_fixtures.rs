@@ -299,11 +299,11 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
     let mut bundle: Bundle = serde_json::from_str(ORACLES).unwrap();
     assert_eq!(
         bundle.sha256["frozen"],
-        "a2ddc5c1883eb258808b0baf531d7aa5f4c9cbe612a850b4cde964f3eebe4677"
+        "73b2cdd13acbf3d5776ed58595089dd778ba5e6e3af2d7c3fb0288a991120005"
     );
     assert_eq!(
         bundle.sha256["single"],
-        "bc42f97ee541ce8b7c09576cd14eee71fd5795832190acb09f3ad4ef58b8b248"
+        "48c62fea9ed423f009972ca5b271bed0c6727599189ad60b51a38440cedb2894"
     );
     assert_eq!(
         bundle.sha256["f11_f12"],
@@ -314,12 +314,12 @@ fn bundle() -> (BTreeMap<String, Case>, Value, String) {
     let single: Value = serde_json::from_str(&bundle.oracles["single"]).unwrap();
     let historical: Value = serde_json::from_str(&bundle.oracles["historical"]).unwrap();
     let clinic = sidecar["fixtures"].as_array().unwrap().last().unwrap();
-    let beach_trip = json!({
-        "id": "D29:6", "text": single["source"]["text"],
+    let dune_trip = json!({
+        "id": "T38:4", "text": single["source"]["text"],
         "must_not_be_entities": single["must_not_be_entities"],
     });
     let controls = [
-        beach_trip,
+        dune_trip,
         json!({"id": "stage-controls",
             "must_not_be_entities": ["Isla Gris", "ayer"]}),
         json!({"id": "F13-control", "text": clinic["text"], "must_not_be_entities": ["hives"]}),
@@ -1494,7 +1494,7 @@ async fn verify_relations(
     assert_eq!(actual, expected, "{} relations", case.oracle["id"]);
 }
 
-fn verify_grounded_beach_trip_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
+fn verify_grounded_dune_trip_event(view: &MemoryInspectResponse, case: &Case, historical: &Value) {
     let canonical = &asserted(view).assertions()[0];
     assert!(matches!(
         canonical.roles()[0].value,
@@ -1511,13 +1511,13 @@ fn verify_grounded_beach_trip_event(view: &MemoryInspectResponse, case: &Case, h
         .as_array()
         .unwrap()
         .iter()
-        .any(|row| row["name"] == "peace"));
+        .any(|row| row["name"] == "ease"));
     assert!(view
         .artifact
         .keyword_fields
         .iter()
         .flat_map(|field| &field.terms)
-        .all(|term| term != "reflection"));
+        .all(|term| term != "copper"));
 }
 
 fn prompt_for(prompts: &Prompts, id: &str, locale: Option<&str>) -> Value {
@@ -1609,8 +1609,8 @@ async fn native_write_assertion_fixtures() {
         let view = settled(&mut client, scope, case, case.source(locale)).await;
         let prompt = prompt_for(&prompts, id, locale);
         check_view(&mut client, scope, case, &view, &prompt, false).await;
-        if id == "D29:6" {
-            verify_grounded_beach_trip_event(&view, case, &historical);
+        if id == "T38:4" {
+            verify_grounded_dune_trip_event(&view, case, &historical);
         }
         if id == "F09" {
             let control = settled(&mut client, SIBLING, case, case.source(None)).await;

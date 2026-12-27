@@ -148,14 +148,14 @@ mod tests {
     #[test]
     fn a_caption_follows_the_stored_text_as_its_own_paragraph() {
         let text = "Look at this";
-        let source = shared(text, &[" a photo of a red bicycle ", "  "]);
+        let source = shared(text, &[" a sketch of a red bicycle ", "  "]);
         let derived = source.derivation_text(text);
-        assert_eq!(derived, "Look at this\n\na photo of a red bicycle");
+        assert_eq!(derived, "Look at this\n\na sketch of a red bicycle");
         let spans: Vec<_> = source
             .attachment_spans(&derived)
             .map(|(span, attachment)| (span.slice(&derived).unwrap(), &*attachment.media_type))
             .collect();
-        assert_eq!(spans, [("a photo of a red bicycle", "image/jpeg")]);
+        assert_eq!(spans, [("a sketch of a red bicycle", "image/jpeg")]);
     }
 
     #[test]

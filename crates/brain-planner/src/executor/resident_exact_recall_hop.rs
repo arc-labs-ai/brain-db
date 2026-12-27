@@ -541,15 +541,15 @@ mod tests {
         let (seed, target) = (memory(10), memory(11));
         let (named, bridge) = (entity(10), entity(11));
         graph.name(named, &["メトホルミン"]);
-        graph.name(bridge, &["マリア・ロペス"]);
+        graph.name(bridge, &["ネリア・ロペス"]);
         graph.write(
             seed,
-            "マリア・ロペスはメトホルミンを始めた。",
+            "ネリア・ロペスはメトホルミンを始めた。",
             &[(named, statement(10, 0.9)), (bridge, statement(11, 0.6))],
         );
         graph.write(
             target,
-            "マリア・ロペスは港区の診療所に通っている。",
+            "ネリア・ロペスは港区の診療所に通っている。",
             &[(bridge, HopBinding::Mention)],
         );
         let reach = hop(&mut graph, &[(seed, 0.5)], &[named]).unwrap();
@@ -564,15 +564,15 @@ mod tests {
     fn a_spelling_inside_a_longer_name_does_not_witness_the_bridge() {
         let mut graph = Graph::default();
         let (seed, target, bridge) = (memory(10), memory(11), entity(10));
-        graph.name(bridge, &["Maria"]);
+        graph.name(bridge, &["Neria"]);
         graph.write(
             seed,
-            "Maria started metformin.",
+            "Neria started metformin.",
             &[(bridge, statement(1, 0.7))],
         );
         graph.write(
             target,
-            "Mariah moved to Lyon.",
+            "Neriah moved to Lyon.",
             &[(bridge, HopBinding::Mention)],
         );
         let reach = hop(&mut graph, &[(seed, 0.5)], &[]).unwrap();

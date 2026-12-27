@@ -173,7 +173,7 @@ async fn a_memory_embedded_after_its_ack_pairs_its_speaker_with_its_text() {
     let spoken = SourceContext::new(
         SourceContextParts {
             created_at: None,
-            creator: Some(SourceIdentity::new("Joanna".into()).unwrap()),
+            creator: Some(SourceIdentity::new("Jivara".into()).unwrap()),
             submitter: None,
             audience: Vec::new(),
             source: None,
@@ -204,7 +204,7 @@ async fn a_memory_embedded_after_its_ack_pairs_its_speaker_with_its_text() {
     assert!(
         embedded
             .iter()
-            .any(|text| text == "Joanna: I keep the obsidian lighthouse lamp lit"),
+            .any(|text| text == "Jivara: I keep the obsidian lighthouse lamp lit"),
         "the stored meaning pairs the speaker's name with the turn: {embedded:?}"
     );
     assert!(

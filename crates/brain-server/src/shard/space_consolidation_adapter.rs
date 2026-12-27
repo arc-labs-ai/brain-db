@@ -528,7 +528,7 @@ mod tests {
             (text("  \n"), ConsolidationFailure::EmptyReply),
             (
                 Reply::Text {
-                    content: "Joanna finished her screenplay and".into(),
+                    content: "Jivara finished her manuscript and".into(),
                     truncated: true,
                 },
                 ConsolidationFailure::Truncated,

@@ -15,7 +15,7 @@ const PROBE_CORPUS: &[&str] = &[
     "In April 2024, Maya Patel joined Northstar Labs in Toronto.",
     "On Monday, Luis Ortega visited the University of Lisbon.",
     "Angela Merkel met Emmanuel Macron in Paris.",
-    "María García trabaja en Cruz Roja en Madrid desde 2021.",
+    "Nería García trabaja en Cruz Roja en Madrid desde 2021.",
     "Léa Martin a rencontré Paul Leroy à Lyon le 12 juin.",
     "张伟于2023年在北京加入清华大学。",
     "زار أحمد القاهرة في يناير 2024.",

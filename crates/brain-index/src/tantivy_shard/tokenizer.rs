@@ -8,7 +8,7 @@
 //!    Dotted identifiers also emit their dot-separated parts.
 //! 3. Generic tokenisation of the residue, by script:
 //!    - words are cut at Unicode word boundaries (UAX #29): letters joined
-//!      by an apostrophe, a full stop or a middle dot (`Joanna's`, `l'eau`)
+//!      by an apostrophe, a full stop or a middle dot (`Jivara's`, `l'eau`)
 //!      and digits joined by a separator (`3.5`, `1,000`) stay one word, and
 //!      every apostrophe form is indexed as U+0027;
 //!    - a run in a whitespace-delimited script becomes one token, stemmed

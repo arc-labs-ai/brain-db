@@ -177,14 +177,14 @@ fn premise_evidence_reads_only_claims_in_force_at_the_read_instant() {
 fn a_persons_claim_binds_the_person_as_an_agent_and_its_entity_value() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let joanna = put_entity(db, "Joanna", Some(EntityKind::PERSON));
-    let tilly = put_entity(db, "Tilly", None);
+    let jivara = put_entity(db, "Jivara", Some(EntityKind::PERSON));
+    let vixie = put_entity(db, "Vixie", None);
     let turn = MemoryId::pack(1, SessionId::NONE.into(), 1);
     let id = claim(
         db,
         turn,
-        SubjectRef::Entity(joanna),
-        StatementObject::Entity(tilly),
+        SubjectRef::Entity(jivara),
+        StatementObject::Entity(vixie),
         |_| {},
     );
 
@@ -196,12 +196,12 @@ fn a_persons_claim_binds_the_person_as_an_agent_and_its_entity_value() {
     assert_eq!(
         bound.subject(),
         BoundSubject::Entity {
-            id: joanna,
+            id: jivara,
             agent: true
         }
     );
-    assert_eq!(bound.bound_entity(), Some(joanna));
-    assert_eq!(bound.value(), &ClaimValue::Entity(tilly));
+    assert_eq!(bound.bound_entity(), Some(jivara));
+    assert_eq!(bound.value(), &ClaimValue::Entity(vixie));
     assert!(!bound.denied());
     assert_eq!(bound.modality(), ClaimModality::Actual);
 }
@@ -249,7 +249,7 @@ fn a_things_claim_binds_the_thing_but_not_as_an_agent() {
 fn a_memory_subject_is_kept_unbound_and_never_bound_evidence() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
+    let velk = put_entity(db, "Velk", Some(EntityKind::PERSON));
     let turn = MemoryId::pack(1, SessionId::NONE.into(), 3);
     claim(
         db,
@@ -261,7 +261,7 @@ fn a_memory_subject_is_kept_unbound_and_never_bound_evidence() {
     claim(
         db,
         turn,
-        SubjectRef::Entity(nate),
+        SubjectRef::Entity(velk),
         value(StatementValue::Text("ice cream".into())),
         |_| {},
     );
@@ -270,7 +270,7 @@ fn a_memory_subject_is_kept_unbound_and_never_bound_evidence() {
     assert_eq!(read.claims().len(), 2);
     assert_eq!(read.unbound(), 1);
     let bound: Vec<EntityId> = read.bound().filter_map(|c| c.bound_entity()).collect();
-    assert_eq!(bound, vec![nate]);
+    assert_eq!(bound, vec![velk]);
     let unbound = read
         .claims()
         .iter()
@@ -296,19 +296,19 @@ fn an_unresolved_subject_binds_no_entity() {
 fn a_superseded_or_tombstoned_claim_is_no_evidence() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
+    let velk = put_entity(db, "Velk", Some(EntityKind::PERSON));
     let turn = MemoryId::pack(1, SessionId::NONE.into(), 4);
     claim(
         db,
         turn,
-        SubjectRef::Entity(nate),
+        SubjectRef::Entity(velk),
         value(StatementValue::Text("old".into())),
         |statement| statement.superseded_by = Some(StatementId::new()),
     );
     let retracted = claim(
         db,
         turn,
-        SubjectRef::Entity(nate),
+        SubjectRef::Entity(velk),
         value(StatementValue::Text("gone".into())),
         |_| {},
     );
@@ -329,7 +329,7 @@ fn a_superseded_or_tombstoned_claim_is_no_evidence() {
 fn values_read_as_literal_quantity_time_flag_or_none() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
+    let velk = put_entity(db, "Velk", Some(EntityKind::PERSON));
     let turn = MemoryId::pack(1, SessionId::NONE.into(), 5);
     let stated = StatedTime::parse("2023-05-07").unwrap();
     let cases = [
@@ -359,7 +359,7 @@ fn values_read_as_literal_quantity_time_flag_or_none() {
     ];
     let mut expected = Vec::new();
     for (stored, read) in cases {
-        let id = claim(db, turn, SubjectRef::Entity(nate), value(stored), |_| {});
+        let id = claim(db, turn, SubjectRef::Entity(velk), value(stored), |_| {});
         expected.push((id, read));
     }
 
@@ -393,12 +393,12 @@ fn a_whole_decimal_equals_its_integer() {
 fn a_denied_intended_dated_claim_keeps_its_polarity_modality_and_instant() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
+    let velk = put_entity(db, "Velk", Some(EntityKind::PERSON));
     let turn = MemoryId::pack(1, SessionId::NONE.into(), 6);
     claim(
         db,
         turn,
-        SubjectRef::Entity(nate),
+        SubjectRef::Entity(velk),
         value(StatementValue::Text("kyoto".into())),
         |statement| {
             statement.polarity = Polarity::Denied;
@@ -492,11 +492,11 @@ mod extraction {
         let extraction = memory_obligation(write(), turn(), Stage::Extraction);
         progress(&md, 2, ProgressChange::Start(extraction));
         progress(&md, 3, completed(extraction));
-        let nate = put_entity(md.db(), "Nate", Some(EntityKind::PERSON));
+        let velk = put_entity(md.db(), "Velk", Some(EntityKind::PERSON));
         claim(
             md.db(),
             turn(),
-            SubjectRef::Entity(nate),
+            SubjectRef::Entity(velk),
             value(StatementValue::Text("ice cream".into())),
             |_| {},
         );

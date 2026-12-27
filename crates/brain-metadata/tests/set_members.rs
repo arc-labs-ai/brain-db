@@ -189,43 +189,43 @@ fn sorted(mut members: Vec<SetMember>) -> Vec<SetMember> {
     members
 }
 
-/// Every drug prescribed to Maria is a member of her `prescribe` set, once,
+/// Every drug prescribed to Neria is a member of her `prescribe` set, once,
 /// whether the drug is a literal or an entity, and the count is exact; the
 /// entity drug tagged a drug is also in her drug class set.
 #[test]
-fn every_drug_prescribed_to_maria_is_a_member_and_counted_once() {
+fn every_drug_prescribed_to_neria_is_a_member_and_counted_once() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let lisinopril = put_entity(&db, "Lisinopril");
     let prescribe = intern(&db, "prescribe");
     tag(&db, lisinopril, DRUG);
-    claim(&db, 1, maria, prescribe, text("metformin 500 mg"), None);
+    claim(&db, 1, neria, prescribe, text("metformin 500 mg"), None);
     claim(
         &db,
         2,
-        maria,
+        neria,
         prescribe,
         StatementObject::Entity(lisinopril),
         None,
     );
-    claim(&db, 3, maria, prescribe, text("atorvastatin"), None);
+    claim(&db, 3, neria, prescribe, text("atorvastatin"), None);
 
     let key = SetKey::Relation(prescribe);
     assert_eq!(
-        sorted(members(&db, maria, key)),
+        sorted(members(&db, neria, key)),
         sorted(vec![
             value(&text("metformin 500 mg")),
             SetMember::Entity(lisinopril),
             value(&text("atorvastatin")),
         ])
     );
-    assert_eq!(count(&db, maria, key), 3);
+    assert_eq!(count(&db, neria, key), 3);
     assert_eq!(
-        members(&db, maria, SetKey::Class(DRUG)),
+        members(&db, neria, SetKey::Class(DRUG)),
         vec![SetMember::Entity(lisinopril)]
     );
     assert_eq!(
-        members(&db, maria, SetKey::Between(lisinopril)),
+        members(&db, neria, SetKey::Between(lisinopril)),
         vec![SetMember::Relation(prescribe)]
     );
 }
@@ -235,30 +235,30 @@ fn every_drug_prescribed_to_maria_is_a_member_and_counted_once() {
 #[test]
 fn restating_a_prescription_adds_an_occurrence_not_a_member() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let prescribe = intern(&db, "prescribe");
-    claim(&db, 1, maria, prescribe, text("Metformin 500 mg"), None);
-    claim(&db, 2, maria, prescribe, text("metformin  500 MG"), None);
-    claim(&db, 3, maria, prescribe, text("metformin 500 mg"), None);
+    claim(&db, 1, neria, prescribe, text("Metformin 500 mg"), None);
+    claim(&db, 2, neria, prescribe, text("metformin  500 MG"), None);
+    claim(&db, 3, neria, prescribe, text("metformin 500 mg"), None);
 
-    let rows = set(&db, maria, SetKey::Relation(prescribe));
+    let rows = set(&db, neria, SetKey::Relation(prescribe));
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].member, value(&text("metformin 500 mg")));
     assert!(rows[0].claims >= 1);
-    assert_eq!(count(&db, maria, SetKey::Relation(prescribe)), 1);
+    assert_eq!(count(&db, neria, SetKey::Relation(prescribe)), 1);
 }
 
-/// Another patient's prescriptions are never members of Maria's set, even
+/// Another patient's prescriptions are never members of Neria's set, even
 /// when both are prescribed the same drug entity.
 #[test]
 fn a_drug_prescribed_to_another_patient_is_not_in_marias_set() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let juan = put_entity(&db, "Juan");
     let warfarin = put_entity(&db, "Warfarin");
     let prescribe = intern(&db, "prescribe");
     tag(&db, warfarin, DRUG);
-    claim(&db, 1, maria, prescribe, text("metformin"), None);
+    claim(&db, 1, neria, prescribe, text("metformin"), None);
     claim(
         &db,
         2,
@@ -269,10 +269,10 @@ fn a_drug_prescribed_to_another_patient_is_not_in_marias_set() {
     );
 
     let key = SetKey::Relation(prescribe);
-    assert_eq!(members(&db, maria, key), vec![value(&text("metformin"))]);
+    assert_eq!(members(&db, neria, key), vec![value(&text("metformin"))]);
     assert_eq!(members(&db, juan, key), vec![SetMember::Entity(warfarin)]);
-    assert!(members(&db, maria, SetKey::Class(DRUG)).is_empty());
-    assert!(members(&db, maria, SetKey::Between(warfarin)).is_empty());
+    assert!(members(&db, neria, SetKey::Class(DRUG)).is_empty());
+    assert!(members(&db, neria, SetKey::Between(warfarin)).is_empty());
 }
 
 /// A drug whose prescription ended stays a member: the set read marks it
@@ -280,12 +280,12 @@ fn a_drug_prescribed_to_another_patient_is_not_in_marias_set() {
 #[test]
 fn a_discontinued_drug_is_listed_as_ended() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let prescribe = intern(&db, "prescribe");
-    claim(&db, 1, maria, prescribe, text("metformin"), Some(T0 - DAY));
-    claim(&db, 2, maria, prescribe, text("insulin"), None);
+    claim(&db, 1, neria, prescribe, text("metformin"), Some(T0 - DAY));
+    claim(&db, 2, neria, prescribe, text("insulin"), None);
 
-    assert_eq!(count(&db, maria, SetKey::Relation(prescribe)), 2);
+    assert_eq!(count(&db, neria, SetKey::Relation(prescribe)), 2);
 }
 
 /// Forgetting the only claim of a member removes the member and its claim row
@@ -293,34 +293,34 @@ fn a_discontinued_drug_is_listed_as_ended() {
 #[test]
 fn forgetting_the_only_prescription_removes_the_member() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let lisinopril = put_entity(&db, "Lisinopril");
     let prescribe = intern(&db, "prescribe");
     tag(&db, lisinopril, DRUG);
     let only = claim(
         &db,
         1,
-        maria,
+        neria,
         prescribe,
         StatementObject::Entity(lisinopril),
         None,
     );
-    claim(&db, 2, maria, prescribe, text("insulin"), None);
+    claim(&db, 2, neria, prescribe, text("insulin"), None);
 
     let wtxn = db.statement_write_txn().unwrap();
     statement_tombstone(&wtxn, only, TombstoneReason::Retract, T0 + DAY).unwrap();
     wtxn.commit().unwrap();
 
     assert_eq!(
-        members(&db, maria, SetKey::Relation(prescribe)),
+        members(&db, neria, SetKey::Relation(prescribe)),
         vec![value(&text("insulin"))]
     );
-    assert!(members(&db, maria, SetKey::Class(DRUG)).is_empty());
-    assert!(members(&db, maria, SetKey::Between(lisinopril)).is_empty());
+    assert!(members(&db, neria, SetKey::Class(DRUG)).is_empty());
+    assert!(members(&db, neria, SetKey::Between(lisinopril)).is_empty());
     let rtxn = db.read_txn().unwrap();
     let claims = rtxn.open_table(SET_MEMBER_CLAIMS_TABLE).unwrap();
     let entry = SetEntry::new(SetKey::Relation(prescribe), SetMember::Entity(lisinopril)).unwrap();
-    assert!(member_claims(&claims, scope(), maria, entry, 8)
+    assert!(member_claims(&claims, scope(), neria, entry, 8)
         .unwrap()
         .is_empty());
 }
@@ -425,34 +425,34 @@ fn every_service_owned_by_a_team_joins_its_class_set_when_tagged_later() {
 #[test]
 fn two_speakers_liking_one_film_each_hold_it_once() {
     let (_dir, db) = open_db();
-    let joanna = put_entity(&db, "Joanna");
-    let nate = put_entity(&db, "Nate");
-    let film = put_entity(&db, "Little Women");
+    let jivara = put_entity(&db, "Jivara");
+    let velk = put_entity(&db, "Velk");
+    let film = put_entity(&db, "Copper Kites");
     let like = intern(&db, "like");
-    claim(&db, 1, joanna, like, StatementObject::Entity(film), None);
-    claim(&db, 2, nate, like, StatementObject::Entity(film), None);
-    claim(&db, 3, nate, like, text("video games"), None);
+    claim(&db, 1, jivara, like, StatementObject::Entity(film), None);
+    claim(&db, 2, velk, like, StatementObject::Entity(film), None);
+    claim(&db, 3, velk, like, text("video games"), None);
 
     assert_eq!(
-        members(&db, joanna, SetKey::Relation(like)),
+        members(&db, jivara, SetKey::Relation(like)),
         vec![SetMember::Entity(film)]
     );
-    assert_eq!(count(&db, nate, SetKey::Relation(like)), 2);
+    assert_eq!(count(&db, velk, SetKey::Relation(like)), 2);
 }
 
 /// A Spanish record folds case beyond ASCII: "Ácido fólico" and "ÁCIDO
-/// FÓLICO" are one member of María's `recetar` set.
+/// FÓLICO" are one member of Nería's `recetar` set.
 #[test]
 fn a_spanish_prescription_folds_case_beyond_ascii() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "María");
+    let neria = put_entity(&db, "Nería");
     let recetar = intern(&db, "recetar");
-    claim(&db, 1, maria, recetar, text("Ácido fólico"), None);
-    claim(&db, 2, maria, recetar, text("ÁCIDO  FÓLICO"), None);
-    claim(&db, 3, maria, recetar, text("metformina"), None);
+    claim(&db, 1, neria, recetar, text("Ácido fólico"), None);
+    claim(&db, 2, neria, recetar, text("ÁCIDO  FÓLICO"), None);
+    claim(&db, 3, neria, recetar, text("metformina"), None);
 
-    assert_eq!(count(&db, maria, SetKey::Relation(recetar)), 2);
-    assert!(members(&db, maria, SetKey::Relation(recetar)).contains(&value(&text("ácido fólico"))));
+    assert_eq!(count(&db, neria, SetKey::Relation(recetar)), 2);
+    assert!(members(&db, neria, SetKey::Relation(recetar)).contains(&value(&text("ácido fólico"))));
 }
 
 /// A holder with ten thousand claims under other relations reads only its set:
@@ -460,7 +460,7 @@ fn a_spanish_prescription_folds_case_beyond_ascii() {
 #[test]
 fn a_holder_with_ten_thousand_unrelated_claims_reads_only_its_set() {
     let (_dir, db) = open_db();
-    let maria = put_entity(&db, "Maria");
+    let neria = put_entity(&db, "Neria");
     let prescribe = intern(&db, "prescribe");
     let observe = intern(&db, "observe");
     let wtxn = db.statement_write_txn().unwrap();
@@ -468,7 +468,7 @@ fn a_holder_with_ten_thousand_unrelated_claims_reads_only_its_set() {
         let statement = Statement::new_root(
             StatementId::new(),
             StatementKind::Fact,
-            SubjectRef::Entity(maria),
+            SubjectRef::Entity(neria),
             observe,
             text(&format!("reading {index}")),
             Polarity::Affirmed,
@@ -484,18 +484,18 @@ fn a_holder_with_ten_thousand_unrelated_claims_reads_only_its_set() {
     }
     wtxn.commit().unwrap();
     for (slot, drug) in ["metformin", "insulin", "lisinopril"].iter().enumerate() {
-        claim(&db, slot as u32 + 1, maria, prescribe, text(drug), None);
+        claim(&db, slot as u32 + 1, neria, prescribe, text(drug), None);
     }
 
     let rtxn = db.read_txn().unwrap();
     let table = rtxn.open_table(SET_MEMBERS_TABLE).unwrap();
-    let (low, high) = set_bounds(scope(), maria, SetKey::Relation(prescribe));
+    let (low, high) = set_bounds(scope(), neria, SetKey::Relation(prescribe));
     assert_eq!(table.range(low..=high).unwrap().count(), 3);
     assert_eq!(
         set_rows(
             &table,
             scope(),
-            maria,
+            neria,
             SetKey::Relation(prescribe),
             None,
             usize::MAX
@@ -504,5 +504,5 @@ fn a_holder_with_ten_thousand_unrelated_claims_reads_only_its_set() {
         .len(),
         3
     );
-    assert_eq!(count(&db, maria, SetKey::Relation(observe)), 10_000);
+    assert_eq!(count(&db, neria, SetKey::Relation(observe)), 10_000);
 }

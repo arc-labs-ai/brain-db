@@ -1000,7 +1000,7 @@ async fn memory_list_opens_each_subjects_text() {
     }
     drop(owner);
 
-    for reader in ["", "alice", "bob", "dave"] {
+    for reader in ["", "alice", "bob", "daro"] {
         let mut request = list_request(SPACE_A, MemoryListDirWire::Asc, 50);
         request.act_as = act_as_subject(SPACE_A, reader);
         let page = svc.list(request).await;

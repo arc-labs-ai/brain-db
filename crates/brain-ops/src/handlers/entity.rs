@@ -1548,7 +1548,7 @@ mod tests {
             scope,
             &[
                 (&["Acme Corp"], open),
-                (&["Maria Chen"], open),
+                (&["Neria Chen"], open),
                 (&["Sensor T-12"], open),
                 (&["Robert Smith", "Bob Smith"], open),
                 (&["Hôpital Saint Louis"], open),
@@ -1557,7 +1557,7 @@ mod tests {
         );
         for (surface, expected) in [
             ("acme corp", ids[0]),
-            ("MARIA CHEN", ids[1]),
+            ("NERIA CHEN", ids[1]),
             ("Sensor T-12", ids[2]),
             ("bob smith", ids[3]),
             ("hôpital  saint louis", ids[4]),
@@ -1759,7 +1759,7 @@ mod tests {
                 (&["Patient"], open),
                 (&["inquilino"], open),
                 (&["Sensor T-12"], open),
-                (&["Maria Chen"], open),
+                (&["Neria Chen"], open),
             ],
         );
         for (surface, expected) in [("the patient", ids[0]), ("El inquilino", ids[1])] {
@@ -1772,7 +1772,7 @@ mod tests {
         let answer = resolve(&db, scope, "the sensor", 0);
         assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
         // A rare or unseen leading word is part of the name: nothing is set aside.
-        for surface in ["John Chen", "pagó inquilino"] {
+        for surface in ["Jorr Chen", "pagó inquilino"] {
             let answer = resolve(&db, scope, surface, 0);
             assert_ne!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
         }

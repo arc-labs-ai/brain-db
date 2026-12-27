@@ -26,7 +26,7 @@
 //! - **A verb outranks a circumstance.** A circumstance or association edge
 //!   of a pair that a verb edge of the memory joins in the same polarity only
 //!   restates that the two are joined and is not projected ("Inês works at
-//!   Hospital Santa Maria" beside her shift's `location` there).
+//!   Hospital Santa Neria" beside her shift's `location` there).
 
 use std::collections::HashMap;
 
@@ -60,7 +60,7 @@ impl LabelledEdge {
     /// Whether an edge in `role` to a filler of `kind` links the subject to
     /// a circumstance: the `location` slot, or a named qualifier filled by a
     /// place ("ward": Ward 3). A qualifier filled by anything else takes part
-    /// in the fact ("experiencer": Nate).
+    /// in the fact ("experiencer": Velk).
     #[must_use]
     pub fn is_circumstance(role: &RelationRole, kind: Option<&EntityKind>) -> bool {
         match role.slot() {

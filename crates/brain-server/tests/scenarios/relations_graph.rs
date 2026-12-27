@@ -456,8 +456,8 @@ async fn a_denied_fact_is_never_reported_as_an_affirmed_relation() {
     lab.stop().await;
 }
 
-/// Live LoCoMo conv-42 shape: a fact whose experiencer is its speaker ("It
-/// was rich and creamy, my new favourite snack"). The edge between the two
+/// A fact whose experiencer is its speaker ("It
+/// was crisp and sweet, my usual evening treat"). The edge between the two
 /// entities states the fact, never the role's name; a qualifier a place
 /// fills still places its subject under the role's name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -467,18 +467,18 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
         &mut lab,
         vec![
             (
-                Memory::new("Coconut Delight ice cream might be my new favorite snack!")
-                    .turn("Nate", "Joanna"),
+                Memory::new("Caramel Sparkle ice cream could become my usual evening treat!")
+                    .turn("Velk", "Jivara"),
                 Composition::new()
                     .fact(
                         Fact::new(
-                            "Coconut Delight ice cream might be my new favorite snack",
-                            "be favorite snack",
+                            "Caramel Sparkle ice cream could become my usual evening treat",
+                            "be usual treat",
                             "be the snack one likes most",
                         )
                         .subject(Role::resolved(
-                            "Coconut Delight ice cream",
-                            "Coconut Delight",
+                            "Caramel Sparkle ice cream",
+                            "Caramel Sparkle",
                             Kind::Thing,
                         ))
                         .role(
@@ -487,7 +487,7 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
                         )
                         .modality("possible"),
                     )
-                    .name("Coconut Delight", Kind::Thing),
+                    .name("Caramel Sparkle", Kind::Thing),
             ),
             (
                 Memory::new("Kai Moreno at Ward 3 was examined."),
@@ -508,9 +508,9 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
     )
     .await;
 
-    let snack = lab.entity("Coconut Delight").await.entity_id;
-    let nate = lab.entity("Nate").await.entity_id;
-    let edges = lab.relations_between(snack, nate).await;
+    let snack = lab.entity("Caramel Sparkle").await.entity_id;
+    let velk = lab.entity("Velk").await.entity_id;
+    let edges = lab.relations_between(snack, velk).await;
     assert!(
         !edges.is_empty(),
         "the fact links the snack and its speaker"
@@ -518,7 +518,7 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
     for edge in &edges {
         let label = edge.identity.open_label.as_ref().expect("an open label");
         assert_ne!(label.text, "experiencer", "{edge:?}");
-        assert!(label.text.contains("favorite snack"), "{edge:?}");
+        assert!(label.text.contains("usual treat"), "{edge:?}");
     }
 
     let kai = lab.entity("Kai Moreno").await.entity_id;
@@ -788,10 +788,10 @@ async fn a_recomposition_that_keeps_the_party_as_object_or_yields_nothing_commit
 async fn a_place_or_person_the_action_acts_on_itself_is_never_composed_again() {
     let mut lab = Lab::boot(Setup::default()).await;
     let visited = "I visited Zara yesterday but didn't buy anything.";
-    let paris_destination = "I returned to Paris last spring after two years away.";
-    let paris_object = "I returned to Paris this spring.";
+    let ruvin_destination = "I returned to Ruvin last spring after two years away.";
+    let ruvin_object = "I returned to Ruvin this spring.";
     let library = "I still have to bring the two overdue novels back to the Ashford library.";
-    let called = "I called Maria about the invoice.";
+    let called = "I called Neria about the invoice.";
     let flew = "I flew Lufthansa to Lisbon with my bike.";
     let cases = [
         (
@@ -811,35 +811,35 @@ async fn a_place_or_person_the_action_acts_on_itself_is_never_composed_again() {
             GenericRelationSlot::Object,
         ),
         (
-            paris_destination,
+            ruvin_destination,
             Composition::new()
                 .fact(
                     Fact::new(
-                        "I returned to Paris last spring after two years away",
+                        "I returned to Ruvin last spring after two years away",
                         "return",
                         "go back to a place after an absence",
                     )
                     .subject(speaker("I"))
-                    .role("destination", Role::named("Paris", Kind::Place)),
+                    .role("destination", Role::named("Ruvin", Kind::Place)),
                 )
-                .name("Paris", Kind::Place),
-            "Paris",
+                .name("Ruvin", Kind::Place),
+            "Ruvin",
             GenericRelationSlot::Destination,
         ),
         (
-            paris_object,
+            ruvin_object,
             Composition::new()
                 .fact(
                     Fact::new(
-                        "I returned to Paris this spring",
+                        "I returned to Ruvin this spring",
                         "return",
                         "go back to a place",
                     )
                     .subject(speaker("I"))
-                    .object(Role::named("Paris", Kind::Place)),
+                    .object(Role::named("Ruvin", Kind::Place)),
                 )
-                .name("Paris", Kind::Place),
-            "Paris",
+                .name("Ruvin", Kind::Place),
+            "Ruvin",
             GenericRelationSlot::Object,
         ),
         (
@@ -866,16 +866,16 @@ async fn a_place_or_person_the_action_acts_on_itself_is_never_composed_again() {
             Composition::new()
                 .fact(
                     Fact::new(
-                        "I called Maria about the invoice",
+                        "I called Neria about the invoice",
                         "call",
                         "telephone someone",
                     )
                     .subject(speaker("I"))
-                    .object(Role::named("Maria", Kind::Person)),
+                    .object(Role::named("Neria", Kind::Person)),
                 )
-                .name("Maria", Kind::Person)
+                .name("Neria", Kind::Person)
                 .detected("invoice", Kind::Thing),
-            "Maria",
+            "Neria",
             GenericRelationSlot::Object,
         ),
         (

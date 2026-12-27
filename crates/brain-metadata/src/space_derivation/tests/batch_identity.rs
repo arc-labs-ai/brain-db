@@ -329,9 +329,9 @@ fn a_batch_settles_a_speaker_and_the_same_name_declared_as_another_turns_partici
             first,
             Some(chat(
                 first,
-                "Joanna",
+                "Jivara",
                 Some(AgentKind::Person),
-                &["Joanna", "Nate"],
+                &["Jivara", "Velk"],
             )),
             vec![named(&vocabulary, first, "Paris", "place")],
         ),
@@ -342,18 +342,18 @@ fn a_batch_settles_a_speaker_and_the_same_name_declared_as_another_turns_partici
             second,
             Some(chat(
                 second,
-                "Nate",
+                "Velk",
                 Some(AgentKind::Person),
-                &["Joanna", "Nate"],
+                &["Jivara", "Velk"],
             )),
             vec![named(&vocabulary, second, "Paris", "place")],
         ),
     ];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None, None]);
-    let joanna = named_entities(&db, "Joanna");
-    assert_eq!(joanna.len(), 1, "{joanna:?}");
-    assert_eq!(joanna[0].1.as_deref(), Some("person"));
-    assert_eq!(named_entities(&db, "Nate").len(), 1);
+    let jivara = named_entities(&db, "Jivara");
+    assert_eq!(jivara.len(), 1, "{jivara:?}");
+    assert_eq!(jivara[0].1.as_deref(), Some("person"));
+    assert_eq!(named_entities(&db, "Velk").len(), 1);
     assert_eq!(named_entities(&db, "Paris").len(), 1);
 }
 
@@ -361,7 +361,7 @@ fn a_batch_settles_a_speaker_and_the_same_name_declared_as_another_turns_partici
 fn a_name_one_member_extracts_as_a_person_and_the_next_declares_untyped_is_one_entity() {
     let (_dir, db, _) = fixture();
     let vocabulary = vocabulary(&db);
-    let first = "Joanna adopted a puppy.";
+    let first = "Jivara adopted a puppy.";
     let second = "The park was busy.";
     let turns = [
         prepared(
@@ -369,22 +369,22 @@ fn a_name_one_member_extracts_as_a_person_and_the_next_declares_untyped_is_one_e
             &vocabulary,
             1,
             first,
-            Some(chat(first, "Nate", Some(AgentKind::Person), &["Nate"])),
-            vec![named(&vocabulary, first, "Joanna", "person")],
+            Some(chat(first, "Velk", Some(AgentKind::Person), &["Velk"])),
+            vec![named(&vocabulary, first, "Jivara", "person")],
         ),
         prepared(
             &db,
             &vocabulary,
             2,
             second,
-            Some(chat(second, "Nate", None, &["Joanna", "Nate"])),
+            Some(chat(second, "Velk", None, &["Jivara", "Velk"])),
             vec![named(&vocabulary, second, "park", "place")],
         ),
     ];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None, None]);
-    let joanna = named_entities(&db, "Joanna");
-    assert_eq!(joanna.len(), 1, "{joanna:?}");
-    assert_eq!(joanna[0].1.as_deref(), Some("person"));
+    let jivara = named_entities(&db, "Jivara");
+    assert_eq!(jivara.len(), 1, "{jivara:?}");
+    assert_eq!(jivara[0].1.as_deref(), Some("person"));
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn an_organisation_and_a_declared_person_sharing_a_name_in_one_batch_stay_two_en
             &vocabulary,
             1,
             first,
-            Some(chat(first, "Nate", Some(AgentKind::Person), &["Nate"])),
+            Some(chat(first, "Velk", Some(AgentKind::Person), &["Velk"])),
             vec![named(&vocabulary, first, "Jordan", "organization")],
         ),
         prepared(
@@ -411,7 +411,7 @@ fn an_organisation_and_a_declared_person_sharing_a_name_in_one_batch_stay_two_en
                 second,
                 "Jordan",
                 Some(AgentKind::Person),
-                &["Jordan", "Nate"],
+                &["Jordan", "Velk"],
             )),
             Vec::new(),
         ),
@@ -433,7 +433,7 @@ fn a_declared_participant_then_an_extracted_person_of_the_same_name_is_one_entit
     let (_dir, db, _) = fixture();
     let vocabulary = vocabulary(&db);
     let first = "The park was busy.";
-    let second = "Joanna adopted a puppy.";
+    let second = "Jivara adopted a puppy.";
     let turns = [
         prepared(
             &db,
@@ -442,9 +442,9 @@ fn a_declared_participant_then_an_extracted_person_of_the_same_name_is_one_entit
             first,
             Some(chat(
                 first,
-                "Nate",
+                "Velk",
                 Some(AgentKind::Person),
-                &["Joanna", "Nate"],
+                &["Jivara", "Velk"],
             )),
             vec![named(&vocabulary, first, "park", "place")],
         ),
@@ -453,22 +453,22 @@ fn a_declared_participant_then_an_extracted_person_of_the_same_name_is_one_entit
             &vocabulary,
             2,
             second,
-            Some(chat(second, "Nate", Some(AgentKind::Person), &["Nate"])),
-            vec![named(&vocabulary, second, "Joanna", "person")],
+            Some(chat(second, "Velk", Some(AgentKind::Person), &["Velk"])),
+            vec![named(&vocabulary, second, "Jivara", "person")],
         ),
     ];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None, None]);
-    let joanna = named_entities(&db, "Joanna");
+    let jivara = named_entities(&db, "Jivara");
     // An entity created without a kind takes the first kind evidence gives
     // it, in the same batch or later.
-    assert_eq!(joanna, [(joanna[0].0, Some("person".to_owned()))]);
+    assert_eq!(jivara, [(jivara[0].0, Some("person".to_owned()))]);
 }
 
 #[test]
 fn one_memory_declaring_a_participant_its_fact_names_as_a_person_registers_one_entity() {
     let (_dir, db, _) = fixture();
     let vocabulary = vocabulary(&db);
-    let text = "Joanna adopted a puppy.";
+    let text = "Jivara adopted a puppy.";
     let turns = [prepared(
         &db,
         &vocabulary,
@@ -476,16 +476,16 @@ fn one_memory_declaring_a_participant_its_fact_names_as_a_person_registers_one_e
         text,
         Some(chat(
             text,
-            "Nate",
+            "Velk",
             Some(AgentKind::Person),
-            &["Joanna", "Nate"],
+            &["Jivara", "Velk"],
         )),
-        vec![named(&vocabulary, text, "Joanna", "person")],
+        vec![named(&vocabulary, text, "Jivara", "person")],
     )];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None]);
-    let joanna = named_entities(&db, "Joanna");
-    assert_eq!(joanna.len(), 1, "{joanna:?}");
-    assert_eq!(joanna[0].1.as_deref(), Some("person"));
+    let jivara = named_entities(&db, "Jivara");
+    assert_eq!(jivara.len(), 1, "{jivara:?}");
+    assert_eq!(jivara[0].1.as_deref(), Some("person"));
 }
 
 /// The pending reference-tier review proposals of the fixture's space, as
@@ -508,7 +508,7 @@ fn reference_proposals(db: &crate::MetadataDb) -> Vec<(EntityId, EntityId, Merge
         .collect()
 }
 
-/// A chat turn by Nate thanking `short` while `full` is a declared
+/// A chat turn by Velk thanking `short` while `full` is a declared
 /// participant, settled into a fresh space: the short form's entity, the
 /// participant's entity and the store.
 fn short_form_beside_participant(
@@ -523,7 +523,7 @@ fn short_form_beside_participant(
         &vocabulary,
         1,
         text,
-        Some(chat(text, "Nate", Some(AgentKind::Person), &[full, "Nate"])),
+        Some(chat(text, "Velk", Some(AgentKind::Person), &[full, "Velk"])),
         vec![named(&vocabulary, text, short, "person")],
     )];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None], "{text}");
@@ -558,7 +558,7 @@ fn a_name_that_is_no_participants_short_form_raises_no_proposal() {
     // short form of anyone.
     for (text, short, full) in [
         ("Thanks, Dana!", "Dana", "Daniela"),
-        ("Thanks, Nate!", "Nate", "Daniela"),
+        ("Thanks, Velk!", "Velk", "Daniela"),
     ] {
         let (dir, db, _) = fixture();
         let vocabulary = vocabulary(&db);
@@ -567,7 +567,7 @@ fn a_name_that_is_no_participants_short_form_raises_no_proposal() {
             &vocabulary,
             1,
             text,
-            Some(chat(text, "Nate", Some(AgentKind::Person), &[full, "Nate"])),
+            Some(chat(text, "Velk", Some(AgentKind::Person), &[full, "Velk"])),
             vec![named(&vocabulary, text, short, "person")],
         )];
         assert_eq!(settle_batch(&db, &vocabulary, &turns), [None], "{text}");

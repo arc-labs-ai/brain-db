@@ -662,7 +662,7 @@ pub enum Modality {
 
     /// The source asks whether the proposition holds; it states nothing about it.
     ///
-    /// - Chat "Did Maria start metformin?" → `modality=asked`.
+    /// - Chat "Did Neria start metformin?" → `modality=asked`.
     /// - Clinical note "¿Tomó la dosis?" → `modality=asked`.
     Asked,
 }
@@ -904,7 +904,7 @@ pub enum AttributionBasis {
     /// The holder shared an attachment whose description shows the fact;
     /// the holder did not say it.
     ///
-    /// - Chat "Look at this" by Nate with a photo described "a red bicycle"
+    /// - Chat "Look at this" by Velk with a photo described "a red bicycle"
     ///   → `agent=creator, basis=shared`.
     /// - Clinical message "Results attached" with a scan described "torn ACL"
     ///   → `agent=creator, basis=shared`.

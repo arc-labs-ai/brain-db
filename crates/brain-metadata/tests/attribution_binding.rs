@@ -13,7 +13,7 @@
 //!     surviving rows, so "extraction ran and every claim was retracted"
 //!     stays distinguishable from "extraction never ran";
 //!   * an object role is collected as well as a subject role, so
-//!     "what did Melanie tell Caroline" is not refused under Caroline.
+//!     "what did Veyrana tell Coravine" is not refused under Coravine.
 
 use brain_core::{
     EdgeKindRef, Entity, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
@@ -80,7 +80,7 @@ fn put_typed_entity(db: &redb::Database, name: &str, entity_type: EntityTypeId) 
 fn person_anchors_returns_only_person_entities() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let person = put_entity(db, "Melanie");
+    let person = put_entity(db, "Veyrana");
     let event = put_typed_entity(db, "Race", EntityTypeId(4));
     let rtxn = db.begin_read().unwrap();
 
@@ -228,23 +228,23 @@ fn an_untouched_memory_has_an_empty_binding_and_is_admitted() {
 fn a_statement_contributes_both_its_subject_and_object_roles() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let melanie = put_entity(db, "Melanie");
-    let caroline = put_entity(db, "Caroline");
+    let veyrana = put_entity(db, "Veyrana");
+    let coravine = put_entity(db, "Coravine");
     let stranger = EntityId::new();
     let m = MemoryId::pack(1, SessionId::NONE.into(), 2);
 
-    write_statement(db, m, melanie, StatementObject::Entity(caroline), |_| {});
-    mention(db, m, caroline);
+    write_statement(db, m, veyrana, StatementObject::Entity(coravine), |_| {});
+    mention(db, m, coravine);
 
     let b = binding(&md, m);
-    assert_eq!(b.subject_roles, set(&[melanie]));
-    assert_eq!(b.object_roles, set(&[caroline]));
-    assert_eq!(b.mentions, set(&[caroline]));
+    assert_eq!(b.subject_roles, set(&[veyrana]));
+    assert_eq!(b.object_roles, set(&[coravine]));
+    assert_eq!(b.mentions, set(&[coravine]));
     assert!(b.had_statements, "the evidence index yielded a row");
     assert!(b.had_mentions, "a Mentions edge leaves this memory");
 
     // Both roles bind; a third party does not.
-    for who in [melanie, caroline] {
+    for who in [veyrana, coravine] {
         assert_eq!(
             attribution_admits(&b, &set(&[who])),
             AttributionVerdict::BoundToAnchor
@@ -267,14 +267,14 @@ fn a_statement_contributes_both_its_subject_and_object_roles() {
 fn a_superseded_statement_contributes_no_roles() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let melanie = put_entity(db, "Melanie");
+    let veyrana = put_entity(db, "Veyrana");
     let m = MemoryId::pack(1, SessionId::NONE.into(), 3);
 
     let replacement = StatementId::new();
     write_statement(
         db,
         m,
-        melanie,
+        veyrana,
         StatementObject::Value(StatementValue::Bool(true)),
         |s| {
             s.superseded_by = Some(replacement);
@@ -290,7 +290,7 @@ fn a_superseded_statement_contributes_no_roles() {
     assert!(!b.had_mentions);
     // No live role and no mention → nothing is known → admitted.
     assert_eq!(
-        attribution_admits(&b, &set(&[melanie])),
+        attribution_admits(&b, &set(&[veyrana])),
         AttributionVerdict::UnknownBinding
     );
 }
@@ -300,7 +300,7 @@ fn a_superseded_statement_contributes_no_roles() {
 fn a_tombstoned_statement_contributes_no_roles() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let melanie = put_entity(db, "Melanie");
+    let veyrana = put_entity(db, "Veyrana");
     let m = MemoryId::pack(1, SessionId::NONE.into(), 4);
 
     // `statement_create` refuses a born-tombstoned row by design, so retract
@@ -308,7 +308,7 @@ fn a_tombstoned_statement_contributes_no_roles() {
     let sid = write_statement(
         db,
         m,
-        melanie,
+        veyrana,
         StatementObject::Value(StatementValue::Bool(true)),
         |_| {},
     );
@@ -339,24 +339,24 @@ fn a_tombstoned_statement_contributes_no_roles() {
 fn a_mention_only_memory_carries_just_its_mentions() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let melanie = put_entity(db, "Melanie");
-    let caroline = EntityId::new();
+    let veyrana = put_entity(db, "Veyrana");
+    let coravine = EntityId::new();
     let m = MemoryId::pack(1, SessionId::NONE.into(), 5);
 
-    mention(db, m, melanie);
+    mention(db, m, veyrana);
 
     let b = binding(&md, m);
     assert!(b.subject_roles.is_empty());
     assert!(b.object_roles.is_empty());
     assert!(!b.had_statements, "nothing cites this memory as evidence");
     assert!(b.had_mentions);
-    assert_eq!(b.mentions, set(&[melanie]));
+    assert_eq!(b.mentions, set(&[veyrana]));
     assert_eq!(
-        attribution_admits(&b, &set(&[melanie])),
+        attribution_admits(&b, &set(&[veyrana])),
         AttributionVerdict::BoundToAnchor
     );
     assert_eq!(
-        attribution_admits(&b, &set(&[caroline])),
+        attribution_admits(&b, &set(&[coravine])),
         AttributionVerdict::MisAttributed
     );
 }
@@ -368,12 +368,12 @@ fn a_mention_only_memory_carries_just_its_mentions() {
 fn a_statement_in_another_space_does_not_bind() {
     let (_dir, md) = open_db();
     let db = md.db();
-    let melanie = put_entity(db, "Melanie");
+    let veyrana = put_entity(db, "Veyrana");
     let m = MemoryId::pack(1, SessionId::NONE.into(), 6);
     write_statement(
         db,
         m,
-        melanie,
+        veyrana,
         StatementObject::Value(StatementValue::Bool(true)),
         |_| {},
     );

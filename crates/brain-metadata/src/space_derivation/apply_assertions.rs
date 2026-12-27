@@ -1178,7 +1178,7 @@ fn record_holding_range_violation(memory: MemoryId, ordinal: u32) {
 
 /// Whether `holder` holding `object` under `brain:holds` violates the range
 /// the schema in force in `scope` declares: an entity recorded as an agent
-/// kind held by one recorded as a non-agent kind ("Writing holds Joanna").
+/// kind held by one recorded as a non-agent kind ("Writing holds Jivara").
 /// A held value that is no entity, or a side with no recorded kind, never
 /// violates it, and every other holding keeps its declared part semantics
 /// ("the tart holds raspberries"). `range` is read once, when first needed.
@@ -1495,7 +1495,7 @@ pub struct CitedPeriod {
 
 /// When a standing claim — a present-tense state or a stated property value
 /// — starts to hold, one rule for both:
-/// - no cited time ("Priya manages Warehouse B", "Maria is the procurement
+/// - no cited time ("Priya manages Warehouse B", "Neria is the procurement
 ///   lead"): the reference instant (the covering said-at, else the memory's
 ///   recorded ingestion time), since the claim is stated as holding now;
 /// - a cited period whose start names the calendar unit holding the
@@ -2175,7 +2175,7 @@ fn occurred_time(
 
 /// The bounds a claim's validity or an event's time reads: a known point, or
 /// a point whose year the time inferred ("As of March 1" → the coming March
-/// 1; "Maria signed it on March 3" → the past March 3).
+/// 1; "Neria signed it on March 3" → the past March 3).
 fn validity_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {
     let instant = |bound| match bound {
         AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {

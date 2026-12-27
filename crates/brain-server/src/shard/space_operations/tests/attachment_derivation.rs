@@ -12,7 +12,7 @@ use super::*;
 const SAID: &str = "Look at this.";
 const CAPTION: &str = "Acme Corporation end Springfield.";
 
-/// Write `slot`'s memory as `SAID` by Nate with a photo described `CAPTION`.
+/// Write `slot`'s memory as `SAID` by Velk with a photo described `CAPTION`.
 async fn encode_with_caption(
     fixture: &Fixture,
     owner: &Arc<SpaceOperations>,
@@ -27,7 +27,7 @@ async fn encode_with_caption(
         SourceContextParts {
             created_at: None,
             creator: Some(
-                brain_core::nodes::source_context::SourceIdentity::new("Nate".into()).unwrap(),
+                brain_core::nodes::source_context::SourceIdentity::new("Velk".into()).unwrap(),
             ),
             submitter: None,
             audience: Vec::new(),

@@ -50,7 +50,7 @@
 //!    memory still collapse onto one entity. A candidate left in the
 //!    ambiguous band also enqueues a `Pending` merge proposal here.
 //!
-//! A one-word name that only begins another name ("Mel" and "Melanie")
+//! A one-word name that only begins another name ("Vey" and "Veyrana")
 //! matches no tier: spelling alone never makes two names one entity.
 //!
 //! Merged candidates resolve to their live survivor. Tombstoned candidates
@@ -1183,7 +1183,7 @@ pub fn resolve_or_create_with_deps(
         // Token containment is far stricter than cosine (no "Tokyo"≈"Japan"
         // risk), so it's safe where the embedding tier is deliberately
         // conservative. Merge ONLY when EXACTLY ONE candidate contains the
-        // surface tokens — "John" with both "John Smith" and "John Doe" is
+        // surface tokens — "Jorr" with both "Jorr Smith" and "Jorr Doe" is
         // genuinely ambiguous, so fall through to create rather than guess.
         if candidates_complete && !q_tokens.is_empty() {
             let mut containment: Option<EntityId> = None;
@@ -1556,8 +1556,8 @@ fn tier_embedding(
     // probe can surface a neighbour belonging to a foreign
     // `(namespace, space)` or a different type. The tenant wall is
     // unconditional: a candidate from another scope is dropped before
-    // the threshold check so `acme/chatbot`'s "John" can never resolve
-    // onto `globex`'s or `acme/research`'s "John". The type filter is
+    // the threshold check so `acme/chatbot`'s "Jorr" can never resolve
+    // onto `globex`'s or `acme/research`'s "Jorr". The type filter is
     // the same honesty guard as before (a Person lookup must not alias
     // onto an Organization neighbour).
     let typed_hits: Vec<(EntityId, f32)> = hits
@@ -2410,10 +2410,10 @@ mod tests {
 
     #[test]
     fn a_one_word_name_beginning_a_persons_first_name_is_its_own_entity() {
-        // A short form and the longer name it begins ("Mel" and "Melanie")
+        // A short form and the longer name it begins ("Vey" and "Veyrana")
         // are two entities whichever arrives first: spelling alone never
         // makes them one.
-        for (first, second) in [("Melanie", "Mel"), ("Mel", "Melanie")] {
+        for (first, second) in [("Veyrana", "Vey"), ("Vey", "Veyrana")] {
             let dir = TempDir::new().unwrap();
             let d = db(&dir);
             let resolve = |surface: &str, at: u64| {

@@ -423,8 +423,8 @@ pub enum ClaimReadError {
 /// index rows. Tombstoned, superseded and out-of-window statements carry
 /// no evidence at that instant.
 ///
-/// - "I signed up for a pottery class" by Melanie, extracted → settled,
-///   claims `[(Melanie, agent, sign_up_for, pottery class)]`.
+/// - "I enrolled in a weaving class" by Veyrana, extracted → settled,
+///   claims `[(Veyrana, agent, sign_up_for, weaving class)]`.
 /// - The same turn before its extractor ran → pending, no claim.
 ///
 /// # Errors
@@ -468,8 +468,8 @@ pub fn memory_evidence(
 /// Each live claim of `scope` in force at `at` whose value is the entity `thing`,
 /// reading at most `limit` index rows.
 ///
-/// - Chat "Nate keeps two turtles as pets", "Joanna loves the turtles" →
-///   for the turtles `[(Nate, pets, turtles), (Joanna, love, turtles)]`.
+/// - Chat "Velk keeps two ferrets as pets", "Jivara loves the ferrets" →
+///   for the ferrets `[(Velk, pets, ferrets), (Jivara, love, ferrets)]`.
 ///
 /// # Errors
 ///

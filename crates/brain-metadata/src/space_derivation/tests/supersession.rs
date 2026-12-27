@@ -447,7 +447,7 @@ fn a_standing_claim_starts_where_its_cited_time_places_it_else_when_it_was_said(
         start: Some(start),
         start_unit_end: Some(start + length),
     };
-    // Facilities "Priya manages Warehouse B", HR "Maria is the procurement
+    // Facilities "Priya manages Warehouse B", HR "Neria is the procurement
     // lead", clinic "Ravi is on amlodipine": no time cited — said-at.
     assert_eq!(standing_valid_from(None, Some(said)), Some(said));
     // No reference and no cited time: unknown.

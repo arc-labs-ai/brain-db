@@ -23,7 +23,7 @@ fn hit(memory_id: u128) -> MemoryResult {
         attachments: Vec::new(),
         speaker: None,
         memory_id,
-        text: "Nate keeps two turtles.".into(),
+        text: "Velk keeps two ferrets.".into(),
         similarity_score: 0.5,
         confidence: 0.5,
         salience_now: 0.5,
@@ -124,15 +124,15 @@ fn sources(count: u32, memory_ids: &[u128]) -> ClaimSources {
 
 fn holding_claim() -> HitClaim {
     HitClaim {
-        holder: Some(entity(0x01, "Nate", "person")),
-        subject_text: "Nate".into(),
+        holder: Some(entity(0x01, "Velk", "person")),
+        subject_text: "Velk".into(),
         relation: ClaimRelationWire {
             label: "holds".into(),
             class: RelationClassWire::Holding,
         },
         value: ClaimValueWire::Entity {
-            entity: entity(0x02, "turtles", "thing"),
-            classes: Capped::new(vec!["turtle".into(), "pet".into()]).unwrap(),
+            entity: entity(0x02, "ferrets", "thing"),
+            classes: Capped::new(vec!["ferret".into(), "pet".into()]).unwrap(),
         },
         polarity: Polarity::Positive,
         modality: Modality::Actual,
@@ -315,7 +315,7 @@ fn recall_round_trips_claims_of_every_value_kind_and_a_hit_without_claims() {
                 matched_question: Some(MatchedQuestion {
                     ordinal: 3,
                     source: MatchedQuestionSourceWire::Hyde,
-                    text: "What pets does Nate have?".into(),
+                    text: "What pets does Velk have?".into(),
                     answer_range: brain_protocol::ops::memory::InspectTextRangeWire {
                         start: 0,
                         end: 22,
@@ -655,15 +655,15 @@ fn path_edge(from: EntityRefWire, to: ClaimValueWire, memory_id: u128) -> PathEd
 }
 
 fn chain_paths() -> Paths {
-    let maria = entity(1, "Maria", "person");
+    let neria = entity(1, "Neria", "person");
     let brandt = entity(2, "Dr. Lena Brandt", "person");
     let anchor = PathAnchorWire {
-        entity: maria.clone(),
+        entity: neria.clone(),
         operand: 0,
         ambiguous: false,
     };
     let seen = path_edge(
-        maria,
+        neria,
         ClaimValueWire::Entity {
             entity: brandt.clone(),
             classes: Capped::default(),

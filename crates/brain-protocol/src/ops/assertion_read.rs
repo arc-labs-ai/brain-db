@@ -320,7 +320,7 @@ impl From<&Circumstance> for AssertionFillerView {
 
 /// A filler's reference record on the wire.
 ///
-/// - Chat "I moved" by Nate →
+/// - Chat "I moved" by Velk →
 ///   `{"span":{..},"label":"speaker","resolution":{"basis":"declared","agent":"creator"}}`.
 /// - Chat "he called", nothing names him →
 ///   `{"span":{..},"label":"pro_form","resolution":{"basis":"unresolved"}}`.

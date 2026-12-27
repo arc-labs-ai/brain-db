@@ -17,8 +17,8 @@
 //!   everyone calls Bobby": the quote "Bobby" named Robert Mensah) or a part
 //!   of the name ("Priya and Tomasz have a call": the quote "Priya" named
 //!   Priya Raman). Every occurrence of that spelling in the memory is then
-//!   the referent, unless roles name the spelling as two referents ("Maria"
-//!   named Maria Chen in one fact and Maria Lopez in another): such a
+//!   the referent, unless roles name the spelling as two referents ("Neria"
+//!   named Neria Chen in one fact and Neria Lopez in another): such a
 //!   spelling joins neither, and each role keeps the referent it names.
 //! - **Naming facts.** A fact stating a property of its subject whose object
 //!   the composer resolves to that same referent gives the referent the
@@ -51,7 +51,7 @@
 //!   `contract`) and no listed name or detector span spells it — carries no
 //!   kind unless the memory gives its name evidence ([`name_evidence`]) or
 //!   refers back to it: a role quoting other words ("both") names it by a
-//!   name the memory or an earlier turn of its session spells ("turtles").
+//!   name the memory or an earlier turn of its session spells ("ferrets").
 //!   Without either it binds an entity the space already holds by that
 //!   name, and creates none. A bare referent ("amlodipine" named
 //!   `amlodipine`), a listed proper name and a detected name are unchanged.
@@ -64,7 +64,7 @@
 //!   quote, no holder's quote and no attribution's words — is a mention of
 //!   the memory, not a referent: its `referent` qualifier keeps the cited
 //!   words as a literal and mints no entity. A possessor the composer marks
-//!   as a role's holder ("Nate's dog", "el perro de Nate") is cited and stays
+//!   as a role's holder ("Velk's dog", "el perro de Velk") is cited and stays
 //!   a referent. An identifier ([`super::floor`]) stays a referent.
 //! - **Persons.** A person kind, whoever gave it, stands only for a name the
 //!   writing grounds as a person's (a proper name written as one, a declared
@@ -318,7 +318,7 @@ impl<'a> NameContext<'a> {
     /// - it names an individual the source declares or an earlier turn's
     ///   speaker;
     /// - a word of it is written with an uppercase letter away from a
-    ///   sentence start ("Hey Nate!", "with Dr. Imani", "MK said");
+    ///   sentence start ("Hey Velk!", "with Dr. Imani", "MK said");
     /// - the memory writes some word of it, and every word of it it writes
     ///   is always written with an uppercase letter, though only where any
     ///   word would be ("Kai hurt his knee"; "Priya and Tomasz …" for Priya
@@ -365,7 +365,7 @@ impl<'a> NameContext<'a> {
 ///   role citing a detected span, a role whose quote is its name, name
 ///   evidence in the memory ([`name_evidence`]) or a word an earlier turn
 ///   marks as a proper name, or a later reference back by other words ("both"
-///   for "turtles").
+///   for "ferrets").
 fn weigh_evidence(
     labels: &DetectionLabels,
     context: &NameContext<'_>,

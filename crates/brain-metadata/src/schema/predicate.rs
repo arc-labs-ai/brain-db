@@ -1199,7 +1199,7 @@ const OPEN_PREDICATE_SEPARATOR: &str = "--";
 /// share a stem keep distinct names. The name fits the registry's 64-character
 /// limit.
 ///
-/// - Chat "I moved to Tampa" (`move to`, "relocate one's home to a place") →
+/// - Chat "I moved to Velsa" (`move to`, "relocate one's home to a place") →
 ///   `move_to--<digest>`.
 /// - Lab log "Sample S7 was split from S5" (`split from`, "is a portion divided
 ///   off from a larger specimen") → `split_from--<digest>`.

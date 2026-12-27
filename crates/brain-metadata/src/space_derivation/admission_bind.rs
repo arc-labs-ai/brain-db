@@ -74,7 +74,7 @@ pub struct BoundCandidate {
 }
 
 /// A referent the fact's words mark as having one of its fillers: "my
-/// turtles" by Nate → Nate holds the turtles; "the lessee's deposit" → the
+/// ferrets" by Velk → Velk holds the ferrets; "the lessee's deposit" → the
 /// lessee holds the deposit. The holder is always a bound entity, never the
 /// held referent itself.
 #[derive(Clone, Debug)]
@@ -1207,7 +1207,7 @@ fn held_fillers(fields: &[BoundField<'_>]) -> Vec<(usize, Span)> {
 }
 
 /// The filler a composed quote at `filler` marks, matched by overlap since
-/// grounding may narrow a filler's cited words ("my turtles" → "turtles"):
+/// grounding may narrow a filler's cited words ("my ferrets" → "ferrets"):
 /// the one sharing the most bytes with `filler`, the first among equals. A
 /// filler cited wholly inside `holder` is the holder's own words, never what
 /// it holds.
@@ -1241,8 +1241,8 @@ fn overlap(left: Span, right: Span) -> u32 {
 /// `filler`; its words lie inside the fact's quote at `fact` (or inside the
 /// filler) and inside no other participant's words. Where the words stand
 /// in the fact, their order and how many words lie between holder and held
-/// never decide, so a prefix ("Nate's dog"), post-nominal ("the dog of
-/// Nate", "el perro de Nate") or predicative ("犬はネイトのです") possessor
+/// never decide, so a prefix ("Velk's dog"), post-nominal ("the dog of
+/// Velk", "el perro de Velk") or predicative ("犬はヴェクのです") possessor
 /// binds alike.
 fn holder_placement(
     quote: Span,
@@ -1311,7 +1311,7 @@ fn holding_of(
 /// The words naming a held filler that the composer gave no name: its cited
 /// words when the holder's quote lies outside them, else, when the quote
 /// opens them, the words after the segmentation word the quote ends in
-/// ("my pets" → "pets", "Nate's dog" → "dog"). Any other shape names
+/// ("my pets" → "pets", "Velk's dog" → "dog"). Any other shape names
 /// nothing.
 fn held_words<'t>(text: &'t str, cited: Span, holder: Span, literal: &'t str) -> Option<&'t str> {
     if overlap(cited, holder) == 0 {
@@ -1601,14 +1601,14 @@ mod tests {
 
     #[test]
     fn a_role_reference_is_declared_by_its_agent_composed_by_its_name_or_unresolved() {
-        let text = "I told Maria she won; he left";
+        let text = "I told Neria she won; he left";
         let source = CandidateSlot::Entity(CandidateEntity::new(
             CandidateEntityRef::Source(CandidateSourceRole::Creator),
             None,
             false,
         ));
         let named = CandidateSlot::Entity(
-            CandidateEntity::named(span(text, "she"), "Maria", None).unwrap(),
+            CandidateEntity::named(span(text, "she"), "Neria", None).unwrap(),
         );
         let words = CandidateSlot::Literal {
             text: "he".into(),
@@ -1623,7 +1623,7 @@ mod tests {
             reference_resolution(ReferenceLabel::ProForm, &named, &entity(2)),
             ReferenceResolution::Composer
         );
-        let mut short = CandidateEntity::named(span(text, "Maria"), "Maria Chen", None).unwrap();
+        let mut short = CandidateEntity::named(span(text, "Neria"), "Neria Chen", None).unwrap();
         short.record_identity_rule(brain_core::nodes::IdentityRule::ShortForm);
         assert_eq!(
             reference_resolution(
@@ -1658,30 +1658,30 @@ mod tests {
         // the held words never decides.
         for (text, fact, filler, quote) in [
             (
-                "Joanna walked Nate's dog.",
-                "Joanna walked Nate's dog",
+                "Jivara walked Velk's dog.",
+                "Jivara walked Velk's dog",
                 "dog",
-                "Nate",
+                "Velk",
             ),
             (
-                "I took my turtles out.",
-                "I took my turtles out",
-                "my turtles",
+                "I took my ferrets out.",
+                "I took my ferrets out",
+                "my ferrets",
                 "my",
             ),
             (
-                "Joanna walked the dog of Nate.",
-                "Joanna walked the dog of Nate",
+                "Jivara walked the dog of Velk.",
+                "Jivara walked the dog of Velk",
                 "the dog",
-                "Nate",
+                "Velk",
             ),
             (
-                "Joanna paseó el perro de Nate.",
-                "Joanna paseó el perro de Nate",
+                "Jivara paseó el perro de Velk.",
+                "Jivara paseó el perro de Velk",
                 "el perro",
-                "Nate",
+                "Velk",
             ),
-            ("犬はネイトのです。", "犬はネイトのです", "犬", "ネイト"),
+            ("犬はヴェクのです。", "犬はヴェクのです", "犬", "ヴェク"),
         ] {
             let (fact, filler, quote) = (span(text, fact), span(text, filler), span(text, quote));
             assert!(within(quote, fact) || within(quote, filler), "{text}");
@@ -1744,17 +1744,17 @@ mod tests {
 
     #[test]
     fn a_holder_marks_the_filler_sharing_most_of_its_quote() {
-        let text = "Nate's dog Max chased my turtles";
+        let text = "Velk's dog Zup chased my ferrets";
         let fillers = [
-            (0, span(text, "Nate's dog Max")),
-            (1, span(text, "turtles")),
+            (0, span(text, "Velk's dog Zup")),
+            (1, span(text, "ferrets")),
             (2, span(text, "my")),
         ];
         let held =
             |filler, quote| held_filler(span(text, filler), Some(span(text, quote)), &fillers);
-        // Grounding narrowed "my turtles" to "turtles": overlap still finds it.
-        assert_eq!(held("my turtles", "my"), Ok(1));
-        assert_eq!(held("dog Max", "Nate"), Ok(0));
+        // Grounding narrowed "my ferrets" to "ferrets": overlap still finds it.
+        assert_eq!(held("my ferrets", "my"), Ok(1));
+        assert_eq!(held("dog Zup", "Velk"), Ok(0));
         // A filler cited wholly inside the holder's words is the holder.
         assert_eq!(
             held_filler(span(text, "my"), Some(span(text, "my")), &fillers[2..]),
@@ -1762,22 +1762,22 @@ mod tests {
         );
         assert_eq!(held("chased", "my"), Err(MissingHolderEvidence::NoFiller));
         // The larger overlap wins; equals keep the first.
-        let wide = [(0, span(text, "dog")), (1, span(text, "dog Max"))];
-        assert_eq!(held_filler(span(text, "dog Max"), None, &wide), Ok(1));
+        let wide = [(0, span(text, "dog")), (1, span(text, "dog Zup"))];
+        assert_eq!(held_filler(span(text, "dog Zup"), None, &wide), Ok(1));
         let tied = [(0, span(text, "dog")), (1, span(text, "dog"))];
         assert_eq!(held_filler(span(text, "dog"), None, &tied), Ok(0));
     }
 
     #[test]
     fn an_unbound_holder_or_one_holding_itself_files_no_holding() {
-        let text = "I took my turtles out";
+        let text = "I took my ferrets out";
         let quote = span(text, "my");
-        let turtles = literal_at(text, "my turtles");
+        let ferrets = literal_at(text, "my ferrets");
         assert_eq!(
-            holding_of(&Value::Literal("his".into()), &turtles, None, text, quote),
+            holding_of(&Value::Literal("his".into()), &ferrets, None, text, quote),
             Err(MissingHolderEvidence::NothingBound)
         );
-        let itself = cited(entity(1), Citation::Span(span(text, "turtles")));
+        let itself = cited(entity(1), Citation::Span(span(text, "ferrets")));
         assert_eq!(
             holding_of(&entity(1), &itself, None, text, quote),
             Err(MissingHolderEvidence::HoldsItself)
@@ -1816,7 +1816,7 @@ mod tests {
             text_value("pets")
         );
         assert_eq!(
-            words("We met Nate's dog", "Nate's dog", "Nate", None),
+            words("We met Velk's dog", "Velk's dog", "Velk", None),
             text_value("dog")
         );
         assert_eq!(
@@ -1829,15 +1829,15 @@ mod tests {
         );
         // A possessor after the held words, in any script.
         assert_eq!(
-            words("Joanna paseó el perro de Nate", "el perro", "Nate", None),
+            words("Jivara paseó el perro de Velk", "el perro", "Velk", None),
             text_value("el perro")
         );
         assert_eq!(
-            words("犬はネイトのです", "犬", "ネイト", None),
+            words("犬はヴェクのです", "犬", "ヴェク", None),
             text_value("犬")
         );
         assert_eq!(
-            words("We met Nate’s dog", "Nate’s dog", "Nate", None),
+            words("We met Velk’s dog", "Velk’s dog", "Velk", None),
             text_value("dog")
         );
         // A holder closing the filler's words leaves no clean name.

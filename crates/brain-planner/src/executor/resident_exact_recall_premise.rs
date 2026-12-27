@@ -315,7 +315,7 @@ pub struct PremiseCue {
 impl PremiseCue {
     /// The premise of a cue whose slots are `slots`: its resolved entities,
     /// once each, in cue order, and each of its unbound words that is a
-    /// number ("20" in "Is Maria's dose 20 mg?").
+    /// number ("20" in "Is Neria's dose 20 mg?").
     #[must_use]
     pub fn of(slots: &RecallSlots) -> Self {
         let mut asked: Vec<EntityId> = Vec::new();

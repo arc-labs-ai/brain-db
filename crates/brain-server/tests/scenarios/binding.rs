@@ -4,7 +4,7 @@
 //! - "I" with no declared speaker names no entity. The fact is listed as a
 //!   statement about the words "I" while its source is live.
 //! - A holding that violates the range the schema declares for
-//!   `brain:holds` ("Writing holds Joanna": a thing holding a person) files no
+//!   `brain:holds` ("Writing holds Jivara": a thing holding a person) files no
 //!   holding, while its assertion stays stored and a thing still holds its
 //!   parts ("the tart holds raspberries").
 //! - A fact the composer labels asked asserts nothing about the one it asks:
@@ -55,16 +55,16 @@ async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_a
         .await;
     let violating = lab
         .write(
-            &Memory::new("Writing holds Joanna.").said_on("2022-04-01"),
+            &Memory::new("Writing holds Jivara.").said_on("2022-04-01"),
             &Composition::new()
                 .fact(
-                    Fact::new("Writing holds Joanna", "hold", "keep in a state")
+                    Fact::new("Writing holds Jivara", "hold", "keep in a state")
                         .subject(Role::named("Writing", Kind::Thing))
-                        .object(person("Joanna"))
+                        .object(person("Jivara"))
                         .holding(),
                 )
                 .name("Writing", Kind::Thing)
-                .name("Joanna", Kind::Person),
+                .name("Jivara", Kind::Person),
         )
         .await
         .settled();
@@ -87,7 +87,7 @@ async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_a
     )
     .await
     .settled();
-    assert_eq!(holdings(&mut lab, "Writing", "Joanna").await, 0);
+    assert_eq!(holdings(&mut lab, "Writing", "Jivara").await, 0);
     assert_eq!(holdings(&mut lab, "tart", "raspberries").await, 1);
     let after = lab
         .metric(REPAIRS, "repair=\"holding_range_violated\"")
@@ -146,42 +146,46 @@ async fn first_person_words_with_no_declared_speaker_bind_no_one_and_file_a_stat
 async fn an_asked_fact_files_no_claim_about_the_one_it_asks_and_a_statement_still_does() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new("What about you – any projects you're working on?")
-            .turn("Joanna", "Nate")
+        &Memory::new("What about you – any shop builds you're working on?")
+            .turn("Jivara", "Velk")
             .said_on("2022-04-05"),
         &Composition::new().fact(
-            Fact::new("any projects you're working on", "work on", "be busy with")
-                .subject(labelled("you", "addressee"))
-                .object(Role::literal("any projects"))
-                .holding()
-                .modality("asked"),
+            Fact::new(
+                "any shop builds you're working on",
+                "work on",
+                "be busy with",
+            )
+            .subject(labelled("you", "addressee"))
+            .object(Role::literal("any shop builds"))
+            .holding()
+            .modality("asked"),
         ),
     )
     .await
     .settled();
-    let nate = lab.entity("Nate").await.entity_id;
+    let velk = lab.entity("Velk").await.entity_id;
     assert!(
-        lab.claims_of(nate).await.is_empty(),
-        "a question asserts nothing about Nate"
+        lab.claims_of(velk).await.is_empty(),
+        "a question asserts nothing about Velk"
     );
     lab.write(
-        &Memory::new("I'm working on a screenplay.")
-            .turn("Nate", "Joanna")
+        &Memory::new("I'm working on a manuscript.")
+            .turn("Velk", "Jivara")
             .said_on("2022-04-06"),
         &Composition::new()
             .fact(
-                Fact::new("I'm working on a screenplay", "work on", "be busy with")
+                Fact::new("I'm working on a manuscript", "work on", "be busy with")
                     .subject(labelled("I", "speaker"))
-                    .object(thing("a screenplay", "screenplay")),
+                    .object(thing("a manuscript", "manuscript")),
             )
-            .name("screenplay", Kind::Thing),
+            .name("manuscript", Kind::Thing),
     )
     .await
     .settled();
     assert_eq!(
-        lab.claims_of(nate).await.len(),
+        lab.claims_of(velk).await.len(),
         1,
-        "Nate's own statement is filed"
+        "Velk's own statement is filed"
     );
     lab.stop().await;
 }

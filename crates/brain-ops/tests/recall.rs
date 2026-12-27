@@ -965,7 +965,7 @@ async fn graph_fixture() -> (Fixture, u128, u128) {
     use brain_core::{EdgeKind, MemoryId};
 
     let fix = Fixture::new(Arc::new(LexicalOnlyDispatcher));
-    let graph_only = fix.seed("pottery kiln neighbour").await;
+    let graph_only = fix.seed("weaving kiln neighbour").await;
     let lexical_hit = fix.seed("beta cue words").await;
     fix.published.seed_link(
         fix.space,
@@ -1764,7 +1764,7 @@ fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateI
         1,
     )
     .unwrap();
-    corpus.fact(&txn, people[0], sign_up_for, sources[0], "pottery");
+    corpus.fact(&txn, people[0], sign_up_for, sources[0], "weaving");
     txn.commit().unwrap();
     drop(db);
     (corpus, people, sign_up_for)
@@ -1796,7 +1796,7 @@ fn seeded_binding_corpus() -> (Corpus, EntityId) {
     let txn = StatementWriteTransaction::begin(&db, None).unwrap();
     let subject = corpus.entity(&txn, space, NAME, source);
     let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
-    corpus.fact(&txn, subject, predicate, source, "pottery");
+    corpus.fact(&txn, subject, predicate, source, "weaving");
     txn.commit().unwrap();
     (corpus, subject)
 }
@@ -1982,7 +1982,7 @@ fn activity_corpus() -> (Corpus, [MemoryId; 2], MemoryId) {
     let subject = corpus.entity(&txn, space, NAME, targets[0]);
     corpus.mention(&txn, subject, targets[1], NAME);
     corpus.fact(&txn, subject, predicate, targets[0], "kayaking");
-    corpus.fact(&txn, subject, predicate, targets[1], "pottery");
+    corpus.fact(&txn, subject, predicate, targets[1], "weaving");
     txn.commit().unwrap();
     drop(db);
     (corpus, targets, passage)
@@ -2666,7 +2666,7 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let space = corpus.0.space;
-        let source = corpus.seed("My turtles came along.", 42);
+        let source = corpus.seed("My ferrets came along.", 42);
         let scope = corpus.scope(space);
         let db = redb::Database::open(corpus.0.paths.records()).unwrap();
         let holds = predicate_lookup_by_qname(
@@ -2679,29 +2679,29 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         .id;
         let txn = StatementWriteTransaction::begin(&db, None).unwrap();
         let holder = corpus.entity(&txn, space, NAME, source);
-        let turtles = corpus.entity(&txn, space, "turtles", source);
-        let turtle =
-            intern_open_class_type(&txn, scope, &OpenClassName::parse("turtle").unwrap(), 1)
+        let ferrets = corpus.entity(&txn, space, "ferrets", source);
+        let ferret =
+            intern_open_class_type(&txn, scope, &OpenClassName::parse("ferret").unwrap(), 1)
                 .unwrap();
         ClassTagWriter::open(&txn)
             .unwrap()
-            .tag(scope, turtles, turtle)
+            .tag(scope, ferrets, ferret)
             .unwrap();
         let row = Corpus::source(&txn, source);
         let mut statement = Corpus::statement(holder, holds, source, "", row.ingested_at, None);
         statement.kind = StatementKind::Fact;
-        statement.object = StatementObject::Entity(turtles);
+        statement.object = StatementObject::Entity(ferrets);
         let holding = corpus.insert(&txn, &statement, source);
         txn.commit().unwrap();
         drop(db);
 
         let query = corpus
-            .prepare(space, request("Avery North holds turtles", ""))
+            .prepare(space, request("Avery North holds ferrets", ""))
             .await
             .unwrap()
             .with_statement_search(Arc::new(StatementCandidates::new([holding])));
         let frame = corpus.execute(space, query, None).unwrap();
-        let claim = hit_claim(&frame, source, "turtles");
+        let claim = hit_claim(&frame, source, "ferrets");
         assert_eq!(
             claim.holder.as_ref().map(|holder| holder.id),
             Some(holder.to_bytes())
@@ -2713,8 +2713,8 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         let ClaimValueWire::Entity { entity, classes } = &claim.value else {
             panic!("a holding of an entity is valued by the entity");
         };
-        assert_eq!(entity.id, turtles.to_bytes());
-        assert_eq!(classes.to_vec(), ["turtle"]);
+        assert_eq!(entity.id, ferrets.to_bytes());
+        assert_eq!(classes.to_vec(), ["ferret"]);
         assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
         assert_eq!(claim.modality, brain_core::nodes::Modality::Actual);
         assert_eq!(claim.kind, ClaimKindWire::State);

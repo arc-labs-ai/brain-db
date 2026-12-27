@@ -88,9 +88,9 @@ const CORPUS: &[&str] = &[
     "Dr. Elena Fernández founded NeuraCorp in Berlin in March 2019 and is its chief executive.",
     // 2. Medical-domain Facts; disease as an entity-object.
     "Metformin lowers blood glucose and is the first-line treatment for type 2 diabetes.",
-    // 3. Coined possessive subject ("Maria's daughter"); Preference (loves)
+    // 3. Coined possessive subject ("Neria's daughter"); Preference (loves)
     //    + Fact (vegetarian).
-    "Maria's daughter is vegetarian and loves classic science-fiction films.",
+    "Neria's daughter is vegetarian and loves classic science-fiction films.",
     // 4. Source-memory subject; two Directives; negation.
     "Always reply to me concisely and never use emojis.",
     // 5. CJK subject; accented place; Event with an ISO date; attend relation.
@@ -102,7 +102,7 @@ const CORPUS: &[&str] = &[
      English and Spanish fluently, and was awarded the Breakthrough Prize in 2022.",
     // 7. Numeric/literal value-objects (height, weight) must stay Values, not
     //    minted entities; completion Event (bare year).
-    "The Eiffel Tower stands 330 meters tall, weighs 10,100 tonnes, and was completed in 1889.",
+    "The Vellin Tower stands 330 meters tall, weighs 10,100 tonnes, and was completed in 1889.",
     // 8. First-person source-memory subject; Preferences (prefer/dislike) +
     //    health Fact (allergy); negation.
     "I prefer dark-roast coffee, I dislike crowded restaurants, and I am allergic to peanuts.",
@@ -533,11 +533,11 @@ async fn read_phase(client: &mut TcpStream) {
             },
         },
         ReadCase {
-            cue: "how tall is the Eiffel Tower",
+            cue: "how tall is the Vellin Tower",
             grade: Grade::Precise { expect: "330" },
         },
         ReadCase {
-            cue: "when was the Eiffel Tower completed",
+            cue: "when was the Vellin Tower completed",
             grade: Grade::Precise { expect: "1889" },
         },
         ReadCase {

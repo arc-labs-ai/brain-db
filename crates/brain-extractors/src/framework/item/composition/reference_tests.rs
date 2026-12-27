@@ -132,11 +132,11 @@ struct ProForm {
 const PRO_FORMS: [ProForm; 3] = [
     ProForm {
         domain: "medical",
-        text: "Maria Lopez was seen today. She started metformin.",
-        first: "Maria Lopez was seen today.",
+        text: "Neria Lopez was seen today. She started metformin.",
+        first: "Neria Lopez was seen today.",
         quote: "She started metformin.",
         words: "She",
-        name: "Maria Lopez",
+        name: "Neria Lopez",
         predicate: ("start", "started"),
     },
     ProForm {
@@ -268,7 +268,7 @@ fn a_predicate_keeps_the_words_its_quote_writes() {
     let text = "I won the final";
     let candidate = compose(
         text,
-        "Nate",
+        "Velk",
         &[],
         vec![fact(
             text,
@@ -291,8 +291,8 @@ fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
         json!({"base_form": "tell", "definition": "inform", "text": "told", "symmetric": false});
     let declared = compose(
         text,
-        "Nate",
-        &["Joanna"],
+        "Velk",
+        &["Jivara"],
         vec![fact(text, tell.clone(), roles.clone())],
     );
     assert_eq!(
@@ -312,7 +312,7 @@ fn a_deictic_role_records_the_declared_agent_or_keeps_its_words_unresolved() {
     );
 
     // No audience is declared: "you" stays its words, labelled and unresolved.
-    let undeclared = compose(text, "Nate", &[], vec![fact(text, tell, roles)]);
+    let undeclared = compose(text, "Velk", &[], vec![fact(text, tell, roles)]);
     assert!(undeclared.parts().roles.iter().any(|role| matches!(
         role.value(),
         CandidateSlot::Literal { text, .. } if text.as_ref() == "you"

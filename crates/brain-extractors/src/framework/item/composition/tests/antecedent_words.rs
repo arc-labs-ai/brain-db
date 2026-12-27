@@ -22,9 +22,9 @@ fn a_pro_form_binds_a_name_written_against_its_neighbours_in_an_unspaced_script(
     // particle or the next word with no space between them.
     for (text, quote, pro_forms) in [
         (
-            "マリア・ロペスはメトホルミンを始めた。彼女はそれをよく耐えている。",
+            "ネリア・ロペスはメトホルミンを始めた。彼女はそれをよく耐えている。",
             "彼女はそれをよく耐えている",
-            [("彼女", "マリア・ロペス"), ("それ", "メトホルミン")],
+            [("彼女", "ネリア・ロペス"), ("それ", "メトホルミン")],
         ),
         (
             "王小明开始服用二甲双胍。他对它耐受良好。",
@@ -56,24 +56,24 @@ fn a_spaced_script_binds_whole_names_and_never_a_name_inside_a_longer_word() {
         ),
         ["Javier", "metformina"]
     );
-    let english = "Mariah's mother started metformin. She tolerates it well.";
+    let english = "Neriah's mother started metformin. She tolerates it well.";
     assert_eq!(
         resolved(
             english,
             "She tolerates it well",
-            [("She", "Maria"), ("it", "metformin")]
+            [("She", "Neria"), ("it", "metformin")]
         ),
         ["metformin"],
-        "Mariah is not Maria"
+        "Neriah is not Neria"
     );
 }
 
 #[test]
 fn a_name_stands_as_words_only_where_no_word_continues_across_its_ends() {
     for (text, name, whole) in [
-        ("Mariah started", "Maria", false),
-        ("Maria's chart", "Maria", true),
-        ("マリア・ロペスは始めた", "マリア・ロペス", true),
+        ("Neriah started", "Neria", false),
+        ("Neria's chart", "Neria", true),
+        ("ネリア・ロペスは始めた", "ネリア・ロペス", true),
         ("DNA検査が役立つ", "DNA", true),
         ("王小明说", "王小明", true),
         ("payments-api2 restarted", "payments-api", false),

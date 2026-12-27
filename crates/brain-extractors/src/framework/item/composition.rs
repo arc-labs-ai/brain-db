@@ -1431,15 +1431,15 @@ impl FillerHints {
 
 /// The holder the composer marks on the role quoted at `filler` in the fact
 /// at `fact`: its words lie inside the filler or inside the fact's quote,
-/// wherever the language places a possessor ("Nate's dog", "the dog of
-/// Nate", "el perro de Nate", "ネイトの犬"), are not the whole filler, and
+/// wherever the language places a possessor ("Velk's dog", "the dog of
+/// Velk", "el perro de Velk", "ヴェクの犬"), are not the whole filler, and
 /// denote a referent. "my" and "your" bind the
 /// declared speaker or addressee as a role's words do; a pro-form binds only
 /// when its name is spelled in the memory, its preceding turns or its source;
 /// a name or description binds by the composer's name, else by its own words.
 /// Any other holder is dropped and the fact decodes without it.
 ///
-/// - Chat "I took my turtles out" by Nate, holder `my` speaker → the creator.
+/// - Chat "I took my ferrets out" by Velk, holder `my` speaker → the creator.
 /// - Lease "the lessee's deposit", holder `lessee` described → `lessee`.
 /// - Chat "his car", `his` pro_form named `Omar` nowhere spelled → dropped.
 fn bind_holder(
@@ -1496,7 +1496,7 @@ fn bind_holder(
 /// such words denote, so none of their deictic references resolves; each is
 /// left out as an unresolved reference and no entity is created.
 ///
-/// - Chat by Nate to Joanna, "I" labelled speaker in one fact and addressee
+/// - Chat by Velk to Jivara, "I" labelled speaker in one fact and addressee
 ///   in another → both roles unresolved, `labelled` 2.
 /// - Ticket "you" labelled addressee in every fact → no conflict.
 struct DeicticConflicts {
@@ -1865,8 +1865,8 @@ enum ParticipantValue {
 ///   subject value `Patient` on the second fact → cited at `Patient`.
 /// - Lease clause "Rent is due monthly." with subject value `unknown tenant`
 ///   → ungrounded; the fact keeps no subject.
-/// - Chat by Nate "my first tournament" with subject quote `my first tournament`
-///   and value `Nate's first tournament` → kept as the quote's resolution.
+/// - Chat by Velk "my first tournament" with subject quote `my first tournament`
+///   and value `Velk's first tournament` → kept as the quote's resolution.
 fn ground_participant_value(
     input: ComposeInput<'_>,
     fact: Span,
@@ -1897,8 +1897,8 @@ fn ground_participant_value(
 /// words in the memory or in an earlier turn of its session, or the name of
 /// one of the memory's source agents. Anything else leaves the reference
 /// unresolved, so the words never become a referent of their own.
-/// - Chat turn "I've had them for 3 years" after the turn "I just got two
-///   turtles!", with `them` named `turtles` → names the antecedent.
+/// - Chat turn "I've kept them for 3 years" after the turn "I just got two
+///   ferrets!", with `them` named `ferrets` → names the antecedent.
 /// - The same turn with `them` named `them`, or named `tortoises` that no
 ///   turn spells → unresolved.
 fn names_antecedent(input: ComposeInput<'_>, fact: Span, words: &str, name: &str) -> bool {

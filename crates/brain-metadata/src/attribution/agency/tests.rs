@@ -48,7 +48,7 @@ fn the_system_schema_declares_that_an_agent_is_held_only_by_an_agent() {
 
     assert!(
         !range.admits(Some("thing"), Some("person")),
-        "Writing holds Joanna"
+        "Writing holds Jivara"
     );
     assert!(!range.admits(Some("place"), Some("organization")));
     assert!(
@@ -57,7 +57,7 @@ fn the_system_schema_declares_that_an_agent_is_held_only_by_an_agent() {
     );
     assert!(
         range.admits(Some("person"), Some("person")),
-        "Nate holds his sister"
+        "Velk holds his sister"
     );
     assert!(range.admits(Some("organization"), Some("person")));
     assert!(range.admits(Some("person"), Some("thing")));

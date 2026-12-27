@@ -2398,7 +2398,7 @@ impl RecallDegradedWire {
 /// - "Is Dr. Lee the primary physician of Bob?" over Dr. Kim's claim of a
 ///   relation the schema declares one-to-many (one physician per patient) →
 ///   `state=contradicted, contradiction=other_subject, found=[Dr. Kim]`.
-/// - "Did Maria start metformin?" over "She started metformin", nothing
+/// - "Did Neria start metformin?" over "She started metformin", nothing
 ///   naming her → `state=unknown, unknown=unresolved`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2470,7 +2470,7 @@ pub enum PremiseContradictionWire {
     /// `found` names it.
     OtherSubject = 1,
     /// The named subject holds the asked relation with another value, and
-    /// the relation holds one value at a time ("Is Maria's dose 20 mg?" when
+    /// the relation holds one value at a time ("Is Neria's dose 20 mg?" when
     /// it is 10 mg).
     Value = 2,
     /// The named subjects' own claims deny the premise in more memories than

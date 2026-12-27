@@ -10,7 +10,7 @@ const MAX_YEAR_STEPS: i32 = 8;
 
 /// Which occurrence of a date stated without a year a fact refers to.
 ///
-/// - Contract "Maria signed it on March 3", written 2026-05-01 → `not_after` → 2026-03-03.
+/// - Contract "Neria signed it on March 3", written 2026-05-01 → `not_after` → 2026-03-03.
 /// - Ticket "Deploy on March 3", written 2026-05-01 → `not_before` → 2027-03-03.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YearSide {

@@ -482,7 +482,7 @@ impl MisfiledObject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingRepair {
     /// A holding that violates the range the schema declares for
-    /// `brain:holds` ("Writing holds Joanna": a non-agent kind holding an
+    /// `brain:holds` ("Writing holds Jivara": a non-agent kind holding an
     /// agent kind) is not filed; its assertion stays stored.
     HoldingRangeViolated,
 }

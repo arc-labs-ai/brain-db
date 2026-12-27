@@ -314,12 +314,12 @@ fn entity_name_resolves_within_the_callers_namespace() {
         let own = RowScope::new(fixture.namespace(), space);
         let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
         published_space::register_row_scope(&txn, foreign);
-        seed_entity(&txn, &keys, own, own_id, "John Smith");
-        seed_entity(&txn, &keys, foreign, foreign_id, "John Smith");
+        seed_entity(&txn, &keys, own, own_id, "Jorr Smith");
+        seed_entity(&txn, &keys, foreign, foreign_id, "Jorr Smith");
         txn.commit().unwrap();
     }
-    let own = resolve_entity(&fixture, primary, "John Smith");
-    let other = resolve_entity(&fixture, sibling, "John Smith");
+    let own = resolve_entity(&fixture, primary, "Jorr Smith");
+    let other = resolve_entity(&fixture, sibling, "Jorr Smith");
     assert_ne!(first, second);
     assert_eq!(own.outcome, ResolutionOutcomeWire::Resolved);
     assert_eq!(own.resolved_entity, first.to_bytes());
@@ -403,7 +403,7 @@ fn spaces_isolated_within_one_namespace() {
         let db = records(&fixture, primary);
         let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let scope = RowScope::new(fixture.namespace(), primary);
-        seed_entity(&txn, &fixture_entity_keys(), scope, first, "John Smith");
+        seed_entity(&txn, &fixture_entity_keys(), scope, first, "Jorr Smith");
         let statement = seed_statement(&txn, scope, first, "lead");
         txn.commit().unwrap();
         statement.to_bytes()
@@ -412,13 +412,13 @@ fn spaces_isolated_within_one_namespace() {
         let db = records(&fixture, sibling);
         let txn = db.begin_write().unwrap();
         let scope = RowScope::new(fixture.namespace(), sibling);
-        seed_entity(&txn, &fixture_entity_keys(), scope, second, "John Smith");
+        seed_entity(&txn, &fixture_entity_keys(), scope, second, "Jorr Smith");
         txn.commit().unwrap();
     }
 
     assert_ne!(first, second);
-    let own = resolve_entity(&fixture, primary, "John Smith");
-    let other = resolve_entity(&fixture, sibling, "John Smith");
+    let own = resolve_entity(&fixture, primary, "Jorr Smith");
+    let other = resolve_entity(&fixture, sibling, "Jorr Smith");
     assert_eq!(own.resolved_entity, first.to_bytes());
     assert_eq!(other.resolved_entity, second.to_bytes());
     assert_ne!(other.resolved_entity, first.to_bytes());

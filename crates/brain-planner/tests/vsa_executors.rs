@@ -1303,7 +1303,7 @@ async fn reason_analogical_fit_never_resurrects_a_floor_dropped_item() {
     attach_statement(
         &fix.ctx.tenant_store().expect("tenant store"),
         fix.ids[2],
-        "Dave",
+        "Daro",
         "works_at",
         "Globex",
     );

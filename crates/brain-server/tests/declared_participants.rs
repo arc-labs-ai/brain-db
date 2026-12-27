@@ -28,8 +28,8 @@ use quote_fixture::quote_fact;
 use support_assertions::{encode, settled, Script, SPACE, SUBJECT};
 use support_derived::Client;
 
-const SIGNED_UP: &str = "I signed up for a pottery class yesterday, it starts on Monday.";
-const SIGN_UP_QUOTE: &str = "I signed up for a pottery class yesterday";
+const SIGNED_UP: &str = "I enrolled in a weaving class yesterday, it starts on Monday.";
+const SIGN_UP_QUOTE: &str = "I enrolled in a weaving class yesterday";
 
 fn identity(name: &str) -> SourceIdentity {
     SourceIdentity::new(name.into()).unwrap()
@@ -123,39 +123,39 @@ async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
 
 #[tokio::test]
 async fn a_declared_addressee_is_registered_once_and_merges_with_the_same_name_later() {
-    const AGAIN: &str = "I signed up for a glazing class too.";
+    const AGAIN: &str = "I enrolled in a glazing class too.";
     let script = Script::new().await;
     script.set(SIGNED_UP, &[], |_| {
-        vec![creator_fact(SIGN_UP_QUOTE, "Melanie", "a pottery class")]
+        vec![creator_fact(SIGN_UP_QUOTE, "Veyrana", "a weaving class")]
     });
     script.set(AGAIN, &[], |_| {
-        vec![creator_fact(AGAIN, "Melanie", "a glazing class")]
+        vec![creator_fact(AGAIN, "Veyrana", "a glazing class")]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
 
-    assert_eq!(resolved(&mut client, "Caroline").await, None);
+    assert_eq!(resolved(&mut client, "Coravine").await, None);
     let first = encode(
         &mut client,
         SIGNED_UP,
         Some(chat(
             SIGNED_UP,
-            "Melanie",
+            "Veyrana",
             AgentKind::Person,
-            &["Melanie", "Caroline"],
+            &["Veyrana", "Coravine"],
         )),
     )
     .await;
     settled(&mut client, &mut events, first).await;
-    let caroline = resolved(&mut client, "Caroline")
+    let coravine = resolved(&mut client, "Coravine")
         .await
         .expect("the declared addressee is a known entity");
-    let melanie = resolved(&mut client, "Melanie")
+    let veyrana = resolved(&mut client, "Veyrana")
         .await
         .expect("the speaker is a known entity");
-    assert_ne!(caroline, melanie);
+    assert_ne!(coravine, veyrana);
     assert_eq!(
-        entity_kind_and_mentions(&mut client, caroline).await,
+        entity_kind_and_mentions(&mut client, coravine).await,
         (None, 1)
     );
 
@@ -164,33 +164,33 @@ async fn a_declared_addressee_is_registered_once_and_merges_with_the_same_name_l
         AGAIN,
         Some(chat(
             AGAIN,
-            "Melanie",
+            "Veyrana",
             AgentKind::Person,
-            &["Caroline", "Melanie"],
+            &["Coravine", "Veyrana"],
         )),
     )
     .await;
     settled(&mut client, &mut events, second).await;
-    assert_eq!(resolved(&mut client, "Caroline").await, Some(caroline));
-    assert_eq!(resolved(&mut client, "Melanie").await, Some(melanie));
-    assert_eq!(entity_kind_and_mentions(&mut client, caroline).await.1, 2);
+    assert_eq!(resolved(&mut client, "Coravine").await, Some(coravine));
+    assert_eq!(resolved(&mut client, "Veyrana").await, Some(veyrana));
+    assert_eq!(entity_kind_and_mentions(&mut client, coravine).await.1, 2);
     server.stop().await;
 }
 
 #[tokio::test]
 async fn a_participant_named_first_by_a_fact_keeps_that_entity() {
-    const PAINTED: &str = "Caroline painted a lake.";
+    const PAINTED: &str = "Coravine painted a lake.";
     let script = Script::new().await;
-    script.set(PAINTED, &[("Caroline", "person")], |_| {
-        let mut fact = quote_fact(PAINTED, "paint", "Nate");
+    script.set(PAINTED, &[("Coravine", "person")], |_| {
+        let mut fact = quote_fact(PAINTED, "paint", "Velk");
         fact["roles"] = json!([
-            {"role": "subject", "quote": "Caroline"},
+            {"role": "subject", "quote": "Coravine"},
             {"role": "object", "quote": "a lake"}
         ]);
         vec![fact]
     });
     script.set(SIGNED_UP, &[], |_| {
-        vec![creator_fact(SIGN_UP_QUOTE, "Melanie", "a pottery class")]
+        vec![creator_fact(SIGN_UP_QUOTE, "Veyrana", "a weaving class")]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
@@ -198,11 +198,11 @@ async fn a_participant_named_first_by_a_fact_keeps_that_entity() {
     let painted = encode(
         &mut client,
         PAINTED,
-        Some(chat(PAINTED, "Nate", AgentKind::Person, &[])),
+        Some(chat(PAINTED, "Velk", AgentKind::Person, &[])),
     )
     .await;
     settled(&mut client, &mut events, painted).await;
-    let caroline = resolved(&mut client, "Caroline")
+    let coravine = resolved(&mut client, "Coravine")
         .await
         .expect("the fact's subject is a known entity");
 
@@ -211,15 +211,15 @@ async fn a_participant_named_first_by_a_fact_keeps_that_entity() {
         SIGNED_UP,
         Some(chat(
             SIGNED_UP,
-            "Melanie",
+            "Veyrana",
             AgentKind::Person,
-            &["Melanie", "Caroline"],
+            &["Veyrana", "Coravine"],
         )),
     )
     .await;
     settled(&mut client, &mut events, signed).await;
-    assert_eq!(resolved(&mut client, "Caroline").await, Some(caroline));
-    assert_eq!(entity_kind_and_mentions(&mut client, caroline).await.1, 2);
+    assert_eq!(resolved(&mut client, "Coravine").await, Some(coravine));
+    assert_eq!(entity_kind_and_mentions(&mut client, coravine).await.1, 2);
     server.stop().await;
 }
 
@@ -272,7 +272,7 @@ async fn a_question_naming_a_declared_participant_is_never_supported_without_a_c
 ) {
     let script = Script::new().await;
     script.set(SIGNED_UP, &[], |_| {
-        vec![creator_fact(SIGN_UP_QUOTE, "Melanie", "a pottery class")]
+        vec![creator_fact(SIGN_UP_QUOTE, "Veyrana", "a weaving class")]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
@@ -281,20 +281,20 @@ async fn a_question_naming_a_declared_participant_is_never_supported_without_a_c
         SIGNED_UP,
         Some(chat(
             SIGNED_UP,
-            "Melanie",
+            "Veyrana",
             AgentKind::Person,
-            &["Melanie", "Caroline"],
+            &["Veyrana", "Coravine"],
         )),
     )
     .await;
     settled(&mut client, &mut events, memory).await;
-    let caroline = resolved(&mut client, "Caroline").await.unwrap();
+    let coravine = resolved(&mut client, "Coravine").await.unwrap();
 
-    let swapped = recall(&mut client, "What class did Caroline sign up for?").await;
+    let swapped = recall(&mut client, "What class did Coravine sign up for?").await;
     if let Some(premise) = swapped.premise {
-        assert_eq!(premise.asked, [caroline]);
+        assert_eq!(premise.asked, [coravine]);
         assert_ne!(premise.state, PremiseStateWire::Supported, "{premise:?}");
-        assert!(!premise.found.contains(&caroline), "{premise:?}");
+        assert!(!premise.found.contains(&coravine), "{premise:?}");
     }
 
     let nobody = recall(&mut client, "What class did someone sign up for?").await;
@@ -310,9 +310,9 @@ fn thing_fact(quote: &str, subject: &str) -> Value {
     fact
 }
 
-/// Two turns of one conversation: the first declares Joanna as its speaker,
-/// the second as a participant of Nate's turn. Both derive, and both name the
-/// one entity Joanna (batches of turns: `space_derivation::tests::batch_identity`).
+/// Two turns of one conversation: the first declares Jivara as its speaker,
+/// the second as a participant of Velk's turn. Both derive, and both name the
+/// one entity Jivara (batches of turns: `space_derivation::tests::batch_identity`).
 #[tokio::test]
 async fn a_speaker_and_the_same_name_declared_in_the_next_turn_resolve_to_one_entity() {
     const DANCE: &str = "The dance class starts on Monday.";
@@ -323,24 +323,24 @@ async fn a_speaker_and_the_same_name_declared_in_the_next_turn_resolve_to_one_en
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
 
-    let joanna_turn = encode(
+    let jivara_turn = encode(
         &mut client,
         DANCE,
         Some(chat(
             DANCE,
-            "Joanna",
+            "Jivara",
             AgentKind::Person,
-            &["Joanna", "Nate"],
+            &["Jivara", "Velk"],
         )),
     )
     .await;
-    let nate_turn = encode(
+    let velk_turn = encode(
         &mut client,
         CHESS,
-        Some(chat(CHESS, "Nate", AgentKind::Person, &["Joanna", "Nate"])),
+        Some(chat(CHESS, "Velk", AgentKind::Person, &["Jivara", "Velk"])),
     )
     .await;
-    for memory in [joanna_turn, nate_turn] {
+    for memory in [jivara_turn, velk_turn] {
         let response = settled(&mut client, &mut events, memory).await;
         assert_eq!(
             support_assertions::assertions(&response).assertions().len(),
@@ -348,13 +348,13 @@ async fn a_speaker_and_the_same_name_declared_in_the_next_turn_resolve_to_one_en
             "{memory:?} derived its fact: {response:?}"
         );
     }
-    let joanna = resolved(&mut client, "Joanna")
+    let jivara = resolved(&mut client, "Jivara")
         .await
         .expect("the speaker of one turn and participant of the other is one entity");
     assert_eq!(
-        entity_kind_and_mentions(&mut client, joanna).await,
+        entity_kind_and_mentions(&mut client, jivara).await,
         (Some("person".to_owned()), 2)
     );
-    assert!(resolved(&mut client, "Nate").await.is_some());
+    assert!(resolved(&mut client, "Velk").await.is_some());
     server.stop().await;
 }

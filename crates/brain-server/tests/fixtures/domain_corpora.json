@@ -57,12 +57,12 @@
   "memories": [
    {
     "speaker": "Dr. Okafor",
-    "text": "Maria Lopez, 54, came in for her diabetes review. The patient reports she has been taking metformin 500 mg twice daily.",
+    "text": "Neria Lopez, 54, came in for her diabetes review. The patient reports she has been taking metformin 500 mg twice daily.",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "Maria Lopez, 54",
+       "quote": "Neria Lopez, 54",
        "predicate": {
         "base_form": "be",
         "definition": "have a stated age",
@@ -71,8 +71,8 @@
        "roles": [
         {
          "role": "subject",
-         "quote": "Maria Lopez",
-         "name": "Maria Lopez",
+         "quote": "Neria Lopez",
+         "name": "Neria Lopez",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -112,7 +112,7 @@
       },
       {
        "id": null,
-       "quote": "Maria Lopez, 54, came in for her diabetes review",
+       "quote": "Neria Lopez, 54, came in for her diabetes review",
        "predicate": {
         "base_form": "come in",
         "definition": "arrive for a visit",
@@ -121,8 +121,8 @@
        "roles": [
         {
          "role": "subject",
-         "quote": "Maria Lopez",
-         "name": "Maria Lopez",
+         "quote": "Neria Lopez",
+         "name": "Neria Lopez",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -161,7 +161,7 @@
         {
          "role": "subject",
          "quote": "her",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -211,7 +211,7 @@
         {
          "role": "subject",
          "quote": "The patient",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "described",
          "holder": null,
          "class": null,
@@ -250,7 +250,7 @@
         {
          "role": "subject",
          "quote": "she",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -289,7 +289,7 @@
      "contrast_questions": [],
      "names": [
       {
-       "name": "Maria Lopez",
+       "name": "Neria Lopez",
        "kind": "person"
       }
      ]
@@ -362,7 +362,7 @@
         {
          "role": "object",
          "quote": "She",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -576,7 +576,7 @@
         {
          "role": "subject",
          "quote": "The patient",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "described",
          "holder": null,
          "class": null,
@@ -781,7 +781,7 @@
         {
          "role": "object",
          "quote": "Her",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -866,7 +866,7 @@
         {
          "role": "subject",
          "quote": "Her",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -914,7 +914,7 @@
         {
          "role": "subject",
          "quote": "They",
-         "name": "Maria Lopez",
+         "name": "Neria Lopez",
          "ref": "pro_form",
          "holder": null,
          "class": null,

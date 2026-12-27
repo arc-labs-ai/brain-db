@@ -974,14 +974,14 @@ mod tests {
                     )
                     .unwrap(),
                 ),
-                creator: Some(SourceIdentity::new("Nate".into()).unwrap()),
+                creator: Some(SourceIdentity::new("Velk".into()).unwrap()),
                 submitter: None,
                 audience: vec![AudienceMember {
-                    agent: SourceIdentity::new("Joanna".into()).unwrap(),
+                    agent: SourceIdentity::new("Jivara".into()).unwrap(),
                     primary: true,
                 }],
                 source: Some(Source {
-                    id: Some("conv-42".into()),
+                    id: Some("chat-73".into()),
                     title: None,
                     part_of: None,
                 }),

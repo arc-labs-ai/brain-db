@@ -265,7 +265,7 @@ fn a_role_with_a_holder_and_a_class_keeps_both() {
 fn a_role_without_hints_or_with_a_holder_missing_its_nullable_name_is_accepted() {
     for mut role in [
         json!({"role": "object", "quote": "the deposit", "ref": "described"}),
-        json!({"role": "object", "quote": "my turtles", "ref": "described",
+        json!({"role": "object", "quote": "my ferrets", "ref": "described",
             "holder": {"quote": "my", "ref": "speaker"}, "class": null}),
     ] {
         let expected = role.clone();
@@ -292,15 +292,15 @@ fn a_garbled_hint_is_dropped_and_never_refuses_its_role_or_fact() {
             "holder",
         ),
         (json!({"class": 7}), "class"),
-        (json!({"class": ["turtle"]}), "class"),
+        (json!({"class": ["ferret"]}), "class"),
     ] {
-        let mut role = json!({"role": "object", "quote": "my turtles", "ref": "described"});
+        let mut role = json!({"role": "object", "quote": "my ferrets", "ref": "described"});
         let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
         role[key] = value.clone();
         check(role_schema(), &mut role, role_path(), false, &mut None)
             .unwrap_or_else(|refusal| panic!("{garbled}: refused {refusal:?}"));
         assert!(role.get(dropped).is_none(), "{garbled}: {role}");
-        assert_eq!(role["quote"], "my turtles");
+        assert_eq!(role["quote"], "my ferrets");
     }
     // A hint on a value role, which declares none, is dropped too.
     let mut role = json!({"role": "subject", "value": "", "ref": "speaker", "class": "person"});

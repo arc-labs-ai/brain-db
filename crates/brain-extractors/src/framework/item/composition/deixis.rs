@@ -5,7 +5,7 @@
 //! refer to from a closed set; Brain decides who that is from the source
 //! context alone. A reference to an agent of the utterance never creates an
 //! entity: it binds the declared source agent; otherwise a role keeps its
-//! words as an unresolved literal and a holder is left out. "my turtles"
+//! words as an unresolved literal and a holder is left out. "my ferrets"
 //! holds by the speaker exactly as "I" acts as the speaker. Every labelled
 //! role stores its reference record: its words, the label and how the
 //! referent was decided.
@@ -81,7 +81,7 @@ impl Reference {
     /// The reference record of a role whose `words` carry this label, bound
     /// to the declared `agent` when the source context resolves one.
     ///
-    /// - Chat "I moved" by Nate → `record(span("I"), Some(Creator))`.
+    /// - Chat "I moved" by Velk → `record(span("I"), Some(Creator))`.
     /// - Clinical note "she started metformin" → `record(span("she"), None)`.
     #[must_use]
     pub const fn record(
@@ -98,9 +98,9 @@ impl Reference {
 
     /// Who the words of a fact at `fact` denote under `source`.
     ///
-    /// - Chat "I moved" by Nate → `Agent(Creator)`.
+    /// - Chat "I moved" by Velk → `Agent(Creator)`.
     /// - Email "Fwd: I signed" with segment creator Ana over the fact → `Agent(SegmentCreator)`.
-    /// - Chat "you won" by Nate, participants `[Joanna, Nate]` → `Agent(Audience)`.
+    /// - Chat "you won" by Velk, participants `[Jivara, Velk]` → `Agent(Audience)`.
     /// - Manual "You must reset the valve", no audience group → `Unresolved`.
     /// - Story "I walked home", `source_kind=narrative` → `Unresolved`.
     #[must_use]

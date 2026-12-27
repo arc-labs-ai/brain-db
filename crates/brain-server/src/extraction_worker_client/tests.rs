@@ -488,7 +488,7 @@ const PROBE_CORPUS: &[&str] = &[
     "In April 2024, Maya Patel joined Northstar Labs in Toronto.",
     "On Monday, Luis Ortega visited the University of Lisbon.",
     "Angela Merkel met Emmanuel Macron in Paris.",
-    "María García trabaja en Cruz Roja en Madrid desde 2021.",
+    "Nería García trabaja en Cruz Roja en Madrid desde 2021.",
     "Léa Martin a rencontré Paul Leroy à Lyon le 12 juin.",
     "张伟于2023年在北京加入清华大学。",
     "زار أحمد القاهرة في يناير 2024.",
@@ -604,8 +604,10 @@ fn real_worker_long_batch_under_memory_limit() {
             ..ExtractionWorkerConfig::default()
         },
     );
-    let turns: Vec<String> =
-        serde_json::from_str(include_str!("../../tests/fixtures/conv-26-turns.json")).unwrap();
+    let turns: Vec<String> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/synthetic-long-batch.json"
+    ))
+    .unwrap();
     let inputs: Vec<_> = turns
         .iter()
         .map(|text| (text.as_str(), PROBE_LABELS))
@@ -644,7 +646,7 @@ fn real_worker_long_batch_under_memory_limit() {
         .parse()
         .unwrap();
     println!(
-        "conv-26 threads=11 rows={} peak_rss_kib={peak_kib} batch_ms={} restarts=0",
+        "long batch threads=11 rows={} peak_rss_kib={peak_kib} batch_ms={} restarts=0",
         rows.len(),
         elapsed.as_millis()
     );

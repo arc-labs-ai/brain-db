@@ -46,8 +46,8 @@ pub fn on_grapheme_boundaries(text: &str, from: usize, to: usize) -> bool {
 /// Whether both edges of `text[from..to]` fall on extended grapheme boundaries
 /// and neither cuts through a word. A word continues across an edge only
 /// through a letter or digit.
-/// - "Mariah" holds `Maria` → no; "Maria's" → yes.
-/// - "マリア・ロペスは" holds `マリア・ロペス` → yes; the particle is its own word.
+/// - "Neriah" holds `Neria` → no; "Neria's" → yes.
+/// - "ネリア・ロペスは" holds `ネリア・ロペス` → yes; the particle is its own word.
 #[must_use]
 pub fn stands_as_words(text: &str, from: usize, to: usize) -> bool {
     stands_as_words_by(text, from, to, char::is_alphanumeric)
@@ -81,7 +81,7 @@ pub fn word_set(text: &str) -> HashSet<String> {
 }
 
 /// The byte range of every word of `text`, in text order: the segments
-/// holding a letter or digit. "Maria's chart" → `0..7`, `8..13`; an unspaced
+/// holding a letter or digit. "Neria's chart" → `0..7`, `8..13`; an unspaced
 /// script yields its segmentation words, "ルフォを" → `0..9` (ルフォ), `9..12` (を).
 pub fn word_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     text.unicode_word_indices()
@@ -151,17 +151,17 @@ mod tests {
         // A name written against a particle or the next word in an unspaced
         // script is found and nests with its own spelling.
         for (text, name) in [
-            ("マリア・ロペスはメトホルミンを始めた", "マリア・ロペス"),
+            ("ネリア・ロペスはメトホルミンを始めた", "ネリア・ロペス"),
             ("มาเรียเริ่มกินเมตฟอร์มินแล้ว", "มาเรีย"),
         ] {
             assert!(whole(text, name), "{name} in {text}");
             assert!(nest(name, name), "{name}");
         }
-        assert!(!whole("Mariah started metformin", "Maria"));
-        assert!(whole("Maria's chart", "Maria"));
+        assert!(!whole("Neriah started metformin", "Neria"));
+        assert!(whole("Neria's chart", "Neria"));
         assert!(nest("Lena Brandt", "Dr. Lena Brandt"));
         assert!(!nest("Depot 4", "Depot 7"));
-        assert!(!nest("Mariah", "Maria"));
+        assert!(!nest("Neriah", "Neria"));
     }
 
     #[test]
@@ -182,8 +182,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            words("Maria's chart, K. Priya?"),
-            ["Maria's", "chart", "K", "Priya"]
+            words("Neria's chart, K. Priya?"),
+            ["Neria's", "chart", "K", "Priya"]
         );
         assert_eq!(words("ルフォを引き取った"), words("ルフォ を 引き取った"));
         assert_eq!(words("ルフォを")[0], "ルフォ");

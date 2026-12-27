@@ -1090,7 +1090,7 @@ mod custody_faults {
         let next = DestructionRecord {
             seq: 4,
             prev: records[2].hash(),
-            key_id: subject("dave"),
+            key_id: subject("daro"),
             recorded_at_unix_ms: 4,
         };
         let foreign = LogSigner::from_seed(&[1; 32]).unwrap().sign(&next);

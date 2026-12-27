@@ -12,8 +12,8 @@ use brain_protocol::ops::memory::{SetMemberWire, SetView};
 
 use super::*;
 
-const HOLDER: &str = "Nate";
-const RIVAL: &str = "Joanna";
+const HOLDER: &str = "Velk";
+const RIVAL: &str = "Jivara";
 const WON: &str = "won";
 const WINS: usize = 9;
 const DAY: u64 = 86_400_000_000_000;
@@ -53,8 +53,8 @@ fn win(
     corpus.insert(txn, &statement, source)
 }
 
-/// Nate's wins: one tournament per memory, each memory in its own session
-/// and each win on its own day; and one tournament Joanna won.
+/// Velk's wins: one tournament per memory, each memory in its own session
+/// and each win on its own day; and one tournament Jivara won.
 struct Tournaments {
     holder: EntityId,
     sources: Vec<MemoryId>,
@@ -417,7 +417,7 @@ fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_success
     });
 }
 
-/// Nate's tournaments and two championship entities, each the same thing as
+/// Velk's tournaments and two championship entities, each the same thing as
 /// one of his first two wins; merged into those wins when `merged`.
 fn championships(merged: bool) -> (Corpus, Tournaments) {
     let corpus = Corpus::new();

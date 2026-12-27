@@ -551,7 +551,7 @@ async fn resolve_unknown_returns_not_found() {
 
     create_person(&mut client, 1, "Alice").await;
 
-    let r = resolve(&mut client, 3, "Zelda", PERSON_TYPE_ID).await;
+    let r = resolve(&mut client, 3, "Vorda", PERSON_TYPE_ID).await;
     assert_eq!(r.outcome, ResolutionOutcomeWire::NotFound);
 
     server.stop().await;
@@ -567,7 +567,7 @@ async fn resolve_with_allow_create_is_refused() {
         &mut client,
         1,
         RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Zelda".into(),
+            candidate_name: "Vorda".into(),
             resolution_context: String::new(),
             entity_type_hint: PERSON_TYPE_ID,
             allow_create: true,

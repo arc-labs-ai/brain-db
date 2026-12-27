@@ -111,7 +111,7 @@ impl AgentKind {
 
 /// Who takes part in an utterance beyond its creator and audience.
 ///
-/// - Chat turn by Nate in a two-person chat → `participants=[Joanna, Nate]`.
+/// - Chat turn by Velk in a two-person chat → `participants=[Jivara, Velk]`.
 /// - Policy "We require badges" by Acme HR → `organization=Acme, audience_group=employees`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Utterance {
@@ -265,17 +265,17 @@ mod tests {
     #[test]
     fn the_addressee_of_a_two_person_chat_is_the_other_participant() {
         let text = "You won";
-        let chat = turn(text, Some("Nate"), &[], &["Joanna", "Nate"]);
+        let chat = turn(text, Some("Velk"), &[], &["Jivara", "Velk"]);
         assert_eq!(
             chat.addressee(whole(text)).map(SourceIdentity::name),
-            Some("Joanna")
+            Some("Jivara")
         );
     }
 
     #[test]
     fn a_declared_primary_audience_member_is_the_addressee() {
         let text = "You won";
-        let chat = turn(text, Some("Nate"), &["Li"], &["Joanna", "Nate", "Li"]);
+        let chat = turn(text, Some("Velk"), &["Li"], &["Jivara", "Velk", "Li"]);
         assert_eq!(
             chat.addressee(whole(text)).map(SourceIdentity::name),
             Some("Li")
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn a_group_chat_names_no_single_addressee() {
         let text = "You won";
-        let chat = turn(text, Some("Nate"), &[], &["Joanna", "Nate", "Li"]);
+        let chat = turn(text, Some("Velk"), &[], &["Jivara", "Velk", "Li"]);
         assert_eq!(chat.addressee(whole(text)), None);
     }
 
@@ -318,8 +318,8 @@ mod tests {
 
     #[test]
     fn the_meaning_text_pairs_the_speaker_name_and_leaves_an_anonymous_text_alone() {
-        let said = turn("I made pasta", Some("Joanna"), &[], &[]);
-        assert_eq!(said.meaning_text("I made pasta"), "Joanna: I made pasta");
+        let said = turn("I made pasta", Some("Jivara"), &[], &[]);
+        assert_eq!(said.meaning_text("I made pasta"), "Jivara: I made pasta");
         let anonymous = turn("Flow 2 L/s", None, &[], &[]);
         assert_eq!(anonymous.meaning_text("Flow 2 L/s"), "Flow 2 L/s");
     }
@@ -334,7 +334,7 @@ mod tests {
         let shared = SourceContext::new(
             SourceContextParts {
                 created_at: None,
-                creator: Some(agent("Nate")),
+                creator: Some(agent("Velk")),
                 submitter: None,
                 audience: Vec::new(),
                 source: None,
@@ -352,7 +352,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shared.meaning_text(text),
-            "Nate: Check it out!\nman with purple hair\na tabby cat"
+            "Velk: Check it out!\nman with purple hair\na tabby cat"
         );
         assert_eq!(
             shared.described_attachments().collect::<Vec<_>>(),
@@ -372,10 +372,10 @@ mod tests {
         let chat = SourceContext::new(
             SourceContextParts {
                 created_at: None,
-                creator: Some(agent("Melanie")),
+                creator: Some(agent("Veyrana")),
                 submitter: Some(agent("chat bridge")),
                 audience: vec![AudienceMember {
-                    agent: agent("Caroline"),
+                    agent: agent("Coravine"),
                     primary: true,
                 }],
                 source: None,
@@ -390,7 +390,7 @@ mod tests {
         .with_utterance(
             Utterance::new(UtteranceParts {
                 creator_kind: Some(AgentKind::Person),
-                participants: vec![agent("Caroline"), agent("Melanie"), agent("Li")],
+                participants: vec![agent("Coravine"), agent("Veyrana"), agent("Li")],
                 organization: Some(agent("Acme")),
                 audience_group: Some(agent("everyone")),
                 ..UtteranceParts::default()
@@ -405,8 +405,8 @@ mod tests {
         assert_eq!(
             actors,
             [
-                ("Melanie", Some(AgentKind::Person)),
-                ("Caroline", None),
+                ("Veyrana", Some(AgentKind::Person)),
+                ("Coravine", None),
                 ("Li", None),
             ]
         );

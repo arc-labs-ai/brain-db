@@ -19,10 +19,10 @@
 //! that same fact to the other speaker), **30.2% also name the other party**.
 //! They are vocatives and asides, not statements of aboutness:
 //!
-//! > *"Yep, Melanie! I've got some other stuff with sentimental value, like
-//! > my hand-painted bowl."*
+//! > *"Yes, Veyrana! I keep several objects for sentimental reasons, such as
+//! > my hand-carved tray."*
 //!
-//! Naming Melanie does not make the bowl hers. So when typed roles exist,
+//! Naming Veyrana does not make the tray hers. So when typed roles exist,
 //! the roles decide and a bare mention cannot overrule them; a genuine
 //! participant is carried by an *object* role, which the role test already
 //! covers. The mention set is consulted only when no typed role exists at
@@ -398,16 +398,16 @@ mod tests {
     /// asymmetry IS the assertion, so both halves live in one test.
     #[test]
     fn twin_pair_admits_the_subject_and_refuses_the_other() {
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        let bowl = bound(&[melanie], &[], &[melanie]);
+        let veyrana = EntityId::new();
+        let coravine = EntityId::new();
+        let bowl = bound(&[veyrana], &[], &[veyrana]);
 
         assert_eq!(
-            attribution_admits(&bowl, &anchors(&[melanie])),
+            attribution_admits(&bowl, &anchors(&[veyrana])),
             AttributionVerdict::BoundToAnchor
         );
         assert_eq!(
-            attribution_admits(&bowl, &anchors(&[caroline])),
+            attribution_admits(&bowl, &anchors(&[coravine])),
             AttributionVerdict::MisAttributed
         );
     }
@@ -427,37 +427,37 @@ mod tests {
     /// Silence is not denial.
     #[test]
     fn a_memory_with_no_binding_is_admitted_unjudged() {
-        let caroline = EntityId::new();
+        let coravine = EntityId::new();
         assert_eq!(
-            attribution_admits(&MemoryBinding::default(), &anchors(&[caroline])),
+            attribution_admits(&MemoryBinding::default(), &anchors(&[coravine])),
             AttributionVerdict::UnknownBinding
         );
     }
 
-    /// "What did Melanie tell Caroline" must not lose its own evidence.
+    /// "What did Veyrana tell Coravine" must not lose its own evidence.
     #[test]
     fn an_object_role_counts_as_involvement() {
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        let told = bound(&[melanie], &[caroline], &[]);
+        let veyrana = EntityId::new();
+        let coravine = EntityId::new();
+        let told = bound(&[veyrana], &[coravine], &[]);
         assert_eq!(
-            attribution_admits(&told, &anchors(&[caroline])),
+            attribution_admits(&told, &anchors(&[coravine])),
             AttributionVerdict::BoundToAnchor
         );
     }
 
     /// Measured: 30.2% of twin-pair evidence turns also name the other
-    /// party, as vocatives — "Yep, Melanie! I've got my hand-painted bowl".
+    /// party, as vocatives — "Yep, Veyrana! I've got my hand-carved tray".
     /// Naming someone is not a claim about them, so a mention must not
     /// overrule a typed role that says otherwise.
     #[test]
     fn a_vocative_mention_does_not_overrule_a_typed_role() {
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        // Caroline speaks, names Melanie, and the bowl is Caroline's.
-        let bowl = bound(&[caroline], &[], &[caroline, melanie]);
+        let veyrana = EntityId::new();
+        let coravine = EntityId::new();
+        // Coravine speaks, names Veyrana, and the bowl is Coravine's.
+        let bowl = bound(&[coravine], &[], &[coravine, veyrana]);
         assert_eq!(
-            attribution_admits(&bowl, &anchors(&[melanie])),
+            attribution_admits(&bowl, &anchors(&[veyrana])),
             AttributionVerdict::MisAttributed
         );
     }
@@ -465,15 +465,15 @@ mod tests {
     /// With no typed roles, mentions are the only evidence, so they decide.
     #[test]
     fn a_mention_only_binding_still_discriminates() {
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        let b = bound(&[], &[], &[melanie]);
+        let veyrana = EntityId::new();
+        let coravine = EntityId::new();
+        let b = bound(&[], &[], &[veyrana]);
         assert_eq!(
-            attribution_admits(&b, &anchors(&[melanie])),
+            attribution_admits(&b, &anchors(&[veyrana])),
             AttributionVerdict::BoundToAnchor
         );
         assert_eq!(
-            attribution_admits(&b, &anchors(&[caroline])),
+            attribution_admits(&b, &anchors(&[coravine])),
             AttributionVerdict::MisAttributed
         );
     }
@@ -481,11 +481,11 @@ mod tests {
     /// A cue can name two people; matching either is enough.
     #[test]
     fn a_two_name_cue_admits_either_subject() {
-        let melanie = EntityId::new();
-        let caroline = EntityId::new();
-        let b = bound(&[caroline], &[], &[caroline]);
+        let veyrana = EntityId::new();
+        let coravine = EntityId::new();
+        let b = bound(&[coravine], &[], &[coravine]);
         assert_eq!(
-            attribution_admits(&b, &anchors(&[melanie, caroline])),
+            attribution_admits(&b, &anchors(&[veyrana, coravine])),
             AttributionVerdict::BoundToAnchor
         );
     }

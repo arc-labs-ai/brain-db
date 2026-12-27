@@ -295,7 +295,7 @@ impl From<CandidateSourceRole> for DeclaredAgent {
 /// to. A deictic label with no agent and a pro-form with no antecedent keep
 /// their words as the role's literal filler.
 ///
-/// - Chat "I moved" by Nate → `span("I"), label=speaker, agent=creator`.
+/// - Chat "I moved" by Velk → `span("I"), label=speaker, agent=creator`.
 /// - Ticket "it leaks", it → payments-api → `span("it"), label=pro_form, agent=None`.
 /// - Spanish chat "Ganó" by Javier, implied subject → `span=None, label=speaker, agent=creator`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -468,7 +468,7 @@ impl CandidateEntity {
     }
 
     /// Records that an identity rule, not the composer, bound the cited words
-    /// to the resolved name ("Jo" to Joanna by a short form).
+    /// to the resolved name ("Ji" to Jivara by a short form).
     pub fn record_identity_rule(&mut self, rule: IdentityRule) {
         self.identity_rule = Some(rule);
     }
@@ -484,7 +484,7 @@ impl CandidateEntity {
 /// states it: singular, in the source language, surrounding whitespace
 /// trimmed. Refuses blank words, control characters and words over 64 bytes.
 ///
-/// - Chat "I won another video game tournament" → `tournament`.
+/// - Chat "I won another table game tournament" → `tournament`.
 /// - Clinical note "Patient's lisinopril was stopped" → `medication`.
 /// - Ops note "our cluster's node n7 rebooted" → `node`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -513,8 +513,8 @@ impl EntityClass {
 /// quoted words; the holder's own words are never the whole filler, since a
 /// referent never holds itself, and an unnamed referent never holds.
 ///
-/// - Chat "I took my turtles out" by Nate → filler `my turtles`, quote `my`, holder the creator.
-/// - Chat "Nate's dog Max" by Joanna → filler `Nate's dog Max`, quote `Nate`, holder `Nate`.
+/// - Chat "I took my ferrets out" by Velk → filler `my ferrets`, quote `my`, holder the creator.
+/// - Chat "Velk's dog Zup" by Jivara → filler `Velk's dog Zup`, quote `Velk`, holder `Velk`.
 /// - Lease "the lessee's deposit" → filler `the lessee's deposit`, quote `lessee`, holder `lessee`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CandidateHolder {
@@ -1705,7 +1705,7 @@ mod tests {
     }
 
     fn fact() -> AssertionCandidate {
-        let text = "I took my turtles out for a walk";
+        let text = "I led my ferrets on a short walk";
         AssertionCandidate::new(AssertionCandidateParts {
             id: 1,
             text: text.into(),
@@ -1800,7 +1800,7 @@ mod tests {
         let rival = CandidateHolder::new(
             filler,
             span(7, 9),
-            CandidateEntity::named(span(7, 9), "Joanna", None).unwrap(),
+            CandidateEntity::named(span(7, 9), "Jivara", None).unwrap(),
         )
         .unwrap();
         assert_eq!(fact.hold(rival), Err(ComposeReason::MalformedCandidate));
@@ -1813,11 +1813,11 @@ mod tests {
     fn a_filler_has_one_class() {
         let mut fact = fact();
         let filler = span(10, 17);
-        let turtle = EntityClass::new("turtle").unwrap();
-        fact.classify(filler, turtle.clone()).unwrap();
-        fact.classify(filler, turtle.clone()).unwrap();
+        let ferret = EntityClass::new("ferret").unwrap();
+        fact.classify(filler, ferret.clone()).unwrap();
+        fact.classify(filler, ferret.clone()).unwrap();
         assert_eq!(fact.classes().count(), 1);
-        assert_eq!(fact.class_of(filler), Some(&turtle));
+        assert_eq!(fact.class_of(filler), Some(&ferret));
         assert_eq!(
             fact.classify(filler, EntityClass::new("pet").unwrap()),
             Err(ComposeReason::MalformedCandidate)

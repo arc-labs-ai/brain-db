@@ -617,7 +617,7 @@ async fn civil_and_absent_created_at_survive_hit_exchange_and_list() {
     .unwrap();
     let first = encode(
         &mut client,
-        "I took my turtles to the beach in Tampa yesterday!",
+        "I took my ferrets to the dunes in Velsa yesterday!",
         Some(&civil),
     )
     .await
@@ -627,7 +627,7 @@ async fn civil_and_absent_created_at_survive_hit_exchange_and_list() {
         .memory_id;
     let mut ingestion = Vec::new();
     for (cue, source, created_at, member_index) in [
-        ("turtles Tampa", first, Some(&civil), 0),
+        ("ferrets Velsa", first, Some(&civil), 0),
         ("reply source clock", second, None, 1),
     ] {
         let hits = recall(&mut client, request(cue, 5)).await;

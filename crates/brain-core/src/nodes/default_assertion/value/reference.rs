@@ -4,7 +4,7 @@ use super::ValueError;
 
 /// What a role's words refer to, as the composer labels them.
 ///
-/// - Chat "I moved" by Nate → `label=speaker`.
+/// - Chat "I moved" by Velk → `label=speaker`.
 /// - Clinical note "She started metformin" → `label=pro_form`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReferenceLabel {
@@ -48,8 +48,8 @@ impl ReferenceLabel {
 
 /// The agent of the utterance its source context declares.
 ///
-/// - Chat "I moved" by Nate → `agent=creator`.
-/// - Chat "you won" by Nate to Joanna → `agent=audience`.
+/// - Chat "I moved" by Velk → `agent=creator`.
+/// - Chat "you won" by Velk to Jivara → `agent=audience`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeclaredAgent {
     /// The memory's creator.
@@ -81,7 +81,7 @@ impl DeclaredAgent {
 /// the composer did not name by them. The binding is revisable: every role it
 /// decided carries the rule, so splitting the words off again finds them.
 ///
-/// - Chat by Nate to Joanna "Jo, you won!" → "Jo" bound to Joanna by `short_form`.
+/// - Chat by Velk to Jivara "Ji, you won!" → "Ji" bound to Jivara by `short_form`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityRule {
     /// A one-word person name that begins a word of the name of exactly one
@@ -95,9 +95,9 @@ impl IdentityRule {
 
 /// What decided the referent a role's words denote.
 ///
-/// - Chat "I moved" by Nate → `declared(creator)`.
+/// - Chat "I moved" by Velk → `declared(creator)`.
 /// - Code review "it leaks connections", it → payments-api → `composer`.
-/// - Chat by Nate to Joanna "Jo, you won!" → `identity(short_form)`.
+/// - Chat by Velk to Jivara "Ji, you won!" → `identity(short_form)`.
 /// - Chat "he called", nothing names him → `unresolved`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReferenceResolution {
@@ -116,7 +116,7 @@ pub enum ReferenceResolution {
 /// them, and how the referent was decided. A deictic label is resolved only by
 /// the declared source context; any other label only by the composer.
 ///
-/// - Chat "I moved" by Nate → `span=0..1, label=speaker, resolution=declared(creator)`.
+/// - Chat "I moved" by Velk → `span=0..1, label=speaker, resolution=declared(creator)`.
 /// - Spanish chat "él ganó", él → Javier → `span=0..3, label=pro_form, resolution=composer`.
 /// - Chat "he called", no antecedent → `span=0..2, label=pro_form, resolution=unresolved`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -167,8 +167,8 @@ pub struct AmountEffect {
 /// relation to the object (a possession, a kinship, a membership or a part),
 /// filed under the system `brain:holds` beside the fact's own statement.
 ///
-/// - Chat "I took my turtles out" by Nate → Nate holds turtles.
-/// - Chat "I don't have a dog" by Nate → Nate holds a dog, denied.
+/// - Chat "I took my ferrets out" by Velk → Velk holds ferrets.
+/// - Chat "I don't have a dog" by Velk → Velk holds a dog, denied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HoldingEffect {
     pub holder: EntityId,
@@ -232,8 +232,8 @@ pub struct AssertionEffects<'a> {
     /// The statement each further value the fact states for its subject
     /// files beside `statement`, under the same predicate: every recipient,
     /// destination, object and participant other than the one `statement`
-    /// holds ("Joanna submitted her screenplay to a film contest" → Joanna
-    /// submit screenplay, and Joanna submit a film contest). Empty when
+    /// holds ("Jivara submitted her manuscript to a film contest" → Jivara
+    /// submit manuscript, and Jivara submit a film contest). Empty when
     /// `statement` is none or states a property, which holds one value.
     pub roles: Vec<StatementEffect>,
     /// The statement of a fact whose subject is words no entity is bound to
@@ -909,8 +909,8 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
 
 /// The statement each value the fact states for its subject files beside
 /// `statement`, the one holding its first: every other recipient, destination,
-/// object and participant, each value once ("Nate got Joanna this new pup" →
-/// Nate get "this new pup", and Nate get Joanna). The object of a fact stated
+/// object and participant, each value once ("Velk got Jivara this new pup" →
+/// Velk get "this new pup", and Velk get Jivara). The object of a fact stated
 /// of its undergoer is the subject itself, never a value. A slot's values are
 /// its referents ([`slot_referents`]), so a referent given both as its words
 /// and as its resolution files one statement.
@@ -1295,7 +1295,7 @@ fn log_dropped_holders(candidates: &[BoundCandidate]) {
 }
 
 /// Keeps one claim per holding in a memory: a holding an earlier fact
-/// already files ("my turtles" twice in one turn) is dropped from later ones.
+/// already files ("my ferrets" twice in one turn) is dropped from later ones.
 fn keep_first_holdings(rows: &mut [AssertionEffects<'_>]) {
     let mut filed: Vec<HoldingEffect> = Vec::new();
     for row in rows {
@@ -1313,7 +1313,7 @@ fn keep_first_holdings(rows: &mut [AssertionEffects<'_>]) {
 /// `brain:holds`:
 /// - each holder its words mark on a filler, affirmed whatever the fact's
 ///   polarity, since a possessive is presupposed ("I never fed your dog");
-/// - when the fact states a holding ("I have two turtles", "Ana and Kai
+/// - when the fact states a holding ("I have two ferrets", "Ana and Kai
 ///   have a dog"), its object held by its entity subject and each
 ///   co-subject, with the fact's polarity.
 ///
@@ -1415,7 +1415,7 @@ fn slot_filler(assertion: &Assertion, slot: StructuralSlot) -> Option<&CitedValu
 /// The referents one structural slot names. A slot holding a resolution (an
 /// entity, or a value resolved from context) names its resolutions, each one
 /// referent, and its verbatim words only spell them ("I won my first
-/// tournament" → "Nate's first tournament"; "Mia invited Ana and Kai" → Ana,
+/// tournament" → "Velk's first tournament"; "Mia invited Ana and Kai" → Ana,
 /// Kai). A slot holding only quoted words names each value they quote ("The
 /// pharmacy stocked aspirin and ibuprofen" → aspirin, ibuprofen).
 fn slot_referents(assertion: &Assertion, slot: StructuralSlot) -> Vec<&CitedValue> {
@@ -1441,7 +1441,7 @@ fn is_quoted_words(filler: &CitedValue) -> bool {
 }
 
 /// A slot may hold one referent twice, as its verbatim surface ("I", "my
-/// first tournament") and as its resolution (the creator, "Nate's first
+/// first tournament") and as its resolution (the creator, "Velk's first
 /// tournament"). A projection reads the referent that stands without its
 /// memory: an entity first, then a literal resolved from context, then a
 /// verbatim quote; among equals, the first filler.
@@ -2181,10 +2181,10 @@ mod tests {
         };
         for (text, subject, words, referent, first, second) in [
             (
-                "Nate got Ana and Kai his new pup",
-                "Nate",
+                "Velk got Ana and Kai his new pup",
+                "Velk",
                 "his new pup",
-                "Nate's new pup",
+                "Velk's new pup",
                 "Ana",
                 "Kai",
             ),

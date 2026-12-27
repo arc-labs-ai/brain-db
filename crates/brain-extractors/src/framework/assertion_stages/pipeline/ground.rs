@@ -28,7 +28,7 @@ struct Referent {
 /// inside one, or spelled the same as one in this memory, denotes that agent
 /// and is never a referent of its own.
 ///
-/// - Chat by Nate "I told you I won", both "I" labelled speaker and "you"
+/// - Chat by Velk "I told you I won", both "I" labelled speaker and "you"
 ///   addressee → findings `I`, `you` and every other `I` are dropped.
 pub struct Deixis<'a> {
     text: &'a str,

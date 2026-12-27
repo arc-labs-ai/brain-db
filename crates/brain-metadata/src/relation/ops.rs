@@ -3507,7 +3507,7 @@ mod tests {
 
         let (_dir, mut db) = open_db();
         let related_to = related_to_type(&db);
-        // Org chart "Maria reports to David", clinical "Dr. Ruiz prescribed
+        // Org chart "Neria reports to David", clinical "Dr. Ruiz prescribed
         // amlodipine to J. Wu", logistics "pallet P-9 shipped to depot D2".
         for (index, (surface, slot)) in [
             ("report to", Object),

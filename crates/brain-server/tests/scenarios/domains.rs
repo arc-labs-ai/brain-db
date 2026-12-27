@@ -679,20 +679,20 @@ async fn one_surface_labelled_as_two_utterance_agents_binds_neither() {
 async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new("Maria Lopez came in for her diabetes review.")
+        &Memory::new("Neria Lopez came in for her diabetes review.")
             .authored_by("Dr. Okafor", SourceKind::Note)
             .said_on("2026-05-01"),
         &Composition::new()
             .fact(
                 Fact::new(
-                    "Maria Lopez came in for her diabetes review",
+                    "Neria Lopez came in for her diabetes review",
                     "come in",
                     "visit",
                 )
-                .subject(Role::named("Maria Lopez", Kind::Person))
+                .subject(Role::named("Neria Lopez", Kind::Person))
                 .object(Role::literal("her diabetes review")),
             )
-            .name("Maria Lopez", Kind::Person),
+            .name("Neria Lopez", Kind::Person),
     )
     .await
     .settled();
@@ -711,36 +711,36 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
     .await
     .settled();
     lab.write(
-        &Memory::new("Did Maria Lopez switch to insulin?")
+        &Memory::new("Did Neria Lopez switch to insulin?")
             .authored_by("Dr. Okafor", SourceKind::Note)
             .said_on("2026-05-03"),
         &Composition::new()
             .fact(
                 Fact::new(
-                    "Maria Lopez switch to insulin",
+                    "Neria Lopez switch to insulin",
                     "switch to",
                     "change over to",
                 )
-                .subject(Role::named("Maria Lopez", Kind::Person))
+                .subject(Role::named("Neria Lopez", Kind::Person))
                 .object(Role::named("insulin", Kind::Thing))
                 .modality("asked"),
             )
-            .name("Maria Lopez", Kind::Person)
+            .name("Neria Lopez", Kind::Person)
             .name("insulin", Kind::Thing),
     )
     .await
     .settled();
-    let maria = lab.entity("Maria Lopez").await.entity_id;
+    let neria = lab.entity("Neria Lopez").await.entity_id;
     assert!(
-        lab.claims_of(maria)
+        lab.claims_of(neria)
             .await
             .iter()
             .all(|claim| !claim.predicate.contains("switch")),
         "a question files no claim"
     );
     for cue in [
-        "When did Maria Lopez start metformin?",
-        "When did Maria Lopez switch to insulin?",
+        "When did Neria Lopez start metformin?",
+        "When did Neria Lopez switch to insulin?",
     ] {
         let recalled = lab.recall(cue).await;
         if let Some(premise) = recalled.premise() {
@@ -753,7 +753,7 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
             );
         }
     }
-    let cue = "When did Maria Lopez start metformin?";
+    let cue = "When did Neria Lopez start metformin?";
     let recalled = lab.recall(cue).await;
     let premise = recalled.premise().expect("the cue names stored entities");
     assert_eq!(
@@ -837,7 +837,7 @@ async fn a_concept_most_notes_mention_stays_an_entity_holding_its_claims() {
 fn notes(japanese: bool) -> Vec<(Memory, Composition)> {
     let (patient, drug, she, it, sister, variant, they, testing) = if japanese {
         (
-            "マリア・ロペス",
+            "ネリア・ロペス",
             "メトホルミン",
             "彼女",
             "それ",
@@ -848,7 +848,7 @@ fn notes(japanese: bool) -> Vec<(Memory, Composition)> {
         )
     } else {
         (
-            "Maria Lopez",
+            "Neria Lopez",
             "metformin",
             "She",
             "it",

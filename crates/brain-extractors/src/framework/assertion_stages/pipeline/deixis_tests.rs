@@ -249,7 +249,7 @@ fn a_first_person_subject_in_any_language_is_the_turn_speaker_and_never_an_entit
         ("我赢了我的第一场比赛", Some("我")),
         ("فزت ببطولتي الأولى", None),
     ] {
-        let source = chat(text, "Nate", &["Joanna"]);
+        let source = chat(text, "Velk", &["Jivara"]);
         let subject = match pronoun {
             Some(quote) => json!({"role": "subject", "quote": quote, "ref": "speaker"}),
             None => json!({"role": "subject", "value": "", "ref": "speaker"}),
@@ -268,7 +268,7 @@ fn a_first_person_subject_in_any_language_is_the_turn_speaker_and_never_an_entit
 #[test]
 fn a_composer_name_for_a_reference_to_the_speaker_is_ignored() {
     let text = "I moved to Lyon";
-    let source = chat(text, "Nate", &["Joanna"]);
+    let source = chat(text, "Velk", &["Jivara"]);
     let grounded = ground(
         text,
         &source,
@@ -287,7 +287,7 @@ fn a_composer_name_for_a_reference_to_the_speaker_is_ignored() {
 #[test]
 fn second_person_words_are_the_single_other_participant_and_every_spelling_of_them_is_suppressed() {
     let text = "You won the race and you earned it";
-    let source = chat(text, "Nate", &["Joanna"]);
+    let source = chat(text, "Velk", &["Jivara"]);
     // Only the first "You" is a role; the detector also marked both spellings.
     let grounded = ground(
         text,
@@ -307,7 +307,7 @@ fn second_person_words_are_the_single_other_participant_and_every_spelling_of_th
 #[test]
 fn second_person_words_among_several_participants_stay_unresolved_as_the_roles_own_words() {
     let text = "You won the race";
-    let source = chat(text, "Nate", &["Joanna", "Li"]);
+    let source = chat(text, "Velk", &["Jivara", "Li"]);
     let grounded = ground(
         text,
         &source,
@@ -507,10 +507,10 @@ fn an_anonymous_first_person_claim_keeps_no_invented_subject() {
 
 #[test]
 fn a_speech_act_is_not_a_fact_and_its_second_person_words_never_become_an_entity() {
-    let text = "Thank you, Nate! I finished my screenplay";
-    let source = chat(text, "Joanna", &["Nate"]);
+    let text = "Thank you, Velk! I finished my manuscript";
+    let source = chat(text, "Jivara", &["Velk"]);
     let mut thanks = fact(
-        "Thank you, Nate!",
+        "Thank you, Velk!",
         json!([
             {"role": "subject", "value": "", "ref": "speaker"},
             {"role": "object", "quote": "you", "ref": "addressee"}
@@ -518,13 +518,13 @@ fn a_speech_act_is_not_a_fact_and_its_second_person_words_never_become_an_entity
     );
     thanks["speech_act"] = json!(true);
     let finish = fact(
-        "I finished my screenplay",
+        "I finished my manuscript",
         json!([
             {"role": "subject", "quote": "I", "ref": "speaker"},
-            {"role": "object", "quote": "my screenplay", "ref": "described"}
+            {"role": "object", "quote": "my manuscript", "ref": "described"}
         ]),
     );
-    let grounded = ground(text, &source, vec![thanks, finish], &["you", "Nate", "I"]);
+    let grounded = ground(text, &source, vec![thanks, finish], &["you", "Velk", "I"]);
     assert_eq!(grounded.rejected, [ComposeReason::SpeechAct]);
     let roles = grounded.facts[1].as_ref().unwrap();
     assert_eq!(roles[0], Held::Agent(CandidateSourceRole::Creator));
@@ -547,7 +547,7 @@ fn kind_of(text: &str, base_form: &str, modality: &str, roles: Value) -> Value {
 fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_every_claim_kind() {
     let text = "I hosted the cooking show. I am a nurse. I plan to visit Kyoto. \
                 I have a dog. You won the tournament. I fed your cat.";
-    let source = chat(text, "Joanna", &["Nate"]);
+    let source = chat(text, "Jivara", &["Velk"]);
     let facts = vec![
         // An act, labelled as composed.
         kind_of(
@@ -637,31 +637,31 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
 
 #[test]
 fn a_named_label_binds_the_named_referent() {
-    let text = "Nate moved to Lyon";
-    let source = chat(text, "Joanna", &["Nate"]);
+    let text = "Velk moved to Lyon";
+    let source = chat(text, "Jivara", &["Velk"]);
     let grounded = ground(
         text,
         &source,
         vec![fact(
             text,
             json!([
-                {"role": "subject", "quote": "Nate", "ref": "named"},
+                {"role": "subject", "quote": "Velk", "ref": "named"},
                 {"role": "destination", "quote": "Lyon", "ref": "named"}
             ]),
         )],
-        &["Nate", "Lyon"],
+        &["Velk", "Lyon"],
     );
     assert_eq!(
         grounded.facts[0].as_ref().unwrap()[0],
-        Held::Referent("Nate".into())
+        Held::Referent("Velk".into())
     );
 }
 
-/// Two facts of one chat turn by Nate to Joanna whose first-person subjects
+/// Two facts of one chat turn by Velk to Jivara whose first-person subjects
 /// the composer labels `first` and `second`; the detector marks both "I".
 fn labelled_twice(first: &str, second: &str) -> Grounded {
     let text = "I won the race. I thanked the crew.";
-    let source = chat(text, "Nate", &["Joanna"]);
+    let source = chat(text, "Velk", &["Jivara"]);
     ground(
         text,
         &source,
@@ -711,9 +711,9 @@ fn words_labelled_as_two_different_utterance_agents_in_one_memory_resolve_to_nei
 
 #[test]
 fn a_possessive_labelled_as_two_different_utterance_agents_holds_nothing() {
-    // Support ticket by Nate to Joanna; "Your" marks the holder in both facts.
+    // Support ticket by Velk to Jivara; "Your" marks the holder in both facts.
     let text = "Your order shipped. Your refund arrives Friday.";
-    let source = chat(text, "Nate", &["Joanna"]);
+    let source = chat(text, "Velk", &["Jivara"]);
     let holders = |first: &str, second: &str| {
         ground(
             text,

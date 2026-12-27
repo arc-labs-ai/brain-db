@@ -2895,7 +2895,7 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
         },
     )
     .unwrap();
-    let text = "I've had them for 3 years.";
+    let text = "I've kept them for 3 years.";
     let deadline = Instant::now() + Duration::from_secs(5);
     let findings = DetectInput {
         memory_id: memory(text).id,
@@ -2910,7 +2910,7 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
     .complete(Vec::new())
     .unwrap();
     let turns = brain_core::nodes::PrecedingTurns::new([
-        brain_core::nodes::PrecedingTurn::new(Some("Nate"), "Here's a photo of my turtles!")
+        brain_core::nodes::PrecedingTurn::new(Some("Velk"), "Here is a sketch of my ferrets!")
             .unwrap(),
         brain_core::nodes::PrecedingTurn::new(None, "They look so happy.").unwrap(),
     ]);
@@ -2943,7 +2943,7 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
     assert_eq!(
         task(&turns)["preceding_turns"],
         serde_json::json!([
-            {"speaker": "Nate", "text": "Here's a photo of my turtles!"},
+            {"speaker": "Velk", "text": "Here is a sketch of my ferrets!"},
             {"speaker": null, "text": "They look so happy."}
         ])
     );

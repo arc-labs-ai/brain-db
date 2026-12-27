@@ -2148,7 +2148,7 @@ mod tests {
         let (_dir, mut db) = open_db();
         let subj = make_entity(&mut db, "priya");
         let target1 = make_entity(&mut db, "raj");
-        let target2 = make_entity(&mut db, "sam");
+        let target2 = make_entity(&mut db, "vem");
         let pred = intern_fact_entity_pred(&mut db, "knows");
 
         let f1 = fresh_fact(subj, pred, target1);
@@ -3505,7 +3505,7 @@ mod tests {
     /// relations from other subjects.
     const BACKWARD_STEP_DOMAINS: [(&str, &str, &str, [&str; 2]); 4] = [
         (
-            "Maria",
+            "Neria",
             "seen_by",
             "Dr. Lena Brandt",
             ["referred_to", "consulted"],
@@ -3518,7 +3518,7 @@ mod tests {
         ),
         ("Priya", "adopted", "Rufo", ["walks", "feeds"]),
         (
-            "マリア・ロペス",
+            "ネリア・ロペス",
             "引き取った",
             "ルフォ",
             ["散歩させた", "世話した"],

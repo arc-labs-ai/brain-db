@@ -146,9 +146,9 @@ impl SubjectOperand {
     /// The other bound operands the space's stored claims say this
     /// operand's entity holds under `brain:holds` at the read instant, in cue
     /// order. Possession is the data's to say, whatever words the cue asks
-    /// with: "Joanna's turtles", "las tortugas de Joanna" and "ジョアンナの亀"
-    /// each make Joanna a possessor only when the space stores her holding
-    /// the turtles.
+    /// with: "Jivara's ferrets", "las mascotas de Jivara" and "ジヴァーラの鼬"
+    /// each make Jivara a possessor only when the space stores her holding
+    /// the ferrets.
     #[must_use]
     pub fn holds(&self) -> &[EntityId] {
         &self.holds
@@ -498,7 +498,7 @@ impl RecallSlots {
     /// The cue's words no slot bound — outside the subjects, the relation
     /// and the class — as the space's lexical analyzer folds them, once
     /// each, in cue order: the values a premise presupposes ("chocolate
-    /// cake" in "Did Joanna bake a chocolate cake?").
+    /// cake" in "Did Jivara bake a chocolate cake?").
     #[must_use]
     pub fn value_terms(&self) -> &[String] {
         &self.value_terms
@@ -1400,7 +1400,7 @@ pub fn text_subjects(
 /// an open predicate's without its sense digest — each word folded and
 /// without the punctuation around it, underscores and hyphens reading as
 /// spaces on both sides, as a cue's relation is looked up. "What class did
-/// Caroline sign up for?" spells `sign_up_for` over its words 4..7.
+/// Coravine sign up for?" spells `sign_up_for` over its words 4..7.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpelledRelation {
     tokens: Range<usize>,
@@ -1457,7 +1457,7 @@ fn trim_outer(span: &str) -> &str {
 /// The spellings `span` holds when cut where a run of letters or digits
 /// meets a character that is neither one nor a space, dropping text that
 /// holds no space and overlaps at most one of its segmentation words
-/// (UAX #29): "joanna's" → "joanna", "s"; "l'adn" → "adn", "l". A name the
+/// (UAX #29): "jivara's" → "jivara", "s"; "l'adn" → "adn", "l". A name the
 /// cue joins to other characters names the entity it spells, in any script,
 /// and a span never binds by dropping a word the cue writes apart from it.
 /// Longest first; among equals, the earlier cut.
@@ -1750,10 +1750,10 @@ mod tests {
     use brain_storage::{NamespaceUuid, SpaceIdentity};
     use uuid::Uuid;
 
-    const NATE: EntityId = EntityId::from_bytes([2; 16]);
-    const JOANNA: EntityId = EntityId::from_bytes([3; 16]);
+    const VELK: EntityId = EntityId::from_bytes([2; 16]);
+    const JIVARA: EntityId = EntityId::from_bytes([3; 16]);
     const SIGN_UP_FOR: u32 = 9;
-    const LONG_CUE: &str = "Considering everything Nate told Joanna over those months, what kind \
+    const LONG_CUE: &str = "Considering everything Velk told Jivara over those months, what kind \
                             of class did he finally sign up for last spring?";
 
     /// An inventory of two people and one relation label, whose relation
@@ -1770,8 +1770,8 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "nate" => InventoryMatch::Unique(NATE),
-                "joanna" => InventoryMatch::Unique(JOANNA),
+                "velk" => InventoryMatch::Unique(VELK),
+                "jivara" => InventoryMatch::Unique(JIVARA),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -1863,7 +1863,7 @@ mod tests {
         let inventory = Inventory {
             probes_per_relation_span: 1,
         };
-        let cue = "Nate";
+        let cue = "Velk";
         let bound = bound_cue(cue);
         let input = RecallSlotInput::new(
             bound.scope(),
@@ -1874,7 +1874,7 @@ mod tests {
 
         let complete = input.resolve(&bound).unwrap();
         assert_eq!(complete.status(), RecallSlotStatus::Complete);
-        assert_eq!(subjects(&complete), vec![Some(NATE)]);
+        assert_eq!(subjects(&complete), vec![Some(VELK)]);
 
         let partial = input.resolve_until(&bound, Instant::now()).unwrap();
         assert_eq!(
@@ -1892,7 +1892,7 @@ mod tests {
     fn a_slot_request_binds_exactly_as_the_input_it_describes() {
         let scope = scope();
         let cue = "What class did he sign up for?";
-        let hint = "nate";
+        let hint = "velk";
         let at = ReadInstant::at_unix_nanos(1);
         let bound = BoundQuery::new(
             scope,
@@ -1921,7 +1921,7 @@ mod tests {
             .unwrap();
         assert_eq!(slots, input.resolve(&bound).unwrap());
         assert_eq!(slots.status(), RecallSlotStatus::Complete);
-        assert_eq!(subjects(&slots), [Some(NATE)]);
+        assert_eq!(subjects(&slots), [Some(VELK)]);
         assert_eq!(
             slots.relation().map(super::RelationSlot::senses),
             Some(&[PredicateId::from(SIGN_UP_FOR)][..])
@@ -1961,7 +1961,7 @@ mod tests {
             LONG_CUE,
         );
         assert_eq!(slots.status(), RecallSlotStatus::Complete);
-        assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
+        assert_eq!(subjects(&slots), [Some(VELK), Some(JIVARA)]);
         assert_eq!(
             slots.relation().map(super::RelationSlot::senses),
             Some(&[PredicateId::from(SIGN_UP_FOR)][..])
@@ -1985,7 +1985,7 @@ mod tests {
                 stop: SlotStop::WorkLimit,
             }
         );
-        assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
+        assert_eq!(subjects(&slots), [Some(VELK), Some(JIVARA)]);
         assert_eq!(slots.relation(), None);
         assert_eq!(slots.answer_type(), &SlotResolution::Unknown);
         assert_eq!(slots.probes_used(), INVENTORY_PROBES);
@@ -2051,7 +2051,7 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "nate" => InventoryMatch::Unique(NATE),
+                "velk" => InventoryMatch::Unique(VELK),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -2128,10 +2128,10 @@ mod tests {
             ],
         };
         for (cue, id) in [
-            ("Which parties did Nate go to?", 1),
-            ("Which paintings did Nate sell?", 2),
-            ("Which tournaments did Nate enter?", 3),
-            ("Which parts did Nate order?", 4),
+            ("Which parties did Velk go to?", 1),
+            ("Which paintings did Velk sell?", 2),
+            ("Which tournaments did Velk enter?", 3),
+            ("Which parts did Velk order?", 4),
         ] {
             assert_eq!(bind(&inventory, cue).answer_type(), &class(id), "{cue}");
         }
@@ -2143,23 +2143,23 @@ mod tests {
             classes: &[("painting", 2), ("paint", 5)],
         };
         assert_eq!(
-            bind(&inventory, "Which painting did Nate sell?").answer_type(),
+            bind(&inventory, "Which painting did Velk sell?").answer_type(),
             &class(2)
         );
         assert_eq!(
-            bind(&inventory, "Which paint did Nate buy?").answer_type(),
+            bind(&inventory, "Which paint did Velk buy?").answer_type(),
             &class(5)
         );
         assert!(matches!(
-            bind(&inventory, "Which paintings did Nate sell?").answer_type(),
+            bind(&inventory, "Which paintings did Velk sell?").answer_type(),
             SlotResolution::Ambiguous(_)
         ));
     }
 
     #[test]
     fn a_name_joined_to_other_characters_in_one_word_is_looked_up_by_its_letters() {
-        assert_eq!(joined_spellings("joanna's"), ["joanna", "s"]);
-        assert_eq!(joined_spellings("joanna’s"), ["joanna", "s"]);
+        assert_eq!(joined_spellings("jivara's"), ["jivara", "s"]);
+        assert_eq!(joined_spellings("jivara’s"), ["jivara", "s"]);
         assert_eq!(joined_spellings("l'adn"), ["adn", "l"]);
         assert_eq!(joined_spellings("route 66's"), ["route 66"]);
         assert_eq!(
@@ -2167,20 +2167,20 @@ mod tests {
             ["brien's", "o'brien", "o", "s"]
         );
         // A cut never drops a whole word.
-        assert_eq!(joined_spellings("nate's dog"), ["s dog"]);
-        assert!(joined_spellings("nate, joanna").is_empty());
-        assert!(joined_spellings("joanna").is_empty());
+        assert_eq!(joined_spellings("velk's dog"), ["s dog"]);
+        assert!(joined_spellings("velk, jivara").is_empty());
+        assert!(joined_spellings("jivara").is_empty());
         assert!(joined_spellings("the smiths house").is_empty());
     }
 
-    const TURTLES: EntityId = EntityId::from_bytes([9; 16]);
+    const FERRETS: EntityId = EntityId::from_bytes([9; 16]);
     const POSSESSIVE_CUES: [&str; 3] = [
-        "What do Joanna's turtles eat?",
-        "¿Qué comen las tortugas de Joanna?",
-        "ジョアンナの亀は何を食べますか？",
+        "What do Jivara's ferrets eat?",
+        "¿Qué comen las mascotas de Jivara?",
+        "ジヴァーラの鼬は何を食べますか？",
     ];
 
-    /// Joanna, Nate and the turtles, spelled in three languages, with the
+    /// Jivara, Velk and the ferrets, spelled in three languages, with the
     /// `brain:holds` claims `held` stores, or an exhausted allowance at the
     /// holdings read when `exhausted`.
     struct Holdings {
@@ -2196,9 +2196,9 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "joanna" | "ジョアンナ" => InventoryMatch::Unique(JOANNA),
-                "nate" => InventoryMatch::Unique(NATE),
-                "turtles" | "tortugas" | "亀" => InventoryMatch::Unique(TURTLES),
+                "jivara" | "ジヴァーラ" => InventoryMatch::Unique(JIVARA),
+                "velk" => InventoryMatch::Unique(VELK),
+                "ferrets" | "mascotas" | "鼬" => InventoryMatch::Unique(FERRETS),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -2267,14 +2267,14 @@ mod tests {
     #[test]
     fn a_possessor_is_the_operand_the_space_stores_holding_another_in_each_language() {
         let inventory = Holdings {
-            held: &[(JOANNA, TURTLES)],
+            held: &[(JIVARA, FERRETS)],
             exhausted: false,
         };
         for cue in POSSESSIVE_CUES {
             let slots = bind(&inventory, cue);
             let mut bound = possessions(&slots);
             bound.sort();
-            let mut expected = vec![(Some(JOANNA), vec![TURTLES]), (Some(TURTLES), Vec::new())];
+            let mut expected = vec![(Some(JIVARA), vec![FERRETS]), (Some(FERRETS), Vec::new())];
             expected.sort();
             assert_eq!(bound, expected, "{cue}");
             let possessors: Vec<_> = slots
@@ -2283,14 +2283,14 @@ mod tests {
                 .filter(|operand| operand.is_possessor())
                 .map(|operand| operand.entity().resolved().copied())
                 .collect();
-            assert_eq!(possessors, [Some(JOANNA)], "{cue}");
+            assert_eq!(possessors, [Some(JIVARA)], "{cue}");
         }
     }
 
     #[test]
     fn without_a_stored_holding_between_bound_operands_no_operand_is_a_possessor() {
         // No holding at all, and a holding by someone the cue never binds.
-        for held in [&[][..], &[(NATE, TURTLES)][..]] {
+        for held in [&[][..], &[(VELK, FERRETS)][..]] {
             let inventory = Holdings {
                 held,
                 exhausted: false,
@@ -2311,10 +2311,10 @@ mod tests {
         // A cue binding one operand reads no holdings, so a holdings read
         // that would stop never runs.
         let inventory = Holdings {
-            held: &[(JOANNA, TURTLES)],
+            held: &[(JIVARA, FERRETS)],
             exhausted: true,
         };
-        let slots = bind(&inventory, "What does Joanna eat?");
+        let slots = bind(&inventory, "What does Jivara eat?");
         assert_eq!(slots.status(), RecallSlotStatus::Complete);
         assert!(!slots.subjects()[0].is_possessor());
     }
@@ -2460,7 +2460,7 @@ mod tests {
     #[test]
     fn a_holdings_read_the_allowance_stops_keeps_every_other_slot_and_names_no_possessor() {
         let inventory = Holdings {
-            held: &[(JOANNA, TURTLES)],
+            held: &[(JIVARA, FERRETS)],
             exhausted: true,
         };
         let slots = bind(&inventory, POSSESSIVE_CUES[0]);
@@ -2480,11 +2480,11 @@ mod tests {
 
     #[test]
     fn an_operand_spells_the_cue_words_it_spans() {
-        let cue = "What genre is Joanna's first novella?";
-        assert_eq!(operand(3..4).spelling(cue).as_deref(), Some("joanna's"));
+        let cue = "What genre is Jivara's first booklet?";
+        assert_eq!(operand(3..4).spelling(cue).as_deref(), Some("jivara's"));
         assert_eq!(
             operand(4..6).spelling(cue).as_deref(),
-            Some("first novella")
+            Some("first booklet")
         );
         assert_eq!(operand(6..7).spelling(cue), None);
     }
@@ -2502,24 +2502,24 @@ mod tests {
     fn a_cue_spells_a_schema_name_as_a_run_of_its_words() {
         let spelled = |cue, label| SpelledRelation::find(cue, label).is_some();
         assert!(spelled(
-            "What class did Caroline sign up for?",
+            "What class did Coravine sign up for?",
             "sign_up_for"
         ));
         assert!(spelled("Who is Ana's co-founder?", "co-founder"));
         assert!(spelled("Who is Ana's co founder?", "co-founder"));
         assert!(!spelled(
-            "What class did Caroline sign up for?",
+            "What class did Coravine sign up for?",
             "start_date"
         ));
-        assert!(!spelled("Did Caroline sign for it up?", "sign_up_for"));
-        assert!(!spelled("What did Caroline bake?", ""));
+        assert!(!spelled("Did Coravine sign for it up?", "sign_up_for"));
+        assert!(!spelled("What did Coravine bake?", ""));
     }
 
     #[test]
     fn a_spelled_relation_is_the_run_of_cue_words_it_spans() {
-        // did(0) caroline(1) sign(2) up(3) for(4) a(5) pottery(6) class(7)
+        // did(0) coravine(1) sign(2) up(3) for(4) a(5) weaving(6) class(7)
         let relation =
-            SpelledRelation::find("Did Caroline sign up for a pottery class?", "sign_up_for")
+            SpelledRelation::find("Did Coravine sign up for a weaving class?", "sign_up_for")
                 .expect("the cue spells the relation");
         assert_eq!(relation.tokens(), &(2..5));
     }
@@ -2530,7 +2530,7 @@ mod tests {
     const SERVICE_CLASS: u32 = 43;
     const DRUG_CLASS: u32 = 45;
 
-    const MARIA: EntityId = EntityId::from_bytes([8; 16]);
+    const NERIA: EntityId = EntityId::from_bytes([8; 16]);
     const CHESS_OPEN: EntityId = EntityId::from_bytes([9; 16]);
     const BILLING: EntityId = EntityId::from_bytes([10; 16]);
     const METFORMIN: EntityId = EntityId::from_bytes([11; 16]);
@@ -2580,15 +2580,15 @@ mod tests {
 
         /// (subject, sense, object) of every stored claim.
         const CLAIMS: [(EntityId, u32, Object); 13] = [
-            (NATE, 11, Object::Entity(CHESS_OPEN)),
-            (NATE, 11, Object::Time),
-            (NATE, 81, Object::Entity(BOARD)),
-            (NATE, 21, Object::Words),
-            (NATE, 23, Object::Words),
-            (JOANNA, 61, Object::Words),
+            (VELK, 11, Object::Entity(CHESS_OPEN)),
+            (VELK, 11, Object::Time),
+            (VELK, 81, Object::Entity(BOARD)),
+            (VELK, 21, Object::Words),
+            (VELK, 23, Object::Words),
+            (JIVARA, 61, Object::Words),
             (PRIYA, 51, Object::Entity(BILLING)),
-            (MARIA, 71, Object::Entity(METFORMIN)),
-            (MARIA, 71, Object::Entity(IBUPROFEN)),
+            (NERIA, 71, Object::Entity(METFORMIN)),
+            (NERIA, 71, Object::Entity(IBUPROFEN)),
             (WEBER, 101, Object::Entity(METFORMIN)),
             // `have` and `with` are stored, never with anyone asked about.
             (BOARD, 91, Object::Words),
@@ -2601,7 +2601,7 @@ mod tests {
                 CHESS_OPEN => (TOURNAMENT_CLASS, "tournament"),
                 BILLING => (SERVICE_CLASS, "service"),
                 METFORMIN | IBUPROFEN => (DRUG_CLASS, "drug"),
-                NATE | JOANNA | PRIYA | MARIA | WEBER => (PERSON_CLASS, "person"),
+                VELK | JIVARA | PRIYA | NERIA | WEBER => (PERSON_CLASS, "person"),
                 _ => (0, "thing"),
             };
             super::StoredEntityClass::new(brain_core::EntityTypeId::from(class), Some(kind))
@@ -2628,11 +2628,11 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "nate" => InventoryMatch::Unique(NATE),
-                "joanna" => InventoryMatch::Unique(JOANNA),
+                "velk" => InventoryMatch::Unique(VELK),
+                "jivara" => InventoryMatch::Unique(JIVARA),
                 "priya" => InventoryMatch::Unique(PRIYA),
                 "frau weber" => InventoryMatch::Unique(WEBER),
-                "maria" | "マリア" => InventoryMatch::Unique(MARIA),
+                "neria" | "ネリア" => InventoryMatch::Unique(NERIA),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -2746,7 +2746,7 @@ mod tests {
         for (cue, senses) in [
             ("Which services has Priya deployed?", &[51][..]),
             ("Priya deploys the billing service", &[51]),
-            ("Joanna cooked dinner for Nate", &[61]),
+            ("Jivara cooked dinner for Velk", &[61]),
         ] {
             assert_eq!(relation(cue), senses, "{cue}");
         }
@@ -2754,16 +2754,16 @@ mod tests {
 
     #[test]
     fn a_verb_no_stored_relation_folds_with_binds_no_relation() {
-        for cue in ["Where did Priya travel last spring?", "Nate went hiking"] {
+        for cue in ["Where did Priya travel last spring?", "Velk went hiking"] {
             assert!(relation(cue).is_empty(), "{cue}");
         }
     }
 
     #[test]
     fn a_relation_span_keeps_only_the_senses_a_stored_claim_joins_to_a_bound_operand() {
-        // `make` has three senses; the space stores claims of Nate under two.
-        assert_eq!(relation("Did Nate make it?"), [21, 23]);
-        let slots = bind(&Vocabulary, "Did Nate play and win the final?");
+        // `make` has three senses; the space stores claims of Velk under two.
+        assert_eq!(relation("Did Velk make it?"), [21, 23]);
+        let slots = bind(&Vocabulary, "Did Velk play and win the final?");
         let relation = slots.relation().expect("two spans name joined relations");
         let spans: Vec<(Range<usize>, Vec<u32>)> = relation
             .spans()
@@ -2791,8 +2791,8 @@ mod tests {
     #[test]
     fn a_filler_verb_no_claim_joins_to_the_asked_operand_binds_no_relation() {
         for cue in [
-            "What does Nate have with him?",
-            "Which games does Nate have?",
+            "What does Velk have with him?",
+            "Which games does Velk have?",
             "Does Priya have a deploy key?",
         ] {
             let slots = bind(&Vocabulary, cue);
@@ -2809,7 +2809,7 @@ mod tests {
                 "an unjoined span's words stay value terms: {cue}"
             );
         }
-        assert!(relation("What does Nate have with him?").is_empty());
+        assert!(relation("What does Velk have with him?").is_empty());
     }
 
     #[test]
@@ -2820,8 +2820,8 @@ mod tests {
 
     #[test]
     fn an_irregular_verb_binds_through_the_words_a_source_wrote_for_it() {
-        let slots = bind(&Vocabulary, "What has Nate won?");
-        assert_eq!(relation("What has Nate won?"), [11]);
+        let slots = bind(&Vocabulary, "What has Velk won?");
+        assert_eq!(relation("What has Velk won?"), [11]);
         assert_eq!(
             slots.answer().stored_values(),
             [
@@ -2834,9 +2834,9 @@ mod tests {
     #[test]
     fn the_answer_kind_is_what_the_joined_relation_stores_opposite_the_operand() {
         // Clinical note.
-        let slots = bind(&Vocabulary, "Which drugs was Maria prescribed?");
-        assert_eq!(subjects(&slots), [Some(MARIA)]);
-        assert_eq!(relation("Which drugs was Maria prescribed?"), [71]);
+        let slots = bind(&Vocabulary, "Which drugs was Neria prescribed?");
+        assert_eq!(subjects(&slots), [Some(NERIA)]);
+        assert_eq!(relation("Which drugs was Neria prescribed?"), [71]);
         let drug = Vocabulary::class_of(METFORMIN);
         assert_eq!(drug.kind(), Some("drug"));
         assert_eq!(
@@ -2863,19 +2863,19 @@ mod tests {
             [super::StoredValue::Entity(Vocabulary::class_of(BILLING))]
         );
         // Words stored as a literal.
-        let slots = bind(&Vocabulary, "What did Joanna cook?");
+        let slots = bind(&Vocabulary, "What did Jivara cook?");
         assert_eq!(
             slots.answer().stored_values(),
             [super::StoredValue::Literal]
         );
         // Nothing joined: the answer kind stays open.
-        let slots = bind(&Vocabulary, "What does Nate have?");
+        let slots = bind(&Vocabulary, "What does Velk have?");
         assert!(slots.answer().stored_values().is_empty());
     }
 
     #[test]
     fn the_answer_class_is_the_first_span_naming_a_class_and_its_terms_fold() {
-        let slots = bind(&Vocabulary, "Which recipes did Joanna cook?");
+        let slots = bind(&Vocabulary, "Which recipes did Jivara cook?");
         assert_eq!(
             slots.answer_type(),
             &SlotResolution::Resolved(AnswerTypeCandidate::EntityType(
@@ -2884,7 +2884,7 @@ mod tests {
         );
         assert_eq!(slots.answer().head(), Some(&(1..2)));
         assert_eq!(slots.answer().head_terms(), ["recip"]);
-        let slots = bind(&Vocabulary, "What did Joanna cook?");
+        let slots = bind(&Vocabulary, "What did Jivara cook?");
         assert_eq!(slots.answer().head(), None);
         assert!(slots.answer().head_terms().is_empty());
     }
@@ -2893,7 +2893,7 @@ mod tests {
     fn value_terms_are_the_cue_words_no_slot_bound_folded_once_each() {
         let slots = bind(
             &Vocabulary,
-            "Joanna cooked a chocolate cake, a chocolate tart",
+            "Jivara cooked a chocolate cake, a chocolate tart",
         );
         let terms = slots.value_terms();
         for term in ["chocol", "cake", "tart"] {
@@ -2904,7 +2904,7 @@ mod tests {
         }
         assert!(!terms
             .iter()
-            .any(|found| found == "joanna" || found == "cook"));
+            .any(|found| found == "jivara" || found == "cook"));
         assert_eq!(
             terms.iter().filter(|found| *found == "chocol").count(),
             1,
@@ -2930,7 +2930,7 @@ mod tests {
             ("臨床医", CLINICIAN),
             ("doctora ruiz", CLINICIAN),
             ("st mary", HOSPITAL),
-            ("聖マリア", HOSPITAL),
+            ("聖ネリア", HOSPITAL),
             ("ana", ANA),
         ];
         const LABELS: [(&'static str, u32); 3] =
@@ -3036,7 +3036,7 @@ mod tests {
             );
             assert_eq!(relation_of(cue), [WORKS_AT], "{cue}");
         }
-        for cue in ["Whose hospital is St Mary?", "聖マリアを病院とする人は"] {
+        for cue in ["Whose hospital is St Mary?", "聖ネリアを病院とする人は"] {
             assert_eq!(
                 roles(cue),
                 [(Some(HOSPITAL), Some(TraversalDirection::Incoming))],
@@ -3097,10 +3097,10 @@ mod tests {
                 .collect();
             (subjects(&slots), spellings, spans)
         };
-        let spaced = read("マリア に 処方された 薬 は 何");
-        let unspaced = read("マリアに処方された薬は何");
-        assert_eq!(spaced.0, [Some(MARIA)]);
-        assert_eq!(spaced.1, [Some("マリア".to_owned())]);
+        let spaced = read("ネリア に 処方された 薬 は 何");
+        let unspaced = read("ネリアに処方された薬は何");
+        assert_eq!(spaced.0, [Some(NERIA)]);
+        assert_eq!(spaced.1, [Some("ネリア".to_owned())]);
         assert_eq!(
             spaced.2,
             [(2..7, vec![71])],

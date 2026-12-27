@@ -771,8 +771,8 @@ mod tests {
     #[test]
     fn a_relation_view_names_both_endpoints_on_the_wire() {
         let relation = sample_relation();
-        let maria = EntityCaptionWire {
-            name: Some("Maria Chen".into()),
+        let neria = EntityCaptionWire {
+            name: Some("Neria Chen".into()),
             kind: Some("person".into()),
         };
         let unnamed = EntityCaptionWire::default();
@@ -780,10 +780,10 @@ mod tests {
             &relation,
             "test:knows".into(),
             RelationEvidence::new(&relation.evidence, &[]),
-            [maria.clone(), unnamed.clone()],
+            [neria.clone(), unnamed.clone()],
         );
         let back = cbor_round_trip(&view);
-        assert_eq!(back.from_caption, maria);
+        assert_eq!(back.from_caption, neria);
         assert_eq!(back.to_caption, unnamed);
     }
 }

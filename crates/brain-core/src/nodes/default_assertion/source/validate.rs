@@ -98,8 +98,8 @@ impl SourceContext {
     /// primary audience member, else the single participant other than the
     /// speaker of `citation`. `None` when the context names no one or several.
     ///
-    /// - Chat by Nate, participants `[Joanna, Nate]`, no audience → `Joanna`.
-    /// - Group chat by Nate, participants `[Joanna, Nate, Li]` → `None`.
+    /// - Chat by Velk, participants `[Jivara, Velk]`, no audience → `Jivara`.
+    /// - Group chat by Velk, participants `[Jivara, Velk, Li]` → `None`.
     #[must_use]
     pub fn addressee(&self, citation: Span) -> Option<&SourceIdentity> {
         if let Some(primary) = self.primary_audience() {
@@ -119,7 +119,7 @@ impl SourceContext {
     /// covering it, else the memory's creator.
     ///
     /// - Email "Fwd: I signed" with segment creator Ana over "I signed" → `Ana`.
-    /// - Chat "I moved" by Nate → `Nate`.
+    /// - Chat "I moved" by Velk → `Velk`.
     #[must_use]
     pub fn speaker(&self, citation: Span) -> Option<&SourceIdentity> {
         let mut creators = self
@@ -140,10 +140,10 @@ impl SourceContext {
     /// own line, since what is attached is part of what the memory says. The
     /// stored text itself is unchanged.
     ///
-    /// - Chat "I made pasta" by Joanna → `Joanna: I made pasta`.
+    /// - Chat "I made pasta" by Jivara → `Jivara: I made pasta`.
     /// - Sensor "Flow 2 L/s" with no creator → `Flow 2 L/s`.
-    /// - Chat "Check it out!" by Nate with a photo described "man with purple
-    ///   hair" → `Nate: Check it out!` then `man with purple hair`.
+    /// - Chat "Check it out!" by Velk with a photo described "man with purple
+    ///   hair" → `Velk: Check it out!` then `man with purple hair`.
     #[must_use]
     pub fn meaning_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         let described = self.described_attachments();
@@ -249,8 +249,8 @@ impl SourceContext {
     /// the organization, audience group or principal, which are not
     /// individuals taking part, and never anyone the text alone names.
     ///
-    /// - Chat "I signed up" by Melanie (person), participants `[Melanie, Caroline]`
-    ///   → `[(Melanie, person), (Caroline, none)]`.
+    /// - Chat "I signed up" by Veyrana (person), participants `[Veyrana, Coravine]`
+    ///   → `[(Veyrana, person), (Coravine, none)]`.
     /// - Sensor "Flow 2 L/s" with no creator → `[]`.
     #[must_use]
     pub fn declared_actors(&self) -> Vec<(&SourceIdentity, Option<AgentKind>)> {

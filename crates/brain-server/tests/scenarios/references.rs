@@ -3,7 +3,7 @@
 //!
 //! Guarantees: a memory of a session is composed with the turns its session
 //! held just before it, oldest first, so a pronoun in a later turn ("I've had
-//! her for 3 years") takes the name an earlier turn spelled ("Shelly"); a
+//! her for 3 years") takes the name an earlier turn spelled ("Brimla"); a
 //! memory of another session is offered none. A pro-form the composer names
 //! by its own words ("They" named `They`), or by a name no turn spells, never
 //! becomes an entity. A name the composer gives no referent kind becomes an
@@ -12,7 +12,7 @@
 //! a name the writing grounds as one individual's: a pronoun or a word for
 //! several people ("They", "friends", "people") stays words however they
 //! label it. A thing the conversation names and then refers back to by
-//! other words ("The turtles … both") is an entity. Whatever the composer
+//! other words ("The ferrets … both") is an entity. Whatever the composer
 //! returns, the write settles and the memory stays recallable by its own
 //! words.
 
@@ -21,22 +21,22 @@ use serde_json::json;
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup};
 
 /// An earlier turn naming the referent a later turn points back to.
-const PHOTO: &str = "Here's a photo of my turtle Shelly, Joanna!";
+const PHOTO: &str = "Here is a sketch of my ferret Brimla, Jivara!";
 /// The later turn, which names nothing itself.
 const YEARS: &str = "I've had her for 3 years.";
 /// Two sessions of one space.
 const SESSION: u64 = 7;
 const OTHER_SESSION: u64 = 8;
 
-/// The earlier turn's composition: Shelly, as words of the photo fact.
+/// The earlier turn's composition: Brimla, as words of the photo fact.
 fn photo() -> Composition {
     Composition::new().fact(
         Fact::new(
-            "Here's a photo of my turtle Shelly",
+            "Here is a sketch of my ferret Brimla",
             "show",
             "present a picture",
         )
-        .object(Role::literal("a photo of my turtle Shelly")),
+        .object(Role::literal("a photo of my ferret Brimla")),
     )
 }
 
@@ -69,7 +69,7 @@ async fn a_pronoun_takes_the_name_an_earlier_turn_of_its_session_spells() {
         .await
         .settled();
     let written = lab
-        .write(&Memory::new(YEARS).session(SESSION), &years("Shelly"))
+        .write(&Memory::new(YEARS).session(SESSION), &years("Brimla"))
         .await
         .settled();
 
@@ -82,8 +82,8 @@ async fn a_pronoun_takes_the_name_an_earlier_turn_of_its_session_spells() {
         lab.composer.preceding_turns_for(PHOTO).is_none(),
         "the first turn of a session has nothing before it"
     );
-    let shelly = lab.entity("Shelly").await;
-    assert_eq!(shelly.kind.as_deref(), Some(Kind::Thing.key()));
+    let brimla = lab.entity("Brimla").await;
+    assert_eq!(brimla.kind.as_deref(), Some(Kind::Thing.key()));
     let object = object_of(&mut lab, written.memory).await;
     assert!(
         object
@@ -104,9 +104,9 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
     lab.write(&Memory::new(PHOTO).session(SESSION), &photo())
         .await
         .settled();
-    // The composer names Shelly anyway, from nothing it was offered.
+    // The composer names Brimla anyway, from nothing it was offered.
     let written = lab
-        .write(&Memory::new(YEARS).session(OTHER_SESSION), &years("Shelly"))
+        .write(&Memory::new(YEARS).session(OTHER_SESSION), &years("Brimla"))
         .await
         .settled();
 
@@ -120,7 +120,7 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
         Some(json!({"literal": "her"})),
         "a name nothing offered spells is never the pronoun's referent; the pro-form keeps its words"
     );
-    assert!(lab.entities_named("Shelly").await.is_empty());
+    assert!(lab.entities_named("Brimla").await.is_empty());
     assert!(lab.entities_named("her").await.is_empty());
     assert!(
         written.extracted().is_some(),
@@ -136,7 +136,7 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
 async fn a_pronoun_named_by_its_own_words_or_a_generic_group_is_never_an_entity() {
     let mut lab = Lab::boot(Setup::default()).await;
     let text = "They are so cute, I hang out with friends there.";
-    // Live shapes from a LoCoMo conv-42 run: the pronoun named by itself as a
+    // The detector names a pronoun by itself as a
     // person, and a generic group named as a person with no proper name.
     let composition = Composition::new()
         .fact(
@@ -176,46 +176,46 @@ async fn a_name_without_a_kind_binds_only_an_entity_the_space_already_knows() {
     let kindless =
         |quote: &str| Role::raw(json!({"quote": quote, "name": quote, "kind": "", "ref": "named"}));
     lab.write(
-        &Memory::new("Nate won his first tournament."),
+        &Memory::new("Velk won his first tournament."),
         &Composition::new().fact(
             Fact::new(
-                "Nate won his first tournament",
+                "Velk won his first tournament",
                 "win",
                 "come first in a contest",
             )
-            .subject(kindless("Nate")),
+            .subject(kindless("Velk")),
         ),
     )
     .await
     .settled();
-    assert!(lab.entities_named("Nate").await.is_empty());
+    assert!(lab.entities_named("Velk").await.is_empty());
 
-    // Once a memory names Nate as a person, a kindless naming binds him.
+    // Once a memory names Velk as a person, a kindless naming binds him.
     lab.write(
-        &Memory::new("Nate plays video games."),
+        &Memory::new("Velk plays video games."),
         &Composition::new()
             .fact(
-                Fact::new("Nate plays video games", "play", "take part in a game")
-                    .subject(Role::named("Nate", Kind::Person)),
+                Fact::new("Velk plays video games", "play", "take part in a game")
+                    .subject(Role::named("Velk", Kind::Person)),
             )
-            .name("Nate", Kind::Person),
+            .name("Velk", Kind::Person),
     )
     .await
     .settled();
     lab.write(
-        &Memory::new("Nate trains every evening."),
+        &Memory::new("Velk trains every evening."),
         &Composition::new().fact(
-            Fact::new("Nate trains every evening", "train", "practise a skill")
-                .subject(kindless("Nate")),
+            Fact::new("Velk trains every evening", "train", "practise a skill")
+                .subject(kindless("Velk")),
         ),
     )
     .await
     .settled();
-    let nate = lab.entity("Nate").await;
-    assert_eq!(nate.kind.as_deref(), Some(Kind::Person.key()));
+    let velk = lab.entity("Velk").await;
+    assert_eq!(velk.kind.as_deref(), Some(Kind::Person.key()));
     assert!(
-        nate.mention_count >= 2,
-        "both memories naming the known Nate mention him: {nate:?}"
+        velk.mention_count >= 2,
+        "both memories naming the known Velk mention him: {velk:?}"
     );
     lab.stop().await;
 }
@@ -225,7 +225,7 @@ fn speaker(slot_quote: &str) -> Role {
     Role::raw(json!({"quote": slot_quote, "ref": "speaker"}))
 }
 
-/// Live LoCoMo conv-42 turns whose detector labelled a pronoun and group
+/// The detector labels a pronoun and group
 /// words `person`, with the composer's replies as recorded, and variants
 /// where the composer itself names the bare words as persons.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -233,15 +233,15 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
     let mut lab = Lab::boot(Setup::default()).await;
     let they = "They sure look like they do! Adorable!";
     let friends =
-        "Writing and hanging with friends! That way I can just have a good time with people.";
+        "Sketching and hiking with friends! During those trips I trade trail notes with people.";
     let some =
-        "Some people are more competitive than others, so I stick around the chill people here.";
+        "Some people are more talkative than others, so I stick around the chill people here.";
     let named = |quote: &str| {
         Role::raw(json!({"quote": quote, "name": quote, "kind": "person", "ref": "named"}))
     };
     let steps = [
         (
-            Memory::new(they).turn("Joanna", "Nate").session(SESSION),
+            Memory::new(they).turn("Jivara", "Velk").session(SESSION),
             Composition::new()
                 .fact(
                     Fact::new(
@@ -254,11 +254,11 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
                 .detected("They", Kind::Person),
         ),
         (
-            Memory::new(friends).turn("Joanna", "Nate").session(SESSION),
+            Memory::new(friends).turn("Jivara", "Velk").session(SESSION),
             Composition::new()
                 .fact(
                     Fact::new(
-                        "Writing and hanging with friends",
+                        "Sketching and hiking with friends",
                         "bring joy",
                         "make happy",
                     )
@@ -267,8 +267,8 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
                 )
                 .fact(
                     Fact::new(
-                        "just have a good time with people",
-                        "have a good time",
+                        "usually trade trail notes with people",
+                        "trade trail notes",
                         "enjoy oneself",
                     )
                     .subject(speaker(""))
@@ -287,12 +287,12 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
                 .detected("people", Kind::Person),
         ),
         (
-            Memory::new(some).turn("Joanna", "Nate").session(SESSION),
+            Memory::new(some).turn("Jivara", "Velk").session(SESSION),
             Composition::new()
                 .fact(
                     Fact::new(
-                        "Some people are more competitive than others",
-                        "be more competitive",
+                        "Some people are more talkative than others",
+                        "be more talkative",
                         "compete more",
                     )
                     .subject(Role::literal("Some people")),
@@ -327,11 +327,11 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
             "{words:?} is no individual's name"
         );
     }
-    let joanna = lab.entity("Joanna").await;
+    let jivara = lab.entity("Jivara").await;
     assert_eq!(
-        joanna.kind.as_deref(),
+        jivara.kind.as_deref(),
         Some(Kind::Person.key()),
-        "{joanna:?}"
+        "{jivara:?}"
     );
     lab.recall("hanging with friends")
         .await
@@ -339,55 +339,59 @@ async fn a_pronoun_or_a_word_for_several_people_is_never_a_person_whoever_labels
     lab.stop().await;
 }
 
-/// Live LoCoMo conv-42 turn: the composer names "The turtles" as a thing and
-/// refers back to them by "both" and "these little guys".
+/// The composer names "The ferrets" as a thing and
+/// refers back to them by "both" and "this pair of pets".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thing_the_conversation_refers_back_to_by_other_words_is_an_entity() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let text = "Thanks! The turtles might be small, but both sure have big personalities. \
-                I really recommend having something like these little guys for times of stress.";
+    let text = "Thanks! The ferrets look quite small, but both seem to have strong preferences. \
+                I really recommend keeping something like this pair of pets on a slow weekend.";
     let composition = Composition::new()
         .fact(
-            Fact::new("The turtles might be small", "be small", "have little size")
-                .subject(Role::resolved("The turtles", "turtles", Kind::Thing))
-                .object(Role::literal("small")),
+            Fact::new(
+                "The ferrets look quite small",
+                "be small",
+                "have little size",
+            )
+            .subject(Role::resolved("The ferrets", "ferrets", Kind::Thing))
+            .object(Role::literal("small")),
         )
         .fact(
             Fact::new(
-                "both sure have big personalities",
+                "both seem to have strong preferences",
                 "have",
                 "possess a quality",
             )
-            .subject(Role::pro_form("both", "turtles", Kind::Thing))
+            .subject(Role::pro_form("both", "ferrets", Kind::Thing))
             .object(Role::literal("big personalities")),
         )
         .fact(
             Fact::new(
-                "I really recommend having something like these little guys for times of stress",
+                "I really recommend keeping something like this pair of pets on a slow weekend",
                 "recommend",
                 "advise as good",
             )
             .subject(speaker("I"))
-            .object(Role::literal("having something like these little guys"))
+            .object(Role::literal("keeping something like this pair of pets"))
             .role(
                 "comparison",
-                Role::pro_form("these little guys", "turtles", Kind::Thing),
+                Role::pro_form("this pair of pets", "ferrets", Kind::Thing),
             ),
         );
-    lab.write(&Memory::new(text).turn("Joanna", "Nate"), &composition)
+    lab.write(&Memory::new(text).turn("Jivara", "Velk"), &composition)
         .await
         .settled();
 
-    let turtles = lab.entity("turtles").await;
+    let ferrets = lab.entity("ferrets").await;
     assert_eq!(
-        turtles.kind.as_deref(),
+        ferrets.kind.as_deref(),
         Some(Kind::Thing.key()),
-        "{turtles:?}"
+        "{ferrets:?}"
     );
-    for words in ["both", "these little guys"] {
+    for words in ["both", "this pair of pets"] {
         assert!(
             lab.entities_named(words).await.is_empty(),
-            "{words:?} refers to the turtles and is never a name of its own"
+            "{words:?} refers to the ferrets and is never a name of its own"
         );
     }
 
@@ -415,7 +419,7 @@ async fn a_thing_the_conversation_refers_back_to_by_other_words_is_an_entity() {
 async fn a_participant_first_met_as_the_audience_takes_the_kind_her_own_turn_declares() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
-        &Memory::new("Long time no see! I won my first tournament.").turn("Nate", "Joanna"),
+        &Memory::new("Glad you're back! I won my first tournament.").turn("Velk", "Jivara"),
         &Composition::new().fact(
             Fact::new(
                 "I won my first tournament",
@@ -429,17 +433,17 @@ async fn a_participant_first_met_as_the_audience_takes_the_kind_her_own_turn_dec
     .await
     .settled();
     lab.write(
-        &Memory::new("Congrats! I finished my screenplay.").turn("Joanna", "Nate"),
+        &Memory::new("Congrats! I finished my manuscript.").turn("Jivara", "Velk"),
         &Composition::new().fact(
-            Fact::new("I finished my screenplay", "finish", "bring to an end")
+            Fact::new("I finished my manuscript", "finish", "bring to an end")
                 .subject(speaker("I"))
-                .object(Role::literal("my screenplay")),
+                .object(Role::literal("my manuscript")),
         ),
     )
     .await
     .settled();
 
-    for person in ["Nate", "Joanna"] {
+    for person in ["Velk", "Jivara"] {
         let entities = lab.entities_named(person).await;
         assert_eq!(entities.len(), 1, "{person} is one entity: {entities:?}");
         assert_eq!(

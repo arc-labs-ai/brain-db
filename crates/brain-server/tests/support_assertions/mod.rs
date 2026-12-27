@@ -744,7 +744,7 @@ pub fn replay_replacement(
     let before = read();
     assert_eq!(before.0 .1.key().generation().get(), 1);
     // The declared edges and the mover's labelled `related_to` participant
-    // links; Tampa, only named inside the movement's quote, is a mention.
+    // links; Velsa, only named inside the movement's quote, is a mention.
     assert_eq!(before.1.len(), 3);
     assert!(!before.2.is_empty(), "initial statement evidence");
     assert!(!before.3.is_empty(), "initial search documents");

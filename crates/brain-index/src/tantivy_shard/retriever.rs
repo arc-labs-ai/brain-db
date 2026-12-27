@@ -1510,7 +1510,7 @@ fn compose_text_input(terms: &[String], phrases: &[Vec<String>]) -> String {
 
 /// Escape tantivy `QueryParser` syntax characters so the token is
 /// matched literally inside a quoted phrase. An
-/// apostrophe stays in the word it joins: the analyzer indexes "Joanna's"
+/// apostrophe stays in the word it joins: the analyzer indexes "Jivara's"
 /// as one word, so the query reaches the same term and adds no stray "s".
 fn escape_query_token(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

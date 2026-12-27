@@ -28,16 +28,16 @@ const SPACE: [u8; 16] = [0xC3; 16];
 const T0: u64 = 1_700_000_000_000_000_000;
 const AT: ReadInstant = ReadInstant::at_unix_nanos(T0 + 10);
 
-/// A clinical space. Maria is prescribed apixaban (cited by an admitted and
+/// A clinical space. Neria is prescribed apixaban (cited by an admitted and
 /// an unadmitted memory); aspirin, superseded by a denial; warfarin, a
 /// prescription that ended before the read; heparin, only intended; and
 /// ibuprofen, cited only by a memory the reader may not read. Dr Brandt
-/// sees five patients, and one memory claims to see Maria.
+/// sees five patients, and one memory claims to see Neria.
 struct Ward {
     _dir: tempfile::TempDir,
     db: crate::MetadataDb,
     scope: RowScope,
-    maria: EntityId,
+    neria: EntityId,
     brandt: EntityId,
     apixaban: EntityId,
     prescribe: PredicateId,
@@ -132,7 +132,7 @@ impl Ward {
         .unwrap();
         crate::registry::create_generation_session(&wtxn, scope, 1, T0, None).unwrap();
         let keys = fixture_entity_keys();
-        let (maria, brandt, apixaban, prescribe, intend, see, admitted, withheld) = wtxn
+        let (neria, brandt, apixaban, prescribe, intend, see, admitted, withheld) = wtxn
             .with_graph_versions(scope, std::convert::identity, |wtxn| {
                 let drug = entity_type_intern(
                     wtxn,
@@ -164,7 +164,7 @@ impl Ward {
                     .unwrap();
                     id
                 };
-                let maria = entity("Maria", EntityType::PERSON_ID);
+                let neria = entity("Neria", EntityType::PERSON_ID);
                 let brandt = entity("Dr. Lena Brandt", EntityType::PERSON_ID);
                 let apixaban = entity("apixaban", drug);
                 let aspirin = entity("aspirin", drug);
@@ -192,11 +192,11 @@ impl Ward {
                     .unwrap()
                 };
 
-                let mut live = claim(SubjectRef::Entity(maria), prescribe, apixaban);
+                let mut live = claim(SubjectRef::Entity(neria), prescribe, apixaban);
                 cite(&mut live, &[admitted, withheld]);
                 create(&live);
-                let displaced = create(&claim(SubjectRef::Entity(maria), prescribe, aspirin));
-                let mut denial = claim(SubjectRef::Entity(maria), prescribe, aspirin);
+                let displaced = create(&claim(SubjectRef::Entity(neria), prescribe, aspirin));
+                let mut denial = claim(SubjectRef::Entity(neria), prescribe, aspirin);
                 denial.polarity = brain_core::Polarity::Denied;
                 crate::statement::supersede::statement_supersede(
                     wtxn,
@@ -207,16 +207,16 @@ impl Ward {
                     T0,
                 )
                 .unwrap();
-                let mut ended = claim(SubjectRef::Entity(maria), prescribe, warfarin);
+                let mut ended = claim(SubjectRef::Entity(neria), prescribe, warfarin);
                 ended.valid_to_unix_nanos = Some(T0 + 1);
                 create(&ended);
-                let mut planned = claim(SubjectRef::Entity(maria), prescribe, heparin);
+                let mut planned = claim(SubjectRef::Entity(neria), prescribe, heparin);
                 planned.modality = ClaimModality::Intended;
                 create(&planned);
-                let mut hidden = claim(SubjectRef::Entity(maria), prescribe, ibuprofen);
+                let mut hidden = claim(SubjectRef::Entity(neria), prescribe, ibuprofen);
                 cite(&mut hidden, &[withheld]);
                 create(&hidden);
-                let mut only_planned = claim(SubjectRef::Entity(maria), intend, apixaban);
+                let mut only_planned = claim(SubjectRef::Entity(neria), intend, apixaban);
                 only_planned.modality = ClaimModality::Intended;
                 create(&only_planned);
 
@@ -224,8 +224,8 @@ impl Ward {
                     let patient = entity(&format!("patient {n}"), EntityType::PERSON_ID);
                     create(&claim(SubjectRef::Entity(brandt), see, patient));
                 }
-                create(&claim(SubjectRef::Entity(brandt), see, maria));
-                let mut about_memory = claim(SubjectRef::Memory(admitted), see, maria);
+                create(&claim(SubjectRef::Entity(brandt), see, neria));
+                let mut about_memory = claim(SubjectRef::Memory(admitted), see, neria);
                 cite(&mut about_memory, &[admitted]);
                 create(&about_memory);
                 wtxn.stage_statement_publication(
@@ -236,7 +236,7 @@ impl Ward {
                     Some(&keys),
                 )?;
                 Ok((
-                    maria, brandt, apixaban, prescribe, intend, see, admitted, withheld,
+                    neria, brandt, apixaban, prescribe, intend, see, admitted, withheld,
                 ))
             })
             .unwrap();
@@ -245,7 +245,7 @@ impl Ward {
             _dir: dir,
             db,
             scope,
-            maria,
+            neria,
             brandt,
             apixaban,
             prescribe,
@@ -305,7 +305,7 @@ impl Ward {
 #[test]
 fn only_current_affirmed_actual_bound_claims_are_steps() {
     let ward = Ward::new();
-    let (edges, outcome) = ward.step(ward.maria, ward.prescribe, StepEnd::Subject, 64);
+    let (edges, outcome) = ward.step(ward.neria, ward.prescribe, StepEnd::Subject, 64);
     let reached: Vec<_> = edges.iter().map(StepEdge::far).collect();
     assert_eq!(
         reached,
@@ -325,11 +325,11 @@ fn only_current_affirmed_actual_bound_claims_are_steps() {
     );
     assert!(!outcome.more);
 
-    let (edges, outcome) = ward.step(ward.maria, ward.see, StepEnd::Object, 64);
+    let (edges, outcome) = ward.step(ward.neria, ward.see, StepEnd::Object, 64);
     assert_eq!(
         edges.iter().map(StepEdge::far).collect::<Vec<_>>(),
         vec![&StepFar::Entity(ward.brandt)],
-        "who sees Maria is a step back to Dr. Brandt, never to a memory"
+        "who sees Neria is a step back to Dr. Brandt, never to a memory"
     );
     assert_eq!(outcome.refused.unbound, 1);
 }
@@ -337,7 +337,7 @@ fn only_current_affirmed_actual_bound_claims_are_steps() {
 #[test]
 fn a_step_carries_only_admitted_evidence_memories() {
     let ward = Ward::new();
-    let (edges, _) = ward.step(ward.maria, ward.prescribe, StepEnd::Subject, 64);
+    let (edges, _) = ward.step(ward.neria, ward.prescribe, StepEnd::Subject, 64);
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0].evidence(), &[ward.admitted]);
     assert_eq!(edges[0].sources(), 1, "the withheld memory is not a source");
@@ -350,7 +350,7 @@ fn a_memory_cited_by_many_claims_is_admitted_once_per_step_read() {
     let sources = [ward.admitted, ward.withheld];
     let citations = [&sources[..1], &sources[1..], &sources[..]];
     ward.store_sightings(citations.map(|evidence| {
-        let mut sighting = claim(SubjectRef::Entity(ward.maria), ward.see, ward.apixaban);
+        let mut sighting = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
         cite(&mut sighting, evidence);
         sighting
     }));
@@ -369,7 +369,7 @@ fn a_memory_cited_by_many_claims_is_admitted_once_per_step_read() {
     let mut edges = Vec::new();
     let take = citations.len() as u32;
     let forward = read
-        .edges(ward.maria, ward.see, StepEnd::Subject, take, &mut edges)
+        .edges(ward.neria, ward.see, StepEnd::Subject, take, &mut edges)
         .unwrap();
     let reverse = read
         .edges(ward.apixaban, ward.see, StepEnd::Object, take, &mut edges)
@@ -403,7 +403,7 @@ proptest! {
         let sources = [ward.admitted, ward.withheld];
         let take = sightings.len() as u32;
         ward.store_sightings(sightings.into_iter().map(|(citations, (polarity, modality))| {
-            let mut sighting = claim(SubjectRef::Entity(ward.maria), ward.see, ward.apixaban);
+            let mut sighting = claim(SubjectRef::Entity(ward.neria), ward.see, ward.apixaban);
             let evidence: Vec<_> = citations
                 .into_iter()
                 .map(|source| sources[usize::from(source)])
@@ -485,7 +485,7 @@ fn relation_links_and_walk_steps_admit_the_same_claims() {
     let admits_source = move |memory: &MemoryMetadata| memory.memory_id() != withheld;
     let inventory =
         ScopedRecallInventory::new(&rtxn, ward.scope, &keys, &admits_mention, &admits_source);
-    for entity in [ward.maria, ward.brandt, ward.apixaban] {
+    for entity in [ward.neria, ward.brandt, ward.apixaban] {
         let senses = [ward.prescribe, ward.intend, ward.see];
         let mut budget = InventoryBudget::new(256, 16_384, 128);
         let links = inventory
@@ -536,7 +536,7 @@ fn scoped_access_paths_agree_on_snapshot_visibility() {
         entity,
         predicate,
     };
-    let forward = endpoint(ClaimEnd::Subject, ward.maria, Some(ward.prescribe));
+    let forward = endpoint(ClaimEnd::Subject, ward.neria, Some(ward.prescribe));
     let reverse = endpoint(ClaimEnd::Object, ward.apixaban, Some(ward.prescribe));
     let admits = |memory: &MemoryMetadata| memory.memory_id() != ward.withheld;
     let admission = ReadAdmission::new(&keys, &|_, _| true, &admits);
@@ -609,23 +609,23 @@ fn scoped_access_paths_agree_on_snapshot_visibility() {
 
     let entity_type = EntityType::PERSON_ID;
     let tag = keys
-        .name_tag(entity_type, &crate::entity::ops::normalize_name("Maria"))
+        .name_tag(entity_type, &crate::entity::ops::normalize_name("Neria"))
         .unwrap();
     let binding = IndexKey::Binding(EntityBinding::Name(entity_type, tag));
     let mut grant = CursorBudget::new(16, 128, None);
     let mut cursor = historical.cursor(binding, &mut grant).unwrap();
-    let CursorItem::Entity(maria) = cursor.next(&mut grant).unwrap() else {
+    let CursorItem::Entity(neria) = cursor.next(&mut grant).unwrap() else {
         panic!("visible name")
     };
-    assert_eq!(maria.id().row(), VersionRow::Entity(ward.maria));
-    assert!(maria.binding().is_some());
+    assert_eq!(neria.id().row(), VersionRow::Entity(ward.neria));
+    assert!(neria.binding().is_some());
     let mut point = historical
-        .cursor(IndexKey::Entity(ward.maria), &mut grant)
+        .cursor(IndexKey::Entity(ward.neria), &mut grant)
         .unwrap();
     let CursorItem::Entity(entity) = point.next(&mut grant).unwrap() else {
         panic!("visible entity")
     };
-    assert_eq!(entity.id(), maria.id());
+    assert_eq!(entity.id(), neria.id());
     let no_contributor = ReadAdmission::new(&keys, &|_, _| false, &|_| true);
     let hidden = ScopedRead::open(&fresh, ward.scope, Some(T0), None, no_contributor).unwrap();
     let mut hidden_cursor = hidden.cursor(binding, &mut grant).unwrap();

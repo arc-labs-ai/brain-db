@@ -129,9 +129,9 @@ fn the_same_fact_labelled_actual_files_its_claim_and_its_edge() {
 fn an_asserted_fact_ending_in_a_question_mark_files_its_claim() {
     for (text, surface, names) in [
         (
-            "Maria Lopez filed Report 9 titled Who pays?",
+            "Neria Lopez filed Report 9 titled Who pays?",
             "filed",
-            [("Maria Lopez", "person"), ("Report 9", "thing")],
+            [("Neria Lopez", "person"), ("Report 9", "thing")],
         ),
         (
             "Acme Corp signed Contract 7 with the clause \"Who pays?\"",
@@ -214,31 +214,31 @@ fn text_of(statement: &Statement) -> Option<&str> {
 fn content_a_frame_no_agent_holds_files_its_claim_and_an_agents_report_files_none() {
     for (text, frame, holder, content, told, sense, value) in [
         (
-            "It turned out Maria Lopez had a benign biopsy.",
+            "It turned out Neria Lopez had a benign biopsy.",
             "turned out",
             None,
-            "Maria Lopez had a benign biopsy",
-            "Maria Lopez",
+            "Neria Lopez had a benign biopsy",
+            "Neria Lopez",
             "had",
             "a benign biopsy",
         ),
         (
-            "Priya Nair says Maria Lopez had a benign biopsy.",
+            "Priya Nair says Neria Lopez had a benign biopsy.",
             "says",
             Some("Priya Nair"),
-            "Maria Lopez had a benign biopsy",
-            "Maria Lopez",
+            "Neria Lopez had a benign biopsy",
+            "Neria Lopez",
             "had",
             "a benign biopsy",
         ),
         (
-            "Something great happened: Omar Haddad taught a pottery class.",
+            "Something great happened: Omar Haddad taught a weaving class.",
             "happened",
             None,
-            "Omar Haddad taught a pottery class",
+            "Omar Haddad taught a weaving class",
             "Omar Haddad",
             "taught",
-            "a pottery class",
+            "a weaving class",
         ),
     ] {
         let mut names = vec![(told, "person")];
@@ -338,10 +338,10 @@ fn an_unbound_fact_is_searchable_by_its_words_and_supports_no_claim() {
 fn a_fact_with_an_object_and_a_recipient_files_a_claim_for_each() {
     for (text, surface, subject, object, recipient) in [
         (
-            "Joanna Rivera submitted Screenplay 4 to Film Contest 9.",
+            "Jivara Rivera submitted Manuscript 4 to Film Contest 9.",
             "submitted",
-            "Joanna Rivera",
-            "Screenplay 4",
+            "Jivara Rivera",
+            "Manuscript 4",
             "Film Contest 9",
         ),
         (
@@ -398,9 +398,9 @@ fn every_refused_fact_is_counted_by_its_check() {
 
     let (_dir, db, memory_id) = fixture();
     let walked = super::liveness::vocabulary(&db);
-    let text = "Nate Walker walked.";
-    let mut input = FixtureExtraction::new(&walked, text, &[("Nate Walker", "person")]);
-    input.candidate(AssertionKind::Event, "walked", &["Nate Walker"]);
+    let text = "Velk Walker walked.";
+    let mut input = FixtureExtraction::new(&walked, text, &[("Velk Walker", "person")]);
+    input.candidate(AssertionKind::Event, "walked", &["Velk Walker"]);
     let valueless_before = claims_refused_total(ClaimRefusal::Valueless);
     let (_, claims) = committed(&db, memory_id, input);
     assert_eq!(claims, 0, "a walk with no value files no claim");

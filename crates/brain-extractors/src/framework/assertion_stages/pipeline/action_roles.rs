@@ -19,11 +19,11 @@
 //! as many facts; otherwise, or when it still has the shape, the memory
 //! commits as composed and the outcome is counted.
 //!
-//! - "I need to return some boots to Zara" composed as return → Zara with
+//! - "I need to return some boots to Ulvo" composed as return → Ulvo with
 //!   "boots" a referent of the fact → composed again.
-//! - "I visited Zara yesterday" (visit → Zara, no thing in its words), "I
+//! - "I visited Ulvo yesterday" (visit → Ulvo, no thing in its words), "I
 //!   returned to Paris" (Paris as destination or as object, no thing), "I
-//!   called Maria" (a person as object) → composed once.
+//!   called Neria" (a person as object) → composed once.
 
 use brain_core::derivation_timing::{self, MisfiledObject as Outcome};
 use brain_core::nodes::assertion_derivation::{

@@ -35,7 +35,7 @@ fn view(text: &str) -> SourceContextView {
     let context = SourceContext::new(
         SourceContextParts {
             created_at: None,
-            creator: Some(agent("Nate")),
+            creator: Some(agent("Velk")),
             submitter: None,
             audience: Vec::new(),
             source: None,
@@ -57,7 +57,7 @@ fn a_declared_utterance_reaches_the_validated_source_context() {
         .with_utterance(UtteranceParts {
             source_kind: Some(SourceKind::ConversationTurn),
             creator_kind: Some(AgentKind::Person),
-            participants: vec![agent("Joanna"), agent("Nate")],
+            participants: vec![agent("Jivara"), agent("Velk")],
             audience_group: None,
             on_behalf_of: None,
             organization: Some(agent("Acme")),
@@ -76,7 +76,7 @@ fn a_declared_utterance_reaches_the_validated_source_context() {
     let whole = brain_core::time::Span::new(0, text.len() as u32).unwrap();
     assert_eq!(
         context.addressee(whole).map(SourceIdentity::name),
-        Some("Joanna")
+        Some("Jivara")
     );
 }
 
@@ -256,7 +256,7 @@ fn an_unknown_premise_is_state_five_with_its_reason_and_the_memories_read() {
 
 #[test]
 fn a_value_contradiction_is_reason_two_on_the_wire() {
-    // Clinical note: "Is Maria's dose 20 mg?" over a dose of 10 mg.
+    // Clinical note: "Is Neria's dose 20 mg?" over a dose of 10 mg.
     let premise = PremiseWire {
         state: PremiseStateWire::Contradicted,
         asked: vec![[1; 16]],

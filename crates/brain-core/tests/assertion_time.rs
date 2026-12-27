@@ -576,8 +576,8 @@ fn observations_and_next_iso_week_keep_distinct_bounds() {
 
 #[test]
 fn relative_event_keeps_civil_source_minute_and_prior_civil_day() {
-    let text = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
-    let value = TimePoint::Civil(civil(2022, 11, 11, 0, 6));
+    let text = "Gosh, Jivara, your crew put on a great show! A great rehearsal can lift the mood for many days. Anyway, I took my ferrets to the dunes in Velsa yesterday! They usually bring me ease on the toughest workdays.";
+    let value = TimePoint::Civil(civil(2022, 12, 11, 0, 6));
     let memory = Memory {
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
@@ -610,7 +610,7 @@ fn relative_event_keeps_civil_source_minute_and_prior_civil_day() {
     assert_eq!(created_at.precision(), TimePrecision::Minute);
     assert_eq!(created_at.zone(), None);
     let TimePoint::Civil(dt) = created_at.value() else {
-        panic!("D29:6 source clock is civil 2022-11-11 00:06");
+        panic!("T38:4 source clock is civil 2022-12-11 00:06");
     };
     let clock = SourceTime::Civil {
         dt,
@@ -621,18 +621,18 @@ fn relative_event_keeps_civil_source_minute_and_prior_civil_day() {
     assert_eq!(
         resolve(&expression, &clock, None),
         resolved(
-            Bound::Closed(TimePoint::Civil(civil(2022, 11, 10, 0, 0))),
-            Bound::Closed(TimePoint::Civil(civil(2022, 11, 11, 0, 0))),
+            Bound::Closed(TimePoint::Civil(civil(2022, 12, 10, 0, 0))),
+            Bound::Closed(TimePoint::Civil(civil(2022, 12, 11, 0, 0))),
             TimePrecision::Day,
             quote,
             TimeAnchor::CreatedAt,
             false,
         ),
-        "D29:6/E1 describes the previous civil day"
+        "T38:4/E1 describes the previous civil day"
     );
-    assert_undated("D29:6/S1", "They always bring me peace");
-    assert_undated("D29:6/R1", "my turtles");
-    assert_undated("D29:6/X1 (optional)", "that must have been so exciting");
+    assert_undated("T38:4/S1", "They usually bring me ease");
+    assert_undated("T38:4/R1", "my ferrets");
+    assert_undated("T38:4/X1 (optional)", "your crew put on a fine show");
 }
 
 fn source_parts() -> SourceContextParts {

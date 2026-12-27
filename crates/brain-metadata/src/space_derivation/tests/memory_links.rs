@@ -681,10 +681,10 @@ type SharedPair = (
 const SHARED_PAIRS: [SharedPair; 3] = [
     (
         ("person", "organization"),
-        ("Maria Chen", "Acme Corp"),
+        ("Neria Chen", "Acme Corp"),
         [
-            ("Maria Chen signed with Acme Corp.", "signed"),
-            ("Maria Chen negotiated with Acme Corp.", "negotiated"),
+            ("Neria Chen signed with Acme Corp.", "signed"),
+            ("Neria Chen negotiated with Acme Corp.", "negotiated"),
         ],
     ),
     (

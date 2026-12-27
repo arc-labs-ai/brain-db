@@ -121,7 +121,7 @@ fn a_fact_shown_only_in_a_photo_caption_is_extracted_as_shared_by_the_author() {
     let text = "Look what I got!";
     let (output, derived) = compose_shared(
         text,
-        &["a photo of a red bicycle"],
+        &["a sketch of a red bicycle"],
         json!({"assertions": [held_fact("a red bicycle", "author")]}),
     );
     let parts = only_fact(&output);
@@ -148,7 +148,7 @@ fn the_authors_own_words_beside_a_caption_stay_stated() {
     let text = "I bought a bike today.";
     let (output, derived) = compose_shared(
         text,
-        &["a photo of a red bicycle"],
+        &["a sketch of a red bicycle"],
         json!({"assertions": [held_fact("I bought a bike today", "author")]}),
     );
     let parts = only_fact(&output);

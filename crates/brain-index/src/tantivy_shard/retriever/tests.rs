@@ -1556,18 +1556,18 @@ fn counting_holders_reads_no_live_documents_postings_as_memories_grow_tenfold() 
 #[test]
 fn a_possessive_cue_reaches_its_owner_without_a_stray_term() {
     let (_dir, shard, retriever) = fresh();
-    let joanna = MemoryId::pack(0, 1, 0);
+    let jivara = MemoryId::pack(0, 1, 0);
     write_memory(
         &shard,
-        joanna,
-        "Joanna's favorite movie is Eternal Sunshine",
+        jivara,
+        "Jivara's favorite movie is Midnight Lantern",
         MemoryKind::Episodic,
         0,
     );
     write_memory(
         &shard,
         MemoryId::pack(0, 2, 0),
-        "Nate keeps a turtle named s",
+        "Velk keeps a ferret named s",
         MemoryKind::Episodic,
         0,
     );
@@ -1585,18 +1585,18 @@ fn a_possessive_cue_reaches_its_owner_without_a_stray_term() {
             .map(|hit| hit.id)
             .collect::<Vec<_>>()
     };
-    for cue in ["Joanna's", "Joanna\u{2019}s", "Joanna", "joanna's"] {
+    for cue in ["Jivara's", "Jivara\u{2019}s", "Jivara", "jivara's"] {
         assert_eq!(
             hits(term_query(cue)),
-            [RankedItemId::Memory(joanna)],
-            "{cue} reaches Joanna's memory and no memory holding a bare `s`"
+            [RankedItemId::Memory(jivara)],
+            "{cue} reaches Jivara's memory and no memory holding a bare `s`"
         );
     }
     let phrase = LexicalQuery {
-        phrase_clauses: vec![vec!["Joanna's".into(), "favorite".into()]],
+        phrase_clauses: vec![vec!["Jivara's".into(), "favorite".into()]],
         ..Default::default()
     };
-    assert_eq!(hits(phrase), [RankedItemId::Memory(joanna)]);
+    assert_eq!(hits(phrase), [RankedItemId::Memory(jivara)]);
 }
 
 fn overlay_fact(

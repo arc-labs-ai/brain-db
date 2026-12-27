@@ -29,9 +29,9 @@ fn bound_object(db: &crate::MetadataDb, memory_id: MemoryId) -> EntityId {
 fn a_memory_derives_its_answered_questions_and_its_facts_class_and_relation_words() {
     for (text, surface, names, class, question) in [
         (
-            "Joanna Reyes adopted Rex.",
+            "Jivara Reyes adopted Rex.",
             "adopted",
-            [("Joanna Reyes", "person"), ("Rex", "thing")],
+            [("Jivara Reyes", "person"), ("Rex", "thing")],
             "pet",
             "Which animal joined the household?",
         ),
@@ -112,9 +112,9 @@ fn a_memory_derives_its_answered_questions_and_its_facts_class_and_relation_word
 fn a_memory_the_records_do_not_hold_derives_nothing() {
     let (_dir, db, memory_id) = fixture();
     let vocabulary = vocabulary(&db);
-    let names = [("Joanna Reyes", "person"), ("Rex", "thing")];
-    let mut input = FixtureExtraction::new(&vocabulary, "Joanna Reyes adopted Rex.", &names);
-    input.candidate(AssertionKind::Event, "adopted", &["Joanna Reyes", "Rex"]);
+    let names = [("Jivara Reyes", "person"), ("Rex", "thing")];
+    let mut input = FixtureExtraction::new(&vocabulary, "Jivara Reyes adopted Rex.", &names);
+    input.candidate(AssertionKind::Event, "adopted", &["Jivara Reyes", "Rex"]);
     input.publish(&db, memory_id, 2);
     let read = db.read_txn().unwrap();
     assert!(

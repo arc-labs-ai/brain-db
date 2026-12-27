@@ -357,41 +357,41 @@ async fn names_the_composer_gives_without_detector_hints_still_become_entities()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn different_people_sharing_a_first_name_are_not_merged() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let first = "Maria Chen leads the procurement team.";
+    let first = "Neria Chen leads the procurement team.";
     let composition = Composition::new()
         .fact(pair(
-            "Maria Chen leads the procurement team",
+            "Neria Chen leads the procurement team",
             "lead",
-            Role::named("Maria Chen", Kind::Person),
+            Role::named("Neria Chen", Kind::Person),
             Role::literal("the procurement team"),
         ))
-        .name("Maria Chen", Kind::Person);
+        .name("Neria Chen", Kind::Person);
     lab.write(&Memory::new(first), &composition).await.settled();
-    let second = "Maria Lopez repairs the delivery vans.";
+    let second = "Neria Lopez repairs the delivery vans.";
     let composition = Composition::new()
         .fact(pair(
-            "Maria Lopez repairs the delivery vans",
+            "Neria Lopez repairs the delivery vans",
             "repair",
-            Role::named("Maria Lopez", Kind::Person),
+            Role::named("Neria Lopez", Kind::Person),
             Role::literal("the delivery vans"),
         ))
-        .name("Maria Lopez", Kind::Person);
+        .name("Neria Lopez", Kind::Person);
     lab.write(&Memory::new(second), &composition)
         .await
         .settled();
 
-    let chen = lab.entity("Maria Chen").await;
-    let lopez = lab.entity("Maria Lopez").await;
+    let chen = lab.entity("Neria Chen").await;
+    let lopez = lab.entity("Neria Lopez").await;
     assert_ne!(
         chen.entity_id, lopez.entity_id,
         "two people with one first name stay two entities"
     );
     assert!(
-        !lab.entity("Maria Lopez")
+        !lab.entity("Neria Lopez")
             .await
             .aliases
             .iter()
-            .any(|alias| alias.eq_ignore_ascii_case("Maria Chen")),
+            .any(|alias| alias.eq_ignore_ascii_case("Neria Chen")),
         "neither person takes the other's name"
     );
     lab.stop().await;
@@ -401,42 +401,42 @@ async fn different_people_sharing_a_first_name_are_not_merged() {
 async fn two_people_one_memory_calls_by_one_first_name_stay_two_entities() {
     let mut lab = Lab::boot(Setup::default()).await;
     let text =
-        "Maria Chen and Maria Lopez share an office. Maria waters the plants and Maria orders lunch.";
+        "Neria Chen and Neria Lopez share an office. Neria waters the plants and Neria orders lunch.";
     let composition = Composition::new()
         .fact(
             Fact::new(
-                "Maria Chen and Maria Lopez share an office",
+                "Neria Chen and Neria Lopez share an office",
                 "share",
                 "use together",
             )
-            .subject(Role::named("Maria Chen", Kind::Person))
-            .role("participant", Role::named("Maria Lopez", Kind::Person))
+            .subject(Role::named("Neria Chen", Kind::Person))
+            .role("participant", Role::named("Neria Lopez", Kind::Person))
             .object(Role::literal("an office")),
         )
         .fact(pair(
-            "Maria waters the plants",
+            "Neria waters the plants",
             "water",
-            Role::resolved("Maria", "Maria Chen", Kind::Person),
+            Role::resolved("Neria", "Neria Chen", Kind::Person),
             Role::literal("the plants"),
         ))
         .fact(pair(
-            "Maria orders lunch",
+            "Neria orders lunch",
             "order",
-            Role::resolved("Maria", "Maria Lopez", Kind::Person),
+            Role::resolved("Neria", "Neria Lopez", Kind::Person),
             Role::literal("lunch"),
         ))
-        .name("Maria Chen", Kind::Person)
-        .name("Maria Lopez", Kind::Person)
-        .name("Maria", Kind::Person);
+        .name("Neria Chen", Kind::Person)
+        .name("Neria Lopez", Kind::Person)
+        .name("Neria", Kind::Person);
     lab.write(&Memory::new(text), &composition).await.settled();
 
-    let chen = lab.entity("Maria Chen").await;
-    let lopez = lab.entity("Maria Lopez").await;
+    let chen = lab.entity("Neria Chen").await;
+    let lopez = lab.entity("Neria Lopez").await;
     assert_ne!(
         chen.entity_id, lopez.entity_id,
         "one first name shared in one memory keeps two people"
     );
-    for (person, other) in [(&chen, "Maria Lopez"), (&lopez, "Maria Chen")] {
+    for (person, other) in [(&chen, "Neria Lopez"), (&lopez, "Neria Chen")] {
         assert!(
             !person
                 .aliases
@@ -555,13 +555,13 @@ async fn a_real_name_stays_a_person_wherever_the_sentence_puts_it() {
     let mut lab = Lab::boot(Setup::default()).await;
     let steps = [
         (
-            Memory::new("Hey Nate! Long time no see, how is Imani doing?").turn("joanna", "Nate"),
+            Memory::new("Hey Velk! Glad you're back, how is Imani doing?").turn("jivara", "Velk"),
             Composition::new()
                 .fact(
                     Fact::new("how is Imani doing", "be doing", "fare")
                         .subject(Role::named("Imani", Kind::Person)),
                 )
-                .name("Nate", Kind::Person)
+                .name("Velk", Kind::Person)
                 .name("Imani", Kind::Person),
         ),
         (
@@ -575,21 +575,21 @@ async fn a_real_name_stays_a_person_wherever_the_sentence_puts_it() {
                 .name("Kai", Kind::Person),
         ),
         (
-            Memory::new("lol joanna here, back from the trip."),
+            Memory::new("lol jivara here, back from the trip."),
             Composition::new().fact(
                 Fact::new(
-                    "joanna here, back from the trip",
+                    "jivara here, back from the trip",
                     "be back",
                     "have returned",
                 )
-                .subject(Role::named("joanna", Kind::Person)),
+                .subject(Role::named("jivara", Kind::Person)),
             ),
         ),
     ];
     for (memory, composition) in &steps {
         lab.write(memory, composition).await.settled();
     }
-    for name in ["Imani", "Kai", "joanna"] {
+    for name in ["Imani", "Kai", "jivara"] {
         let entity = lab.entity(name).await;
         assert_eq!(
             entity.kind.as_deref(),

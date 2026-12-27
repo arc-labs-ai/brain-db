@@ -538,7 +538,7 @@ mod tests {
                 creator,
                 submitter: Some(SourceIdentity::new("Record collector".into()).unwrap()),
                 audience: vec![AudienceMember {
-                    agent: SourceIdentity::new("Joanna".into()).unwrap(),
+                    agent: SourceIdentity::new("Jivara".into()).unwrap(),
                     primary: true,
                 }],
                 source: Some(Source {
@@ -800,7 +800,7 @@ mod tests {
         let mut request = digest_request();
         request.text = "buffered exact-space text".into();
         request.source_context =
-            Some((&civil_source_context(Some(SourceIdentity::new("Nate".into()).unwrap()))).into());
+            Some((&civil_source_context(Some(SourceIdentity::new("Velk".into()).unwrap()))).into());
         request.txn_id = Some([9; 16]);
         let selected_fp = [4; 16];
         let subject = MemorySubject::for_scope(namespace, space, caller.mention_subject()).unwrap();

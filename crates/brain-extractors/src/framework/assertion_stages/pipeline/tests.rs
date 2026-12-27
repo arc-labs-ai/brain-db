@@ -401,7 +401,7 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
 
 #[test]
 fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
-    let text = "Acme Corp agreed to renew; Maria Chen signed it on March 3.";
+    let text = "Acme Corp agreed to renew; Neria Chen signed it on March 3.";
     let schema = schema();
     let deadline = Instant::now() + Duration::from_secs(30);
     let findings = DetectInput {
@@ -449,7 +449,7 @@ fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
         }),
         ..input
     };
-    let mut signed = fact("Maria Chen signed it on March 3", "Maria Chen");
+    let mut signed = fact("Neria Chen signed it on March 3", "Neria Chen");
     signed["time"] = json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null});
     let output = composition::decode(followup, &json!({"assertions": [signed]}).to_string())
         .unwrap()
@@ -807,13 +807,13 @@ fn a_role_the_composer_names_holds_that_referent_in_any_domain_and_language() {
         // A resolved name the text never spells; a detected name inside the
         // quote stays a referent qualifier.
         (
-            "I won my first video game tournament last week.",
-            "my first video game tournament",
-            "Nate’s first video game tournament",
-            &["video game tournament"][..],
+            "I won my first table game tournament last week.",
+            "my first table game tournament",
+            "Velk’s first table game tournament",
+            &["table game tournament"][..],
             &[
-                "Subject#Nate’s first video game tournament",
-                "Qualifiers=video game tournament",
+                "Subject#Velk’s first table game tournament",
+                "Qualifiers=table game tournament",
             ][..],
         ),
         // Other languages and word orders.

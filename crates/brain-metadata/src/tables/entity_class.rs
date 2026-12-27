@@ -1,7 +1,7 @@
 //! Entity class membership — which generic classes an entity is, per space.
 //!
 //! A class is the plain common noun for what a referent is ("tournament",
-//! "dog", "screenplay"), interned as an open entity type in the space's
+//! "dog", "manuscript"), interned as an open entity type in the space's
 //! registry ([`crate::tables::entity_type::intern_open_class_type`]). An
 //! entity keeps its one coarse kind and its identity; a class is an extra,
 //! multi-valued tag beside it and never takes part in identity agreement.

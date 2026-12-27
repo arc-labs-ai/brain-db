@@ -1803,7 +1803,7 @@ pub fn entity_resolve_scored(
     // never reaches the full entity's facts. A surface whose tokens are a
     // STRICT subset of a candidate's tokens is a partial name of it; we offer
     // the full entity only when EXACTLY ONE candidate is such a superset, since
-    // an ambiguous partial ("John" ⊂ both "John Smith" and "John Doe") would
+    // an ambiguous partial ("Jorr" ⊂ both "Jorr Smith" and "Jorr Doe") would
     // conflate distinct referents — decline rather than guess.
     const PARTIAL_NAME_SCORE: f32 = 0.9;
     let surface_tokens: HashSet<&str> = normalized
@@ -3281,7 +3281,7 @@ fn read_entity_inside_wtxn(
 /// kind `kind`: the entity takes the kind most memories gave it, the one the
 /// earliest write gave on a tie ([`EntityMetadata::record_kind_evidence`]). A
 /// missing or merged entity is left as it is.
-/// - Chat: Joanna is first seen as the audience of Nate's turn, which
+/// - Chat: Jivara is first seen as the audience of Velk's turn, which
 ///   declares no kind for her; her own turn, by a person, gives `person`.
 /// - Chat: the dog Rufo is labelled `thing` in three memories and `person` in
 ///   one; it stays one entity of kind `thing`, with both kinds recorded.
@@ -3630,9 +3630,9 @@ mod tests {
     #[test]
     fn fold_name_removes_default_ignorable_characters() {
         assert_eq!(fold_name("\u{200B}\u{200D}"), "");
-        assert_eq!(fold_name("Ma\u{200B}ria"), fold_name("Maria"));
-        assert_eq!(fold_name("  \u{FEFF}Maria\u{2060}  "), "maria");
-        assert_eq!(fold_name("Mari\u{200B}\u{301}a"), fold_name("María"));
+        assert_eq!(fold_name("Ne\u{200B}ria"), fold_name("Neria"));
+        assert_eq!(fold_name("  \u{FEFF}Neria\u{2060}  "), "neria");
+        assert_eq!(fold_name("Neri\u{200B}\u{301}a"), fold_name("Nería"));
     }
 
     pub const NOW: u64 = 1_700_000_000_000_000_000;

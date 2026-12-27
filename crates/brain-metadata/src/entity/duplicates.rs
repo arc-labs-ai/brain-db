@@ -712,10 +712,10 @@ fn park_reference_proposal(
 ///
 /// - Lease: Tenant (cited as "the Tenant") and Priya Shah (cited as "The
 ///   Tenant") → Tenant into Priya Shah, whichever memory comes first.
-/// - Chat: Jo (an entity of its own) and Joanna (cited as "Jo") → Jo into
-///   Joanna.
-/// - "she" cited for two people names no entity, and "Maria" cited for Maria
-///   Chen and for Maria Lopez names neither: nothing is proposed.
+/// - Chat: Ji (an entity of its own) and Jivara (cited as "Ji") → Ji into
+///   Jivara.
+/// - "she" cited for two people names no entity, and "Neria" cited for Neria
+///   Chen and for Neria Lopez names neither: nothing is proposed.
 ///
 /// Nothing is merged or split here; a pair already in the queue in any state
 /// is not raised again, and a tag more than [`MAX_REFERENCE_HOLDERS`]
@@ -979,7 +979,7 @@ mod tests {
             "an exact identity tag attaches"
         );
         assert_eq!(
-            verdict(&db, EntityType::PERSON_ID, "Zelda", ALICE),
+            verdict(&db, EntityType::PERSON_ID, "Vorda", ALICE),
             FuzzyVerdict::None
         );
     }

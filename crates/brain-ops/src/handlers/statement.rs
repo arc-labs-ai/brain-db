@@ -906,9 +906,9 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let p = intern(&db, "employs");
         let keys = fixture_entity_keys();
-        let (acme, maria) = (EntityId::new(), EntityId::new());
+        let (acme, neria) = (EntityId::new(), EntityId::new());
         let wtxn = db.write_txn().expect("write txn");
-        for (id, name) in [(acme, "Acme Corp"), (maria, "Maria Chen")] {
+        for (id, name) in [(acme, "Acme Corp"), (neria, "Neria Chen")] {
             let mention = MentionWrite::named(
                 FIXTURE_SUBJECT,
                 SessionId::NONE,
@@ -929,10 +929,10 @@ mod project_view_tests {
 
         let mut employs = statement(p);
         employs.subject = SubjectRef::Entity(acme);
-        employs.object = StatementObject::Entity(maria);
+        employs.object = StatementObject::Entity(neria);
         let view = named(&employs, &mut captions);
         assert_eq!(view.subject_caption.name.as_deref(), Some("Acme Corp"));
-        assert_eq!(view.object_caption.name.as_deref(), Some("Maria Chen"));
+        assert_eq!(view.object_caption.name.as_deref(), Some("Neria Chen"));
 
         let dangling = statement(p);
         let view = named(&dangling, &mut captions);

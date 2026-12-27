@@ -123,15 +123,15 @@ async fn a_memory_is_found_by_its_attachment_description_and_returned_with_it() 
         .create_space_extracting(SPACE, SUBJECT, ExtractionMode::Disabled)
         .await;
 
-    let before = say(&mut client, "Nate", BEFORE, &[]).await;
+    let before = say(&mut client, "Velk", BEFORE, &[]).await;
     let shown = say(
         &mut client,
-        "Nate",
+        "Velk",
         SHOWN,
         &[(CAPTION, MEDIA), ("   ", MEDIA)],
     )
     .await;
-    let after = say(&mut client, "Joanna", AFTER, &[]).await;
+    let after = say(&mut client, "Jivara", AFTER, &[]).await;
     let described = vec![
         AttachmentView {
             text: CAPTION.into(),
@@ -205,11 +205,11 @@ async fn a_memory_is_found_by_its_attachment_description_and_returned_with_it() 
     client.wait_embedded(SPACE, SUBJECT).await;
     let embedded = dispatcher.embedded();
     assert!(
-        embedded.contains(&format!("Nate: {SHOWN}\n{CAPTION}")),
+        embedded.contains(&format!("Velk: {SHOWN}\n{CAPTION}")),
         "the meaning embeds with the description, blank ones skipped: {embedded:?}"
     );
     assert!(
-        embedded.contains(&format!("Nate: {BEFORE}")),
+        embedded.contains(&format!("Velk: {BEFORE}")),
         "a memory without attachments embeds as before: {embedded:?}"
     );
 

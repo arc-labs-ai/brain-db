@@ -136,7 +136,7 @@ impl OpenRelationLabel {
     /// fact's subject to the role's filler, and an authored label is directed
     /// from its source to its target.
     /// - Bakery note "Leah works there with Tom" → `participant`: symmetric.
-    /// - Org chart "Maria reports to David" → `object`: directed Maria→David.
+    /// - Org chart "Neria reports to David" → `object`: directed Neria→David.
     #[must_use]
     pub fn is_symmetric(&self) -> bool {
         self.role

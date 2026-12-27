@@ -18,16 +18,16 @@ use super::{
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
 
-const JOANNA: u8 = 1;
-const NATE: u8 = 2;
-const CAROLINE: u8 = 3;
-const MELANIE: u8 = 4;
-const POTTERY_CLASS: u8 = 5;
-const SCREENPLAY: u8 = 6;
-const TURTLES: u8 = 7;
+const JIVARA: u8 = 1;
+const VELK: u8 = 2;
+const CORAVINE: u8 = 3;
+const VEYRANA: u8 = 4;
+const WEAVING_CLASS: u8 = 5;
+const MANUSCRIPT: u8 = 6;
+const FERRETS: u8 = 7;
 const YARA: u8 = 8;
 const FIRSTBORN: u8 = 9;
-const MARIA: u8 = 10;
+const NERIA: u8 = 10;
 const QADIR: u8 = 11;
 const COOK: u8 = 12;
 const SPEAKER: u8 = 13;
@@ -204,30 +204,30 @@ fn judged(cue: &PremiseCue, elements: &Elements, evidence: &[Evidence]) -> Premi
 
 #[test]
 fn a_named_person_linked_to_the_named_thing_by_an_answering_memory_supports_the_premise() {
-    // "How long has Nate had his turtles?"
+    // "How long has Velk had his ferrets?"
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
-        &[memory(vec![about(NATE, HAVE, TURTLES)])],
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
+        &[memory(vec![about(VELK, HAVE, FERRETS)])],
     );
     assert_eq!(check.state(), PremiseState::Supported);
-    assert_eq!(check.found(), entities(&[NATE, TURTLES]));
+    assert_eq!(check.found(), entities(&[VELK, FERRETS]));
 }
 
 #[test]
 fn a_person_alone_with_no_relation_or_thing_the_slots_place_is_not_judged() {
-    // "How long has Nate had his snakes?": snakes names nothing stored.
+    // "How long has Velk had his snakes?": snakes names nothing stored.
     let snakes = PremiseCheck::judge(
-        &cue(&[NATE]),
-        &unplaced(&[NATE], None),
-        &[memory(vec![about(NATE, HAVE, TURTLES)])],
+        &cue(&[VELK]),
+        &unplaced(&[VELK], None),
+        &[memory(vec![about(VELK, HAVE, FERRETS)])],
     );
     assert_eq!(snakes, None);
-    // "What is Maria's role now?": role and now name nothing stored.
+    // "What is Neria's role now?": role and now name nothing stored.
     let role_now = PremiseCheck::judge(
-        &cue(&[MARIA]),
-        &role(&[MARIA], &[], None),
-        &[memory(vec![fact(MARIA, PROMOTE_TO)])],
+        &cue(&[NERIA]),
+        &role(&[NERIA], &[], None),
+        &[memory(vec![fact(NERIA, PROMOTE_TO)])],
     );
     assert_eq!(role_now, None);
 }
@@ -276,27 +276,27 @@ fn another_subjects_claims_about_a_thing_the_cue_does_not_name_never_contradict(
 #[test]
 fn the_holders_claim_about_the_thing_outweighs_another_subjects_claims() {
     let check = judged(
-        &cue(&[JOANNA, SCREENPLAY]),
-        &role(&[JOANNA], &[SCREENPLAY], None),
+        &cue(&[JIVARA, MANUSCRIPT]),
+        &role(&[JIVARA], &[MANUSCRIPT], None),
         &[
-            memory(vec![about(NATE, SEE, SCREENPLAY)]),
-            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            memory(vec![about(NATE, SEE, SCREENPLAY)]),
+            memory(vec![about(VELK, SEE, MANUSCRIPT)]),
+            memory(vec![about(JIVARA, PLAN, MANUSCRIPT)]),
+            memory(vec![about(VELK, SEE, MANUSCRIPT)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Supported);
-    assert_eq!(check.found(), [entity(JOANNA)]);
+    assert_eq!(check.found(), [entity(JIVARA)]);
 }
 
 #[test]
 fn the_holders_own_denials_in_two_memories_contradict_its_premise() {
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
         &[
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![fact(JIVARA, SEE)]),
+            memory(vec![denied(about(VELK, HAVE, FERRETS))]),
+            memory(vec![denied(about(VELK, HAVE, FERRETS))]),
         ],
     );
     assert!(contradicted(&check), "{:?}", check.state());
@@ -307,24 +307,24 @@ fn the_holders_own_denials_in_two_memories_contradict_its_premise() {
 fn the_strongest_answering_memory_supporting_the_premise_is_never_outweighed() {
     // The affirmation holds from after both denials, so it ends them.
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
         &[
-            memory(vec![dated(about(NATE, HAVE, TURTLES), 30)]),
-            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 10)]),
-            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 20)]),
+            memory(vec![dated(about(VELK, HAVE, FERRETS), 30)]),
+            memory(vec![dated(denied(about(VELK, HAVE, FERRETS)), 10)]),
+            memory(vec![dated(denied(about(VELK, HAVE, FERRETS)), 20)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Supported);
     assert!(check.contested().is_empty());
     // A later denial ends the affirmation, and two denials contradict.
     let weaker = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
         &[
-            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 30)]),
-            memory(vec![dated(about(NATE, HAVE, TURTLES), 10)]),
-            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 20)]),
+            memory(vec![dated(denied(about(VELK, HAVE, FERRETS)), 30)]),
+            memory(vec![dated(about(VELK, HAVE, FERRETS), 10)]),
+            memory(vec![dated(denied(about(VELK, HAVE, FERRETS)), 20)]),
         ],
     );
     assert!(contradicted(&weaker), "{:?}", weaker.state());
@@ -333,11 +333,11 @@ fn the_strongest_answering_memory_supporting_the_premise_is_never_outweighed() {
 #[test]
 fn named_entities_no_role_tells_apart_are_never_contradicted_by_a_third_subject() {
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
         &[
-            memory(vec![about(JOANNA, HAVE, TURTLES)]),
-            memory(vec![about(JOANNA, HAVE, TURTLES)]),
+            memory(vec![about(JIVARA, HAVE, FERRETS)]),
+            memory(vec![about(JIVARA, HAVE, FERRETS)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::NoEvidence);
@@ -346,11 +346,11 @@ fn named_entities_no_role_tells_apart_are_never_contradicted_by_a_third_subject(
 #[test]
 fn a_claim_held_by_the_thing_itself_is_no_evidence_for_the_holder() {
     let check = judged(
-        &cue(&[CAROLINE, POTTERY_CLASS]),
-        &role(&[CAROLINE], &[POTTERY_CLASS], Some(SIGN_UP_FOR)),
+        &cue(&[CORAVINE, WEAVING_CLASS]),
+        &role(&[CORAVINE], &[WEAVING_CLASS], Some(SIGN_UP_FOR)),
         &[
-            memory(vec![about(POTTERY_CLASS, SIGN_UP_FOR, POTTERY_CLASS)]),
-            memory(vec![fact(POTTERY_CLASS, SIGN_UP_FOR)]),
+            memory(vec![about(WEAVING_CLASS, SIGN_UP_FOR, WEAVING_CLASS)]),
+            memory(vec![fact(WEAVING_CLASS, SIGN_UP_FOR)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::NoEvidence);
@@ -359,11 +359,11 @@ fn a_claim_held_by_the_thing_itself_is_no_evidence_for_the_holder() {
 
 #[test]
 fn a_cue_naming_no_entity_or_nothing_beyond_its_names_is_not_judged() {
-    let evidence = [memory(vec![about(NATE, HAVE, TURTLES)])];
+    let evidence = [memory(vec![about(VELK, HAVE, FERRETS)])];
     assert!(PremiseCheck::judge(&cue(&[]), &unplaced(&[], Some(HAVE)), &evidence).is_none());
-    assert!(PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], None), &evidence).is_none());
+    assert!(PremiseCheck::judge(&cue(&[VELK]), &unplaced(&[VELK], None), &evidence).is_none());
     assert!(
-        PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], Some(HAVE)), &evidence).is_some()
+        PremiseCheck::judge(&cue(&[VELK]), &unplaced(&[VELK], Some(HAVE)), &evidence).is_some()
     );
 }
 
@@ -451,7 +451,7 @@ fn two_named_things_no_answering_memory_holds_have_no_evidence() {
         &unplaced(&[MOMA, MET], None),
         &[
             memory(vec![about(SPEAKER, VISIT, BROOKLYN)]),
-            memory(vec![fact(JOANNA, SEE)]),
+            memory(vec![fact(JIVARA, SEE)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::NoEvidence);
@@ -460,14 +460,14 @@ fn two_named_things_no_answering_memory_holds_have_no_evidence() {
 
 #[test]
 fn denials_in_two_memories_contradict_a_presupposed_holding() {
-    // "How long has Nate had his turtles?" over memories saying he never had.
+    // "How long has Velk had his ferrets?" over memories saying he never had.
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &unplaced(&[NATE, TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &unplaced(&[VELK, FERRETS], None),
         &[
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![fact(JIVARA, SEE)]),
+            memory(vec![denied(about(VELK, HAVE, FERRETS))]),
+            memory(vec![denied(about(VELK, HAVE, FERRETS))]),
         ],
     );
     assert!(contradicted(&check), "{:?}", check.state());
@@ -476,21 +476,21 @@ fn denials_in_two_memories_contradict_a_presupposed_holding() {
 
 #[test]
 fn a_stated_relation_between_two_placed_names_is_judged_by_its_direction() {
-    // "Does Caroline mentor Melanie?": Caroline is the subject, Melanie the
+    // "Does Coravine mentor Veyrana?": Coravine is the subject, Veyrana the
     // object.
-    let premise = cue(&[CAROLINE, MELANIE]);
-    let elements = role(&[CAROLINE], &[MELANIE], Some(MENTOR));
+    let premise = cue(&[CORAVINE, VEYRANA]);
+    let elements = role(&[CORAVINE], &[VEYRANA], Some(MENTOR));
     let stated = judged(
         &premise,
         &elements,
-        &[memory(vec![about(CAROLINE, MENTOR, MELANIE)])],
+        &[memory(vec![about(CORAVINE, MENTOR, VEYRANA)])],
     );
     assert_eq!(stated.state(), PremiseState::Supported);
-    assert_eq!(stated.found(), [entity(CAROLINE)]);
+    assert_eq!(stated.found(), [entity(CORAVINE)]);
     let reversed = judged(
         &premise,
         &elements,
-        &[memory(vec![about(MELANIE, MENTOR, CAROLINE)])],
+        &[memory(vec![about(VEYRANA, MENTOR, CORAVINE)])],
     );
     assert_eq!(reversed.state(), PremiseState::NoEvidence);
 }
@@ -560,19 +560,19 @@ fn an_affirmed_and_a_denied_claim_nothing_orders_contest_the_premise_and_name_bo
 
 #[test]
 fn a_named_holders_own_affirmation_and_denial_on_one_day_contest_its_premise() {
-    // "How long has Nate had his turtles?" over "Nate has turtles" and "Nate
-    // never had turtles", said the same day.
+    // "How long has Velk had his ferrets?" over "Velk has ferrets" and "Velk
+    // never had ferrets", said the same day.
     let check = judged(
-        &cue(&[NATE, TURTLES]),
-        &role(&[NATE], &[TURTLES], None),
+        &cue(&[VELK, FERRETS]),
+        &role(&[VELK], &[FERRETS], None),
         &[
-            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 5)]),
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![dated(about(NATE, HAVE, TURTLES), 5)]),
+            memory(vec![dated(denied(about(VELK, HAVE, FERRETS)), 5)]),
+            memory(vec![fact(JIVARA, SEE)]),
+            memory(vec![dated(about(VELK, HAVE, FERRETS), 5)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Contested);
-    assert_eq!(check.found(), [entity(NATE)]);
+    assert_eq!(check.found(), [entity(VELK)]);
     assert_eq!(check.contested().len(), 2);
 }
 
@@ -580,12 +580,12 @@ fn a_named_holders_own_affirmation_and_denial_on_one_day_contest_its_premise() {
 fn a_denied_property_value_contests_only_the_same_comparable_value() {
     let property = |value| Claim {
         value,
-        ..fact(NATE, HAVE)
+        ..fact(VELK, HAVE)
     };
     let literal = |text| Value::Literal(Literal::normalized(text).unwrap());
     for (given, other) in [
-        (about(NATE, HAVE, TURTLES), about(NATE, HAVE, SCREENPLAY)),
-        (measured(NATE, HAVE, 5), measured(NATE, HAVE, 10)),
+        (about(VELK, HAVE, FERRETS), about(VELK, HAVE, MANUSCRIPT)),
+        (measured(VELK, HAVE, 5), measured(VELK, HAVE, 10)),
         (property(literal("automatic")), property(literal("manual"))),
         (property(Value::Flag(true)), property(Value::Flag(false))),
         (
@@ -601,8 +601,8 @@ fn a_denied_property_value_contests_only_the_same_comparable_value() {
             single: true,
             ..denied(other)
         };
-        let elements = role(&[NATE], &[], Some(HAVE));
-        let check = |claims: &[Evidence]| judged(&cue(&[NATE]), &elements, claims);
+        let elements = role(&[VELK], &[], Some(HAVE));
+        let check = |claims: &[Evidence]| judged(&cue(&[VELK]), &elements, claims);
         for claims in [
             vec![memory(vec![affirmed.clone(), denied_other.clone()])],
             vec![
@@ -613,7 +613,7 @@ fn a_denied_property_value_contests_only_the_same_comparable_value() {
         ] {
             let result = check(&claims);
             assert_eq!(result.state(), PremiseState::Supported);
-            assert_eq!(result.found(), [entity(NATE)]);
+            assert_eq!(result.found(), [entity(VELK)]);
             assert!(result.contested().is_empty());
             assert_eq!(result.claims()[0].statement(), affirmed.statement);
         }
@@ -698,17 +698,17 @@ fn an_act_held_only_as_an_intent_has_no_evidence() {
     }
     // A holder's intent never supports the holder's premise.
     let held = judged(
-        &cue(&[NATE, TURTLES]),
-        &role(&[NATE], &[TURTLES], None),
-        &[memory(vec![intended(about(NATE, HAVE, TURTLES))])],
+        &cue(&[VELK, FERRETS]),
+        &role(&[VELK], &[FERRETS], None),
+        &[memory(vec![intended(about(VELK, HAVE, FERRETS))])],
     );
     assert_eq!(held.state(), PremiseState::NoEvidence);
 }
 
 #[test]
 fn an_advised_or_possible_claim_never_supports_or_contradicts_a_premise() {
-    // Ticket "Consider integrating the login module", chat "Nate might get
-    // turtles" and "Nate might not keep the turtles": stored as modal claims,
+    // Ticket "Consider integrating the login module", chat "Velk might get
+    // ferrets" and "Velk might not keep the ferrets": stored as modal claims,
     // evidence of what was said and never of what holds.
     for modality in [ClaimModality::Recommended, ClaimModality::Possible] {
         let modal = |claim: Claim| Claim { modality, ..claim };
@@ -719,17 +719,17 @@ fn an_advised_or_possible_claim_never_supports_or_contradicts_a_premise() {
         );
         assert_eq!(advised.state(), PremiseState::NoEvidence, "{modality:?}");
         let held = judged(
-            &cue(&[NATE, TURTLES]),
-            &role(&[NATE], &[TURTLES], None),
-            &[memory(vec![modal(about(NATE, HAVE, TURTLES))])],
+            &cue(&[VELK, FERRETS]),
+            &role(&[VELK], &[FERRETS], None),
+            &[memory(vec![modal(about(VELK, HAVE, FERRETS))])],
         );
         assert_eq!(held.state(), PremiseState::NoEvidence, "{modality:?}");
         let doubted = judged(
-            &cue(&[NATE, TURTLES]),
-            &role(&[NATE], &[TURTLES], None),
+            &cue(&[VELK, FERRETS]),
+            &role(&[VELK], &[FERRETS], None),
             &[
-                memory(vec![about(NATE, HAVE, TURTLES)]),
-                memory(vec![modal(denied(about(NATE, HAVE, TURTLES)))]),
+                memory(vec![about(VELK, HAVE, FERRETS)]),
+                memory(vec![modal(denied(about(VELK, HAVE, FERRETS)))]),
             ],
         );
         assert_eq!(doubted.state(), PremiseState::Supported, "{modality:?}");
@@ -765,16 +765,16 @@ fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
 
 #[test]
 fn one_presupposed_name_that_holds_claims_of_its_own_is_not_judged_without_a_relation() {
-    // "How long has Nate had his snakes?": Nate holds claims, so the cue asks
+    // "How long has Velk had his snakes?": Velk holds claims, so the cue asks
     // about a thing of his it does not place.
-    let evidence = [memory(vec![about(NATE, HAVE, TURTLES)])];
+    let evidence = [memory(vec![about(VELK, HAVE, FERRETS)])];
     assert_eq!(
-        PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], None), &evidence),
+        PremiseCheck::judge(&cue(&[VELK]), &unplaced(&[VELK], None), &evidence),
         None
     );
-    // The turtles are held, never holding: someone unnamed has them.
-    let turtles = judged(&cue(&[TURTLES]), &unplaced(&[TURTLES], None), &evidence);
-    assert_eq!(turtles.state(), PremiseState::Supported);
+    // The ferrets are held, never holding: someone unnamed has them.
+    let ferrets = judged(&cue(&[FERRETS]), &unplaced(&[FERRETS], None), &evidence);
+    assert_eq!(ferrets.state(), PremiseState::Supported);
 }
 
 #[test]
@@ -812,7 +812,7 @@ const DR_KIM: u8 = 53;
 const PUMP: u8 = 54;
 const MANUAL: u8 = 55;
 const CAROL: u8 = 56;
-const DAVE: u8 = 57;
+const DARO: u8 = 57;
 const FIRMWARE: u8 = 58;
 const PHARMACY: u8 = 59;
 const SHIPMENT: u8 = 60;
@@ -1455,7 +1455,7 @@ fn a_possessions_ties_hold_by_a_property_a_holding_or_a_relation_held_once_per_t
             about(CAROL, ASSIGNED, PUMP),
             Claim {
                 modality: ClaimModality::Possible,
-                ..about(DAVE, ASSIGNED, PUMP)
+                ..about(DARO, ASSIGNED, PUMP)
             },
             denied(about(DR_KIM, ASSIGNED, PUMP)),
             intended(about(DR_LEE, DEVICES, PUMP)),
@@ -1478,7 +1478,7 @@ fn a_possessions_ties_hold_by_a_property_a_holding_or_a_relation_held_once_per_t
                     ..holding(DR_LEE)
                 },
             ),
-            (MANUAL, holding(DAVE)),
+            (MANUAL, holding(DARO)),
         ],
         properties: vec![DEVICES, COVERS],
         exclusive: vec![ASSIGNED],
@@ -1507,7 +1507,7 @@ fn a_possessions_ties_hold_by_a_property_a_holding_or_a_relation_held_once_per_t
     };
     assert_eq!(possession(BOB).rivals(), Rivals::default());
     assert_eq!(
-        possession(DAVE).rivals(),
+        possession(DARO).rivals(),
         Rivals {
             excluding: entities(&[CAROL]),
             holding: entities(&[ALICE, BOB]),
@@ -1564,10 +1564,10 @@ fn unresolved(predicate: u32, object: u8) -> Unresolved {
 
 #[test]
 fn evidence_only_through_an_unresolved_reference_leaves_the_premise_unknown() {
-    // Clinical note: "Did Maria start metformin?" over "She started
+    // Clinical note: "Did Neria start metformin?" over "She started
     // metformin", nothing naming her, in each of two memories.
-    let premise = cue(&[MARIA, METFORMIN]);
-    let elements = role(&[MARIA], &[METFORMIN], Some(START));
+    let premise = cue(&[NERIA, METFORMIN]);
+    let elements = role(&[NERIA], &[METFORMIN], Some(START));
     let she = || {
         read_as(
             Extraction::Settled,
@@ -1606,7 +1606,7 @@ fn evidence_only_through_an_unresolved_reference_leaves_the_premise_unknown() {
         &elements,
         &[read_as(
             Extraction::Settled,
-            vec![about(MARIA, START, METFORMIN)],
+            vec![about(NERIA, START, METFORMIN)],
             vec![unresolved(START, METFORMIN)],
         )],
     );
@@ -1617,7 +1617,7 @@ fn evidence_only_through_an_unresolved_reference_leaves_the_premise_unknown() {
 fn a_claim_whose_subject_reference_is_unresolved_is_never_support() {
     // Clinical note: the store binds a subject the reference record marks
     // unresolved; the claim is read as no evidence about anyone.
-    let claim = about(MARIA, START, METFORMIN);
+    let claim = about(NERIA, START, METFORMIN);
     let held = MemoryEvidence::new(
         next_memory(),
         ExtractionState::Settled,
@@ -1634,8 +1634,8 @@ fn a_claim_whose_subject_reference_is_unresolved_is_never_support() {
     let evidence = Evidence::read(Ok(held), &Unrecorded);
     assert!(evidence.claims.is_empty());
     let check = judged(
-        &cue(&[MARIA, METFORMIN]),
-        &role(&[MARIA], &[METFORMIN], Some(START)),
+        &cue(&[NERIA, METFORMIN]),
+        &role(&[NERIA], &[METFORMIN], Some(START)),
         &[evidence],
     );
     assert_eq!(check.state(), PremiseState::Unknown(Unknown::Unresolved));
@@ -1783,13 +1783,13 @@ fn a_claim_read_from_the_store_takes_the_basis_its_memory_records() {
 
 #[test]
 fn a_single_valued_property_holding_another_value_contradicts_the_premise_by_value() {
-    // Clinical note: "Is Maria's dose 20 mg?" over "Maria's dose is 10 mg".
+    // Clinical note: "Is Neria's dose 20 mg?" over "Neria's dose is 10 mg".
     let premise = PremiseCue {
         values: vec![Quantity::Integer(20)],
-        ..cue(&[MARIA])
+        ..cue(&[NERIA])
     };
-    let elements = role(&[MARIA], &[], Some(DOSE));
-    let ten = memory(vec![measured(MARIA, DOSE, 10)]);
+    let elements = role(&[NERIA], &[], Some(DOSE));
+    let ten = memory(vec![measured(NERIA, DOSE, 10)]);
     let statement = ten.claims[0].statement;
     let check = judged(&premise, &elements, &[ten]);
     assert_eq!(
@@ -1811,12 +1811,12 @@ fn a_single_valued_property_holding_another_value_contradicts_the_premise_by_val
     // The same number as a decimal is the same value: supported.
     let decimal = PremiseCue {
         values: vec![Quantity::Decimal(10.0)],
-        ..cue(&[MARIA])
+        ..cue(&[NERIA])
     };
     let same = judged(
         &decimal,
         &elements,
-        &[memory(vec![measured(MARIA, DOSE, 10)])],
+        &[memory(vec![measured(NERIA, DOSE, 10)])],
     );
     assert_eq!(same.state(), PremiseState::Supported);
     // A relation that holds many values at once never contradicts by value.
@@ -1825,7 +1825,7 @@ fn a_single_valued_property_holding_another_value_contradicts_the_premise_by_val
         &elements,
         &[memory(vec![Claim {
             single: false,
-            ..measured(MARIA, DOSE, 10)
+            ..measured(NERIA, DOSE, 10)
         }])],
     );
     assert_eq!(many.state(), PremiseState::NoEvidence);
