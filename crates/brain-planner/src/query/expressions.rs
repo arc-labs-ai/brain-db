@@ -10,7 +10,10 @@ pub struct RelationOccurrence(pub u32);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TimeAxis {
+    /// The recorded image selected by the snapshot.
     Record,
+    /// The source's assertion time.
+    Asserted,
     Valid,
     Event,
     SaidAt,
@@ -84,6 +87,14 @@ impl TimeRange {
         Ok(Self { axis, start, end })
     }
 
+    pub fn said_at(start: Option<i64>, end: Option<i64>) -> Result<Self, BindingError> {
+        Self::new(
+            TimeAxis::SaidAt,
+            start.map(TimeAxis::said_at_key),
+            end.map(TimeAxis::said_at_key),
+        )
+    }
+
     pub fn axis(self) -> TimeAxis {
         self.axis
     }
@@ -107,6 +118,21 @@ impl TimeRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TimeForm {
+    Point,
+    Interval,
+}
+
+impl TimeForm {
+    fn scalar_type(self, axis: TimeAxis) -> ScalarType {
+        match self {
+            Self::Point => ScalarType::Time(axis),
+            Self::Interval => ScalarType::Interval(axis),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Scalar {
     Null(ScalarType),
@@ -119,9 +145,15 @@ pub enum Scalar {
     Identity(IdentityType, [u8; 16]),
     Time(TimeAxis, u64),
     Interval(TimeRange),
+    /// The source cannot establish whether this occurrence has a time value.
+    MissingTime(TimeAxis, TimeForm),
 }
 
 impl Scalar {
+    pub fn said_at(instant: i64) -> Self {
+        Self::Time(TimeAxis::SaidAt, TimeAxis::said_at_key(instant))
+    }
+
     pub fn scalar_type(&self) -> ScalarType {
         match self {
             Self::Null(kind) => *kind,
@@ -134,6 +166,7 @@ impl Scalar {
             Self::Identity(kind, _) => ScalarType::Identity(*kind),
             Self::Time(axis, _) => ScalarType::Time(*axis),
             Self::Interval(range) => ScalarType::Interval(range.axis()),
+            Self::MissingTime(axis, form) => form.scalar_type(*axis),
         }
     }
 
@@ -141,8 +174,17 @@ impl Scalar {
         matches!(self, Self::Null(_))
     }
 
+    pub fn require_derived(&self) -> Result<(), BindingError> {
+        if let Self::MissingTime(axis, _) = self {
+            return Err(BindingError::MissingTimeDerivation(*axis));
+        }
+        Ok(())
+    }
+
     /// Compare non-null values of the same orderable type.
     pub fn compare(&self, other: &Self) -> Result<Option<Ordering>, BindingError> {
+        self.require_derived()?;
+        other.require_derived()?;
         let kind = self.scalar_type();
         kind.require(other.scalar_type())?;
         kind.require_orderable()?;
@@ -165,6 +207,7 @@ pub struct Field {
     var: Var,
     kind: ScalarType,
     nullable: bool,
+    occurrence: Option<RelationOccurrence>,
 }
 
 impl Field {
@@ -173,6 +216,7 @@ impl Field {
             var,
             kind,
             nullable: false,
+            occurrence: None,
         }
     }
 
@@ -181,7 +225,19 @@ impl Field {
             var,
             kind,
             nullable: true,
+            occurrence: None,
         }
+    }
+
+    pub fn time(var: Var, occurrence: RelationOccurrence, axis: TimeAxis, form: TimeForm) -> Self {
+        Self {
+            occurrence: Some(occurrence),
+            ..Self::optional(var, form.scalar_type(axis))
+        }
+    }
+
+    pub fn occurrence(self) -> Option<RelationOccurrence> {
+        self.occurrence
     }
 
     pub fn var(self) -> Var {
@@ -251,10 +307,12 @@ impl Operand {
         &'a self,
         lookup: impl Fn(Var) -> Option<&'a Scalar>,
     ) -> Result<&'a Scalar, BindingError> {
-        match self {
-            Self::Field(var) => lookup(*var).ok_or(BindingError::Unbound(*var)),
-            Self::Literal(value) => Ok(value),
-        }
+        let value = match self {
+            Self::Field(var) => lookup(*var).ok_or(BindingError::Unbound(*var))?,
+            Self::Literal(value) => value,
+        };
+        value.require_derived()?;
+        Ok(value)
     }
 }
 
@@ -318,6 +376,91 @@ impl From<bool> for Truth {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UnknownTime {
+    #[default]
+    Exclude,
+    Include,
+}
+
+/// A hard time constraint over a named axis of one relation occurrence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OccurrenceTimePredicate {
+    occurrence: RelationOccurrence,
+    range: TimeRange,
+    form: TimeForm,
+    unknown: UnknownTime,
+}
+
+impl OccurrenceTimePredicate {
+    pub fn new(
+        occurrence: RelationOccurrence,
+        range: TimeRange,
+        form: TimeForm,
+    ) -> Result<Self, BindingError> {
+        if range.axis() == TimeAxis::Record {
+            return Err(BindingError::RecordTimePredicate);
+        }
+        Ok(Self {
+            occurrence,
+            range,
+            form,
+            unknown: UnknownTime::default(),
+        })
+    }
+
+    pub fn with_unknown(mut self, unknown: UnknownTime) -> Self {
+        self.unknown = unknown;
+        self
+    }
+
+    pub fn occurrence(self) -> RelationOccurrence {
+        self.occurrence
+    }
+
+    pub fn axis(self) -> TimeAxis {
+        self.range.axis()
+    }
+
+    pub fn form(self) -> TimeForm {
+        self.form
+    }
+
+    pub fn range(self) -> TimeRange {
+        self.range
+    }
+
+    pub fn unknown_policy(self) -> UnknownTime {
+        self.unknown
+    }
+
+    fn check(self, field: Field) -> Result<(), BindingError> {
+        self.form
+            .scalar_type(self.axis())
+            .require(field.scalar_type())?;
+        if field.occurrence() != Some(self.occurrence) {
+            return Err(BindingError::TimeFieldOccurrence {
+                field: field.var(),
+                occurrence: self.occurrence,
+            });
+        }
+        Ok(())
+    }
+
+    fn evaluate(self, value: &Scalar) -> Result<Truth, BindingError> {
+        self.form
+            .scalar_type(self.axis())
+            .require(value.scalar_type())?;
+        value.require_derived()?;
+        Ok(match value {
+            Scalar::Time(_, point) => Truth::from(self.range.contains(*point)),
+            Scalar::Interval(other) => Truth::from(self.range.overlaps(*other)),
+            Scalar::Null(_) if self.unknown == UnknownTime::Include => Truth::True,
+            _ => Truth::Unknown,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Expr {
     Test(Operand),
@@ -325,6 +468,7 @@ pub enum Expr {
     IsNull(Operand),
     Contains(TimeRange, Operand),
     Overlaps(TimeRange, Operand),
+    OccurrenceTime(OccurrenceTimePredicate, Var),
     Not(Box<Self>),
     And(Box<[Self]>),
     Or(Box<[Self]>),
@@ -344,6 +488,7 @@ impl Expr {
             Self::Overlaps(range, value) => {
                 ScalarType::Interval(range.axis()).require(value.scalar_type(shape)?)
             }
+            Self::OccurrenceTime(predicate, field) => predicate.check(shape.field(*field)?),
             Self::Not(expr) => expr.check(shape),
             Self::And(exprs) | Self::Or(exprs) => {
                 exprs.iter().try_for_each(|expr| expr.check(shape))
@@ -402,6 +547,10 @@ impl Expr {
                     Scalar::Interval(other) => Truth::from(range.overlaps(*other)),
                     _ => Unknown,
                 })
+            }
+            Self::OccurrenceTime(predicate, field) => {
+                let value = lookup(*field).ok_or(BindingError::Unbound(*field))?;
+                Ok(predicate.evaluate(value)?)
             }
             Self::Not(expr) => Ok(match expr.eval(lookup, charge)? {
                 False => True,
@@ -471,4 +620,13 @@ pub enum BindingError {
     InvalidRange,
     #[error("floating-point bindings must be finite")]
     NonFinite,
+    #[error("record time selects a snapshot")]
+    RecordTimePredicate,
+    #[error("time field {field:?} does not belong to {occurrence:?}")]
+    TimeFieldOccurrence {
+        field: Var,
+        occurrence: RelationOccurrence,
+    },
+    #[error("derivation coverage is missing for the {0:?} time axis")]
+    MissingTimeDerivation(TimeAxis),
 }

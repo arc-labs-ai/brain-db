@@ -151,6 +151,15 @@ impl ReadSource {
         if name.trim().is_empty() {
             return Err(RowPlanError::UnnamedSource);
         }
+        for field in shape.fields() {
+            if field.occurrence().is_some_and(|owner| owner != occurrence) {
+                return Err(BindingError::TimeFieldOccurrence {
+                    field: field.var(),
+                    occurrence,
+                }
+                .into());
+            }
+        }
         check_order(&shape, &order)?;
         Ok(Self {
             name,
@@ -231,6 +240,7 @@ impl ReadSource {
         }
         let field = self.shape.field(var)?;
         field.scalar_type().require(value.scalar_type())?;
+        value.require_derived()?;
         if value.is_null() {
             return Err(BindingError::NullBinding(var).into());
         }

@@ -4,6 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
+#[path = "bind_intent.rs"]
+mod intent;
+pub use intent::{
+    DeclaredHop, DeclaredOccurrence, IntentError, RequiredIntent, RequiredProjection,
+};
+
 #[path = "bind_event.rs"]
 mod event;
 pub use event::{
@@ -13,15 +19,16 @@ pub use event::{
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
 use super::{
-    AnswerTypeCandidate, LinkEnd, RecallSlotStatus, RecallSlots, RecallTimeConstraint,
-    SaidAtWindow, SlotResolution,
+    AnswerTypeCandidate, BindingCandidates, BindingStop, BindingUnavailable, GroundedCell, LinkEnd,
+    RecallSlotStatus, RecallSlots, RecallTimeConstraint, SaidAtWindow, SlotIntent, SlotResolution,
+    SlotStop,
 };
 use crate::query::{
     AggregateExpr, CandidateCoverage, ClaimCell, Comparison, Depth, Direction, EvidenceProjection,
-    Expansion, Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, Operand, PathSemantics,
-    Projection, QueryScope, ReadSource, RelationOccurrence, RowOperator, RowPlan, RowPlanError,
-    RowPredicateSummary, RowShape, Scalar, ScalarType, SeekConstraint, SortDirection, SortKey,
-    TimeAxis, TimeRange, Var,
+    Expansion, Expr, Field, IdentityType, JoinKey, JoinKind, NullOrder, OccurrenceTimePredicate,
+    Operand, PathSemantics, Projection, QueryScope, ReadSource, RelationOccurrence, RowOperator,
+    RowPlan, RowPlanError, RowPredicateSummary, RowShape, Scalar, ScalarType, SeekConstraint,
+    SortDirection, SortKey, TimeAxis, TimeForm, TimeRange, UnknownTime, Var,
 };
 
 /// An inventory witness for one operand, vocabulary sense and stored endpoint.
@@ -92,8 +99,7 @@ impl BoundSpan {
     }
 }
 
-/// Cue evidence selects an existing response projection. Alternatives retain
-/// their own witnesses and must not be joined to one another.
+/// Row projections used by ranked discovery and its evidence lanes.
 #[derive(Debug, Eq, PartialEq)]
 pub enum CueProjection {
     Ranked,
@@ -102,8 +108,18 @@ pub enum CueProjection {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+pub enum BindingOutcome {
+    Bound(RequiredIntent),
+    RankedDiscovery,
+    Ambiguous(BindingCandidates),
+    Stopped(BindingStop),
+    Unavailable(BindingUnavailable),
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub struct BoundRecall {
     cue: CueProjection,
+    outcome: BindingOutcome,
     said_at: Option<RowPlan>,
     record_as_of: Option<u64>,
 }
@@ -112,9 +128,37 @@ impl BoundRecall {
     pub fn ranked() -> Self {
         Self {
             cue: CueProjection::Ranked,
+            outcome: BindingOutcome::RankedDiscovery,
             said_at: None,
             record_as_of: None,
         }
+    }
+
+    pub fn declared_cell(
+        scope: QueryScope,
+        cell: &ClaimCell,
+        record_as_of: Option<u64>,
+    ) -> Result<Self, RowPlanError> {
+        Ok(Self::declared(
+            RequiredIntent::one(RequiredProjection::Claims, bind_cell(scope, cell)?)?,
+            record_as_of,
+        ))
+    }
+
+    pub fn declared(intent: RequiredIntent, record_as_of: Option<u64>) -> Self {
+        Self {
+            outcome: BindingOutcome::Bound(intent),
+            record_as_of,
+            ..Self::ranked()
+        }
+    }
+
+    pub fn outcome(&self) -> &BindingOutcome {
+        &self.outcome
+    }
+
+    pub fn into_outcome(self) -> BindingOutcome {
+        self.outcome
     }
 
     pub fn cue(&self) -> &CueProjection {
@@ -145,13 +189,21 @@ impl RecallInputs<'_> {
     pub fn bind(self, scope: QueryScope) -> Result<BoundRecall, RowPlanError> {
         let time = self.slots.time().resolved().copied().unwrap_or_default();
         let eligible = self.slots.filter() != RowPredicateSummary::Contradictory;
+        let record_as_of = self.record_as_of.or(time.record_as_of_unix_nanos);
         let mut binder = Binder {
             scope,
             time,
             work: self.work,
             until: self.until,
         };
+        let outcome = if eligible {
+            binder.required(self.slots.intent(scope)?, record_as_of)?
+        } else {
+            BindingOutcome::RankedDiscovery
+        };
+        binder.work = self.work;
         Ok(BoundRecall {
+            outcome,
             cue: if eligible {
                 binder.cue(self.slots, self.paths)?
             } else {
@@ -162,9 +214,31 @@ impl RecallInputs<'_> {
                 .filter(|_| eligible)
                 .map(|window| binder.said_at(window))
                 .transpose()?,
-            record_as_of: self.record_as_of.or(time.record_as_of_unix_nanos),
+            record_as_of,
         })
     }
+}
+
+pub fn bind_slot_intent(
+    scope: QueryScope,
+    time: RecallTimeConstraint,
+    intent: &SlotIntent,
+    work: usize,
+    until: Instant,
+) -> Result<BoundRecall, RowPlanError> {
+    let record_as_of = time.record_as_of_unix_nanos;
+    let outcome = Binder {
+        scope,
+        time,
+        work,
+        until,
+    }
+    .required(intent, record_as_of)?;
+    Ok(BoundRecall {
+        record_as_of,
+        outcome,
+        ..BoundRecall::ranked()
+    })
 }
 
 /// A declared cell supplies both keys independently of any cue or inventory result.
@@ -209,7 +283,7 @@ pub fn bind_members(
     member_ordered: bool,
     count: bool,
 ) -> Result<RowPlan, RowPlanError> {
-    let first = member_field(ranged[0]);
+    let first = member_field(*ranged.first().ok_or(RowPlanError::EmptyKey)?);
     let mut input = None;
     for &span in ranged {
         let member = member_field(span);
@@ -292,6 +366,70 @@ struct Binder {
 }
 
 impl Binder {
+    fn required(
+        &mut self,
+        intent: &SlotIntent,
+        record_as_of: Option<u64>,
+    ) -> Result<BindingOutcome, RowPlanError> {
+        Ok(match intent {
+            SlotIntent::Grounded(_) if record_as_of.is_some() => {
+                BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary)
+            }
+            SlotIntent::Grounded(cell) => {
+                if cell.scope() != self.scope {
+                    return Err(RowPlanError::ScopeMismatch);
+                }
+                let work = cell.senses().len();
+                if Instant::now() >= self.until {
+                    BindingOutcome::Stopped(BindingStop::Plan(SlotStop::Deadline))
+                } else if !self.spend(work) {
+                    let reason = if Instant::now() >= self.until {
+                        SlotStop::Deadline
+                    } else {
+                        SlotStop::WorkLimit
+                    };
+                    BindingOutcome::Stopped(BindingStop::Plan(reason))
+                } else {
+                    let plan = self.grounded_cell(cell)?;
+                    BindingOutcome::Bound(RequiredIntent::one(RequiredProjection::Claims, plan)?)
+                }
+            }
+            SlotIntent::Discovery => BindingOutcome::RankedDiscovery,
+            SlotIntent::Ambiguous(candidates) => BindingOutcome::Ambiguous(candidates.clone()),
+            SlotIntent::Stopped(reason) => BindingOutcome::Stopped(*reason),
+            SlotIntent::Unavailable(reason) => BindingOutcome::Unavailable(*reason),
+        })
+    }
+
+    fn grounded_cell(&self, cell: &GroundedCell) -> Result<RowPlan, RowPlanError> {
+        let fields = ClaimFields::at(cell.occurrence());
+        let endpoints = cell.endpoints();
+        let constraints = [
+            (fields.subject, endpoints.subject()),
+            (fields.object, endpoints.object()),
+        ];
+        let claims = filter(
+            self.scope,
+            senses_predicate(fields, cell.senses().iter().copied()),
+            fields.scan(self.scope)?,
+        )?;
+        let claims =
+            constraints
+                .iter()
+                .try_fold(claims, |input, (field, entity)| match entity {
+                    Some(entity) => filter(self.scope, equal(*field, entity_value(*entity)), input),
+                    None => Ok(input),
+                })?;
+        let claims = self.event_filter(fields, claims, UnknownTime::Exclude)?;
+        let answer = if endpoints.subject().is_some() {
+            fields.object
+        } else {
+            fields.subject
+        };
+        let claims = self.class_filter(answer, cell.class(), claims)?;
+        project(self.scope, claims, vec![fields.claim, answer])
+    }
+
     fn cue(&mut self, slots: &RecallSlots, paths: bool) -> Result<CueProjection, RowPlanError> {
         if slots.status() != RecallSlotStatus::Complete
             || slots
@@ -445,7 +583,7 @@ impl Binder {
             None => span.literal_predicate(fields),
         };
         let claims = filter(self.scope, constraint, fields.scan(self.scope)?)?;
-        let claims = self.event_filter(fields, claims)?;
+        let claims = self.event_filter(fields, claims, UnknownTime::Include)?;
         let claims = self.class_filter(exit, class, claims)?;
         project(self.scope, claims, vec![fields.claim, exit])
     }
@@ -499,7 +637,7 @@ impl Binder {
             span.literal_predicate(fields)
         };
         let claims = filter(self.scope, predicate, fields.scan(self.scope)?)?;
-        let claims = self.event_filter(fields, claims)?;
+        let claims = self.event_filter(fields, claims, UnknownTime::Include)?;
         let input = RowPlan::new(
             self.scope,
             RowOperator::Join {
@@ -524,20 +662,21 @@ impl Binder {
         project(self.scope, input, vec![fields.claim, exit])
     }
 
-    fn event_filter(&self, fields: ClaimFields, input: RowPlan) -> Result<RowPlan, RowPlanError> {
+    fn event_filter(
+        &self,
+        fields: ClaimFields,
+        input: RowPlan,
+        unknown: UnknownTime,
+    ) -> Result<RowPlan, RowPlanError> {
         let Some(from) = self.time.event_from_unix_nanos else {
             return Ok(input);
         };
-        // The event boundary qualifies dated claims. Undated evidence still has a row.
+        let range = TimeRange::new(TimeAxis::Event, Some(from), None)?;
+        let predicate = OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Point)?
+            .with_unknown(unknown);
         filter(
             self.scope,
-            Expr::Or(Box::new([
-                Expr::IsNull(Operand::Field(fields.event)),
-                Expr::Contains(
-                    TimeRange::new(TimeAxis::Event, Some(from), None)?,
-                    Operand::Field(fields.event),
-                ),
-            ])),
+            Expr::OccurrenceTime(predicate, fields.event),
             input,
         )
     }
@@ -612,12 +751,8 @@ impl Binder {
             .spans()
             .iter()
             .map(|span| {
-                TimeRange::new(
-                    TimeAxis::SaidAt,
-                    span.from().map(TimeAxis::said_at_key),
-                    span.until().map(TimeAxis::said_at_key),
-                )
-                .map(|range| Expr::Contains(range, Operand::Field(said_at)))
+                TimeRange::said_at(span.from(), span.until())
+                    .map(|range| Expr::Contains(range, Operand::Field(said_at)))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let matches = filter(self.scope, any(predicates), scan)?;
@@ -693,7 +828,12 @@ impl ClaimFields {
                 Field::required(self.predicate, ScalarType::Unsigned),
                 Field::required(self.label, ScalarType::Text),
                 Field::optional(self.text, ScalarType::Text),
-                Field::optional(self.event, ScalarType::Time(TimeAxis::Event)),
+                Field::time(
+                    self.event,
+                    self.occurrence,
+                    TimeAxis::Event,
+                    TimeForm::Point,
+                ),
             ])?,
             Vec::new(),
         )?;

@@ -18,16 +18,18 @@ mod said_at_window;
 mod slots;
 pub use aggregate::AggregateOperator;
 pub use bind::{
-    bind_cell, bind_members, event_fields, member_field, BoundRecall, CueProjection,
-    EventDistinctProjection, EventOperand, EventOperation, EventOperator, EVENT_COUNT,
+    bind_cell, bind_members, event_fields, member_field, BindingOutcome, BoundRecall,
+    CueProjection, DeclaredHop, DeclaredOccurrence, EventDistinctProjection, EventOperand,
+    EventOperation, EventOperator, IntentError, RequiredIntent, RequiredProjection, EVENT_COUNT,
     MEMBER_TOTAL,
 };
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
-    text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, ReadInstant, RecallSlotInput,
+    text_subjects, AnswerSlot, AnswerTypeCandidate, BindingCandidates, BindingStop,
+    BindingUnavailable, EndpointBindings, GroundedCell, LinkEnd, ReadInstant, RecallSlotInput,
     RecallSlotStatus, RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
-    ScopedRecallInventory, SlotBindingPlan, SlotInventory, SlotRequest, SlotResolution, SlotStage,
-    SlotStop, SpelledRelation, StepEnds, StoredEntityClass, StoredValue, SubjectOperand,
+    ScopedRecallInventory, SlotBindingPlan, SlotIntent, SlotInventory, SlotRequest, SlotResolution,
+    SlotStage, SlotStop, SpelledRelation, StepEnds, StoredEntityClass, StoredValue, SubjectOperand,
     TraversalDirection, MAX_RELATION_SENSES,
 };
 

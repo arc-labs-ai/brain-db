@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use brain_core::{EntityId, EntityTypeId, PredicateId, SpaceId};
@@ -36,6 +37,8 @@ struct Space {
     relations: Vec<(&'static str, PredicateId)>,
     claims: Vec<(EntityId, PredicateId, Far)>,
     stated_literal: Option<(&'static str, PredicateId)>,
+    declarations: Vec<(PredicateId, EntityId, LinkEnd)>,
+    membership_probes: Cell<usize>,
 }
 
 impl Space {
@@ -89,6 +92,20 @@ impl SlotInventory for Space {
         })
     }
 
+    fn declared_ends(
+        &self,
+        predicate: PredicateId,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .declarations
+            .iter()
+            .filter_map(|&(sense, id, end)| (sense == predicate && id == entity).then_some(end))
+            .collect())
+    }
+
     fn relation_links(
         &self,
         senses: &[PredicateId],
@@ -96,6 +113,7 @@ impl SlotInventory for Space {
         _at: brain_metadata::ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        self.membership_probes.set(self.membership_probes.get() + 1);
         budget.probe()?;
         let mut links = Vec::new();
         for &(subject, sense, object) in &self.claims {
@@ -127,6 +145,7 @@ impl SlotInventory for Space {
         _at: brain_metadata::ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        self.membership_probes.set(self.membership_probes.get() + 1);
         budget.probe()?;
         Ok(self
             .stated_literal
@@ -230,6 +249,8 @@ fn space(domain: &Domain, literal_first: bool, both_join: bool) -> Space {
         relations: vec![(domain.first, first), (domain.pending, pending)],
         claims,
         stated_literal: None,
+        declarations: Vec::new(),
+        membership_probes: Cell::new(0),
     }
 }
 
@@ -625,4 +646,352 @@ fn capitalized(word: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
+}
+
+#[test]
+fn declared_empty_cells_bind_without_a_membership_probe() {
+    use super::{BindingOutcome, RequiredProjection};
+    use crate::plan::recall::SlotIntent;
+
+    for (size, senses, direction, name, cutoff) in [
+        (0, 1, LinkEnd::Subject, "林", None),
+        (0, 3, LinkEnd::Object, "ánu", Some(0)),
+        (1, 2, LinkEnd::Object, "rün", Some(12)),
+        (4, 1, LinkEnd::Subject, "koro", Some(19)),
+        (12, 3, LinkEnd::Subject, "sava", Some(u64::MAX)),
+    ] {
+        let cue = format!("{name} clasifica");
+        let mut inventory = Space {
+            names: vec![(name, entity(1), PERSON)],
+            relations: Vec::new(),
+            claims: Vec::new(),
+            stated_literal: None,
+            declarations: Vec::new(),
+            membership_probes: Cell::new(0),
+        };
+        for number in 1..=senses {
+            let sense = PredicateId::from(number);
+            inventory.relations.push(("clasifica", sense));
+            inventory.declarations.push((sense, entity(1), direction));
+        }
+        for number in 0..size {
+            inventory
+                .claims
+                .push((entity(number + 2), PredicateId::from(1), Far::Literal));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let bound = BoundQuery::new(
+            scope(),
+            Some(&cue),
+            None,
+            RowPredicateSummary::Unfiltered,
+            10,
+            deadline,
+        )
+        .unwrap();
+        let slots = RecallSlotInput::new(
+            scope(),
+            &inventory,
+            &cue,
+            brain_metadata::ReadInstant::at_unix_nanos(1),
+        )
+        .with_subject_hint("[]");
+        let SlotIntent::Grounded(cell) = slots.resolve_intent(&bound, deadline) else {
+            panic!("declared roles ground an empty cell");
+        };
+        assert_eq!(inventory.membership_probes.get(), 0);
+        assert_eq!(cell.senses().len(), senses as usize);
+        assert_eq!(
+            cell.endpoints().subject(),
+            (direction == LinkEnd::Subject).then(|| entity(1)),
+        );
+        assert_eq!(
+            cell.endpoints().object(),
+            (direction == LinkEnd::Object).then(|| entity(1)),
+        );
+        let planned = slots.bind_required(&bound, 10, deadline).unwrap();
+        assert_eq!(inventory.membership_probes.get(), 0);
+        let BindingOutcome::Bound(required) = planned.outcome() else {
+            panic!("expected a checked required cell");
+        };
+        assert_eq!(required.projection(), RequiredProjection::Claims);
+        assert_eq!(required.alternatives().len(), 1);
+        assert!(!required.alternatives()[0]
+            .contract()
+            .occurrences()
+            .is_empty());
+
+        let cell = ClaimCell::new(entity(1).to_bytes(), "catalog:classifies").unwrap();
+        let planned = BoundRecall::declared_cell(scope(), &cell, cutoff).unwrap();
+        assert_eq!(planned.record_as_of(), cutoff);
+        let BindingOutcome::Bound(required) = planned.outcome() else {
+            panic!("declared keys bind at every selected recorded cutoff");
+        };
+        assert!(matches!(
+            required.alternatives()[0].inputs()[0].operator(),
+            RowOperator::Seek { .. }
+        ));
+    }
+}
+
+#[test]
+fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
+    use super::{BindingOutcome, RecallInputs};
+    use crate::plan::recall::{BindingCandidates, BindingStop, BindingUnavailable, SlotStop};
+
+    let mut inventory = Space {
+        names: vec![("faro", entity(1), PERSON)],
+        relations: vec![
+            ("rango", PredicateId::from(1)),
+            ("rango", PredicateId::from(2)),
+        ],
+        claims: Vec::new(),
+        stated_literal: None,
+        declarations: vec![
+            (PredicateId::from(1), entity(1), LinkEnd::Subject),
+            (PredicateId::from(2), entity(1), LinkEnd::Object),
+        ],
+        membership_probes: Cell::new(0),
+    };
+    let cue = "faro rango";
+    let ambiguous = bind(&inventory, cue);
+    let BindingOutcome::Ambiguous(BindingCandidates::Endpoints(choices)) = ambiguous.outcome()
+    else {
+        panic!("different intended roles are ambiguous");
+    };
+    assert_eq!(choices.len(), 2);
+    inventory.declarations[1].2 = LinkEnd::Subject;
+    let stopped = bind_with(&inventory, cue, RecallTimeConstraint::default(), None, 1);
+    assert_eq!(
+        stopped.outcome(),
+        &BindingOutcome::Stopped(BindingStop::Plan(SlotStop::WorkLimit))
+    );
+    let historical = bind_with(
+        &inventory,
+        cue,
+        RecallTimeConstraint {
+            event_from_unix_nanos: None,
+            record_as_of_unix_nanos: Some(1),
+        },
+        None,
+        10,
+    );
+    assert_eq!(
+        historical.outcome(),
+        &BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary)
+    );
+
+    inventory.names.push(("faro", entity(2), THING));
+    let ambiguous = bind(&inventory, cue);
+    let BindingOutcome::Ambiguous(BindingCandidates::Entity(choices)) = ambiguous.outcome() else {
+        panic!("a homonym retains the distinct admitted identities");
+    };
+    assert_eq!(choices, &[entity(1), entity(2)]);
+    let malformed = bind(&inventory, "'[{}]'");
+    assert_eq!(malformed.outcome(), &BindingOutcome::RankedDiscovery);
+
+    let deadline = Instant::now();
+    let query = BoundQuery::new(
+        scope(),
+        Some(cue),
+        None,
+        RowPredicateSummary::Unfiltered,
+        10,
+        deadline + Duration::from_secs(60),
+    )
+    .unwrap();
+    let slots = RecallSlotInput::new(
+        scope(),
+        &inventory,
+        cue,
+        brain_metadata::ReadInstant::at_unix_nanos(1),
+    )
+    .resolve_until(&query, deadline)
+    .unwrap();
+    let interrupted = RecallInputs {
+        slots: &slots,
+        said_at: None,
+        record_as_of: None,
+        paths: true,
+        work: 10,
+        until: deadline,
+    }
+    .bind(scope())
+    .unwrap();
+    assert!(matches!(
+        interrupted.outcome(),
+        BindingOutcome::Stopped(BindingStop::Slot {
+            reason: SlotStop::Deadline,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn hard_time_predicates_keep_axis_boundaries_and_unknowns() {
+    use super::{DeclaredHop, DeclaredOccurrence, RequiredIntent, RequiredProjection};
+    use crate::query::{
+        BindingError, EvidenceProjection, Field, IdentityType, OccurrenceTimePredicate,
+        PathSemantics, ReadSource, RelationOccurrence, RowShape, TimeForm, TimeRange, UnknownTime,
+    };
+
+    let first = RelationOccurrence(9);
+    let second = RelationOccurrence(3);
+    let axis = TimeAxis::SaidAt;
+    let form = TimeForm::Point;
+    let signed = TimeRange::said_at(Some(-9), Some(0)).unwrap();
+    let predicate = OccurrenceTimePredicate::new(first, signed, form).unwrap();
+    let said_at = Var(3);
+    let event = Var(8);
+    let test = Expr::OccurrenceTime(predicate, said_at);
+    for (instant, expected) in [
+        (i64::MIN, Truth::False),
+        (-10, Truth::False),
+        (-9, Truth::True),
+        (-1, Truth::True),
+        (0, Truth::False),
+        (i64::MAX, Truth::False),
+    ] {
+        let instant = Scalar::said_at(instant);
+        assert_eq!(test.evaluate(|_| Some(&instant)), Ok(expected));
+    }
+    let unknown = Scalar::Null(ScalarType::Time(axis));
+    assert_eq!(test.evaluate(|_| Some(&unknown)), Ok(Truth::Unknown));
+    let includes = Expr::OccurrenceTime(predicate.with_unknown(UnknownTime::Include), said_at);
+    assert_eq!(includes.evaluate(|_| Some(&unknown)), Ok(Truth::True));
+    let missing = Scalar::MissingTime(axis, form);
+    assert_eq!(
+        includes.evaluate(|_| Some(&missing)),
+        Err(BindingError::MissingTimeDerivation(axis))
+    );
+
+    let range = TimeRange::new(TimeAxis::Valid, Some(12), None).unwrap();
+    let validity = Expr::OccurrenceTime(
+        OccurrenceTimePredicate::new(second, range, TimeForm::Interval).unwrap(),
+        event,
+    );
+    for (start, end, expected) in [
+        (None, Some(12), Truth::False),
+        (None, Some(13), Truth::True),
+        (Some(3), None, Truth::True),
+        (None, None, Truth::True),
+        (Some(12), Some(13), Truth::True),
+    ] {
+        let interval = Scalar::Interval(TimeRange::new(TimeAxis::Valid, start, end).unwrap());
+        assert_eq!(validity.evaluate(|_| Some(&interval)), Ok(expected));
+    }
+    for axis in [TimeAxis::Asserted, TimeAxis::Event] {
+        let range = TimeRange::new(axis, None, Some(21)).unwrap();
+        let test = Expr::OccurrenceTime(
+            OccurrenceTimePredicate::new(second, range, form).unwrap(),
+            event,
+        );
+        let before = Scalar::Time(axis, 20);
+        let boundary = Scalar::Time(axis, 21);
+        assert_eq!(test.evaluate(|_| Some(&before)), Ok(Truth::True));
+        assert_eq!(test.evaluate(|_| Some(&boundary)), Ok(Truth::False));
+    }
+    let record = TimeRange::new(TimeAxis::Record, Some(1), None).unwrap();
+    assert_eq!(
+        OccurrenceTimePredicate::new(first, record, form),
+        Err(BindingError::RecordTimePredicate),
+    );
+
+    let [start, intermediate, entry, terminal] = [Var(1), Var(2), Var(5), Var(6)];
+    let entity_type = ScalarType::Identity(IdentityType::Entity);
+    let scan = |name, id, fields| {
+        RowPlan::new(
+            scope(),
+            RowOperator::Scan(
+                ReadSource::new(name, id, RowShape::new(fields).unwrap(), Vec::new()).unwrap(),
+            ),
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let first_scan = || {
+        scan(
+            "initial",
+            first,
+            vec![
+                Field::required(start, entity_type),
+                Field::required(intermediate, entity_type),
+                Field::time(said_at, first, TimeAxis::SaidAt, form),
+            ],
+        )
+    };
+    let second_scan = scan(
+        "terminal",
+        second,
+        vec![
+            Field::required(entry, entity_type),
+            Field::required(terminal, ScalarType::Integer),
+            Field::time(event, second, TimeAxis::Valid, TimeForm::Interval),
+            Field::time(said_at, second, TimeAxis::SaidAt, form),
+        ],
+    );
+    assert!(matches!(
+        DeclaredOccurrence::new(second_scan)
+            .unwrap()
+            .time(said_at, predicate),
+        Err(crate::query::RowPlanError::Binding(
+            BindingError::TimeFieldOccurrence { .. }
+        )),
+    ));
+    let predicate_field = Var(7);
+    let next = |sense| {
+        let source = scan(
+            "terminal",
+            second,
+            vec![
+                Field::required(entry, entity_type),
+                Field::required(terminal, ScalarType::Integer),
+                Field::required(predicate_field, ScalarType::Unsigned),
+                Field::time(event, second, TimeAxis::Valid, TimeForm::Interval),
+            ],
+        );
+        DeclaredOccurrence::new(source)
+            .unwrap()
+            .constrain(validity.clone())
+            .unwrap()
+            .bind(terminal, Scalar::Integer(-11))
+            .unwrap()
+            .bind(predicate_field, Scalar::Unsigned(sense))
+            .unwrap()
+            .orient(entry, terminal)
+            .unwrap()
+    };
+    let head = || {
+        DeclaredOccurrence::new(first_scan())
+            .unwrap()
+            .time(said_at, predicate)
+            .unwrap()
+            .bind(start, entity_value(entity(1)))
+            .unwrap()
+            .orient(start, intermediate)
+            .unwrap()
+    };
+    let branches = [1, 3, 11]
+        .into_iter()
+        .map(|sense| {
+            DeclaredHop::path(head(), [next(sense)], PathSemantics::Simple, vec![terminal]).unwrap()
+        })
+        .collect();
+    let required = RequiredIntent::new(RequiredProjection::Path, branches).unwrap();
+    assert_eq!(required.alternatives().len(), 3);
+    for alternative in required.alternatives() {
+        let RowOperator::Project(projection) = alternative.operator() else {
+            panic!("the path projects its own proof order");
+        };
+        assert_eq!(
+            projection.evidence,
+            EvidenceProjection::Occurrences(Box::new([first, second]))
+        );
+        let join = &alternative.inputs()[0];
+        assert_eq!(join.inputs()[0].contract().occurrences(), &[first]);
+        assert_eq!(join.inputs()[1].contract().occurrences(), &[second]);
+        let all = nodes(alternative);
+        assert!(all.iter().any(|node| matches!(node.operator(), RowOperator::Filter(Expr::OccurrenceTime(value, _)) if value.axis() == TimeAxis::SaidAt && value.occurrence() == first)));
+        assert!(all.iter().any(|node| matches!(node.operator(), RowOperator::Filter(Expr::OccurrenceTime(value, _)) if value.axis() == TimeAxis::Valid && value.occurrence() == second)));
+    }
 }

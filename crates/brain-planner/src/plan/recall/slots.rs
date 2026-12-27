@@ -4,14 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use brain_core::{word_ranges, EntityId, PredicateId};
+use brain_core::{word_ranges, EntityId, EntityTypeId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
 };
 
-use super::bind::{BoundSpan, EndpointRole};
+use super::bind::{bind_slot_intent, BoundSpan, EndpointRole};
+use super::BoundRecall;
 use crate::query::{BoundQuery, QueryScope, RowPlanError, RowPredicateSummary};
 
 pub use brain_metadata::relation::traversal::TraversalDirection;
@@ -421,6 +422,84 @@ impl SlotStop {
     }
 }
 
+/// Candidate values remain attached to the unresolved slot, with no Cartesian product.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindingCandidates {
+    Entity(Vec<EntityId>),
+    Class(Vec<AnswerTypeCandidate>),
+    Endpoints(Vec<EndpointBindings>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct EndpointBindings {
+    subject: Option<EntityId>,
+    object: Option<EntityId>,
+}
+
+impl EndpointBindings {
+    pub fn subject(self) -> Option<EntityId> {
+        self.subject
+    }
+
+    pub fn object(self) -> Option<EntityId> {
+        self.object
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroundedCell {
+    scope: QueryScope,
+    occurrence: usize,
+    endpoints: EndpointBindings,
+    senses: Vec<PredicateId>,
+    class: Option<EntityTypeId>,
+}
+
+impl GroundedCell {
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    pub fn occurrence(&self) -> usize {
+        self.occurrence
+    }
+
+    pub fn endpoints(&self) -> EndpointBindings {
+        self.endpoints
+    }
+
+    pub fn senses(&self) -> &[PredicateId] {
+        &self.senses
+    }
+
+    pub fn class(&self) -> Option<EntityTypeId> {
+        self.class
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingStop {
+    Slot { stage: SlotStage, reason: SlotStop },
+    Plan(SlotStop),
+    InputLimit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingUnavailable {
+    Inventory,
+    HistoricalVocabulary,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SlotIntent {
+    #[default]
+    Discovery,
+    Grounded(GroundedCell),
+    Ambiguous(BindingCandidates),
+    Stopped(BindingStop),
+    Unavailable(BindingUnavailable),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecallSlots {
     subjects: Vec<SubjectOperand>,
@@ -433,6 +512,7 @@ pub struct RecallSlots {
     value_terms: Vec<String>,
     binding_spans: Vec<BoundSpan>,
     binding_scope: Option<QueryScope>,
+    intent: SlotIntent,
 }
 
 impl RecallSlots {
@@ -455,7 +535,13 @@ impl RecallSlots {
             value_terms: Vec::new(),
             binding_spans: Vec::new(),
             binding_scope: None,
+            intent: SlotIntent::Discovery,
         }
+    }
+
+    pub fn intent(&self, scope: QueryScope) -> Result<&SlotIntent, RowPlanError> {
+        self.binding_spans(scope)?;
+        Ok(&self.intent)
     }
 
     /// A path can ground relations absent from the directly joined cue spans.
@@ -583,6 +669,16 @@ pub trait SlotInventory {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError>;
 
+    /// Endpoint roles permitted by admitted schema, independent of current claim membership.
+    fn declared_ends(
+        &self,
+        _predicate: PredicateId,
+        _entity: EntityId,
+        _budget: &mut InventoryBudget,
+    ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
+        Ok(Vec::new())
+    }
+
     /// The senses of `senses` the space links to `entity` by a claim live at
     /// `at` holding it at either end, each with the kinds of value its
     /// claims hold at the other end.
@@ -672,6 +768,15 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
         self.lookup_relations(span, &LexicalFold, budget)
+    }
+
+    fn declared_ends(
+        &self,
+        predicate: PredicateId,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
+        self.lookup_declared_ends(predicate, entity, budget)
     }
 
     fn relation_links(
@@ -892,6 +997,47 @@ impl<'a> RecallSlotInput<'a> {
         self.resolve_until(bound, bound.deadline())
     }
 
+    /// Plan required cue reads with their own binding deadline and no discovery reads.
+    pub fn bind_required(
+        &self,
+        bound: &BoundQuery,
+        work: usize,
+        until: Instant,
+    ) -> Result<BoundRecall, RowPlanError> {
+        if self.scope != bound.scope() {
+            return Err(RowPlanError::ScopeMismatch);
+        }
+        let until = until.min(bound.deadline());
+        let intent = self.resolve_intent(bound, until);
+        bind_slot_intent(self.scope, self.time, &intent, work, until)
+    }
+
+    /// Bind independently grounded intent without probing for matching claims.
+    pub fn resolve_intent(&self, bound: &BoundQuery, until: Instant) -> SlotIntent {
+        if self.scope != bound.scope()
+            || !bound.has_cue()
+            || bound.row_predicate() == RowPredicateSummary::Contradictory
+        {
+            return SlotIntent::Discovery;
+        }
+        if self.time.record_as_of_unix_nanos.is_some() {
+            return SlotIntent::Unavailable(BindingUnavailable::HistoricalVocabulary);
+        }
+        let Some(cue) = CueSpans::new(self.cue) else {
+            return SlotIntent::Stopped(BindingStop::InputLimit);
+        };
+        let mut budget =
+            InventoryBudget::new(MAX_SPAN_BYTES, INVENTORY_PROBES, INVENTORY_CANDIDATES);
+        let binding = Binding {
+            input: self,
+            cue: &cue,
+            deadline: until.min(bound.deadline()),
+        };
+        binding
+            .ground(&mut budget)
+            .unwrap_or(SlotIntent::Unavailable(BindingUnavailable::Inventory))
+    }
+
     /// [`Self::resolve`] that stops binding at `until` or the query deadline, whichever is first.
     /// A stop leaves the stage it reached partial, with the spans bound before it.
     pub fn resolve_until(
@@ -907,6 +1053,8 @@ impl<'a> RecallSlotInput<'a> {
             slots.time = SlotResolution::Resolved(self.time);
         }
 
+        slots.binding_scope = Some(self.scope);
+        slots.intent = self.resolve_intent(bound, until);
         let hint = self.subject_hint.trim();
         let Some(cue) = CueSpans::new(self.cue) else {
             slots.status = RecallSlotStatus::InputLimit;
@@ -989,6 +1137,172 @@ struct Binding<'b, 'a> {
 }
 
 impl Binding<'_, '_> {
+    fn subject_spans(
+        &self,
+        occupied: &mut u64,
+        budget: &mut InventoryBudget,
+    ) -> Result<StageMatches<EntityId>, InventoryLookupError> {
+        self.cue.find(occupied, self.deadline, |span| {
+            match self.input.inventory.subjects(span, budget)? {
+                InventoryMatch::Unknown => {
+                    for spelling in joined_spellings(span) {
+                        match self.input.inventory.subjects(spelling, budget)? {
+                            InventoryMatch::Unknown => {}
+                            found => return Ok(found),
+                        }
+                    }
+                    Ok(InventoryMatch::Unknown)
+                }
+                found => Ok(found),
+            }
+        })
+    }
+
+    fn ground(&self, budget: &mut InventoryBudget) -> Result<SlotIntent, InventoryLookupError> {
+        let mut occupied = 0;
+        let names = self.subject_spans(&mut occupied, budget)?;
+        if let Some(reason) = names.stop {
+            return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                stage: SlotStage::Subjects,
+                reason,
+            }));
+        }
+        let inventory = self.input.inventory;
+        let relations = self.cue.find(&mut occupied, self.deadline, |span| {
+            inventory.relations(span, budget)
+        })?;
+        if let Some(reason) = relations.stop {
+            return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                stage: SlotStage::Relation,
+                reason,
+            }));
+        }
+        let [(tokens, sense_slot)] = relations.matches.as_slice() else {
+            return Ok(SlotIntent::Discovery);
+        };
+        let senses = match sense_slot {
+            SlotResolution::Resolved(sense) => std::slice::from_ref(sense),
+            SlotResolution::Ambiguous(senses) if senses.len() <= MAX_RELATION_SENSES => senses,
+            _ => return Ok(SlotIntent::Discovery),
+        };
+        let mut entities = Vec::new();
+        for (_, slot) in names.matches {
+            match slot {
+                SlotResolution::Ambiguous(ids) => {
+                    return Ok(SlotIntent::Ambiguous(BindingCandidates::Entity(ids)))
+                }
+                SlotResolution::Resolved(id) => entities.push(id),
+                SlotResolution::Unknown => {}
+            }
+        }
+        if !(1..=2).contains(&entities.len()) {
+            return Ok(SlotIntent::Discovery);
+        }
+        let classes = self.cue.find(&mut occupied, self.deadline, |span| {
+            match inventory.answer_types(span, budget)? {
+                InventoryMatch::Unknown => inventory.folded_answer_types(span, budget),
+                found => Ok(found),
+            }
+        })?;
+        if let Some(reason) = classes.stop {
+            return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                stage: SlotStage::AnswerType,
+                reason,
+            }));
+        }
+        let class = match merge_slots(&classes.matches) {
+            SlotResolution::Unknown => None,
+            SlotResolution::Resolved(AnswerTypeCandidate::EntityType(class))
+                if entities.len() == 1 =>
+            {
+                Some(class)
+            }
+            SlotResolution::Ambiguous(classes) => {
+                return Ok(SlotIntent::Ambiguous(BindingCandidates::Class(classes)))
+            }
+            SlotResolution::Resolved(_) => return Ok(SlotIntent::Discovery),
+        };
+        // An exact text cell accounts for every token as a declared name, relation, or class.
+        if occupied.count_ones() as usize != self.cue.tokens.len() {
+            return Ok(SlotIntent::Discovery);
+        }
+
+        let mut interpretations = BTreeSet::new();
+        for &sense in senses {
+            let candidates = match self.ground_endpoints(sense, &entities, budget) {
+                Ok(candidates) => candidates,
+                Err(InventoryLookupError::Exhausted) => {
+                    return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                        stage: SlotStage::Relation,
+                        reason: SlotStop::WorkLimit,
+                    }));
+                }
+                Err(error) => return Err(error),
+            };
+            if candidates.is_empty() {
+                return Ok(SlotIntent::Discovery);
+            }
+            interpretations.extend(candidates);
+        }
+        if past(self.deadline) {
+            return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                stage: SlotStage::Relation,
+                reason: SlotStop::Deadline,
+            }));
+        }
+        if interpretations.len() != 1 {
+            return Ok(SlotIntent::Ambiguous(BindingCandidates::Endpoints(
+                interpretations.into_iter().collect(),
+            )));
+        }
+        Ok(SlotIntent::Grounded(GroundedCell {
+            scope: self.input.scope,
+            occurrence: tokens.start,
+            endpoints: interpretations.pop_first().expect("one interpretation"),
+            senses: senses.to_vec(),
+            class,
+        }))
+    }
+
+    fn ground_endpoints(
+        &self,
+        sense: PredicateId,
+        entities: &[EntityId],
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<EndpointBindings>, InventoryLookupError> {
+        let first = entities[0];
+        let first_ends = self.input.inventory.declared_ends(sense, first, budget)?;
+        let Some(&second) = entities.get(1) else {
+            return Ok(first_ends
+                .into_iter()
+                .map(|end| match end {
+                    LinkEnd::Subject => EndpointBindings {
+                        subject: Some(first),
+                        object: None,
+                    },
+                    LinkEnd::Object => EndpointBindings {
+                        subject: None,
+                        object: Some(first),
+                    },
+                })
+                .collect());
+        };
+        let second_ends = self.input.inventory.declared_ends(sense, second, budget)?;
+        Ok([
+            (first, &first_ends, second, &second_ends),
+            (second, &second_ends, first, &first_ends),
+        ]
+        .into_iter()
+        .filter_map(|(subject, subject_ends, object, object_ends)| {
+            (subject_ends.contains(&LinkEnd::Subject) && object_ends.contains(&LinkEnd::Object))
+                .then_some(EndpointBindings {
+                    subject: Some(subject),
+                    object: Some(object),
+                })
+        })
+        .collect())
+    }
+
     /// Bind subjects, then the relation, then the answer's class, each over
     /// the cue words the earlier stages left free. The relation holds every
     /// sense its spans name. A stage the allowance or the deadline stops
@@ -1004,20 +1318,7 @@ impl Binding<'_, '_> {
         let deadline = self.deadline;
         let cue = self.cue;
         let mut occupied = 0;
-        let subject_spans = cue.find(&mut occupied, deadline, |span| {
-            match inventory.subjects(span, budget)? {
-                InventoryMatch::Unknown => {
-                    for spelling in joined_spellings(span) {
-                        match inventory.subjects(spelling, budget)? {
-                            InventoryMatch::Unknown => {}
-                            found => return Ok(found),
-                        }
-                    }
-                    Ok(InventoryMatch::Unknown)
-                }
-                found => Ok(found),
-            }
-        })?;
+        let subject_spans = self.subject_spans(&mut occupied, budget)?;
         let mut stopped = subject_spans.stop.map(|stop| (SlotStage::Subjects, stop));
         let hint = if hint.is_empty() || stopped.is_some() {
             None

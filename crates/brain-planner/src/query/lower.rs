@@ -6,7 +6,8 @@ use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
 use crate::error::PlanError;
 use crate::plan::recall::{
-    bind_cell, RankedRecallPlan, ReverseReserve, SlotBindingPlan, SlotRequest, StatementKindBudgets,
+    bind_cell, RankedRecallPlan, RequiredIntent, RequiredProjection, ReverseReserve,
+    SlotBindingPlan, SlotRequest, StatementKindBudgets,
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, TEXT_BYTES,
@@ -56,7 +57,7 @@ pub struct ClaimedRecall {
 pub struct ClaimLane {
     leaf: PhysicalPlan,
     cell: ClaimCell,
-    rows: RowPlan,
+    intent: RequiredIntent,
 }
 
 impl ClaimLane {
@@ -71,7 +72,11 @@ impl ClaimLane {
     }
 
     pub fn rows(&self) -> &RowPlan {
-        &self.rows
+        &self.intent.alternatives()[0]
+    }
+
+    pub fn intent(&self) -> &RequiredIntent {
+        &self.intent
     }
 
     #[must_use]
@@ -341,7 +346,10 @@ fn lower_shape(
         claim: ClaimLane {
             leaf,
             cell: claim.cell().clone(),
-            rows: bind_cell(bound.scope(), claim.cell())?,
+            intent: RequiredIntent::one(
+                RequiredProjection::Claims,
+                bind_cell(bound.scope(), claim.cell())?,
+            )?,
         },
     })))
 }

@@ -1028,6 +1028,47 @@ impl<'a> ScopedRecallInventory<'a> {
         })
     }
 
+    /// Resolve roles from the declared predicate and an admitted entity's class.
+    pub fn lookup_declared_ends(
+        &self,
+        predicate: PredicateId,
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
+        budget.probe()?;
+        let table = self.txn.open_table(PREDICATES_TABLE)?;
+        let Some(row) = table.get(predicate.raw())? else {
+            return Ok(Vec::new());
+        };
+        let definition = row.value();
+        let label = schema_label(&format!("{}:{}", definition.namespace, definition.name));
+        budget.probe()?;
+        if !self
+            .relation_labels(budget)?
+            .get(&label)
+            .contains(&predicate)
+        {
+            return Ok(Vec::new());
+        }
+        let entities = self.txn.open_table(ENTITIES_TABLE)?;
+        let Some(class) = self.entity_class(entity, &entities, budget)? else {
+            return Ok(Vec::new());
+        };
+        let kind = class.entity_type.raw();
+        let subject =
+            definition.subject_entity_type_id == 0 || definition.subject_entity_type_id == kind;
+        let object_variant = definition.object_type_constraint_byte;
+        let object = (object_variant
+            == crate::schema::predicate::ObjectConstraint::ANY.object_type_byte
+            || object_variant
+                == crate::schema::predicate::ObjectConstraint::entity(0).object_type_byte)
+            && (definition.object_entity_type_id == 0 || definition.object_entity_type_id == kind);
+        Ok([(subject, LinkEnd::Subject), (object, LinkEnd::Object)]
+            .into_iter()
+            .filter_map(|(admitted, end)| admitted.then_some(end))
+            .collect())
+    }
+
     /// Run `visit` over the declared and system predicate labels folded by
     /// `fold`, read once per inventory for its analyzer.
     fn with_folded_relations(

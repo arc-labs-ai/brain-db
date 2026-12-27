@@ -66,9 +66,14 @@ impl Identity {
 
     pub fn scalar(&mut self, value: &Scalar, budget: &WorkBudget) -> Result<(), QueryStop> {
         self.append(&type_tag(value.scalar_type()), budget)?;
-        self.append(&[u8::from(!value.is_null())], budget)?;
+        let presence = match value {
+            Scalar::Null(_) => 0,
+            Scalar::MissingTime(_, _) => 2,
+            _ => 1,
+        };
+        self.append(&[presence], budget)?;
         match value {
-            Scalar::Null(_) => Ok(()),
+            Scalar::Null(_) | Scalar::MissingTime(_, _) => Ok(()),
             Scalar::Bool(value) => self.append(&[u8::from(*value)], budget),
             Scalar::Integer(value) => self.append(&value.to_be_bytes(), budget),
             Scalar::Unsigned(value) | Scalar::Time(_, value) => {
@@ -112,6 +117,7 @@ fn axis(axis: TimeAxis) -> u8 {
         TimeAxis::Valid => 1,
         TimeAxis::Event => 2,
         TimeAxis::SaidAt => 3,
+        TimeAxis::Asserted => 4,
     }
 }
 
