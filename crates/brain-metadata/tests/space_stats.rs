@@ -1232,23 +1232,30 @@ fn retained_prefix_observations_match_physical_membership() {
         let alternate = MemoryId::pack(NAMESPACE, 2, 1);
         let claim_id = |slot: u8| StatementId::from_bytes([slot; 16]);
         let claim = |scope, slot: u8| {
-            let evidence = [source, if slot % 2 == 0 { source } else { alternate }]
-                .into_iter()
-                .enumerate()
-                .map(|(index, memory_id)| EvidenceEntry {
-                    memory_id,
-                    source_group: SourceGroup::from_group_id(index as u64),
-                    confidence_milli: 900,
-                    timestamp_unix_nanos: 10,
-                    extractor_id: ExtractorId::from(0),
-                })
-                .collect::<Vec<_>>();
+            let evidence = [
+                source,
+                if slot.is_multiple_of(2) {
+                    source
+                } else {
+                    alternate
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, memory_id)| EvidenceEntry {
+                memory_id,
+                source_group: SourceGroup::from_group_id(index as u64),
+                confidence_milli: 900,
+                timestamp_unix_nanos: 10,
+                extractor_id: ExtractorId::from(0),
+            })
+            .collect::<Vec<_>>();
             let statement = Statement::new_root(
                 claim_id(slot),
                 StatementKind::Fact,
                 SubjectRef::Entity(hub),
                 if slot == 0 { rare } else { common },
-                if slot % 2 == 0 {
+                if slot.is_multiple_of(2) {
                     StatementObject::Entity(peer)
                 } else {
                     StatementObject::Value(StatementValue::Text(format!("値 {slot}")))
