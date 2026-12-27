@@ -12,6 +12,7 @@ use super::{
 };
 
 mod adjacency;
+mod completion;
 mod expand;
 mod identity;
 mod join;
@@ -24,9 +25,14 @@ mod scratch;
 mod seek;
 
 pub use adjacency::{entity_occurrences, EventAdjacency};
+pub use completion::{
+    execute_required_rows, ApproximateCoverage, Approximation, BranchFrontier, BranchId,
+    ExhaustionCertificate, IncompleteCause, ProofDisplay, ReadDeclaration, ReadDomain, ReadFailure,
+    ReadOutcome, ReadPinIdentity, ReadStatus, RequiredBranch, RowConsumption,
+};
 pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
-pub use runner::{execute_rows, OperatorTrace, ReadRequest, RowSource};
+pub use runner::{execute_rows, OperatorTrace, ReadRequest, RequiredRowSource, RowSource};
 
 pub use seek::{read_error, AdmittedRow, ReadGrant, ScopedSeek};
 
@@ -40,6 +46,8 @@ pub enum QueryFault {
     InvalidVersion,
     #[error("source row differs from its declared shape or evidence occurrence")]
     SourceContract,
+    #[error("physical plan does not cover the enrolled read alternatives and occurrences")]
+    BranchContract,
     #[error("physical strategy does not match its row operator")]
     InvalidStrategy,
     #[error(transparent)]

@@ -353,6 +353,7 @@ pub enum IncompleteReason {
     Stopped(QueryStop),
     ApproximateSource,
     IncompleteSource,
+    WindowedSource,
 }
 
 impl IncompleteReason {
@@ -365,6 +366,7 @@ impl IncompleteReason {
             Self::Stopped(QueryStop::Cancelled) => 4,
             Self::ApproximateSource => 5,
             Self::IncompleteSource => 6,
+            Self::WindowedSource => 7,
         };
         1 << bit
     }
@@ -388,6 +390,17 @@ impl IncompleteReasons {
 
     pub fn bits(self) -> u8 {
         self.0
+    }
+
+    /// Declared approximation can account for a window or sample of the population.
+    /// Interrupted work and missing required coverage always prevent exhaustion.
+    pub fn blocks_exhaustion(self, declared_approximation: bool) -> bool {
+        let accounted = if declared_approximation {
+            IncompleteReason::ApproximateSource.mask() | IncompleteReason::WindowedSource.mask()
+        } else {
+            0
+        };
+        self.0 & !accounted != 0
     }
 }
 

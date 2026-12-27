@@ -115,6 +115,35 @@ impl Proof {
         self.omitted = true;
     }
 
+    /// Validate required evidence before an operator can discard or reduce its binding.
+    pub fn validate_required(
+        &self,
+        budget: &mut WorkBudget,
+        mut validate: impl FnMut(Witness, &mut WorkBudget) -> Result<(), super::PullError>,
+    ) -> Result<(), super::PullError> {
+        if self.root.is_none() {
+            return Ok(());
+        }
+        let mut pending = Scratch::default();
+        pending.push(self, budget)?;
+        while let Some(proof) = pending.pop() {
+            budget.charge(1)?;
+            let Some(node) = proof.root.as_deref() else {
+                continue;
+            };
+            match &node.kind {
+                Kind::Empty => {}
+                Kind::Edge(edge) => validate(*edge, budget)?,
+                Kind::Pair(left, right) => {
+                    pending.push(right, budget)?;
+                    pending.push(left, budget)?;
+                }
+                Kind::Sample { first, .. } => pending.push(first, budget)?,
+            }
+        }
+        Ok(())
+    }
+
     fn first_witness(&self, budget: &mut WorkBudget) -> Option<Witness> {
         let mut proof = self;
         loop {

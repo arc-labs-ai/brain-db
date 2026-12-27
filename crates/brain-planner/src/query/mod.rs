@@ -20,6 +20,11 @@ pub use execute::{
     Completion, EventAdjacency, ProjectedRow, PullError, PulledRow, QueryFault, Reach,
     ReachAdmission, ReadGrant, ReadRequest, RowCursor, RowPull, RowSource, RowStep, ScopedSeek,
 };
+pub use execute::{
+    execute_required_rows, ApproximateCoverage, Approximation, BranchFrontier, BranchId,
+    ExhaustionCertificate, IncompleteCause, ProofDisplay, ReadDeclaration, ReadDomain, ReadFailure,
+    ReadOutcome, ReadPinIdentity, ReadStatus, RequiredBranch, RequiredRowSource, RowConsumption,
+};
 pub use logical::*;
 pub use physical::UnsupportedShape;
 pub use physical::{

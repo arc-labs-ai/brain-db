@@ -3,9 +3,11 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::query::{
-    EvidenceProjection, QueryScope, ReadSource, RowLookup, RowStrategy, SeekConstraint, Var,
+    EvidenceProjection, QueryScope, ReadSource, RowIdentity, RowLookup, RowStrategy,
+    SeekConstraint, Var, VersionedRow, Witness,
 };
 
+use super::completion::ReadDomain;
 use super::scratch::Scratch;
 use super::{
     expand, join, order, rank, reduce, seek, BindingError, CandidateCoverage, ExecutionSummary,
@@ -65,19 +67,58 @@ pub trait RowSource {
     ) -> Result<Box<dyn RowPull + 'a>, PullError>;
 }
 
+/// Required readers attest primary and citation versions against the admitted records view.
+pub trait RequiredRowSource: RowSource {
+    fn read_domain(&self) -> ReadDomain;
+
+    fn validate_witness(&self, witness: Witness, budget: &mut WorkBudget) -> Result<(), PullError>;
+}
+
 pub fn execute_rows<'a>(
     plan: &'a PhysicalRowPlan,
     source: &'a dyn RowSource,
     budget: &'a mut WorkBudget,
 ) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
-    if source.scope() != plan.contract().scope() {
+    execute_cursor(Engine::new(plan, source, None), plan, budget)
+}
+
+pub fn execute_required_branch<'a>(
+    plan: &'a PhysicalRowPlan,
+    source: &'a dyn RequiredRowSource,
+    domain: &'a ReadDomain,
+    budget: &'a mut WorkBudget,
+) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
+    let mut pending = Scratch::default();
+    pending.push(plan, budget)?;
+    while let Some(plan) = pending.pop() {
+        budget.charge(1)?;
+        if matches!(
+            plan.operator(),
+            RowOperator::TopK { .. } | RowOperator::Rank { .. } | RowOperator::Fuse { .. }
+        ) {
+            budget.mark_incomplete(IncompleteReason::WindowedSource);
+        }
+        for input in plan.inputs().iter().rev() {
+            pending.push(input, budget)?;
+        }
+    }
+    drop(pending);
+    execute_cursor(
+        Engine::new(plan, source, Some(RequiredAdmission { source, domain })),
+        plan,
+        budget,
+    )
+}
+
+fn execute_cursor<'a>(
+    engine: Engine<'a>,
+    plan: &'a PhysicalRowPlan,
+    budget: &'a mut WorkBudget,
+) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
+    if engine.source.scope() != plan.contract().scope() {
         return Err(QueryFault::ScopeMismatch.into());
     }
     let mut input = None;
-    let engine = Engine {
-        source,
-        traced_plan: tracing::enabled!(tracing::Level::TRACE).then_some(plan),
-    };
     let summary =
         tracing::enabled!(tracing::Level::DEBUG).then(|| ExecutionSummary::new(plan, budget));
     let mut cursor = RowCursor::new(
@@ -104,6 +145,56 @@ pub fn execute_rows<'a>(
 pub struct Engine<'a> {
     source: &'a dyn RowSource,
     traced_plan: Option<&'a PhysicalRowPlan>,
+    required: Option<RequiredAdmission<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct RequiredAdmission<'a> {
+    source: &'a dyn RequiredRowSource,
+    domain: &'a ReadDomain,
+}
+
+impl RequiredAdmission<'_> {
+    fn validate_version(self, version: VersionedRow) -> Result<(), PullError> {
+        if version.scope != self.domain.scope()
+            || self
+                .domain
+                .record()
+                .is_none_or(|record| version.recorded_from > record)
+        {
+            return Err(QueryFault::InvalidVersion.into());
+        }
+        Ok(())
+    }
+
+    fn validate(
+        self,
+        row: &super::PulledRow,
+        occurrence: crate::query::RelationOccurrence,
+        budget: &mut WorkBudget,
+    ) -> Result<(), PullError> {
+        let validate = |witness: Witness, budget: &mut WorkBudget| {
+            budget.charge(1)?;
+            if witness.occurrence() != occurrence {
+                return Err(QueryFault::SourceContract.into());
+            }
+            self.validate_version(witness.row())?;
+            if let Some(source) = witness.source() {
+                self.validate_version(source)?;
+            }
+            self.source.validate_witness(witness, budget)
+        };
+        match row.row().identity() {
+            RowIdentity::Stored(version) => {
+                validate(Witness::stored(occurrence, *version), budget)?
+            }
+            RowIdentity::Derived(_) if row.proof.handle().is_none() => {
+                return Err(QueryFault::SourceContract.into());
+            }
+            RowIdentity::Derived(_) => {}
+        }
+        row.proof.validate_required(budget, validate)
+    }
 }
 
 pub struct Pull<'a> {
@@ -140,18 +231,19 @@ impl RowPull for Pull<'_> {
                 trace.record(rows, work, peak, before.started.elapsed(), &step);
             }
         }
-        match step? {
-            row @ RowStep::Row(_) => Ok(row),
-            RowStep::Exhausted => {
+        match step {
+            Ok(row @ RowStep::Row(_)) => Ok(row),
+            Ok(RowStep::Exhausted) => {
                 self.input = None;
                 Ok(RowStep::Exhausted)
             }
-            RowStep::Stopped(stop) => {
+            Ok(RowStep::Stopped(stop)) | Err(PullError::Stopped(stop)) => {
                 self.input = None;
                 self.stop = Some(stop);
                 budget.mark_incomplete(IncompleteReason::Stopped(stop));
                 Ok(RowStep::Stopped(stop))
             }
+            Err(error) => Err(error),
         }
     }
 }
@@ -324,6 +416,18 @@ pub fn payload_bytes(value: &Scalar) -> usize {
 }
 
 impl<'a> Engine<'a> {
+    fn new(
+        plan: &'a PhysicalRowPlan,
+        source: &'a dyn RowSource,
+        required: Option<RequiredAdmission<'a>>,
+    ) -> Self {
+        Self {
+            source,
+            traced_plan: tracing::enabled!(tracing::Level::TRACE).then_some(plan),
+            required,
+        }
+    }
+
     pub fn open(
         self,
         plan: &'a PhysicalRowPlan,
@@ -527,6 +631,12 @@ impl<'a> Engine<'a> {
                         if !matches {
                             continue;
                         }
+                    }
+                    if let Some(required) = self.required {
+                        let [occurrence] = contract.occurrences() else {
+                            return Err(QueryFault::SourceContract.into());
+                        };
+                        required.validate(&row, *occurrence, budget)?;
                     }
                     return Ok(RowStep::Row(row));
                 }
