@@ -40,7 +40,7 @@ pub const SUBJECT: &str = "scenario-owner";
 /// (300 s, then 30 s for a pong this client never sends), so a write that
 /// never ends is reported as such before the server closes the idle
 /// connection.
-const WRITE_DEADLINE: Duration = Duration::from_secs(90);
+pub const WRITE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Scenarios of one test binary booting a shard at once.
 static LABS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(3)));
@@ -111,7 +111,7 @@ pub struct Setup {
     hints: bool,
     compose_attempts: u32,
     measured: bool,
-    similarity_links: bool,
+    generated_links: bool,
 }
 
 impl Default for Setup {
@@ -121,7 +121,7 @@ impl Default for Setup {
             hints: true,
             compose_attempts: 3,
             measured: false,
-            similarity_links: true,
+            generated_links: true,
         }
     }
 }
@@ -152,8 +152,8 @@ impl Setup {
         self
     }
 
-    pub fn without_similarity_links(mut self) -> Self {
-        self.similarity_links = false;
+    pub fn without_generated_links(mut self) -> Self {
+        self.generated_links = false;
         self
     }
 }
@@ -329,6 +329,12 @@ impl Lab {
     pub async fn space_client(&self, space: Space, permissions: u32) -> Client {
         let token = self.server.mint(space.namespace, space.id(), permissions);
         Client::connect_with_token(&self.server, &token).await
+    }
+
+    /// Renew the primary connections after the previous batch has settled.
+    pub async fn renew_primary_connections(&mut self) {
+        self.client = Client::connect(&self.server, &[NAMESPACE]).await;
+        self.stream = Subscription::open(&self.server, SPACE).await;
     }
 
     /// Creates the second space of the namespace and watches its stages.
@@ -785,7 +791,7 @@ async fn start(
 ) -> Server {
     let detector = setup.hints.then(|| Arc::new(NameHints(Arc::clone(hints))));
     let attempts = setup.compose_attempts;
-    let similarity_links = setup.similarity_links;
+    let generated_links = setup.generated_links;
     support_harness::start_with_statement_vectors_and_provider(
         data,
         embedder.clone(),
@@ -800,8 +806,9 @@ async fn start(
             cfg.retrieval.query_embed_hedge_ms = 0;
             cfg.workers.extractor.interval_ms = 50;
             cfg.workers.extractor.max_apply_attempts_per_memory = attempts;
-            if !similarity_links {
+            if !generated_links {
                 cfg.workers.auto_edge.enabled = false;
+                cfg.workers.temporal_edge.enabled = false;
             }
         },
         move |spawn| match &detector {

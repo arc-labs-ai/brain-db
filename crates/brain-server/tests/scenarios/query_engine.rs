@@ -30,7 +30,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use redb::ReadableTableMetadata;
 
-use crate::harness::lab::PausedLab;
+use crate::harness::lab::{PausedLab, WRITE_DEADLINE};
 use crate::harness::reads::recall_request;
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup, Written, OTHER, SPACE};
 use reference::{Citation, Edge, Key, Log, Operation, Path};
@@ -805,13 +805,19 @@ async fn generated_large_plans_respect_work_and_visibility() {
         old,
         ..
     } = populate(
-        Lab::boot(Setup::default().without_similarity_links()).await,
+        Lab::boot(Setup::default().without_generated_links()).await,
         &workload,
         true,
     )
     .await;
     let mut overflow_sources = Vec::new();
+    let mut connected_at = Instant::now();
+    lab.renew_primary_connections().await;
     for batch in (0..MEMORIES).step_by(BATCH) {
+        if connected_at.elapsed() >= WRITE_DEADLINE {
+            connected_at = Instant::now();
+            lab.renew_primary_connections().await;
+        }
         let memories: Vec<_> = (batch..(batch + BATCH).min(MEMORIES))
             .map(|index| {
                 (
@@ -832,6 +838,7 @@ async fn generated_large_plans_respect_work_and_visibility() {
     let from = crate::harness::noon_nanos("2025-01-01");
     let until = crate::harness::noon_nanos("2025-01-02");
     let overflow = extend_evidence(&lab, names[5], from, until, &overflow_sources).await;
+    lab.renew_primary_connections().await;
     native_cell(&mut lab, old.0, &old.1, None).await;
     let walk = Walk {
         seed: names[0],
