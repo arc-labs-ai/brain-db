@@ -35,7 +35,7 @@ use support_assertions::{
 };
 use support_derived::Space;
 
-const BEACH_TRIP_TURN: &str = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
+const AVIARY_TRANSFER: &str = "Avelrix, a spare rotor is on the desk. Just yesterday I took my kestrels to the aviary in Veldrix. During instrument checks they always bring me quiet focus.";
 const SIBLING: Space = Space::new(SPACE.namespace, "sibling");
 
 fn date(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> CivilDateTime {
@@ -80,12 +80,12 @@ fn source(
     .unwrap()
 }
 
-fn beach_trip_source() -> SourceContext {
+fn aviary_transfer_source() -> SourceContext {
     source(
-        BEACH_TRIP_TURN,
-        Some(floating_created_at(date(2022, 11, 11, 0, 6))),
-        Some("Nate"),
-        Some("Joanna"),
+        AVIARY_TRANSFER,
+        Some(floating_created_at(date(2024, 2, 15, 0, 6))),
+        Some("Neralvo"),
+        Some("Avelrix"),
     )
 }
 
@@ -119,16 +119,16 @@ fn movement(prompt: &Value) -> Value {
         AssertionKind::Event,
         &[
             ("mover", source_person("creator")),
-            ("movement", literal(BEACH_TRIP_TURN, "took")),
-            ("patient", entity_finding(prompt, "turtles")),
-            ("destination", entity_finding(prompt, "beach")),
+            ("movement", literal(AVIARY_TRANSFER, "took")),
+            ("patient", entity_finding(prompt, "kestrels")),
+            ("destination", entity_finding(prompt, "aviary")),
         ],
     );
-    row["text"] = json!("I took my turtles to the beach in Tampa yesterday");
+    row["text"] = json!("Just yesterday I took my kestrels to the aviary in Veldrix");
     row["circumstances"] = json!([time_slot(
         "yesterday",
         finding(prompt, "yesterday"),
-        Some("2022-11-10"),
+        Some("2024-02-14"),
         "day",
         json!("one day before source creation"),
     )]);
@@ -154,19 +154,19 @@ fn ownership(prompt: &Value) -> Value {
         "my",
         AssertionKind::State,
         &[
-            ("holding", entity_finding(prompt, "turtles")),
+            ("holding", entity_finding(prompt, "kestrels")),
             ("owner", source_person("creator")),
         ],
     );
-    row["text"] = json!("my turtles");
+    row["text"] = json!("my kestrels");
     row
 }
 
-fn beach_trip_detections() -> [(&'static str, &'static str); 4] {
+fn aviary_transfer_detections() -> [(&'static str, &'static str); 4] {
     [
-        ("turtles", "animal"),
-        ("beach", "place"),
-        ("Tampa", "place"),
+        ("kestrels", "animal"),
+        ("aviary", "place"),
+        ("Veldrix", "place"),
         ("yesterday", "time_expression"),
     ]
 }
@@ -176,15 +176,15 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
     const ADDRESSED: &str = "You moved the crate.";
     let script = Script::new().await;
     let detections = [
-        ("Joanna", "person"),
-        ("peace", "state"),
-        ("in the craziness of life", "condition"),
+        ("Avelrix", "person"),
+        ("quiet focus", "state"),
+        ("During instrument checks", "condition"),
     ];
-    let detections: Vec<_> = beach_trip_detections()
+    let detections: Vec<_> = aviary_transfer_detections()
         .into_iter()
         .chain(detections)
         .collect();
-    script.set(BEACH_TRIP_TURN, &detections, |prompt| {
+    script.set(AVIARY_TRANSFER, &detections, |prompt| {
         let event = movement(prompt);
         let mut state = declared_candidate(
             prompt,
@@ -192,16 +192,16 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
             "bring",
             AssertionKind::State,
             &[
-                ("cause", entity_finding(prompt, "turtles")),
-                ("effect", literal(BEACH_TRIP_TURN, "peace")),
+                ("cause", entity_finding(prompt, "kestrels")),
+                ("effect", literal(AVIARY_TRANSFER, "quiet focus")),
                 ("experiencer", source_person("creator")),
                 (
                     "condition",
-                    literal(BEACH_TRIP_TURN, "in the craziness of life"),
+                    literal(AVIARY_TRANSFER, "During instrument checks"),
                 ),
             ],
         );
-        state["text"] = json!("They always bring me peace in the craziness of life");
+        state["text"] = json!("During instrument checks they always bring me quiet focus");
         state["recurrence"] = json!("recurring");
         let possession = ownership(prompt);
         vec![
@@ -211,8 +211,8 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
             relationship(
                 prompt,
                 "assertions:located_in",
-                "beach in Tampa",
-                &[("site", "beach"), ("enclosure", "Tampa")],
+                "aviary in Veldrix",
+                &[("site", "aviary"), ("enclosure", "Veldrix")],
             ),
         ]
     });
@@ -232,45 +232,45 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
 
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
     let [event, state, possession, containment] = view.assertions() else {
         panic!("{view:?}");
     };
-    let nate = client.extracted_entity(SPACE, "Nate").await.0;
-    let turtles = client.extracted_entity(SPACE, "turtles").await.0;
-    let beach = client.extracted_entity(SPACE, "beach").await.0;
-    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
+    let neralvo = client.extracted_entity(SPACE, "Neralvo").await.0;
+    let kestrels = client.extracted_entity(SPACE, "kestrels").await.0;
+    let aviary = client.extracted_entity(SPACE, "aviary").await.0;
+    let veldrix = client.extracted_entity(SPACE, "Veldrix").await.0;
     for row in [event, state, possession, containment] {
         assert!(is_declared(row));
     }
-    assert_entity(&event.roles()[0], nate, Citation::Creator);
+    assert_entity(&event.roles()[0], neralvo, Citation::Creator);
     assert!(event.roles().iter().any(|role| role.value
         == AssertionValueView::Literal("took".into())
-        && role.citation == Citation::Span(quote(BEACH_TRIP_TURN, "took"))));
-    for (id, text) in [(turtles, "turtles"), (beach, "beach")] {
+        && role.citation == Citation::Span(quote(AVIARY_TRANSFER, "took"))));
+    for (id, text) in [(kestrels, "kestrels"), (aviary, "aviary")] {
         let field = event
             .roles()
             .iter()
             .chain(event.circumstances())
-            .find(|role| role.citation == Citation::Span(quote(BEACH_TRIP_TURN, text)))
+            .find(|role| role.citation == Citation::Span(quote(AVIARY_TRANSFER, text)))
             .unwrap();
-        assert_entity(field, id, Citation::Span(quote(BEACH_TRIP_TURN, text)));
+        assert_entity(field, id, Citation::Span(quote(AVIARY_TRANSFER, text)));
     }
     let time = event.time().expect("cited event time");
     assert_eq!(time.precision, TimePrecision::Day);
-    assert_eq!(time.span, Some(quote(BEACH_TRIP_TURN, "yesterday")));
+    assert_eq!(time.span, Some(quote(AVIARY_TRANSFER, "yesterday")));
     assert_eq!(
         time.validate().unwrap().resolve(|_| None).start(),
-        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 10, 0, 0)))
+        AssertionTimeBound::Known(TimePoint::Civil(date(2024, 2, 14, 0, 0)))
     );
     assert_eq!(state.recurrence, Recurrence::Recurring);
     assert!(state.roles().iter().any(|role| role.citation == Citation::Creator
-        && matches!(role.value, AssertionValueView::Entity { id, .. } if id.to_bytes() == nate)));
+        && matches!(role.value, AssertionValueView::Entity { id, .. } if id.to_bytes() == neralvo)));
     for (from, key, to) in [
-        (nate, "assertions:owns", turtles),
-        (beach, "assertions:located_in", tampa),
+        (neralvo, "assertions:owns", kestrels),
+        (aviary, "assertions:located_in", veldrix),
     ] {
         let edges = relations_from(&mut client, from, key).await;
         assert_eq!(edges.len(), 1);
@@ -285,26 +285,26 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
     let uncited = findings
         .rows()
         .iter()
-        .find(|row| row.span == quote(BEACH_TRIP_TURN, "Joanna"))
+        .find(|row| row.span == quote(AVIARY_TRANSFER, "Avelrix"))
         .unwrap();
     assert!(unused.rows().contains(&uncited.id));
-    // The uncited vocative cites nothing; Joanna is known as the declared addressee.
-    let joanna = client.resolve(SPACE, "Joanna", 0).await;
+    // The uncited vocative cites nothing; Avelrix is known as the declared addressee.
+    let avelrix = client.resolve(SPACE, "Avelrix", 0).await;
     assert_eq!(
-        joanna.outcome,
+        avelrix.outcome,
         brain_protocol::ResolutionOutcomeWire::Resolved
     );
-    assert!(![nate, turtles, beach, tampa].contains(&joanna.resolved_entity));
+    assert!(![neralvo, kestrels, aviary, veldrix].contains(&avelrix.resolved_entity));
 
-    let addressed_source = source(ADDRESSED, None, Some("Nate"), Some("Lena"));
+    let addressed_source = source(ADDRESSED, None, Some("Neralvo"), Some("Jorvexa"));
     let memory = encode(&mut client, ADDRESSED, Some(addressed_source)).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let [addressed] = assertions(&inspected).assertions() else {
         panic!("{inspected:?}");
     };
-    let lena = client.extracted_entity(SPACE, "Lena").await.0;
-    assert_ne!(lena, nate);
-    assert_entity(&addressed.roles()[0], lena, Citation::PrimaryAudience);
+    let jorvexa = client.extracted_entity(SPACE, "Jorvexa").await.0;
+    assert_ne!(jorvexa, neralvo);
+    assert_entity(&addressed.roles()[0], jorvexa, Citation::PrimaryAudience);
     assert_eq!(script.calls(), 3);
     server.stop().await;
 }
@@ -312,13 +312,13 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
 #[tokio::test]
 async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
     let script = Script::with_compose_delay(Duration::from_secs(6)).await;
-    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+    script.set(AVIARY_TRANSFER, &aviary_transfer_detections(), |prompt| {
         vec![movement(prompt)]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
 
-    let ack = encode_ack(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let ack = encode_ack(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     events.wait_for_settlement(ack.lsn).await;
     let inspected = inspect(&mut client, MemoryId::from_raw(ack.memory_id)).await;
 
@@ -331,13 +331,13 @@ async fn fresh_space_encode_settles_when_composition_outlasts_the_cycle() {
 #[tokio::test]
 async fn assertion_times_anchor_on_source_creation() {
     let script = Script::new().await;
-    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+    script.set(AVIARY_TRANSFER, &aviary_transfer_detections(), |prompt| {
         vec![movement(prompt)]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let context = beach_trip_source();
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(context.clone())).await;
+    let context = aviary_transfer_source();
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let record = inspected.artifact.record.as_ref().unwrap();
     assert_eq!(record.created_at, context.created_at().map(Into::into));
@@ -346,13 +346,13 @@ async fn assertion_times_anchor_on_source_creation() {
         panic!("{inspected:?}")
     };
     let interval = AssertionTimeBounds::new(
-        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 10, 0, 0))),
-        AssertionTimeBound::Known(TimePoint::Civil(date(2022, 11, 11, 0, 0))),
+        AssertionTimeBound::Known(TimePoint::Civil(date(2024, 2, 14, 0, 0))),
+        AssertionTimeBound::Known(TimePoint::Civil(date(2024, 2, 15, 0, 0))),
     )
     .unwrap();
     let time = row.time().expect("cited event time");
     assert_eq!(time.validate().unwrap().resolve(|_| None), interval);
-    assert_eq!(time.span, Some(quote(BEACH_TRIP_TURN, "yesterday")));
+    assert_eq!(time.span, Some(quote(AVIARY_TRANSFER, "yesterday")));
     assert_eq!(time.text.as_deref(), Some("yesterday"));
     assert_eq!(time.precision, TimePrecision::Day);
     assert!(!time.approximate);
@@ -363,14 +363,14 @@ async fn assertion_times_anchor_on_source_creation() {
     let time_finding = findings
         .rows()
         .iter()
-        .find(|finding| finding.span == quote(BEACH_TRIP_TURN, "yesterday"))
+        .find(|finding| finding.span == quote(AVIARY_TRANSFER, "yesterday"))
         .unwrap();
-    // No role cites the detected "Tampa": it is kept as a mention of its
+    // No role cites the detected "Veldrix": it is kept as a mention of its
     // quoted words, so its finding is unused like the time's.
     let mention = findings
         .rows()
         .iter()
-        .find(|finding| finding.span == quote(BEACH_TRIP_TURN, "Tampa"))
+        .find(|finding| finding.span == quote(AVIARY_TRANSFER, "Veldrix"))
         .unwrap();
     let ComposeReceiptView::Completed {
         used,
@@ -492,7 +492,7 @@ async fn assertion_times_anchor_on_source_creation() {
     let said_at = brain_metadata::tables::memory::said_at_instant(&context).unwrap();
     assert_eq!(
         i128::from(said_at),
-        date(2022, 11, 11, 0, 6).utc_nanos(),
+        date(2024, 2, 15, 0, 6).utc_nanos(),
         "said-at of a floating source time"
     );
     assert_eq!(
@@ -623,11 +623,11 @@ async fn every_candidate_is_admitted_or_receipted() {
 async fn literals_never_become_entities() {
     let script = Script::new().await;
     script.set(
-        BEACH_TRIP_TURN,
+        AVIARY_TRANSFER,
         &[
-            ("turtles", "animal"),
-            ("peace", "state"),
-            ("in the craziness of life", "condition"),
+            ("kestrels", "animal"),
+            ("quiet focus", "state"),
+            ("During instrument checks", "condition"),
         ],
         |prompt| {
             let declared = declared_candidate(
@@ -636,26 +636,26 @@ async fn literals_never_become_entities() {
                 "bring",
                 AssertionKind::State,
                 &[
-                    ("cause", entity_finding(prompt, "turtles")),
-                    ("effect", literal(BEACH_TRIP_TURN, "peace")),
+                    ("cause", entity_finding(prompt, "kestrels")),
+                    ("effect", literal(AVIARY_TRANSFER, "quiet focus")),
                     ("experiencer", source_person("creator")),
                     (
                         "condition",
-                        literal(BEACH_TRIP_TURN, "in the craziness of life"),
+                        literal(AVIARY_TRANSFER, "During instrument checks"),
                     ),
                 ],
             );
-            let mut unsupported = candidate(BEACH_TRIP_TURN, "bring", AssertionKind::State);
-            unsupported["text"] = json!("bring me peace");
+            let mut unsupported = candidate(AVIARY_TRANSFER, "bring", AssertionKind::State);
+            unsupported["text"] = json!("bring me quiet focus");
             unsupported["roles"] = json!([
-                {"slot": "object", "value": literal(BEACH_TRIP_TURN, "peace")}
+                {"slot": "object", "value": literal(AVIARY_TRANSFER, "quiet focus")}
             ]);
             vec![declared, unsupported]
         },
     );
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
     let view = assertions(&inspected);
     let [row, without_referent] = view.assertions() else {
@@ -671,12 +671,12 @@ async fn literals_never_become_entities() {
         .chain(row.circumstances())
         .filter_map(|slot| match (&slot.value, slot.citation) {
             (AssertionValueView::Literal(_), Citation::Span(span)) => {
-                Some(span.slice(BEACH_TRIP_TURN).unwrap())
+                Some(span.slice(AVIARY_TRANSFER).unwrap())
             }
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(literal_slots, ["peace", "in the craziness of life"]);
+    assert_eq!(literal_slots, ["quiet focus", "During instrument checks"]);
     let AdmitReceiptView::Completed {
         outcomes,
         downgrades,
@@ -699,13 +699,16 @@ async fn literals_never_become_entities() {
     let [object] = without_referent.roles() else {
         panic!("{without_referent:?}");
     };
-    assert_eq!(object.value, AssertionValueView::Literal("peace".into()));
+    assert_eq!(
+        object.value,
+        AssertionValueView::Literal("quiet focus".into())
+    );
     assert_eq!(
         object.citation,
-        Citation::Span(quote(BEACH_TRIP_TURN, "peace"))
+        Citation::Span(quote(AVIARY_TRANSFER, "quiet focus"))
     );
     assert!(downgrades.rows().is_empty());
-    for surface in ["peace", "in the craziness of life", "moments of joy"] {
+    for surface in ["quiet focus", "During instrument checks", "spare rotor"] {
         let resolved = client.resolve(SPACE, surface, 0).await;
         assert!(
             resolved.candidate_ids.is_empty() && resolved.resolved_entity == [0; 16],
@@ -934,12 +937,12 @@ async fn predicates_resolve_to_declared_vocabulary() {
 #[tokio::test]
 async fn directional_predicates_keep_role_order() {
     let script = Script::new().await;
-    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+    script.set(AVIARY_TRANSFER, &aviary_transfer_detections(), |prompt| {
         let mut part = relationship(
             prompt,
             "assertions:part_of",
-            "beach in Tampa",
-            &[("part", "beach"), ("whole", "Tampa")],
+            "aviary in Veldrix",
+            &[("part", "aviary"), ("whole", "Veldrix")],
         );
         part["roles"].as_array_mut().unwrap().swap(0, 1);
         vec![
@@ -947,20 +950,20 @@ async fn directional_predicates_keep_role_order() {
             relationship(
                 prompt,
                 "assertions:located_in",
-                "beach in Tampa",
-                &[("site", "beach"), ("enclosure", "Tampa")],
+                "aviary in Veldrix",
+                &[("site", "aviary"), ("enclosure", "Veldrix")],
             ),
             ownership(prompt),
         ]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
-    let beach = client.extracted_entity(SPACE, "beach").await.0;
-    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
-    let nate = client.extracted_entity(SPACE, "Nate").await.0;
-    let turtles = client.extracted_entity(SPACE, "turtles").await.0;
+    let aviary = client.extracted_entity(SPACE, "aviary").await.0;
+    let veldrix = client.extracted_entity(SPACE, "Veldrix").await.0;
+    let neralvo = client.extracted_entity(SPACE, "Neralvo").await.0;
+    let kestrels = client.extracted_entity(SPACE, "kestrels").await.0;
     let view = assertions(&inspected);
     let docs = &inspected
         .diagnostics
@@ -974,9 +977,15 @@ async fn directional_predicates_keep_role_order() {
     assert_eq!(docs.len(), 3);
     for (row, (key, source_role, target_role, expected_from, expected_to)) in
         view.assertions().iter().zip([
-            ("assertions:part_of", "part", "whole", beach, tampa),
-            ("assertions:located_in", "site", "enclosure", beach, tampa),
-            ("assertions:owns", "owner", "holding", nate, turtles),
+            ("assertions:part_of", "part", "whole", aviary, veldrix),
+            (
+                "assertions:located_in",
+                "site",
+                "enclosure",
+                aviary,
+                veldrix,
+            ),
+            ("assertions:owns", "owner", "holding", neralvo, kestrels),
         ])
     {
         assert_eq!(row.roles().len(), 2, "{row:?}");
@@ -1020,7 +1029,7 @@ async fn directional_predicates_keep_role_order() {
         .iter()
         .map(|doc| (doc.subject_id, doc.object_id))
         .collect();
-    let mut expected_endpoints = [(beach, tampa), (beach, tampa), (nate, turtles)];
+    let mut expected_endpoints = [(aviary, veldrix), (aviary, veldrix), (neralvo, kestrels)];
     document_endpoints.sort_unstable();
     expected_endpoints.sort_unstable();
     assert_eq!(document_endpoints, expected_endpoints);
@@ -1030,17 +1039,17 @@ async fn directional_predicates_keep_role_order() {
 #[tokio::test]
 async fn derivations_follow_assertion_lifecycle() {
     let script = Script::new().await;
-    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+    script.set(AVIARY_TRANSFER, &aviary_transfer_detections(), |prompt| {
         vec![movement(prompt), ownership(prompt)]
     });
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     let before = settled(&mut client, &mut events, memory).await;
     assert_eq!(assertions(&before).assertions.total(), 2);
-    // The movement's destination role cites "beach", so it is an entity; the
-    // uncited "Tampa" stays a mention.
-    let beach = client.extracted_entity(SPACE, "beach").await.0;
+    // The movement's destination role cites "aviary", so it is an entity; the
+    // uncited "Veldrix" stays a mention.
+    let aviary = client.extracted_entity(SPACE, "aviary").await.0;
     assert_eq!(
         assertions(&before).assertions()[0]
             .assertion_id
@@ -1064,11 +1073,11 @@ async fn derivations_follow_assertion_lifecycle() {
     std::fs::copy(records, &prior_records).unwrap();
 
     let calls = script.calls();
-    script.set(BEACH_TRIP_TURN, &[], |_| vec![]);
+    script.set(AVIARY_TRANSFER, &[], |_| vec![]);
     let (server, mut client) = script.boot(dir.path()).await;
     let recovered = inspect(&mut client, memory).await;
     assert_eq!(assertions(&recovered), assertions(&before));
-    assert_eq!(client.extracted_entity(SPACE, "beach").await.0, beach);
+    assert_eq!(client.extracted_entity(SPACE, "aviary").await.0, aviary);
     assert_eq!(script.calls(), calls);
 
     server.stop().await;
@@ -1091,7 +1100,7 @@ async fn derivations_follow_assertion_lifecycle() {
             dir.path(),
             &prior_records,
             memory,
-            BEACH_TRIP_TURN,
+            AVIARY_TRANSFER,
         );
         panic!("native inspection did not publish the replacement for {memory:?}");
     };
@@ -1117,11 +1126,11 @@ async fn derivations_follow_assertion_lifecycle() {
         assertions(&replaced)
     );
     assert_eq!(script.calls(), calls + 1);
-    script.set(BEACH_TRIP_TURN, &beach_trip_detections(), |prompt| {
+    script.set(AVIARY_TRANSFER, &aviary_transfer_detections(), |prompt| {
         vec![movement(prompt), ownership(prompt)]
     });
     let mut events = support_derived::Subscription::open(&server, SPACE).await;
-    let populated = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
+    let populated = encode(&mut client, AVIARY_TRANSFER, Some(aviary_transfer_source())).await;
     let populated_inspection = settled(&mut client, &mut events, populated).await;
     assert_eq!(assertions(&populated_inspection).assertions.total(), 2);
     for id in [memory, populated] {
@@ -1135,7 +1144,7 @@ async fn derivations_follow_assertion_lifecycle() {
         &prior_records,
         memory,
         populated,
-        BEACH_TRIP_TURN,
+        AVIARY_TRANSFER,
     );
 
     let (server, mut client) = script.boot(dir.path()).await;
@@ -1148,19 +1157,19 @@ async fn derivations_follow_assertion_lifecycle() {
 #[tokio::test]
 async fn memory_fields_not_in_text() {
     let script = Script::new().await;
-    script.set(BEACH_TRIP_TURN, &[], |_| vec![]);
+    script.set(AVIARY_TRANSFER, &[], |_| vec![]);
     let dir = tempfile::tempdir().unwrap();
     let (server, mut client, mut events) = script.start(dir.path()).await;
     client.create_space(SIBLING, "test-reader").await;
-    let context = beach_trip_source();
-    let memory = encode(&mut client, BEACH_TRIP_TURN, Some(context.clone())).await;
+    let context = aviary_transfer_source();
+    let memory = encode(&mut client, AVIARY_TRANSFER, Some(context.clone())).await;
     let inspected = settled(&mut client, &mut events, memory).await;
-    assert_eq!(inspected.text, BEACH_TRIP_TURN);
+    assert_eq!(inspected.text, AVIARY_TRANSFER);
     let stored = inspected
         .source_context
         .as_ref()
         .unwrap()
-        .validate(BEACH_TRIP_TURN)
+        .validate(AVIARY_TRANSFER)
         .unwrap();
     assert_eq!(stored.creator(), context.creator());
     assert_eq!(stored.audience(), context.audience());
@@ -1168,7 +1177,7 @@ async fn memory_fields_not_in_text() {
     assert_eq!(stored.attachments(), context.attachments());
     assert_eq!(stored, context);
     let record = inspected.artifact.record.as_ref().unwrap();
-    assert_eq!(record.text_len as usize, BEACH_TRIP_TURN.len());
+    assert_eq!(record.text_len as usize, AVIARY_TRANSFER.len());
     assert_eq!(record.created_at, context.created_at().map(Into::into));
     assert!(record.ingested_at > 0);
     let memory_terms = &inspected
@@ -1179,14 +1188,14 @@ async fn memory_fields_not_in_text() {
         .unwrap()
         .terms;
     assert!(
-        memory_terms.iter().any(|term| term == "beach"),
+        memory_terms.iter().any(|term| term == "rotor"),
         "{memory_terms:?}"
     );
     assert_hidden(&mut client, SIBLING, memory).await;
 
-    let control = encode(&mut client, BEACH_TRIP_TURN, None).await;
+    let control = encode(&mut client, AVIARY_TRANSFER, None).await;
     let control = settled(&mut client, &mut events, control).await;
-    assert_eq!(control.text, BEACH_TRIP_TURN);
+    assert_eq!(control.text, AVIARY_TRANSFER);
     assert_eq!(control.source_context, None);
     let control_record = control.artifact.record.as_ref().unwrap();
     assert_eq!(control_record.created_at, None);
@@ -1209,8 +1218,8 @@ async fn memory_fields_not_in_text() {
     assert_eq!(
         embedded,
         [
-            format!("{speaker}: {BEACH_TRIP_TURN}\n{}", attachment.text),
-            BEACH_TRIP_TURN.to_owned()
+            format!("{speaker}: {AVIARY_TRANSFER}\n{}", attachment.text),
+            AVIARY_TRANSFER.to_owned()
         ]
     );
     let source = context.source().unwrap();

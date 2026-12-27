@@ -39,9 +39,10 @@ fn compose_shared(
             source: None,
             attachments: descriptions
                 .iter()
-                .map(|text| Attachment {
+                .enumerate()
+                .map(|(index, text)| Attachment {
                     text: (*text).into(),
-                    media_type: "image/jpeg".into(),
+                    media_type: ["image/jpeg", "text/plain", "audio/ogg"][index % 3].into(),
                 })
                 .collect(),
             lang: None,
@@ -177,35 +178,83 @@ fn a_memory_without_attachments_composes_over_its_stored_text_alone() {
 
 #[test]
 fn a_composed_fact_requires_one_source_fragment() {
-    for count in 2..=5 {
-        let text = format!("record α{count}");
-        let descriptions: Vec<_> = (0..count).map(|index| format!("entry β{index}")).collect();
+    let (unsupported, _) = compose_shared(
+        "Calibration ledger",
+        &["  "],
+        json!({"assertions": [held_fact("Qevora inspected a rotor", "author")]}),
+    );
+    assert_eq!(rejections(&unsupported), [ComposeReason::QuoteNotFound]);
+    assert_eq!(unsupported.as_slice().len(), 1);
+
+    for (count, predicate, definition, who, timing) in [
+        (1, "verify", "check a reading", "AUTHOR", None),
+        (
+            2,
+            "calibrate",
+            "adjust a reference instrument",
+            " author ",
+            Some(("1968-02-03", "day")),
+        ),
+        (
+            3,
+            "archive",
+            "file a reference reading",
+            "Qevora",
+            Some(("1967-04", "month")),
+        ),
+        (
+            5,
+            "record",
+            "log an instrument reading",
+            "desk operator",
+            Some(("1966-05-01/1966-05-04", "unknown_within_range")),
+        ),
+    ] {
+        let text = format!("record α{count} by {who}");
+        let date = timing.map_or("date unresolved", |(value, _)| value);
+        let descriptions: Vec<_> = (0..count)
+            .map(|index| format!("reading β{index} {} {date}", "λ".repeat(index + 1)))
+            .collect();
         let supplied: Vec<_> = descriptions.iter().map(String::as_str).collect();
         let across_record = format!("{text}\n\n{}", supplied[0]);
-        let across_attachments = format!("{} {}", supplied[0], supplied[1]);
-        let (output, derived) = compose_shared(
-            &text,
-            &supplied,
-            json!({"assertions": [
-                held_fact(&across_record, "operator"),
-                held_fact(&across_attachments, "operator"),
-                held_fact(supplied[1], "operator"),
-            ]}),
-        );
-        assert_eq!(rejections(&output), [ComposeReason::MalformedCitation; 2]);
-        let [first, second, row] = output.as_slice() else {
-            panic!("one candidate per proposed fact");
+        let kept_quote = supplied[count - 1];
+        let proposal = |quote: &str| {
+            let mut row = held_fact(quote, who);
+            row["predicate"] =
+                json!({"base_form": predicate, "definition": definition, "symmetric": false});
+            if let Some((value, precision)) = timing {
+                row["time"] = json!({"value": value, "precision": precision, "anchor": null, "quote": value, "rule": null});
+            }
+            row
         };
-        for (index, rejected) in [first, second].into_iter().enumerate() {
+        let mut proposals = vec![proposal(&across_record)];
+        if let [first, second, ..] = supplied.as_slice() {
+            proposals.push(proposal(&format!("{first} {second}")));
+        }
+        let rejected_count = proposals.len();
+        proposals.push(proposal(kept_quote));
+        let (output, derived) = compose_shared(&text, &supplied, json!({"assertions": proposals}));
+        assert_eq!(output.as_slice().len(), rejected_count + 1);
+        assert_eq!(
+            rejections(&output),
+            vec![ComposeReason::MalformedCitation; rejected_count],
+            "{count} attachments"
+        );
+        for (index, rejected) in output.as_slice()[..rejected_count].iter().enumerate() {
             let CandidateOutcome::Rejected(refusal) = &rejected.outcome else {
                 panic!("the synthetic quotation must be refused");
             };
             assert_eq!(refusal.path().to_string(), format!("facts[{index}].quote"));
         }
-        let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[rejected_count].outcome
+        else {
             panic!("the single-fragment fact must survive");
         };
-        assert_eq!(quoted(candidate.parts(), &derived), supplied[1]);
+        assert_eq!(quoted(candidate.parts(), &derived), kept_quote);
         assert_eq!(candidate.parts().attribution, shared_by_creator());
+        assert_eq!(
+            time_of(&output, rejected_count).value(),
+            timing.map(|(value, _)| value)
+        );
     }
 }

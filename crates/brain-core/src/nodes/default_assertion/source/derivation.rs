@@ -11,7 +11,7 @@ const ATTACHMENT_BREAK: &str = "\n\n";
 
 /// Where a span of a memory's derivation text lies.
 ///
-/// - Chat "Look at this" by Nate, photo described "a red bicycle" → the
+/// - Chat "Look at this" by the author, photo described "a red bicycle" → the
 ///   span of `Look at this` is `utterance`; the span of `a red bicycle` is
 ///   `attachment`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +28,7 @@ pub enum CitationOrigin {
 /// Every span a derivation records indexes this text, and the stored text is
 /// its prefix, so a span of the stored text means the same in both.
 ///
-/// - Chat "Look at this" by Nate with a photo described "a red bicycle" →
+/// - Chat "Look at this" by the author with a photo described "a red bicycle" →
 ///   `Look at this\n\na red bicycle`.
 /// - Chat "I moved" with no attachments → `I moved`, borrowed.
 #[must_use]
