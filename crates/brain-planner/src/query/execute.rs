@@ -32,7 +32,7 @@ pub use completion::{
     RequiredBranch, RowConsumption,
 };
 pub use order::PagePosition;
-pub use provenance::EvidenceMemory;
+pub use provenance::{EvidenceMemory, RequiredProofEvent};
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, OperatorTrace, ReadRequest, RequiredRowSource, RowSource};
 pub use runner::{present_alternatives, present_row_plan, present_rows};
@@ -169,6 +169,14 @@ impl PulledRow {
         visitor: impl FnMut(Witness, &mut WorkBudget) -> Result<(), PullError>,
     ) -> Result<(), PullError> {
         self.proof.validate_required(budget, visitor)
+    }
+    /// Visit the full required proof with nested reduction and contributing binding boundaries.
+    pub fn visit_required_proof_groups(
+        &self,
+        budget: &mut WorkBudget,
+        visitor: impl FnMut(RequiredProofEvent<'_>, &mut WorkBudget) -> Result<(), PullError>,
+    ) -> Result<(), PullError> {
+        self.proof.visit_required_groups(budget, visitor)
     }
 }
 

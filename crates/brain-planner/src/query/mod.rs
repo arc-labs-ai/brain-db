@@ -27,7 +27,7 @@ pub use execute::{
     execute_required_rows, refuse_required_rows, ApproximateCoverage, Approximation,
     BranchFrontier, BranchId, ExhaustionCertificate, IncompleteCause, ProofDisplay,
     ReadDeclaration, ReadDomain, ReadFailure, ReadOutcome, ReadPinIdentity, ReadStatus,
-    RequiredBranch, RequiredRowSource, RowConsumption,
+    RequiredBranch, RequiredProofEvent, RequiredRowSource, RowConsumption,
 };
 pub use logical::*;
 pub use physical::{lower_required_rows, GrantedRowPlan, UnsupportedShape};

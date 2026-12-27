@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::query::{groups_are_contiguous, AggregateExpr};
 
 use super::identity::{Identity, IdentityDomain};
-use super::provenance::{Proof, Samples};
+use super::provenance::{Contribution, Proof, Samples};
 use super::runner::{payload_bytes, value, Engine, Pull};
 use super::scratch::{Scratch, Table};
 use super::{
@@ -122,7 +122,7 @@ impl<'a> Reduction<'a> {
                             let group = Group::new(self, Some(row.row()), required, budget)?;
                             table.insert(hash, group, budget)?
                         };
-                        table.get_mut(index).add(self, &row, budget)?;
+                        table.get_mut(index).add(self, row, budget)?;
                     }
                     if matches!(self, Self::Aggregate { .. }) {
                         if !budget.incomplete().is_empty() {
@@ -184,12 +184,12 @@ impl<'a> Reduction<'a> {
                 budget.charge(1)?;
                 if let Some(group) = &mut current {
                     if group.matches(self.keys(), row.row(), budget)? {
-                        group.add(self, &row, budget)?;
+                        group.add(self, row, budget)?;
                         continue;
                     }
                 }
                 let mut group = Group::new(self, Some(row.row()), required, budget)?;
-                group.add(self, &row, budget)?;
+                group.add(self, row, budget)?;
                 if let Some(completed) = current.replace(group) {
                     return completed.finish(self, contract, budget);
                 }
@@ -207,7 +207,7 @@ struct Group {
 }
 
 enum GroupProof {
-    Required(Scratch<Proof>),
+    Required(Scratch<Contribution>),
     Display(Samples),
 }
 
@@ -220,13 +220,13 @@ impl GroupProof {
         }
     }
 
-    fn add(&mut self, proof: &Proof, budget: &mut WorkBudget) -> Result<(), PullError> {
+    fn add(&mut self, row: PulledRow, budget: &mut WorkBudget) -> Result<(), PullError> {
         match self {
             Self::Required(groups) => {
                 budget.charge(1)?;
-                groups.push(proof.clone(), budget)?;
+                groups.push(Contribution::new(row), budget)?;
             }
-            Self::Display(samples) => samples.add(proof, budget),
+            Self::Display(samples) => samples.add(&row.proof, budget),
         }
         Ok(())
     }
@@ -306,7 +306,7 @@ impl Group {
     fn add(
         &mut self,
         reduction: Reduction<'_>,
-        row: &PulledRow,
+        row: PulledRow,
         budget: &mut WorkBudget,
     ) -> Result<(), PullError> {
         for (&(_, expr), accumulator) in reduction.expressions().iter().zip(self.values.iter_mut())
@@ -352,7 +352,7 @@ impl Group {
                 _ => return Err(QueryFault::InvalidStrategy.into()),
             }
         }
-        self.evidence.add(&row.proof, budget)?;
+        self.evidence.add(row, budget)?;
         Ok(())
     }
 

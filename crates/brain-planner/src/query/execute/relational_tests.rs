@@ -12,8 +12,8 @@ use crate::query::{
     Depth, Direction, EvidenceProjection, Expansion, Expr, Field, IncompleteReason, JoinKey,
     JoinKind, NullOrder, PathSemantics, ProjectedRow, Projection, PullError, QueryFault, QueryStop,
     ReadDeclaration, ReadDomain, ReadOutcome, ReadPinIdentity, ReadRequest, ReadStatus,
-    RequiredBranch, RequiredRowSource, RowConsumption, RowPull, RowSource, RowStep, ScalarType,
-    SortDirection, SortKey, TimeAxis, TimeRange, TopKScope, WorkBudget,
+    RequiredBranch, RequiredProofEvent, RequiredRowSource, RowConsumption, RowPull, RowSource,
+    RowStep, ScalarType, SortDirection, SortKey, TimeAxis, TimeRange, TopKScope, WorkBudget,
 };
 
 use super::*;
@@ -902,6 +902,195 @@ fn one_unit_short_cannot_traverse_required_proof(fixture: &Fixture, plan: &Physi
     );
     assert!(stopped);
     assert!(matches!(outcome.status(), ReadStatus::Incomplete(_)));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReductionEvent {
+    BeginReduction,
+    BeginContribution(Scalar),
+    Witness(Coordinates),
+    EndContribution,
+    EndReduction,
+}
+
+#[test]
+fn required_reductions_preserve_contributing_proof_groups() {
+    for (fanout, matched, ordered, reverse, stamp) in [
+        (0, true, true, false, 1),
+        (2, false, false, false, 1),
+        (1, true, true, false, 1),
+        (3, true, true, false, 1),
+        (3, true, false, true, 8),
+        (6, true, false, false, 16),
+    ] {
+        use ReductionEvent::{BeginContribution, BeginReduction, EndContribution, EndReduction};
+
+        let members: Vec<_> = (0..fanout)
+            .map(|index| {
+                let id = 30 + index;
+                let amount = if index % 2 == 0 {
+                    Scalar::Null(ScalarType::Integer)
+                } else {
+                    Scalar::Integer(-i64::from(id))
+                };
+                (id, amount)
+            })
+            .collect();
+        let mut claims: Vec<_> = members
+            .iter()
+            .map(|(id, amount)| FixtureRow {
+                coordinates: Some(vec![(*id, stamp + u64::from(*id), 90)]),
+                ..row(*id, [entity(u8::from(matched)), amount.clone()])
+            })
+            .collect();
+        if reverse {
+            claims.reverse();
+        }
+        let fixture = Fixture::new(vec![vec![row(10, [entity(2), entity(1)])], claims]);
+        let left = fixture.scan(
+            "bindings",
+            0,
+            vec![Field::required(SEED, ENTITY), Field::required(FROM, ENTITY)],
+            vec![],
+        );
+        let right = fixture.scan(
+            "versioned-values",
+            1,
+            vec![
+                Field::required(OTHER, ENTITY),
+                Field::optional(AMOUNT, ScalarType::Integer),
+            ],
+            vec![],
+        );
+        let join = fixture
+            .node(
+                RowOperator::Join {
+                    kind: JoinKind::Inner,
+                    keys: Box::new([JoinKey {
+                        left: FROM,
+                        right: OTHER,
+                    }]),
+                    residual: None,
+                },
+                vec![left, right],
+            )
+            .with_choice(
+                RowStrategy::Join(JoinAccess::NestedLoop {
+                    outer: InputSide::Left,
+                }),
+                None,
+                None,
+            );
+        let join = if ordered {
+            fixture.node(RowOperator::Order(Box::new([ascending(SEED)])), vec![join])
+        } else {
+            join
+        };
+        let distinct = fixture.node(RowOperator::Distinct(Box::new([SEED])), vec![join]);
+        let plan = fixture.node(
+            RowOperator::Aggregate {
+                group: Box::new([]),
+                values: Box::new([(COUNT, AggregateExpr::Count { value: None })]),
+            },
+            vec![distinct],
+        );
+        let has_member = matched && !members.is_empty();
+        let mut expected = vec![BeginReduction];
+        let mut expected_flat = Vec::new();
+        if has_member {
+            expected.extend([BeginContribution(entity(2)), BeginReduction]);
+            for (id, amount) in members {
+                let coordinates = [
+                    (0, 10, 10, Some(10)),
+                    (1, id, stamp + u64::from(id), Some(90)),
+                ];
+                expected.push(BeginContribution(amount));
+                expected.extend(coordinates.map(ReductionEvent::Witness));
+                expected.push(EndContribution);
+                expected_flat.extend(coordinates);
+            }
+            expected.extend([EndReduction, EndContribution]);
+        }
+        expected.push(EndReduction);
+
+        let declaration = ReadDeclaration::new(
+            RequiredFixture(&fixture).read_domain(),
+            Box::new([RequiredBranch::new(
+                BranchId(0),
+                plan.contract().occurrences().into(),
+            )]),
+        );
+        let mut grant = budget(1_000, 40_000, 1 << 20);
+        let mut seen = 0;
+        let coordinate = |witness: Witness| {
+            (
+                witness.occurrence().0,
+                witness.row().id[0],
+                witness.row().recorded_from.recorded_at(),
+                witness.source().map(|source| source.id[0]),
+            )
+        };
+        let outcome = execute_required_rows(
+            declaration,
+            &mut grant,
+            |_| Ok(RequiredFixture(&fixture)),
+            |_, _| Ok(&plan),
+            |_, row, work| {
+                seen += 1;
+                assert_eq!(
+                    row.row().value(COUNT),
+                    Some(&Scalar::Unsigned(u64::from(has_member)))
+                );
+                let before = work.remaining_work();
+                let mut events = Vec::new();
+                row.visit_required_proof_groups(work, |event, _| {
+                    events.push(match event {
+                        RequiredProofEvent::BeginReduction => BeginReduction,
+                        RequiredProofEvent::BeginContribution(binding) => {
+                            let var = if binding.value(AMOUNT).is_some() {
+                                AMOUNT
+                            } else {
+                                SEED
+                            };
+                            BeginContribution(binding.value(var).unwrap().clone())
+                        }
+                        RequiredProofEvent::Witness(witness) => {
+                            ReductionEvent::Witness(coordinate(*witness))
+                        }
+                        RequiredProofEvent::EndContribution => EndContribution,
+                        RequiredProofEvent::EndReduction => EndReduction,
+                    });
+                    Ok(())
+                })?;
+                let traversal_work = before - work.remaining_work();
+                assert_eq!(events, expected);
+                let mut flat = Vec::new();
+                row.visit_required_proof(work, |witness, _| {
+                    flat.push(coordinate(witness));
+                    Ok(())
+                })?;
+                assert_eq!(flat, expected_flat);
+                let mut short = budget(0, traversal_work - 1, 1 << 20);
+                assert!(matches!(
+                    row.visit_required_proof_groups(&mut short, |_, _| Ok(())),
+                    Err(PullError::Stopped(QueryStop::Work))
+                ));
+                assert!(matches!(
+                    row.visit_required_proof_groups(
+                        work,
+                        |_, _| Err(QueryFault::SourceRead.into())
+                    ),
+                    Err(PullError::Fault(QueryFault::SourceRead))
+                ));
+                Ok(RowConsumption::Continue)
+            },
+        );
+        assert!(
+            matches!(outcome.status(), ReadStatus::ExhaustedExact(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen, 1);
+    }
 }
 
 #[test]

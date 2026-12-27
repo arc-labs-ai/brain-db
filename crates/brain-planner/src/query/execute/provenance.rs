@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use crate::query::{ProvenanceHandle, RelationOccurrence, Witness};
 
 use super::scratch::{sort_by, Scratch};
-use super::{FrontierReservation, PullError, QueryStop, WorkBudget};
+use super::{FrontierReservation, PhysicalRow, PullError, PulledRow, QueryStop, WorkBudget};
 
 /// A retained row pins its proof and every shared parent until its consumer releases it.
 #[derive(Clone, Default)]
@@ -27,11 +27,44 @@ enum Kind {
     Edge(Witness),
     Coordinates(Scratch<Witness>),
     Pair(Proof, Proof),
+    Reduction(Scratch<Contribution>),
     Sample {
         first: Proof,
         more: Rc<SampleBuffer>,
         missing_groups: bool,
     },
+}
+
+/// Ordered events delimiting each reduction and each of its contributing input rows.
+#[derive(Clone, Copy, Debug)]
+pub enum RequiredProofEvent<'a> {
+    BeginReduction,
+    BeginContribution(&'a PhysicalRow),
+    Witness(&'a Witness),
+    EndContribution,
+    EndReduction,
+}
+
+pub struct Contribution {
+    binding: PhysicalRow,
+    proof: Proof,
+    _memory: FrontierReservation,
+}
+
+impl Contribution {
+    pub fn new(row: PulledRow) -> Self {
+        let PulledRow {
+            row,
+            proof,
+            _memory,
+            ..
+        } = row;
+        Self {
+            binding: row,
+            proof,
+            _memory,
+        }
+    }
 }
 
 impl Drop for Node {
@@ -168,6 +201,18 @@ impl Proof {
         Ok(())
     }
 
+    pub fn visit_required_groups(
+        &self,
+        budget: &mut WorkBudget,
+        mut visitor: impl FnMut(RequiredProofEvent<'_>, &mut WorkBudget) -> Result<(), PullError>,
+    ) -> Result<(), PullError> {
+        let mut traversal = RequiredWitnesses::new(self, budget)?;
+        while let Some(event) = traversal.next_event(budget)? {
+            visitor(event, budget)?;
+        }
+        Ok(())
+    }
+
     pub fn compare_required(
         &self,
         other: &Self,
@@ -189,26 +234,21 @@ impl Proof {
     }
 
     pub fn ordered_groups(
-        mut groups: Scratch<Self>,
+        mut groups: Scratch<Contribution>,
         budget: &mut WorkBudget,
     ) -> Result<Self, QueryStop> {
         sort_by(&mut groups, |left, right| {
-            left.compare_required(right, budget)
+            budget.charge(1)?;
+            left.proof.compare_required(&right.proof, budget)
         })?;
-        while groups.len() > 1 {
-            let len = groups.len();
-            for first in (0..len).step_by(2) {
-                let left = mem::take(&mut groups[first]);
-                groups[first / 2] = if first + 1 < len {
-                    let right = mem::take(&mut groups[first + 1]);
-                    left.then(right, budget)?
-                } else {
-                    left
-                };
-            }
-            groups.truncate(len.div_ceil(2));
-        }
-        Ok(groups.pop().unwrap_or_default())
+        budget.charge(groups.len().saturating_add(1))?;
+        let omitted = groups.iter().any(|group| group.proof.omitted);
+        Self::node(
+            Kind::Reduction(groups),
+            omitted,
+            budget.reserve(Self::node_bytes())?,
+            budget,
+        )
     }
 
     fn first_witness(&self, budget: &mut WorkBudget) -> Option<Witness> {
@@ -221,6 +261,14 @@ impl Proof {
                 Kind::Edge(witness) => return Some(*witness),
                 Kind::Coordinates(witnesses) => return witnesses.first().copied(),
                 Kind::Pair(first, _) | Kind::Sample { first, .. } => first,
+                Kind::Reduction(_) => {
+                    let mut first = None;
+                    proof.visit_display(None, false, budget, |witness, _| {
+                        first = Some(witness);
+                        false
+                    });
+                    return first;
+                }
                 Kind::Empty => return None,
             };
         }
@@ -274,42 +322,10 @@ impl Proof {
 
     /// Visit one proof from each required branch before visiting optional samples.
     pub fn visit_required(&self, budget: &mut WorkBudget, mut visitor: impl FnMut(Witness)) {
-        let mut pending = Scratch::default();
-        if !pending.sample(self.clone(), budget) {
-            return;
-        }
-        while let Some(proof) = pending.pop() {
-            if !budget.sample_work(1) {
-                return;
-            }
-            let Some(node) = proof.root.as_deref() else {
-                continue;
-            };
-            match &node.kind {
-                Kind::Empty => {}
-                Kind::Edge(edge) => visitor(*edge),
-                Kind::Coordinates(witnesses) => {
-                    for &witness in witnesses.iter() {
-                        if !budget.sample_work(1) {
-                            return;
-                        }
-                        visitor(witness);
-                    }
-                }
-                Kind::Pair(left, right) => {
-                    if !pending.sample(right.clone(), budget)
-                        || !pending.sample(left.clone(), budget)
-                    {
-                        return;
-                    }
-                }
-                Kind::Sample { first, .. } => {
-                    if !pending.sample(first.clone(), budget) {
-                        return;
-                    }
-                }
-            }
-        }
+        self.visit_display(None, false, budget, |witness, _| {
+            visitor(witness);
+            true
+        });
     }
 
     pub fn visit(
@@ -318,18 +334,40 @@ impl Proof {
         budget: &mut WorkBudget,
         mut visitor: impl FnMut(Witness, &mut WorkBudget),
     ) -> bool {
+        self.visit_display(occurrences, true, budget, |witness, budget| {
+            visitor(witness, budget);
+            true
+        })
+    }
+
+    fn visit_display(
+        &self,
+        occurrences: Option<&[RelationOccurrence]>,
+        include_samples: bool,
+        budget: &mut WorkBudget,
+        mut visitor: impl FnMut(Witness, &mut WorkBudget) -> bool,
+    ) -> bool {
         if self.root.is_none() {
             return self.omitted;
         }
         let mut omitted = self.omitted;
         let mut pending = Scratch::default();
-        if !pending.sample(self.clone(), budget) {
+        if !pending.sample(DisplayFrame::Proof(self.clone()), budget) {
             return true;
         }
-        while let Some(proof) = pending.pop() {
+        while let Some(frame) = pending.pop() {
             if !budget.sample_work(1) {
                 return true;
             }
+            let proof = match frame {
+                DisplayFrame::Proof(proof) => proof,
+                DisplayFrame::Reduction(proof, index) => {
+                    if !DisplayFrame::next_group(proof, index, &mut pending, budget) {
+                        return true;
+                    }
+                    continue;
+                }
+            };
             omitted |= proof.omitted;
             let Some(node) = proof.root.as_deref() else {
                 continue;
@@ -343,35 +381,43 @@ impl Proof {
                             return true;
                         }
                         if occurrences.is_none_or(|selected| selected.contains(&edge.occurrence()))
+                            && !visitor(edge, budget)
                         {
-                            visitor(edge, budget);
+                            return omitted;
                         }
                     }
                 }
                 Kind::Pair(first, second) => {
-                    if !pending.sample(second.clone(), budget)
-                        || !pending.sample(first.clone(), budget)
+                    if !pending.sample(DisplayFrame::Proof(second.clone()), budget)
+                        || !pending.sample(DisplayFrame::Proof(first.clone()), budget)
                     {
                         return true;
                     }
                 }
+                Kind::Reduction(_) => {
+                    if !DisplayFrame::next_group(proof, 0, &mut pending, budget) {
+                        return true;
+                    }
+                }
                 Kind::Sample { first, more, .. } => {
-                    if let Some(len) = more.len() {
-                        if !budget.sample_work(len) {
-                            return true;
-                        }
-                        for index in (0..len).rev() {
-                            if let Some(sample) = more.get(index) {
-                                if !pending.sample(sample, budget) {
-                                    omitted = true;
-                                    break;
+                    if include_samples {
+                        if let Some(len) = more.len() {
+                            if !budget.sample_work(len) {
+                                return true;
+                            }
+                            for index in (0..len).rev() {
+                                if let Some(sample) = more.get(index) {
+                                    if !pending.sample(DisplayFrame::Proof(sample), budget) {
+                                        omitted = true;
+                                        break;
+                                    }
                                 }
                             }
+                        } else {
+                            omitted = true;
                         }
-                    } else {
-                        omitted = true;
                     }
-                    if !pending.sample(first.clone(), budget) {
+                    if !pending.sample(DisplayFrame::Proof(first.clone()), budget) {
                         return true;
                     }
                 }
@@ -381,8 +427,38 @@ impl Proof {
     }
 }
 
+enum DisplayFrame {
+    Proof(Proof),
+    Reduction(Proof, usize),
+}
+
+impl DisplayFrame {
+    fn next_group(
+        proof: Proof,
+        index: usize,
+        pending: &mut Scratch<Self>,
+        budget: &WorkBudget,
+    ) -> bool {
+        let Some(Kind::Reduction(groups)) = proof.root.as_deref().map(|node| &node.kind) else {
+            unreachable!("display reduction frame");
+        };
+        let Some(group) = groups.get(index) else {
+            return true;
+        };
+        let child = group.proof.clone();
+        (index + 1 == groups.len() || pending.sample(Self::Reduction(proof, index + 1), budget))
+            && pending.sample(Self::Proof(child), budget)
+    }
+}
+
+enum RequiredFrame<'a> {
+    Proof(&'a Proof),
+    Contributions(&'a [Contribution]),
+    EndContribution,
+}
+
 struct RequiredWitnesses<'a> {
-    pending: Scratch<&'a Proof>,
+    pending: Scratch<RequiredFrame<'a>>,
     coordinates: &'a [Witness],
 }
 
@@ -398,22 +474,50 @@ impl<'a> RequiredWitnesses<'a> {
 
     fn push(&mut self, proof: &'a Proof, budget: &WorkBudget) -> Result<(), QueryStop> {
         if proof.root.is_some() {
-            self.pending.push(proof, budget)?;
+            self.pending.push(RequiredFrame::Proof(proof), budget)?;
         }
         Ok(())
     }
 
     fn next(&mut self, budget: &mut WorkBudget) -> Result<Option<Witness>, QueryStop> {
+        while let Some(event) = self.next_event(budget)? {
+            if let RequiredProofEvent::Witness(witness) = event {
+                return Ok(Some(*witness));
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_event(
+        &mut self,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<RequiredProofEvent<'a>>, QueryStop> {
         loop {
-            if let Some((&witness, rest)) = self.coordinates.split_first() {
+            if let Some((witness, rest)) = self.coordinates.split_first() {
                 budget.charge(1)?;
                 self.coordinates = rest;
-                return Ok(Some(witness));
+                return Ok(Some(RequiredProofEvent::Witness(witness)));
             }
-            let Some(proof) = self.pending.pop() else {
+            let Some(frame) = self.pending.pop() else {
                 return Ok(None);
             };
             budget.charge(1)?;
+            let proof = match frame {
+                RequiredFrame::Proof(proof) => proof,
+                RequiredFrame::Contributions(groups) => {
+                    let Some((group, rest)) = groups.split_first() else {
+                        return Ok(Some(RequiredProofEvent::EndReduction));
+                    };
+                    self.pending
+                        .push(RequiredFrame::Contributions(rest), budget)?;
+                    self.pending.push(RequiredFrame::EndContribution, budget)?;
+                    self.push(&group.proof, budget)?;
+                    return Ok(Some(RequiredProofEvent::BeginContribution(&group.binding)));
+                }
+                RequiredFrame::EndContribution => {
+                    return Ok(Some(RequiredProofEvent::EndContribution));
+                }
+            };
             let node = proof.root.as_deref().expect("required proof node");
             match &node.kind {
                 Kind::Empty => {}
@@ -421,6 +525,11 @@ impl<'a> RequiredWitnesses<'a> {
                 Kind::Pair(left, right) => {
                     self.push(right, budget)?;
                     self.push(left, budget)?;
+                }
+                Kind::Reduction(groups) => {
+                    self.pending
+                        .push(RequiredFrame::Contributions(groups), budget)?;
+                    return Ok(Some(RequiredProofEvent::BeginReduction));
                 }
                 Kind::Sample { first, .. } => self.push(first, budget)?,
             }
