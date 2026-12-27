@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
-use brain_core::{MemoryId, NamespaceId, StatementId, StatementObject, StatementValue};
+use brain_core::{
+    MemoryId, NamespaceId, PredicateId, StatementId, StatementObject, StatementValue,
+};
+use brain_metadata::schema::predicate::predicate_lookup_by_qname;
 use brain_metadata::statement::statement_get;
-use brain_metadata::{RecordStamp, VersionRead, VersionRow};
+use brain_metadata::{DeclScope, RecordStamp, VersionRead, VersionRow};
 use brain_planner::executor::{
     QueryDeadline, RecallReadPolicy, RequiredCoverage, ResidentRecallRead,
 };
@@ -19,8 +23,9 @@ use brain_planner::query::{
     RowPlan, RowShape, Scalar, ScalarType, TimeAxis, TimeForm, Var,
 };
 use brain_protocol::{
-    EvidenceRefWire, RequestBody, ResponseBody, StatementCreateRequest, StatementKindWire,
-    StatementObjectWire, StatementValueWire,
+    EntityCreateRequest, EvidenceRefWire, RequestBody, ResponseBody, SchemaScope,
+    SchemaUploadRequest, StatementCreateRequest, StatementKindWire, StatementObjectWire,
+    StatementValueWire,
 };
 use serde_json::{json, Value as Json};
 
@@ -33,7 +38,7 @@ use super::reference::proofs::{
 };
 use super::reference::{Id, Key, Value, Write};
 use super::{entity, now, Composition, Fact, Kind, Lab, Memory, Role, Setup, ENTITY, EXACT, SPACE};
-use crate::harness::lab::{PausedLab, SUBJECT};
+use crate::harness::lab::PausedLab;
 
 #[derive(Clone)]
 struct EdgeWrite {
@@ -119,6 +124,18 @@ impl Workload {
     fn predicate(&self, id: Id) -> String {
         self.graph.predicate(id)
     }
+
+    fn predicate_ids(&self) -> BTreeSet<Id> {
+        self.request
+            .arms
+            .iter()
+            .flat_map(|arm| {
+                arm.occurrences
+                    .iter()
+                    .map(|occurrence| occurrence.predicate)
+            })
+            .collect()
+    }
 }
 
 struct Fixture {
@@ -187,7 +204,7 @@ impl Fixture {
         }
         let stored_entities = lab.entities().await;
         let mut writer = lab
-            .space_client(SPACE, brain_metadata::api_keys::bits::FULL)
+            .space_client(SPACE, brain_metadata::api_keys::bits::ENCODE)
             .await;
         let mut entity_receipts = BTreeMap::new();
         for id in entities {
@@ -200,9 +217,20 @@ impl Fixture {
                 assert_eq!(matching.len(), 1, "extracted entity {name}");
                 matching[0].entity_id
             } else {
-                writer
-                    .create_entity(SPACE, SUBJECT, organization, &name)
-                    .await
+                let (_, response) = writer
+                    .call(RequestBody::EntityCreate(EntityCreateRequest {
+                        entity_type_id: organization,
+                        canonical_name: name.clone(),
+                        aliases: Vec::new(),
+                        attributes_blob: Vec::new(),
+                        session_id: 0,
+                        act_as: None,
+                    }))
+                    .await;
+                let ResponseBody::EntityCreate(created) = response else {
+                    panic!("fixture entity {name}: {response:?}");
+                };
+                created.entity_id
             };
             entity_receipts.insert(id, key);
         }
@@ -262,7 +290,7 @@ impl Fixture {
     }
 
     fn oracle(&self, paging: &Paging, execution: &Execution, rank: bool) -> proofs::Read {
-        self.oracle_for(paging, execution, rank, None, false)
+        self.oracle_for(paging, execution, rank, None, None)
     }
 
     fn oracle_for(
@@ -271,7 +299,7 @@ impl Fixture {
         execution: &Execution,
         rank: bool,
         anchor: Option<Id>,
-        premise: bool,
+        premise_object: Option<Id>,
     ) -> proofs::Read {
         let mut writes = ProofLog::default();
         for &id in self.entities.keys() {
@@ -344,13 +372,13 @@ impl Fixture {
                 .bindings
                 .insert(0, Input::Exact(Value::Entity(anchor)));
         }
-        if premise {
+        if let Some(object) = premise_object {
             let first = &request.arms[0].occurrences[0];
             request.arms[0].premise = Some(proofs::Premise {
                 occurrence: first.id,
                 subject_role: first.subject.id,
-                target_role: first.subject.id,
-                expected: Value::Entity(anchor.unwrap_or(self.workload.root)),
+                target_role: first.object.id,
+                expected: Value::Entity(object),
                 rivals: proofs::RivalRule::None,
             });
         }
@@ -454,24 +482,40 @@ impl Fixture {
         scope: QueryScope,
         options: &ReadOptions,
     ) -> RequiredIntent {
-        let predicates: BTreeMap<_, _> = self
-            .workload
-            .writes
-            .iter()
-            .map(|edge| {
-                let claim = self.claims[&edge.fact.id].0;
-                let stored = statement_get(
-                    resident.scoped().transaction(),
-                    StatementId::from_bytes(claim),
-                )
+        let txn = resident.scoped().transaction();
+        let mut stored_predicates = BTreeMap::new();
+        for edge in &self.workload.writes {
+            let claim = self.claims[&edge.fact.id].0;
+            let stored = statement_get(txn, StatementId::from_bytes(claim))
                 .unwrap()
                 .expect("published claim");
-                (
-                    edge.fact.predicate,
-                    Scalar::Unsigned(u64::from(stored.predicate.raw())),
-                )
+            let previous = stored_predicates.insert(edge.fact.predicate, stored.predicate);
+            assert!(previous.is_none_or(|id| id == stored.predicate));
+        }
+        let predicates: BTreeMap<_, _> = self
+            .workload
+            .predicate_ids()
+            .into_iter()
+            .map(|id| {
+                // Open-vocabulary extraction and direct typed writes can use different scopes.
+                let predicate = stored_predicates.get(&id).copied().unwrap_or_else(|| {
+                    predicate_lookup_by_qname(
+                        txn,
+                        DeclScope::space(SPACE.namespace, SPACE.id()),
+                        &self.workload.predicate(id),
+                    )
+                    .unwrap()
+                    .expect("declared predicate for an empty range")
+                    .id
+                });
+                (id, predicate)
             })
             .collect();
+        assert_eq!(
+            predicates.values().collect::<BTreeSet<_>>().len(),
+            predicates.len(),
+            "fixture predicates have independent meanings"
+        );
         let plans = self
             .workload
             .request
@@ -486,7 +530,7 @@ impl Fixture {
         &self,
         arm: &Arm,
         scope: QueryScope,
-        predicates: &BTreeMap<Id, Scalar>,
+        predicates: &BTreeMap<Id, PredicateId>,
         options: &ReadOptions,
     ) -> (RowPlan, AnswerDeclaration) {
         let terminal = Fields::new(arm.occurrences.last().unwrap());
@@ -498,21 +542,24 @@ impl Fixture {
         let mut joined = None;
         for (index, occurrence) in arm.occurrences.iter().enumerate() {
             let fields = Fields::new(occurrence);
-            let predicate = predicates
-                .get(&occurrence.predicate)
-                .cloned()
-                .unwrap_or(Scalar::Unsigned(u64::from(u32::MAX)));
+            let predicate = Scalar::Unsigned(u64::from(predicates[&occurrence.predicate].raw()));
             let mut tests = vec![equal(fields.predicate, predicate.clone())];
             if index == 0 {
                 let subject = entity(self.entities[&options.anchor.unwrap_or(self.workload.root)]);
                 tests.push(equal(fields.subject, subject.clone()));
-                if let Some(role) = options.premise.filter(|_| arm.id == 0) {
+                if let Some(premise) = options.premise.filter(|_| arm.id == 0) {
+                    let mut operands = vec![PremiseOperand::new(fields.subject, subject)];
+                    if let PremiseFixture::Object(id) = premise {
+                        let object = entity(self.entities[&id]);
+                        tests.push(equal(fields.object, object.clone()));
+                        operands.push(PremiseOperand::new(fields.object, object));
+                    }
                     declaration.premise = Some(PremiseRequirement::new(
                         fields.occurrence,
                         fields.subject,
                         PremiseOperand::new(fields.predicate, predicate),
-                        role,
-                        Box::new([PremiseOperand::new(fields.subject, subject)]),
+                        premise.role(),
+                        operands.into_boxed_slice(),
                         PremiseModality::Actual,
                         Box::new([]),
                     ));
@@ -587,12 +634,27 @@ enum RankedInput {
     Stopped,
 }
 
+#[derive(Clone, Copy)]
+enum PremiseFixture {
+    Subject,
+    Object(Id),
+}
+
+impl PremiseFixture {
+    fn role(self) -> AnswerRole {
+        match self {
+            Self::Subject => AnswerRole::Subject,
+            Self::Object(_) => AnswerRole::Object,
+        }
+    }
+}
+
 struct ReadOptions {
     paging: Paging,
     coverage: RequiredCoverage,
     ranked: RankedInput,
     revoke_on_resume: bool,
-    premise: Option<AnswerRole>,
+    premise: Option<PremiseFixture>,
     anchor: Option<Id>,
     record: Option<u64>,
     work: usize,
@@ -1064,33 +1126,31 @@ impl Fixture {
                     pages.push(json!({"binding": binding_name, "domain": domain_json,
                         "ordinal": pages.len(), "pending_bundles": 0, "proofs": [],
                         "status": status.fixture_status()}));
-                    if let Some(resolution) = result.resolution() {
-                        assert!(
-                            resolution.coverage().outstanding().is_some()
-                                || options.revoke_on_resume
-                        );
+                    assert_eq!(result.page_proofs().count(), 0);
+                    if let Some(execution) = result.execution() {
+                        assert!(execution.outstanding().is_some());
                     }
                     break status;
                 };
-                let resolution = result
-                    .resolution()
-                    .expect("mandatory execution precedes paging");
                 assert!(matches!(
                     page.execution().status(),
                     ReadStatus::ExhaustedExact(_)
                 ));
-                assert!(resolution.coverage().outstanding().is_none());
+                assert!(page.execution().outstanding().is_none());
                 let expected = &oracle.pages[pages.len()];
                 let required: Vec<_> = page.required().collect();
                 assert_eq!(
                     required.len(),
                     expected.bundles.len(),
-                    "page {} bundle count",
-                    pages.len()
+                    "seed {} page {} under {cap:?}: {status:?}, oracle {:?}",
+                    self.workload.graph.seed,
+                    pages.len(),
+                    expected.delivery
                 );
                 let mut export = Vec::new();
+                let mut published = result.page_proofs();
                 for (bundle, expected_key) in required.into_iter().zip(&expected.bundles) {
-                    let proof = &resolution.proofs()[*bundle.payload()];
+                    let proof = published.next().expect("each delivered bundle has a proof");
                     let expected_bundle = oracle
                         .required
                         .iter()
@@ -1101,6 +1161,7 @@ impl Fixture {
                     export.push(proof_json(emitted, proof));
                     emitted += 1;
                 }
+                assert_eq!(published.count(), 0, "only delivered proofs are visible");
                 let expected_sources: BTreeSet<_> = expected
                     .sources
                     .iter()
@@ -1173,7 +1234,7 @@ impl Fixture {
                             omitted: OmissionCount::Exact(count),
                         });
                     }
-                    assert_eq!(result.premises().len(), usize::from(options.premise.is_some()));
+                    assert_eq!(result.premises().count(), usize::from(options.premise.is_some()));
                     for (branch, verdict) in result.premises() {
                         assert_eq!(branch, BranchId(0));
                         if status == Terminal::PremiseUncertain {
@@ -1186,7 +1247,11 @@ impl Fixture {
                                 witness.subject().to_bytes(),
                                 self.entities[&self.workload.root]
                             );
-                            assert_eq!(witness.role(), AnswerRole::Subject);
+                            let premise = options.premise.expect("a returned premise has a requirement");
+                            assert_eq!(witness.role(), premise.role());
+                            if let PremiseFixture::Object(id) = premise {
+                                assert_eq!(witness.object_entity().map(|entity| entity.to_bytes()), Some(self.entities[&id]));
+                            }
                         }
                     }
                     break status;
@@ -1262,7 +1327,8 @@ async fn answer_proofs_and_pages_match_the_independent_oracle() {
     )
     .await;
     let organization = lab.declare_fixture_vocabulary().await.organization;
-    let mut fixtures = Vec::new();
+    let mut workloads = Vec::new();
+    let mut schema = crate::support_harness::fixture_vocabulary(SPACE.namespace);
     for (index, (depth, value, fanout, shared)) in variations.into_iter().enumerate() {
         let mut graph = cases[index % cases.len()].clone();
         if shared {
@@ -1272,6 +1338,30 @@ async fn answer_proofs_and_pages_match_the_independent_oracle() {
             .seed
             .wrapping_add(u32::try_from(index * cases.len()).unwrap());
         let workload = Workload::new(graph, depth, value.clone(), fanout, shared);
+        for predicate in workload.predicate_ids() {
+            let name = workload.predicate(predicate);
+            writeln!(
+                schema,
+                "define predicate {name} {{ kind: Fact object: Any }}"
+            )
+            .unwrap();
+        }
+        workloads.push((workload, value, depth, shared));
+    }
+    let (_, response) = lab
+        .space_client(SPACE, brain_metadata::api_keys::bits::SCHEMA_UPLOAD)
+        .await
+        .call(RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: schema,
+            dry_run: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    crate::support_harness::assert_vocabulary_declared(&response);
+
+    let mut fixtures = Vec::new();
+    for (index, (workload, value, depth, shared)) in workloads.into_iter().enumerate() {
         let fixture = Fixture::write(&mut lab, workload, organization, index % 2 != 0).await;
         fixtures.push((fixture, value, depth, shared));
     }
@@ -1342,7 +1432,7 @@ async fn answer_proofs_and_pages_match_the_independent_oracle() {
             );
 
             let mut unattributed = ReadOptions::new(2, sources * 2);
-            unattributed.premise = Some(AnswerRole::Subject);
+            unattributed.premise = Some(PremiseFixture::Subject);
             let truth = fixture.oracle(&unattributed.paging, &exact, false);
             let missing_attribution = fixture.run(&paused, &unattributed, &truth);
             assert_eq!(missing_attribution.terminal, Terminal::PremiseUncertain);
@@ -1355,7 +1445,7 @@ async fn answer_proofs_and_pages_match_the_independent_oracle() {
                 .keys()
                 .copied()
                 .find(|&id| id != fixture.workload.root);
-            let truth = fixture.oracle_for(&empty.paging, &exact, false, empty.anchor, false);
+            let truth = fixture.oracle_for(&empty.paging, &exact, false, empty.anchor, None);
             assert_eq!(truth.decision, Decision::ScopedAbsence);
             let absent = fixture.run(&paused, &empty, &truth);
             assert_eq!(absent.terminal, Terminal::Absence);
@@ -1404,10 +1494,20 @@ async fn answer_proofs_and_pages_match_the_independent_oracle() {
         }
 
         if depth == 2 && matches!(value, Value::Boolean(_)) {
+            let first = &fixture.workload.request.arms[0].occurrences[0];
+            let target = fixture
+                .workload
+                .writes
+                .iter()
+                .find_map(|edge| match edge.fact.object {
+                    Value::Entity(id) if edge.fact.predicate == first.predicate => Some(id),
+                    _ => None,
+                })
+                .expect("a joined arm has a stored role target");
             let mut premise = ReadOptions::new(2, sources * 2);
-            premise.premise = Some(AnswerRole::Subject);
+            premise.premise = Some(PremiseFixture::Object(target));
             premise.ranked = RankedInput::Stopped;
-            let truth = fixture.oracle_for(&premise.paging, &exact, false, None, true);
+            let truth = fixture.oracle_for(&premise.paging, &exact, false, None, Some(target));
             assert_eq!(
                 truth.premises.get(&0),
                 Some(&proofs::PremiseVerdict::Supported)
