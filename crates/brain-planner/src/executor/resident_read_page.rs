@@ -204,6 +204,42 @@ pub fn execute_read_page<P>(
     request: PageRequest<'_>,
     grant: OperatorBudget,
     source: impl RequiredRowSource,
+    current_access: impl FnMut(&P, PageAccessPhase<'_>) -> Result<PageBinding, PageAccessError>,
+) -> PageOutcome<P> {
+    execute_bound_read_page(
+        pin,
+        expires_at,
+        request,
+        grant,
+        |_, query, domain, budget| {
+            let plan = match PhysicalPlan::lower_rows(
+                query,
+                None,
+                QueryBudget::new(grant),
+                budget.expires_at(),
+            ) {
+                Ok(PhysicalPlan::Rows(plan)) => plan,
+                Ok(_) => unreachable!("row lowering produces a row plan"),
+                Err(error) => return Err(error),
+            };
+            Ok(execute_exact_set(&plan, domain, source, budget))
+        },
+        current_access,
+    )
+}
+
+/// Publish pages from a resident typed root while the lease owns its pin.
+pub fn execute_bound_read_page<P>(
+    pin: P,
+    expires_at: Instant,
+    request: PageRequest<'_>,
+    grant: OperatorBudget,
+    execute: impl FnOnce(
+        &P,
+        &RowPlan,
+        ReadDomain,
+        &mut WorkBudget,
+    ) -> Result<ExactSetRows, RowLoweringError>,
     mut current_access: impl FnMut(&P, PageAccessPhase<'_>) -> Result<PageBinding, PageAccessError>,
 ) -> PageOutcome<P> {
     if let Some(failure) = check(&request, expires_at, || {
@@ -211,17 +247,6 @@ pub fn execute_read_page<P>(
     }) {
         return failure;
     }
-    let plan = match PhysicalPlan::lower_rows(
-        request.query,
-        None,
-        QueryBudget::new(grant),
-        request.deadline.expires_at().min(expires_at),
-    ) {
-        Ok(PhysicalPlan::Rows(plan)) => plan,
-        Ok(_) => unreachable!("row lowering produces a row plan"),
-        Err(RowLoweringError::Deadline) => return stopped(QueryStop::Deadline),
-        Err(error) => return PageOutcome::Faulted(PageFault::Lower(error)),
-    };
     let mut budget = match WorkBudget::new(
         grant.rows() as usize,
         grant.candidates() as usize,
@@ -235,7 +260,14 @@ pub fn execute_read_page<P>(
         Ok(memory) => memory,
         Err(stop) => return stopped(stop),
     };
-    let remaining = execute_exact_set(&plan, request.binding.domain, source, &mut budget);
+    let remaining = match execute(&pin, request.query, request.binding.domain, &mut budget) {
+        Ok(remaining) => remaining,
+        Err(RowLoweringError::Deadline) => return stopped(QueryStop::Deadline),
+        Err(error) => return PageOutcome::Faulted(PageFault::Lower(error)),
+    };
+    if remaining.outcome().domain() != request.binding.domain {
+        return PageOutcome::Faulted(PageFault::Query(Rc::new(QueryFault::ScopeMismatch)));
+    }
     match remaining.outcome().status() {
         ReadStatus::ExhaustedExact(_) => {}
         ReadStatus::Cancelled => return PageOutcome::Cancelled,

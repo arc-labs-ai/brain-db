@@ -153,6 +153,26 @@ impl<'pin> ScopedSeek<'pin> {
         )
     }
 
+    pub fn pull_effective<'a>(
+        read: &'a ScopedRead<'_>,
+        key: IndexKey,
+        contract: &'a RowContract,
+        project: impl FnMut(
+                AdmittedRow<'_>,
+                &mut ProjectedRow<'_>,
+                &mut WorkBudget,
+            ) -> Result<bool, PullError>
+            + 'a,
+    ) -> impl RowPull + 'a {
+        pull_source(
+            (read, contract.scope(), SeekVisibility::Effective, &|_| {}),
+            key,
+            contract,
+            None,
+            project,
+        )
+    }
+
     pub fn recorded_source<'a>(
         read: &'a ScopedRead<'_>,
         scope: QueryScope,
@@ -582,31 +602,119 @@ where
 
     fn validate_witness(&self, witness: Witness, budget: &mut WorkBudget) -> Result<(), PullError> {
         let mut grant = ReadGrant::new(budget)?;
-        let mut validate = |version: VersionedRow| -> Result<(), PullError> {
-            if version.scope != self.scope() {
-                return Err(QueryFault::ScopeMismatch.into());
-            }
-            let row = match version.kind {
-                IdentityType::Claim => VersionRow::Statement(StatementId::from_bytes(version.id)),
-                IdentityType::Entity => VersionRow::Entity(EntityId::from_bytes(version.id)),
-                IdentityType::Memory => VersionRow::Memory(MemoryId::from_be_bytes(version.id)),
-                _ => return Err(QueryFault::UncoveredDomain.into()),
-            };
-            if self
-                .read
-                .visible_version(row, &mut grant)
-                .map_err(read_error)?
-                .is_none_or(|selected| selected.recorded_from() != version.recorded_from)
-            {
-                return Err(QueryFault::InvalidVersion.into());
-            }
-            Ok(())
-        };
-        validate(witness.row())?;
-        if let Some(source) = witness.source() {
-            validate(source)?;
+        for version in std::iter::once(witness.row()).chain(witness.source()) {
+            validate_version(self.read, self.scope(), version, &mut grant)?;
         }
         Ok(())
+    }
+}
+
+pub fn validate_scoped_witness(
+    read: &ScopedRead<'_>,
+    scope: QueryScope,
+    witness: Witness,
+    budget: &mut WorkBudget,
+) -> Result<(), PullError> {
+    let row = witness.row();
+    if row.scope != scope || witness.source().is_some_and(|source| source.scope != scope) {
+        return Err(QueryFault::ScopeMismatch.into());
+    }
+    let mut grant = ReadGrant::new(budget)?;
+    if let Some(source) = witness.source() {
+        if row.kind != IdentityType::Claim || source.kind != IdentityType::Memory {
+            return Err(QueryFault::InvalidVersion.into());
+        }
+        let memory = MemoryId::from_be_bytes(source.id);
+        if source_at_version(read, source, &mut grant)?.is_none() {
+            return Err(QueryFault::InvalidVersion.into());
+        }
+        let claim = claim_at_version(read, row, Some(memory), &mut grant)?;
+        if let Some(span) = witness.span() {
+            for citation in claim.row().listed_citations() {
+                grant.work.charge(1)?;
+                if citation.memory_id() == memory
+                    && citation.start() == span.start()
+                    && citation.end() == span.end()
+                {
+                    return Ok(());
+                }
+            }
+            return Err(QueryFault::InvalidVersion.into());
+        }
+        return Ok(());
+    }
+    validate_version(read, scope, row, &mut grant)
+}
+
+fn validate_version(
+    read: &ScopedRead<'_>,
+    scope: QueryScope,
+    row: VersionedRow,
+    grant: &mut ReadGrant<'_>,
+) -> Result<(), PullError> {
+    if row.scope != scope {
+        return Err(QueryFault::ScopeMismatch.into());
+    }
+    let version_row = match row.kind {
+        IdentityType::Claim => VersionRow::Statement(StatementId::from_bytes(row.id)),
+        IdentityType::Entity => VersionRow::Entity(EntityId::from_bytes(row.id)),
+        IdentityType::Memory => VersionRow::Memory(MemoryId::from_be_bytes(row.id)),
+        _ => return Err(QueryFault::UncoveredDomain.into()),
+    };
+    if read
+        .visible_version(version_row, grant)
+        .map_err(read_error)?
+        .is_none_or(|selected| selected.recorded_from() != row.recorded_from)
+    {
+        return Err(QueryFault::InvalidVersion.into());
+    }
+    Ok(())
+}
+
+pub fn source_at_version(
+    read: &ScopedRead<'_>,
+    source: VersionedRow,
+    budget: &mut impl ReadBudget,
+) -> Result<Option<brain_metadata::tables::memory::MemoryMetadata>, PullError> {
+    if source.kind != IdentityType::Memory
+        || source.scope.identity().space() != read.scope().space()
+        || read
+            .generation()
+            .is_some_and(|owner| owner != source.scope.identity())
+    {
+        return Err(QueryFault::InvalidVersion.into());
+    }
+    let id = MemoryId::from_be_bytes(source.id);
+    match read.required_source(id, budget).map_err(read_error)? {
+        Some((selected, row)) if selected.recorded_from() == source.recorded_from => Ok(Some(row)),
+        Some(_) => Err(QueryFault::InvalidVersion.into()),
+        None => Ok(None),
+    }
+}
+
+/// Reopen the precise primary version under the same pin, optionally checking a citation.
+pub fn claim_at_version(
+    read: &ScopedRead<'_>,
+    row: VersionedRow,
+    citing: Option<MemoryId>,
+    budget: &mut impl ReadBudget,
+) -> Result<VisibleClaim, PullError> {
+    if row.kind != IdentityType::Claim
+        || row.scope.identity().space() != read.scope().space()
+        || read
+            .generation()
+            .is_some_and(|owner| owner != row.scope.identity())
+    {
+        return Err(QueryFault::InvalidVersion.into());
+    }
+    let id = StatementId::from_bytes(row.id);
+    let key = citing.map_or(IndexKey::Claim(id), IndexKey::Source);
+    match read
+        .claim(key, id, Some(row.recorded_from), budget)
+        .map_err(read_error)?
+    {
+        CursorItem::Claim(claim) => Ok(claim),
+        _ => Err(QueryFault::InvalidVersion.into()),
     }
 }
 

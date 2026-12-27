@@ -49,6 +49,10 @@ pub enum RowAccessKey {
     Source(Var),
     Entities,
     Entity(Var),
+    EntityInClass {
+        class: Var,
+        entity: Var,
+    },
     EntityName {
         kind: Var,
         tag: Var,
@@ -77,6 +81,9 @@ impl RowAccessKey {
             ],
             Self::Source(var) => [identity(var, IdentityType::Memory), None],
             Self::Entity(var) => [identity(var, IdentityType::Entity), None],
+            Self::EntityInClass { class, entity } => {
+                [unsigned(class), identity(entity, IdentityType::Entity)]
+            }
             Self::EntityName { kind, tag } | Self::EntityAlias { kind, tag } => {
                 [unsigned(kind), bytes(tag)]
             }
@@ -134,6 +141,9 @@ impl RowAccessKey {
             }
             Self::Entities => IndexKey::Entities,
             Self::Entity(_) => IndexKey::Entity(EntityId::from_bytes(id(0, IdentityType::Entity)?)),
+            Self::EntityInClass { .. } => {
+                IndexKey::Entity(EntityId::from_bytes(id(1, IdentityType::Entity)?))
+            }
             Self::EntityName { .. } => IndexKey::Binding(EntityBinding::Name(
                 EntityTypeId::from(unsigned(0)?),
                 tag(1)?,

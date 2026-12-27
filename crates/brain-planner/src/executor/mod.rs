@@ -49,12 +49,12 @@ pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, rea
 pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
 pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
 pub use resident_event_query::{
-    execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
-    EventPageValue,
+    execute_bound_read_page, execute_read_page, PageAccessError, PageAccessPhase, PageBinding,
+    PageFault, PageIncomplete, PageOutcome, PageRequest, ReadContinuation, ReadPage,
 };
 pub use resident_event_query::{
-    execute_read_page, PageAccessError, PageAccessPhase, PageBinding, PageFault, PageIncomplete,
-    PageOutcome, PageRequest, ReadContinuation, ReadPage,
+    execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
+    EventPageValue,
 };
 pub use resident_exact_recall_sets::{
     execute_exact_set, recall_sets, ExactSetRows, RecallSets, RecallSetsError, RecalledSet,

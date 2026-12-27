@@ -26,10 +26,10 @@ use crate::plan::recall::{
     bind_members, member_field, AggregateOperator, RankedRecallWork, MEMBER_TOTAL,
 };
 use crate::query::{
-    execute_rows, read_error, Completion, FrontierReservation, IdentityType, PhysicalPlan,
-    ProjectedRow, PullError, PulledRow, QueryFault, QueryScope, QueryStop, ReadGrant, ReadRequest,
-    RelationOccurrence, RowContract, RowIdentity, RowLoweringError, RowPlanError, RowPull,
-    RowSource, RowStep, Scalar, VersionedRow, Witness, WorkBudget, EXACT_RECALL_BUDGET,
+    present_row_plan, read_error, FrontierReservation, IdentityType, ProjectedRow, PullError,
+    PulledRow, QueryFault, QueryScope, QueryStop, ReadFailure, ReadGrant, ReadRequest,
+    RelationOccurrence, RowConsumption, RowContract, RowIdentity, RowLoweringError, RowPlanError,
+    RowPull, RowSource, RowStep, Scalar, VersionedRow, Witness, WorkBudget, EXACT_RECALL_BUDGET,
 };
 
 /// An exact set publishes rows only after its checked root and every reading exhaust.
@@ -64,10 +64,7 @@ pub fn execute_exact_set(
     source: impl crate::query::RequiredRowSource,
     budget: &mut WorkBudget,
 ) -> ExactSetRows {
-    use crate::query::{
-        execute_required_rows, BranchId, ReadDeclaration, ReadStatus, RequiredBranch,
-        RowConsumption,
-    };
+    use crate::query::{execute_required_rows, BranchId, ReadDeclaration, RequiredBranch};
 
     let branch = BranchId(0);
     let declaration = ReadDeclaration::new(
@@ -77,30 +74,47 @@ pub fn execute_exact_set(
             plan.contract().occurrences().into(),
         )]),
     );
+    collect_exact_rows(budget, |budget, consume| {
+        execute_required_rows(
+            declaration,
+            budget,
+            |_| Ok(source),
+            |_, _| Ok(plan),
+            consume,
+        )
+    })
+}
+
+type ExactRowSink<'a> = dyn FnMut(
+        crate::query::BranchId,
+        PulledRow,
+        &mut WorkBudget,
+    ) -> Result<crate::query::RowConsumption, crate::query::ReadFailure>
+    + 'a;
+
+/// Keep reduced rows only after every declared reading is exhausted.
+pub fn collect_exact_rows(
+    budget: &mut WorkBudget,
+    execute: impl FnOnce(&mut WorkBudget, &mut ExactRowSink<'_>) -> crate::query::ReadOutcome,
+) -> ExactSetRows {
+    use crate::query::{ReadStatus, RowConsumption};
     let mut rows = VecDeque::new();
     let mut memory = None;
-    let outcome = execute_required_rows(
-        declaration,
-        budget,
-        |_| Ok(source),
-        |_, _| Ok(plan),
-        |_, row, budget| {
-            if rows.len() == rows.capacity() {
-                let grow = rows.capacity().max(1);
-                let bytes = rows
-                    .capacity()
-                    .checked_add(grow)
-                    .and_then(|slots| slots.checked_mul(size_of::<PulledRow>()))
-                    .ok_or(QueryStop::Frontier)?;
-                let reservation = budget.reserve(bytes)?;
-                // The old allocation stays charged until growth has completed.
-                rows.reserve_exact(grow);
-                memory = Some(reservation);
-            }
-            rows.push_back(row);
-            Ok(RowConsumption::Continue)
-        },
-    );
+    let outcome = execute(budget, &mut |_, row, budget| {
+        if rows.len() == rows.capacity() {
+            let grow = rows.capacity().max(1);
+            let bytes = rows
+                .capacity()
+                .checked_add(grow)
+                .and_then(|slots| slots.checked_mul(size_of::<PulledRow>()))
+                .ok_or(QueryStop::Frontier)?;
+            let reservation = budget.reserve(bytes)?;
+            rows.reserve_exact(grow);
+            memory = Some(reservation);
+        }
+        rows.push_back(row);
+        Ok(RowConsumption::Continue)
+    });
     if !matches!(outcome.status(), ReadStatus::ExhaustedExact(_)) {
         rows = VecDeque::new();
         memory = None;
@@ -109,6 +123,20 @@ pub fn execute_exact_set(
         outcome,
         rows,
         _memory: memory,
+    }
+}
+
+impl ResidentRecallRead<'_> {
+    pub fn execute_bound_set(
+        &self,
+        scope: QueryScope,
+        bound: &crate::plan::recall::BoundRecall,
+        coverage: crate::executor::RequiredCoverage,
+        budget: &mut WorkBudget,
+    ) -> ExactSetRows {
+        collect_exact_rows(budget, |budget, consume| {
+            self.execute_bound_recall(scope, bound, coverage, budget, consume)
+        })
     }
 }
 
@@ -263,21 +291,34 @@ pub fn recall_sets(
 
 pub fn admitted_quotes<'s>(
     read: &ResidentRecallRead<'_>,
-    memories: impl IntoIterator<Item = (MemoryId, Option<&'s str>)>,
+    sources: impl IntoIterator<Item = (VersionedRow, Option<&'s str>)>,
     deadline: Instant,
 ) -> Result<HashMap<MemoryId, OccurrenceQuote>, RecallSetsError> {
-    let mut sources = AdmittedSources::open(read)?;
+    let text = read.source_text_reader()?;
     let mut quotes = HashMap::new();
-    for (memory, anchor) in memories {
+    for (version, anchor) in sources {
+        let memory = MemoryId::from_be_bytes(version.id);
         if quotes.contains_key(&memory) {
             continue;
         }
         if Instant::now() >= deadline {
             break;
         }
-        if let Some(text) = sources.admitted_text(memory)? {
-            quotes.insert(memory, quote_of(&text, anchor));
-        }
+        let Some(row) = crate::query::source_at_version(
+            read.scoped(),
+            version,
+            &mut read.cursor_budget(0, usize::MAX),
+        )?
+        else {
+            continue;
+        };
+        let source = text
+            .get_string_of_row(&row)
+            .map_err(ResidentSpaceRecordsError::from)?;
+        quotes.insert(
+            memory,
+            quote_of(source.as_deref().unwrap_or_default(), anchor),
+        );
     }
     Ok(quotes)
 }
@@ -676,7 +717,6 @@ struct MemberRead<'a> {
     query: &'a SetQuery,
     store: &'a SetPostings,
     sources: &'a dyn OccurrenceSources,
-    deadline: &'a QueryDeadline,
     refused: Cell<bool>,
 }
 
@@ -700,11 +740,6 @@ impl MemberRead<'_> {
             self.sources.historical().is_none(),
             count,
         )?;
-        let physical =
-            PhysicalPlan::lower_rows(&plan, None, EXACT_RECALL_BUDGET, self.deadline.expires_at())?;
-        let PhysicalPlan::Rows(plan) = physical else {
-            unreachable!("row lowering produces a row plan");
-        };
         let source = MemberSource {
             at: self.at,
             query: self.query,
@@ -714,43 +749,36 @@ impl MemberRead<'_> {
             refused: Cell::new(false),
         };
         let mut reservation = budget.reserve(0)?;
-        let mut cursor = execute_rows(&plan, &source, budget)?;
         let mut result = Vec::new();
         let mut total = None;
-        loop {
-            let step = cursor.next().map_err(RecallSetsError::Fault)?;
-            match step {
-                RowStep::Row(row) => {
-                    if count {
-                        let Some(Scalar::Unsigned(value)) = row.row().value(MEMBER_TOTAL) else {
-                            return Err(PullError::from(QueryFault::SourceContract).into());
-                        };
-                        total = Some(*value);
-                    } else {
-                        if result.len() == result.capacity() {
-                            let grow = result.capacity().max(1);
-                            if reservation.grow(grow * size_of::<PulledRow>()).is_err() {
-                                break;
-                            }
-                            result.reserve_exact(grow);
-                        }
-                        result.push(row);
-                    }
+        let execution = present_row_plan(&plan, EXACT_RECALL_BUDGET, &source, budget, |row, _| {
+            if count {
+                let Some(Scalar::Unsigned(value)) = row.row().value(MEMBER_TOTAL) else {
+                    return Err(QueryFault::SourceContract.into());
+                };
+                total = Some(*value);
+            } else {
+                if result.len() == result.capacity() {
+                    let grow = result.capacity().max(1);
+                    reservation.grow(grow * size_of::<PulledRow>())?;
+                    result.reserve_exact(grow);
                 }
-                RowStep::Exhausted => break,
-                RowStep::Stopped(stop) if count => return Err(stop.into()),
-                RowStep::Stopped(_) => break,
+                result.push(row);
             }
-        }
+            Ok(RowConsumption::Continue)
+        });
         self.refused.set(self.refused.get() || source.refused.get());
+        let stopped = match execution {
+            Ok(()) => !budget.incomplete().is_empty(),
+            Err(ReadFailure::Stopped(stop)) if count => return Err(stop.into()),
+            Err(ReadFailure::Stopped(_)) => true,
+            Err(ReadFailure::Faulted(fault)) => return Err(RecallSetsError::Fault(fault)),
+            Err(_) => return Err(RecallSetsError::IncompleteBinding),
+        };
         if count {
             total.map(Members::Count).ok_or(QueryStop::Work.into())
         } else {
-            Ok(Members::Rows(
-                result,
-                cursor.completion() != Completion::Complete,
-                reservation,
-            ))
+            Ok(Members::Rows(result, stopped, reservation))
         }
     }
 
@@ -854,7 +882,6 @@ fn read_sets(
             query: &query,
             store: &store,
             sources,
-            deadline,
             refused: Cell::new(false),
         };
         let candidate_window = NonZeroUsize::new(budget.remaining_rows());

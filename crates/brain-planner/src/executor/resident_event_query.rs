@@ -12,21 +12,31 @@ use brain_metadata::{
 };
 use brain_protocol::ops::memory::{EVENT_MAX_INTERSECT_OPERANDS, EVENT_MAX_WITNESSES};
 
-use super::{QueryInterrupted, ResidentRecallRead};
-use crate::plan::recall::{event_fields, EventDistinctProjection, EventOperator, EVENT_COUNT};
-use crate::query::{
-    execute_rows, read_error, Completion, FrontierReservation, IdentityType, OperatorBudget,
-    PhysicalPlan, ProjectedRow, PullError, QueryBudget, QueryFault, QueryScope, QueryStop,
-    ReadGrant, ReadRequest, RowIdentity, RowLoweringError, RowPlanError, RowPull, RowSource,
-    RowStep, Scalar, ScalarType, TimeAxis, TimeRange, VersionedRow, Witness, WorkBudget,
-    EXACT_RECALL_BUDGET,
+use super::resident_exact_recall_sets::collect_exact_rows;
+use super::{
+    QueryInterrupted, RequiredCoverage, RequiredResidentReadError, ResidentReadFamily,
+    ResidentRecallRead,
 };
+use crate::plan::recall::{
+    event_fields, EventDistinctProjection, EventOperator, RequiredIntent, RequiredProjection,
+    EVENT_COUNT,
+};
+use crate::query::{
+    present_row_plan, read_error, validate_scoped_witness, FrontierReservation, IdentityType,
+    IncompleteCause, OperatorBudget, ProjectedRow, PullError, QueryBudget, QueryFault, QueryScope,
+    QueryStop, ReadDomain, ReadFailure, ReadGrant, ReadRequest, ReadSource, RequiredRowSource,
+    RowAccessBounds, RowConsumption, RowIdentity, RowLoweringError, RowPlanError, RowPull,
+    RowSource, RowStatistics, RowStep, Scalar, ScalarType, SeekConstraint, TimeAxis, TimeRange,
+    Var, VersionedRow, Witness, WorkBudget, EXACT_RECALL_BUDGET,
+};
+use brain_metadata::query_access::ReadWork;
+use brain_metadata::space_stats::{ObservedPrefixCount, PrefixPublication};
 
 #[path = "resident_read_page.rs"]
 mod read_page;
 pub use read_page::{
-    execute_read_page, PageAccessError, PageAccessPhase, PageBinding, PageFault, PageIncomplete,
-    PageOutcome, PageRequest, ReadContinuation, ReadPage,
+    execute_bound_read_page, execute_read_page, PageAccessError, PageAccessPhase, PageBinding,
+    PageFault, PageIncomplete, PageOutcome, PageRequest, ReadContinuation, ReadPage,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -149,8 +159,15 @@ struct EventSource<'a, F, E> {
     read: &'a ResidentRecallRead<'a>,
     operator: &'a EventOperator,
     after: Option<&'a EventDistinctKey>,
+    admission: EventAdmission,
     visible: RefCell<F>,
-    error: RefCell<Option<E>>,
+    error: &'a RefCell<Option<E>>,
+}
+
+#[derive(Clone, Copy)]
+enum EventAdmission {
+    Presentation,
+    Required,
 }
 
 impl<F, E> RowSource for EventSource<'_, F, E>
@@ -272,16 +289,23 @@ where
             let address = posting.witness();
             let scoped = self.read.scoped();
             let mut work = ReadGrant::new(budget)?;
-            let Some(fact) = scoped
+            let fact = scoped
                 .visible_version(VersionRow::Statement(posting.fact_id()), &mut work)
-                .map_err(read_error)?
-            else {
-                continue;
+                .map_err(read_error)?;
+            let source = match self.admission {
+                EventAdmission::Required => scoped
+                    .required_source(address.memory(), &mut work)
+                    .map_err(read_error)?
+                    .map(|(version, _)| version),
+                EventAdmission::Presentation => scoped
+                    .admitted_source_version(address.memory(), &mut work)
+                    .map_err(read_error)?,
             };
-            let Some(source) = scoped
-                .visible_version(VersionRow::Memory(address.memory()), &mut work)
-                .map_err(read_error)?
-            else {
+            let Some(source) = source else { continue };
+            let Some(fact) = fact else {
+                if matches!(self.admission, EventAdmission::Required) {
+                    return Err(QueryFault::InvalidVersion.into());
+                }
                 continue;
             };
             let row = VersionedRow {
@@ -319,6 +343,121 @@ where
             )?;
             return Ok(RowStep::Row(projected.finish(RowIdentity::Stored(row))?));
         }))
+    }
+}
+
+impl<F, E> RequiredRowSource for EventSource<'_, F, E>
+where
+    F: FnMut(&EventPosting, Option<EventTimeSource>) -> Result<bool, E>,
+{
+    fn read_domain(&self) -> ReadDomain {
+        ReadDomain::scoped(self.scope, self.read.scoped())
+    }
+
+    fn validate_witness(&self, witness: Witness, budget: &mut WorkBudget) -> Result<(), PullError> {
+        validate_scoped_witness(self.read.scoped(), self.scope, witness, budget)
+    }
+}
+
+/// Event postings cover the normalized distinct-key range of each bound operand.
+struct EventCatalog {
+    scope: QueryScope,
+    publication: PrefixPublication,
+}
+
+impl RowStatistics for EventCatalog {
+    fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    fn publication(&self) -> PrefixPublication {
+        self.publication
+    }
+
+    fn indexes(&self, _: &ReadSource) -> &[ReadSource] {
+        &[]
+    }
+
+    fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
+        source.name() == "event postings"
+            && matches!(
+                bounds,
+                RowAccessBounds::Seek(Some(SeekConstraint::Range { .. }))
+            )
+    }
+
+    fn next_key(&self, _: &ReadSource, _: Option<&SeekConstraint>) -> Option<Var> {
+        None
+    }
+
+    fn prefix(
+        &self,
+        _: &ReadSource,
+        _: Option<&SeekConstraint>,
+        _: &mut dyn ReadWork,
+    ) -> Option<ObservedPrefixCount> {
+        None
+    }
+}
+
+impl ResidentRecallRead<'_> {
+    /// Execute the typed event root against the admitted publication. The ordered
+    /// list projection can be retained by a generic page lease.
+    pub fn execute_required_event<E>(
+        &self,
+        scope: QueryScope,
+        operator: &EventOperator,
+        coverage: RequiredCoverage,
+        budget: &mut WorkBudget,
+        visible: impl FnMut(&EventPosting, Option<EventTimeSource>) -> Result<bool, E>,
+    ) -> Result<super::ExactSetRows, EventOperatorError<E>> {
+        let intent = RequiredIntent::one(RequiredProjection::Event, operator.bind_exact(scope)?)?;
+        let pin = self.scoped();
+        let catalog = EventCatalog {
+            scope,
+            publication: PrefixPublication {
+                selected: pin.record(),
+                applied: pin.coordinates().applied(),
+            },
+        };
+        let error = RefCell::new(None);
+        let result = collect_exact_rows(budget, |budget, consume| {
+            self.execute_required_read(
+                &intent,
+                &catalog,
+                coverage,
+                budget,
+                |_| {
+                    self.required_pin(ResidentReadFamily::Events)
+                        .map_err(|error| match error {
+                            RequiredResidentReadError::HistoryUnavailable(_) => {
+                                ReadFailure::HistoryUnavailable
+                            }
+                            RequiredResidentReadError::PendingDerivations => {
+                                ReadFailure::Incomplete(IncompleteCause::PendingOverlay)
+                            }
+                            RequiredResidentReadError::Read(error) => {
+                                ReadFailure::from(read_error(error))
+                            }
+                            _ => ReadFailure::Incomplete(IncompleteCause::UncoveredDomain),
+                        })?;
+                    Ok(EventSource {
+                        scope,
+                        read: self,
+                        operator,
+                        after: None,
+                        admission: EventAdmission::Required,
+                        visible: RefCell::new(visible),
+                        error: &error,
+                    })
+                },
+                consume,
+            )
+        });
+        match error.into_inner() {
+            Some(error) => Err(EventOperatorError::Visibility(error)),
+            None => Ok(result),
+        }
     }
 }
 
@@ -376,17 +515,6 @@ pub fn execute_event_query<E>(
         )));
     }
     let logical = operator.bind(scope, after)?;
-    let plan = match PhysicalPlan::lower_rows(
-        &logical,
-        None,
-        QueryBudget::new(grant),
-        pinned.deadline().expires_at(),
-    ) {
-        Ok(PhysicalPlan::Rows(plan)) => plan,
-        Err(RowLoweringError::Deadline) => return stopped(QueryStop::Deadline),
-        Err(error) => return Err(EventOperatorError::Lower(error)),
-        Ok(_) => unreachable!("row lowering produces a row plan"),
-    };
     let mut budget = match WorkBudget::new(
         grant.rows() as usize,
         EXACT_RECALL_BUDGET.ceiling().candidates() as usize,
@@ -396,90 +524,88 @@ pub fn execute_event_query<E>(
         Ok(budget) => budget,
         Err(stop) => return stopped(stop),
     };
+    let error = RefCell::new(None);
     let source = EventSource {
         scope,
         read: pinned,
         operator,
         after,
+        admission: EventAdmission::Presentation,
         visible: RefCell::new(visible),
-        error: RefCell::default(),
-    };
-    let mut rows = match execute_rows(&plan, &source, &mut budget) {
-        Ok(rows) => rows,
-        Err(PullError::Stopped(stop)) => return stopped(stop),
-        Err(PullError::Fault(fault)) => return Err(EventOperatorError::Query(Rc::new(fault))),
+        error: &error,
     };
     let mut values: Vec<EventPageValue> = Vec::new();
     let mut count = None;
-    loop {
-        let row = match rows.next() {
-            Ok(RowStep::Row(row)) => row,
-            Ok(RowStep::Exhausted) => break,
-            Ok(RowStep::Stopped(stop)) => return stopped(stop),
-            Err(fault) => {
-                return Err(source.error.take().map_or(
-                    EventOperatorError::Query(fault),
-                    EventOperatorError::Visibility,
-                ))
+    let execution = present_row_plan(
+        &logical,
+        QueryBudget::new(grant),
+        &source,
+        &mut budget,
+        |row, budget| {
+            if operator.is_count() {
+                let Some(Scalar::Unsigned(total)) = row.row().value(EVENT_COUNT) else {
+                    return Err(QueryFault::SourceContract.into());
+                };
+                let mut witnesses = Vec::new();
+                let omitted = row.visit_group_witnesses(EVENT_MAX_WITNESSES, budget, |witness| {
+                    push_unique(&mut witnesses, address(witness))
+                });
+                count = Some(EventOperatorOutcome::CompleteCount {
+                    total: *total,
+                    witnesses,
+                    more_witnesses: omitted || *total > EVENT_MAX_WITNESSES as u64,
+                });
+                return Ok(RowConsumption::Continue);
             }
-        };
-        if operator.is_count() {
-            let Some(Scalar::Unsigned(total)) = row.row().value(EVENT_COUNT) else {
-                return Err(EventOperatorError::Query(Rc::new(
-                    QueryFault::SourceContract,
-                )));
+            let Some(Scalar::Bytes(bytes)) = row.row().value(event_fields(0).0) else {
+                return Err(QueryFault::SourceContract.into());
             };
-            let mut witnesses = Vec::new();
-            let omitted = rows.visit_group_witnesses(&row, EVENT_MAX_WITNESSES, |witness| {
-                push_unique(&mut witnesses, address(witness))
+            let key = operator
+                .projection()
+                .storage()
+                .key_from_order(bytes)
+                .ok_or(QueryFault::SourceContract)?;
+            let mut first = [None; EVENT_MAX_INTERSECT_OPERANDS];
+            row.visit_required_witnesses(budget, |witness| {
+                let index = witness.occurrence().0 as usize;
+                first[index] = Some(address(witness));
             });
-            count = Some(EventOperatorOutcome::CompleteCount {
-                total: *total,
-                witnesses,
-                more_witnesses: omitted || *total > EVENT_MAX_WITNESSES as u64,
-            });
-            continue;
-        }
-        let Some(Scalar::Bytes(bytes)) = row.row().value(event_fields(0).0) else {
-            return Err(EventOperatorError::Query(Rc::new(
-                QueryFault::SourceContract,
-            )));
-        };
-        let key = operator
-            .projection()
-            .storage()
-            .key_from_order(bytes)
-            .ok_or_else(|| EventOperatorError::Query(Rc::new(QueryFault::SourceContract)))?;
-        let mut first = [None; EVENT_MAX_INTERSECT_OPERANDS];
-        rows.visit_required_witnesses(&row, |witness| {
-            let index = witness.occurrence().0 as usize;
-            first[index] = Some(address(witness));
-        });
-        let mut smallest = Vec::new();
-        rows.visit_witnesses(&row, |witness| {
-            let entry = &mut first[witness.occurrence().0 as usize];
-            let witness = address(witness);
-            if entry.is_none_or(|prior| witness < prior) {
-                *entry = Some(witness);
-            }
-            if let Err(position) = smallest.binary_search(&witness) {
-                if position < EVENT_MAX_WITNESSES {
-                    if smallest.len() == EVENT_MAX_WITNESSES {
-                        smallest.pop();
-                    }
-                    smallest.insert(position, witness);
+            let mut smallest = Vec::new();
+            row.visit_witnesses(budget, |witness| {
+                let entry = &mut first[witness.occurrence().0 as usize];
+                let witness = address(witness);
+                if entry.is_none_or(|prior| witness < prior) {
+                    *entry = Some(witness);
                 }
+                if let Err(position) = smallest.binary_search(&witness) {
+                    if position < EVENT_MAX_WITNESSES {
+                        if smallest.len() == EVENT_MAX_WITNESSES {
+                            smallest.pop();
+                        }
+                        smallest.insert(position, witness);
+                    }
+                }
+            });
+            let mut witnesses = Vec::new();
+            for witness in first.into_iter().flatten().chain(smallest) {
+                push_unique(&mut witnesses, witness);
             }
-        });
-        let mut witnesses = Vec::new();
-        for witness in first.into_iter().flatten().chain(smallest) {
-            push_unique(&mut witnesses, witness);
-        }
-        if witnesses.is_empty() || first[..operator.operands().len()].contains(&None) {
-            return stopped(rows.budget().check().err().unwrap_or(QueryStop::Work));
-        }
-        let value = EventPageValue { key, witnesses };
-        if !admit_row(&value) {
+            if witnesses.is_empty() || first[..operator.operands().len()].contains(&None) {
+                return Err(budget.check().err().unwrap_or(QueryStop::Work).into());
+            }
+            let value = EventPageValue { key, witnesses };
+            if !admit_row(&value) {
+                return Ok(RowConsumption::PageFull);
+            }
+            values.push(value);
+            Ok(RowConsumption::Continue)
+        },
+    );
+    match execution {
+        Ok(()) if !budget.incomplete().is_empty() => return stopped(QueryStop::Work),
+        Ok(()) => {}
+        Err(ReadFailure::Stopped(stop)) => return stopped(stop),
+        Err(ReadFailure::Incomplete(IncompleteCause::ConsumerPage)) => {
             let Some(last) = values.last() else {
                 return Ok(EventOperatorOutcome::Incomplete(
                     EventIncompleteReason::PageBudgetExhausted,
@@ -488,10 +614,18 @@ pub fn execute_event_query<E>(
             let next_after = Some(last.key.clone());
             return Ok(EventOperatorOutcome::CompletePage { values, next_after });
         }
-        values.push(value);
-    }
-    if rows.completion() != Completion::Complete {
-        return stopped(QueryStop::Work);
+        Err(ReadFailure::Faulted(fault)) => {
+            return Err(error.into_inner().map_or_else(
+                || match fault.as_ref() {
+                    QueryFault::Lowering(error) => {
+                        EventOperatorError::Lower(RowLoweringError::Plan(*error))
+                    }
+                    _ => EventOperatorError::Query(fault),
+                },
+                EventOperatorError::Visibility,
+            ));
+        }
+        Err(_) => return stopped(QueryStop::Work),
     }
     Ok(count.unwrap_or(EventOperatorOutcome::CompletePage {
         values,

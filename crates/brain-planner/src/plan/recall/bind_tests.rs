@@ -315,13 +315,6 @@ fn paths(bound: &BoundRecall) -> &[RowPlan] {
     paths
 }
 
-fn claims(bound: &BoundRecall) -> &[RowPlan] {
-    let CueProjection::Claims(claims) = bound.cue() else {
-        panic!("expected grounded claims, got {:?}", bound.cue());
-    };
-    claims
-}
-
 fn nodes(plan: &RowPlan) -> Vec<&RowPlan> {
     let mut nodes = vec![plan];
     for input in plan.inputs() {
@@ -404,8 +397,6 @@ fn binding_requires_evidence_for_endpoint_roles_throughout_a_path() {
             assert_eq!(branch.contract().occurrences().len(), 3);
         }
 
-        let literal = bind(&space(domain, true, false), domain.cue);
-        assert_eq!(claims(&literal).len(), 1, "{}", domain.name);
         let unanchored = domain
             .cue
             .replace(domain.anchor, "unresolved")
@@ -538,18 +529,7 @@ fn binding_requires_evidence_for_endpoint_roles_and_retains_exact_text() {
 }
 
 #[test]
-fn binding_requires_evidence_for_endpoint_roles_in_direct_and_declared_cells() {
-    for domain in &DOMAINS {
-        let cue = domain.cue.replace(domain.pending, "");
-        let bound = bind(&space(domain, false, false), &cue);
-        let [plan] = claims(&bound) else {
-            panic!("one grounded relation")
-        };
-        assert!(nodes(plan)
-            .iter()
-            .all(|node| !matches!(node.operator(), RowOperator::Expand(_))));
-    }
-
+fn a_declared_cell_binds_its_own_storage_prefix() {
     let cell = ClaimCell::new(entity(1).to_bytes(), "catalog:registered_under").unwrap();
     let plan = bind_cell(scope(), &cell).unwrap();
     let RowOperator::Seek {

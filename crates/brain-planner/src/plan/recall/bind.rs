@@ -103,7 +103,6 @@ impl BoundSpan {
 #[derive(Debug, Eq, PartialEq)]
 pub enum CueProjection {
     Ranked,
-    Claims(Box<[RowPlan]>),
     Paths(Box<[RowPlan]>),
 }
 
@@ -447,73 +446,37 @@ impl Binder {
         if spans.iter().any(|span| span.unresolved_text) {
             return Ok(CueProjection::Ranked);
         }
-        let graph = paths
-            && (2..=brain_protocol::MAX_PATH_EDGES).contains(&spans.len())
-            && spans
-                .iter()
-                .flat_map(|span| &span.roles)
-                .any(|role| role.reaches_entity);
+        if !paths || !(2..=brain_protocol::MAX_PATH_EDGES).contains(&spans.len()) {
+            return Ok(CueProjection::Ranked);
+        }
         let mut anchors = BTreeMap::<_, BTreeSet<_>>::new();
         for (index, span) in spans.iter().enumerate() {
-            for role in &span.roles {
-                if !graph || role.reaches_entity {
-                    anchors
-                        .entry((index, role.entity, role.end))
-                        .or_default()
-                        .insert(role.predicate);
-                }
+            for role in span.roles.iter().filter(|role| role.reaches_entity) {
+                anchors
+                    .entry((index, role.entity, role.end))
+                    .or_default()
+                    .insert(role.predicate);
             }
         }
 
         let mut rows = Vec::new();
         for ((span, entity, end), senses) in anchors {
-            let first = Hop { span, end };
-            if graph {
-                let mut path = PathBinding {
-                    spans,
-                    entity,
-                    senses: &senses,
-                    class,
-                    hops: vec![first],
-                    rows: &mut rows,
-                };
-                if !self.paths(&mut path, 1 << span)? {
-                    return Ok(CueProjection::Ranked);
-                }
-            } else {
-                if !self.spend(1) {
-                    return Ok(CueProjection::Ranked);
-                }
-                rows.push(self.direct(first, Some((entity, &senses)), &spans[span], class)?);
+            let mut path = PathBinding {
+                spans,
+                entity,
+                senses: &senses,
+                class,
+                hops: vec![Hop { span, end }],
+                rows: &mut rows,
+            };
+            if !self.paths(&mut path, 1 << span)? {
+                return Ok(CueProjection::Ranked);
             }
         }
-        if !graph {
-            for (index, span) in spans
-                .iter()
-                .enumerate()
-                .filter(|(_, span)| !span.stated_texts.is_empty())
-            {
-                if !self.spend(1) {
-                    return Ok(CueProjection::Ranked);
-                }
-                rows.push(self.direct(
-                    Hop {
-                        span: index,
-                        end: LinkEnd::Object,
-                    },
-                    None,
-                    span,
-                    class,
-                )?);
-            }
-        }
-
         Ok(if rows.is_empty() {
             CueProjection::Ranked
-        } else if graph {
-            CueProjection::Paths(rows.into_boxed_slice())
         } else {
-            CueProjection::Claims(rows.into_boxed_slice())
+            CueProjection::Paths(rows.into_boxed_slice())
         })
     }
 
@@ -560,28 +523,6 @@ impl Binder {
             }
         }
         Ok(true)
-    }
-
-    fn direct(
-        &self,
-        hop: Hop,
-        anchor: Option<(EntityId, &BTreeSet<PredicateId>)>,
-        span: &BoundSpan,
-        class: Option<EntityTypeId>,
-    ) -> Result<RowPlan, RowPlanError> {
-        let fields = ClaimFields::at(span.position);
-        let (entry, exit) = fields.ends(hop.end);
-        let constraint = match anchor {
-            Some((entity, senses)) => Expr::And(Box::new([
-                equal(entry, entity_value(entity)),
-                senses_predicate(fields, senses.iter().copied()),
-            ])),
-            None => span.literal_predicate(fields),
-        };
-        let claims = filter(self.scope, constraint, fields.scan(self.scope)?)?;
-        let claims = self.event_filter(fields, claims, UnknownTime::Include)?;
-        let claims = self.class_filter(exit, class, claims)?;
-        project(self.scope, claims, vec![fields.claim, exit])
     }
 
     fn path(&self, path: &PathBinding<'_>) -> Result<RowPlan, RowPlanError> {

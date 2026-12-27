@@ -2032,6 +2032,16 @@ impl RecallEvidence {
 
 /// Reads statements, labels and source admission for one recall, each label
 /// and each memory's admission once.
+/// The projector accepts the admitted coordinate carried by the row proof.
+pub fn reopen_proof_claim(
+    read: &brain_metadata::query_access::ScopedRead<'_>,
+    row: crate::query::VersionedRow,
+    citing: Option<MemoryId>,
+    grant: &mut impl brain_metadata::query_access::ReadBudget,
+) -> Result<brain_metadata::query_access::VisibleClaim, crate::query::PullError> {
+    crate::query::claim_at_version(read, row, citing, grant)
+}
+
 struct EvidenceReader<'r, 'a> {
     read: &'r ResidentRecallRead<'a>,
     mentions: MentionReads,
@@ -2091,7 +2101,7 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         &mut self,
         report: &WalkReport,
         claims: &mut HashMap<StatementId, StatedClaim>,
-    ) -> RecallResult<Vec<(MemoryId, Option<EntityId>)>> {
+    ) -> RecallResult<Vec<(crate::query::VersionedRow, Option<EntityId>)>> {
         let mut quoted = Vec::new();
         for path in report.paths() {
             self.read.deadline().check()?;
@@ -2106,7 +2116,25 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
                 self.relation(edge.predicate())?;
                 let citing = edge.evidence().first().copied().or(cited);
                 if let (Some(citing), false) = (citing, claims.contains_key(&edge.statement())) {
-                    if let Some(claim) = self.claim(edge.statement(), citing)? {
+                    let proof = edge.proof().iter().find(|witness| {
+                        witness
+                            .source()
+                            .is_some_and(|source| source.id == citing.to_be_bytes())
+                    });
+                    let claim = match proof {
+                        Some(proof) => {
+                            let visible = reopen_proof_claim(
+                                self.read.scoped(),
+                                proof.row(),
+                                Some(citing),
+                                &mut self.read.cursor_budget(0, usize::MAX),
+                            )
+                            .map_err(index_error)?;
+                            self.describe_claim(visible, citing)?
+                        }
+                        None => self.claim(edge.statement(), citing)?,
+                    };
+                    if let Some(claim) = claim {
                         claims.insert(edge.statement(), claim);
                     }
                 }
@@ -2114,7 +2142,11 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
                     StepFar::Entity(entity) => Some(*entity),
                     StepFar::Value(_) => None,
                 };
-                quoted.extend(edge.evidence().iter().map(|&memory| (memory, far)));
+                quoted.extend(
+                    edge.proof()
+                        .iter()
+                        .filter_map(|witness| witness.source().map(|source| (source, far))),
+                );
             }
         }
         Ok(quoted)
@@ -2131,6 +2163,17 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             .map_err(ResidentSpaceRecordsError::from)?
         else {
             return Ok(None);
+        };
+        self.describe_claim(visible, citing)
+    }
+
+    fn describe_claim(
+        &mut self,
+        visible: brain_metadata::query_access::VisibleClaim,
+        citing: MemoryId,
+    ) -> RecallResult<Option<StatedClaim>> {
+        let brain_metadata::VersionRow::Statement(id) = visible.id().row() else {
+            return Err(QueryExecutionError::InvalidRecallPlan);
         };
         let statement = visible
             .statement()

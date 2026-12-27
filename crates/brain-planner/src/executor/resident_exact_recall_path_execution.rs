@@ -1,13 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use brain_core::time::Span;
 use brain_core::{StatementObject, StatementValue};
-use brain_metadata::query_access::{ClaimEnd, ReadWork};
-use brain_metadata::space_stats::{
-    CountPopulation, ObservedPrefixCount, PhysicalPrefix, PrefixPublication, PrefixReader,
-};
+use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
 use brain_metadata::statement::resolve::{modality_byte, polarity_byte};
 use brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE;
 use brain_metadata::tables::entity_mention::{
@@ -15,160 +11,84 @@ use brain_metadata::tables::entity_mention::{
 };
 use brain_metadata::{MentionPayload, StepEnd, StepFar, VersionRow};
 
+use super::super::required::{enroll_source, ClaimBindings};
 use super::super::*;
 use super::{PathAnchor, PathEdge, WalkCompletion, WalkPath, WalkReport, WalkStop};
 use crate::query::{
-    execute_rows, read_error, AdmittedRow, Completion, IdentityType, IncompleteReason, JoinKind,
-    NullOrder, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
-    QueryStop, ReadGrant, ReadRequest, ReadSource, RelationOccurrence, RowAccessBounds,
-    RowIdentity, RowLoweringError, RowOperator, RowPlan, RowPull, RowSource, RowStatistics,
-    RowStep, Scalar, ScalarType, ScopedSeek, SeekConstraint, SortDirection, SortKey, TimeAxis, Var,
-    VersionedRow, Witness, WorkBudget,
+    present_alternatives, read_error, AdmittedRow, IdentityType, IncompleteCause, IncompleteReason,
+    JoinKind, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
+    QueryStop, ReadFailure, ReadGrant, ReadRequest, RelationOccurrence, RowAccessCatalog,
+    RowIdentity, RowOperator, RowPhysicalRange, RowPlan, RowPull, RowSource, RowStep, Scalar,
+    ScalarType, ScopedSeek, SeekConstraint, TimeAxis, VersionedRow, Witness, WorkBudget,
 };
-
-// protocol-token: the query engine's claim scan source name
-const PATH_CLAIM_SOURCE: &str = "claims";
-// protocol-token: the query engine's entity lookup source name
-const PATH_ENTITY_SOURCE: &str = "entities";
-const BY_SUBJECT: &str = "claims_by_subject";
-const BY_OBJECT: &str = "claims_by_object";
-const CLASSES: &str = "entity_classes";
 
 pub fn execute_paths(
     recall: &ResidentRecallRead<'_>,
-    source: &RecallRead<'_>,
-    admits: &dyn Fn(&MemoryMetadata) -> bool,
-    inputs: &ExactRecallInputs<'_>,
+    scope: QueryScope,
     slots: &RecallSlots,
     plans: &[RowPlan],
     limits: OperatorBudget,
 ) -> RecallResult<WalkReport> {
     let started = Instant::now();
-    let scope = source.context.scope();
-    let contributor = |subject, session| recall.admits_contributor(subject, session);
-    let admission = ReadAdmission::new(recall.entity_keys(), &contributor, admits)
-        .excluding(
-            inputs
-                .overlay
-                .as_ref()
-                .map(RecallTxnOverlay::forgotten_memories),
-        )
-        .with_evidence_limit(brain_metadata::STEP_EVIDENCE);
-    let read = ScopedSeek::open(
-        source.snapshot,
-        inputs.record_as_of,
-        Some(if recall.read_at() == 0 {
-            u64::MAX
-        } else {
-            recall.read_at()
-        }),
-        admission,
-    )
-    .map_err(path_fault)?;
-    let counts = PrefixReader::open(
-        read.read().transaction(),
-        recall.scope(),
-        inputs.record_as_of,
-    )
-    .ok();
-    let publication = counts.as_ref().map_or(
-        PrefixPublication {
-            selected: read.read().record(),
-            applied: None,
-        },
-        |counts| counts.pin().publication(),
-    );
     let rows = limits.rows() as usize;
-    let until = recall
+    let cutoff = recall
         .deadline()
         .expires_at()
         .checked_sub(occurrences::DEADLINE_RESERVE)
         .unwrap_or(started);
-    let Ok(mut budget) = WorkBudget::new(
+    let mut budget = match WorkBudget::new(
         rows,
         limits.candidates() as usize,
         limits.bytes() as usize,
-        recall.deadline().with_cutoff(until),
-    ) else {
-        return Ok(WalkReport {
-            stop: Some((WalkStop::Rows, 1)),
-            ..WalkReport::default()
-        });
+        recall.deadline().with_cutoff(cutoff),
+    ) {
+        Ok(budget) => budget,
+        Err(stop) => return limited_walk(stop),
     };
+    let read = recall.scoped();
+    let publication = PrefixPublication {
+        selected: read.record(),
+        applied: read.coordinates().applied(),
+    };
+    let counts = PrefixReader::for_scoped(read).ok();
+    let mut catalog = RowAccessCatalog::new(scope, recall.scope(), publication, counts.as_ref())
+        .map_err(path_fault)?;
+    let mut memory = match budget.reserve(0) {
+        Ok(memory) => memory,
+        Err(stop) => return limited_walk(stop),
+    };
+    let mut shapes = Vec::new();
+    for plan in plans {
+        match PathShape::enroll(plan, slots, &mut catalog, &mut memory, &mut budget) {
+            Ok(shape) => shapes.push(shape),
+            Err(ReadFailure::Stopped(stop)) => return limited_walk(stop),
+            Err(error) => return Err(presentation_fault(error)),
+        }
+    }
     let report = RefCell::new(WalkReport::default());
-    for logical in plans {
-        let mut catalog = AccessCatalog {
-            counts: counts.as_ref(),
-            indexes: BTreeMap::new(),
-            scope,
-        };
-        let mut shape = PathShape {
-            anchor: None,
-            edges: Vec::new(),
-            class_checked: false,
-        };
-        catalog
-            .enroll(logical, &mut shape)
-            .map_err(|_| QueryExecutionError::InvalidRecallPlan)?;
-        let entity = shape.anchor.ok_or(QueryExecutionError::InvalidRecallPlan)?;
-        let operand = slots
-            .subjects()
-            .iter()
-            .position(|operand| match operand.entity() {
-                SlotResolution::Resolved(id) => *id == entity,
-                SlotResolution::Ambiguous(ids) => ids.contains(&entity),
-                SlotResolution::Unknown => false,
-            })
-            .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-        let anchor = PathAnchor {
-            entity,
-            operand,
-            ambiguous: matches!(
-                slots.subjects()[operand].entity(),
-                SlotResolution::Ambiguous(_)
-            ),
-        };
-        let stats = PinnedRowStats::new(&catalog, publication);
-        let plan =
-            match PhysicalPlan::lower_rows(logical, Some(stats), QueryBudget::new(limits), until) {
-                Ok(PhysicalPlan::Rows(plan)) => plan,
-                Err(RowLoweringError::Deadline) => {
-                    budget.mark_incomplete(IncompleteReason::Stopped(QueryStop::Deadline));
-                    break;
-                }
-                _ => return Err(QueryExecutionError::InvalidRecallPlan),
-            };
-        let adapter = PathRead {
-            read: &read,
-            recall,
-            report: &report,
-            anchor,
-            shape: &shape,
-            reads: Cell::new(0),
-        };
-        let mut cursor = match execute_rows(&plan, &adapter, &mut budget) {
-            Ok(cursor) => cursor,
-            Err(PullError::Stopped(stop)) => {
-                if stop == QueryStop::Cancelled {
-                    return Err(crate::executor::QueryInterrupted::Cancelled.into());
-                }
-                break;
-            }
-            Err(fault) => return Err(path_fault(fault)),
-        };
-        loop {
-            match cursor.next().map_err(path_fault)? {
-                RowStep::Row(_) => {}
-                RowStep::Stopped(QueryStop::Cancelled) => {
-                    return Err(crate::executor::QueryInterrupted::Cancelled.into());
-                }
-                RowStep::Exhausted | RowStep::Stopped(_) => break,
-            }
+    let branch = Cell::new(0);
+    let projector = PathRead {
+        recall,
+        scope,
+        catalog: &catalog,
+        report: &report,
+        shapes: &shapes,
+        branch: &branch,
+    };
+    match present_alternatives(
+        plans,
+        PinnedRowStats::new(&catalog, publication),
+        QueryBudget::new(limits),
+        &projector,
+        &mut budget,
+        |index| branch.set(index),
+    ) {
+        Ok(()) | Err(ReadFailure::Incomplete(IncompleteCause::Ledger(_))) => {}
+        Err(ReadFailure::Stopped(QueryStop::Cancelled)) => {
+            return Err(crate::executor::QueryInterrupted::Cancelled.into())
         }
-        report.borrow_mut().reads += adapter.reads.get();
-        if matches!(cursor.completion(), Completion::Incomplete(_)) {
-            break;
-        }
+        Err(ReadFailure::Stopped(stop)) => budget.mark_incomplete(IncompleteReason::Stopped(stop)),
+        Err(error) => return Err(presentation_fault(error)),
     }
     let mut report = report.into_inner();
     report.rows = (rows - budget.remaining_rows()) as u32;
@@ -202,6 +122,25 @@ pub fn execute_paths(
     Ok(report)
 }
 
+fn limited_walk(stop: QueryStop) -> RecallResult<WalkReport> {
+    let stop = match stop {
+        QueryStop::Cancelled => return Err(crate::executor::QueryInterrupted::Cancelled.into()),
+        QueryStop::Deadline => WalkStop::Deadline,
+        _ => WalkStop::Rows,
+    };
+    Ok(WalkReport {
+        stop: Some((stop, 1)),
+        ..WalkReport::default()
+    })
+}
+
+fn presentation_fault(error: ReadFailure) -> QueryExecutionError {
+    match error {
+        ReadFailure::Faulted(fault) => path_fault(fault),
+        _ => QueryExecutionError::InvalidRecallPlan,
+    }
+}
+
 fn path_fault(error: impl std::fmt::Display) -> QueryExecutionError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string()).into()
 }
@@ -211,153 +150,88 @@ fn read_fault(error: impl Into<brain_metadata::query_access::ScopedReadError>) -
 }
 
 struct PathShape {
-    anchor: Option<EntityId>,
+    anchor: PathAnchor,
     edges: Vec<RelationOccurrence>,
     class_checked: bool,
 }
 
-struct AccessCatalog<'a> {
-    indexes: BTreeMap<RelationOccurrence, Vec<ReadSource>>,
-    counts: Option<&'a PrefixReader<'a>>,
-    scope: QueryScope,
-}
-
-impl AccessCatalog<'_> {
+impl PathShape {
     fn enroll(
-        &mut self,
         plan: &RowPlan,
-        shape: &mut PathShape,
-    ) -> Result<(), crate::query::RowPlanError> {
-        match plan.operator() {
-            RowOperator::Scan(source) if source.name() == PATH_CLAIM_SOURCE => {
-                let fields = source.shape().fields();
-                let indexes = [(BY_SUBJECT, fields[1].var()), (BY_OBJECT, fields[2].var())]
-                    .into_iter()
-                    .map(|(name, var)| {
-                        ReadSource::new(
-                            name,
-                            source.occurrence(),
-                            source.shape().clone(),
-                            vec![SortKey {
-                                var,
-                                direction: SortDirection::Ascending,
-                                nulls: NullOrder::Last,
-                            }],
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.indexes.insert(source.occurrence(), indexes);
-                shape.edges.push(source.occurrence());
+        slots: &RecallSlots,
+        catalog: &mut RowAccessCatalog<'_>,
+        memory: &mut crate::query::FrontierReservation,
+        budget: &mut WorkBudget,
+    ) -> Result<Self, ReadFailure> {
+        let mut anchor = None;
+        let mut edges = Vec::new();
+        let mut class_checked = false;
+        memory.grow(std::mem::size_of::<Self>())?;
+        let mut visit = |source: &crate::query::ReadSource,
+                         seek: Option<&SeekConstraint>,
+                         budget: &mut WorkBudget| {
+            enroll_source(source, ClaimBindings::Stored, catalog, memory, budget)?;
+            match source.name() {
+                "claims" => {
+                    memory.grow(std::mem::size_of::<RelationOccurrence>())?;
+                    edges.push(source.occurrence());
+                }
+                "entity_classes" => class_checked = true,
+                "entities" => {
+                    if let Some(SeekConstraint::Prefix(prefix)) = seek {
+                        anchor = prefix.first().and_then(|(_, value)| entity(value));
+                    }
+                }
+                _ => {}
             }
-            RowOperator::Seek { source, .. } if source.name() == CLASSES => {
-                shape.class_checked = true
-            }
-            RowOperator::Seek {
-                source,
-                constraint: SeekConstraint::Prefix(prefix),
-            } if source.name() == PATH_ENTITY_SOURCE => {
-                shape.anchor = prefix.first().and_then(|(_, value)| entity(value));
-            }
-            _ => {}
-        }
-        for child in plan.inputs() {
-            self.enroll(child, shape)?;
-        }
-        Ok(())
+            Ok::<_, ReadFailure>(())
+        };
+        visit_sources(plan, budget, &mut visit)?;
+        let entity = anchor.ok_or(QueryFault::SourceContract)?;
+        let operand = slots
+            .subjects()
+            .iter()
+            .position(|operand| match operand.entity() {
+                SlotResolution::Resolved(id) => *id == entity,
+                SlotResolution::Ambiguous(ids) => ids.contains(&entity),
+                SlotResolution::Unknown => false,
+            })
+            .ok_or(QueryFault::SourceContract)?;
+        let ambiguous = matches!(
+            slots.subjects()[operand].entity(),
+            SlotResolution::Ambiguous(_)
+        );
+        Ok(Self {
+            anchor: PathAnchor {
+                entity,
+                operand,
+                ambiguous,
+            },
+            edges,
+            class_checked,
+        })
     }
 }
 
-impl RowStatistics for AccessCatalog<'_> {
-    fn scope(&self) -> QueryScope {
-        self.scope
+fn visit_sources(
+    plan: &RowPlan,
+    budget: &mut WorkBudget,
+    visit: &mut impl FnMut(
+        &crate::query::ReadSource,
+        Option<&SeekConstraint>,
+        &mut WorkBudget,
+    ) -> Result<(), ReadFailure>,
+) -> Result<(), ReadFailure> {
+    budget.charge(1)?;
+    match plan.operator() {
+        RowOperator::Scan(source) => visit(source, None, budget)?,
+        RowOperator::Seek { source, constraint } => visit(source, Some(constraint), budget)?,
+        _ => {}
     }
-
-    fn publication(&self) -> PrefixPublication {
-        self.counts.map_or(
-            PrefixPublication {
-                selected: None,
-                applied: None,
-            },
-            |counts| counts.pin().publication(),
-        )
+    for input in plan.inputs() {
+        visit_sources(input, budget, visit)?;
     }
-
-    fn indexes(&self, source: &ReadSource) -> &[ReadSource] {
-        self.indexes
-            .get(&source.occurrence())
-            .map_or(&[], Vec::as_slice)
-    }
-
-    fn supports(&self, source: &ReadSource, bounds: RowAccessBounds<'_>) -> bool {
-        if source.name() == PATH_CLAIM_SOURCE {
-            return matches!(bounds, RowAccessBounds::Seek(None));
-        }
-        match bounds {
-            RowAccessBounds::Seek(Some(SeekConstraint::Prefix(prefix))) => match source.name() {
-                CLASSES => matches!(prefix.len(), 1 | 2),
-                PATH_ENTITY_SOURCE | BY_SUBJECT | BY_OBJECT => prefix.len() == 1,
-                _ => false,
-            },
-            RowAccessBounds::Lookup { fixed, keys } => match source.name() {
-                CLASSES => fixed.len() + keys.len() == 2,
-                PATH_ENTITY_SOURCE | BY_SUBJECT | BY_OBJECT => fixed.len() + keys.len() == 1,
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    fn next_key(&self, _: &ReadSource, _: Option<&SeekConstraint>) -> Option<Var> {
-        None
-    }
-
-    fn prefix(
-        &self,
-        source: &ReadSource,
-        seek: Option<&SeekConstraint>,
-        grant: &mut dyn ReadWork,
-    ) -> Option<ObservedPrefixCount> {
-        let value = || match seek? {
-            SeekConstraint::Prefix(prefix) => prefix.first().and_then(|(_, value)| entity(value)),
-            _ => None,
-        };
-        let (key, population) = match source.name() {
-            PATH_ENTITY_SOURCE => (IndexKey::Entity(value()?), CountPopulation::PointProbes),
-            CLASSES => match seek? {
-                SeekConstraint::Prefix(prefix) if prefix.len() == 2 => (
-                    IndexKey::Entity(prefix.iter().find_map(|(_, scalar)| entity(scalar))?),
-                    CountPopulation::PointProbes,
-                ),
-                SeekConstraint::Prefix(_) => {
-                    (IndexKey::Entities, CountPopulation::RetainedCandidates)
-                }
-                _ => return None,
-            },
-            PATH_CLAIM_SOURCE => (IndexKey::Claims, CountPopulation::RetainedCandidates),
-            BY_SUBJECT | BY_OBJECT => {
-                let end = if source.name() == BY_SUBJECT {
-                    ClaimEnd::Subject
-                } else {
-                    ClaimEnd::Object
-                };
-                (
-                    IndexKey::Endpoint {
-                        end,
-                        entity: value()?,
-                        predicate: None,
-                    },
-                    CountPopulation::RetainedCandidates,
-                )
-            }
-            _ => return None,
-        };
-        let counts = self.counts?;
-        counts.observe(key, grant).ok()?.count_for(
-            counts.pin(),
-            PhysicalPrefix::Storage(key),
-            population,
-        )
-    }
+    Ok(())
 }
 
 fn entity(value: &Scalar) -> Option<EntityId> {
@@ -372,17 +246,23 @@ fn entity_value(entity: EntityId) -> Scalar {
 }
 
 struct PathRead<'a, 'pin> {
-    read: &'a ScopedSeek<'pin>,
     recall: &'a ResidentRecallRead<'pin>,
+    scope: QueryScope,
+    catalog: &'a RowAccessCatalog<'a>,
     report: &'a RefCell<WalkReport>,
-    anchor: PathAnchor,
-    shape: &'a PathShape,
-    reads: Cell<u32>,
+    shapes: &'a [PathShape],
+    branch: &'a Cell<usize>,
+}
+
+impl PathRead<'_, '_> {
+    fn shape(&self) -> &PathShape {
+        &self.shapes[self.branch.get()]
+    }
 }
 
 impl RowSource for PathRead<'_, '_> {
     fn scope(&self) -> QueryScope {
-        self.read.scope()
+        self.scope
     }
 
     fn open<'a>(
@@ -390,105 +270,78 @@ impl RowSource for PathRead<'_, '_> {
         request: ReadRequest<'a, '_>,
         _: &mut WorkBudget,
     ) -> Result<Box<dyn RowPull + 'a>, PullError> {
-        let contract = request.contract();
-        let fields = request.source().shape().fields();
-        let keys = request
-            .lookup()
-            .or_else(|| match request.constraint()? {
-                SeekConstraint::Prefix(keys) | SeekConstraint::Range { prefix: keys, .. } => {
-                    Some(keys)
-                }
-                SeekConstraint::Empty => None,
-            })
-            .unwrap_or_default();
-        let get = |var: Var| {
-            keys.iter()
-                .find_map(|(key, value)| (*key == var).then_some(value))
+        let range = self
+            .catalog
+            .resolve(request.source(), request.constraint(), request.lookup())
+            .ok_or(QueryFault::UncoveredDomain)?;
+        let RowPhysicalRange::Key(key) = range else {
+            return Ok(Box::new(|budget: &mut WorkBudget| {
+                budget.charge(1)?;
+                Ok(RowStep::Exhausted)
+            }));
+        };
+        let class = match request.logical_constraint() {
+            Some(SeekConstraint::Prefix(bounds))
+                if request.source().shape().fields().len() == 2 =>
+            {
+                bounds.iter().find_map(|(_, value)| match value {
+                    Scalar::Unsigned(class) => u32::try_from(*class).ok(),
+                    _ => None,
+                })
+            }
+            _ => None,
         };
         let depth = self
-            .shape
+            .shape()
             .edges
             .iter()
             .position(|occurrence| *occurrence == request.source().occurrence());
-        let mut class = None;
-        let key = match request.source().name() {
-            PATH_CLAIM_SOURCE => IndexKey::Claims,
-            BY_SUBJECT | BY_OBJECT => {
-                let (end, field) = if request.source().name() == BY_SUBJECT {
-                    (ClaimEnd::Subject, fields[1])
-                } else {
-                    (ClaimEnd::Object, fields[2])
-                };
-                match get(field.var()).and_then(entity) {
-                    Some(entity) => IndexKey::Endpoint {
-                        end,
-                        entity,
-                        predicate: None,
-                    },
-                    None => return Err(QueryFault::InvalidStrategy.into()),
-                }
-            }
-            PATH_ENTITY_SOURCE => IndexKey::Entity(
-                get(fields[0].var())
-                    .and_then(entity)
-                    .ok_or(QueryFault::SourceContract)?,
-            ),
-            CLASSES => {
-                let Some(Scalar::Unsigned(kind)) = get(fields[1].var()) else {
-                    return Err(QueryFault::InvalidStrategy.into());
-                };
-                class = Some(u32::try_from(*kind).map_err(|_| QueryFault::SourceContract)?);
-                get(fields[0].var())
-                    .and_then(entity)
-                    .map_or(IndexKey::Entities, IndexKey::Entity)
-            }
-            _ => return Err(QueryFault::SourceContract.into()),
-        };
-        self.reads.set(self.reads.get() + 1);
-        let mut input =
-            self.read.pull_source(
-                key,
-                contract,
-                None,
-                move |admitted, row, budget| match admitted {
-                    AdmittedRow::Claim(claim) => self.claim(claim, row, budget),
-                    AdmittedRow::Entity(visible) => {
-                        let VersionRow::Entity(id) = visible.id().row() else {
-                            return Err(QueryFault::InvalidVersion.into());
-                        };
-                        row.push(&entity_value(id))?;
-                        if let Some(class) = class {
-                            let scope = self.recall.scope();
-                            budget.charge(1)?;
-                            if visible.row().entity_type().raw() != class
-                                && self
-                                    .recall
-                                    .transaction()
-                                    .open_table(CLASSES_BY_ENTITY_TABLE)
-                                    .map_err(read_fault)?
-                                    .get((
-                                        scope.namespace_id,
-                                        scope.space_id_bytes,
-                                        id.to_bytes(),
-                                        class,
-                                    ))
-                                    .map_err(read_fault)?
-                                    .is_none()
-                            {
-                                return Ok(false);
-                            }
-                            row.push(&Scalar::Unsigned(u64::from(class)))?;
+        let mut input = ScopedSeek::pull_effective(
+            self.recall.scoped(),
+            key,
+            request.contract(),
+            move |admitted, row, budget| match admitted {
+                AdmittedRow::Claim(claim) => self.claim(claim, row, budget),
+                AdmittedRow::Entity(visible) => {
+                    let VersionRow::Entity(id) = visible.id().row() else {
+                        return Err(QueryFault::InvalidVersion.into());
+                    };
+                    row.push(&entity_value(id))?;
+                    if let Some(class) = class {
+                        let scope = self.recall.scope();
+                        budget.charge(1)?;
+                        if visible.row().entity_type().raw() != class
+                            && self
+                                .recall
+                                .transaction()
+                                .open_table(CLASSES_BY_ENTITY_TABLE)
+                                .map_err(read_fault)?
+                                .get((
+                                    scope.namespace_id,
+                                    scope.space_id_bytes,
+                                    id.to_bytes(),
+                                    class,
+                                ))
+                                .map_err(read_fault)?
+                                .is_none()
+                        {
+                            return Ok(false);
                         }
-                        Ok(true)
+                        row.push(&Scalar::Unsigned(u64::from(class)))?;
                     }
-                },
-            );
-        if let Some(depth) = depth {
+                    Ok(true)
+                }
+            },
+        );
+        {
             let mut report = self.report.borrow_mut();
-            if report.depths.len() <= depth {
-                report.depths.resize_with(depth + 1, Default::default);
+            report.reads += 1;
+            if let Some(depth) = depth {
+                if report.depths.len() <= depth {
+                    report.depths.resize_with(depth + 1, Default::default);
+                }
+                report.depths[depth].states_expanded += 1;
             }
-            report.depths[depth].states_expanded += 1;
         }
         Ok(Box::new(move |budget: &mut WorkBudget| {
             let start = Instant::now();
@@ -515,7 +368,7 @@ impl RowSource for PathRead<'_, '_> {
             RowOperator::Join {
                 kind: JoinKind::Inner,
                 ..
-            } => self.shape.class_checked,
+            } => self.shape().class_checked,
             _ => false,
         }
     }
@@ -533,7 +386,7 @@ impl RowSource for PathRead<'_, '_> {
         let mut witnesses = Vec::new();
         let mut reserved = budget.reserve(0)?;
         let mut refused = false;
-        let depth = self.shape.edges.len();
+        let depth = self.shape().edges.len();
         let display_limit = depth * brain_metadata::STEP_EVIDENCE.max(1);
         reserved.grow(display_limit * std::mem::size_of::<Witness>())?;
         witnesses.reserve_exact(display_limit);
@@ -545,12 +398,12 @@ impl RowSource for PathRead<'_, '_> {
             }
         });
         let mut path = WalkPath {
-            anchor: self.anchor,
+            anchor: self.shape().anchor,
             edges: Vec::new(),
             completion: WalkCompletion::Complete,
             score: 1.0,
         };
-        let mut from = self.anchor.entity;
+        let mut from = self.shape().anchor.entity;
         let mut last_source = None;
         let mut groups = witnesses.chunk_by(|left, right| {
             left.row() == right.row() && left.occurrence() == right.occurrence()
@@ -558,19 +411,12 @@ impl RowSource for PathRead<'_, '_> {
         for group in &mut groups {
             let version = group[0].row();
             let id = StatementId::from_bytes(version.id);
-            let CursorItem::Claim(claim) = self
-                .read
-                .read()
-                .claim(
-                    IndexKey::Claim(id),
-                    id,
-                    Some(version.recorded_from),
-                    &mut ReadGrant::new(budget)?,
-                )
-                .map_err(read_error)?
-            else {
-                return Err(QueryFault::InvalidVersion.into());
-            };
+            let claim = super::super::statements::reopen_proof_claim(
+                self.recall.scoped(),
+                version,
+                None,
+                &mut ReadGrant::new(budget)?,
+            )?;
             let subject = claim
                 .subject()
                 .as_entity()
@@ -598,8 +444,8 @@ impl RowSource for PathRead<'_, '_> {
                 .zip(next_source)
                 .filter(|(before, after)| before != after)
             {
-                let before = self.spelling(from, before, budget)?;
-                let after = self.spelling(from, after, budget)?;
+                let before = self.presentation_spelling(from, before, budget)?;
+                let after = self.presentation_spelling(from, after, budget)?;
                 if before
                     .zip(after)
                     .is_some_and(|(left, right)| !left.is_subset(&right) && !right.is_subset(&left))
@@ -616,6 +462,7 @@ impl RowSource for PathRead<'_, '_> {
                 from,
                 to,
                 evidence,
+                proof: group.to_vec(),
                 truncated: omitted || refused,
             });
             let support = f64::from(claim.evidence().count().max(1));
@@ -709,14 +556,18 @@ impl PathRead<'_, '_> {
                 }),
         )?;
         let occurrence = row.contract().occurrences()[0];
-        let samples = claim.evidence().sample();
+        let samples = &claim.evidence().sample()[..claim
+            .evidence()
+            .sample()
+            .len()
+            .min(brain_metadata::STEP_EVIDENCE)];
         if samples.is_empty() {
             row.witness(Witness::stored(occurrence, version), budget)?;
         }
         for &id in samples {
             let source = self
-                .read
-                .read()
+                .recall
+                .scoped()
                 .admitted_source_version(id, &mut ReadGrant::new(budget)?)
                 .map_err(read_error)?
                 .ok_or(QueryFault::InvalidVersion)?;
@@ -742,7 +593,7 @@ impl PathRead<'_, '_> {
         Ok(true)
     }
 
-    fn spelling(
+    fn presentation_spelling(
         &self,
         entity: EntityId,
         memory: MemoryId,

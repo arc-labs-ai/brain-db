@@ -43,6 +43,7 @@ pub struct PathEdge {
     from: EntityId,
     to: StepFar,
     evidence: Vec<MemoryId>,
+    proof: Vec<crate::query::Witness>,
     truncated: bool,
 }
 
@@ -77,6 +78,10 @@ impl PathEdge {
     #[must_use]
     pub fn evidence(&self) -> &[MemoryId] {
         &self.evidence
+    }
+
+    pub fn proof(&self) -> &[crate::query::Witness] {
+        &self.proof
     }
 
     /// The edge came from a range read to its share with rows left unread.
@@ -321,6 +326,7 @@ mod tests {
                 from: anchor,
                 to: StepFar::Entity(destination),
                 evidence: vec![evidence],
+                proof: Vec::new(),
                 truncated: false,
             }],
             completion: WalkCompletion::Complete,

@@ -35,10 +35,12 @@ pub use order::PagePosition;
 pub use provenance::EvidenceMemory;
 pub use rank::{attach_reach, fuse_admitted, Reach, ReachAdmission};
 pub use runner::{execute_rows, OperatorTrace, ReadRequest, RequiredRowSource, RowSource};
+pub use runner::{present_alternatives, present_row_plan, present_rows};
 
 pub use seek::{
-    read_error, AdmittedRow, ReadGrant, ScopedCandidate, ScopedProjection, ScopedRowSource,
-    ScopedSeek, SeekEnd, SeekObservation,
+    claim_at_version, read_error, source_at_version, validate_scoped_witness, AdmittedRow,
+    ReadGrant, ScopedCandidate, ScopedProjection, ScopedRowSource, ScopedSeek, SeekEnd,
+    SeekObservation,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +134,19 @@ impl PulledRow {
             budget,
             visitor,
         )
+    }
+
+    pub fn visit_group_witnesses(
+        &self,
+        limit: usize,
+        budget: &mut WorkBudget,
+        visitor: impl FnMut(Witness),
+    ) -> bool {
+        self.proof.visit_groups(limit, budget, visitor)
+    }
+
+    pub fn visit_required_witnesses(&self, budget: &mut WorkBudget, visitor: impl FnMut(Witness)) {
+        self.proof.visit_required(budget, visitor);
     }
 
     /// Read the full admitted proof independently of the row's evidence projection.

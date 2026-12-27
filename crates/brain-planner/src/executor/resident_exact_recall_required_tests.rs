@@ -9,7 +9,7 @@ use brain_core::{
     Polarity, SessionId, SourceGroup, Statement, StatementId, StatementKind, SubjectRef, TrustTier,
     WriterChannel,
 };
-use brain_metadata::query_access::ClaimEnd;
+use brain_metadata::query_access::{ClaimEnd, IndexKey};
 use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
 use brain_metadata::tables::entity::{EntityMetadata, EntityVersion, ENTITIES_TABLE};
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, NO_NAME_TAG};
@@ -550,5 +550,500 @@ fn an_unopened_alternative_prevents_exact_completion() {
         assert_eq!(frontier, BranchFrontier::Unopened);
         assert_eq!(later[0].id(), BranchId(stop_at as u32));
         assert_eq!(later.len(), 6 - stop_at);
+    }
+}
+
+fn chain(fixture: &Fixture, length: usize, reverse: bool) -> (EntityId, Vec<StatementId>) {
+    let keys = fixture_entity_keys();
+    let wtxn = fixture.db.write_txn().unwrap();
+    let mut ids = Vec::new();
+    let mut from = fixture.alias;
+    let mut target = fixture.subject;
+    {
+        let mut entities = wtxn.open_table(ENTITIES_TABLE).unwrap();
+        let mut versions = VersionWriter::open(&wtxn, fixture.row_scope).unwrap();
+        for hop in 0..length {
+            target = EntityId::new();
+            let stamp = RecordStamp::new(3 + hop as u64, 3 + hop as u64, 0);
+            let row = EntityMetadata::new_identity(
+                target,
+                fixture.row_scope,
+                EntityType::PERSON_ID,
+                NO_NAME_TAG,
+            );
+            EntityVersion::publish(&mut versions, stamp, &row).unwrap();
+            entities.insert(target.to_bytes(), &row).unwrap();
+            let (subject, object) = if reverse {
+                (target, from)
+            } else {
+                (from, target)
+            };
+            let id = StatementId::new();
+            let mut claim = Statement::new_root(
+                id,
+                StatementKind::Attribute,
+                SubjectRef::Entity(subject),
+                fixture.predicate,
+                StatementObject::Entity(object),
+                Polarity::Affirmed,
+                TrustTier::Asserted,
+                WriterChannel::first_party(1),
+                1.0,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
+                1,
+                1,
+            );
+            claim.event_at_unix_nanos = Some(hop as u64 + 1);
+            StatementVersion::publish(
+                &wtxn,
+                &mut versions,
+                stamp,
+                metadata_from_statement(&claim, fixture.row_scope),
+                &keys,
+            )
+            .unwrap();
+            ids.push(id);
+            from = target;
+        }
+    }
+    wtxn.commit().unwrap();
+    (target, ids)
+}
+
+fn chain_plan(fixture: &Fixture, length: usize, reverse: bool, empty: bool) -> RowPlan {
+    use crate::plan::recall::{DeclaredHop, DeclaredOccurrence};
+    use crate::query::{OccurrenceTimePredicate, PathSemantics, TimeForm, TimeRange};
+
+    let mut answer = Var(0);
+    let mut hops = Vec::new();
+    for hop in 0..length {
+        let occurrence = RelationOccurrence(hop as u32 + 1);
+        let [id, subject, object, predicate, label, text, event] =
+            std::array::from_fn(|position| Var((hop * 7 + position + 1) as u32));
+        let kind = ScalarType::Identity(IdentityType::Entity);
+        let source = ReadSource::new(
+            "claims",
+            occurrence,
+            RowShape::new(vec![
+                Field::required(id, ScalarType::Identity(IdentityType::Claim)),
+                Field::required(subject, kind),
+                Field::optional(object, kind),
+                Field::required(predicate, ScalarType::Unsigned),
+                Field::required(label, ScalarType::Text),
+                Field::optional(text, ScalarType::Text),
+                Field::time(event, occurrence, TimeAxis::Event, TimeForm::Point),
+            ])
+            .unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let leaf = RowPlan::new(fixture.scope, RowOperator::Scan(source), vec![]).unwrap();
+        let (entry, exit) = if reverse {
+            (object, subject)
+        } else {
+            (subject, object)
+        };
+        let event_start = if empty {
+            length as u64 + 1
+        } else {
+            hop as u64 + 1
+        };
+        let when = OccurrenceTimePredicate::new(
+            occurrence,
+            TimeRange::new(TimeAxis::Event, Some(event_start), Some(event_start + 1)).unwrap(),
+            TimeForm::Point,
+        )
+        .unwrap();
+        let mut source = DeclaredOccurrence::new(leaf)
+            .unwrap()
+            .bind(predicate, Scalar::Unsigned(fixture.predicate.raw().into()))
+            .unwrap()
+            .time(event, when)
+            .unwrap();
+        if hop == 0 {
+            source = source.bind(entry, entity_value(fixture.subject)).unwrap();
+        }
+        hops.push(source.orient(entry, exit).unwrap());
+        answer = exit;
+    }
+    let mut hops = hops.into_iter();
+    DeclaredHop::path(
+        hops.next().unwrap(),
+        hops,
+        PathSemantics::Simple,
+        vec![answer],
+    )
+    .unwrap()
+}
+
+#[test]
+fn required_recall_executes_the_bound_root_before_discovery() {
+    use crate::plan::recall::{
+        EventDistinctProjection, EventOperand, EventOperation, EventOperator, SetIntent,
+        SetProjection,
+    };
+
+    for (length, reverse, empty) in [
+        (1, false, false),
+        (2, true, false),
+        (3, false, false),
+        (3, true, true),
+        (4, false, false),
+        (4, true, false),
+    ] {
+        let fixture = Fixture::new(0, length);
+        let (target, expected) = chain(&fixture, length, reverse);
+        let txn = fixture.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let deadline = deadline();
+        let read = ResidentRecallRead::open(
+            &txn,
+            fixture.row_scope,
+            RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+        )
+        .unwrap();
+        let path = || chain_plan(&fixture, length, reverse, empty);
+        let answer = path().contract().shape().fields()[0].var();
+        let uncovered = || {
+            let shape = path().contract().shape().as_ref().clone();
+            let source =
+                ReadSource::new("uncovered relation", RelationOccurrence(0), shape, vec![])
+                    .unwrap();
+            let scan = RowPlan::new(fixture.scope, RowOperator::Scan(source), vec![]).unwrap();
+            RowPlan::new(
+                fixture.scope,
+                RowOperator::Project(Projection {
+                    values: Box::new([answer]),
+                    premise: Box::new([]),
+                    evidence: EvidenceProjection::All,
+                }),
+                vec![scan],
+            )
+            .unwrap()
+        };
+        for stopped in [false, true] {
+            let mut branches = vec![path()];
+            if stopped {
+                branches.push(uncovered());
+            }
+            let bound = BoundRecall::declared(
+                RequiredIntent::new(RequiredProjection::Path, branches).unwrap(),
+                None,
+            );
+            let mut budget =
+                WorkBudget::new(length * length * 8, 131_072, 1 << 22, deadline.clone()).unwrap();
+            let mut observed = Vec::new();
+            let outcome = read.execute_bound_recall(
+                fixture.scope,
+                &bound,
+                RequiredCoverage::Covered,
+                &mut budget,
+                |_, row, budget| {
+                    assert_eq!(row.row().value(answer), Some(&entity_value(target)));
+                    row.visit_required_proof(budget, |witness, _| {
+                        observed.push(StatementId::from_bytes(witness.row().id));
+                        Ok(())
+                    })?;
+                    Ok(RowConsumption::Continue)
+                },
+            );
+            if stopped {
+                assert!(matches!(
+                    outcome.status(),
+                    ReadStatus::Incomplete(IncompleteCause::UncoveredDomain)
+                ));
+                assert_eq!(outcome.outstanding().unwrap().1[0].id(), BranchId(1));
+            } else {
+                assert!(
+                    matches!(outcome.status(), ReadStatus::ExhaustedExact(_)),
+                    "{:?}",
+                    outcome.status()
+                );
+            }
+            if empty {
+                assert!(observed.is_empty());
+            } else {
+                assert_eq!(observed, expected);
+            }
+        }
+    }
+
+    for (matches, noise, cutoff, grant_rows) in [
+        (0, 0, None, 0),
+        (0, 8, None, 8),
+        (1, 0, Some(1), 1),
+        (3, 9, None, 12),
+        (7, 2, Some(1), 9),
+        (2, 4, None, 5),
+    ] {
+        let fixture = Fixture::new(matches, noise);
+        let txn = fixture.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let deadline = deadline();
+        let read = ResidentRecallRead::open(
+            &txn,
+            fixture.row_scope,
+            RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2)
+                .with_record_as_of(cutoff),
+        )
+        .unwrap();
+        let subject = if cutoff.is_some() {
+            fixture.alias
+        } else {
+            fixture.subject
+        };
+        let make_budget =
+            || WorkBudget::new(grant_rows, 131_072, 1 << 22, deadline.clone()).unwrap();
+
+        let mut budget = make_budget();
+        let intent = RequiredIntent::one(
+            RequiredProjection::Claims,
+            fixture.cell(subject, "brain:measure"),
+        )
+        .unwrap();
+        let bound = BoundRecall::declared(intent, cutoff);
+        let mut ids = Vec::new();
+        let outcome = read.execute_bound_recall(
+            fixture.scope,
+            &bound,
+            RequiredCoverage::Covered,
+            &mut budget,
+            |_, row, _| consume_id(&mut ids, row),
+        );
+        if grant_rows == matches + noise {
+            let ReadStatus::ExhaustedExact(certificate) = outcome.status() else {
+                panic!("{:?}", outcome.status());
+            };
+            assert_eq!(certificate.exhausted_rows(), matches as u64);
+            assert_eq!(ids.len(), matches);
+        } else {
+            assert!(matches!(outcome.status(), ReadStatus::Incomplete(_)));
+            assert!(outcome.outstanding().is_some());
+        }
+
+        let count = Var(100);
+        let readings = (0..2)
+            .map(|_| {
+                fixture
+                    .cell(subject, "brain:measure")
+                    .into_parts()
+                    .1
+                    .into_vec()
+                    .pop()
+                    .unwrap()
+            })
+            .collect();
+        let aggregate = SetIntent::new(
+            readings,
+            vec![],
+            vec![ID],
+            SetProjection::Count {
+                output: count,
+                present: None,
+            },
+        )
+        .unwrap()
+        .into_plan(vec![])
+        .unwrap();
+        let intent = RequiredIntent::one(RequiredProjection::Aggregate, aggregate).unwrap();
+        let bound = BoundRecall::declared(intent, cutoff);
+        let mut grant =
+            WorkBudget::new(grant_rows * 2, 131_072, 1 << 22, deadline.clone()).unwrap();
+        let reduced =
+            read.execute_bound_set(fixture.scope, &bound, RequiredCoverage::Covered, &mut grant);
+        if grant_rows == matches + noise {
+            assert!(matches!(
+                reduced.outcome().status(),
+                ReadStatus::ExhaustedExact(_)
+            ));
+            assert_eq!(
+                reduced.rows()[0].row().value(count),
+                Some(&Scalar::Unsigned(matches as u64))
+            );
+        } else {
+            assert!(matches!(
+                reduced.outcome().status(),
+                ReadStatus::Incomplete(_)
+            ));
+            assert!(reduced.rows().is_empty());
+        }
+
+        let event = EventOperator::new(
+            EventOperation::List(EventOperand::default()),
+            EventDistinctProjection::EventId,
+        )
+        .unwrap();
+        let events = read
+            .execute_required_event(
+                fixture.scope,
+                &event,
+                RequiredCoverage::Covered,
+                &mut make_budget(),
+                |_, _| Ok::<_, std::convert::Infallible>(true),
+            )
+            .unwrap();
+        if cutoff.is_some() {
+            assert!(matches!(
+                events.outcome().status(),
+                ReadStatus::HistoryUnavailable
+            ));
+        } else {
+            assert!(matches!(
+                events.outcome().status(),
+                ReadStatus::ExhaustedExact(_)
+            ));
+            assert!(events.rows().is_empty());
+        }
+
+        let unbound = read.execute_bound_recall(
+            fixture.scope,
+            &BoundRecall::ranked(),
+            RequiredCoverage::Covered,
+            &mut make_budget(),
+            |_, _, _| panic!("unbound cue opened a required branch"),
+        );
+        assert!(matches!(unbound.status(), ReadStatus::Unbound));
+        let unavailable = read.execute_bound_recall(
+            fixture.scope,
+            &bound,
+            RequiredCoverage::HistoryUnavailable,
+            &mut make_budget(),
+            |_, _, _| panic!("unavailable history opened a required branch"),
+        );
+        assert!(matches!(
+            unavailable.status(),
+            ReadStatus::HistoryUnavailable
+        ));
+    }
+}
+
+#[test]
+fn stored_proofs_keep_their_versions_through_projection() {
+    use super::super::statements::reopen_proof_claim;
+
+    for matches in [1, 2, 3, 4, 6, 9] {
+        let fixture = Fixture::new(matches, 2);
+        let keys = fixture_entity_keys();
+        let deadline = deadline();
+        let original = RecordStamp::new(1, 1, 0);
+        let revised = RecordStamp::new(3, 3, 0);
+        let changed = fixture.matching[0];
+        let changed_source = fixture.evidence[0];
+        let mut claim = {
+            let txn = fixture.db.read_txn().unwrap();
+            let read = ResidentRecallRead::open(
+                &txn,
+                fixture.row_scope,
+                RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2),
+            )
+            .unwrap();
+            let brain_metadata::query_access::CursorItem::Claim(claim) = read
+                .scoped()
+                .claim(
+                    IndexKey::Claim(changed),
+                    changed,
+                    Some(original),
+                    &mut read.cursor_budget(10, 4096),
+                )
+                .unwrap()
+            else {
+                panic!("fixture claim is visible")
+            };
+            claim.statement().unwrap()
+        };
+        claim.object = StatementObject::Value(StatementValue::Text("δ".into()));
+        let wtxn = fixture.db.write_txn().unwrap();
+        {
+            let mut versions = VersionWriter::open(&wtxn, fixture.row_scope).unwrap();
+            StatementVersion::publish(
+                &wtxn,
+                &mut versions,
+                revised,
+                metadata_from_statement(&claim, fixture.row_scope),
+                &keys,
+            )
+            .unwrap();
+            let mut memory = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = memory
+                .get(changed_source.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            row.text_size += 1;
+            MemoryVersion::publish(&mut versions, revised, &row).unwrap();
+            memory.insert(changed_source.to_be_bytes(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let txn = fixture.db.read_txn().unwrap();
+        for (cutoff, subject, expected) in [
+            (Some(1), fixture.alias, original),
+            (None, fixture.subject, revised),
+        ] {
+            let read = ResidentRecallRead::open(
+                &txn,
+                fixture.row_scope,
+                RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 2)
+                    .with_record_as_of(cutoff),
+            )
+            .unwrap();
+            let intent = RequiredIntent::one(
+                RequiredProjection::Claims,
+                fixture.cell(subject, "brain:measure"),
+            )
+            .unwrap();
+            let bound = BoundRecall::declared(intent, cutoff);
+            let mut budget =
+                WorkBudget::new(matches + 3, 131_072, 1 << 22, deadline.clone()).unwrap();
+            let mut projected = 0;
+            let outcome = read.execute_bound_recall(
+                fixture.scope,
+                &bound,
+                RequiredCoverage::Covered,
+                &mut budget,
+                |_, row, budget| {
+                    row.visit_required_proof(budget, |witness, budget| {
+                        if witness.row().id != changed.to_bytes() {
+                            return Ok(());
+                        }
+                        let Some(source) = witness.source() else {
+                            return Ok(());
+                        };
+                        let memory = MemoryId::from_be_bytes(source.id);
+                        let claim = reopen_proof_claim(
+                            read.scoped(),
+                            witness.row(),
+                            Some(memory),
+                            &mut ReadGrant::new(budget)?,
+                        )?;
+                        assert_eq!(witness.row().recorded_from, expected);
+                        assert_eq!(claim.id().recorded_from(), expected);
+                        assert_eq!(
+                            source.recorded_from,
+                            if memory == changed_source {
+                                expected
+                            } else {
+                                original
+                            }
+                        );
+                        assert_eq!(
+                            claim.object()
+                                == &StatementObject::Value(StatementValue::Text("δ".into())),
+                            cutoff.is_none()
+                        );
+                        projected += 1;
+                        Ok(())
+                    })?;
+                    Ok(RowConsumption::Continue)
+                },
+            );
+            assert!(
+                matches!(outcome.status(), ReadStatus::ExhaustedExact(_)),
+                "{:?}",
+                outcome.status()
+            );
+            assert_eq!(projected, fixture.evidence.len());
+        }
     }
 }

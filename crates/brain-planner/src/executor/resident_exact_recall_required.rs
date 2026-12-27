@@ -3,7 +3,7 @@
 use std::mem::size_of;
 
 use brain_core::{EntityId, PredicateId, StatementObject, StatementValue};
-use brain_metadata::query_access::{ScopedRead, ScopedReadError, VisibleClaim};
+use brain_metadata::query_access::{ClaimEnd, ScopedRead, ScopedReadError, VisibleClaim};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
 use brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE;
@@ -11,14 +11,17 @@ use brain_metadata::{OverlayVisibility, RecordedSelection, VersionRow};
 use redb::ReadableTable;
 
 use crate::executor::recall_trace::{trace_required_read, trace_required_seek};
-use crate::plan::recall::RequiredIntent;
+use crate::plan::recall::{
+    BindingOutcome, BindingStop, BindingUnavailable, BoundRecall, RequiredIntent, SlotStop,
+};
 use crate::query::{
     execute_required_rows, lower_required_rows, read_error, refuse_required_rows, AdmittedRow,
     BranchId, IdentityType, IncompleteCause, NullOrder, PinnedRowStats, PullError, PulledRow,
-    QueryFault, ReadDeclaration, ReadDomain, ReadFailure, ReadGrant, ReadOutcome, ReadSource,
-    RequiredBranch, RequiredRowSource, RowAccessCatalog, RowAccessKey, RowConsumption, RowOperator,
-    RowPlan, RowStatistics, Scalar, ScalarType, ScopedCandidate, ScopedProjection, ScopedRowSource,
-    SeekConstraint, SortDirection, SortKey, TimeAxis, WorkBudget,
+    QueryFault, QueryScope, QueryStop, ReadDeclaration, ReadDomain, ReadFailure, ReadGrant,
+    ReadOutcome, ReadSource, RequiredBranch, RequiredRowSource, RowAccessCatalog, RowAccessKey,
+    RowConsumption, RowOperator, RowPlan, RowStatistics, Scalar, ScalarType, ScopedCandidate,
+    ScopedProjection, ScopedRowSource, SeekConstraint, SortDirection, SortKey, TimeAxis,
+    WorkBudget,
 };
 
 use super::ResidentRecallRead;
@@ -46,6 +49,51 @@ impl RequiredCoverage {
 }
 
 impl ResidentRecallRead<'_> {
+    /// Run a checked binding on this pin before opening any discovery lane.
+    pub fn execute_bound_recall(
+        &self,
+        scope: QueryScope,
+        bound: &BoundRecall,
+        coverage: RequiredCoverage,
+        budget: &mut WorkBudget,
+        consume: impl FnMut(BranchId, PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+    ) -> ReadOutcome {
+        let read = self.scoped();
+        let refusal = match bound.outcome() {
+            BindingOutcome::Bound(intent)
+                if intent.alternatives()[0].contract().scope() != scope =>
+            {
+                QueryFault::ScopeMismatch.into()
+            }
+            BindingOutcome::Bound(intent) if bound.record_as_of() != self.record_cutoff() => {
+                return refuse(intent, read, budget, ReadFailure::HistoryUnavailable)
+            }
+            BindingOutcome::Bound(intent) => {
+                return self.execute_required_claims(intent, coverage, budget, consume)
+            }
+            BindingOutcome::RankedDiscovery => ReadFailure::Unbound,
+            BindingOutcome::Ambiguous(_) => ReadFailure::Ambiguous,
+            BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary) => {
+                ReadFailure::HistoryUnavailable
+            }
+            BindingOutcome::Unavailable(BindingUnavailable::Inventory) => {
+                QueryFault::SourceRead.into()
+            }
+            BindingOutcome::Stopped(
+                BindingStop::Plan(SlotStop::Deadline)
+                | BindingStop::Slot {
+                    reason: SlotStop::Deadline,
+                    ..
+                },
+            ) => QueryStop::Deadline.into(),
+            BindingOutcome::Stopped(_) => QueryStop::Work.into(),
+        };
+        let declaration = ReadDeclaration::new(ReadDomain::scoped(scope, read), Box::new([]));
+        let outcome = refuse_required_rows(declaration, budget, refusal);
+        trace_required_read(&outcome, budget);
+        outcome
+    }
+
     /// Execute any covered row family under this resident admission.
     pub fn execute_required_read<S: RequiredRowSource>(
         &self,
@@ -200,9 +248,9 @@ fn enroll(
     };
     if let Some(source) = source {
         if source.name() == "entity_classes" && !current {
-            return Err(ReadFailure::Incomplete(IncompleteCause::UncoveredDomain));
+            return Err(ReadFailure::HistoryUnavailable);
         }
-        enroll_source(source, catalog, memory, budget)?;
+        enroll_source(source, ClaimBindings::Canonical, catalog, memory, budget)?;
     }
     for input in plan.inputs() {
         enroll(input, current, catalog, memory, budget)?;
@@ -210,8 +258,15 @@ fn enroll(
     Ok(())
 }
 
-fn enroll_source(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClaimBindings {
+    Canonical,
+    Stored,
+}
+
+pub fn enroll_source(
     source: &ReadSource,
+    bindings: ClaimBindings,
     catalog: &mut RowAccessCatalog<'_>,
     memory: &mut crate::query::FrontierReservation,
     budget: &mut WorkBudget,
@@ -246,16 +301,37 @@ fn enroll_source(
     match (source.name(), fields.len()) {
         ("claims", 7) => {
             add("claims", Vec::new(), RowAccessKey::Claims)?;
-            add(
-                "claim versions",
-                vec![order(0)],
-                RowAccessKey::Claim(fields[0].var()),
-            )?;
-            add(
-                "claims by predicate",
-                vec![order(3)],
-                RowAccessKey::Predicate(fields[3].var()),
-            )
+            match bindings {
+                ClaimBindings::Canonical => {
+                    add(
+                        "claim versions",
+                        vec![order(0)],
+                        RowAccessKey::Claim(fields[0].var()),
+                    )?;
+                    add(
+                        "claims by predicate",
+                        vec![order(3)],
+                        RowAccessKey::Predicate(fields[3].var()),
+                    )?;
+                }
+                ClaimBindings::Stored => {
+                    for (end, endpoint, name) in [
+                        (ClaimEnd::Subject, 1, "claims by subject"),
+                        (ClaimEnd::Object, 2, "claims by object"),
+                    ] {
+                        add(
+                            name,
+                            vec![order(endpoint)],
+                            RowAccessKey::RawEndpoint {
+                                end,
+                                entity: fields[endpoint].var(),
+                                predicate: None,
+                            },
+                        )?;
+                    }
+                }
+            }
+            Ok(())
         }
         ("claim cell", 3) => add("claim cell scan", Vec::new(), RowAccessKey::Claims),
         ("entities", 1) => {
@@ -266,7 +342,17 @@ fn enroll_source(
             )?;
             add("entity scan", Vec::new(), RowAccessKey::Entities)
         }
-        ("entity_classes", 2) => add("class membership scan", Vec::new(), RowAccessKey::Entities),
+        ("entity_classes", 2) => {
+            add("class membership scan", Vec::new(), RowAccessKey::Entities)?;
+            add(
+                "entity in class",
+                vec![order(1), order(0)],
+                RowAccessKey::EntityInClass {
+                    class: fields[1].var(),
+                    entity: fields[0].var(),
+                },
+            )
+        }
         _ => Ok(()),
     }
 }
@@ -288,7 +374,7 @@ fn project(
             output.push(&entity_value(entity.canonical().key().id()))?;
             Ok(true)
         }
-        ("class membership scan", AdmittedRow::Entity(entity)) => {
+        ("class membership scan" | "entity in class", AdmittedRow::Entity(entity)) => {
             let Some(SeekConstraint::Prefix(fixed)) = candidate.constraint() else {
                 return Err(QueryFault::UncoveredDomain.into());
             };

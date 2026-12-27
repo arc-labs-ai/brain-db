@@ -11,7 +11,7 @@ use crate::query::{PhysicalRowPlan, QueryScope, RelationOccurrence};
 use super::runner::{execute_required_branch, RequiredRowSource};
 use super::{
     FrontierReservation, IncompleteReason, IncompleteReasons, PullError, PulledRow, QueryFault,
-    QueryStop, RowStep, WorkBudget,
+    QueryStop, WorkBudget,
 };
 
 /// Identifies one admitted records view, including its admission and overlay.
@@ -155,9 +155,6 @@ impl ReadDeclaration {
 
     fn enroll(&self, budget: &mut WorkBudget) -> Result<FrontierReservation, ReadFailure> {
         budget.check()?;
-        if self.branches.is_empty() {
-            return Err(ReadFailure::Unbound);
-        }
         let mut reservation = budget.reserve(size_of::<ReadOutcome>())?;
         reservation.grow(size_of::<ReadDeclaration>() + 2 * size_of::<usize>())?;
         reservation.grow(size_of_val(self.branches.as_ref()))?;
@@ -212,7 +209,7 @@ impl From<QueryFault> for ReadFailure {
 }
 
 impl ReadFailure {
-    fn from_fault(fault: Rc<QueryFault>) -> Self {
+    pub fn from_fault(fault: Rc<QueryFault>) -> Self {
         match fault.as_ref() {
             QueryFault::UncoveredDomain => Self::Incomplete(IncompleteCause::UncoveredDomain),
             QueryFault::Read(ScopedReadError::Version(
@@ -343,6 +340,9 @@ impl CompletionCollector {
         ) -> Result<RowConsumption, ReadFailure>,
     ) -> Result<(), ReadFailure> {
         budget.check()?;
+        if declaration.branches.is_empty() {
+            return Err(ReadFailure::Unbound);
+        }
         let source = admit(budget)?;
         if source.scope() != declaration.domain.scope()
             || source.read_domain() != declaration.domain
@@ -357,23 +357,15 @@ impl CompletionCollector {
             if plan.contract().occurrences() != branch.occurrences() {
                 return Err(QueryFault::BranchContract.into());
             }
-            let mut cursor = execute_required_branch(plan, &source, &declaration.domain, budget)?;
+            let cursor = execute_required_branch(plan, &source, &declaration.domain, budget)?;
             self.current = BranchFrontier::Pulling;
-            loop {
-                match cursor.next().map_err(ReadFailure::from_fault)? {
-                    RowStep::Row(row) => {
-                        self.rows = self.rows.checked_add(1).ok_or(QueryFault::CountOverflow)?;
-                        let consumption = consume(branch.id, row, cursor.budget)?;
-                        cursor.budget.check()?;
-                        if consumption == RowConsumption::PageFull {
-                            return Err(ReadFailure::Incomplete(IncompleteCause::ConsumerPage));
-                        }
-                    }
-                    RowStep::Stopped(stop) => return Err(stop.into()),
-                    RowStep::Exhausted => break,
-                }
-            }
-            Self::check_coverage(declaration, cursor.budget)?;
+            super::runner::consume_branch(cursor, |row, budget| {
+                self.rows = self.rows.checked_add(1).ok_or(QueryFault::CountOverflow)?;
+                let consumption = consume(branch.id, row, budget)?;
+                budget.check()?;
+                Ok(consumption)
+            })?;
+            Self::check_coverage(declaration, budget)?;
             self.exhausted += 1;
             self.current = BranchFrontier::Unopened;
         }

@@ -1,3 +1,4 @@
+use super::{IncompleteCause, ReadFailure, RowConsumption};
 use std::mem::size_of_val;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -92,6 +93,83 @@ pub fn execute_rows<'a>(
     budget: &'a mut WorkBudget,
 ) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
     execute_cursor(Engine::new(plan, source, None), plan, budget)
+}
+
+/// Pull ranked or public presentation rows through the shared branch driver.
+pub fn present_rows(
+    plan: &PhysicalRowPlan,
+    source: &dyn RowSource,
+    budget: &mut WorkBudget,
+    consume: impl FnMut(super::PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+) -> Result<(), ReadFailure> {
+    consume_branch(execute_rows(plan, source, budget)?, consume)
+}
+
+pub fn present_row_plan(
+    logical: &crate::query::RowPlan,
+    ceiling: crate::query::QueryBudget,
+    source: &dyn RowSource,
+    budget: &mut WorkBudget,
+    consume: impl FnMut(super::PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+) -> Result<(), ReadFailure> {
+    let plan = lower_presentation(logical, None, ceiling, budget)?;
+    present_rows(&plan, source, budget, consume)
+}
+
+fn lower_presentation(
+    logical: &crate::query::RowPlan,
+    stats: Option<crate::query::PinnedRowStats<'_>>,
+    ceiling: crate::query::QueryBudget,
+    budget: &WorkBudget,
+) -> Result<Box<PhysicalRowPlan>, ReadFailure> {
+    match crate::query::PhysicalPlan::lower_rows(logical, stats, ceiling, budget.expires_at()) {
+        Ok(crate::query::PhysicalPlan::Rows(plan)) => Ok(plan),
+        Ok(_) => Err(QueryFault::InvalidStrategy.into()),
+        Err(crate::query::RowLoweringError::Deadline) => Err(QueryStop::Deadline.into()),
+        Err(crate::query::RowLoweringError::NoCoveringAccess) => {
+            Err(QueryFault::UncoveredDomain.into())
+        }
+        Err(crate::query::RowLoweringError::Plan(cause)) => Err(QueryFault::Lowering(cause).into()),
+    }
+}
+
+/// Ordered presentation alternatives use one grant and stop as soon as any branch stops.
+pub fn present_alternatives(
+    logical: &[crate::query::RowPlan],
+    stats: crate::query::PinnedRowStats<'_>,
+    ceiling: crate::query::QueryBudget,
+    source: &dyn RowSource,
+    budget: &mut WorkBudget,
+    mut enter: impl FnMut(usize),
+) -> Result<(), ReadFailure> {
+    for (index, logical) in logical.iter().enumerate() {
+        enter(index);
+        let plan = lower_presentation(logical, Some(stats), ceiling, budget)?;
+        present_rows(&plan, source, budget, |_, _| Ok(RowConsumption::Continue))?;
+        if !budget.incomplete().is_empty() {
+            return Err(ReadFailure::Incomplete(IncompleteCause::Ledger(
+                budget.incomplete(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn consume_branch(
+    mut cursor: RowCursor<'_, impl RowPull>,
+    mut consume: impl FnMut(super::PulledRow, &mut WorkBudget) -> Result<RowConsumption, ReadFailure>,
+) -> Result<(), ReadFailure> {
+    loop {
+        match cursor.next().map_err(ReadFailure::from_fault)? {
+            RowStep::Row(row) => {
+                if consume(row, cursor.budget)? == RowConsumption::PageFull {
+                    return Err(ReadFailure::Incomplete(IncompleteCause::ConsumerPage));
+                }
+            }
+            RowStep::Stopped(stop) => return Err(stop.into()),
+            RowStep::Exhausted => return Ok(()),
+        }
+    }
 }
 
 pub fn execute_required_branch<'a>(

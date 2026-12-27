@@ -21,19 +21,21 @@
 
 use crate::executor::QueryDeadline;
 use crate::query::{
-    execute_rows, read_error, AdmittedRow, IdentityType, PhysicalPlan, PullError, QueryFault,
-    QueryStop, ReadGrant, RelationOccurrence, RowPlan, RowStep, Scalar, ScopedSeek, VersionedRow,
-    Witness, WorkBudget, EXACT_RECALL_BUDGET,
+    present_row_plan, read_error, AdmittedRow, IdentityType, QueryFault, QueryStop, ReadFailure,
+    ReadGrant, RowConsumption, RowIdentity, RowPlan, Scalar, ScopedSeek, WorkBudget,
+    EXACT_RECALL_BUDGET,
 };
-use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
+use brain_core::{
+    EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementId, StatementKind,
+};
 use brain_metadata::query_access::{
-    CandidateRefusal, ClaimEnd, IndexKey, ScopedRead, ScopedReadError,
+    CandidateRefusal, ClaimEnd, CursorItem, IndexKey, ScopedRead, ScopedReadError,
 };
 use brain_metadata::statement::statements_contesting;
 use brain_metadata::{
     kind_behavior, read_evidence_ids, statement_cell_read, CellReadout, RowScope,
 };
-use brain_metadata::{VersionId, VersionRow};
+
 use redb::ReadTransaction;
 
 /// Hard cap on how many rows one cell read returns. A cell holding more than
@@ -188,14 +190,8 @@ pub fn read_scoped_cell(
     qname: &str,
     deadline: &QueryDeadline,
 ) -> Result<(CellReading, u64), CellReadError> {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     let scope = logical.contract().scope();
-    let PhysicalPlan::Rows(plan) =
-        PhysicalPlan::lower_rows(logical, None, EXACT_RECALL_BUDGET, deadline.expires_at())
-            .map_err(|error| CellReadError::Index(error.to_string()))?
-    else {
-        unreachable!("row lowering produces a row plan");
-    };
     let mut budget = WorkBudget::new(
         CELL_ROW_CAP,
         EXACT_RECALL_BUDGET.ceiling().candidates() as usize,
@@ -208,7 +204,6 @@ pub fn read_scoped_cell(
         entity: cell.subject,
         predicate: Some(cell.predicate),
     };
-    let admitted = RefCell::new(None);
     let dropped = Cell::new(0);
     let refused = |reason| {
         if reason == CandidateRefusal::UnavailableSources {
@@ -219,97 +214,75 @@ pub fn read_scoped_cell(
         read,
         scope,
         |_| Ok(key),
-        |row, projected, budget| {
+        |row, projected, _| {
             let AdmittedRow::Claim(claim) = row else {
                 return Err(QueryFault::SourceContract.into());
             };
-            let statement = claim.statement().map_err(read_error)?;
-            let cites = claim.evidence().sample().to_vec();
-            let row = versioned(
-                scope,
-                claim.id(),
-                IdentityType::Claim,
-                statement.id.to_bytes(),
-            );
-            projected.push(&Scalar::Identity(IdentityType::Claim, row.id))?;
+            let RowIdentity::Stored(version) = row.identity(scope)? else {
+                return Err(QueryFault::InvalidVersion.into());
+            };
+            if claim.evidence().sample().is_empty() {
+                return Ok(false);
+            }
+            projected.push(&Scalar::Identity(IdentityType::Claim, version.id))?;
             projected.push(&Scalar::Identity(
                 IdentityType::Entity,
                 cell.subject.to_bytes(),
             ))?;
             projected.text(qname)?;
-            for &memory in &cites {
-                let version = read
-                    .visible_version(VersionRow::Memory(memory), &mut ReadGrant::new(budget)?)
-                    .map_err(read_error)?;
-                if let Some(version) = version {
-                    let source =
-                        versioned(scope, version, IdentityType::Memory, memory.to_be_bytes());
-                    projected.witness(
-                        Witness::reference(RelationOccurrence(1), row, source)
-                            .map_err(QueryFault::from)?,
-                        budget,
-                    )?;
-                }
-            }
-            admitted.replace(Some(CellClaim { statement, cites }));
             Ok(true)
         },
         &refused,
     );
     let mut reading = CellReading::absent(cell);
-    let mut rows = match execute_rows(&plan, &source, &mut budget) {
-        Ok(rows) => rows,
-        Err(PullError::Stopped(stop)) => {
-            return Err(CellReadError::Scoped(ScopedReadError::Stopped(stop)))
+    let execution = present_row_plan(
+        logical,
+        EXACT_RECALL_BUDGET,
+        &source,
+        &mut budget,
+        |row, budget| {
+            let RowIdentity::Stored(version) = row.row().identity() else {
+                return Err(QueryFault::InvalidVersion.into());
+            };
+            let id = StatementId::from_bytes(version.id);
+            let CursorItem::Claim(visible) = read
+                .recorded_claim(
+                    key,
+                    id,
+                    Some(version.recorded_from),
+                    &mut ReadGrant::new(budget)?,
+                )
+                .map_err(read_error)?
+            else {
+                return Err(QueryFault::InvalidVersion.into());
+            };
+            let claim = CellClaim {
+                statement: visible.statement().map_err(read_error)?,
+                cites: visible.evidence().sample().to_vec(),
+            };
+            if claim.statement.currency == brain_core::Currency::Contested {
+                reading.contesting.push(claim.clone());
+            }
+            reading.claims.push(claim);
+            Ok(RowConsumption::Continue)
+        },
+    );
+    match execution {
+        Ok(()) => {}
+        Err(ReadFailure::Stopped(QueryStop::Rows | QueryStop::Work | QueryStop::Frontier)) => {
+            reading.truncated = true;
         }
-        Err(error) => return Err(CellReadError::Index(error.to_string())),
-    };
-    loop {
-        match rows
-            .next()
-            .map_err(|error| CellReadError::Index(error.to_string()))?
-        {
-            RowStep::Row(_) => {
-                let claim = admitted
-                    .take()
-                    .expect("each projected row carries an admitted claim");
-                if !claim.cites.is_empty() {
-                    if claim.statement.currency == brain_core::Currency::Contested {
-                        reading.contesting.push(claim.clone());
-                    }
-                    reading.claims.push(claim);
-                }
-            }
-            RowStep::Exhausted => break,
-            RowStep::Stopped(QueryStop::Rows | QueryStop::Work | QueryStop::Frontier) => {
-                reading.truncated = true;
-                break;
-            }
-            RowStep::Stopped(stop) => {
-                return Err(CellReadError::Scoped(ScopedReadError::Stopped(stop)))
-            }
+        Err(ReadFailure::Stopped(stop)) => {
+            return Err(CellReadError::Scoped(ScopedReadError::Stopped(stop)));
         }
+        Err(error) => return Err(CellReadError::Index(format!("{error:?}"))),
     }
-    reading.index_rows_visited = CELL_ROW_CAP - rows.budget().remaining_rows();
+    reading.index_rows_visited = CELL_ROW_CAP - budget.remaining_rows();
     reading.cardinality = cardinality_from_kinds(
         read.transaction(),
         reading.claims.iter().map(|claim| claim.statement.kind),
     );
     Ok((reading, dropped.get()))
-}
-
-fn versioned(
-    scope: crate::query::QueryScope,
-    version: VersionId,
-    kind: IdentityType,
-    id: [u8; 16],
-) -> VersionedRow {
-    VersionedRow {
-        scope,
-        kind,
-        id,
-        recorded_from: version.recorded_from(),
-    }
 }
 
 fn with_citations(

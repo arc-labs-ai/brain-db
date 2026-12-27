@@ -53,15 +53,15 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, CueProjection, RankedRecallPlan, RankedRecallWork,
-    RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution,
-    SlotStop, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, BoundRecall, CueProjection, RankedRecallPlan,
+    RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow,
+    SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
     OperatorBudget, OperatorMetrics, PhysicalPlan, PlannedRecall, PullError, QueryBudget,
     QueryBudgetError, QueryScope, QueryStop, RankedFusion, RowPredicateSummary, UnaryOperator,
-    VectorAccess, VectorAccessStats, VectorPath, VectorRegime, EXACT_RECALL_BUDGET,
+    VectorAccess, VectorAccessStats, VectorPath, VectorRegime, WorkBudget, EXACT_RECALL_BUDGET,
     VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
@@ -2884,6 +2884,36 @@ fn bind_slots(
     Ok((work, Some(SlotBinding { elapsed, stop })))
 }
 
+/// Required rows use the bound interpretation before discovery takes its grant.
+fn execute_required_cue(
+    read: &ResidentRecallRead<'_>,
+    scope: QueryScope,
+    required: &BoundRecall,
+) -> RecallResult<()> {
+    let ceiling = EXACT_RECALL_BUDGET.ceiling();
+    let cutoff = read
+        .deadline()
+        .expires_at()
+        .checked_sub(occurrences::DEADLINE_RESERVE)
+        .unwrap_or_else(Instant::now);
+    let Ok(mut budget) = WorkBudget::new(
+        ceiling.rows() as usize,
+        ceiling.candidates() as usize,
+        ceiling.bytes() as usize,
+        read.deadline().with_cutoff(cutoff),
+    ) else {
+        return Err(QueryBudgetError::CeilingExceeded.into());
+    };
+    read.execute_bound_recall(
+        scope,
+        required,
+        RequiredCoverage::Covered,
+        &mut budget,
+        |_, _, _| Ok(crate::query::RowConsumption::Continue),
+    );
+    Ok(())
+}
+
 fn planned_vector_access(plan: &PhysicalPlan) -> Option<VectorAccess> {
     match plan {
         PhysicalPlan::Access(node) => match node.strategy() {
@@ -3087,6 +3117,9 @@ impl ResidentSpaceRead {
                         &deadline,
                         &inputs,
                     )?;
+                    if let Some(read) = admitted.as_ref() {
+                        execute_required_cue(read, scope, work.rows())?;
+                    }
                     (Some(work), binding)
                 }
                 None => (None, None),
@@ -3236,6 +3269,17 @@ impl ResidentSpaceUse {
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
+        let claim = match &claim_lane {
+            Some(lane) => Some(self.read_claim_lane(
+                context,
+                lane,
+                (inputs, admitted),
+                &mut keys,
+                metrics.as_mut(),
+            )?),
+            None => None,
+        };
+
         if let Some(plan) = plan.pipeline() {
             let pipeline =
                 RecallPipeline::validate(plan, inputs, context.budget(), (work, admitted))?;
@@ -3853,7 +3897,7 @@ impl ResidentSpaceUse {
                                 pipeline.hydration.bytes(),
                                 budget.fanout(),
                             );
-                            Some(paths::execute_paths(recall, &read, &visible, inputs, slots, plans, grant)?)
+                            Some(paths::execute_paths(recall, context.scope(), slots, plans, grant)?)
                         }
                         _ => None,
                     };
@@ -4288,17 +4332,6 @@ impl ResidentSpaceUse {
                 );
             }
         }
-
-        let claim = match &claim_lane {
-            Some(lane) => Some(self.read_claim_lane(
-                context,
-                lane,
-                (inputs, admitted),
-                &mut keys,
-                metrics.as_mut(),
-            )?),
-            None => None,
-        };
 
         if let Some(end) = retrieval_end {
             end.get_or_insert_with(Instant::now);
