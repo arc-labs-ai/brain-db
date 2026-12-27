@@ -567,7 +567,7 @@ impl Clinic {
             T0,
         )
         .unwrap();
-        let entity = |name: &str, class| {
+        let entity = |txn: &redb::WriteTransaction, name: &str, class| {
             let id = brain_core::EntityId::new();
             let entity = Entity::new_active(
                 id,
@@ -577,7 +577,7 @@ impl Clinic {
                 T0,
             );
             crate::entity::ops::entity_put_named(
-                &wtxn,
+                txn,
                 &fixture_entity_keys(),
                 scope,
                 &entity,
@@ -585,13 +585,9 @@ impl Clinic {
                 brain_core::SessionId(1),
                 brain_core::MemoryId::from_raw(0),
                 T0,
-            )
-            .unwrap();
-            id
+            )?;
+            Ok::<_, crate::entity::ops::EntityOpError>(id)
         };
-        let neria = entity("Neria", EntityType::PERSON_ID);
-        let lee = entity("Dr Lee", EntityType::PERSON_ID);
-        let metformin = entity("metformin", drug);
         let interned = |name: &str, code: u8| {
             entity_type_intern(
                 &wtxn,
@@ -602,8 +598,19 @@ impl Clinic {
             )
             .unwrap()
         };
-        let ward = entity("cardiology ward", interned("unit", 2));
-        let pump = entity("infusion pump", interned("device", 3));
+        let unit = interned("unit", 2);
+        let device = interned("device", 3);
+        let (neria, lee, metformin, ward, pump) = wtxn
+            .with_graph_versions(scope, crate::entity::ops::EntityOpError::from, |txn| {
+                Ok((
+                    entity(txn, "Neria", EntityType::PERSON_ID)?,
+                    entity(txn, "Dr Lee", EntityType::PERSON_ID)?,
+                    entity(txn, "metformin", drug)?,
+                    entity(txn, "cardiology ward", unit)?,
+                    entity(txn, "infusion pump", device)?,
+                ))
+            })
+            .unwrap();
         let holds = crate::sets::HoldsPredicate::resolve_for_write(&wtxn)
             .unwrap()
             .expect("brain:holds seeded")
