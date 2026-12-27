@@ -24,7 +24,8 @@ pub use bind::{
     DeclaredOccurrence, DeclaredPath, DerivationRequirement, EventDistinctProjection, EventOperand,
     EventOperation, EventOperator, IntentError, OccurrenceRequirement, PremiseModality,
     PremiseOperand, PremiseRequirement, ReductionRequirement, RequiredIntent, RequiredProjection,
-    RoleBinding, SourceRequirement, WitnessMultiplicity, EVENT_COUNT, MEMBER_TOTAL,
+    RoleBinding, SourceRequirement, WitnessMultiplicity, ASSERTION_RELATIONS, EVENT_COUNT,
+    MEMBER_TOTAL, PATH_LITERAL_CLAIMS,
 };
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{

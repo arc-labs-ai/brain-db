@@ -37,6 +37,9 @@ use crate::query::{
     SortKey, TimeAxis, TimeForm, TimeRange, UnknownTime, Var,
 };
 
+pub const ASSERTION_RELATIONS: &str = "assertion_relations";
+pub const PATH_LITERAL_CLAIMS: &str = "path_literal_claims";
+
 /// An inventory witness for one operand, vocabulary sense and stored endpoint.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EndpointRole {
@@ -530,7 +533,7 @@ impl Binder {
                     let range = TimeRange::new(TimeAxis::Event, Some(from), None)?;
                     operand = operand.time(
                         fields.event,
-                        OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Point)?
+                        OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Interval)?
                             .with_unknown(UnknownTime::Exclude),
                     )?;
                 }
@@ -797,8 +800,7 @@ impl Binder {
             predicate,
             fields.path_scan(self.scope, span.stated_texts.is_empty())?,
         )?;
-        let claims =
-            self.event_filter_with_form(fields, claims, UnknownTime::Include, TimeForm::Interval)?;
+        let claims = self.event_filter(fields, claims, UnknownTime::Include)?;
         let input = RowPlan::new(
             self.scope,
             RowOperator::Join {
@@ -829,22 +831,12 @@ impl Binder {
         input: RowPlan,
         unknown: UnknownTime,
     ) -> Result<RowPlan, RowPlanError> {
-        self.event_filter_with_form(fields, input, unknown, TimeForm::Point)
-    }
-
-    fn event_filter_with_form(
-        &self,
-        fields: ClaimFields,
-        input: RowPlan,
-        unknown: UnknownTime,
-        form: TimeForm,
-    ) -> Result<RowPlan, RowPlanError> {
         let Some(from) = self.time.event_from_unix_nanos else {
             return Ok(input);
         };
         let range = TimeRange::new(TimeAxis::Event, Some(from), None)?;
-        let predicate =
-            OccurrenceTimePredicate::new(fields.occurrence, range, form)?.with_unknown(unknown);
+        let predicate = OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Interval)?
+            .with_unknown(unknown);
         filter(
             self.scope,
             Expr::OccurrenceTime(predicate, fields.event),
@@ -1002,9 +994,9 @@ impl ClaimFields {
         };
         let source = ReadSource::new(
             if typed {
-                "assertion relations"
+                ASSERTION_RELATIONS
             } else {
-                "path literal claims"
+                PATH_LITERAL_CLAIMS
             },
             self.occurrence,
             RowShape::new(vec![
@@ -1047,7 +1039,7 @@ impl ClaimFields {
                         self.event,
                         self.occurrence,
                         TimeAxis::Event,
-                        TimeForm::Point,
+                        TimeForm::Interval,
                     ),
                 ]
                 .into_iter()

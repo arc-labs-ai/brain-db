@@ -1,6 +1,6 @@
 //! A fact files a claim only when the source states it and an entity holds
-//! it: a fact the composer labels asked states nothing, so it files no claim,
-//! holding or edge while its assertion stays stored, and an asserted fact
+//! it: a fact the composer labels asked files an assertion-qualified edge
+//! without a claim or holding. An asserted fact
 //! whose subject nobody fills files no claim and is counted as unbound on the
 //! memory's derivation receipt. A fact only stated as possible or advised
 //! files a modal claim; content the source itself presents as what happened
@@ -88,7 +88,7 @@ const ASKED: [(&str, &str, Names); 3] = [
 ];
 
 #[test]
-fn a_fact_labelled_asked_files_no_claim_holding_or_edge_and_its_assertion_stays_stored() {
+fn a_fact_labelled_asked_keeps_its_typed_edge_without_filing_a_claim_or_holding() {
     for (text, surface, names) in ASKED {
         let (_dir, db, memory_id) = fixture();
         let vocabulary = vocabulary(&db);
@@ -102,7 +102,23 @@ fn a_fact_labelled_asked_files_no_claim_holding_or_edge_and_its_assertion_stays_
             counts.claims_unbound, 0,
             "{text}: an asked fact is not unbound"
         );
-        assert_eq!(relations(&db), 0, "{text}: a question links nothing");
+        assert_eq!(
+            relations(&db),
+            1,
+            "{text}: retain the queried role bindings"
+        );
+        let txn = db.read_txn().unwrap();
+        let table = txn.open_table(RELATION_METADATA_TABLE).unwrap();
+        let (edge, row) = table.iter().unwrap().next().unwrap().unwrap();
+        let relation = relation_from_metadata(RelationId::from_bytes(edge.value()), &row.value());
+        assert_eq!(
+            brain_protocol::ops::relation::typed_relation_qualification(
+                relation.polarity,
+                relation.modality
+            )
+            .modality,
+            Modality::Asked
+        );
         assert_eq!(
             stored_modalities(&db, memory_id, text),
             [Modality::Asked],

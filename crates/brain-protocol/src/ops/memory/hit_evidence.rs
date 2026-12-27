@@ -187,8 +187,12 @@ pub struct HitClaim {
     #[serde(with = "ModalityCodec")]
     pub modality: Modality,
     pub kind: ClaimKindWire,
-    /// Absolute event time when the claim states one.
+    /// Exact authored event time.
     pub event_at_unix_nanos: Option<u64>,
+    /// Time and precision of the source assertions that support this claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_times:
+        Option<Capped<crate::ops::statement::CitedAssertionTime, MAX_LISTED_CLAIM_SOURCES>>,
     pub currency: ClaimCurrencyWire,
     pub sources: ClaimSources,
 }

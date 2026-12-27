@@ -2,19 +2,24 @@
 
 use std::mem::size_of;
 
-use brain_core::{EntityId, PredicateId};
+use brain_core::{
+    nodes::{AssertionTimeAxis, AssertionTimeBound, ProjectedAssertionTime},
+    time::TimePoint,
+    EntityId, PredicateId, StatementId,
+};
 #[cfg(test)]
 use brain_core::{StatementObject, StatementValue};
 use brain_metadata::query_access::{ClaimEnd, ScopedRead, ScopedReadError, VisibleClaim};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
 use brain_metadata::tables::entity_class::CLASSES_BY_ENTITY_TABLE;
-use brain_metadata::{OverlayVisibility, RecordedSelection, VersionRow};
+use brain_metadata::{AssertionProjection, OverlayVisibility, RecordedSelection, VersionRow};
 use redb::ReadableTable;
 
 use crate::executor::recall_trace::{trace_required_read, trace_required_seek};
 use crate::plan::recall::{
     BindingOutcome, BindingStop, BindingUnavailable, BoundRecall, RequiredIntent, SlotStop,
+    ASSERTION_RELATIONS, PATH_LITERAL_CLAIMS,
 };
 use crate::query::{
     execute_required_rows, lower_required_rows, read_error, refuse_required_rows, AdmittedRow,
@@ -349,7 +354,7 @@ pub fn enroll_source(
             }
         }
         ("claims", _) => return Err(QueryFault::SourceContract.into()),
-        ("assertion relations" | "path literal claims", 7) => {}
+        (ASSERTION_RELATIONS | PATH_LITERAL_CLAIMS, 7) => {}
         ("claim cell", 3) | ("entities", 1) | ("entity_classes", 2) => {}
         _ => return Ok(()),
     }
@@ -408,7 +413,7 @@ pub fn enroll_source(
             }
             Ok(())
         }
-        ("assertion relations", 7) => {
+        (ASSERTION_RELATIONS, 7) => {
             use brain_metadata::relation::AssertionEdgeEnd;
             add(
                 "assertion relations",
@@ -450,7 +455,7 @@ pub fn enroll_source(
             }
             Ok(())
         }
-        ("path literal claims", 7) => {
+        (PATH_LITERAL_CLAIMS, 7) => {
             add("path literal claims", Vec::new(), RowAccessKey::Claims)?;
             add(
                 "path literal claims by subject",
@@ -497,7 +502,10 @@ fn checked_claim_fields(source: &ReadSource, fields: &[Field]) -> bool {
         && predicate.scalar_type() == ScalarType::Unsigned
         && label.scalar_type() == ScalarType::Text
         && ScopedProjection::supports_claim_literal(literal.scalar_type())
-        && event.scalar_type() == ScalarType::Time(TimeAxis::Event)
+        && matches!(
+            event.scalar_type(),
+            ScalarType::Time(TimeAxis::Event) | ScalarType::Interval(TimeAxis::Event)
+        )
         && rest.iter().all(|field| {
             field.occurrence() == Some(source.occurrence())
                 && matches!(
@@ -517,7 +525,7 @@ fn project(
     budget: &mut WorkBudget,
 ) -> Result<bool, PullError> {
     match (candidate.source().shape().fields(), candidate.row()) {
-        ([_, _, _, _, _, _, _, time @ ..], AdmittedRow::Claim(claim)) => {
+        ([_, _, _, _, _, _, time @ ..], AdmittedRow::Claim(claim)) if !time.is_empty() => {
             project_claim(read, claim, Some(time), output, budget)
         }
         ([_, _, _], AdmittedRow::Claim(claim)) => project_claim(read, claim, None, output, budget),
@@ -603,17 +611,18 @@ fn project_claim(
     if let Some(time) = time {
         output.text(&label.name)?;
         output.claim_literal(claim.object())?;
-        output.push(
-            &claim
-                .row()
-                .event_at_unix_nanos
-                .map_or(Scalar::Null(ScalarType::Time(TimeAxis::Event)), |time| {
-                    Scalar::Time(TimeAxis::Event, time)
-                }),
-        )?;
         for field in time {
             budget.charge(1)?;
             let value = match field.scalar_type() {
+                ScalarType::Time(TimeAxis::Event) => claim
+                    .row()
+                    .event_at_unix_nanos
+                    .map_or(Scalar::Null(ScalarType::Time(TimeAxis::Event)), |at| {
+                        Scalar::Time(TimeAxis::Event, at)
+                    }),
+                ScalarType::Interval(TimeAxis::Event) => {
+                    claim_event_interval(read, statement, claim, budget)?
+                }
                 ScalarType::Bool => {
                     use brain_metadata::statement::resolve::{
                         modality_from_byte, polarity_from_byte,
@@ -651,6 +660,60 @@ fn project_claim(
         output.text(&label.canonical())?;
     }
     Ok(true)
+}
+
+/// Preserve a cited interval's half-open endpoints on the instant axis.
+pub fn as_event_interval(time: ProjectedAssertionTime) -> Scalar {
+    let unknown = Scalar::Null(ScalarType::Interval(TimeAxis::Event));
+    let ProjectedAssertionTime::Stated {
+        axis: AssertionTimeAxis::Occurred,
+        bounds,
+        ..
+    } = time
+    else {
+        return unknown;
+    };
+    let endpoint = |bound| match bound {
+        AssertionTimeBound::Known(TimePoint::Instant(value)) => u64::try_from(value).ok().map(Some),
+        AssertionTimeBound::Open => Some(None),
+        _ => None,
+    };
+    endpoint(bounds.start())
+        .zip(endpoint(bounds.end()))
+        .and_then(|(start, end)| TimeRange::new(TimeAxis::Event, start, end).ok())
+        .map_or(unknown, Scalar::Interval)
+}
+
+pub fn claim_event_interval(
+    read: &ScopedRead<'_>,
+    id: StatementId,
+    claim: &VisibleClaim,
+    budget: &mut WorkBudget,
+) -> Result<Scalar, PullError> {
+    let unknown = Scalar::Null(ScalarType::Interval(TimeAxis::Event));
+    let mut projected = false;
+    for &source in claim.evidence().sample() {
+        budget.charge(1)?;
+        let time = AssertionProjection::Statement(id)
+            .time_for_source(read.transaction(), source, |_| true)
+            .map_err(|error| read_error(Box::new(error).into()))?;
+        if let Some((_, time)) = time {
+            projected = true;
+            let interval =
+                as_event_interval(time.projected().map_err(|_| QueryFault::SourceContract)?);
+            if interval != unknown {
+                return Ok(interval);
+            }
+        }
+    }
+    if projected {
+        return Ok(unknown);
+    }
+    let interval = claim
+        .row()
+        .event_at_unix_nanos
+        .and_then(|start| TimeRange::new(TimeAxis::Event, Some(start), start.checked_add(1)).ok());
+    Ok(interval.map_or(unknown, Scalar::Interval))
 }
 
 fn canonical(

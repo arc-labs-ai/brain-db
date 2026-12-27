@@ -47,14 +47,16 @@ use brain_metadata::tables::entity_mention::{
 use brain_metadata::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
 use brain_metadata::tables::statement::decode_object;
 use brain_metadata::{
-    event_postings, read_derived_search_document, DerivedDocumentKind, DerivedDocumentPath,
-    EventLookup, EventPostingStart, EventProjection, SpaceAssertionTable, SpaceDerivationError,
+    event_postings, read_derived_search_document, AssertionProjection, DerivedDocumentKind,
+    DerivedDocumentPath, EventLookup, EventPostingStart, EventProjection, SpaceAssertionTable,
+    SpaceDerivationError,
 };
 use brain_protocol::ops::memory::{
     RecallTraceAdmission, RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence,
     RecallTraceDisposition, RecallTraceLane, RecallTraceLaneBudget, RecallTraceStatementBucket,
     RecallTraceStop, RecallTraceWork, TraceDocumentKind, TracePostingField,
 };
+use brain_protocol::ops::statement::CitedAssertionTime;
 
 use super::cue_terms::WeightedCue;
 use super::gate::{
@@ -2097,6 +2099,10 @@ impl RecallEvidence {
             claim.sources.clear();
             claim.sources.push(memory);
             claim.source_count = 1;
+            claim.assertion_times = reader.assertion_times(statement, [memory])?;
+            if !claim.assertion_times.is_empty() {
+                claim.event_at_unix_nanos = None;
+            }
             evidence
                 .claims
                 .entry(statement)
@@ -2104,6 +2110,11 @@ impl RecallEvidence {
                     if !held.sources.contains(&memory) {
                         held.sources.push(memory);
                         held.source_count += 1;
+                        held.assertion_times.extend(
+                            claim.assertion_times.iter().copied().take(
+                                MAX_LISTED_SOURCES.saturating_sub(held.assertion_times.len()),
+                            ),
+                        );
                     }
                 })
                 .or_insert(claim);
@@ -2302,7 +2313,7 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             return Ok(None);
         };
         let source_count = visible.evidence().count();
-        let sources = visible
+        let sources: Vec<_> = visible
             .evidence()
             .sample()
             .iter()
@@ -2312,6 +2323,11 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         for &source in visible.evidence().sample() {
             self.admits(source)?;
         }
+        let assertion_times = self.assertion_times(id, sources.iter().copied())?;
+        let event_at_unix_nanos = assertion_times
+            .is_empty()
+            .then_some(statement.event_at_unix_nanos)
+            .flatten();
         let holder = statement.subject.as_entity();
         if let Some(holder) = holder {
             self.entity(holder, citing)?;
@@ -2328,11 +2344,30 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             kind: statement.kind,
             polarity: statement.polarity,
             modality: statement.modality,
-            event_at_unix_nanos: statement.event_at_unix_nanos,
+            event_at_unix_nanos,
+            assertion_times,
             currency,
             source_count,
             sources,
         }))
+    }
+
+    fn assertion_times(
+        &self,
+        id: StatementId,
+        sources: impl IntoIterator<Item = MemoryId>,
+    ) -> RecallResult<Vec<CitedAssertionTime>> {
+        Ok(AssertionProjection::Statement(id)
+            .cited_times(self.read.transaction(), sources, MAX_LISTED_SOURCES)
+            .map_err(index_error)?
+            .into_iter()
+            .map(|witness| CitedAssertionTime {
+                assertion_id: witness.assertion,
+                citation: witness.citation,
+                time: witness.time,
+                recorded_at_unix_nanos: witness.recorded_at_unix_nanos,
+            })
+            .collect())
     }
 
     /// Label every holder, relation and value entity `sets` lists, each

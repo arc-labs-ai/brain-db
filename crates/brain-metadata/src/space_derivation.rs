@@ -6089,7 +6089,7 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_undeclared_relationship_projects_a_labelled_related_to_edge() {
+    fn an_open_assertion_relation_names_its_stored_predicate_sense_and_roles() {
         let (_dir, db, memory_id) = fixture();
         let vocabulary = liveness::vocabulary(&db);
         let types_before = len(&db, RELATION_TYPES_TABLE);
@@ -6104,13 +6104,13 @@ mod tests {
         assert_eq!(applied.entities().len(), 2);
         assert_eq!(applied.relations().len(), 1);
         assert_eq!(applied.search_documents().len(), 1);
-        assert_eq!(len(&db, RELATION_TYPES_TABLE), types_before);
+        assert_eq!(len(&db, RELATION_TYPES_TABLE), types_before + 1);
         let wtxn = db.write_txn().unwrap();
         let related_to = crate::relation::types::relation_type_system_declared(&wtxn, "related_to")
             .unwrap()
             .unwrap();
         drop(wtxn);
-        assert_eq!(relation_type_of(&db, applied.relations()[0]), related_to);
+        assert_ne!(relation_type_of(&db, applied.relations()[0]), related_to);
         let label = db
             .read_txn()
             .unwrap()
@@ -6126,6 +6126,9 @@ mod tests {
             (label.text.as_str(), label.definition.as_str()),
             ("mentored_by", "fixture predicate")
         );
+        assert!(label.predicate.is_some());
+        assert!(label.source_role.is_some());
+        assert!(label.role.is_some());
         let predicate = rows.assertions()[0].predicate().unwrap();
         assert_eq!(
             predicate.resolution(),

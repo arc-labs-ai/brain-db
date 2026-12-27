@@ -615,6 +615,7 @@ fn complete_member_totals_survive_payload_paging() {
                 kind: ClaimKindWire::State,
                 currency: ClaimCurrencyWire::Current,
                 event_at_unix_nanos: None,
+                assertion_times: None,
                 sources: ClaimSources::new(0, Capped::new(Vec::new()).unwrap()).unwrap(),
             };
             let occurrences: Vec<_> = member

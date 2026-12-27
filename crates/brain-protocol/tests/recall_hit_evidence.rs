@@ -138,6 +138,7 @@ fn holding_claim() -> HitClaim {
         modality: Modality::Actual,
         kind: ClaimKindWire::State,
         event_at_unix_nanos: None,
+        assertion_times: None,
         currency: ClaimCurrencyWire::Current,
         sources: sources(5, &[7, 8, 9]),
     }
@@ -184,12 +185,45 @@ fn claim_of_every_value() -> Vec<HitClaim> {
                 stated: serde_json::from_str("\"2026-12-21\"").expect("stated time"),
             },
             kind: ClaimKindWire::Event,
-            event_at_unix_nanos: Some(1_700_000_000_000_000_001),
+            event_at_unix_nanos: None,
+            assertion_times: Some(Capped::first_of([cited_month()])),
             currency: ClaimCurrencyWire::Contested,
-            sources: sources(0, &[]),
+            sources: sources(1, &[7 << 16]),
             ..base
         },
     ]
+}
+
+fn cited_month() -> brain_protocol::ops::statement::CitedAssertionTime {
+    use brain_core::nodes::{
+        assertion_derivation::{DerivationGeneration, DerivationKey},
+        AssertionTimeAnchor, AssertionTimeAxis, AssertionTimeBound, AssertionTimeBounds,
+        ProjectedAssertionTime,
+    };
+    use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
+
+    let date = |month| {
+        AssertionTimeBound::Known(TimePoint::Civil(
+            CivilDateTime::new(2040, month, 1, 0, 0, 0, 0).unwrap(),
+        ))
+    };
+    brain_protocol::ops::statement::CitedAssertionTime {
+        assertion_id: DerivationKey::new(
+            brain_core::MemoryId::from_raw(7 << 16),
+            DerivationGeneration::new(1).unwrap(),
+        )
+        .unwrap()
+        .assertion_id(1),
+        citation: Span::new(1, 4).unwrap(),
+        time: ProjectedAssertionTime::Stated {
+            axis: AssertionTimeAxis::Occurred,
+            bounds: AssertionTimeBounds::new(date(1), date(2)).unwrap(),
+            precision: TimePrecision::Month,
+            approximate: false,
+            anchor: AssertionTimeAnchor::Absolute,
+        },
+        recorded_at_unix_nanos: 6,
+    }
 }
 
 fn occurrence(memory_id: u128) -> SetOccurrenceWire {

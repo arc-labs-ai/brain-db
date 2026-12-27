@@ -293,7 +293,7 @@ fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
             "        Fuse rrf_k=30",
             "          Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline regime=unfiltered",
             "          Access strategy=GenerationPostings",
-            "          Access strategy=Graph",
+            "          Access strategy=Graph relations=assertion-role-and-predicate-index occurrences=participant-role-index",
             "  ClaimLookup beside=ranked",
             "    Access strategy=Claim",
         ],

@@ -1,8 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use brain_core::nodes::{AssertionTimeAxis, AssertionTimeBound, ProjectedAssertionTime};
-use brain_core::time::{Span, TimePoint};
+use brain_core::time::Span;
 use brain_core::RelationId;
 use brain_core::{StatementObject, StatementValue};
 use brain_metadata::query_access::IndexKey;
@@ -17,18 +16,21 @@ use brain_metadata::tables::entity_mention::{
 };
 use brain_metadata::{MentionPayload, StepEnd, StepFar, VersionRow};
 
-use super::super::required::{enroll_source, ClaimBindings};
+use super::super::required::{
+    as_event_interval, claim_event_interval, enroll_source, ClaimBindings,
+};
 use super::super::*;
 use super::{
     AssertionPathEdge, PathAnchor, PathEdge, PathEvidence, WalkCompletion, WalkPath, WalkReport,
     WalkStop,
 };
+use crate::plan::recall::{ASSERTION_RELATIONS, PATH_LITERAL_CLAIMS};
 use crate::query::{
     present_alternatives, read_error, AdmittedRow, IdentityType, IncompleteCause, IncompleteReason,
     JoinKind, PhysicalRowPlan, PinnedRowStats, ProjectedRow, PullError, PulledRow, QueryFault,
     QueryStop, ReadFailure, ReadGrant, ReadRequest, RelationOccurrence, RowAccessCatalog,
     RowIdentity, RowOperator, RowPhysicalRange, RowPlan, RowPull, RowSource, RowStep, Scalar,
-    ScalarType, ScopedSeek, SeekConstraint, TimeAxis, TimeRange, VersionedRow, Witness, WorkBudget,
+    ScalarType, ScopedSeek, SeekConstraint, VersionedRow, Witness, WorkBudget,
 };
 
 pub fn execute_paths(
@@ -182,7 +184,7 @@ impl PathShape {
             enroll_source(source, ClaimBindings::Stored, catalog, memory, budget)?;
             match source.name() {
                 // protocol-token: the logical edge relation in a path plan.
-                "assertion relations" | "path literal claims" => {
+                ASSERTION_RELATIONS | PATH_LITERAL_CLAIMS => {
                     memory.grow(std::mem::size_of::<RelationOccurrence>())?;
                     edges.push(source.occurrence());
                 }
@@ -739,15 +741,12 @@ impl PathRead<'_, '_> {
         } else {
             row.push(&Scalar::Null(ScalarType::Text))?;
         }
-        let interval = header.occurred().and_then(|time| {
-            let start = time.start_after_epoch()?;
-            let end = time.end_unix_nanos().map(u64::try_from).transpose().ok()?;
-            TimeRange::new(TimeAxis::Event, Some(start), end).ok()
-        });
-        row.push(&interval.map_or(
-            Scalar::Null(ScalarType::Interval(TimeAxis::Event)),
-            Scalar::Interval,
-        ))?;
+        row.push(&claim_event_interval(
+            self.recall.scoped(),
+            StatementId::from_bytes(version.id),
+            claim,
+            budget,
+        )?)?;
         let occurrence = row.contract().occurrences()[0];
         let samples = &claim.evidence().sample()[..claim
             .evidence()
@@ -828,25 +827,4 @@ impl PathRead<'_, '_> {
             .ok()
             .map(|payload| brain_core::word_set(&payload.spelling)))
     }
-}
-
-fn as_event_interval(time: ProjectedAssertionTime) -> Scalar {
-    let unknown = Scalar::Null(ScalarType::Interval(TimeAxis::Event));
-    let ProjectedAssertionTime::Stated {
-        axis: AssertionTimeAxis::Occurred,
-        bounds,
-        ..
-    } = time
-    else {
-        return unknown;
-    };
-    let endpoint = |bound| match bound {
-        AssertionTimeBound::Known(TimePoint::Instant(value)) => u64::try_from(value).ok().map(Some),
-        AssertionTimeBound::Open => Some(None),
-        _ => None,
-    };
-    endpoint(bounds.start())
-        .zip(endpoint(bounds.end()))
-        .and_then(|(start, end)| TimeRange::new(TimeAxis::Event, start, end).ok())
-        .map_or(unknown, Scalar::Interval)
 }

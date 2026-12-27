@@ -297,6 +297,7 @@ mod tests {
         let mut bytes = EventPostingTime::ABSENT;
         bytes[..8].copy_from_slice(&1u64.to_le_bytes());
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&1u32.to_le_bytes());
         if let Some(start) = start {
             let pack = |time| {
                 let point = TimePoint::Instant(i128::from(time));

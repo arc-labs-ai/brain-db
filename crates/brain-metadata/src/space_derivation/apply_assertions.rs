@@ -1726,9 +1726,8 @@ impl OpenVocabulary {
     }
 }
 
-/// Each edge an assertion projects has its own identity: the declared
-/// relation, or the link keyed by its filler's position and, for an edge
-/// leaving a co-subject, that co-subject's filler position.
+/// Identify an assertion edge by its bound role positions. The declared pair
+/// has its own identity.
 fn relation_projection_id(id: AssertionId, holder: Option<u32>, link: Option<u32>) -> [u8; 16] {
     let mut hash = blake3::Hasher::new_derive_key("brain:assertion-relation");
     hash.update(&id.memory_id().to_be_bytes());

@@ -236,6 +236,7 @@ fn member_claim(member: &ListedMember, holder: EntityId, labels: &ClaimLabels) -
         modality: claim_modality(member.modality),
         kind: claim_kind(member.kind),
         event_at_unix_nanos: member.event_at_unix_nanos,
+        assertion_times: None,
         currency: currency(member.currency),
         sources: claim_sources(u32::try_from(sources.len()).ok()?, sources, labels)?,
     })

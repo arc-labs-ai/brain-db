@@ -540,8 +540,7 @@ pub struct CitedAssertionTime {
 }
 
 /// Wire-domain projection of `brain_core::Statement`.
-/// Optional value-side fields collapse to sentinel zero (`[0; 16]` for
-/// ids, `0` for nanos) — same convention as `EntityView`.
+/// Absent identifiers use `[0; 16]`. Absent timestamps use `None`.
 ///
 /// `predicate` is the canonical `"namespace:name"` form — the server
 /// resolves the `PredicateId` registry row to its string at projection

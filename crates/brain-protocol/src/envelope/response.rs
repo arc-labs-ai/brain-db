@@ -934,6 +934,7 @@ mod tests {
                     modality: brain_core::nodes::Modality::Actual,
                     kind: crate::ClaimKindWire::Event,
                     event_at_unix_nanos: Some(1_700_000_000_000_000_000),
+                    assertion_times: None,
                     currency: crate::ClaimCurrencyWire::Current,
                     sources: crate::ClaimSources::new(
                         1,

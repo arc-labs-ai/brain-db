@@ -273,6 +273,7 @@ mod tests {
         let mut bytes = [0; EventPostingTime::ENCODED_LEN];
         bytes[..8].copy_from_slice(&1u64.to_le_bytes());
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&2u32.to_le_bytes());
         if let Some((start, length, precision)) = stated {
             let pack = |time: u64| {
                 let point = brain_core::time::TimePoint::Instant(i128::from(time));

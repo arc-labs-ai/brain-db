@@ -41,6 +41,7 @@ pub struct StatedClaim {
     pub polarity: Polarity,
     pub modality: ClaimModality,
     pub event_at_unix_nanos: Option<u64>,
+    pub assertion_times: Vec<brain_protocol::ops::statement::CitedAssertionTime>,
     pub currency: MemberCurrency,
     /// Citing memories the reader is admitted to, counted over at most
     /// [`MAX_SOURCE_READS`] citations.

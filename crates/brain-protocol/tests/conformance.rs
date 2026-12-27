@@ -2701,6 +2701,7 @@ define predicate calibrated {
                 modality: brain_core::nodes::Modality::Actual,
                 kind: brain_protocol::ClaimKindWire::State,
                 event_at_unix_nanos: Some(7),
+                assertion_times: None,
                 currency: brain_protocol::ClaimCurrencyWire::Current,
                 sources: brain_protocol::ClaimSources::new(
                     1,
@@ -2763,6 +2764,7 @@ define predicate calibrated {
                     modality: brain_core::nodes::Modality::Intended,
                     kind: brain_protocol::ClaimKindWire::State,
                     event_at_unix_nanos: None,
+                    assertion_times: None,
                     currency: brain_protocol::ClaimCurrencyWire::Ended,
                     sources: brain_protocol::ClaimSources::new(
                         4,

@@ -376,6 +376,8 @@ fn stated_claim(
         modality: claim_modality(claim.modality),
         kind: claim_kind(claim.kind),
         event_at_unix_nanos: claim.event_at_unix_nanos,
+        assertion_times: (!claim.assertion_times.is_empty())
+            .then(|| Capped::first_of(claim.assertion_times.iter().copied())),
         currency: currency(claim.currency),
         sources: claim_sources(claim.source_count, claim.sources.iter().copied(), labels)?,
     })

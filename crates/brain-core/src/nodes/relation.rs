@@ -85,14 +85,8 @@ pub struct OpenRelationLabel {
     /// The source endpoint’s role when the edge projects an assertion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_role: Option<RelationRole>,
-    /// The canonical predicate the edge states: the predicate its
-    /// assertion's statement is filed under (the declared predicate, the
-    /// stated property, or the space's open predicate for the sense). Two
-    /// projected edges between the same endpoints that state the same
-    /// predicate in the same role are one relation whatever words stated
-    /// them. An authored edge has none.
-    /// Sensor log "T-4 is in hall C" and "T-4 sits in hall C", both stating
-    /// the property `location` → one relation, evidenced by both memories.
+    /// The stored predicate sense of the assertion that projected this edge.
+    /// An authored edge has no projecting assertion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<PredicateId>,
 }
