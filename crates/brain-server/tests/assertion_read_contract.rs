@@ -33,10 +33,11 @@ use brain_metadata::api_keys::bits;
 use brain_metadata::relation::types::relation_type_lookup_by_qname_wtxn;
 use brain_metadata::space_stats::statement_snapshot;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::relation::{RelationVersion, RELATION_METADATA_TABLE};
 use brain_metadata::{
     event_postings, relation_create, DeclScope, EventLookup, EventPosting, EventPostingStart,
     EventPostingTime, EventProjection, GenerationKeyState, GenerationRootKeys, MetadataDb,
-    RelationAttribution, RowScope, SpaceAssertionTable,
+    RecordStamp, RelationAttribution, RowScope, SpaceAssertionTable, VersionRead, VersionWriter,
 };
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
@@ -282,12 +283,22 @@ fn seed_relations(
     inputs: &[(u128, [u8; 16], RelationQualification)],
 ) -> Vec<QualifiedEdge> {
     let (identity, db) = fixture_records(path);
-    let txn = db.write_txn().expect("relation fixture transaction");
-    let memories = txn.open_table(MEMORIES_TABLE).expect("fixture sources");
     let scope = RowScope::new(
         MemoryId::from_raw(inputs[0].0).namespace(),
         identity.space(),
     );
+    let record = {
+        let read = db.read_txn().expect("read fixture publication");
+        let current = VersionRead::open(&read, scope, None)
+            .expect("open fixture versions")
+            .record()
+            .expect("encoded sources are published");
+        let (lsn, ordinal) = current.wal_order();
+        let ordinal = ordinal.checked_add(1).expect("fixture member ordinal");
+        RecordStamp::new(current.recorded_at(), lsn, ordinal)
+    };
+    let txn = db.write_txn().expect("relation fixture transaction");
+    let memories = txn.open_table(MEMORIES_TABLE).expect("fixture sources");
     let relation_type = relation_type_lookup_by_qname_wtxn(
         &txn,
         DeclScope::space(SPACE.namespace, SPACE.id()),
@@ -338,6 +349,17 @@ fn seed_relations(
         });
     }
     drop(memories);
+    {
+        let rows = txn
+            .open_table(RELATION_METADATA_TABLE)
+            .expect("fixture relations");
+        let mut versions = VersionWriter::open(&txn, scope).expect("write fixture versions");
+        for edge in &edges {
+            let row = rows.get(edge.id).unwrap().expect("stored relation").value();
+            RelationVersion::publish(&mut versions, record, RelationId::from_bytes(edge.id), row)
+                .expect("publish retained relation");
+        }
+    }
     txn.commit().expect("commit qualified relations");
     edges
 }
