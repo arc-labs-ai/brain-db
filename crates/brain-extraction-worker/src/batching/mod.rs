@@ -60,14 +60,21 @@ impl Scheduler {
             reply(send, Response::new(batch_id, Err(error)));
             return;
         }
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
-            reply(send, Response::new(batch_id, Err(Failure::overloaded())));
-            return;
-        };
         let active = self.active.begin();
         let worker = Arc::clone(self);
         tokio::spawn(
             async move {
+                let slot = tokio::select! {
+                    biased;
+                    () = progress.closed() => return,
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        reply(send, Response::new(batch_id, Err(Failure::overloaded())));
+                        return;
+                    }
+                    slot = Arc::clone(&worker.slots).acquire_owned() => {
+                        slot.expect("worker seats remain open")
+                    }
+                };
                 let model = tokio::select! {
                     biased;
                     () = progress.closed() => return,

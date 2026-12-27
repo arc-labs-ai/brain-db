@@ -23,6 +23,81 @@ use super::*;
 
 const SUBJECT: [u8; 16] = [9; 16];
 
+#[test]
+fn detection_catch_up_remains_queued_through_owner_restart() {
+    use brain_core::nodes::assertion_derivation::DetectFailure;
+    use brain_storage::wal::payload::{SpaceDerivationBody, SpaceDerivationPayload};
+    use brain_workers::workers::SpaceDerivationMember;
+
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let first = target(&fixture, fixture.first);
+        let (owner, drain) = fixture.owner();
+        encode(&fixture, &owner, &drain, 1, 2).await;
+        let id = fixture.memory(1);
+        let [initial]: [_; 1] = owner
+            .clone()
+            .derivation_tracked_inputs(first, vec![id])
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let deferred = SpaceDerivationMember::detection_catch_up(
+            initial.active().unwrap(),
+            DetectFailure::Deadline,
+        )
+        .unwrap();
+        let write = glommio::spawn_local(owner.clone().commit_derivations(
+            first,
+            vec![deferred],
+            brain_workers::workers::CommitGate::default(),
+        ));
+        let message = drain.recv_async().await.unwrap();
+        let [record] = message.records.as_slice() else {
+            panic!("one catch-up WAL record");
+        };
+        let payload = SpaceDerivationPayload::decode(&record.payload).unwrap();
+        assert!(matches!(
+            payload.entries()[0].body(),
+            SpaceDerivationBody::DetectionCatchUp(_)
+        ));
+        deliver(message, &owner, Lsn(3));
+        let outcome = write.await.unwrap();
+        assert!(matches!(
+            outcome.as_slice(),
+            [DerivationMemberOutcome::Committed(member)] if member.counts().statements == 0
+        ));
+        assert_eq!(owner.derivation_backlog().catch_up_pending(), Some(1));
+        owner.close().await;
+
+        let (reopened, drain) = fixture.owner();
+        reopened.rebuild_derivation_backlog().await;
+        assert_eq!(reopened.derivation_backlog().depth(), 1);
+        assert_eq!(reopened.derivation_backlog().catch_up_pending(), Some(1));
+        let [retry]: [_; 1] = reopened
+            .clone()
+            .derivation_tracked_inputs(first, vec![id])
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let retry = retry.active().unwrap();
+        assert!(retry.detection_catch_up());
+        assert_eq!(
+            retry.attempt().key(),
+            initial.active().unwrap().attempt().key()
+        );
+        let outcome = commit(&reopened, &drain, first, id, 4).await;
+        assert!(matches!(
+            outcome,
+            DerivationMemberOutcome::Committed(member) if member.counts().statements == 1
+        ));
+        assert_eq!(reopened.derivation_backlog().depth(), 0);
+        assert_eq!(reopened.derivation_backlog().catch_up_pending(), Some(0));
+        reopened.close().await;
+    });
+}
+
 /// Commit one member's settlement at `lsn` and return its outcome.
 async fn commit(
     owner: &Arc<SpaceOperations>,

@@ -28,6 +28,7 @@ use brain_extractors::classifier::model::{
 use brain_extractors::classifier::offload::{ClassifiedOutcomeFuture, GroupedClassifiedFuture};
 use brain_extractors::{ClassifiedBatchFuture, ClassifierModel, ClassifierOffload, ExtractorError};
 use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
 type OffloadFuture<T> = Pin<Box<dyn Future<Output = Result<T, ExtractorError>> + Send + 'static>>;
@@ -47,7 +48,7 @@ pub fn grouped_queue_depth() -> u64 {
 }
 
 /// Runs admitted classifier work on the shard's classifier lanes.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GlommioClassifierOffload {
     admission: Arc<Mutex<Admission>>,
     active: flume::Receiver<()>,
@@ -55,6 +56,7 @@ pub struct GlommioClassifierOffload {
     seats: flume::Receiver<()>,
     lanes: flume::Sender<LaneJob>,
     grouped: Arc<GroupedQueue>,
+    intake: Intake,
 }
 
 type GroupedAnswer = Result<GroupedClassifyOutcome, ExtractorError>;
@@ -80,6 +82,7 @@ struct GroupedJob {
     request: GroupedClassifyRequest,
     budget: ClassifyBudget,
     reply: flume::Sender<GroupedAnswer>,
+    bytes: OwnedSemaphorePermit,
 }
 
 impl std::fmt::Debug for GroupedQueue {
@@ -101,6 +104,7 @@ impl GroupedQueue {
         request: GroupedClassifyRequest,
         budget: ClassifyBudget,
         reply: flume::Sender<GroupedAnswer>,
+        bytes: OwnedSemaphorePermit,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut jobs = self.jobs.lock();
@@ -110,6 +114,7 @@ impl GroupedQueue {
             request,
             budget,
             reply,
+            bytes,
         });
         GROUPED_QUEUE_DEPTH.fetch_add(1, Ordering::Relaxed);
         id
@@ -180,16 +185,16 @@ impl GroupedQueue {
             .unwrap_or_else(Instant::now);
         let (mut requests, answers): (Vec<_>, Vec<_>) = live
             .into_iter()
-            .map(|job| (job.request, (job.budget, job.reply)))
+            .map(|job| (job.request, (job.budget, job.reply, job.bytes)))
             .unzip();
         // A lone request runs under its own budget, so its caller's cancel
         // stops the call; a shared batch runs until its latest deadline.
         let budget = match answers.as_slice() {
-            [(own, _)] => own.clone(),
+            [(own, _, _)] => own.clone(),
             _ => ClassifyBudget::new(deadline, Arc::new(AtomicBool::new(false))),
         };
         let outcomes = model.predict_grouped_many(&mut requests, &budget);
-        for ((mut request, (budget, reply)), outcome) in
+        for ((mut request, (budget, reply, _bytes)), outcome) in
             requests.into_iter().zip(answers).zip(outcomes)
         {
             let answer = outcome.and_then(|outcome| {
@@ -240,18 +245,59 @@ impl Drop for Queued {
 struct Admission {
     open: Option<flume::Sender<()>>,
     seats: flume::Sender<()>,
-    max_bytes: usize,
-    bytes: usize,
 }
 
-struct Reservation {
-    admission: Arc<Mutex<Admission>>,
-    bytes: usize,
+#[derive(Clone, Debug)]
+struct Intake {
+    bytes: Arc<Semaphore>,
+    capacity: usize,
 }
+
+impl Intake {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.min(Semaphore::MAX_PERMITS);
+        Self {
+            bytes: Arc::new(Semaphore::new(capacity)),
+            capacity,
+        }
+    }
+
+    async fn reserve(
+        self,
+        bytes: usize,
+        deadline: Option<Instant>,
+        gone: impl Fn() -> bool,
+    ) -> Result<OwnedSemaphorePermit, ExtractorError> {
+        let bytes = u32::try_from(bytes.max(1))
+            .ok()
+            .filter(|bytes| *bytes as usize <= self.capacity)
+            .ok_or(ExtractorError::ResourceLimit {
+                index: 0,
+                limit: "classifier offload bytes",
+            })?;
+        let mut waiting = std::pin::pin!(self.bytes.acquire_many_owned(bytes));
+        loop {
+            let delay = admission_interval(deadline)?;
+            match futures_lite::future::or(async { Some((&mut waiting).await) }, async {
+                glommio::timer::sleep(delay).await;
+                None
+            })
+            .await
+            {
+                Some(Ok(reservation)) => return Ok(reservation),
+                Some(Err(_)) => return Err(offload_draining()),
+                None if gone() => return Err(offload_abandoned()),
+                None => {}
+            }
+        }
+    }
+}
+
+struct Seat(flume::Sender<()>);
 
 struct Admitted {
     active: flume::Sender<()>,
-    reservation: Reservation,
+    seat: Seat,
 }
 
 /// What admission decided for one job.
@@ -260,11 +306,9 @@ enum Admit {
     Refused(ExtractorError),
 }
 
-impl Drop for Reservation {
+impl Drop for Seat {
     fn drop(&mut self) {
-        let mut admission = self.admission.lock();
-        admission.bytes -= self.bytes;
-        let _ = admission.seats.try_send(());
+        let _ = self.0.try_send(());
     }
 }
 
@@ -323,19 +367,19 @@ impl GlommioClassifierOffload {
             admission: Arc::new(Mutex::new(Admission {
                 open: Some(open),
                 seats: seat,
-                max_bytes,
-                bytes: 0,
             })),
             active,
             seats,
             lanes: jobs,
             grouped: Arc::default(),
+            intake: Intake::new(max_bytes),
         }
     }
 
     /// Close admission and wait for all admitted work to finish.
     pub async fn drain(&self) {
         drop(self.admission.lock().open.take());
+        self.intake.bytes.close();
         let _ = self.active.recv_async().await;
     }
 
@@ -345,41 +389,16 @@ impl GlommioClassifierOffload {
     async fn admit(
         admission: Arc<Mutex<Admission>>,
         seats: flume::Receiver<()>,
-        bytes: usize,
         deadline: Option<Instant>,
         gone: impl Fn() -> bool,
     ) -> Result<Admitted, ExtractorError> {
-        {
-            let admission = admission.lock();
-            if admission.open.is_none() {
-                return Err(unavailable(
-                    "offload_draining",
-                    "classifier offload is draining",
-                ));
-            }
-            if bytes > admission.max_bytes {
-                return Err(ExtractorError::ResourceLimit {
-                    index: 0,
-                    limit: "classifier offload bytes",
-                });
-            }
+        if admission.lock().open.is_none() {
+            return Err(offload_draining());
         }
         let waiting = Instant::now();
         let mut seat = std::pin::pin!(seats.recv_async());
         loop {
-            let slice = match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(unavailable(
-                            "overloaded",
-                            "no classifier lane freed before the deadline",
-                        ));
-                    }
-                    remaining.min(ADMISSION_POLL)
-                }
-                None => ADMISSION_POLL,
-            };
+            let slice = admission_interval(deadline)?;
             let seated = futures_lite::future::or(async { Some((&mut seat).await) }, async {
                 glommio::timer::sleep(slice).await;
                 None
@@ -388,10 +407,7 @@ impl GlommioClassifierOffload {
             match seated {
                 Some(Ok(())) => {}
                 Some(Err(flume::RecvError::Disconnected)) => {
-                    return Err(unavailable(
-                        "offload_draining",
-                        "classifier offload is draining",
-                    ));
+                    return Err(offload_draining());
                 }
                 None if gone() => {
                     tracing::debug!(
@@ -399,37 +415,14 @@ impl GlommioClassifierOffload {
                         waited_ms = waiting.elapsed().as_millis() as u64,
                         "classifier admission abandoned by its caller",
                     );
-                    return Err(unavailable(
-                        "offload_abandoned",
-                        "the caller left the queue",
-                    ));
+                    return Err(offload_abandoned());
                 }
                 None => continue,
             }
-            let mut held = admission.lock();
-            let Some(active) = held.open.clone() else {
-                let _ = held.seats.try_send(());
-                return Err(unavailable(
-                    "offload_draining",
-                    "classifier offload is draining",
-                ));
-            };
-            if bytes > held.max_bytes - held.bytes {
-                let _ = held.seats.try_send(());
-                return Err(unavailable(
-                    "overloaded",
-                    "classifier offload bytes are occupied",
-                ));
-            }
-            held.bytes += bytes;
-            drop(held);
-            return Ok(Admitted {
-                active,
-                reservation: Reservation {
-                    admission: Arc::clone(&admission),
-                    bytes,
-                },
-            });
+            let admission = admission.lock();
+            let seat = Seat(admission.seats.clone());
+            let active = admission.open.clone().ok_or_else(offload_draining)?;
+            return Ok(Admitted { active, seat });
         }
     }
 
@@ -438,32 +431,38 @@ impl GlommioClassifierOffload {
     /// admission answers `run(Admit::Refused(_))` on the shard instead.
     fn offload<T: Send + 'static>(
         &self,
-        bytes: usize,
+        bytes: Option<usize>,
         deadline: Option<Instant>,
         run: impl FnOnce(Admit) -> Result<T, ExtractorError> + Send + 'static,
     ) -> OffloadFuture<T> {
-        let (tx, rx) = flume::bounded::<(Result<T, ExtractorError>, Option<Reservation>)>(1);
+        let (tx, rx) = flume::bounded::<(Result<T, ExtractorError>, Option<Seat>)>(1);
         let admission = Arc::clone(&self.admission);
+        let intake = self.intake.clone();
         let seats = self.seats.clone();
         let lanes = self.lanes.clone();
         let span = tracing::Span::current();
         let queue = async move {
-            let watched = tx.clone();
-            let admitted = Self::admit(admission, seats, bytes, deadline, move || {
-                watched.is_disconnected()
-            })
-            .await;
+            let gone = || tx.is_disconnected();
+            let reservation = match bytes {
+                Some(bytes) => match intake.reserve(bytes, deadline, gone).await {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        let _ = tx.try_send((run(Admit::Refused(error)), None));
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let admitted = Self::admit(admission, seats, deadline, gone).await;
             match admitted {
                 Err(error) => {
                     let _ = tx.try_send((run(Admit::Refused(error)), None));
                 }
-                Ok(Admitted {
-                    active,
-                    reservation,
-                }) => {
+                Ok(Admitted { active, seat }) => {
                     let job: LaneJob = Box::new(move || {
+                        let _reservation = reservation;
                         let classified = span.in_scope(|| run(Admit::Granted));
-                        let _ = tx.try_send((classified, Some(reservation)));
+                        let _ = tx.try_send((classified, Some(seat)));
                         drop(active);
                     });
                     // A job the lanes refuse is dropped, which answers its
@@ -475,7 +474,7 @@ impl GlommioClassifierOffload {
         glommio::spawn_local(queue.in_current_span()).detach();
 
         Box::pin(async move {
-            let (classified, _reservation) = rx.recv_async().await.map_err(|_| {
+            let (classified, _seat) = rx.recv_async().await.map_err(|_| {
                 unavailable(
                     "offload_ended",
                     "classifier offload ended before returning a result",
@@ -500,7 +499,7 @@ impl GlommioClassifierOffload {
                     .saturating_add(size_of::<String>())
                     .saturating_add(text.capacity())
             });
-        self.offload(bytes, deadline, move |admit| match admit {
+        self.offload(Some(bytes), deadline, move |admit| match admit {
             Admit::Refused(error) => Err(error),
             Admit::Granted => {
                 let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -519,6 +518,27 @@ fn unavailable(code: &'static str, reason: &str) -> ExtractorError {
         code,
         reason: reason.into(),
     }
+}
+
+fn offload_draining() -> ExtractorError {
+    unavailable("offload_draining", "classifier offload is draining")
+}
+
+fn offload_abandoned() -> ExtractorError {
+    unavailable("offload_abandoned", "the caller left the queue")
+}
+
+fn admission_interval(deadline: Option<Instant>) -> Result<Duration, ExtractorError> {
+    let remaining = deadline.map_or(ADMISSION_POLL, |at| {
+        at.saturating_duration_since(Instant::now())
+    });
+    if remaining.is_zero() {
+        return Err(unavailable(
+            "overloaded",
+            "classifier admission deadline elapsed",
+        ));
+    }
+    Ok(remaining.min(ADMISSION_POLL))
 }
 
 impl ClassifierOffload for GlommioClassifierOffload {
@@ -540,23 +560,47 @@ impl ClassifierOffload for GlommioClassifierOffload {
         if budget.is_spent() {
             return Box::pin(std::future::ready(Ok(request.defer())));
         }
-        let bytes = request.reservation_bytes();
         let deadline = request.deadline();
-        let (reply, answer) = flume::bounded(1);
-        let queued = Arc::new(Queued {
-            id: self.grouped.push(model, request, budget, reply),
-            queue: Arc::clone(&self.grouped),
-        });
-        let lane = Arc::clone(&queued);
-        let seat = self.offload(bytes, Some(deadline), move |admit| {
-            match admit {
-                Admit::Granted => lane.queue.run_batch(lane.id),
-                Admit::Refused(error) => lane.refuse(error),
-            }
-            Ok(())
-        });
+        let offload = self.clone();
+        let intake = self.intake.clone();
+        let reservation_bytes = request.reservation_bytes();
+        let (admit, admitted) = flume::bounded(1);
+        glommio::spawn_local(async move {
+            let admission = intake
+                .reserve(reservation_bytes, Some(deadline), || {
+                    admit.is_disconnected()
+                })
+                .await;
+            let _ = admit.try_send(admission);
+        })
+        .detach();
         Box::pin(async move {
             let _abandonment = abandonment;
+            let bytes = match admitted
+                .recv_async()
+                .await
+                .map_err(|_| offload_draining())?
+            {
+                Ok(bytes) => bytes,
+                Err(ExtractorError::ClassifierUnavailable { .. }) => return Ok(request.defer()),
+                Err(error) => return Err(error),
+            };
+            if budget.is_spent() {
+                return Ok(request.defer());
+            }
+            let (reply, answer) = flume::bounded(1);
+            let queued = Arc::new(Queued {
+                id: offload.grouped.push(model, request, budget, reply, bytes),
+                queue: Arc::clone(&offload.grouped),
+            });
+            let lane = Arc::clone(&queued);
+            let seat = offload.offload(None, Some(deadline), move |admit| {
+                match admit {
+                    Admit::Granted => lane.queue.run_batch(lane.id),
+                    Admit::Refused(error) => lane.refuse(error),
+                }
+                Ok(())
+            });
             let ended = async {
                 if let Err(error) = seat.await {
                     queued.refuse(error);
@@ -949,6 +993,37 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn grouped_intake_waits_for_reserved_bytes_to_be_released() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let (model, running, release) = recorder();
+                let schema = person_schema();
+                let request = |id| grouped_request(&schema, id, "Unit", Duration::from_secs(5));
+                let offload =
+                    GlommioClassifierOffload::with_lanes(1, request(1).reservation_bytes());
+                let detect = |id| {
+                    offload.predict_grouped(
+                        model.clone(),
+                        request(id),
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                };
+                let first = glommio::spawn_local(detect(1)).detach();
+                running.recv_async().await.unwrap();
+                let next = glommio::spawn_local(detect(2)).detach();
+                glommio::timer::sleep(Duration::from_millis(10)).await;
+                assert_eq!(offload.intake.bytes.available_permits(), 0);
+                assert!(offload.grouped.jobs.lock().is_empty());
+                drop(release);
+                assert_eq!(whole_text_end(first.await.unwrap()), 4);
+                assert_eq!(whole_text_end(next.await.unwrap()), 4);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// A caller that leaves takes its waiting request out of the queue, and a
     /// request whose own admission is refused is answered by that refusal
     /// without disturbing the others.
@@ -1043,12 +1118,19 @@ mod tests {
         });
         let schema = person_schema();
         let within = Duration::from_secs(10);
+        let seats = Arc::new(Semaphore::new(2));
         let push = |id: u128, text: &str| {
             let request = grouped_request(&schema, id, text, within);
             let budget = ClassifyBudget::new(request.deadline(), Arc::new(AtomicBool::new(false)));
             let (reply, answer) = flume::bounded(1);
             (
-                queue.push(Arc::clone(&model), request, budget, reply),
+                queue.push(
+                    Arc::clone(&model),
+                    request,
+                    budget,
+                    reply,
+                    Arc::clone(&seats).try_acquire_owned().unwrap(),
+                ),
                 answer,
             )
         };

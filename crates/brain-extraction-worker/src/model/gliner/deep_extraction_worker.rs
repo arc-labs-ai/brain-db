@@ -935,7 +935,7 @@ mod scheduler {
     }
 
     #[tokio::test]
-    async fn a_batch_past_the_inflight_limit_is_overloaded_and_the_admitted_one_still_answers() {
+    async fn a_batch_past_the_inflight_limit_waits_and_both_batches_answer() {
         let scheduler = scheduler(1);
         let (send_first, first) = oneshot::channel();
         let (progress_first, _first_changes) = watch::channel(());
@@ -943,13 +943,16 @@ mod scheduler {
         let (send_second, mut second) = oneshot::channel();
         let (progress_second, _second_changes) = watch::channel(());
         scheduler.submit(request(2), send_second, progress_second);
-        let overloaded = json(second.try_recv().expect("refused at submit"));
-        assert_eq!(overloaded["batch_id"], 2);
-        assert_eq!(overloaded["err"]["code"], "overloaded");
-        assert_eq!(overloaded["err"]["retryable"], true);
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         let first = answer(first).await;
         assert_eq!(first["batch_id"], 1);
         assert_eq!(first["err"]["code"], "model_unavailable");
+        let second = answer(second).await;
+        assert_eq!(second["batch_id"], 2);
+        assert_eq!(second["err"]["code"], "model_unavailable");
     }
 
     #[tokio::test]

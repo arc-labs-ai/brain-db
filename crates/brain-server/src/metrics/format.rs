@@ -999,6 +999,12 @@ async fn emit_storage_gauges(out: &mut String, shards: &[ShardHandle]) {
 async fn emit_extraction_queue_gauges(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
+        "brain_extraction_catch_up_pending",
+        "Memories awaiting a complete detection and derivation after a detection failure.",
+        "gauge",
+    );
+    emit_header(
+        out,
         "brain_extraction_queue_depth",
         "Memories durably queued for derivation, awaiting the extractor worker.",
         "gauge",
@@ -1013,6 +1019,12 @@ async fn emit_extraction_queue_gauges(out: &mut String, shards: &[ShardHandle]) 
         let shard_id = shard.shard_id();
         match shard.extraction_backlog().await {
             Ok(Some(backlog)) => {
+                if let Some(pending) = backlog.catch_up_pending {
+                    let _ = writeln!(
+                        out,
+                        "brain_extraction_catch_up_pending{{shard=\"{shard_id}\"}} {pending}"
+                    );
+                }
                 let _ = writeln!(
                     out,
                     "brain_extraction_queue_depth{{shard=\"{shard_id}\"}} {}",

@@ -26,8 +26,9 @@ mod deep_compose_window;
 mod pipeline;
 mod windows;
 pub use pipeline::{
-    compose_windows, extract_assertions, extract_assertions_observed, ComposeWindowsError,
-    ExtractionObservation, ExtractionPlan, MisfiledObject,
+    compose_windows, extract_assertions, extract_assertions_observed,
+    extract_with_settled_detection, ComposeWindowsError, ExtractionObservation, ExtractionPlan,
+    MisfiledObject,
 };
 pub use windows::{
     estimate_tokens, sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS,

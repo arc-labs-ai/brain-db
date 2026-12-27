@@ -134,6 +134,53 @@ pub async fn extract_assertions_observed<F: Future<Output = ()>>(
     sleep: impl Fn(Duration) -> F,
     observation: Option<ExtractionObservation<'_>>,
 ) -> Result<AttemptOutput, DetectFailure> {
+    extract(
+        detector,
+        detect,
+        composer,
+        origin,
+        settings,
+        sleep,
+        observation,
+        false,
+    )
+    .await
+}
+
+/// Compose a publishable derivation only after the configured detector settles.
+pub async fn extract_with_settled_detection<F: Future<Output = ()>>(
+    detector: Option<&dyn DetectPort>,
+    detect: DetectInput<'_>,
+    composer: &dyn ComposePort,
+    origin: MemoryOrigin<'_>,
+    settings: ExtractionPlan,
+    sleep: impl Fn(Duration) -> F,
+    observation: Option<ExtractionObservation<'_>>,
+) -> Result<AttemptOutput, DetectFailure> {
+    extract(
+        detector,
+        detect,
+        composer,
+        origin,
+        settings,
+        sleep,
+        observation,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract<F: Future<Output = ()>>(
+    detector: Option<&dyn DetectPort>,
+    detect: DetectInput<'_>,
+    composer: &dyn ComposePort,
+    origin: MemoryOrigin<'_>,
+    settings: ExtractionPlan,
+    sleep: impl Fn(Duration) -> F,
+    observation: Option<ExtractionObservation<'_>>,
+    require_detection: bool,
+) -> Result<AttemptOutput, DetectFailure> {
     let schema = detect.schema;
     let text = detect.text;
     let deadline = detect.deadline;
@@ -178,6 +225,11 @@ pub async fn extract_assertions_observed<F: Future<Output = ()>>(
     });
     if detection.is_none() {
         let _ = settled.set(Err(DetectFailure::Provider));
+    }
+    if require_detection {
+        if let Some(job) = detection.take() {
+            let _ = settled.set(Ok(job.await?));
+        }
     }
     let output = {
         let input = ComposeInput::new(text, origin, &fallback, schema, deadline, settings.compose)

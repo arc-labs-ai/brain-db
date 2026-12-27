@@ -995,8 +995,35 @@ async fn boundary_texts_settle_without_wedging_the_queue() {
             "🎉 Zoë Ångström and T. Unicode met at Café Zürich 🚀 on 2024-09-02 — 東京で会った。",
         )
         .await;
-    svc.encode(TARGET, "S. Sentinel closed the day on 2024-09-03.")
+    let sentinel = svc
+        .encode_as(
+            TARGET,
+            act_as(TARGET),
+            "S. Sentinel closed the day on 2024-09-03.",
+            None,
+        )
         .await;
+    let started = Instant::now();
+    loop {
+        let (_, response) = svc
+            .call(RequestBody::SpaceStatus(
+                brain_protocol::SpaceStatusRequest {
+                    act_as: act_as(TARGET),
+                },
+            ))
+            .await;
+        let ResponseBody::SpaceStatus(status) = response else {
+            panic!("SPACE_STATUS failed: {response:?}");
+        };
+        if status.settled_through_lsn >= sentinel.lsn {
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the boundary writes never settled: {status:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
     let listed = svc
         .wait_for_names(TARGET, &["T. Unicode", "S. Sentinel"])
         .await;

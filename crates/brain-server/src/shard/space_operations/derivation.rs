@@ -19,6 +19,7 @@ use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
+use brain_metadata::extraction::queue::detection_catch_up_pending;
 use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -783,7 +784,10 @@ impl SpaceOperations {
                         row.kind().unwrap_or(MemoryKind::Episodic),
                         row.subject(),
                     )
-                    .enqueued_at(enqueued),
+                    .enqueued_at(enqueued)
+                    .with_detection_catch_up(
+                        detection_catch_up_pending(txn, memory).map_err(port_unavailable)?,
+                    ),
                 );
             }
             Ok(inputs)
@@ -1231,6 +1235,9 @@ impl DerivationBatch {
                         SpaceDerivationStages::Failed(receipt) => {
                             PlannedSettlement::Failed { attempt, receipt }
                         }
+                        SpaceDerivationStages::DetectionCatchUp(receipt) => {
+                            PlannedSettlement::DetectionCatchUp { attempt, receipt }
+                        }
                     };
                     (row.subject(), row.session(), settlement)
                 }
@@ -1616,7 +1623,7 @@ fn publish_hype(ctx: &LaneCtx<'_>, members: &[SpaceDerivation], applied: &[Membe
         let DerivationOrigin::Extraction { memory_id } = derivation.origin() else {
             continue;
         };
-        if derivation.authored_graph().is_some() {
+        if derivation.authored_graph().is_some() || derivation.is_detection_catch_up() {
             continue;
         }
         let rows = derivation
@@ -1723,6 +1730,10 @@ enum PlannedSettlement<'a> {
         vocabulary: &'a ActiveVocabulary,
     },
     Failed {
+        attempt: &'a DerivationAttemptContext,
+        receipt: &'a DerivationReceipt,
+    },
+    DetectionCatchUp {
         attempt: &'a DerivationAttemptContext,
         receipt: &'a DerivationReceipt,
     },
@@ -1937,6 +1948,12 @@ fn prepare_member(
             attempt: (*attempt).clone(),
             receipt: (*receipt).clone(),
         },
+        PlannedSettlement::DetectionCatchUp { attempt, receipt } => {
+            DerivationSettlement::DetectionCatchUp {
+                attempt: (*attempt).clone(),
+                receipt: (*receipt).clone(),
+            }
+        }
         PlannedSettlement::Inactive => DerivationSettlement::Abandoned {
             cause: brain_metadata::FailureCause::InvalidData,
             reason: "memory is no longer active".into(),

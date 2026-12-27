@@ -518,6 +518,7 @@ pub struct ExtractionBacklogSnapshot {
     pub depth: u64,
     /// Seconds the oldest scanned memory has waited. Zero when empty.
     pub oldest_age_secs: u64,
+    pub catch_up_pending: Option<u64>,
     coverage: BacklogCoverage,
 }
 
@@ -3622,6 +3623,7 @@ fn extraction_backlog(
     Some(ExtractionBacklogSnapshot {
         depth: depth.saturating_add(spaces.depth()),
         oldest_age_secs,
+        catch_up_pending: spaces.catch_up_pending(),
         coverage,
     })
 }
@@ -9743,7 +9745,7 @@ mod tests {
                 brain_core::NamespaceId::from(7u32),
                 brain_core::SpaceId::from([1; 16]),
             ),
-            3,
+            (3, 0),
         );
 
         let backlog = extraction_backlog(&stores, &spaces).expect("empty catalog is measurable");

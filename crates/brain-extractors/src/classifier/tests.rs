@@ -19,7 +19,7 @@ use super::config::{default_xdg_model_dir_with, ClassifierConfig, ClassifierDete
 use super::extractor::ClassifierExtractor;
 use super::model::{
     ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyProgress, GroupedClassifyRequest,
-    LocalClassifier,
+    LocalClassifier, CLASSIFIER_MAX_INPUT_BYTES,
 };
 use super::offload::{
     ClassifiedBatchFuture, ClassifiedOutcomeFuture, ClassifierOffload, GroupedClassifiedFuture,
@@ -233,6 +233,48 @@ fn span(label: &str, text: &str, start: usize, score: f32) -> ClassifiedSpan {
         char_end: start + text.len(),
         confidence: score,
     }
+}
+
+#[test]
+fn classifier_preserves_citations_across_bounded_utf8_requests() {
+    struct NamedUnits;
+
+    impl ClassifierModel for NamedUnits {
+        fn predict(
+            &self,
+            text: &str,
+            labels: &[&str],
+        ) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            assert!(text.len() <= CLASSIFIER_MAX_INPUT_BYTES);
+            let hits = ["Unitα", "Unitβ"]
+                .into_iter()
+                .filter_map(|name| {
+                    text.find(name)
+                        .map(|start| span(labels[0], name, start, 0.9))
+                })
+                .collect();
+            Ok(hits)
+        }
+
+        fn version(&self) -> &str {
+            "named-units"
+        }
+    }
+
+    let text = format!(
+        "Unitα {} Unitβ",
+        "界".repeat(CLASSIFIER_MAX_INPUT_BYTES.div_ceil(3))
+    );
+    let detector = detector(Arc::new(NamedUnits), 0.5);
+    let schema = entity_schema(&[("fixture:unit", "named unit")]);
+    let output = detect(&detector, &schema, &text).unwrap();
+    let citations: Vec<_> = output
+        .value()
+        .as_slice()
+        .iter()
+        .map(|finding| finding.span.slice(&text).unwrap())
+        .collect();
+    assert_eq!(citations, ["Unitα", "Unitβ"]);
 }
 
 #[test]

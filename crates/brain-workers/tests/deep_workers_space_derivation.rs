@@ -187,6 +187,9 @@ mod support {
     pub fn failed_stage(member: &SpaceDerivationMember) -> Option<&'static str> {
         match member.stages() {
             SpaceDerivationStages::Completed { .. } => None,
+            SpaceDerivationStages::DetectionCatchUp(_) => {
+                unreachable!("fixture detector returns a successful result")
+            }
             SpaceDerivationStages::Failed(receipt) => {
                 Some(if matches!(receipt.compose(), StageState::Failed(_)) {
                     "composition"

@@ -90,7 +90,7 @@ use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_extractors::classifier::model::{ClassifyBudget, ClassifyProgress};
 use brain_extractors::classifier::ClassifierDetectionConfig;
 use brain_extractors::framework::assertion_stages::{
-    extract_assertions_observed, ComposePort, ComposeStageLimits, ComposeWindowLimits,
+    extract_with_settled_detection, ComposePort, ComposeStageLimits, ComposeWindowLimits,
     ComposeWindowsError, DetectInput, DetectLimits, DetectPort, ExtractionObservation,
     ExtractionPlan, MemoryOrigin, StageOutput,
 };
@@ -1220,9 +1220,7 @@ struct SpacePhaseReport {
 }
 
 impl SpacePhaseReport {
-    /// One DEBUG summary per phase, and one WARN when members' detection
-    /// passed `detect_deadline` unanswered: those members composed without
-    /// detection hints.
+    /// One DEBUG summary per phase, and one WARN when detection timed out.
     fn log(&self, phase_ms: u64, timing: &StageCycle, detect_deadline: Duration) {
         if self.spaces == 0 && !self.queue_full {
             return;
@@ -1234,7 +1232,7 @@ impl SpacePhaseReport {
                 members = detect_deadlines,
                 deadline_ms = detect_deadline.as_millis() as u64,
                 phase_ms,
-                "detection passed its deadline unanswered; members composed without detection hints",
+                "detection passed its deadline; members remain queued for catch-up",
             );
         }
         let p50 = |stage| timing.percentile(stage, 50);
@@ -2794,6 +2792,11 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                         ordered,
                         hold,
                     } => {
+                        if let (Some(origin), SpaceDerivationStages::DetectionCatchUp(_)) =
+                            (origin, member.stages())
+                        {
+                            scheduler.left_uncommitted(origin);
+                        }
                         holds.insert(input.memory_id(), hold);
                         ready.push((input, *member, ordered));
                         continue;
@@ -3089,6 +3092,10 @@ async fn derive_space_member(
         .as_deref()
         .or_else(|| resolved.as_ref().map(|port| port as &dyn ComposePort));
     let detector = worker.space_detector.as_deref();
+    if input.detection_catch_up() && detector.is_none() {
+        worker.space_retries.lock().pace(target, input, now(), 1);
+        return SpaceVerdict::BackingOff;
+    }
     let result = ctx
         .until_shutdown(derive_space_attempt(
             input,
@@ -3165,6 +3172,20 @@ async fn derive_space_member(
             SpaceDerivationMember::new(input, findings, composed)
                 .map(|member| member.with_usage(brain_metadata::DerivationUsage::reported(usage)))
         }
+        Some(Err(SpaceStageFailure::Detect(reason))) if detector.is_some() => {
+            if kind != SpaceAttemptKind::Initial {
+                return SpaceVerdict::Deferred;
+            }
+            if input.detection_catch_up() {
+                worker.space_retries.lock().pace(target, input, now(), 1);
+                return SpaceVerdict::BackingOff;
+            }
+            SpaceDerivationMember::detection_catch_up(input, reason)
+        }
+        Some(Err(_)) if input.detection_catch_up() && kind == SpaceAttemptKind::Initial => {
+            worker.space_retries.lock().pace(target, input, now(), 1);
+            return SpaceVerdict::BackingOff;
+        }
         Some(Err(failure)) if kind == SpaceAttemptKind::Initial && !failure.is_deferred() => {
             let terminal = failure.is_terminal();
             let receipt = match failed_attempt(failure) {
@@ -3225,7 +3246,7 @@ async fn derive_space_attempt(
             ComposeFailure::Provider.into(),
         ));
     };
-    let (findings, composed) = extract_assertions_observed(
+    let (findings, composed) = extract_with_settled_detection(
         detector,
         detect,
         composer,
@@ -3641,7 +3662,7 @@ fn member_reads_offer(input: &ActiveDerivationInput, member: &SpaceDerivationMem
         SpaceDerivationStages::Completed { composed, .. } => {
             reads_offer(input.kind(), composed, memory_words(input, member))
         }
-        SpaceDerivationStages::Failed(_) => false,
+        SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => false,
     }
 }
 
@@ -3726,7 +3747,7 @@ async fn split_stale_offers<'a>(
                         }
                     })
             }
-            SpaceDerivationStages::Failed(_) => None,
+            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => None,
         };
         match fresh {
             Some(fresh) => {
@@ -3757,7 +3778,7 @@ fn memory_words<'a>(
         .map(|creator| creator.name());
     let findings = match member.stages() {
         SpaceDerivationStages::Completed { findings, .. } => Some(findings),
-        SpaceDerivationStages::Failed(_) => None,
+        SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => None,
     };
     MemoryWords::new(input.text(), findings, creator)
 }
@@ -3897,6 +3918,7 @@ async fn commit_space_round<'a>(
                 SpaceDerivationStages::Failed(receipt) => {
                     CommitReceipt::Failed(failed_attempt_reason(receipt))
                 }
+                SpaceDerivationStages::DetectionCatchUp(_) => CommitReceipt::DetectionCatchUp,
             };
             pending.push((input, receipt, timing));
             members.push(member);
@@ -3922,6 +3944,10 @@ async fn commit_space_round<'a>(
                     let max = worker.retry_policy.max_apply_attempts_per_memory;
                     report.backing_off += pending.len();
                     for (input, receipt, _) in pending {
+                        if receipt.needs_catch_up(&input) {
+                            worker.space_retries.lock().pace(target, &input, now, 1);
+                            continue;
+                        }
                         match receipt {
                             CommitReceipt::Failed(_) => worker
                                 .space_retries
@@ -3947,6 +3973,7 @@ async fn commit_space_round<'a>(
                                     retries.pace(target, &input, now, attempts);
                                 }
                             }
+                            CommitReceipt::DetectionCatchUp => unreachable!("catch-up backed off"),
                         }
                     }
                 }
@@ -3974,11 +4001,11 @@ async fn commit_space_round<'a>(
             timing.finish(at, outcome);
         }
         let mut cleanup = SettledApplyAttempts::default();
-        for ((input, _, _), outcome) in pending.iter().zip(&outcomes) {
-            if matches!(
-                outcome,
-                DerivationMemberOutcome::Committed(_) | DerivationMemberOutcome::Stale
-            ) {
+        for ((input, receipt, _), outcome) in pending.iter().zip(&outcomes) {
+            if matches!(outcome, DerivationMemberOutcome::Stale)
+                || (matches!(outcome, DerivationMemberOutcome::Committed(_))
+                    && !matches!(receipt, CommitReceipt::DetectionCatchUp))
+            {
                 cleanup.record(worker, target, input.memory_id(), false);
             }
         }
@@ -3987,6 +4014,11 @@ async fn commit_space_round<'a>(
             let id = input.memory_id();
             match outcome {
                 DerivationMemberOutcome::Committed(committed) => {
+                    if matches!(receipt, CommitReceipt::DetectionCatchUp) {
+                        worker.space_retries.lock().pace(target, &input, now(), 1);
+                        report.backing_off += 1;
+                        continue;
+                    }
                     settle_committed(
                         worker,
                         target,
@@ -4022,6 +4054,11 @@ async fn commit_space_round<'a>(
                         "exact-space derivation commit refused",
                     );
                     let now = now();
+                    if receipt.needs_catch_up(&input) {
+                        worker.space_retries.lock().pace(target, &input, now, 1);
+                        report.backing_off += 1;
+                        continue;
+                    }
                     match receipt {
                         CommitReceipt::Failed(_) => {
                             worker
@@ -4052,6 +4089,7 @@ async fn commit_space_round<'a>(
                                 .plan_abandonment(target, &input, receipt, now)?;
                             round.push((input, failed, timing));
                         }
+                        CommitReceipt::DetectionCatchUp => unreachable!("catch-up backed off"),
                     }
                 }
             }
@@ -4067,12 +4105,17 @@ async fn commit_space_round<'a>(
 enum CommitReceipt {
     Rollback(DerivationReceipt),
     Failed(&'static str),
+    DetectionCatchUp,
 }
 
 impl CommitReceipt {
+    fn needs_catch_up(&self, input: &ActiveDerivationInput) -> bool {
+        input.detection_catch_up() || matches!(self, Self::DetectionCatchUp)
+    }
+
     fn failed_reason(&self) -> Option<&'static str> {
         match self {
-            Self::Rollback(_) => None,
+            Self::Rollback(_) | Self::DetectionCatchUp => None,
             Self::Failed(reason) => Some(reason),
         }
     }
@@ -17195,6 +17238,13 @@ define kind audit_entry {
                             settled.push(member);
                         }
                     }
+                    let pending: HashSet<_> = settled
+                        .iter()
+                        .filter_map(|member| match member.stages() {
+                            SpaceDerivationStages::DetectionCatchUp(_) => Some(member.memory_id()),
+                            _ => None,
+                        })
+                        .collect();
                     let members: Vec<Member> = settled
                         .into_iter()
                         .map(|member| {
@@ -17202,7 +17252,8 @@ define kind audit_entry {
                                 .borrow_mut()
                                 .push(member.attempt().schema_generation_id());
                             let (abandoned, entities) = match member.stages() {
-                                SpaceDerivationStages::Failed(receipt) => {
+                                SpaceDerivationStages::Failed(receipt)
+                                | SpaceDerivationStages::DetectionCatchUp(receipt) => {
                                     self.failure_receipts
                                         .borrow_mut()
                                         .push((member.memory_id(), receipt.clone()));
@@ -17285,7 +17336,11 @@ define kind audit_entry {
                                 .iter()
                                 .position(|input| input.memory_id() == member.memory_id)
                                 .expect("the owner settles a pending memory once");
-                            queue.remove(index);
+                            if pending.contains(&member.memory_id) {
+                                queue[index] = queue[index].clone().with_detection_catch_up(true);
+                            } else {
+                                queue.remove(index);
+                            }
                             if let Some((later, known)) = self
                                 .offers_after_commit
                                 .borrow_mut()
@@ -17477,7 +17532,7 @@ define kind audit_entry {
         }
 
         #[test]
-        fn slow_classifier_does_not_charge_the_compose_retry_budget() {
+        fn a_detection_deadline_records_catch_up_before_any_composition() {
             let mut env = setup(None);
             env.worker.space_stage_timeouts.detect = Duration::from_millis(200);
             let (model, offload) = record_classifier(&mut env, true);
@@ -17486,11 +17541,12 @@ define kind audit_entry {
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input])]);
             glommio::LocalExecutor::default().run(async {
                 let report = run_phase(&env, &port, || 0).await;
-                assert_eq!((report.settled, report.backing_off), (1, 0));
+                assert_eq!((report.settled, report.backing_off), (0, 1));
                 offload.drain().await;
             });
-            assert!(port.queued(target()).is_empty());
-            assert_eq!(port.commits(), vec![(memory, None, 0)]);
+            let queues = port.queues.borrow();
+            assert!(queues[0].1[0].active().unwrap().detection_catch_up());
+            assert_eq!(port.commits().len(), 1);
             assert_eq!(model.requests.lock().as_slice(), &[(memory, 1)]);
         }
 
@@ -18005,17 +18061,153 @@ define kind audit_entry {
         }
 
         #[test]
-        fn failed_detection_allows_composition_and_settlement() {
-            let env = setup_with_failures(None, 0, 2);
-            let id = input(1).memory_id();
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, || 0).await;
-                assert_eq!((report.settled, report.backing_off), (1, 0));
-                assert_eq!(port.commits(), vec![(id, None, 0)]);
-            });
-            assert_eq!(env.detector.runs.get(), 1);
-            assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+        fn every_member_completes_after_detection_catches_up_under_generated_load() {
+            use brain_core::nodes::assertion_derivation::{
+                AssertionPredicateDef, AssertionRole, RoleMultiplicity, RoleValueKind, ScalarKind,
+            };
+            use brain_core::nodes::AssertionKind;
+
+            struct GeneratedDetector {
+                attempts: RefCell<HashMap<MemoryId, usize>>,
+                failures: usize,
+                delay: Duration,
+                empty: bool,
+            }
+
+            impl DetectPort for GeneratedDetector {
+                fn detect<'a>(
+                    &'a self,
+                    input: DetectInput<'a>,
+                ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>>
+                {
+                    Box::pin(async move {
+                        let attempt = {
+                            let mut attempts = self.attempts.borrow_mut();
+                            let attempt = attempts.entry(input.memory_id).or_default();
+                            *attempt += 1;
+                            *attempt
+                        };
+                        glommio::timer::sleep(self.delay).await;
+                        if attempt <= self.failures {
+                            return Err(DetectFailure::Provider);
+                        }
+                        let findings = (!self.empty)
+                            .then(|| DetectedMatch {
+                                label: input.labels().groups()[0].labels[0].id,
+                                span: Span::new(0, 4).unwrap(),
+                                score: 0.9,
+                            })
+                            .into_iter()
+                            .collect();
+                        input.complete(findings)
+                    })
+                }
+            }
+
+            let cases = [
+                (1, 12, AssertionKind::State, 0, 1, 1, false),
+                (7, 84, AssertionKind::Event, 2, 10, 1, false),
+                (15, 180, AssertionKind::State, 3, 1, 2, true),
+                (3, 320, AssertionKind::Event, 1, 7, 2, false),
+                (24, 36, AssertionKind::Event, 4, 3, 1, true),
+                (8, 125, AssertionKind::State, 0, 11, 1, false),
+            ];
+            for (fanout, size, kind, aliases, delay, failures, empty) in cases {
+                let mut env = setup(None);
+                env.worker.space_detector = Some(Rc::new(GeneratedDetector {
+                    attempts: RefCell::default(),
+                    failures,
+                    delay: Duration::from_millis(delay),
+                    empty,
+                }));
+                let inputs: Vec<_> = (1..=fanout)
+                    .map(|slot| {
+                        let text = format!("Unit{slot:02} {}", "segment ".repeat(size));
+                        let row = input_with_text(slot, text);
+                        let active = row.active().unwrap();
+                        let schema = AssertionSchema::new(
+                            active.attempt().schema_generation_id(),
+                            active.attempt().schema().detection_labels().groups().into(),
+                            vec![AssertionPredicateDef {
+                                id: brain_core::PredicateId::from(1),
+                                key: format!("fixture:operation_{size}").into(),
+                                description: None,
+                                aliases: (0..aliases)
+                                    .map(|index| format!("operation_{size}_{index}").into())
+                                    .collect(),
+                                roles: Box::new([AssertionRole {
+                                    name: "unit".into(),
+                                    multiplicity: RoleMultiplicity::Required,
+                                    value_kinds: Box::new([RoleValueKind::Scalar(
+                                        ScalarKind::Text,
+                                    )]),
+                                    binding: None,
+                                }]),
+                                kinds: Box::new([kind]),
+                                relation: None,
+                            }]
+                            .into_boxed_slice(),
+                            SchemaViewLimits {
+                                max_entries: 32,
+                                max_text_bytes: 4096,
+                            },
+                        )
+                        .unwrap();
+                        let attempt = DerivationAttemptContext::new(
+                            active.attempt().key(),
+                            active.attempt().source_revision(),
+                            None,
+                            brain_core::nodes::IngestedAt::from_commit_clock(0),
+                            Arc::new(schema),
+                        )
+                        .unwrap();
+                        SpaceDerivationInput::new(
+                            attempt,
+                            active.text().clone(),
+                            active.namespace_name().to_owned(),
+                            active.session_id(),
+                            active.kind(),
+                            active.subject(),
+                        )
+                    })
+                    .collect();
+                let expected: std::collections::BTreeSet<_> =
+                    inputs.iter().map(SpaceDerivationInput::memory_id).collect();
+                let port = FakePort::new(env.running.clone(), vec![(target(), inputs)]);
+                glommio::LocalExecutor::default().run(async {
+                    let retry = super::super::apply_retry_backoff_nanos(1);
+                    for attempt in 0..failures {
+                        let report = run_phase(&env, &port, || attempt as u64 * retry).await;
+                        assert_eq!(report.settled, 0);
+                        let queues = port.queues.borrow();
+                        let queued = &queues[0].1;
+                        assert_eq!(queued.len(), expected.len());
+                        assert!(queued
+                            .iter()
+                            .all(|row| row.active().unwrap().detection_catch_up()));
+                        assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+                    }
+                    let report = run_phase(&env, &port, || failures as u64 * retry).await;
+                    assert_eq!(report.settled, expected.len());
+                });
+                assert!(port.queued(target()).is_empty());
+                let completed: Vec<_> = port
+                    .commits()
+                    .into_iter()
+                    .filter(|(_, failure, _)| failure.is_none())
+                    .collect();
+                assert_eq!(completed.len(), expected.len());
+                assert!(completed
+                    .iter()
+                    .all(|(_, _, count)| *count == usize::from(!empty)));
+                assert_eq!(
+                    completed
+                        .into_iter()
+                        .map(|(member, _, _)| member)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected
+                );
+            }
         }
 
         type ComposeResult = Result<(), ComposeFailure>;

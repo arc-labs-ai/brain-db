@@ -21,6 +21,7 @@ const ORIGIN_REQUEST: u8 = 1;
 const BODY_ASSERTION_SET: u8 = 0;
 const BODY_TERMINAL_SETTLEMENT: u8 = 1;
 const BODY_AUTHORED_GRAPH: u8 = 2;
+const BODY_DETECTION_CATCH_UP: u8 = 3;
 
 /// The most derivations one record carries.
 pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
@@ -75,6 +76,7 @@ pub enum SpaceDerivationBody {
     AssertionSet(Vec<u8>),
     TerminalSettlement(Vec<u8>),
     AuthoredGraph(Vec<u8>),
+    DetectionCatchUp(Vec<u8>),
 }
 
 impl SpaceDerivationBody {
@@ -82,6 +84,7 @@ impl SpaceDerivationBody {
         match self {
             Self::AssertionSet(seal)
             | Self::TerminalSettlement(seal)
+            | Self::DetectionCatchUp(seal)
             | Self::AuthoredGraph(seal) => seal,
         }
     }
@@ -91,6 +94,7 @@ impl SpaceDerivationBody {
             Self::AssertionSet(_) => BODY_ASSERTION_SET,
             Self::TerminalSettlement(_) => BODY_TERMINAL_SETTLEMENT,
             Self::AuthoredGraph(_) => BODY_AUTHORED_GRAPH,
+            Self::DetectionCatchUp(_) => BODY_DETECTION_CATCH_UP,
         }
     }
 
@@ -99,6 +103,7 @@ impl SpaceDerivationBody {
             BODY_ASSERTION_SET => Ok(Self::AssertionSet(seal)),
             BODY_TERMINAL_SETTLEMENT => Ok(Self::TerminalSettlement(seal)),
             BODY_AUTHORED_GRAPH => Ok(Self::AuthoredGraph(seal)),
+            BODY_DETECTION_CATCH_UP => Ok(Self::DetectionCatchUp(seal)),
             tag => Err(SpaceDerivationPayloadError::UnknownBody(tag)),
         }
     }
@@ -150,7 +155,9 @@ impl SpaceDerivationEntry {
             (origin, &body),
             (
                 SpaceDerivationOrigin::Extraction { .. },
-                SpaceDerivationBody::AssertionSet(_) | SpaceDerivationBody::TerminalSettlement(_),
+                SpaceDerivationBody::AssertionSet(_)
+                    | SpaceDerivationBody::TerminalSettlement(_)
+                    | SpaceDerivationBody::DetectionCatchUp(_),
             ) | (
                 SpaceDerivationOrigin::Request { .. },
                 SpaceDerivationBody::AuthoredGraph(_),
@@ -182,8 +189,8 @@ impl SpaceDerivationEntry {
     pub fn body(&self) -> &SpaceDerivationBody {
         &self.body
     }
-    /// The memory whose extraction this entry settles, and how; `None` for an
-    /// authored request, which settles no extraction.
+    /// The memory whose extraction this entry settles, and how. An authored
+    /// request or an entry recording catch-up work settles no extraction.
     pub fn extraction(&self) -> Option<(MemoryId, ExtractionSettlement)> {
         match (self.origin, &self.body) {
             (

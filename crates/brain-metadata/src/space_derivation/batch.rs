@@ -244,7 +244,10 @@ fn apply_members(
                     },
                     keys,
                 ) {
-                    Ok(graph) => Cow::Owned(graph),
+                    Ok(graph) => {
+                        graph.check_wal_body(entry.body()).map_err(Refusal::batch)?;
+                        Cow::Owned(graph)
+                    }
                     Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
                         if subject.is_some_and(|id| {
                             keys.subject_key_state(id) == SubjectKeyState::Erased

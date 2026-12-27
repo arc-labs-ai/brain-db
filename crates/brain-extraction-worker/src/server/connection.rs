@@ -43,13 +43,13 @@ async fn read_requests(
 ) -> io::Result<()> {
     let window = Arc::new(Semaphore::new(max_inflight_batches));
     loop {
-        let Some(frame) = protocol::read_frame(&mut reader).await? else {
-            return Ok(());
-        };
         let slot = Arc::clone(&window)
             .acquire_owned()
             .await
             .expect("connection window is never closed");
+        let Some(frame) = protocol::read_frame(&mut reader).await? else {
+            return Ok(());
+        };
         if matches!(frame, Frame::Ping) {
             pending
                 .send(Pending {

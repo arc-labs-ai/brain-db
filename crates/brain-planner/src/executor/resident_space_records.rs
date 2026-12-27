@@ -2054,7 +2054,21 @@ impl ResidentSpaceUse {
     /// metadata without visiting queue rows.
     pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
         let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        match brain_metadata::extraction_queue_len(&txn) {
+        Self::derivation_queue_len_from(&txn)
+    }
+
+    pub fn derivation_queue_counts(&self) -> Result<(u64, u64), ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let queued = Self::derivation_queue_len_from(&txn)?;
+        let catching_up = brain_metadata::extraction::queue::detection_catch_up_count(&txn)
+            .map_err(SpaceDerivationError::from)?;
+        Ok((queued, catching_up))
+    }
+
+    fn derivation_queue_len_from(
+        txn: &redb::ReadTransaction,
+    ) -> Result<u64, ResidentSpaceRecordsError> {
+        match brain_metadata::extraction_queue_len(txn) {
             Ok(queued) => Ok(queued),
             Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(0),
             Err(error) => Err(SpaceDerivationError::from(error).into()),
@@ -2920,6 +2934,10 @@ impl ResidentSpaceRead {
 
     pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
         self.resident.derivation_queue_len()
+    }
+
+    pub fn derivation_queue_counts(&self) -> Result<(u64, u64), ResidentSpaceRecordsError> {
+        self.resident.derivation_queue_counts()
     }
 
     pub fn memory_embed_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {

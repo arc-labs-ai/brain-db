@@ -2540,6 +2540,15 @@ fn withdrawn_receipt_lsn(
                 brain_metadata::read_failed_derivation_lsn(txn, memory_id).map_err(refused)?;
             Ok(failed.filter(|&failed| failed == lsn))
         }
+        SpaceDerivationBody::DetectionCatchUp(_) => {
+            let DerivationOrigin::Extraction { memory_id } = origin else {
+                return Ok(None);
+            };
+            let recorded =
+                brain_metadata::extraction::queue::detection_catch_up_recorded(txn, memory_id, lsn)
+                    .map_err(|error| refused(error.into()))?;
+            Ok(recorded.then_some(lsn))
+        }
         SpaceDerivationBody::AuthoredGraph(_) => Ok(None),
     }
 }
@@ -2577,6 +2586,12 @@ fn derivation_committed(
     lsn: Lsn,
     body: &brain_storage::wal::payload::SpaceDerivationBody,
 ) -> Result<bool, MetadataSinkError> {
+    if let (DerivationOrigin::Extraction { memory_id }, SpaceDerivationBody::DetectionCatchUp(_)) =
+        (origin, body)
+    {
+        return brain_metadata::extraction::queue::detection_catch_up_recorded(txn, memory_id, lsn)
+            .map_err(|error| derivation_refusal(identity, lsn, error.into()));
+    }
     let receipt = read_space_derivation_receipt(txn, identity, origin)
         .map_err(|error| derivation_refusal(identity, lsn, error))?;
     let queue_settled = match origin {

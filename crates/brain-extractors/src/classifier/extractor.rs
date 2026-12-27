@@ -6,11 +6,14 @@ use std::time::Instant;
 use brain_core::nodes::assertion_derivation::{
     DetectFailure, DetectedMatch, DetectedSpans, MAX_DETECTED_SPANS,
 };
+use brain_core::time::Span;
 
 use super::config::ClassifierDetectionConfig;
-use super::model::{ClassifierModel, GroupedClassifyOutcome};
+use super::model::{ClassifierModel, GroupedClassifyOutcome, CLASSIFIER_MAX_INPUT_BYTES};
 use super::offload::ClassifierOffload;
-use crate::framework::assertion_stages::{DetectInput, DetectPort, StageFuture, StageOutput};
+use crate::framework::assertion_stages::{
+    DetectInput, DetectLimits, DetectPort, StageFuture, StageOutput,
+};
 use crate::framework::extractor::ExtractorError;
 
 /// Detects cited spans using the schema pinned to the derivation attempt.
@@ -39,6 +42,82 @@ impl ClassifierExtractor {
             config,
         }
     }
+
+    async fn detect_unit(
+        &self,
+        input: &DetectInput<'_>,
+    ) -> Result<Vec<DetectedMatch>, DetectFailure> {
+        check_deadline(input.deadline)?;
+        let request = self.config.request(input).map_err(detect_failure)?;
+        let outcome = self
+            .offload
+            .predict_grouped(
+                Arc::clone(&self.model),
+                request,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        check_deadline(input.deadline)?;
+
+        let GroupedClassifyOutcome::Complete(groups) = outcome.map_err(detect_failure)? else {
+            return Err(DetectFailure::Deferred);
+        };
+        checked_matches(input, groups, self.config.threshold())
+    }
+
+    /// Every source byte belongs to a request that fits the classifier transport.
+    async fn detect_split(
+        &self,
+        input: &DetectInput<'_>,
+    ) -> Result<Vec<DetectedMatch>, DetectFailure> {
+        let mut chunks = Vec::new();
+        let mut remaining = input.text;
+        while remaining.len() > CLASSIFIER_MAX_INPUT_BYTES {
+            let boundary = remaining.floor_char_boundary(CLASSIFIER_MAX_INPUT_BYTES);
+            let split = remaining[..boundary]
+                .rfind(char::is_whitespace)
+                .filter(|&offset| offset > 0)
+                .unwrap_or(boundary);
+            let (first, rest) = remaining.split_at(split);
+            chunks.push(first);
+            remaining = rest;
+        }
+        chunks.push(remaining);
+
+        let count = chunks.len();
+        let window_share = input.limits.max_group_windows / count;
+        let window_remainder = input.limits.max_group_windows % count;
+        let max_findings = input.limits.max_findings.min(MAX_DETECTED_SPANS);
+        let mut matches = Vec::new();
+        let mut offset = 0u32;
+        for (index, text) in chunks.into_iter().enumerate() {
+            let found = self
+                .detect_unit(&DetectInput {
+                    text,
+                    limits: DetectLimits {
+                        max_group_windows: window_share + usize::from(index < window_remainder),
+                        max_findings: max_findings.saturating_sub(matches.len()),
+                    },
+                    ..*input
+                })
+                .await?;
+            for mut finding in found {
+                let start = offset
+                    .checked_add(finding.span.start())
+                    .ok_or(DetectFailure::LimitExceeded)?;
+                let end = offset
+                    .checked_add(finding.span.end())
+                    .ok_or(DetectFailure::LimitExceeded)?;
+                finding.span = Span::new(start, end).map_err(|_| DetectFailure::InvalidOutput)?;
+                matches.push(finding);
+            }
+            let bytes = u32::try_from(text.len()).map_err(|_| DetectFailure::LimitExceeded)?;
+            offset = offset
+                .checked_add(bytes)
+                .ok_or(DetectFailure::LimitExceeded)?;
+        }
+        Ok(matches)
+    }
 }
 
 impl DetectPort for ClassifierExtractor {
@@ -49,25 +128,13 @@ impl DetectPort for ClassifierExtractor {
         Box::pin(async move {
             let deadline = input.deadline;
             check_deadline(deadline)?;
-            let request = self.config.request(&input).map_err(detect_failure)?;
-            if request.groups().is_empty() {
-                return input.complete(Vec::new());
-            }
-
-            let outcome = self
-                .offload
-                .predict_grouped(
-                    Arc::clone(&self.model),
-                    request,
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await;
-            check_deadline(deadline)?;
-
-            let GroupedClassifyOutcome::Complete(groups) = outcome.map_err(detect_failure)? else {
-                return Err(DetectFailure::Deferred);
+            let matches = if input.labels().groups().is_empty() {
+                Vec::new()
+            } else if input.text.len() <= CLASSIFIER_MAX_INPUT_BYTES {
+                self.detect_unit(&input).await?
+            } else {
+                self.detect_split(&input).await?
             };
-            let matches = checked_matches(&input, groups, self.config.threshold())?;
             let output = input.complete(matches)?;
             check_deadline(deadline)?;
             Ok(output)

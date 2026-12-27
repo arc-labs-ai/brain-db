@@ -61,6 +61,7 @@ pub struct ActiveDerivationInput {
     kind: MemoryKind,
     subject: Option<SubjectId>,
     enqueued_at_unix_nanos: Option<u64>,
+    detection_catch_up: bool,
 }
 
 impl SpaceDerivationInput {
@@ -91,6 +92,14 @@ impl SpaceDerivationInput {
             Self::Active(active) => Self::Active(active.enqueued_at(unix_nanos)),
             stale @ Self::Stale(_) => stale,
         }
+    }
+
+    #[must_use]
+    pub fn with_detection_catch_up(mut self, pending: bool) -> Self {
+        if let Self::Active(active) = &mut self {
+            active.detection_catch_up = pending;
+        }
+        self
     }
 
     pub fn stale(memory_id: MemoryId) -> Self {
@@ -138,6 +147,7 @@ impl ActiveDerivationInput {
             kind,
             subject,
             enqueued_at_unix_nanos: None,
+            detection_catch_up: false,
         }
     }
 
@@ -157,6 +167,10 @@ impl ActiveDerivationInput {
 
     pub fn enqueued_at_unix_nanos(&self) -> Option<u64> {
         self.enqueued_at_unix_nanos
+    }
+
+    pub fn detection_catch_up(&self) -> bool {
+        self.detection_catch_up
     }
 
     pub fn text(&self) -> &Arc<str> {
@@ -333,6 +347,7 @@ pub enum SpaceDerivationStages {
         composed: ComposedAssertions,
     },
     Failed(DerivationReceipt),
+    DetectionCatchUp(DerivationReceipt),
 }
 
 /// The embeddings of a member's answered and contrast questions, each in
@@ -436,7 +451,7 @@ impl SpaceDerivationMember {
             SpaceDerivationStages::Completed { findings, composed } => {
                 Some((self.attempt, findings, composed))
             }
-            SpaceDerivationStages::Failed(_) => None,
+            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => None,
         }
     }
 
@@ -456,6 +471,25 @@ impl SpaceDerivationMember {
         Ok(Self {
             attempt: Arc::clone(&input.attempt),
             stages: SpaceDerivationStages::Failed(receipt),
+            question_embeddings: None,
+            usage: None,
+        })
+    }
+
+    pub fn detection_catch_up(
+        input: &ActiveDerivationInput,
+        reason: brain_core::nodes::assertion_derivation::DetectFailure,
+    ) -> Result<Self, SpaceDerivationPortError> {
+        input.require_contributor()?;
+        let receipt = DerivationReceipt::new(
+            StageState::Failed(reason),
+            StageState::NotRun,
+            StageState::NotRun,
+        )
+        .map_err(|error| SpaceDerivationPortError::Refused(error.to_string()))?;
+        Ok(Self {
+            attempt: Arc::clone(&input.attempt),
+            stages: SpaceDerivationStages::DetectionCatchUp(receipt),
             question_embeddings: None,
             usage: None,
         })
@@ -490,7 +524,7 @@ impl SpaceDerivationMember {
     pub fn questions(&self) -> &[AnsweredQuestion] {
         match &self.stages {
             SpaceDerivationStages::Completed { composed, .. } => composed.questions().as_slice(),
-            SpaceDerivationStages::Failed(_) => &[],
+            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => &[],
         }
     }
 
@@ -499,7 +533,7 @@ impl SpaceDerivationMember {
     pub fn contrast_questions(&self) -> &[Box<str>] {
         match &self.stages {
             SpaceDerivationStages::Completed { composed, .. } => composed.contrast().as_slice(),
-            SpaceDerivationStages::Failed(_) => &[],
+            SpaceDerivationStages::Failed(_) | SpaceDerivationStages::DetectionCatchUp(_) => &[],
         }
     }
 

@@ -7,9 +7,17 @@
 //! surface, not a strict priority queue.
 
 use brain_core::MemoryId;
-use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
+use brain_storage::wal::Lsn;
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+};
 
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
+
+const DETECTION_CATCH_UP: TableDefinition<'static, [u8; 16], ()> =
+    TableDefinition::new("__detection_catch_up");
+const DETECTION_CATCH_UP_RECORDS: TableDefinition<'static, ([u8; 16], u64), ()> =
+    TableDefinition::new("__detection_catch_up_records");
 
 // ---------------------------------------------------------------------------
 // Errors.
@@ -49,7 +57,63 @@ pub fn extraction_queue_remove(
 ) -> Result<(), ExtractionQueueError> {
     let mut t = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     t.remove(&memory_id.to_be_bytes())?;
+    wtxn.open_table(DETECTION_CATCH_UP)?
+        .remove(memory_id.to_be_bytes())?;
     Ok(())
+}
+
+pub fn mark_detection_catch_up(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+    lsn: Lsn,
+) -> Result<bool, ExtractionQueueError> {
+    let mut records = txn.open_table(DETECTION_CATCH_UP_RECORDS)?;
+    let new = records
+        .insert((memory_id.to_be_bytes(), lsn.raw()), ())?
+        .is_none();
+    let mut pending = txn.open_table(DETECTION_CATCH_UP)?;
+    pending.insert(memory_id.to_be_bytes(), ())?;
+    Ok(new)
+}
+
+pub fn detection_catch_up_recorded(
+    txn: &ReadTransaction,
+    memory_id: MemoryId,
+    lsn: Lsn,
+) -> Result<bool, ExtractionQueueError> {
+    match txn.open_table(DETECTION_CATCH_UP_RECORDS) {
+        Ok(records) => Ok(records.get((memory_id.to_be_bytes(), lsn.raw()))?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn detection_catch_up_pending(
+    txn: &ReadTransaction,
+    memory_id: MemoryId,
+) -> Result<bool, ExtractionQueueError> {
+    match txn.open_table(DETECTION_CATCH_UP) {
+        Ok(pending) => Ok(pending.get(memory_id.to_be_bytes())?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn detection_catch_up_pending_in_txn(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<bool, ExtractionQueueError> {
+    let pending = txn.open_table(DETECTION_CATCH_UP)?;
+    let found = pending.get(memory_id.to_be_bytes())?.is_some();
+    Ok(found)
+}
+
+pub fn detection_catch_up_count(txn: &ReadTransaction) -> Result<u64, ExtractionQueueError> {
+    match txn.open_table(DETECTION_CATCH_UP) {
+        Ok(pending) => Ok(pending.len()?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------

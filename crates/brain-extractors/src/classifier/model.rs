@@ -20,7 +20,7 @@ use crate::framework::extractor::ExtractorError;
 
 // The classifier worker admits at most one frame of request or response bytes.
 pub const CLASSIFIER_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const CLASSIFIER_MAX_INPUT_BYTES: usize = 64 * 1024;
+pub const CLASSIFIER_MAX_INPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct GroupedClassifyLabel {

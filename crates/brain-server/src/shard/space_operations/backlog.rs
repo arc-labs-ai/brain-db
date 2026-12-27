@@ -33,12 +33,13 @@ pub struct SpaceDerivationBacklog(Arc<Backlog>);
 #[derive(Default)]
 struct Backlog {
     depth: AtomicU64,
+    catch_up: AtomicU64,
     spaces: Mutex<TrackedSpaces>,
 }
 
 #[derive(Default)]
 struct TrackedSpaces {
-    queued: BTreeMap<SpaceDerivationTarget, u64>,
+    queued: BTreeMap<SpaceDerivationTarget, (u64, u64)>,
     unmeasured: BTreeSet<SpaceDerivationTarget>,
     unlisted_namespaces: usize,
     overflow: bool,
@@ -64,11 +65,18 @@ impl SpaceDerivationBacklog {
         self.0.spaces.lock().complete()
     }
 
+    pub fn catch_up_pending(&self) -> Option<u64> {
+        let spaces = self.0.spaces.lock();
+        spaces
+            .complete()
+            .then(|| self.0.catch_up.load(Ordering::Acquire))
+    }
+
     /// Record the queue length of the generation `operation` holds for
     /// `namespace`. A failed read leaves the space unmeasured.
     pub fn measure(&self, namespace: NamespaceId, operation: &ResidentSpaceUse) {
         let target = SpaceDerivationTarget::new(namespace, operation.identity().space());
-        match operation.derivation_queue_len() {
+        match operation.derivation_queue_counts() {
             Ok(queued) => self.record(target, queued),
             Err(error) => {
                 tracing::warn!(space = %target.space().0, %error, "space derivation queue length read failed");
@@ -78,10 +86,10 @@ impl SpaceDerivationBacklog {
     }
 
     /// Set `target`'s queue length. A length of zero stops tracking it.
-    pub fn record(&self, target: SpaceDerivationTarget, queued: u64) {
+    pub fn record(&self, target: SpaceDerivationTarget, queued: (u64, u64)) {
         let mut spaces = self.0.spaces.lock();
         spaces.unmeasured.remove(&target);
-        let previous = if queued == 0 {
+        let previous = if queued.0 == 0 {
             spaces.queued.remove(&target)
         } else if spaces.queued.len() < MAX_TRACKED_SPACES || spaces.queued.contains_key(&target) {
             spaces.queued.insert(target, queued)
@@ -89,23 +97,21 @@ impl SpaceDerivationBacklog {
             spaces.overflow = true;
             return;
         };
-        let previous = previous.unwrap_or(0);
-        if queued >= previous {
-            self.0.depth.fetch_add(queued - previous, Ordering::AcqRel);
-        } else {
-            self.0.depth.fetch_sub(previous - queued, Ordering::AcqRel);
-        }
+        let previous = previous.unwrap_or_default();
+        replace_count(&self.0.depth, previous.0, queued.0);
+        replace_count(&self.0.catch_up, previous.1, queued.1);
     }
 
     /// Drop a drained space, or a space that no longer exists.
     pub fn clear(&self, target: SpaceDerivationTarget) {
-        self.record(target, 0);
+        self.record(target, (0, 0));
     }
 
     fn unmeasured(&self, target: SpaceDerivationTarget) {
         let mut spaces = self.0.spaces.lock();
         if let Some(previous) = spaces.queued.remove(&target) {
-            self.0.depth.fetch_sub(previous, Ordering::AcqRel);
+            replace_count(&self.0.depth, previous.0, 0);
+            replace_count(&self.0.catch_up, previous.1, 0);
         }
         spaces.unmeasured.insert(target);
     }
@@ -113,6 +119,10 @@ impl SpaceDerivationBacklog {
     fn unlisted_namespace(&self) {
         self.0.spaces.lock().unlisted_namespaces += 1;
     }
+}
+
+fn replace_count(total: &AtomicU64, old: u64, new: u64) {
+    total.store(total.load(Ordering::Relaxed) - old + new, Ordering::Release);
 }
 
 impl SpaceOperations {
@@ -145,7 +155,10 @@ impl SpaceOperations {
                     let read = published.read();
                     drop(published);
                     brain_blocking::spawn(move || {
-                        read?.records().derivation_queue_len().map_err(unavailable)
+                        read?
+                            .records()
+                            .derivation_queue_counts()
+                            .map_err(unavailable)
                     })
                     .await
                 }
@@ -222,12 +235,14 @@ mod tests {
     #[test]
     fn space_derivation_backlog_sums_the_last_length_of_each_space() {
         let backlog = SpaceDerivationBacklog::default();
-        backlog.record(target(1), 2);
-        backlog.record(target(2), 3);
+        backlog.record(target(1), (2, 1));
+        backlog.record(target(2), (3, 2));
         assert_eq!(backlog.depth(), 5);
-        backlog.record(target(1), 1);
+        assert_eq!(backlog.catch_up_pending(), Some(3));
+        backlog.record(target(1), (1, 0));
         assert_eq!(backlog.depth(), 4);
-        backlog.record(target(2), 3);
+        backlog.record(target(2), (3, 1));
+        assert_eq!(backlog.catch_up_pending(), Some(1));
         assert_eq!(backlog.depth(), 4);
         backlog.clear(target(2));
         assert_eq!(backlog.depth(), 1);
@@ -239,12 +254,14 @@ mod tests {
     #[test]
     fn space_derivation_backlog_is_incomplete_until_an_unmeasured_space_is_read() {
         let backlog = SpaceDerivationBacklog::default();
-        backlog.record(target(1), 4);
+        backlog.record(target(1), (4, 2));
         backlog.unmeasured(target(1));
         assert_eq!(backlog.depth(), 0);
         assert!(!backlog.complete());
-        backlog.record(target(1), 2);
+        assert_eq!(backlog.catch_up_pending(), None);
+        backlog.record(target(1), (2, 1));
         assert_eq!(backlog.depth(), 2);
+        assert_eq!(backlog.catch_up_pending(), Some(1));
         assert!(backlog.complete());
     }
 }

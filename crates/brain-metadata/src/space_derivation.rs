@@ -39,7 +39,10 @@ use crate::entity::ops::{
     entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
 };
 use crate::entity::types::declared_entity_type_lookup;
-use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
+use crate::extraction::queue::{
+    detection_catch_up_pending_in_txn, extraction_queue_remove, mark_detection_catch_up,
+    ExtractionQueueError,
+};
 use crate::relation::ops::{
     relation_create_with_supersession, RelationOpError, RelationPredecessor,
 };
@@ -1100,6 +1103,10 @@ pub enum DerivationSettlement {
         attempt: DerivationAttemptContext,
         receipt: DerivationReceipt,
     },
+    DetectionCatchUp {
+        attempt: DerivationAttemptContext,
+        receipt: DerivationReceipt,
+    },
     Abandoned {
         cause: FailureCause,
         reason: String,
@@ -1112,7 +1119,9 @@ impl DerivationSettlement {
     pub fn source_revision(&self) -> Option<u64> {
         match self {
             Self::Assertions(prepared) => Some(prepared.rows().source_revision()),
-            Self::Failed { attempt, .. } => Some(attempt.source_revision()),
+            Self::Failed { attempt, .. } | Self::DetectionCatchUp { attempt, .. } => {
+                Some(attempt.source_revision())
+            }
             Self::Graph(_) | Self::Abandoned { .. } => None,
         }
     }
@@ -1140,6 +1149,13 @@ struct FailedDerivation {
     source_revision: u64,
     schema_generation_id: SchemaGenerationId,
     receipt: DerivationReceipt,
+    disposition: FailureDisposition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureDisposition {
+    Terminal,
+    DetectionCatchUp,
 }
 
 impl FailedDerivation {
@@ -1278,6 +1294,16 @@ impl SpaceDerivation {
                     source_revision: attempt.source_revision(),
                     schema_generation_id: attempt.schema_generation_id(),
                     receipt,
+                    disposition: FailureDisposition::Terminal,
+                }))
+            }
+            DerivationSettlement::DetectionCatchUp { attempt, receipt } => {
+                DerivationBody::Failed(Arc::new(FailedDerivation {
+                    key: attempt.key(),
+                    source_revision: attempt.source_revision(),
+                    schema_generation_id: attempt.schema_generation_id(),
+                    receipt,
+                    disposition: FailureDisposition::DetectionCatchUp,
                 }))
             }
             DerivationSettlement::Assertions(prepared) => {
@@ -1336,6 +1362,11 @@ impl SpaceDerivation {
                             || !(matches!(failed.receipt.detect(), StageState::Failed(_))
                                 || matches!(failed.receipt.compose(), StageState::Failed(_))
                                 || matches!(failed.receipt.admit(), StageState::Failed(_)))
+                        {
+                            return Err(SpaceDerivationInvalid::SettlementOrigin);
+                        }
+                        if failed.disposition == FailureDisposition::DetectionCatchUp
+                            && !matches!(failed.receipt.detect(), StageState::Failed(_))
                         {
                             return Err(SpaceDerivationInvalid::SettlementOrigin);
                         }
@@ -1424,6 +1455,11 @@ impl SpaceDerivation {
         let seal = self.seal_body(keys)?;
         Ok(match self.body {
             DerivationBody::Assertions(_) => SpaceDerivationBody::AssertionSet(seal),
+            DerivationBody::Failed(ref failed)
+                if failed.disposition == FailureDisposition::DetectionCatchUp =>
+            {
+                SpaceDerivationBody::DetectionCatchUp(seal)
+            }
             DerivationBody::Abandoned { .. } | DerivationBody::Failed(_) => {
                 SpaceDerivationBody::TerminalSettlement(seal)
             }
@@ -1479,22 +1515,27 @@ impl SpaceDerivation {
             entry.stamp(),
             body,
         )?;
-        if !matches!(
-            (&opened.body, entry_body),
-            (
-                DerivationBody::Assertions(_),
-                SpaceDerivationBody::AssertionSet(_)
-            ) | (
-                DerivationBody::Abandoned { .. } | DerivationBody::Failed(_),
-                SpaceDerivationBody::TerminalSettlement(_)
-            ) | (
-                DerivationBody::Graph(_),
-                SpaceDerivationBody::AuthoredGraph(_)
-            )
-        ) {
+        opened.check_wal_body(entry_body)?;
+        Ok(opened)
+    }
+
+    fn check_wal_body(&self, wal: &SpaceDerivationBody) -> Result<(), SpaceDerivationError> {
+        let matches = match (&self.body, wal) {
+            (DerivationBody::Failed(failed), SpaceDerivationBody::DetectionCatchUp(_)) => {
+                failed.disposition == FailureDisposition::DetectionCatchUp
+            }
+            (DerivationBody::Failed(failed), SpaceDerivationBody::TerminalSettlement(_)) => {
+                failed.disposition == FailureDisposition::Terminal
+            }
+            (DerivationBody::Assertions(_), SpaceDerivationBody::AssertionSet(_))
+            | (DerivationBody::Abandoned { .. }, SpaceDerivationBody::TerminalSettlement(_))
+            | (DerivationBody::Graph(_), SpaceDerivationBody::AuthoredGraph(_)) => true,
+            _ => false,
+        };
+        if !matches {
             return Err(SpaceDerivationCorruption::BodyEncoding.into());
         }
-        Ok(opened)
+        Ok(())
     }
 
     /// Opens a sealed body and re-validates the record it carries.
@@ -1572,6 +1613,11 @@ impl SpaceDerivation {
             DerivationBody::Graph(graph) => Some(graph),
             _ => None,
         }
+    }
+
+    pub fn is_detection_catch_up(&self) -> bool {
+        matches!(&self.body, DerivationBody::Failed(failed)
+            if failed.disposition == FailureDisposition::DetectionCatchUp)
     }
 
     /// Verify an assertion WAL entry whose original source has a committed withdrawal.
@@ -2483,6 +2529,11 @@ fn check_assertion_generation(
     {
         return Err(OwnerRefusal::ReservationExpired.into());
     }
+    if !matches!(set.rows.receipt().detect(), StageState::Completed(_))
+        && detection_catch_up_pending_in_txn(txn, memory)?
+    {
+        return Err(OwnerRefusal::ReservationExpired.into());
+    }
     check_active_schema(txn, set.rows.schema_generation_id())?;
     let ticket = assertion_ticket(txn, derivation, set)?;
     let times = ValidatedCandidateGraph::new(
@@ -2701,6 +2752,18 @@ fn apply_space_derivation_member(
                 return Err(OwnerRefusal::ReservationExpired.into());
             }
             check_active_schema(txn, failed.schema_generation_id)?;
+            if failed.disposition == FailureDisposition::DetectionCatchUp {
+                receipt.extraction_revision = Some(failed.source_revision);
+                let outcome = if mark_detection_catch_up(txn, memory, lsn)? {
+                    SpaceDerivationOutcome::Applied(receipt)
+                } else {
+                    SpaceDerivationOutcome::ExactRepeat(receipt)
+                };
+                return settled(outcome);
+            }
+            if detection_catch_up_pending_in_txn(txn, memory)? {
+                return Err(OwnerRefusal::ReservationExpired.into());
+            }
             if let StageState::Completed(findings) = failed.receipt.detect() {
                 for finding in findings.as_slice() {
                     finding
@@ -2760,6 +2823,9 @@ fn apply_space_derivation_member(
                 return Err(OwnerRefusal::WrongScope.into());
             }
             receipt.stale = source.is_none();
+            if !receipt.stale && detection_catch_up_pending_in_txn(txn, memory_id)? {
+                return Err(OwnerRefusal::ReservationExpired.into());
+            }
             if let Some(stored) = stored_derivation_receipt(txn, derivation)? {
                 if stored.body_digest == digest {
                     return settled(SpaceDerivationOutcome::ExactRepeat(stored));
@@ -4071,6 +4137,7 @@ const SETTLE_GRAPH: u8 = 5;
 const SETTLE_ASSERTIONS: u8 = 3;
 const SETTLE_ABANDONED: u8 = 1;
 const SETTLE_FAILED: u8 = 4;
+const SETTLE_DETECTION_CATCH_UP: u8 = 6;
 
 fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, SpaceDerivationError> {
     let mut out = Vec::with_capacity(256);
@@ -4082,7 +4149,10 @@ fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, Spa
             put_bytes(&mut out, reason.as_bytes());
         }
         DerivationBody::Failed(failed) => {
-            out.push(SETTLE_FAILED);
+            out.push(match failed.disposition {
+                FailureDisposition::Terminal => SETTLE_FAILED,
+                FailureDisposition::DetectionCatchUp => SETTLE_DETECTION_CATCH_UP,
+            });
             out.extend_from_slice(&failed.key.memory_id().to_be_bytes());
             out.extend_from_slice(&failed.key.generation().get().to_be_bytes());
             out.extend_from_slice(&failed.source_revision.to_be_bytes());
@@ -4228,7 +4298,7 @@ fn decode_body(
             },
             reason: r.string().ok_or_else(corrupt)?,
         },
-        SETTLE_FAILED => {
+        tag @ (SETTLE_FAILED | SETTLE_DETECTION_CATCH_UP) => {
             let memory = MemoryId::from_be_bytes(r.array().ok_or_else(corrupt)?);
             let generation = DerivationGeneration::new(r.u64().ok_or_else(corrupt)?)
                 .map_err(OwnerRefusal::from)?;
@@ -4243,6 +4313,11 @@ fn decode_body(
                 source_revision,
                 schema_generation_id,
                 receipt,
+                disposition: if tag == SETTLE_DETECTION_CATCH_UP {
+                    FailureDisposition::DetectionCatchUp
+                } else {
+                    FailureDisposition::Terminal
+                },
             }))
         }
         SETTLE_ASSERTIONS => {
