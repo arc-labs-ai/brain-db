@@ -139,7 +139,9 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork, LEXICAL_DEPTH,
 };
 use occurrences::OccurrenceRead;
-pub use premise::PremiseCheck;
+pub use premise::{
+    PremiseCheck, PremiseUncertainty, PremiseWitness, RequiredPremiseVerdict, RequiredPremises,
+};
 use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.

@@ -7,8 +7,9 @@ pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, CoveredLexicalRead, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics,
     ExactRecallOutput, HitRowSource, PathEdge, PlannedSpaceRecall, PreparedVectorLane,
-    RecallEvidence, RecallLaneMetrics, RecallPlanning, RecalledWalk, RequiredCoverage,
-    VectorLaneOutcome, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
+    PremiseUncertainty, PremiseWitness, RecallEvidence, RecallLaneMetrics, RecallPlanning,
+    RecalledWalk, RequiredCoverage, RequiredPremiseVerdict, RequiredPremises, VectorLaneOutcome,
+    WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]

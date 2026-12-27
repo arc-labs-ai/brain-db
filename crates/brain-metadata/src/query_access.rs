@@ -76,6 +76,10 @@ pub enum ScopedReadError {
     #[error(transparent)]
     Claim(#[from] StatementVersionError),
     #[error(transparent)]
+    Assertion(#[from] Box<crate::AssertionTableError>),
+    #[error(transparent)]
+    SourceText(#[from] Box<crate::MemoryPayloadError>),
+    #[error(transparent)]
     MentionKey(#[from] crate::tables::entity_mention::MentionKeyError),
     #[error(transparent)]
     Mention(#[from] crate::tables::entity_mention::MentionStorageError),

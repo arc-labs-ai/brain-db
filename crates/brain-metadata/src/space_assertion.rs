@@ -27,6 +27,7 @@ use brain_core::nodes::AssertionTimeBounds;
 use brain_core::{RelationId, StatementId};
 use redb::{MultimapTableDefinition, TableDefinition};
 
+use crate::query_access::{ReadBudget, ScopedReadError};
 use crate::space_occurrence::EventPostingTime;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 
@@ -677,6 +678,70 @@ impl AssertionProjection {
 pub type AssertionProjectionRow = (AssertionId, Assertion, Option<AssertionTimeBounds>);
 
 impl SpaceAssertionTable<'_> {
+    /// Visit the active assertion projections of this statement from this source revision.
+    pub fn visit_statement_assertions<B: ReadBudget>(
+        &self,
+        txn: &ReadTransaction,
+        source: &MemoryMetadata,
+        statement: StatementId,
+        text: &str,
+        budget: &mut B,
+        mut visit: impl FnMut(AssertionId, &Assertion, &mut B) -> Result<bool, ScopedReadError>,
+    ) -> Result<(), ScopedReadError> {
+        if !self.live_source(source) {
+            return Err(ScopedReadError::WitnessMismatch);
+        }
+        budget.lookup()?;
+        let projections = match txn.open_table(TIMES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let (kind, id) = AssertionProjection::Statement(statement).key();
+        let memory = source.memory_id();
+        let address = memory.to_be_bytes();
+        let mut links =
+            projections.range((kind, id, address, 0)..=(kind, id, address, u32::MAX))?;
+        budget.lookup()?;
+        let Some(first) = links.next() else {
+            return Ok(());
+        };
+        budget.lookup()?;
+        let sets = txn.open_table(SPACE_ASSERTION_SETS_TABLE)?;
+        let Some(stored) = sets.get(self.active_key(memory).map_err(Box::new)?)? else {
+            return Ok(());
+        };
+        let (lsn, sealed) = stored.value();
+        // The decoder holds the archive, opened payload and decoded row data together.
+        let _bytes = budget.reserve_scratch(sealed.len().saturating_mul(3))?;
+        let (_, rows) = self
+            .decode(memory, source.subject(), text, (lsn, sealed))
+            .map_err(Box::new)?;
+        if rows.source_revision() != source.encoded_at_lsn {
+            return Ok(());
+        }
+        let mut link = Some(first);
+        while let Some(entry) = link {
+            let (_, value) = entry?;
+            let projection = EventPostingTime::from_bytes(value.value().0)
+                .and_then(|time| time.assertion_id(memory))
+                .map_err(AssertionTableError::projection)
+                .map_err(Box::new)?;
+            if projection.key() == rows.key() {
+                let index = rows
+                    .assertions()
+                    .binary_search_by_key(&projection.ordinal(), Assertion::id)
+                    .map_err(|_| ScopedReadError::WitnessMismatch)?;
+                if visit(projection, &rows.assertions()[index], budget)? {
+                    break;
+                }
+            }
+            budget.lookup()?;
+            link = links.next();
+        }
+        Ok(())
+    }
+
     pub fn read_for_statement(
         &self,
         txn: &ReadTransaction,

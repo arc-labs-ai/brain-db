@@ -132,6 +132,12 @@ use redb::ReadTransaction;
 
 use crate::plan::recall::{RecallSlots, SpelledRelation, StoredValue, TraversalDirection};
 
+#[path = "resident_exact_recall_premise_required.rs"]
+mod required;
+pub use required::{
+    PremiseUncertainty, PremiseWitness, RequiredPremiseVerdict, RequiredPremises,
+};
+
 /// How many of the strongest answering memories the judgement reads.
 pub const PREMISE_HITS: usize = 3;
 

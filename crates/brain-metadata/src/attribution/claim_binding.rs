@@ -671,7 +671,7 @@ pub enum SubjectBasis {
 
 impl SubjectBasis {
     /// The basis the reference record `reference` gives a bound subject.
-    fn of(reference: Option<&brain_core::nodes::RoleReference>) -> Self {
+    pub fn of(reference: Option<&brain_core::nodes::RoleReference>) -> Self {
         match reference {
             None => Self::Composer(None),
             Some(reference) => match reference.resolution() {
