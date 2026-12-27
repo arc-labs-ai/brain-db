@@ -277,7 +277,10 @@ pub fn refile_theme_class(
 mod tests {
     use std::cmp::Reverse;
 
-    use brain_core::nodes::{AssertionTimeBound, Modality, Polarity, Recurrence};
+    use brain_core::nodes::{
+        AssertionTimeBound, EventInterval, Modality, OccurrenceStanding, Polarity, Recurrence,
+        StatedInterval,
+    };
     use brain_core::time::{TimePoint, TimePrecision};
     use brain_core::{EntityId, StatementObject};
 
@@ -290,7 +293,7 @@ mod tests {
     };
     use super::*;
 
-    fn assertion_time(start: Option<u64>) -> EventMemberTime {
+    fn assertion_time(start: Option<u64>, modality: Modality) -> EventMemberTime {
         let mut bytes = EventPostingTime::ABSENT;
         bytes[..8].copy_from_slice(&1u64.to_le_bytes());
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -304,6 +307,7 @@ mod tests {
             let (end_tag, end_bytes) = pack(start + 1);
             bytes[12..24].copy_from_slice(&start_bytes);
             bytes[24..36].copy_from_slice(&end_bytes);
+            bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
             bytes[52] = PRECISIONS
                 .iter()
                 .position(|&p| p == TimePrecision::Nanos)
@@ -314,9 +318,138 @@ mod tests {
             packed: EventPostingTime::from_bytes(bytes).unwrap(),
             qualifications: RelationQualification {
                 polarity: Polarity::Positive,
-                modality: Modality::Actual,
+                modality,
                 recurrence: Recurrence::Single,
             },
+        }
+    }
+
+    #[test]
+    fn event_confirmation_requires_a_bound_antecedent() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Antecedent {
+            Named,
+            ResolvedReference,
+            ConflictingRole,
+            UnboundActor,
+            Intended,
+            OtherSpace,
+            OtherNamespace,
+            DisjointTime,
+            Absent,
+        }
+        use Antecedent::*;
+
+        for (variant, fanout, role) in [
+            (Named, 1, EventRole::Theme),
+            (ResolvedReference, 7, EventRole::Recipient),
+            (ConflictingRole, 4, EventRole::Destination),
+            (UnboundActor, 2, EventRole::Instrument),
+            (Intended, 1, EventRole::Place),
+            (OtherSpace, 6, EventRole::Origin),
+            (OtherNamespace, 3, EventRole::Theme),
+            (DisjointTime, 5, EventRole::Participant),
+            (Absent, 0, EventRole::Theme),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = redb::Database::create(dir.path().join("witnesses.redb")).unwrap();
+            let scope = RowScope::from_bytes(1, [1; 16]);
+            let source_scope = match variant {
+                OtherSpace => RowScope::from_bytes(1, [2; 16]),
+                OtherNamespace => RowScope::from_bytes(2, [1; 16]),
+                _ => scope,
+            };
+            let actor = EntityId::from_bytes([1; 16]);
+            let object = EntityId::from_bytes([2; 16]);
+            let sense = PredicateId::from(100 + fanout);
+            let event = EventId::from_bytes([3; 16]);
+            let fresh = EventId::from_bytes([4; 16]);
+            let as_memory = |ordinal| MemoryId::pack(1, ordinal, 1);
+            let txn = db.begin_write().unwrap();
+            {
+                let mut members = txn.open_table(MEMBERS).unwrap();
+                for ordinal in 1..=u64::from(fanout) {
+                    let source = as_memory(ordinal).to_be_bytes();
+                    let prior = if ordinal == 1 {
+                        event
+                    } else {
+                        EventId::from_bytes((u128::from(ordinal) << 64).to_be_bytes())
+                    };
+                    let member = EventMember {
+                        body: EventMemberBody {
+                            namespace: source_scope.namespace_id,
+                            space: source_scope.space_id_bytes,
+                            episode: None,
+                            predicate: if ordinal == 1 {
+                                sense
+                            } else {
+                                PredicateId::from(ordinal as u32)
+                            },
+                            participants: vec![(actor, EventRole::Actor), (object, role)],
+                            named: vec![actor, object],
+                            object: StatementObject::Entity(object),
+                            created_at: None,
+                            recorded_at: ordinal,
+                            possibly_restated: false,
+                        },
+                        time: assertion_time(
+                            (variant == DisjointTime).then_some(100),
+                            if variant == Intended {
+                                Modality::Intended
+                            } else {
+                                Modality::Actual
+                            },
+                        ),
+                    };
+                    let key = ((source, 0, 1), prior.to_bytes(), source, 1, 1, 0);
+                    members
+                        .insert(key, member.encode().unwrap().as_slice())
+                        .unwrap();
+                    update_postings(&txn, key, &member, true).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+
+            let memory = as_memory(u64::from(fanout) + 1);
+            let citation = EvidenceSpan::whole(memory, "observation").unwrap();
+            let participants = (variant != UnboundActor)
+                .then_some(MentionParticipant {
+                    role: EventRole::Actor,
+                    entity: actor,
+                    named: variant != ResolvedReference,
+                })
+                .into_iter()
+                .chain([MentionParticipant {
+                    role,
+                    entity: if variant == ConflictingRole {
+                        EntityId::from_bytes([5; 16])
+                    } else {
+                        object
+                    },
+                    named: true,
+                }]);
+            let time = (variant == DisjointTime).then(|| {
+                StatedInterval::new(EventInterval::new(101, 102).unwrap(), TimePrecision::Nanos)
+            });
+            let mention = OccurrenceMention::new(
+                sense,
+                memory,
+                participants,
+                time,
+                (1..=u64::from(fanout)).map(as_memory),
+                OccurrenceStanding::Member,
+            );
+            let txn = db.begin_write().unwrap();
+            let telling =
+                OccurrenceTelling::resolve(&txn, scope, &mention, fresh, citation).unwrap();
+            let expected = match variant {
+                Named | ResolvedReference => EventIdentity::Corroborated {
+                    id: event,
+                    citation,
+                },
+                _ => EventIdentity::Canonical(fresh),
+            };
+            assert_eq!(telling.identity(), expected, "{variant:?}");
         }
     }
 
@@ -385,7 +518,7 @@ mod tests {
                         recorded_at: (witnesses.len() - index) as u64,
                         possibly_restated: false,
                     },
-                    time: assertion_time(start),
+                    time: assertion_time(start, Modality::Actual),
                 };
                 members
                     .insert(key, member.encode().unwrap().as_slice())
