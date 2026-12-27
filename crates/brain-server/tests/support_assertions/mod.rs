@@ -306,7 +306,18 @@ pub fn declared_proposal(
         .iter()
         .find(|row| row["key"] == key)?;
     let text = prompt["utterance"].as_str().unwrap();
-    let mut candidate = candidate(text, surface, kind);
+    let body = match prompt["source"]["attachments"]
+        .as_array()
+        .and_then(|attachments| attachments.first())
+    {
+        Some(first) => {
+            let start = first["span"][0].as_u64().unwrap().try_into().unwrap();
+            let (offset, _) = text.char_indices().nth(start).unwrap();
+            text[..offset].strip_suffix("\n\n").unwrap()
+        }
+        None => text,
+    };
+    let mut candidate = candidate(body, surface, kind);
     candidate["predicate"]["base_form"] = json!(key.split_once(':').unwrap().1);
     candidate["predicate"]["resolution"] = json!({"declared": declaration["id"]});
     let roles = declaration["roles"].as_array().unwrap();

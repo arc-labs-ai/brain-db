@@ -18,7 +18,7 @@ const ATTACHMENT_BREAK: &str = "\n\n";
 pub enum CitationOrigin {
     /// The span quotes the memory's own stored text.
     Utterance,
-    /// The span quotes, at least in part, an attachment's description: what
+    /// The span quotes a single attachment's description: what
     /// the creator shared, not what the creator said.
     Attachment,
 }
@@ -60,7 +60,13 @@ impl SourceContext {
         &'s self,
         derivation_text: &str,
     ) -> impl Iterator<Item = (Span, &'s Attachment)> + 's {
-        let mut cursor = self.stored_text_end(derivation_text);
+        self.attachment_spans_after(self.stored_text_end(derivation_text))
+    }
+
+    fn attachment_spans_after(
+        &self,
+        mut cursor: Option<usize>,
+    ) -> impl Iterator<Item = (Span, &Attachment)> {
         self.described()
             .map_while(move |(attachment, description)| {
                 let start = cursor?.checked_add(ATTACHMENT_BREAK.len())?;
@@ -71,17 +77,20 @@ impl SourceContext {
             })
     }
 
-    /// Whether `citation`, a span of `derivation_text`, quotes the stored text
-    /// or reaches into an attachment description.
-    ///
-    /// - "Look at this\n\na red bicycle", citation `a red bicycle` →
-    ///   `attachment`; citation `Look` → `utterance`.
+    /// The source fragment containing the entire citation in this context's
+    /// derivation text. Citations crossing a synthetic separator have no origin.
     #[must_use]
-    pub fn citation_origin(&self, derivation_text: &str, citation: Span) -> CitationOrigin {
-        match self.stored_text_end(derivation_text) {
-            Some(end) if citation.end() as usize > end => CitationOrigin::Attachment,
-            _ => CitationOrigin::Utterance,
+    pub fn citation_origin(&self, derivation_text: &str, citation: Span) -> Option<CitationOrigin> {
+        citation.slice(derivation_text).ok()?;
+        let stored_end = self.stored_text_end(derivation_text)?;
+        if citation.end() as usize <= stored_end {
+            return Some(CitationOrigin::Utterance);
         }
+        self.attachment_spans_after(Some(stored_end))
+            .any(|(fragment, _)| {
+                fragment.start() <= citation.start() && citation.end() <= fragment.end()
+            })
+            .then_some(CitationOrigin::Attachment)
     }
 
     /// The bytes the attachment descriptions add after the stored text.
@@ -116,7 +125,7 @@ mod tests {
         SourceContext::new(
             SourceContextParts {
                 created_at: None,
-                creator: Some(SourceIdentity::new("Nate".into()).unwrap()),
+                creator: Some(SourceIdentity::new("author".into()).unwrap()),
                 submitter: None,
                 audience: Vec::new(),
                 source: None,
@@ -175,19 +184,50 @@ mod tests {
         };
         assert_eq!(
             source.citation_origin(&derived, at("Results attached")),
-            CitationOrigin::Utterance
+            Some(CitationOrigin::Utterance)
         );
         assert_eq!(
             source.citation_origin(&derived, at("torn ACL in the left knee")),
-            CitationOrigin::Attachment
+            Some(CitationOrigin::Attachment)
         );
         assert_eq!(
             source.citation_origin(&derived, at("lab panel")),
-            CitationOrigin::Attachment
+            Some(CitationOrigin::Attachment)
         );
         assert_eq!(
             derived.len(),
             text.len() + "\n\nMRI scan: torn ACL in the left knee\n\nlab panel".len()
         );
+    }
+
+    #[test]
+    fn a_citation_has_no_origin_across_source_boundaries() {
+        let text = "record α";
+        for count in 1..=5 {
+            let descriptions: Vec<_> = (0..count).map(|index| format!("entry β{index}")).collect();
+            let mut supplied = vec![" "];
+            supplied.extend(descriptions.iter().map(String::as_str));
+            let source = shared(text, &supplied);
+            let derived = source.derivation_text(text);
+            let mut previous_end = text.len() as u32;
+            for (fragment, _) in source.attachment_spans(&derived) {
+                assert_eq!(
+                    source.citation_origin(&derived, fragment),
+                    Some(CitationOrigin::Attachment)
+                );
+                for citation in [
+                    Span::new(previous_end, fragment.start()).unwrap(),
+                    Span::new(previous_end - 1, fragment.end()).unwrap(),
+                    Span::new(fragment.start() - 1, fragment.end()).unwrap(),
+                ] {
+                    assert_eq!(
+                        source.citation_origin(&derived, citation),
+                        None,
+                        "{citation:?}"
+                    );
+                }
+                previous_end = fragment.end();
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@ fn held_fact(quote: &str, who: &str) -> Value {
     row
 }
 
-/// Composes `text` written by Nate with `descriptions` attached, over the
+/// Composes the author's `text` with `descriptions` attached, over the
 /// memory's derivation text; returns the composition and that text.
 fn compose_shared(
     text: &str,
@@ -32,7 +32,7 @@ fn compose_shared(
         SourceContextParts {
             created_at: None,
             creator: Some(
-                brain_core::nodes::source_context::SourceIdentity::new("Nate".into()).unwrap(),
+                brain_core::nodes::source_context::SourceIdentity::new("author".into()).unwrap(),
             ),
             submitter: None,
             audience: Vec::new(),
@@ -121,7 +121,7 @@ fn a_fact_shown_only_in_a_photo_caption_is_extracted_as_shared_by_the_author() {
     let (output, derived) = compose_shared(
         text,
         &["a photo of a red bicycle"],
-        json!({"assertions": [held_fact("a red bicycle", "Nate")]}),
+        json!({"assertions": [held_fact("a red bicycle", "author")]}),
     );
     let parts = only_fact(&output);
     assert_eq!(quoted(parts, &derived), "a red bicycle");
@@ -148,7 +148,7 @@ fn the_authors_own_words_beside_a_caption_stay_stated() {
     let (output, derived) = compose_shared(
         text,
         &["a photo of a red bicycle"],
-        json!({"assertions": [held_fact("I bought a bike today", "Nate")]}),
+        json!({"assertions": [held_fact("I bought a bike today", "author")]}),
     );
     let parts = only_fact(&output);
     assert_eq!(quoted(parts, &derived), "I bought a bike today");
@@ -164,7 +164,7 @@ fn a_memory_without_attachments_composes_over_its_stored_text_alone() {
     let (output, derived) = compose_shared(
         text,
         &[],
-        json!({"assertions": [held_fact("I bought a bike today", "Nate")]}),
+        json!({"assertions": [held_fact("I bought a bike today", "author")]}),
     );
     assert_eq!(derived, text);
     let parts = only_fact(&output);
@@ -173,4 +173,39 @@ fn a_memory_without_attachments_composes_over_its_stored_text_alone() {
         .attribution
         .iter()
         .all(|step| step.basis == AttributionBasis::Stated));
+}
+
+#[test]
+fn a_composed_fact_requires_one_source_fragment() {
+    for count in 2..=5 {
+        let text = format!("record α{count}");
+        let descriptions: Vec<_> = (0..count).map(|index| format!("entry β{index}")).collect();
+        let supplied: Vec<_> = descriptions.iter().map(String::as_str).collect();
+        let across_record = format!("{text}\n\n{}", supplied[0]);
+        let across_attachments = format!("{} {}", supplied[0], supplied[1]);
+        let (output, derived) = compose_shared(
+            &text,
+            &supplied,
+            json!({"assertions": [
+                held_fact(&across_record, "operator"),
+                held_fact(&across_attachments, "operator"),
+                held_fact(supplied[1], "operator"),
+            ]}),
+        );
+        assert_eq!(rejections(&output), [ComposeReason::MalformedCitation; 2]);
+        let [first, second, row] = output.as_slice() else {
+            panic!("one candidate per proposed fact");
+        };
+        for (index, rejected) in [first, second].into_iter().enumerate() {
+            let CandidateOutcome::Rejected(refusal) = &rejected.outcome else {
+                panic!("the synthetic quotation must be refused");
+            };
+            assert_eq!(refusal.path().to_string(), format!("facts[{index}].quote"));
+        }
+        let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+            panic!("the single-fragment fact must survive");
+        };
+        assert_eq!(quoted(candidate.parts(), &derived), supplied[1]);
+        assert_eq!(candidate.parts().attribution, shared_by_creator());
+    }
 }

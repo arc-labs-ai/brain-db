@@ -825,6 +825,12 @@ impl Fact {
             .locate(&self.quote, &[scope])
             .map_err(|reason| quote.refuse(reason))?;
         let span = found.span();
+        let origin = input
+            .source()
+            .map_or(Some(CitationOrigin::Utterance), |source| {
+                source.citation_origin(input.memory_text(), span)
+            })
+            .ok_or_else(|| quote.refuse(ComposeReason::MalformedCitation))?;
         if found.normalized() {
             diagnostics.push((AdmissionDiagnosticKind::QuoteNormalized, quote));
         }
@@ -892,6 +898,7 @@ impl Fact {
         let attribution = self.source.bind(
             self.basis,
             input.source(),
+            origin,
             span,
             &evidence,
             path.field(Source)?,
@@ -1965,15 +1972,12 @@ impl Attribution {
         self,
         basis: Basis,
         source: Option<&SourceContext>,
+        origin: CitationOrigin,
         fact_span: Span,
         evidence: &Evidence<'_, '_>,
         path: FactFieldPath,
     ) -> Result<Vec<CandidateAttribution>, ComposeRefusal> {
-        // A fact quoted from an attachment's description is what the creator
-        // shared, held by the creator whoever the description names.
-        if source.is_some_and(|source| {
-            source.citation_origin(evidence.text, fact_span) == CitationOrigin::Attachment
-        }) {
+        if origin == CitationOrigin::Attachment {
             return Ok(vec![CandidateAttribution {
                 agent: CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
                 span: None,
