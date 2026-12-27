@@ -817,8 +817,7 @@ fn reduction(mut plan: &RowPlan) -> Result<ReductionRequirement, RowPlanError> {
         group: Box::new([]),
         aggregates: Box::new([]),
     };
-    loop {
-        let [input] = plan.inputs() else { break };
+    while let [input] = plan.inputs() {
         let fields = |vars: &[Var]| -> Result<Box<[Field]>, RowPlanError> {
             vars.iter()
                 .map(|var| {
