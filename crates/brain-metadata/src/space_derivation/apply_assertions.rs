@@ -192,11 +192,8 @@ pub fn apply_prepared_assertion_set(
             .filter(|row| matches!(row.disposition, AdmissionDisposition::Dropped(_)))
             .count() as u32;
     }
-    // An entity this derivation creates is named by its creation spelling:
-    // that spelling is its first sighting, and every other spelling the
-    // memory cites for it is seen one instant later, so it renders as an alias.
-    // A spelling ranks among the entity's spellings by the instant the memory
-    // was accepted and its write's origin, whichever derivation commits first.
+    // A new entity's creation spelling sorts before its aliases in the same
+    // publication. Sightings order spellings by accepted write and claim ordinal.
     let mut created_here = HashSet::new();
     let sighted = |ordinal: u32| MentionOrder::Origin {
         written_at_unix_nanos: source.ingested_at,
@@ -206,20 +203,18 @@ pub fn apply_prepared_assertion_set(
     // entity; a declared actor's mention only names the entity.
     let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>, mentioned: bool| {
         ownership.before_mention(txn, mention.entity)?;
-        let mention_at = |spelling: &str, recorded_at_unix_nanos| MentionWrite {
+        let mention_write = |spelling: &str| MentionWrite {
             subject: derivation.subject,
             session: derivation.session,
             memory_id: memory,
-            recorded_at_unix_nanos,
+            recorded_at_unix_nanos: at,
             payload: MentionPayload::named(spelling.to_owned()),
         };
-        let mention_write = |spelling: &str| mention_at(spelling, at);
         let other_spelling = |entity: EntityId, spelling: &str, created: &HashSet<EntityId>| {
-            if created.contains(&entity) {
-                (mention_at(spelling, at.saturating_add(1)), sighted(1))
-            } else {
-                (mention_at(spelling, at), sighted(0))
-            }
+            (
+                mention_write(spelling),
+                sighted(u32::from(created.contains(&entity))),
+            )
         };
         if let Some(creation) = &mention.creation {
             let first_here = created_here.insert(mention.entity);

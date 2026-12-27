@@ -15,7 +15,9 @@ use crate::tables::entity_mention::{
     citations_for_mention_bounds, mentions_of_entity_bounds, EntityMentionRow, MentionCitationRow,
     MentionKeyError, MentionPayload, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use crate::{RowScope, VersionDisposition, VersionId, VersionRow, VersionStoreError};
+use crate::{
+    RecordedSelection, RowScope, VersionDisposition, VersionId, VersionRow, VersionStoreError,
+};
 
 /// Entity equality within a read pin compares these scoped keys.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -269,6 +271,7 @@ impl ScopedRead<'_> {
         let mut spellings = mentions.range(lo..=hi)?;
         let mut missing = None;
         let mut unordered = false;
+        let historical = !matches!(self.coordinates().recorded(), RecordedSelection::Current(_));
         loop {
             budget.charge()?;
             let Some((key, spelling)) = spellings.next().transpose()? else {
@@ -343,7 +346,7 @@ impl ScopedRead<'_> {
                 };
                 let recorded_at = citation.recorded_at_unix_nanos();
                 if citation.is_archived()
-                    || recorded_at > record.recorded_at()
+                    || (historical && recorded_at > record.recorded_at())
                     || !(self.admission.contributor)(subject, citation.session())
                 {
                     continue;
