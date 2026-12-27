@@ -2590,7 +2590,11 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         }
         let bytes = self.charge(&input);
         let tenant = self.tenant(lane.target, &input);
-        let Some(permits) = self.permits.acquire(&tenant, bytes).await else {
+        let Ok(permits) = self
+            .permits
+            .acquire_until(&tenant, bytes, self.horizon)
+            .await
+        else {
             return SpaceTaskResult::Deferred;
         };
         drop(turn);
@@ -2946,10 +2950,9 @@ struct SpaceStageTimeouts {
 }
 
 impl SpaceStageTimeouts {
-    /// Each composition request may spend one provider read-idle bound waiting
-    /// for its answer to start (admission, provider retries, first byte) and
-    /// one streaming it; past that it fails with `Deadline` and its memory
-    /// takes the retry ladder.
+    /// The composition shares two provider read-idle bounds across admission,
+    /// all windows, and follow-up calls. A composition without a valid result
+    /// at that deadline takes the retry ladder.
     const DEFAULT: Self = Self {
         detect: Duration::from_secs(60),
         compose: brain_llm::PROVIDER_READ_IDLE.saturating_mul(2),
@@ -3816,15 +3819,9 @@ async fn recompose<'a, F: Fn() -> u64>(
     fresh: ActiveDerivationInput,
 ) -> SpaceSettle<'a> {
     let fresh = Rc::new(fresh);
-    let verdict = Box::pin(derive_space_member(
-        cycle,
-        target,
-        &fresh,
-        SpaceAttemptKind::Restatement,
-    ))
-    .await;
+    let verdict = restate_before_horizon(cycle, target, &fresh).await;
     let second = match verdict {
-        SpaceVerdict::Settle(member) => match (settle.1.stages(), member.stages()) {
+        Ok(SpaceVerdict::Settle(member)) => match (settle.1.stages(), member.stages()) {
             (
                 SpaceDerivationStages::Completed {
                     composed: first, ..
@@ -3850,6 +3847,46 @@ async fn recompose<'a, F: Fn() -> u64>(
     count_uncited_restatement(&fresh, &member, UncitedRestatement::StillUncited);
     let (_, _, timing) = settle;
     (fresh, *member, timing)
+}
+
+/// Optional offer refreshes finish within the run that admitted their original
+/// preparation. The owner can settle the first validated result on expiry.
+async fn restate_before_horizon<F: Fn() -> u64>(
+    cycle: &SpaceCycle<'_, F>,
+    target: SpaceDerivationTarget,
+    fresh: &ActiveDerivationInput,
+) -> Result<SpaceVerdict, ComposeFailure> {
+    let remaining = cycle.horizon.remaining();
+    if !remaining.is_zero() {
+        let result = async {
+            sleep(remaining).await;
+            Err(ComposeFailure::Deadline)
+        }
+        .or(async {
+            Ok(Box::pin(derive_space_member(
+                cycle,
+                target,
+                fresh,
+                SpaceAttemptKind::Restatement,
+            ))
+            .await)
+        })
+        .await;
+        if result.is_ok() {
+            return result;
+        }
+    }
+    cycle.port.observe_stage(
+        target,
+        fresh.memory_id(),
+        fresh.attempt().source_revision(),
+        TimingStage::Compose,
+        StageSample {
+            elapsed: remaining,
+            outcome: TimingOutcome::Deadline,
+        },
+    );
+    Err(ComposeFailure::Deadline)
 }
 
 /// Counts `member` as `outcome` when the composition it commits still states
@@ -17887,6 +17924,88 @@ define kind audit_entry {
             let mut offers = composer.offers.borrow().clone();
             offers.sort_unstable();
             assert_eq!(offers, vec![(1, 0), (2, 0), (2, 1)]);
+        }
+
+        #[test]
+        fn a_stalled_offer_refresh_cannot_hold_settlement_past_the_run_horizon() {
+            struct StalledRefresh {
+                inner: PropertyComposer,
+                refreshes: Cell<usize>,
+            }
+
+            impl ComposePort for StalledRefresh {
+                fn compose<'a>(
+                    &'a self,
+                    input: ComposeInput<'a>,
+                ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+                {
+                    if input.known_properties().as_slice().is_empty() {
+                        return self.inner.compose(input);
+                    }
+                    self.refreshes.set(self.refreshes.get() + 1);
+                    Box::pin(std::future::pending())
+                }
+            }
+
+            for (burst, budget) in [(2, 2), (4, 3), (5, 5), (7, 4), (9, 6), (11, 3)] {
+                let mut env = setup(None);
+                env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(budget));
+                env.worker.space_stage_timeouts.compose = Duration::from_secs(4);
+                let composer = Rc::new(StalledRefresh {
+                    inner: PropertyComposer {
+                        properties: BTreeMap::from([(1, "level"), (2, "level")]),
+                        ..PropertyComposer::default()
+                    },
+                    refreshes: Cell::new(0),
+                });
+                env.worker.space_composer = Some(composer.clone());
+                let rows: Vec<_> = (1..=burst)
+                    .map(|id| input_with_text(id, format!("Sensor measured level ({id})")))
+                    .collect();
+                let expected: std::collections::BTreeSet<_> =
+                    rows.iter().map(SpaceDerivationInput::memory_id).collect();
+                let first = rows[0].memory_id();
+                let second = rows[1].memory_id();
+                let port = FakePort::new(env.running.clone(), vec![(target(), rows)]);
+                let cell = brain_core::nodes::KnownProperties::new([
+                    brain_core::nodes::KnownProperty::new("Sensor", "level", Some("3")).unwrap(),
+                ]);
+                port.offers_after_commit
+                    .borrow_mut()
+                    .insert(first, (second, cell));
+                glommio::LocalExecutor::default().run(async {
+                    let report = futures_lite::future::or(
+                        run_space_phase(
+                            &env.worker,
+                            &env.ctx,
+                            port.as_ref(),
+                            CycleDeadline::new(Instant::now(), Duration::from_millis(300)),
+                            now_unix_nanos,
+                        ),
+                        async {
+                            glommio::timer::sleep(Duration::from_secs(2)).await;
+                            panic!("optional restatement held the lane beyond its horizon");
+                        },
+                    )
+                    .await;
+                    assert!(report.settled >= 2);
+                    assert_eq!(composer.refreshes.get(), 1);
+                    if !port.queued(target()).is_empty() {
+                        run_phase(&env, &port, now_unix_nanos).await;
+                    }
+                });
+                assert!(port.queued(target()).is_empty());
+                assert_eq!(env.worker.space_retries.lock().len, 0);
+                let committed = port.commits();
+                assert_eq!(committed.len(), expected.len());
+                assert_eq!(
+                    committed
+                        .into_iter()
+                        .map(|(id, _, _)| id)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    expected,
+                );
+            }
         }
 
         struct Env {

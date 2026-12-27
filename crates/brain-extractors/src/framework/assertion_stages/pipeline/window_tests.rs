@@ -62,6 +62,7 @@ struct Ledger {
     /// Windows in flight and windows answered when the follow-up started.
     followup_started: Cell<Option<(usize, usize)>>,
     answered: RefCell<Vec<usize>>,
+    deadlines: RefCell<Vec<Instant>>,
 }
 
 /// Answers window `i` of `WINDOWS` after `delay(i)` polls with one fact
@@ -90,6 +91,7 @@ impl ComposePort for WindowComposer<'_> {
                 None => None,
             };
             let ledger = self.ledger;
+            ledger.deadlines.borrow_mut().push(input.deadline());
             if input.followup().is_some() {
                 ledger
                     .followup_started
@@ -236,6 +238,18 @@ fn steady(_: usize) -> usize {
 /// The first window answers last.
 fn reversed(index: usize) -> usize {
     (WINDOWS - index) * 4
+}
+
+#[test]
+fn every_compose_window_and_followup_share_one_deadline() {
+    for parallelism in 1..=WINDOWS {
+        let ledger = Ledger::default();
+        let output = block_on(compose(&composer(parallelism, reversed, &ledger), true)).unwrap();
+        assert_eq!(output.as_slice().len(), WINDOWS);
+        let deadlines = ledger.deadlines.borrow();
+        assert_eq!(deadlines.len(), WINDOWS + 1);
+        assert!(deadlines.iter().all(|deadline| *deadline == deadlines[0]));
+    }
 }
 
 #[test]

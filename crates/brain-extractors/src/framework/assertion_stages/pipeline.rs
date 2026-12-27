@@ -326,7 +326,10 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     timeout: Duration,
     sleep: impl Fn(Duration) -> F,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
-    let first = compose_once(composer, input, limits, timeout, &sleep).await?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(ComposeFailure::LimitExceeded)?;
+    let first = compose_once(composer, input, limits, deadline, &sleep).await?;
     let misfiled = action_roles::misfiled_objects(&input, first.value().as_slice());
     if misfiled.is_empty() {
         return Ok(first);
@@ -335,7 +338,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         misfiled: &misfiled,
         ..input
     };
-    let second = compose_once(composer, again, limits, timeout, &sleep).await;
+    let second = compose_once(composer, again, limits, deadline, &sleep).await;
     Ok(action_roles::settle(&input, first, second))
 }
 
@@ -343,7 +346,7 @@ async fn compose_once<F: Future<Output = ()>>(
     composer: &dyn ComposePort,
     input: ComposeInput<'_>,
     limits: ComposeWindowLimits,
-    timeout: Duration,
+    deadline: Instant,
     sleep: &impl Fn(Duration) -> F,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
     if input.is_windowed() {
@@ -393,7 +396,7 @@ async fn compose_once<F: Future<Output = ()>>(
             ..input
         };
         async move {
-            let reply = request(composer, unit, timeout, sleep, index, window_count).await;
+            let reply = request(composer, unit, deadline, sleep, index, window_count).await;
             (index, span, reply)
         }
     };
@@ -470,7 +473,7 @@ async fn compose_once<F: Future<Output = ()>>(
             let result = request(
                 composer,
                 followup,
-                timeout,
+                deadline,
                 sleep,
                 window_count,
                 window_count + 1,
@@ -645,7 +648,7 @@ fn uncovered(
 async fn request<F: Future<Output = ()>>(
     composer: &dyn ComposePort,
     input: ComposeInput<'_>,
-    timeout: Duration,
+    deadline: Instant,
     sleep: &impl Fn(Duration) -> F,
     window: usize,
     window_count: usize,
@@ -661,12 +664,12 @@ async fn request<F: Future<Output = ()>>(
         .map(|obs| obs.timing.sample(Stage::LocateValidate).elapsed);
     let _compose = input.observation.map(|_| InFlight::Compose.reserve(1));
     let started = Instant::now();
-    let Some(deadline) = started.checked_add(timeout) else {
+    if started >= deadline {
         if let Some(timer) = timer {
-            timer.finish(Outcome::Failed);
+            timer.finish(Outcome::Deadline);
         }
-        return Err(ComposeFailure::LimitExceeded);
-    };
+        return Err(ComposeFailure::Deadline);
+    }
     let diagnostics = input
         .failure_observer
         .map(|_| ProviderCallDiagnostics::new(input.memory_text()));
