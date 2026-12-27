@@ -6,13 +6,15 @@
 use std::collections::BTreeSet;
 
 use brain_core::nodes::Polarity;
-use brain_protocol::ops::memory::{PremiseWire, RecallRelevanceWire, RecallTraceLane};
+use brain_protocol::ops::memory::{
+    EventOperatorWire, EventResultWire, PremiseWire, RecallRelevanceWire, RecallTraceLane,
+};
 use brain_protocol::{
     ClaimStateWire, EntityListRequest, EntityView, MemoryInspectRequest, RecallDegradedWire,
     RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest,
     RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, RequestBody,
-    ResponseBody, StatementHistoryRequest, StatementListRequest, StatementObjectWire,
-    StatementView, ValidityFilterWire,
+    ResolvedCell, ResponseBody, StatementHistoryRequest, StatementListRequest, StatementObjectWire,
+    StatementView, ValidityFilterWire, WantWire,
 };
 use serde_json::Value;
 
@@ -509,5 +511,30 @@ impl Lab {
             ResponseBody::Recall(frame) => Recalled { frame },
             other => panic!("RECALL {cue:?} failed: {other:?}"),
         }
+    }
+}
+
+impl Lab {
+    pub async fn recall_cell(&mut self, cell: ResolvedCell, cutoff: Option<u64>) -> Recalled {
+        let mut request = recall_request(SPACE, "");
+        request.want = Some(WantWire::Set);
+        request.resolved_cell = Some(cell);
+        request.as_of_record_time_unix_nanos = cutoff;
+        self.recall_with(request).await
+    }
+
+    pub async fn recall_event(&mut self, operator: EventOperatorWire) -> EventResultWire {
+        let mut request = recall_request(SPACE, "");
+        request.event_operator = Some(operator);
+        let result = self.recall_with(request).await.frame;
+        assert!(
+            result.claims.is_empty(),
+            "evidence projection: event response contains claims"
+        );
+        assert!(
+            result.cell.is_none(),
+            "evidence projection: event response contains a cell"
+        );
+        result.event_result.expect("native event result")
     }
 }

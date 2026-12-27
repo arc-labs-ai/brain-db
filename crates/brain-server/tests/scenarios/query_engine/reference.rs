@@ -21,6 +21,7 @@ pub enum Operation {
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     operations: Vec<(u64, Operation)>,
+    entries: Vec<Entry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,4 +98,382 @@ impl Log {
 
 pub fn distinct_endpoints(paths: &[Path]) -> BTreeSet<Key> {
     paths.iter().map(|path| path.endpoint).collect()
+}
+
+/// Logical fixture keys are allocated before any database writes.
+pub type Id = u32;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Value {
+    Entity(Id),
+    Integer(i64),
+    Text(String),
+    Null,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimeAxis {
+    Asserted,
+    Said,
+    Event,
+    Valid,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimeFilter {
+    pub axis: TimeAxis,
+    pub start: i64,
+    pub end: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    pub asserted: Option<i64>,
+    pub said: Option<i64>,
+    pub event: Option<i64>,
+    pub valid_from: Option<i64>,
+    pub valid_until: Option<i64>,
+}
+
+impl Times {
+    fn valid_at(self, at: i64) -> bool {
+        self.valid_from.is_none_or(|start| start <= at)
+            && self.valid_until.is_none_or(|end| at < end)
+    }
+
+    fn matches(self, filter: TimeFilter) -> bool {
+        let instant = match filter.axis {
+            TimeAxis::Asserted => self.asserted,
+            TimeAxis::Said => self.said,
+            TimeAxis::Event => self.event,
+            TimeAxis::Valid => {
+                return self.valid_until.is_none_or(|end| filter.start < end)
+                    && self.valid_from.is_none_or(|start| start < filter.end);
+            }
+        };
+        instant.is_some_and(|at| filter.start <= at && at < filter.end)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Fact {
+    pub id: Id,
+    pub subject: Id,
+    pub object: Value,
+    pub predicate: Id,
+    pub times: Times,
+    pub affirmative: bool,
+    pub asserted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Write {
+    Entity(Id),
+    Alias { entity: Id, spelling: String },
+    Redirect { from: Id, to: Id },
+    Memory { id: Id, said: Option<i64> },
+    Custody { memory: Id, admitted: bool },
+    Fact(Fact),
+    Source { fact: Id, memory: Id },
+    Retract(Id),
+    Floor(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Publication {
+    Committed(u64),
+    Pending(Id),
+    Aborted,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub scope: Id,
+    pub version: u64,
+    pub publication: Publication,
+    pub write: Write,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pin {
+    pub scope: Id,
+    pub record: u64,
+    pub valid: i64,
+    pub pending: Option<Id>,
+}
+
+impl Pin {
+    fn includes(self, entry: &Entry) -> bool {
+        entry.scope == self.scope
+            && match entry.publication {
+                Publication::Committed(at) => at <= self.record,
+                Publication::Pending(tx) => self.pending == Some(tx),
+                Publication::Aborted => false,
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Hop {
+    pub predicate: Option<Id>,
+    pub reverse: bool,
+    pub time: Option<TimeFilter>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Proof {
+    pub occurrence: usize,
+    pub scope: Id,
+    pub fact: Id,
+    pub fact_version: u64,
+    pub source: Id,
+    pub source_version: u64,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Answer {
+    pub value: Value,
+    pub proof: Vec<Proof>,
+}
+
+#[derive(Debug)]
+pub struct Answers {
+    rows: Vec<Answer>,
+}
+
+impl Answers {
+    pub fn rows(&self) -> &[Answer] {
+        &self.rows
+    }
+
+    pub fn members(&self) -> BTreeSet<&Value> {
+        self.rows.iter().map(|row| &row.value).collect()
+    }
+
+    /// An identical proved row occupies one stable position after reduction.
+    pub fn page(&self, after: Option<&Answer>, size: usize) -> Vec<&Answer> {
+        let start = after.map_or(0, |row| {
+            self.rows.partition_point(|candidate| candidate <= row)
+        });
+        let mut page = Vec::new();
+        for row in &self.rows[start..] {
+            if page.len() == size {
+                break;
+            }
+            if page.last() != Some(&row) {
+                page.push(row);
+            }
+        }
+        page
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Binding {
+    Missing,
+    Unique(Id),
+    Ambiguous(BTreeSet<Id>),
+}
+
+#[derive(Default)]
+pub struct View<'a> {
+    entities: BTreeSet<Id>,
+    aliases: BTreeMap<&'a str, Vec<Id>>,
+    redirects: BTreeMap<Id, Id>,
+    facts: BTreeMap<Id, (u64, &'a Fact)>,
+    sources: BTreeMap<Id, BTreeSet<Id>>,
+    memories: BTreeMap<Id, (u64, Option<i64>)>,
+    revoked: BTreeSet<Id>,
+}
+
+impl Log {
+    pub fn record(&mut self, entry: Entry) {
+        assert!(self
+            .entries
+            .last()
+            .is_none_or(|last| last.version < entry.version));
+        self.entries.push(entry);
+    }
+
+    /// Current custody and retention can revoke access to an otherwise visible past image.
+    pub fn view(&self, pin: Pin) -> Option<View<'_>> {
+        let mut view = View::default();
+        for entry in &self.entries {
+            if entry.scope == pin.scope && matches!(entry.publication, Publication::Committed(_)) {
+                match entry.write {
+                    Write::Floor(floor) if pin.record < floor => return None,
+                    Write::Custody { memory, admitted } => {
+                        if admitted {
+                            view.revoked.remove(&memory);
+                        } else {
+                            view.revoked.insert(memory);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !pin.includes(entry) {
+                continue;
+            }
+            match &entry.write {
+                Write::Entity(entity) => {
+                    view.entities.insert(*entity);
+                }
+                Write::Alias { entity, spelling } => {
+                    view.aliases.entry(spelling).or_default().push(*entity);
+                }
+                Write::Redirect { from, to } => {
+                    view.redirects.insert(*from, *to);
+                }
+                Write::Memory { id, said } => {
+                    view.memories.insert(*id, (entry.version, *said));
+                }
+                Write::Fact(fact) => {
+                    view.facts.insert(fact.id, (entry.version, fact));
+                }
+                Write::Source { fact, memory } => {
+                    view.sources.entry(*fact).or_default().insert(*memory);
+                }
+                Write::Retract(fact) => {
+                    view.facts.remove(fact);
+                    view.sources.remove(fact);
+                }
+                Write::Custody { .. } | Write::Floor(_) => {}
+            }
+        }
+        Some(view)
+    }
+
+    pub fn answers(&self, pin: Pin, start: Id, alternatives: &[Vec<Hop>]) -> Option<Answers> {
+        let view = self.view(pin)?;
+        let mut answers = Vec::new();
+        if let Some(start) = view.canonical(start) {
+            for hops in alternatives {
+                view.scan(
+                    pin,
+                    hops,
+                    &Value::Entity(start),
+                    &mut vec![start],
+                    &[],
+                    &mut answers,
+                );
+            }
+        }
+        answers.sort();
+        Some(Answers { rows: answers })
+    }
+}
+
+impl View<'_> {
+    fn canonical(&self, mut entity: Id) -> Option<Id> {
+        let mut seen = BTreeSet::new();
+        while let Some(next) = self.redirects.get(&entity) {
+            if !seen.insert(entity) {
+                return None;
+            }
+            entity = *next;
+        }
+        self.entities.contains(&entity).then_some(entity)
+    }
+
+    /// The request supplies its admitted spelling variants and their interpretation is
+    /// resolved independently of which facts happen to match.
+    pub fn bind(&self, variants: &[&str]) -> Binding {
+        let candidates: BTreeSet<_> = variants
+            .iter()
+            .filter_map(|spelling| self.aliases.get(spelling))
+            .flatten()
+            .filter_map(|&entity| self.canonical(entity))
+            .collect();
+        match candidates.len() {
+            0 => Binding::Missing,
+            1 => Binding::Unique(*candidates.first().unwrap()),
+            _ => Binding::Ambiguous(candidates),
+        }
+    }
+
+    fn scan(
+        &self,
+        pin: Pin,
+        hops: &[Hop],
+        at: &Value,
+        visited: &mut Vec<Id>,
+        proof: &[Proof],
+        answers: &mut Vec<Answer>,
+    ) {
+        let Some((hop, rest)) = hops.split_first() else {
+            answers.push(Answer {
+                value: at.clone(),
+                proof: proof.to_vec(),
+            });
+            return;
+        };
+        for &(version, fact) in self.facts.values() {
+            if !fact.affirmative
+                || !fact.asserted
+                || !fact.times.valid_at(pin.valid)
+                || hop
+                    .predicate
+                    .is_some_and(|predicate| fact.predicate != predicate)
+            {
+                continue;
+            }
+            let Some(subject) = self.canonical(fact.subject) else {
+                continue;
+            };
+            let subject = Value::Entity(subject);
+            let object = match &fact.object {
+                Value::Entity(id) => {
+                    let Some(canonical) = self.canonical(*id) else {
+                        continue;
+                    };
+                    Value::Entity(canonical)
+                }
+                literal => literal.clone(),
+            };
+            let (from, to) = if hop.reverse {
+                (&object, &subject)
+            } else {
+                (&subject, &object)
+            };
+            if from != at {
+                continue;
+            }
+            if matches!(to, Value::Entity(id) if visited.contains(id)) {
+                continue;
+            }
+            let occurrence = visited.len();
+            let sources: Vec<_> = self
+                .sources
+                .get(&fact.id)
+                .into_iter()
+                .flatten()
+                .filter_map(|memory| {
+                    let &(source_version, said) = self.memories.get(memory)?;
+                    let times = Times { said, ..fact.times };
+                    (!self.revoked.contains(memory)
+                        && hop.time.is_none_or(|filter| times.matches(filter)))
+                    .then_some(Proof {
+                        occurrence,
+                        scope: pin.scope,
+                        fact: fact.id,
+                        fact_version: version,
+                        source: *memory,
+                        source_version,
+                    })
+                })
+                .collect();
+            if sources.is_empty() {
+                continue;
+            }
+            let ordered = [proof, &sources].concat();
+            if let Value::Entity(id) = to {
+                visited.push(*id);
+                self.scan(pin, rest, to, visited, &ordered, answers);
+                visited.pop();
+            } else if rest.is_empty() {
+                self.scan(pin, rest, to, visited, &ordered, answers);
+            }
+        }
+    }
 }

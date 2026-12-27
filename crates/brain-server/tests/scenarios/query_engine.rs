@@ -1,6 +1,10 @@
 //! The reference consumes the generated writes. The executor sees only the
 //! database and the admitted storage cursor.
 
+#[path = "query_engine/generated.rs"]
+mod generated;
+#[path = "query_engine/read_path_properties.rs"]
+mod read_path_properties;
 #[path = "query_engine/reference.rs"]
 mod reference;
 
@@ -27,14 +31,13 @@ use brain_planner::query::{
 };
 use brain_protocol::{
     EvidenceRefWire, RequestBody, ResolvedCell, ResponseBody, StatementCreateRequest,
-    StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
+    StatementKindWire, StatementObjectWire, StatementValueWire,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use redb::ReadableTableMetadata;
 
 use crate::harness::lab::{PausedLab, WRITE_DEADLINE};
-use crate::harness::reads::recall_request;
 use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup, Written, OTHER, SPACE};
 use reference::{Citation, Edge, Key, Log, Operation, Path};
 
@@ -545,14 +548,15 @@ fn pinned<T>(
 }
 
 async fn native_cell(lab: &mut Lab, edge: Edge, predicate: &str, cutoff: Option<u64>) {
-    let mut request = recall_request(SPACE, "");
-    request.want = Some(WantWire::Set);
-    request.resolved_cell = Some(ResolvedCell {
-        subject: edge.from,
-        predicate: predicate.into(),
-    });
-    request.as_of_record_time_unix_nanos = cutoff;
-    let observed = lab.recall_with(request).await;
+    let observed = lab
+        .recall_cell(
+            ResolvedCell {
+                subject: edge.from,
+                predicate: predicate.into(),
+            },
+            cutoff,
+        )
+        .await;
     let first = observed
         .frame
         .claims
