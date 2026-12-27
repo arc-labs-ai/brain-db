@@ -1946,7 +1946,17 @@ impl RecallEvidence {
         hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
         walk: Option<RecalledWalk>,
     ) -> Self {
-        let mut evidence = Self::default();
+        Self::default().with_optional(read, work, hits, walk)
+    }
+
+    pub fn with_optional<'h>(
+        self,
+        read: &ResidentRecallRead<'_>,
+        work: Option<(&RankedRecallWork, crate::query::QueryScope)>,
+        hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
+        walk: Option<RecalledWalk>,
+    ) -> Self {
+        let mut evidence = self;
         let mut reader = match EvidenceReader::open(read) {
             Ok(reader) => reader,
             Err(error) => {
@@ -1958,10 +1968,18 @@ impl RecallEvidence {
                 return evidence;
             }
         };
-        if let Err(error) = reader.hit_claims(hits, &mut evidence.claims) {
-            tracing::warn!(error = %error, "recall claims unreadable; claims omitted");
-            evidence.claims.clear();
-            evidence.omitted.claims = true;
+        reader.labels = std::mem::take(&mut evidence.labels);
+        let mut claims = HashMap::new();
+        match reader.hit_claims(hits, &mut claims) {
+            Ok(()) => {
+                for (statement, claim) in claims {
+                    evidence.claims.entry(statement).or_insert(claim);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "recall claims unreadable; claims omitted");
+                evidence.omitted.claims = true;
+            }
         }
         if let Some((work, scope)) = work {
             match recall_sets(read, scope, work)
@@ -1999,6 +2017,96 @@ impl RecallEvidence {
         }
         evidence.labels = reader.labels;
         evidence
+    }
+
+    pub fn required(
+        read: &ResidentRecallRead<'_>,
+        hits: &mut [super::ResidentMemoryHit],
+        witnesses: impl IntoIterator<Item = crate::query::Witness>,
+    ) -> RecallResult<Self> {
+        let mut reader = EvidenceReader::open(read)?;
+        let mut evidence = Self::default();
+        let by_id: HashMap<_, _> = hits
+            .iter()
+            .enumerate()
+            .map(|(at, hit)| (hit.row.memory_id(), at))
+            .collect();
+        for witness in witnesses {
+            let source = witness
+                .source()
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            let memory = MemoryId::from_be_bytes(source.id);
+            let index = *by_id
+                .get(&memory)
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            let hit = &mut hits[index];
+            reader
+                .labels
+                .ordinals
+                .insert(memory, hit.row.session_ordinal());
+            let statement = StatementId::from_bytes(witness.row().id);
+            if hit
+                .matched_statements
+                .iter()
+                .any(|matched| matched.statement == statement)
+            {
+                continue;
+            }
+            if hit.matched_statements.len() >= brain_protocol::ops::memory::MAX_HIT_CLAIMS {
+                return Err(QueryExecutionError::InvalidRecallPlan);
+            }
+            let claim = reopen_proof_claim(
+                read.scoped(),
+                witness.row(),
+                Some(memory),
+                &mut read.cursor_budget(0, usize::MAX),
+            )
+            .map_err(index_error)?;
+            let mut claim = reader
+                .describe_claim(claim, memory)?
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            let subject = claim
+                .holder
+                .and_then(|holder| reader.labels.entity(holder))
+                .and_then(|entity| entity.name.clone())
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            let relation = reader
+                .labels
+                .relation(claim.predicate)
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            let (mut object_label, object) = claim_object_display(&claim.value);
+            if let Some(name) = object
+                .and_then(|id| reader.labels.entity(id))
+                .and_then(|entity| entity.name.as_ref())
+            {
+                object_label.clone_from(name);
+            }
+            let text = authored_fact_text(&subject, &relation.label, &object_label, claim.polarity);
+            hit.matched_statements.push(MatchedStatement {
+                statement,
+                text,
+                subject,
+                event_at_unix_nanos: claim.event_at_unix_nanos,
+                polarity: brain_protocol::ops::statement::polarity_to_wire(claim.polarity),
+            });
+            hit.statement_supported = true;
+            // The displayed claim names the exact source selected by the proof.
+            claim.sources.clear();
+            claim.sources.push(memory);
+            claim.source_count = 1;
+            evidence
+                .claims
+                .entry(statement)
+                .and_modify(|held| {
+                    if !held.sources.contains(&memory) {
+                        held.sources.push(memory);
+                        held.source_count += 1;
+                    }
+                })
+                .or_insert(claim);
+        }
+        evidence.labels = reader.labels;
+        Ok(evidence)
     }
 
     /// The recall's graph walk; `None` when it walked none.

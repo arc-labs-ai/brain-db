@@ -739,6 +739,7 @@ pub struct ResidentRecall {
     ivf_offer: Option<IvfOffer>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
+    proof_authorization: [u8; 32],
     /// When preparation began; a served recall's latency runs from here.
     started: Instant,
     metrics: Arc<crate::QueryMetrics>,
@@ -1179,6 +1180,13 @@ impl ResidentRecall {
         } else {
             (None, CueEmbedReport::default())
         };
+        let key = caller.key_id().map_or([0; 16], |key| *key.as_bytes());
+        let actor = caller
+            .delegated_subject
+            .map_or(caller.user_id, brain_core::SubjectId::to_bytes);
+        let mut proof_authorization = [0; 32];
+        proof_authorization[..key.len()].copy_from_slice(&key);
+        proof_authorization[key.len()..].copy_from_slice(&actor);
         Ok(Self {
             request: req,
             claim,
@@ -1187,6 +1195,7 @@ impl ResidentRecall {
             statement_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
             memory_retriever: Some(Arc::clone(&ctx.lexical_retriever)),
             trace_identity: None,
+            proof_authorization,
             occurrence_names: None,
             statement_vectors: None,
             answered_questions: None,
@@ -1668,6 +1677,7 @@ impl PlannedResidentRecall {
             .recall_inputs(facet)
             .with_eligibility(identity, &eligible)
             .with_hit_row_projector(&project_hit)
+            .with_proof_authorization(recall.proof_authorization)
             .read_at(now)
             .with_salience_floor(req.salience_floor)
             .with_text(req.include_text)
@@ -1738,6 +1748,7 @@ impl PlannedResidentRecall {
                 prepared,
             )
             .map_err(map_error)?;
+        let required_evidence_complete = output.required_evidence_complete();
         let claim_outcome = output.take_claim();
         let evidence = output.take_evidence();
         let relevance = output.relevance();
@@ -1942,6 +1953,9 @@ impl PlannedResidentRecall {
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
+        if required_evidence_complete == Some(false) {
+            frame.evidence_complete = false;
+        }
         let walk_deadline = wire_evidence::attach_paths(&mut frame, &evidence);
         frame.degraded = recall_degraded(
             recall.cue_embed.semantic_unavailable,
@@ -4617,6 +4631,7 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
+            proof_authorization: [0; 32],
             started: Instant::now(),
             metrics: Arc::default(),
         };
@@ -4695,6 +4710,7 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
+            proof_authorization: [0; 32],
             started: Instant::now(),
             metrics: Arc::default(),
         }

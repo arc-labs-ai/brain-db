@@ -23,6 +23,7 @@ pub use event::{
 
 use brain_core::{EntityId, EntityTypeId, PredicateId};
 
+use super::slots::{GroundedChain, GroundedHop};
 use super::{
     AnswerTypeCandidate, BindingCandidates, BindingStop, BindingUnavailable, GroundedCell, LinkEnd,
     RecallSlotStatus, RecallSlots, RecallTimeConstraint, SaidAtWindow, SlotIntent, SlotResolution,
@@ -198,18 +199,22 @@ impl RecallInputs<'_> {
             until: self.until,
         };
         let outcome = if eligible {
-            binder.required(self.slots.intent(scope)?, record_as_of)?
+            match self.slots.intent(scope)? {
+                SlotIntent::Chain(_) if !self.paths => BindingOutcome::RankedDiscovery,
+                intent => binder.required(intent, record_as_of)?,
+            }
         } else {
             BindingOutcome::RankedDiscovery
         };
         binder.work = self.work;
+        let cue = if eligible && !matches!(outcome, BindingOutcome::Bound(_)) {
+            binder.cue(self.slots, self.paths)?
+        } else {
+            CueProjection::Ranked
+        };
         Ok(BoundRecall {
             outcome,
-            cue: if eligible {
-                binder.cue(self.slots, self.paths)?
-            } else {
-                CueProjection::Ranked
-            },
+            cue,
             said_at: self
                 .said_at
                 .filter(|_| eligible)
@@ -405,25 +410,27 @@ impl Binder {
         record_as_of: Option<u64>,
     ) -> Result<BindingOutcome, RowPlanError> {
         Ok(match intent {
-            SlotIntent::Grounded(_) if record_as_of.is_some() => {
+            SlotIntent::Grounded(_) | SlotIntent::Chain(_) if record_as_of.is_some() => {
                 BindingOutcome::Unavailable(BindingUnavailable::HistoricalVocabulary)
             }
             SlotIntent::Grounded(cell) => {
-                if cell.scope() != self.scope {
-                    return Err(RowPlanError::ScopeMismatch);
-                }
-                let work = 1;
-                if Instant::now() >= self.until {
-                    BindingOutcome::Stopped(BindingStop::Plan(SlotStop::Deadline))
-                } else if !self.spend(work) {
-                    let reason = if Instant::now() >= self.until {
-                        SlotStop::Deadline
-                    } else {
-                        SlotStop::WorkLimit
-                    };
-                    BindingOutcome::Stopped(BindingStop::Plan(reason))
-                } else {
-                    BindingOutcome::Bound(Arc::new(self.grounded_cell(cell)?))
+                self.admit(cell.scope(), 1, |binder| binder.grounded_cell(cell))?
+            }
+            SlotIntent::Chain(chain) => {
+                let inverse_sites = chain
+                    .hops()
+                    .iter()
+                    .filter(|hop| hop.inverse.is_some())
+                    .count();
+                let arms = 1_usize.checked_shl(inverse_sites as u32);
+                match arms.and_then(|arms| {
+                    arms.checked_mul(chain.hops().len())
+                        .map(|work| (arms, work))
+                }) {
+                    Some((arms, work)) => self.admit(chain.scope(), work, |binder| {
+                        binder.grounded_chain(chain, arms)
+                    })?,
+                    None => BindingOutcome::Stopped(BindingStop::Plan(SlotStop::WorkLimit)),
                 }
             }
             SlotIntent::Discovery => BindingOutcome::RankedDiscovery,
@@ -431,6 +438,133 @@ impl Binder {
             SlotIntent::Stopped(reason) => BindingOutcome::Stopped(*reason),
             SlotIntent::Unavailable(reason) => BindingOutcome::Unavailable(*reason),
         })
+    }
+
+    fn admit(
+        &mut self,
+        scope: QueryScope,
+        work: usize,
+        bind: impl FnOnce(&Self) -> Result<RequiredIntent, RowPlanError>,
+    ) -> Result<BindingOutcome, RowPlanError> {
+        if scope != self.scope {
+            return Err(RowPlanError::ScopeMismatch);
+        }
+        if !self.spend(work) {
+            let reason = if Instant::now() >= self.until {
+                SlotStop::Deadline
+            } else {
+                SlotStop::WorkLimit
+            };
+            return Ok(BindingOutcome::Stopped(BindingStop::Plan(reason)));
+        }
+        Ok(BindingOutcome::Bound(Arc::new(bind(self)?)))
+    }
+
+    fn grounded_chain(
+        &self,
+        chain: &GroundedChain,
+        arms: usize,
+    ) -> Result<RequiredIntent, RowPlanError> {
+        let mut paths = Vec::with_capacity(arms);
+        let mut hops = Vec::with_capacity(chain.hops().len());
+        for mut arm in 0..arms {
+            hops.extend(chain.hops().iter().map(|hop| {
+                let Some(inverse) = hop.inverse else {
+                    return *hop;
+                };
+                let reversed = arm & 1 != 0;
+                arm >>= 1;
+                if reversed {
+                    let entry = match hop.entry {
+                        LinkEnd::Subject => LinkEnd::Object,
+                        LinkEnd::Object => LinkEnd::Subject,
+                    };
+                    GroundedHop {
+                        sense: inverse,
+                        entry,
+                        ..*hop
+                    }
+                } else {
+                    *hop
+                }
+            }));
+            paths.push(self.grounded_path(chain.anchor(), &hops)?);
+            hops.clear();
+        }
+        Ok(RequiredIntent::paths(
+            paths,
+            WitnessMultiplicity::Canonical,
+        )?)
+    }
+
+    fn grounded_path(
+        &self,
+        anchor: EntityId,
+        path: &[GroundedHop],
+    ) -> Result<DeclaredPath, RowPlanError> {
+        let first = path.first().expect("grounded chain has an anchor hop");
+        let last = path.last().expect("grounded chain has a terminal hop");
+        let start = ClaimFields::at(first.occurrence);
+        let terminal = ClaimFields::at(last.occurrence);
+        let (anchor_field, _) = start.ends(first.entry);
+        let (_, output) = terminal.ends(last.entry);
+        let mut hops = path.iter().map(|hop| {
+            let fields = ClaimFields::at(hop.occurrence);
+            let (entry, exit) = fields.ends(hop.entry);
+            let mut operand = DeclaredOccurrence::new(fields.scan_claims(
+                self.scope,
+                Field::optional(fields.subject, ENTITY),
+                Some(Field::required(fields.affirmed_actual, ScalarType::Bool)),
+            )?)?
+            .bind(fields.predicate, predicate_value(hop.sense))?
+            .bind(fields.affirmed_actual, Scalar::Bool(true))?;
+            if hop == first {
+                operand = operand.bind(entry, entity_value(anchor))?;
+            }
+            if hop.entity_exit {
+                operand =
+                    operand.constrain(Expr::Not(Box::new(Expr::IsNull(Operand::Field(exit)))))?;
+            }
+            if hop == last {
+                if let Some(from) = self.time.event_from_unix_nanos {
+                    let range = TimeRange::new(TimeAxis::Event, Some(from), None)?;
+                    operand = operand.time(
+                        fields.event,
+                        OccurrenceTimePredicate::new(fields.occurrence, range, TimeForm::Point)?
+                            .with_unknown(UnknownTime::Exclude),
+                    )?;
+                }
+            }
+            operand.orient(entry, exit)
+        });
+        let root = hops.next().expect("grounded chain")?;
+        let mut declaration = DeclaredHop::declared_path(
+            root,
+            hops.collect::<Result<Vec<_>, _>>()?,
+            PathSemantics::Simple,
+            vec![output],
+        )?;
+        if !last.entity_exit {
+            declaration = declaration.with_claim_object(terminal.occurrence, terminal.claim);
+        }
+        for hop in path {
+            let fields = ClaimFields::at(hop.occurrence);
+            declaration = declaration
+                .with_role(fields.occurrence, AnswerRole::Subject, fields.subject)
+                .with_role(fields.occurrence, AnswerRole::Object, fields.object)
+                .with_role(fields.occurrence, AnswerRole::Predicate, fields.predicate)
+                .with_source(fields.occurrence, SourceRequirement::CitingSource);
+        }
+        let declaration = declaration.with_premise(PremiseRequirement::new(
+            start.occurrence,
+            start.subject,
+            PremiseOperand::new(start.predicate, predicate_value(first.sense)),
+            AnswerRole::Entry,
+            vec![PremiseOperand::new(anchor_field, entity_value(anchor))].into_boxed_slice(),
+            PremiseModality::Actual,
+            Box::new([]),
+        ));
+        Ok(declaration)
     }
 
     fn grounded_cell(&self, cell: &GroundedCell) -> Result<RequiredIntent, RowPlanError> {
@@ -811,14 +945,15 @@ struct ClaimFields {
     label: Var,
     text: Var,
     event: Var,
+    affirmed_actual: Var,
 }
 
 impl ClaimFields {
-    const WIDTH: u32 = 7;
+    const WIDTH: u32 = 8;
 
     fn at(span: usize) -> Self {
         let span = span as u32;
-        let [claim, subject, object, predicate, label, text, event] =
+        let [claim, subject, object, predicate, label, text, event, affirmed_actual] =
             std::array::from_fn(|offset| Var(1 + span * Self::WIDTH + offset as u32));
         Self {
             occurrence: RelationOccurrence(1 + span),
@@ -829,6 +964,7 @@ impl ClaimFields {
             label,
             text,
             event,
+            affirmed_actual,
         }
     }
 
@@ -840,23 +976,37 @@ impl ClaimFields {
     }
 
     fn scan(self, scope: QueryScope) -> Result<RowPlan, RowPlanError> {
+        self.scan_claims(scope, Field::required(self.subject, ENTITY), None)
+    }
+
+    fn scan_claims(
+        self,
+        scope: QueryScope,
+        subject: Field,
+        extra: Option<Field>,
+    ) -> Result<RowPlan, RowPlanError> {
         let source = ReadSource::new(
             "claims",
             self.occurrence,
-            RowShape::new(vec![
-                Field::required(self.claim, ScalarType::Identity(IdentityType::Claim)),
-                Field::required(self.subject, ENTITY),
-                Field::optional(self.object, ENTITY),
-                Field::required(self.predicate, ScalarType::Unsigned),
-                Field::required(self.label, ScalarType::Text),
-                Field::optional(self.text, ScalarType::Text),
-                Field::time(
-                    self.event,
-                    self.occurrence,
-                    TimeAxis::Event,
-                    TimeForm::Point,
-                ),
-            ])?,
+            RowShape::new(
+                [
+                    Field::required(self.claim, ScalarType::Identity(IdentityType::Claim)),
+                    subject,
+                    Field::optional(self.object, ENTITY),
+                    Field::required(self.predicate, ScalarType::Unsigned),
+                    Field::required(self.label, ScalarType::Text),
+                    Field::optional(self.text, ScalarType::Text),
+                    Field::time(
+                        self.event,
+                        self.occurrence,
+                        TimeAxis::Event,
+                        TimeForm::Point,
+                    ),
+                ]
+                .into_iter()
+                .chain(extra)
+                .collect(),
+            )?,
             Vec::new(),
         )?;
         RowPlan::new(scope, RowOperator::Scan(source), Vec::new())

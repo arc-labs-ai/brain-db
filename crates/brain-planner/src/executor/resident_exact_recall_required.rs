@@ -449,6 +449,9 @@ fn checked_claim_fields(source: &ReadSource, fields: &[Field]) -> bool {
                     field.scalar_type(),
                     ScalarType::Time(TimeAxis::Record) | ScalarType::Interval(TimeAxis::Valid)
                 )
+                || field.scalar_type() == ScalarType::Bool
+                    && !field.nullable()
+                    && field.occurrence().is_none()
         })
 }
 
@@ -556,6 +559,16 @@ fn project_claim(
         for field in time {
             budget.charge(1)?;
             let value = match field.scalar_type() {
+                ScalarType::Bool => {
+                    use brain_metadata::statement::resolve::{
+                        modality_from_byte, polarity_from_byte,
+                    };
+                    let polarity = polarity_from_byte(claim.row().polarity)
+                        .ok_or(QueryFault::SourceContract)?;
+                    let modality = modality_from_byte(claim.row().modality)
+                        .ok_or(QueryFault::SourceContract)?;
+                    Scalar::Bool(polarity == brain_core::Polarity::Affirmed && modality.is_actual())
+                }
                 ScalarType::Time(TimeAxis::Record) => {
                     Scalar::Time(TimeAxis::Record, claim.id().recorded_from().recorded_at())
                 }

@@ -336,6 +336,24 @@ impl Lab {
         Client::connect_with_token(&self.server, &token).await
     }
 
+    pub async fn declare_schema(&self, document: &str) {
+        crate::support_derived::declare_schema(&self.server, SPACE, SUBJECT, document).await;
+    }
+
+    pub async fn sdk_recall_client(&self) -> brain_db_sdk::BrainClient {
+        let token = self.server.mint(
+            SPACE.namespace,
+            SPACE.id(),
+            brain_metadata::api_keys::bits::RECALL,
+        );
+        brain_db_sdk::BrainClient::connect(
+            self.server.data_plane_addr,
+            brain_db_sdk::Auth::Token(token),
+        )
+        .await
+        .expect("connect the pinned SDK to the native listener")
+    }
+
     /// Renew the primary connections after the previous batch has settled.
     pub async fn renew_primary_connections(&mut self) {
         self.client = Client::connect(&self.server, &[NAMESPACE]).await;

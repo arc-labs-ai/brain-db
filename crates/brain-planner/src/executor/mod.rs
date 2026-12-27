@@ -66,6 +66,8 @@ pub use resident_read_page::{
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
+#[cfg(feature = "proof-test-observer")]
+pub use resident_space_records::install_required_cue_proof_observer;
 pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     BuildTicket, ClaimOutcome, ClosedSpaceRecords, CoveredLexicalRead, DrainingSpaceRecords,

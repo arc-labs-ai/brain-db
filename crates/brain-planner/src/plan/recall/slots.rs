@@ -7,9 +7,11 @@ use std::{
 use brain_core::{word_ranges, EntityId, EntityTypeId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
+use brain_metadata::schema::predicate::ObjectConstraint;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
 };
+use brain_metadata::tables::predicate::PredicateDefinition;
 
 use super::bind::{bind_slot_intent, BoundSpan, EndpointRole};
 use super::BoundRecall;
@@ -429,6 +431,7 @@ pub enum BindingCandidates {
     Class(Vec<AnswerTypeCandidate>),
     Predicate(Vec<PredicateId>),
     Endpoints(Vec<EndpointBindings>),
+    Chain,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -478,6 +481,78 @@ impl GroundedCell {
     }
 }
 
+/// An ordered path grounded before any claim access.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroundedChain {
+    scope: QueryScope,
+    anchor: EntityId,
+    hops: Vec<GroundedHop>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroundedHop {
+    pub occurrence: usize,
+    pub sense: PredicateId,
+    pub entry: LinkEnd,
+    pub entity_exit: bool,
+    pub inverse: Option<PredicateId>,
+}
+
+impl GroundedChain {
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    pub fn anchor(&self) -> EntityId {
+        self.anchor
+    }
+
+    pub fn hops(&self) -> &[GroundedHop] {
+        &self.hops
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredEnd {
+    Entity(u32),
+    Value,
+    Unknown,
+}
+
+impl DeclaredEnd {
+    fn joins(self, other: Self) -> bool {
+        matches!((self, other), (Self::Entity(left), Self::Entity(right))
+            if left == right || left == 0 || right == 0)
+    }
+}
+
+struct DeclaredRelation {
+    occurrence: usize,
+    sense: PredicateId,
+    subject: DeclaredEnd,
+    object: DeclaredEnd,
+    inverse: Option<PredicateId>,
+}
+
+impl DeclaredRelation {
+    fn ends(&self, entry: LinkEnd) -> (DeclaredEnd, DeclaredEnd) {
+        match entry {
+            LinkEnd::Subject => (self.subject, self.object),
+            LinkEnd::Object => (self.object, self.subject),
+        }
+    }
+
+    fn hop(&self, entry: LinkEnd) -> GroundedHop {
+        GroundedHop {
+            occurrence: self.occurrence,
+            sense: self.sense,
+            entry,
+            entity_exit: matches!(self.ends(entry).1, DeclaredEnd::Entity(_)),
+            inverse: self.inverse,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BindingStop {
     Slot { stage: SlotStage, reason: SlotStop },
@@ -496,6 +571,7 @@ pub enum SlotIntent {
     #[default]
     Discovery,
     Grounded(GroundedCell),
+    Chain(GroundedChain),
     Ambiguous(BindingCandidates),
     Stopped(BindingStop),
     Unavailable(BindingUnavailable),
@@ -680,6 +756,22 @@ pub trait SlotInventory {
         Ok(Vec::new())
     }
 
+    fn declared_predicate(
+        &self,
+        _predicate: PredicateId,
+        _budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateDefinition>, InventoryLookupError> {
+        Ok(None)
+    }
+
+    fn declared_inverse(
+        &self,
+        _predicate: PredicateId,
+        _budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateId>, InventoryLookupError> {
+        Ok(None)
+    }
+
     /// The senses of `senses` the space links to `entity` by a claim live at
     /// `at` holding it at either end, each with the kinds of value its
     /// claims hold at the other end.
@@ -778,6 +870,22 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         budget: &mut InventoryBudget,
     ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
         self.lookup_declared_ends(predicate, entity, budget)
+    }
+
+    fn declared_predicate(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateDefinition>, InventoryLookupError> {
+        self.lookup_declared_predicate(predicate, budget)
+    }
+
+    fn declared_inverse(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateId>, InventoryLookupError> {
+        self.lookup_declared_inverse(predicate, budget)
     }
 
     fn relation_links(
@@ -1036,7 +1144,13 @@ impl<'a> RecallSlotInput<'a> {
         };
         binding
             .ground(&mut budget)
-            .unwrap_or(SlotIntent::Unavailable(BindingUnavailable::Inventory))
+            .unwrap_or_else(|error| match error {
+                InventoryLookupError::Exhausted => SlotIntent::Stopped(BindingStop::Slot {
+                    stage: SlotStage::Relation,
+                    reason: SlotStop::WorkLimit,
+                }),
+                _ => SlotIntent::Unavailable(BindingUnavailable::Inventory),
+            })
     }
 
     /// [`Self::resolve`] that stops binding at `until` or the query deadline, whichever is first.
@@ -1178,14 +1292,10 @@ impl Binding<'_, '_> {
                 reason,
             }));
         }
-        let [(tokens, sense_slot)] = relations.matches.as_slice() else {
+        if relations.matches.is_empty() {
             return Ok(SlotIntent::Discovery);
-        };
-        let senses = match sense_slot {
-            SlotResolution::Resolved(sense) => std::slice::from_ref(sense),
-            SlotResolution::Ambiguous(senses) if senses.len() <= MAX_RELATION_SENSES => senses,
-            _ => return Ok(SlotIntent::Discovery),
-        };
+        }
+        let names_range = names.matches.first().map(|(tokens, _)| tokens.clone());
         let mut entities = Vec::new();
         for (_, slot) in names.matches {
             match slot {
@@ -1229,6 +1339,18 @@ impl Binding<'_, '_> {
             return Ok(SlotIntent::Discovery);
         }
 
+        let [(tokens, sense_slot)] = relations.matches.as_slice() else {
+            if let ([anchor], Some(anchor_range)) = (entities.as_slice(), names_range) {
+                return self.ground_chain(*anchor, anchor_range, relations.matches, class, budget);
+            }
+            return Ok(SlotIntent::Discovery);
+        };
+        let senses = match sense_slot {
+            SlotResolution::Resolved(sense) => std::slice::from_ref(sense),
+            SlotResolution::Ambiguous(senses) if senses.len() <= MAX_RELATION_SENSES => senses,
+            _ => return Ok(SlotIntent::Discovery),
+        };
+
         let mut interpretations = BTreeSet::new();
         for &sense in senses {
             let candidates = match self.ground_endpoints(sense, &entities, budget) {
@@ -1268,6 +1390,129 @@ impl Binding<'_, '_> {
             endpoints: interpretations.pop_first().expect("one interpretation"),
             sense,
             class,
+        }))
+    }
+
+    fn ground_chain(
+        &self,
+        anchor: EntityId,
+        anchor_range: Range<usize>,
+        mut spans: Vec<(Range<usize>, SlotResolution<PredicateId>)>,
+        class: Option<EntityTypeId>,
+        budget: &mut InventoryBudget,
+    ) -> Result<SlotIntent, InventoryLookupError> {
+        spans.sort_unstable_by_key(|(tokens, _)| tokens.start);
+        let first = &spans.first().expect("chain has spans").0;
+        let last = &spans.last().expect("chain has spans").0;
+        if last.end == anchor_range.start {
+            spans.reverse();
+        } else if anchor_range.end != first.start {
+            return Ok(SlotIntent::Discovery);
+        }
+        let contiguous = spans
+            .windows(2)
+            .all(|pair| pair[0].0.end == pair[1].0.start || pair[1].0.end == pair[0].0.start);
+        if !contiguous {
+            return Ok(SlotIntent::Discovery);
+        }
+        let mut relations = Vec::with_capacity(spans.len());
+        for (tokens, sense) in spans {
+            let sense = match sense {
+                SlotResolution::Resolved(sense) => sense,
+                SlotResolution::Ambiguous(senses) => {
+                    return Ok(SlotIntent::Ambiguous(BindingCandidates::Predicate(senses)));
+                }
+                SlotResolution::Unknown => return Ok(SlotIntent::Discovery),
+            };
+            let Some(predicate) = self.input.inventory.declared_predicate(sense, budget)? else {
+                return Ok(SlotIntent::Discovery);
+            };
+            let object = match predicate.object_type_constraint_byte {
+                variant if variant == ObjectConstraint::entity(0).object_type_byte => {
+                    DeclaredEnd::Entity(predicate.object_entity_type_id)
+                }
+                variant if variant == ObjectConstraint::ANY.object_type_byte => {
+                    DeclaredEnd::Unknown
+                }
+                _ => DeclaredEnd::Value,
+            };
+            let inverse = if matches!(object, DeclaredEnd::Entity(_)) {
+                self.input.inventory.declared_inverse(sense, budget)?
+            } else {
+                None
+            };
+            relations.push(DeclaredRelation {
+                occurrence: tokens.start,
+                sense,
+                subject: DeclaredEnd::Entity(predicate.subject_entity_type_id),
+                object,
+                inverse,
+            });
+        }
+        let anchor_ends = self
+            .input
+            .inventory
+            .declared_ends(relations[0].sense, anchor, budget)?;
+        // For each possible entry, count up to two interpretations of the suffix.
+        // Two suffices to distinguish a unique binding from an ambiguous one.
+        let ends = [LinkEnd::Subject, LinkEnd::Object];
+        let mut suffix = vec![[0_u8; 2]; relations.len()];
+        for (at, relation) in relations.iter().enumerate().rev() {
+            if past(self.deadline) {
+                return Ok(SlotIntent::Stopped(BindingStop::Slot {
+                    stage: SlotStage::Relation,
+                    reason: SlotStop::Deadline,
+                }));
+            }
+            for (entry, end) in ends.into_iter().enumerate() {
+                let (input, output) = relation.ends(end);
+                if !matches!(input, DeclaredEnd::Entity(_)) {
+                    continue;
+                }
+                suffix[at][entry] = match relations.get(at + 1) {
+                    Some(next) => ends
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(_, end)| output.joins(next.ends(end).0))
+                        .map(|(next_entry, _)| suffix[at + 1][next_entry])
+                        .sum::<u8>()
+                        .min(2),
+                    None => u8::from(match class {
+                        Some(class) => output == DeclaredEnd::Entity(class.raw()),
+                        None => output != DeclaredEnd::Unknown,
+                    }),
+                };
+            }
+        }
+        let mut legal = ends
+            .into_iter()
+            .enumerate()
+            .filter(|&(at, end)| anchor_ends.contains(&end) && suffix[0][at] != 0);
+        let Some((entry, mut end)) = legal.next() else {
+            return Ok(SlotIntent::Discovery);
+        };
+        if suffix[0][entry] != 1 || legal.next().is_some() {
+            return Ok(SlotIntent::Ambiguous(BindingCandidates::Chain));
+        }
+        let mut hops = Vec::with_capacity(relations.len());
+        for (at, relation) in relations.iter().enumerate() {
+            hops.push(relation.hop(end));
+            if let Some(next) = relations.get(at + 1) {
+                let exit = relation.ends(end).1;
+                end = ends
+                    .into_iter()
+                    .enumerate()
+                    .find(|&(index, entry)| {
+                        suffix[at + 1][index] != 0 && exit.joins(next.ends(entry).0)
+                    })
+                    .expect("one grounded suffix")
+                    .1;
+            }
+        }
+        Ok(SlotIntent::Chain(GroundedChain {
+            scope: self.input.scope,
+            anchor,
+            hops,
         }))
     }
 

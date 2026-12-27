@@ -1053,6 +1053,21 @@ impl DeclaredPath {
         self
     }
 
+    pub fn with_role(
+        mut self,
+        occurrence: RelationOccurrence,
+        role: AnswerRole,
+        field: Var,
+    ) -> Self {
+        self.answer.roles.push((occurrence, role, field));
+        self
+    }
+
+    pub fn with_claim_object(mut self, occurrence: RelationOccurrence, claim: Var) -> Self {
+        self.answer.values = vec![AnswerValueSource::ClaimObject { occurrence, claim }];
+        self
+    }
+
     pub fn with_premise(mut self, premise: PremiseRequirement) -> Self {
         self.answer.premise = Some(premise);
         self

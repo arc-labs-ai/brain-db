@@ -354,6 +354,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-db-sdk"
+version = "0.4.5"
+source = "git+https://github.com/arc-labs-ai/brain-sdk?rev=4baa49bd130dcf96f189198fbf1fa76b71f15493#4baa49bd130dcf96f189198fbf1fa76b71f15493"
+dependencies = [
+ "bytes",
+ "ciborium",
+ "crc32c",
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "serde_repr",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "brain-embed"
 version = "0.4.3"
 dependencies = [
@@ -667,6 +691,7 @@ dependencies = [
  "brain-blocking",
  "brain-core",
  "brain-crypto",
+ "brain-db-sdk",
  "brain-embed",
  "brain-extractors",
  "brain-http",
@@ -3832,12 +3857,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.10",
 ]
@@ -5451,6 +5478,19 @@ dependencies = [
  "indexmap",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

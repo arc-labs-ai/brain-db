@@ -1277,6 +1277,59 @@ impl Holdings {
 }
 
 impl PremiseCheck {
+    pub fn of_required(
+        asked: Vec<EntityId>,
+        state: PremiseState,
+        witnesses: impl IntoIterator<Item = super::PremiseWitness>,
+    ) -> Self {
+        let mut found = Vec::new();
+        let mut contested = Vec::new();
+        let mut claims = Vec::new();
+        let mut memories = Vec::new();
+        for witness in witnesses {
+            let coordinate = witness.coordinate();
+            let Some(source) = coordinate.source() else {
+                continue;
+            };
+            let memory = MemoryId::from_be_bytes(source.id);
+            let subject = witness.subject();
+            if state != PremiseState::Contradicted(Contradiction::Denied) {
+                for entity in std::iter::once(subject).chain(witness.object_entity()) {
+                    if !found.contains(&entity) {
+                        found.push(entity);
+                    }
+                }
+            }
+            if state == PremiseState::Contested && !contested.contains(&memory) {
+                contested.push(memory);
+            }
+            claims.push(PremiseClaim {
+                statement: StatementId::from_bytes(coordinate.row().id),
+                memory,
+                subject,
+                basis: witness.basis(),
+            });
+            if !memories
+                .iter()
+                .any(|row: &PremiseMemory| row.memory == memory)
+            {
+                memories.push(PremiseMemory {
+                    memory,
+                    extraction: Extraction::Settled,
+                    unresolved: 0,
+                });
+            }
+        }
+        Self {
+            state,
+            asked,
+            found,
+            contested,
+            claims,
+            memories,
+        }
+    }
+
     #[must_use]
     pub const fn state(&self) -> PremiseState {
         self.state

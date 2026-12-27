@@ -1729,3 +1729,721 @@ async fn typed_proof_reads_keep_the_native_recall_contract() {
     assert!(cue.event_result.is_none());
     lab.stop().await;
 }
+
+#[derive(Debug, Eq, PartialEq)]
+enum NativeValue {
+    Entity(Key),
+    Text(String),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct NativeHop {
+    entry: Key,
+    exit: Option<Key>,
+    witnesses: Vec<StoredProof>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct NativeProof {
+    branch: u32,
+    value: NativeValue,
+    hops: Vec<NativeHop>,
+}
+
+fn observe_native_proofs(
+    result: &brain_planner::executor::ResidentProofResult<'_, '_, '_, ()>,
+) -> Vec<NativeProof> {
+    use brain_planner::executor::ResidentProofResult;
+    use brain_planner::plan::recall::AnswerRole;
+    use brain_planner::query::{AnswerAtom, IdentityType};
+
+    let ResidentProofResult::Bound(result) = result else {
+        return Vec::new();
+    };
+    result
+        .page_proofs()
+        .filter_map(|proof| {
+            let value = match proof.record() {
+                [AnswerAtom::Scalar(Scalar::Identity(IdentityType::Entity, id))] => {
+                    NativeValue::Entity(*id)
+                }
+                [AnswerAtom::Object(StatementObject::Entity(id))] => {
+                    NativeValue::Entity(id.to_bytes())
+                }
+                [AnswerAtom::Object(StatementObject::Value(brain_core::StatementValue::Text(
+                    text,
+                )))] => NativeValue::Text(text.clone()),
+                _ => return None,
+            };
+            let hops = proof
+                .derivation()
+                .occurrences()
+                .iter()
+                .filter_map(|occurrence| {
+                    let operand = |expected| {
+                        occurrence
+                            .roles()
+                            .iter()
+                            .find(|(role, _)| *role == expected)
+                            .and_then(|(_, value)| match value {
+                                Scalar::Identity(IdentityType::Entity, id) => Some(*id),
+                                _ => None,
+                            })
+                    };
+                    let entry =
+                        operand(AnswerRole::Entry).or_else(|| operand(AnswerRole::Subject))?;
+                    let exit = operand(AnswerRole::Exit).or_else(|| operand(AnswerRole::Object));
+                    let witnesses = occurrence
+                        .witnesses()
+                        .iter()
+                        .filter_map(|witness| {
+                            let coordinate = witness.coordinate();
+                            let source = coordinate.source()?;
+                            Some(StoredProof {
+                                occurrence: coordinate.occurrence().0,
+                                claim: coordinate.row().id,
+                                claim_stamp: coordinate.row().recorded_from,
+                                source: source.id,
+                                source_stamp: source.recorded_from,
+                            })
+                        })
+                        .collect();
+                    Some(NativeHop {
+                        entry,
+                        exit,
+                        witnesses,
+                    })
+                })
+                .collect();
+            Some(NativeProof {
+                branch: proof.branch().0,
+                value,
+                hops,
+            })
+        })
+        .collect()
+}
+
+/// Required branches and delivery observed on the same native request the SDK receives.
+#[derive(Clone, Default, Debug)]
+struct CueProofTrace {
+    id: u128,
+    branches: u64,
+    sources: u64,
+    projected: u64,
+    exhausted: u64,
+    status: String,
+}
+
+impl tracing::field::Visit for CueProofTrace {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        match field.name() {
+            "required_branches_declared" => self.branches = value,
+            "coverage_reserved" => self.sources = value,
+            "proof_projected" => self.projected = value,
+            "exhausted_branches" => self.exhausted = value,
+            _ => {}
+        }
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        if field.name() == "request_id" {
+            self.id = value;
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "status" {
+            self.status = value.to_owned();
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+#[derive(Clone, Default)]
+struct CueProofObserver(Arc<std::sync::Mutex<Vec<CueProofTrace>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CueProofObserver {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event
+            .metadata()
+            .fields()
+            .field("required_branches_declared")
+            .is_some()
+        {
+            let mut trace = CueProofTrace::default();
+            event.record(&mut trace);
+            self.0.lock().unwrap().push(trace);
+        }
+    }
+}
+
+impl CueProofObserver {
+    async fn recall(
+        &self,
+        client: &brain_db_sdk::BrainClient,
+        request: brain_db_sdk::wire::types::RecallRequest,
+    ) -> (
+        brain_db_sdk::wire::types::RecallResponseFrame,
+        CueProofTrace,
+    ) {
+        let response = client
+            .recall_frames(&request, &brain_db_sdk::CallOptions::default())
+            .await
+            .expect("native SDK cue recall");
+        let mut frames = response.value;
+        assert_eq!(frames.len(), 1);
+        let mut traces = self.0.lock().unwrap();
+        let index = traces
+            .iter()
+            .position(|trace| trace.id == response.server_request_id.0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "native request {} has no proof observation in {traces:?}",
+                    response.server_request_id.0
+                )
+            });
+        (frames.pop().unwrap(), traces.swap_remove(index))
+    }
+}
+
+#[tokio::test]
+async fn sdk_cue_recall_preserves_required_proofs_under_ranking() {
+    use brain_db_sdk::wire::types::{AnswerShapeWire, ClaimValueWire, PremiseStateWire};
+    use brain_db_sdk::RecallBuilder;
+    use tracing_subscriber::prelude::*;
+
+    let proof_results = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let captured = Arc::clone(&proof_results);
+    assert!(
+        brain_planner::executor::install_required_cue_proof_observer(move |request, result| {
+            let proofs = observe_native_proofs(result);
+            if !proofs.is_empty() {
+                captured.lock().unwrap().insert(request.0, proofs);
+            }
+        })
+    );
+    let observer = CueProofObserver::default();
+    let observer_layer = observer
+        .clone()
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.fields().field("required_branches_declared").is_some()
+        }));
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(observer_layer))
+        .expect("capture resident execution across the listener workers");
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.declare_schema(
+        r#"namespace scenario_lab
+         define entity_type Organization {}
+         define entity_type Place {}
+         define label_group proof_referents {
+             kind: Entity
+             labels: [station: "named place" -> Place,
+                      fleet: "named organisation or group" -> Organization]
+         }
+         define predicate routes {
+             kind: Fact subject: Entity<Organization> object: Entity<Place>
+             fact_types: [State, Relationship]
+             roles: [fleet: required Entity<Organization> slot subject,
+                     station: required Entity<Place> slot object]
+             inverse: { predicate: routed_by roles: [fleet, station] }
+         }
+         define predicate routed_by {
+             kind: Fact subject: Entity<Place> object: Entity<Organization>
+             fact_types: [State, Relationship]
+             roles: [station: required Entity<Place> slot subject,
+                     fleet: required Entity<Organization> slot object]
+             inverse: { predicate: routes roles: [station, fleet] }
+         }
+         define predicate measures {
+             kind: Fact subject: Entity<Place> object: Value<text>
+             fact_types: [State, Relationship]
+             roles: [station: required Entity<Place> slot subject, reading: required text slot object]
+         }
+         define predicate audits {
+             kind: Fact subject: Entity<Organization> object: Value<text>
+             fact_types: [State]
+             roles: [fleet: required Entity<Organization> slot subject, reading: required text slot object]
+         }"#,
+    ).await;
+    let case = cases().into_iter().next().expect("generated case");
+    let anchor = case.name(0);
+    let site = case.name(1);
+    let route = format!("{anchor} routes {site}");
+    let datum = format!("{site} measures {site}");
+    let route_source = lab
+        .write(
+            &Memory::new(&route).said_on("2001-03-01"),
+            &Composition::new()
+                .name(&anchor, Kind::Organization)
+                .name(&site, Kind::Place)
+                .fact(
+                    crate::harness::Fact::new(&route, "routes", "routes")
+                        .subject(Role::named(&anchor, Kind::Organization))
+                        .object(Role::named(&site, Kind::Place)),
+                ),
+        )
+        .await
+        .settled();
+    let datum_source = lab
+        .write(
+            &Memory::new(&datum).said_on("2001-03-02"),
+            &Composition::new(),
+        )
+        .await
+        .settled();
+    let station_id = lab
+        .entities()
+        .await
+        .into_iter()
+        .find(|entity| is_named(entity, &site))
+        .expect("derived station")
+        .entity_id;
+    let mut writer = lab
+        .space_client(SPACE, brain_metadata::api_keys::bits::FULL)
+        .await;
+    let (_, receipt) = writer
+        .call(brain_protocol::RequestBody::StatementCreate(
+            brain_protocol::StatementCreateRequest {
+                subject: station_id,
+                object: StatementObjectWire::Value(brain_protocol::StatementValueWire::Text(
+                    site.clone(),
+                )),
+                kind: brain_protocol::StatementKindWire::Fact,
+                predicate: "scenario_lab:measures".into(),
+                confidence: 1.0,
+                evidence: EvidenceRefWire::Inline(vec![datum_source.memory.to_be_bytes()]),
+                extractor_id: 0,
+                valid_from_unix_nanos: 1,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 1,
+                session_id: 0,
+                act_as: None,
+            },
+        ))
+        .await;
+    assert!(
+        matches!(receipt, brain_protocol::ResponseBody::StatementCreate(_)),
+        "{receipt:?}"
+    );
+    let log = {
+        let mut log = Log::default();
+        let mut version = 0;
+        let mut append = |at, write| {
+            version += 1;
+            log.record(Entry {
+                scope: SCOPE,
+                version,
+                publication: Publication::Committed(at),
+                write,
+            });
+        };
+        for id in 0..=1 {
+            append(1, Write::Entity(id));
+            append(
+                2,
+                Write::Memory {
+                    id,
+                    said: Some(i64::from(id)),
+                },
+            );
+        }
+        for (id, object) in [(0, Value::Entity(1)), (1, Value::Text(site.clone()))] {
+            append(
+                3,
+                Write::Fact(Fact {
+                    id,
+                    subject: id,
+                    object,
+                    predicate: id + PREDICATE,
+                    times: Times::default(),
+                    affirmative: true,
+                    asserted: true,
+                }),
+            );
+            append(
+                3,
+                Write::Source {
+                    fact: id,
+                    memory: id,
+                },
+            );
+        }
+        log
+    };
+    let entities = lab.entities().await;
+    let modeled = [anchor.as_str(), site.as_str()].map(|name| {
+        entities
+            .iter()
+            .find(|entity| is_named(entity, name))
+            .unwrap()
+            .entity_id
+    });
+    let mut checked_versions = BTreeSet::new();
+    let client = lab.sdk_recall_client().await;
+    let cue = |text: &str| {
+        RecallBuilder::new(text)
+            .max_results(10)
+            .include_text(true)
+            .trace(true)
+    };
+    let single = format!("{anchor} routes");
+    let chain = format!("{anchor} routes measures");
+    let one = Hop {
+        predicate: Some(PREDICATE),
+        reverse: false,
+        time: None,
+    };
+    let two = Hop {
+        predicate: Some(PREDICATE + 1),
+        reverse: false,
+        time: None,
+    };
+    let source_ids = [route_source.memory, datum_source.memory];
+    for (noise, count) in [("quiet", 0), ("saturated", 11)] {
+        for index in 0..count {
+            let text = format!("{single} {chain} {noise} {index}");
+            lab.write(&Memory::new(text), &Composition::new())
+                .await
+                .settled();
+        }
+        for (text, hops) in [(&single, vec![one]), (&chain, vec![one, two])] {
+            let mut branches = vec![hops];
+            if text == &chain {
+                let inverse = Hop {
+                    predicate: Some(PREDICATE + 2),
+                    reverse: true,
+                    time: None,
+                };
+                branches.push(vec![inverse, two]);
+            }
+            let expected = log.answers(pin(3), 0, &branches).unwrap();
+            let expected = &expected.rows()[0];
+            let (frame, trace) = observer.recall(&client, cue(text).build()).await;
+            assert_eq!(frame.shape, AnswerShapeWire::Passages);
+            assert!(frame.cell.is_none() && frame.claims.is_empty() && frame.is_final);
+            assert_eq!(
+                (trace.branches, trace.exhausted, trace.projected),
+                (branches.len() as u64, branches.len() as u64, 1),
+                "{text:?}: {trace:?}; {:?}",
+                frame
+                    .trace
+                    .as_ref()
+                    .and_then(|t| t.diagnostics.multihop.as_ref())
+                    .and_then(|t| t.slots.as_ref())
+            );
+            assert_eq!(trace.sources as usize, expected.proof.len());
+            let proofs = proof_results
+                .lock()
+                .unwrap()
+                .remove(&trace.id)
+                .expect("typed proof of this request");
+            let [proof] = proofs.as_slice() else {
+                panic!("unexpected published proofs: {proofs:?}")
+            };
+            let expected_value = match &expected.value {
+                Value::Entity(id) => NativeValue::Entity(modeled[*id as usize]),
+                Value::Text(text) => NativeValue::Text(text.clone()),
+                value => panic!("unexpected oracle value: {value:?}"),
+            };
+            assert_eq!((proof.branch, &proof.value), (0, &expected_value));
+            assert_eq!(proof.hops.len(), expected.proof.len());
+            for (hop, expected) in proof.hops.iter().zip(&expected.proof) {
+                assert_eq!(hop.entry, modeled[expected.fact as usize]);
+                let exit = (expected.fact == 0).then_some(modeled[1]);
+                assert_eq!(hop.exit, exit);
+                let [witness] = hop.witnesses.as_slice() else {
+                    panic!("one source per fixture hop")
+                };
+                assert_eq!(
+                    witness.source,
+                    source_ids[expected.source as usize].to_be_bytes()
+                );
+                checked_versions.insert(witness.clone());
+            }
+            assert_eq!(
+                frame
+                    .memories
+                    .iter()
+                    .take(expected.proof.len())
+                    .map(|hit| hit.memory_id)
+                    .collect::<BTreeSet<_>>(),
+                expected
+                    .proof
+                    .iter()
+                    .map(|hop| source_ids[hop.source as usize])
+                    .collect()
+            );
+            assert!(frame.memories.len() <= 10);
+            assert_eq!(
+                frame.premise.as_ref().map(|premise| premise.state),
+                Some(PremiseStateWire::Supported)
+            );
+            let terminal = frame
+                .memories
+                .iter()
+                .find(|hit| {
+                    hit.memory_id == source_ids[expected.proof.last().unwrap().source as usize]
+                })
+                .unwrap();
+            assert!(
+                terminal
+                    .claims
+                    .iter()
+                    .any(|claim| match (&claim.value, &expected.value) {
+                        (ClaimValueWire::Entity { entity, .. }, Value::Entity(1)) =>
+                            entity.name.as_deref() == Some(site.as_str()),
+                        (ClaimValueWire::Literal { text }, Value::Text(expected)) =>
+                            text == expected,
+                        _ => false,
+                    }),
+                "required terminal claim omitted from SDK hit: {:?}",
+                terminal.claims
+            );
+        }
+    }
+
+    let window = brain_db_sdk::wire::types::RecallTimeWindowWire::range(
+        Some(crate::harness::noon_nanos("2001-03-02") as i64),
+        None,
+    );
+    let (_, boosted) = observer
+        .recall(&client, cue(&chain).time_window(window).build())
+        .await;
+    assert_eq!(
+        (boosted.branches, boosted.exhausted, boosted.sources),
+        (2, 2, 2),
+        "{boosted:?}"
+    );
+    // The required terminal has no known event time. A dated source cannot
+    // satisfy a hard event-time predicate on its behalf.
+    let mut request = cue(&chain).build();
+    request.age_bound_unix_nanos = Some(1);
+    let (_, hard) = observer.recall(&client, request).await;
+    assert_eq!(
+        (hard.branches, hard.exhausted, hard.sources),
+        (2, 2, 0),
+        "{hard:?}"
+    );
+
+    let (short, trace) = observer
+        .recall(&client, cue(&chain).max_results(1).build())
+        .await;
+    assert_eq!(
+        (
+            trace.branches,
+            trace.exhausted,
+            trace.sources,
+            trace.projected
+        ),
+        (2, 2, 0, 1),
+        "{trace:?}"
+    );
+    assert!(short.memories.is_empty() && !short.evidence_complete && short.trace.is_some());
+    let (_, historical) = observer
+        .recall(&client, cue(&chain).as_of(route_source.ingested_at).build())
+        .await;
+    assert_eq!(historical.status, "history_unavailable");
+    let (empty, trace) = observer
+        .recall(&client, cue(&format!("{anchor} audits")).build())
+        .await;
+    assert_eq!(
+        (trace.branches, trace.exhausted, trace.projected),
+        (1, 1, 0),
+        "{trace:?}"
+    );
+    assert_eq!(
+        empty.premise.as_ref().map(|premise| premise.state),
+        Some(PremiseStateWire::NoEvidence)
+    );
+
+    let extra_site = case.name(2);
+    let extra_route = format!("{anchor} routes {extra_site}");
+    let extra = lab
+        .write(
+            &Memory::new(&extra_route),
+            &Composition::new()
+                .name(&anchor, Kind::Organization)
+                .name(&extra_site, Kind::Place)
+                .fact(
+                    crate::harness::Fact::new(&extra_route, "routes", "routes")
+                        .subject(Role::named(&anchor, Kind::Organization))
+                        .object(Role::named(&extra_site, Kind::Place)),
+                ),
+        )
+        .await
+        .settled();
+    let denied_value = format!("unconfirmed{}", case.seed);
+    let denied = format!("{extra_site} measures {denied_value}");
+    lab.write(
+        &Memory::new(&denied),
+        &Composition::new().name(&extra_site, Kind::Place).fact(
+            crate::harness::Fact::new(&denied, "measures", "measures")
+                .subject(Role::named(&extra_site, Kind::Place))
+                .object(Role::literal(&denied_value))
+                .negative(),
+        ),
+    )
+    .await
+    .settled();
+    let (joined, trace) = observer.recall(&client, cue(&chain).build()).await;
+    assert_eq!(
+        (trace.exhausted, trace.projected, trace.sources),
+        (2, 1, 2),
+        "{trace:?}"
+    );
+    let prefix: BTreeSet<_> = joined
+        .memories
+        .iter()
+        .take(2)
+        .map(|hit| hit.memory_id)
+        .collect();
+    assert_eq!(prefix, BTreeSet::from(source_ids));
+    assert!(!prefix.contains(&extra.memory));
+
+    let entities = lab.entities().await;
+    let holder = entities
+        .iter()
+        .find(|entity| is_named(entity, &anchor))
+        .unwrap();
+    let station = entities
+        .iter()
+        .find(|entity| is_named(entity, &site))
+        .unwrap();
+    let alias = format!("Fleet{}Alias", case.seed);
+    for (at, entity) in [holder, station].into_iter().enumerate() {
+        let (_, reply) = writer
+            .call(brain_protocol::RequestBody::EntityUpdate(
+                brain_protocol::EntityUpdateRequest {
+                    entity_id: entity.entity_id,
+                    canonical_name: entity.canonical_name.clone().unwrap(),
+                    aliases: vec![alias.clone()],
+                    attributes_blob: Vec::new(),
+                    act_as: None,
+                },
+            ))
+            .await;
+        assert!(
+            matches!(reply, brain_protocol::ResponseBody::EntityUpdate(_)),
+            "{reply:?}"
+        );
+        let alias_cue = format!("{alias} routes measures");
+        let (frame, trace) = observer.recall(&client, cue(&alias_cue).build()).await;
+        if at == 0 {
+            assert_eq!((trace.branches, trace.sources), (2, 2), "{trace:?}");
+            assert_eq!(
+                frame
+                    .memories
+                    .iter()
+                    .take(2)
+                    .map(|hit| hit.memory_id)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(source_ids),
+            );
+        } else {
+            assert_eq!(
+                (trace.status.as_str(), trace.branches, trace.projected),
+                ("ambiguous", 0, 0),
+                "{trace:?}"
+            );
+        }
+    }
+
+    // The subject and object types admit the inverse orientation only when
+    // the requested roles can be joined. Rank cannot turn it into a witness.
+    let inverse = format!("{site} routes measures");
+    let (_, trace) = observer.recall(&client, cue(&inverse).build()).await;
+    assert_eq!((trace.branches, trace.projected), (0, 0), "{trace:?}");
+
+    let pending = Memory::new(format!("{anchor} audits rejected{}", case.seed));
+    let negative = Composition::new().name(&anchor, Kind::Organization).fact(
+        crate::harness::Fact::new(&pending.text, "audits", "audits")
+            .subject(Role::named(&anchor, Kind::Organization))
+            .object(Role::literal(&format!("rejected{}", case.seed)))
+            .negative(),
+    );
+    lab.composer.record(&pending.text, negative.reply());
+    lab.composer
+        .delay(&pending.text, crate::harness::lab::WRITE_DEADLINE / 12);
+    let ack = lab.encode_in(SPACE, &pending, false).await;
+    let audit = format!("{anchor} audits");
+    let (stopped, trace) = observer.recall(&client, cue(&audit).build()).await;
+    assert_eq!(
+        (trace.status.as_str(), trace.branches, trace.exhausted),
+        ("pending_publication", 1, 0),
+        "{trace:?}"
+    );
+    assert!(!stopped.evidence_complete);
+    let negative_source = lab.follow(ack).await.settled();
+    let (denial, trace) = observer.recall(&client, cue(&audit).build()).await;
+    assert_eq!(
+        (trace.branches, trace.exhausted, trace.projected),
+        (1, 1, 1),
+        "{trace:?}"
+    );
+    assert_eq!(
+        denial.memories.first().map(|hit| hit.memory_id),
+        Some(negative_source.memory)
+    );
+    assert_eq!(
+        denial.premise.as_ref().map(|premise| premise.state),
+        Some(PremiseStateWire::Unknown)
+    );
+
+    let denied_target = case.name(3);
+    let denied_route = format!("{anchor} routes {denied_target}");
+    let denied_source = lab
+        .write(
+            &Memory::new(&denied_route),
+            &Composition::new()
+                .name(&anchor, Kind::Organization)
+                .name(&denied_target, Kind::Place)
+                .fact(
+                    crate::harness::Fact::new(&denied_route, "routes", "routes")
+                        .subject(Role::named(&anchor, Kind::Organization))
+                        .object(Role::named(&denied_target, Kind::Place))
+                        .negative(),
+                ),
+        )
+        .await
+        .settled();
+    let (denial, trace) = observer.recall(&client, cue(&denied_route).build()).await;
+    assert_eq!(
+        (trace.branches, trace.exhausted, trace.sources),
+        (1, 1, 1),
+        "{trace:?}"
+    );
+    assert_eq!(
+        denial.memories.first().map(|hit| hit.memory_id),
+        Some(denied_source.memory)
+    );
+    assert_eq!(
+        denial.premise.as_ref().map(|premise| premise.state),
+        Some(PremiseStateWire::Contradicted)
+    );
+
+    drop(client);
+    let lab = lab.pause().await;
+    let namespace = MemoryId::from_raw(route_source.memory).namespace();
+    lab.with_records(SPACE, namespace, |_, scope, txn, _| {
+        let versions = VersionRead::open(txn, scope, None).unwrap();
+        for witness in checked_versions {
+            assert_eq!(
+                witness.claim_stamp,
+                stamp(
+                    &versions,
+                    VersionRow::Statement(StatementId::from_bytes(witness.claim))
+                )
+            );
+            assert_eq!(
+                witness.source_stamp,
+                stamp(
+                    &versions,
+                    VersionRow::Memory(MemoryId::from_be_bytes(witness.source))
+                )
+            );
+        }
+    });
+}

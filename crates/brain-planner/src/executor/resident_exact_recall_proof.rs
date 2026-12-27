@@ -52,6 +52,7 @@ pub struct ResidentProofRequest {
     coverage: RequiredCoverage,
     interpretation: InterpretationId,
     negative: AnswerNegativeRule,
+    include_source_text: bool,
 }
 
 impl ResidentProofRequest {
@@ -70,7 +71,14 @@ impl ResidentProofRequest {
             coverage,
             interpretation,
             negative,
+            include_source_text: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_source_text(mut self, include: bool) -> Self {
+        self.include_source_text = include;
+        self
     }
 }
 
@@ -177,6 +185,12 @@ impl<R> ResidentProofRead<'_, '_, '_, R> {
             | CoverageOutcome::Insufficient { page, .. } => Some(page),
             CoverageOutcome::Incomplete(_) => None,
         }
+    }
+
+    pub fn projected_proofs(&self) -> usize {
+        self.resolution
+            .as_ref()
+            .map_or(0, |resolution| resolution.proofs().len())
     }
 
     pub fn pending(&self) -> bool {
@@ -307,6 +321,7 @@ impl<'pin> ResidentRecallRead<'pin> {
             coverage,
             interpretation,
             negative,
+            include_source_text,
         } = request;
         let deadline = binding.deadline(self.deadline());
         let domain = binding.domain();
@@ -366,7 +381,8 @@ impl<'pin> ResidentRecallRead<'pin> {
                     .as_ref()
                     .expect("required resolution was recorded");
                 if exact {
-                    let selected = SelectedSources::new(intent, observed, budget)?;
+                    let selected =
+                        SelectedSources::new(intent, observed, include_source_text, budget)?;
                     for branch in intent.answer_requirements().branches() {
                         if let Some(verdict) = premises.verdict(branch.id(), &outcome, budget) {
                             if matches!(
@@ -466,6 +482,7 @@ impl SelectedSources {
     fn new(
         intent: &RequiredIntent,
         resolution: &AnswerResolution<'_>,
+        include_source_text: bool,
         budget: &mut WorkBudget,
     ) -> Result<Self, CoverageError> {
         let mut selected = Self {
@@ -494,8 +511,9 @@ impl SelectedSources {
                     .iter()
                     .find(|item| item.occurrence() == witness.occurrence());
                 budget.charge(branch.occurrences().len())?;
-                let excerpt = occurrence.ok_or(QueryFault::BranchContract)?.source()
-                    == SourceRequirement::CitingExcerpt;
+                let requirement = occurrence.ok_or(QueryFault::BranchContract)?.source();
+                let excerpt =
+                    include_source_text || requirement == SourceRequirement::CitingExcerpt;
                 let hash = selected.sources.hash([version]);
                 if let Some(index) = selected.index(version, hash, budget)? {
                     selected.sources.get_mut(index).excerpt |= excerpt;

@@ -102,6 +102,8 @@ futures-lite = { workspace = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+brain-planner = { path = "../brain-planner", features = ["proof-test-observer"] }
+brain-db-sdk = { git = "https://github.com/arc-labs-ai/brain-sdk", rev = "4baa49bd130dcf96f189198fbf1fa76b71f15493", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = [
   "rt",

@@ -516,6 +516,7 @@ pub struct ScopedRecallInventory<'a> {
 struct RelationLabels {
     local: HashMap<String, Vec<PredicateId>>,
     qualified: HashMap<String, Vec<PredicateId>>,
+    inverses: HashMap<PredicateId, PredicateId>,
 }
 
 impl RelationLabels {
@@ -918,6 +919,21 @@ impl<'a> ScopedRecallInventory<'a> {
                 Ok(())
             },
         )?;
+        if let Some(active) = &active {
+            for predicate in active.decls().predicates() {
+                budget.probe()?;
+                let Some(inverse) = &predicate.definition().inverse else {
+                    continue;
+                };
+                // The schema validator has checked reciprocity and the reversed role map.
+                let [id] = labels.get(&schema_label(predicate.name().as_str())) else {
+                    continue;
+                };
+                if let [inverse] = labels.get(&schema_label(&inverse.predicate)) {
+                    labels.inverses.insert(*id, *inverse);
+                }
+            }
+        }
         Ok(labels)
     }
 
@@ -1032,6 +1048,41 @@ impl<'a> ScopedRecallInventory<'a> {
         })
     }
 
+    /// Read a predicate signature enrolled by the scope's active schema.
+    pub fn lookup_declared_predicate(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<crate::tables::predicate::PredicateDefinition>, InventoryLookupError> {
+        budget.probe()?;
+        let table = self.txn.open_table(PREDICATES_TABLE)?;
+        let Some(row) = table.get(predicate.raw())? else {
+            return Ok(None);
+        };
+        let definition = row.value();
+        let label = schema_label(&format!("{}:{}", definition.namespace, definition.name));
+        budget.probe()?;
+        Ok(self
+            .relation_labels(budget)?
+            .get(&label)
+            .contains(&predicate)
+            .then_some(definition))
+    }
+
+    /// Read the authorized inverse of a predicate from the pinned schema.
+    pub fn lookup_declared_inverse(
+        &self,
+        predicate: PredicateId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<PredicateId>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .relation_labels(budget)?
+            .inverses
+            .get(&predicate)
+            .copied())
+    }
+
     /// Resolve roles from the declared predicate and an admitted entity's class.
     pub fn lookup_declared_ends(
         &self,
@@ -1039,21 +1090,9 @@ impl<'a> ScopedRecallInventory<'a> {
         entity: EntityId,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<LinkEnd>, InventoryLookupError> {
-        budget.probe()?;
-        let table = self.txn.open_table(PREDICATES_TABLE)?;
-        let Some(row) = table.get(predicate.raw())? else {
+        let Some(definition) = self.lookup_declared_predicate(predicate, budget)? else {
             return Ok(Vec::new());
         };
-        let definition = row.value();
-        let label = schema_label(&format!("{}:{}", definition.namespace, definition.name));
-        budget.probe()?;
-        if !self
-            .relation_labels(budget)?
-            .get(&label)
-            .contains(&predicate)
-        {
-            return Ok(Vec::new());
-        }
         let read = self.scoped_read(None)?;
         let Some(entity) = read.canonical_entity(entity, budget)? else {
             return Ok(Vec::new());

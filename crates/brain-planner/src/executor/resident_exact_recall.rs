@@ -53,9 +53,9 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AggregateOperator, AnswerTypeCandidate, CueProjection, RankedRecallPlan, RankedRecallWork,
-    RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow, SlotResolution,
-    SlotStop, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, BindingOutcome, CueProjection, RankedRecallPlan,
+    RankedRecallWork, RecallSlotInput, RecallSlotStatus, RecallSlots, RelationSlot, SaidAtWindow,
+    SlotResolution, SlotStop, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     fuse_admitted, AccessStrategy, AdmittedRows, BoundQuery, ClaimLane, Estimate, ExactRecallPlan,
@@ -104,6 +104,11 @@ mod lexical;
 pub use lexical::CoveredLexicalRead;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
+#[path = "resident_exact_recall_passage.rs"]
+mod passage;
+#[cfg(feature = "proof-test-observer")]
+pub use passage::install_required_cue_proof_observer;
+use passage::RequiredPassages;
 #[path = "resident_exact_recall_paths.rs"]
 mod paths;
 #[path = "resident_exact_recall_premise.rs"]
@@ -209,10 +214,14 @@ impl CandidateCheck<'_> {
     }
 
     fn accepts(&self, row: &MemoryMetadata) -> bool {
+        self.admit(|| self.evaluate(row))
+    }
+
+    fn admit(&self, test: impl FnOnce() -> RecallResult<bool>) -> bool {
         if self.fault.borrow().is_some() {
             return false;
         }
-        match self.evaluate(row) {
+        match test() {
             Ok(accepted) => accepted,
             Err(error) => {
                 *self.fault.borrow_mut() = Some(error);
@@ -346,6 +355,7 @@ pub struct ExactRecallInputs<'a> {
     graph_enabled: bool,
     trace_identity: Option<(&'a str, ServerRequestId)>,
     trace_overlay: Option<RecallTraceOverlay>,
+    proof_authorization: [u8; 32],
     salience_floor: f32,
     retrieval_end: Option<&'a mut Option<Instant>>,
     include_text: bool,
@@ -493,6 +503,7 @@ impl<'a> ExactRecallInputs<'a> {
             graph_enabled: false,
             trace_identity: None,
             trace_overlay: None,
+            proof_authorization: [0; 32],
             salience_floor: 0.0,
             retrieval_end: None,
             include_text: true,
@@ -653,6 +664,12 @@ impl<'a> ExactRecallInputs<'a> {
 
     pub fn with_trace_overlay(mut self, overlay: RecallTraceOverlay) -> Self {
         self.trace_overlay = Some(overlay);
+        self
+    }
+
+    #[must_use]
+    pub fn with_proof_authorization(mut self, authorization: [u8; 32]) -> Self {
+        self.proof_authorization = authorization;
         self
     }
 
@@ -1704,6 +1721,7 @@ pub struct ExactRecallOutput {
     vector: Option<VectorLaneOutcome>,
     planning: Option<RecallPlanning>,
     binding: Option<SlotBinding>,
+    required_evidence_complete: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1848,6 +1866,26 @@ impl VectorLaneOutcome {
 }
 
 impl ExactRecallOutput {
+    pub fn required_evidence_complete(&self) -> Option<bool> {
+        self.required_evidence_complete
+    }
+
+    fn empty() -> Self {
+        Self {
+            hits: Vec::new(),
+            claim: None,
+            metrics: None,
+            relevance: Relevance::Unjudged,
+            premise: None,
+            evidence: RecallEvidence::default(),
+            walk: None,
+            vector: None,
+            planning: None,
+            binding: None,
+            required_evidence_complete: None,
+        }
+    }
+
     /// What the memory-vector lane carried out; `None` when the plan ran no vector lane or
     /// the recall read nothing.
     pub fn vector_outcome(&self) -> Option<VectorLaneOutcome> {
@@ -3099,32 +3137,121 @@ impl ResidentSpaceRead {
                 }
                 None => (None, None),
             };
+            let mut keys = keys;
+            let required = match (work.as_ref(), admitted.as_ref(), planned.plan().pipeline()) {
+                (Some(work), Some(read), Some(plan))
+                    if planned.plan().claim().is_none()
+                        && matches!(work.rows().outcome(), BindingOutcome::Bound(_)) =>
+                {
+                    Some(RequiredPassages::read(
+                        resident,
+                        (&context, snapshot, read),
+                        work.rows(),
+                        plan,
+                        work.slots(),
+                        &inputs,
+                        (&check, &accepts, &mut keys),
+                    )?)
+                }
+                _ => {
+                    if let Some(work) = &work {
+                        passage::trace_discovery(work.rows().outcome(), inputs.trace_identity);
+                    }
+                    None
+                }
+            };
             let execute = Instant::now();
-            let mut output = resident.execute_recall(
-                (&context, &deadline),
-                (planned.plan(), work.as_ref()),
-                (&inputs, admitted.as_ref(), retrieval_end),
-                &accepts,
-                keys,
-                capture_trace,
-            )?;
+            let can_rank = required.as_ref().is_none_or(|required| {
+                required.residual.sources() > 0 && required.residual.bytes() > 0
+            });
+            let ranked = if can_rank {
+                resident.execute_recall(
+                    (&context, &deadline),
+                    (planned.plan(), work.as_ref()),
+                    (&inputs, admitted.as_ref(), retrieval_end, required.as_ref()),
+                    &accepts,
+                    keys,
+                    capture_trace,
+                )
+            } else {
+                if let Some(end) = retrieval_end {
+                    *end = Some(Instant::now());
+                }
+                Ok(ExactRecallOutput::empty())
+            };
+            let mut output = match ranked {
+                Ok(output) => output,
+                Err(error) if required.is_some() => {
+                    context.check()?;
+                    tracing::debug!(error = %error, "optional recall context unavailable");
+                    ExactRecallOutput::empty()
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(access) = &inputs.memory_access {
                 access.record(output.vector, execute.elapsed());
+            }
+            if capture_trace && output.metrics.is_none() {
+                let (build, request) = inputs.trace_identity.unwrap_or(("", ServerRequestId(0)));
+                let mut trace = RecallTraceSink::for_execution(
+                    capture_trace,
+                    build,
+                    request,
+                    &context,
+                    inputs.trace_overlay,
+                    TraceLimits::default(),
+                )?;
+                if let (Some(trace), Some(work)) = (trace.as_mut(), work.as_ref()) {
+                    record_slots(trace, work.slots());
+                }
+                output.metrics = Some(ExactRecallMetrics {
+                    elapsed: execute.elapsed(),
+                    diagnostics: RecallTraceDiagnostics {
+                        multihop: trace.map(RecallTraceSink::finish),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
             }
             output.planning = Some(planning);
             output.binding = binding;
             if let Some(read) = admitted.as_ref() {
                 let walk = output.walk.take();
-                output.evidence = RecallEvidence::read(
-                    read,
-                    work.as_ref().map(|work| (work, context.scope())),
-                    output
-                        .hits
-                        .iter()
-                        .map(|hit| (&hit.row, hit.matched_statements.as_slice())),
-                    walk,
-                );
+                let optional = output
+                    .hits
+                    .iter()
+                    .map(|hit| (&hit.row, hit.matched_statements.as_slice()));
+                if let Some(mut required) = required {
+                    output.evidence = if required.complete {
+                        required.evidence.with_optional(
+                            read,
+                            work.as_ref().map(|work| (work, context.scope())),
+                            optional,
+                            None,
+                        )
+                    } else {
+                        required.evidence
+                    };
+                    output.premise = Some(required.premise);
+                    output.required_evidence_complete = Some(required.complete);
+                    if !required.hits.is_empty() {
+                        output.relevance = Relevance::Matched;
+                        required.hits.append(&mut output.hits);
+                        output.hits = required.hits;
+                    }
+                } else {
+                    output.evidence = RecallEvidence::read(
+                        read,
+                        work.as_ref().map(|work| (work, context.scope())),
+                        optional,
+                        walk,
+                    );
+                }
             }
+            if let Some(project) = inputs.hit_row_projector {
+                snapshot.project_hit_rows(&output.hits, project, || context.check())?;
+            }
+            context.check()?;
             check.check()?;
             Ok(output)
         })
@@ -3182,13 +3309,16 @@ impl ResidentSpaceUse {
             let output = self.execute_recall(
                 (&context, &deadline),
                 (plan, None),
-                (&inputs, admitted.as_ref(), retrieval_end),
+                (&inputs, admitted.as_ref(), retrieval_end, None),
                 &accepts,
                 keys,
                 capture_trace,
             )?;
             if let Some(access) = &inputs.memory_access {
                 access.record(output.vector, execute.elapsed());
+            }
+            if let Some(project) = inputs.hit_row_projector {
+                snapshot.project_hit_rows(&output.hits, project, || context.check())?;
             }
             check.check()?;
             Ok(output)
@@ -3199,10 +3329,11 @@ impl ResidentSpaceUse {
         &self,
         (context, deadline): (&ExecutionContext<'_>, &QueryDeadline),
         (plan, work): (&ExactRecallPlan, Option<&RankedRecallWork>),
-        (inputs, admitted, mut retrieval_end): (
+        (inputs, admitted, mut retrieval_end, required): (
             &ExactRecallInputs<'_>,
             Option<&ResidentRecallRead<'_>>,
             Option<&mut Option<Instant>>,
+            Option<&RequiredPassages>,
         ),
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
@@ -3510,7 +3641,15 @@ impl ResidentSpaceUse {
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     let mut semantic_relevance = SemanticRelevance::default();
-                    let limit = pipeline.limit.get();
+                    let limit = required.map_or(pipeline.limit.get(), |required| required.residual.sources());
+                    let hydration = required.map_or(pipeline.hydration, |required| {
+                        OperatorBudget::new(
+                            pipeline.hydration.rows().min(limit as u64),
+                            pipeline.hydration.candidates().min(limit as u64),
+                            required.residual.bytes() as u64,
+                            pipeline.hydration.fanout(),
+                        )
+                    });
                     if let Some(lane) = &pipeline.semantic {
                         if let (true, Some(rows), Some(access)) = (
                             lane.access.ann_wanted(),
@@ -4052,6 +4191,10 @@ impl ResidentSpaceUse {
                     }
 
                     let (mut ranks, weights, drops) = weighing.finish(&mut reads)?;
+                    if let Some(required) = required {
+                        let covered: HashSet<_> = required.hits.iter().map(|hit| hit.ranking.id).collect();
+                        ranks.retain(|rank| !covered.contains(&rank.id));
+                    }
                     reservation.place(&mut ranks, limit);
                     let on_page = ranks
                         .iter()
@@ -4097,7 +4240,7 @@ impl ResidentSpaceUse {
                     let selection = Diversity::select(
                         CoveragePool::new(ranks, coverage, &mut payload_keys),
                         limit,
-                        pipeline.hydration,
+                        hydration,
                         trace.as_mut(),
                     )?;
                     if let Some(trace) = trace.as_mut() {
@@ -4215,7 +4358,7 @@ impl ResidentSpaceUse {
                                 hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
                             ));
                         }
-                        if let Some(premise_read) = admitted {
+                        if let Some(premise_read) = admitted.filter(|_| required.is_none()) {
                         let lexicon = StoredLexicon::new(premise_read, inputs.cue);
                         let premise_cue = PremiseCue::of(slots);
                         let space = self.identity();
@@ -4294,9 +4437,6 @@ impl ResidentSpaceUse {
                             )?;
                         }
                     }
-                    if let Some(project) = inputs.hit_row_projector {
-                        snapshot.project_hit_rows(&hits, project, || context.check())?;
-                    }
                     Ok((hits, relevance, judged_premise))
                 })?;
                 premise = judged_premise;
@@ -4327,6 +4467,7 @@ impl ResidentSpaceUse {
             vector: vector_outcome,
             planning: None,
             binding: None,
+            required_evidence_complete: None,
         })
     }
 

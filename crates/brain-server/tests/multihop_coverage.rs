@@ -36,7 +36,8 @@ const SHARED_SESSION: u64 = 11;
 const EVENT_SESSION: u64 = 12;
 const OTHER_SESSION: u64 = 13;
 const EVENT_TIME: u64 = 1_700_000_000_000_000_000;
-const CUE: &str = "Iris recorded";
+// The unbound span leaves all of the candidates in discovery coverage.
+const CUE: &str = "Iris recorded summary";
 const EVENT_TEXT: &str = "Iris recorded amber at 2023-11-14T22:13:20Z.";
 const EVENT_TIMESTAMP: &str = "2023-11-14T22:13:20Z";
 const NEIGHBOUR_TEXT: &str = "ébauche at dawn.";
