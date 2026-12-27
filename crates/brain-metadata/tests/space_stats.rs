@@ -1193,3 +1193,319 @@ fn memories_stats_rebuild_matches_census_recount() {
     );
     assert!(read_pipeline(&read, write).unwrap().is_some());
 }
+
+#[test]
+fn retained_prefix_observations_match_physical_membership() {
+    use brain_core::nodes::relation::ValidityInterval;
+    use brain_core::{
+        EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, ExtractorId, Polarity, PredicateId,
+        SourceGroup, Statement, StatementId, StatementKind, StatementObject, StatementValue,
+        SubjectRef, WriterChannel,
+    };
+    use brain_metadata::query_access::{
+        ClaimEnd, CursorBudget, CursorStop, EntityBinding, IndexKey, ReadAdmission, ScopedRead,
+    };
+    use brain_metadata::space_stats::{
+        CountPopulation, IndexPrefix, ObservedPrefixCount, PhysicalPrefix, PrefixCount,
+        PrefixReader, PrefixWriter,
+    };
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, NAME_TAG_LEN};
+    use brain_metadata::tables::statement::{metadata_from_statement, StatementVersion};
+    use brain_metadata::{
+        RecordStamp, VersionDisposition, VersionReclaim, VersionRow, VersionWriter,
+    };
+
+    for width in [0u8, 1, 2, 5, 16, 33] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.redb");
+        let db = MetadataDb::open(&path).unwrap();
+        let own = scope();
+        let sibling = RowScope::from_bytes(NAMESPACE, [9; 16]);
+        let keys = fixture_entity_keys();
+        let first = RecordStamp::new(10, 1, 0);
+        let second = RecordStamp::new(20, 2, 0);
+        let hub = EntityId::from_bytes([1; 16]);
+        let peer = EntityId::from_bytes([2; 16]);
+        let common = PredicateId::from(1);
+        let rare = PredicateId::from(2);
+        let source = MemoryId::pack(NAMESPACE, 1, 1);
+        let alternate = MemoryId::pack(NAMESPACE, 2, 1);
+        let claim_id = |slot: u8| StatementId::from_bytes([slot; 16]);
+        let claim = |scope, slot: u8| {
+            let evidence = [source, if slot % 2 == 0 { source } else { alternate }]
+                .into_iter()
+                .enumerate()
+                .map(|(index, memory_id)| EvidenceEntry {
+                    memory_id,
+                    source_group: SourceGroup::from_group_id(index as u64),
+                    confidence_milli: 900,
+                    timestamp_unix_nanos: 10,
+                    extractor_id: ExtractorId::from(0),
+                })
+                .collect::<Vec<_>>();
+            let statement = Statement::new_root(
+                claim_id(slot),
+                StatementKind::Fact,
+                SubjectRef::Entity(hub),
+                if slot == 0 { rare } else { common },
+                if slot % 2 == 0 {
+                    StatementObject::Entity(peer)
+                } else {
+                    StatementObject::Value(StatementValue::Text(format!("値 {slot}")))
+                },
+                Polarity::Affirmed,
+                TrustTier::Observed,
+                WriterChannel::first_party(0),
+                0.9,
+                EvidenceRef::inline_from_slice(&evidence),
+                ExtractorId::from(0),
+                1,
+                10,
+            );
+            metadata_from_statement(&statement, scope)
+        };
+
+        let tag = [3; NAME_TAG_LEN];
+        let kind = EntityTypeId::from(1u32);
+        let write = db.write_txn().unwrap();
+        let mut versions = VersionWriter::open(&write, own).unwrap();
+        for slot in 0..width {
+            StatementVersion::publish(&write, &mut versions, first, claim(own, slot), &keys)
+                .unwrap();
+        }
+        for row in [
+            VersionRow::Entity(hub),
+            VersionRow::Alias {
+                entity_type: kind,
+                name_tag: tag,
+                entity: hub,
+            },
+        ] {
+            versions
+                .put(
+                    first,
+                    row,
+                    ValidityInterval::open_from(Some(0)),
+                    VersionDisposition::Value,
+                    &[],
+                )
+                .unwrap();
+        }
+        drop(versions);
+        let mut versions = VersionWriter::open(&write, sibling).unwrap();
+        StatementVersion::publish(&write, &mut versions, first, claim(sibling, 0), &keys).unwrap();
+        drop(versions);
+        let mut materialized = PrefixWriter::open(&write).unwrap();
+        if width > 0 {
+            materialized
+                .change(own, IndexPrefix::Predicate(Some(rare)), true)
+                .unwrap();
+        }
+        drop(materialized);
+        write.commit().unwrap();
+
+        let observe = |reader: &PrefixReader<'_>, key, count, children| {
+            let population = if matches!(key, IndexKey::Claim(_) | IndexKey::Entity(_)) {
+                CountPopulation::PointProbes
+            } else {
+                CountPopulation::RetainedCandidates
+            };
+            let count_for = |grant: usize| {
+                let mut budget = CursorBudget::new(0, grant, None);
+                let observed = reader.observe(key, &mut budget).unwrap();
+                assert_eq!(budget.spent(), grant);
+                observed
+                    .count_for(reader.pin(), PhysicalPrefix::Storage(key), population)
+                    .unwrap()
+            };
+            assert_eq!(
+                count_for(count as usize + 2),
+                ObservedPrefixCount::Exact(PrefixCount {
+                    postings: count,
+                    nonempty_children: children
+                })
+            );
+            assert_eq!(
+                count_for(count as usize + 1),
+                ObservedPrefixCount::Partial {
+                    lower: PrefixCount {
+                        postings: count,
+                        nonempty_children: children
+                    },
+                    upper: (population == CountPopulation::PointProbes).then_some(1),
+                    stop: CursorStop::Work,
+                },
+            );
+        };
+        let endpoint = |end, entity, predicate| IndexKey::Endpoint {
+            end,
+            entity,
+            predicate,
+        };
+        let ranges = [
+            (
+                IndexKey::Claims,
+                width,
+                u8::from(width > 0) + u8::from(width > 1),
+            ),
+            (
+                IndexKey::Predicate(rare),
+                u8::from(width > 0),
+                u8::from(width > 0),
+            ),
+            (
+                endpoint(ClaimEnd::Subject, hub, Some(common)),
+                width.saturating_sub(1),
+                width.saturating_sub(1),
+            ),
+            (
+                endpoint(ClaimEnd::Object, peer, Some(rare)),
+                u8::from(width > 0),
+                u8::from(width > 0),
+            ),
+            (endpoint(ClaimEnd::Subject, peer, None), 0, 0),
+            (IndexKey::Source(alternate), width / 2, width / 2),
+            (IndexKey::Source(source), width, width),
+        ];
+        {
+            let read = db.read_txn().unwrap();
+            let scoped = ScopedRead::open(
+                &read,
+                own,
+                None,
+                None,
+                ReadAdmission::new(&keys, &|_, _| false, &|_| false),
+            )
+            .unwrap();
+            let reader = PrefixReader::open(&read, own, None).unwrap();
+            for (key, count, children) in ranges {
+                assert_eq!(
+                    scoped
+                        .claim_candidates(key)
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                        .len(),
+                    count as usize
+                );
+                observe(&reader, key, u64::from(count), u64::from(children));
+            }
+            for key in [
+                IndexKey::Entity(peer),
+                IndexKey::Entities,
+                IndexKey::Binding(EntityBinding::Alias(kind, tag)),
+            ] {
+                observe(&reader, key, 1, 1);
+            }
+            let other = PrefixReader::open(&read, sibling, None).unwrap();
+            observe(&other, IndexKey::Claims, 1, 1);
+        }
+
+        if width > 0 {
+            let write = db.write_txn().unwrap();
+            let mut versions = VersionWriter::at_publication(&write, own, first).unwrap();
+            assert!(
+                StatementVersion::publish(&write, &mut versions, first, claim(own, 0), &keys)
+                    .is_err()
+            );
+            drop(versions);
+            write.abort().unwrap();
+            for commit in [false, true] {
+                let write = db.write_txn().unwrap();
+                let mut versions = VersionWriter::open(&write, own).unwrap();
+                let mut retired = claim(own, 0);
+                retired.currency = brain_metadata::statement::resolve::currency_byte::RETRACTED;
+                StatementVersion::publish(&write, &mut versions, second, retired, &keys).unwrap();
+                drop(versions);
+                if commit {
+                    write.commit().unwrap();
+                } else {
+                    write.abort().unwrap();
+                    let read = db.read_txn().unwrap();
+                    let reader = PrefixReader::open(&read, own, None).unwrap();
+                    observe(
+                        &reader,
+                        IndexKey::Source(source),
+                        u64::from(width),
+                        u64::from(width),
+                    );
+                }
+            }
+
+            let pinned = db.read_txn().unwrap();
+            let history = PrefixReader::open(&pinned, own, Some(15)).unwrap();
+            let current = PrefixReader::open(&pinned, own, None).unwrap();
+            assert_eq!(history.pin().publication().selected, Some(first));
+            assert_eq!(history.pin().publication().applied, Some(second));
+            let predicate = IndexPrefix::Predicate(Some(rare));
+            assert!(history
+                .materialized(predicate, &mut CursorBudget::new(0, 1, None))
+                .unwrap()
+                .is_none());
+            let observed = current
+                .materialized(predicate, &mut CursorBudget::new(0, 1, None))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed.count_for(
+                    current.pin(),
+                    PhysicalPrefix::Materialized(predicate),
+                    CountPopulation::CurrentCandidates
+                ),
+                Some(ObservedPrefixCount::Exact(PrefixCount {
+                    postings: 1,
+                    nonempty_children: 0
+                })),
+            );
+            assert!(observed
+                .count_for(
+                    current.pin(),
+                    PhysicalPrefix::Storage(IndexKey::Predicate(rare)),
+                    CountPopulation::RetainedCandidates
+                )
+                .is_none());
+            observe(
+                &history,
+                IndexKey::Source(source),
+                u64::from(width) + 1,
+                u64::from(width),
+            );
+            let before_reclaim = current
+                .observe(
+                    IndexKey::Predicate(rare),
+                    &mut CursorBudget::new(0, 4, None),
+                )
+                .unwrap();
+
+            let write = db.write_txn().unwrap();
+            VersionReclaim::through(&write, own, second.recorded_at(), 2).unwrap();
+            write.commit().unwrap();
+            observe(&current, IndexKey::Predicate(rare), 2, 1);
+            let read = db.read_txn().unwrap();
+            let after_reclaim = PrefixReader::open(&read, own, None).unwrap();
+            assert_eq!(
+                current.pin().publication(),
+                after_reclaim.pin().publication()
+            );
+            assert!(before_reclaim
+                .count_for(
+                    after_reclaim.pin(),
+                    PhysicalPrefix::Storage(IndexKey::Predicate(rare)),
+                    CountPopulation::RetainedCandidates
+                )
+                .is_none());
+            assert!(PrefixReader::open(&read, own, Some(15)).is_err());
+        }
+
+        drop(db);
+        let db = MetadataDb::open(&path).unwrap();
+        let read = db.read_txn().unwrap();
+        let reader = PrefixReader::open(&read, own, None).unwrap();
+        observe(
+            &reader,
+            IndexKey::Source(source),
+            u64::from(width),
+            u64::from(width),
+        );
+    }
+}

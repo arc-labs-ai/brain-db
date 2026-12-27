@@ -143,6 +143,31 @@ impl ClaimPostings {
         Ok(Self(txn.open_table(POSTINGS)?))
     }
 
+    /// The next-key runs of the exact range consumed by claim candidate reads.
+    pub fn prefix_keys(
+        &self,
+        scope: RowScope,
+        key: IndexKey,
+    ) -> Result<impl Iterator<Item = Result<(u32, Id), redb::StorageError>> + '_, VersionStoreError>
+    {
+        let by_predicate = matches!(
+            key,
+            IndexKey::Claims
+                | IndexKey::Endpoint {
+                    predicate: None,
+                    ..
+                }
+        );
+        Ok(self
+            .seek(scope, key)?
+            .into_iter()
+            .flatten()
+            .map(move |entry| {
+                let (_, _, _, predicate, claim, _) = entry?.0.value();
+                Ok((predicate, if by_predicate { MIN_ID } else { claim }))
+            }))
+    }
+
     pub fn seek(
         &self,
         scope: RowScope,

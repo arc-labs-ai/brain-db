@@ -6,8 +6,10 @@ use redb::{
     TableError, WriteTransaction,
 };
 
+use crate::claim_version_postings::ClaimPostings;
+use crate::query_access::{CursorStop, IndexKey, ReadWork, ScopedReadError};
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN};
-use crate::{RowScope, VersionRead, VersionStoreError};
+use crate::{RecordStamp, RowScope, VersionRead, VersionStoreError};
 
 /// The endpoint of a directed posting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +185,238 @@ fn single(scope: RowScope, space: Keyspace, bytes: &[u8]) -> (Key, usize) {
 pub struct PrefixCount {
     pub postings: u64,
     pub nonempty_children: u64,
+}
+
+/// The recorded image selected by the request and the applied head of its transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrefixPublication {
+    pub selected: Option<RecordStamp>,
+    pub applied: Option<RecordStamp>,
+}
+
+/// A physical prefix belongs to one read transaction, including across reclamation.
+#[derive(Clone, Copy)]
+pub struct PrefixPin<'pin> {
+    transaction: &'pin ReadTransaction,
+    scope: RowScope,
+    publication: PrefixPublication,
+}
+
+impl PrefixPin<'_> {
+    pub const fn scope(self) -> RowScope {
+        self.scope
+    }
+
+    pub const fn publication(self) -> PrefixPublication {
+        self.publication
+    }
+
+    fn matches(self, other: Self) -> bool {
+        std::ptr::eq(self.transaction, other.transaction)
+            && self.scope == other.scope
+            && self.publication == other.publication
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalPrefix {
+    Storage(IndexKey),
+    Materialized(IndexPrefix),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CountPopulation {
+    RetainedCandidates,
+    CurrentCandidates,
+    CurrentCitingMembers,
+    CurrentRelationEvidence,
+    CurrentTimeStarts,
+    PointProbes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservedPrefixCount {
+    Exact(PrefixCount),
+    Partial {
+        lower: PrefixCount,
+        upper: Option<u64>,
+        stop: CursorStop,
+    },
+}
+
+/// Counts physical work. A candidate still needs version, custody and source admission.
+#[derive(Clone, Copy)]
+pub struct PrefixObservation<'pin> {
+    pin: PrefixPin<'pin>,
+    prefix: PhysicalPrefix,
+    population: CountPopulation,
+    count: ObservedPrefixCount,
+}
+
+impl<'pin> PrefixObservation<'pin> {
+    pub const fn pin(self) -> PrefixPin<'pin> {
+        self.pin
+    }
+
+    pub const fn prefix(self) -> PhysicalPrefix {
+        self.prefix
+    }
+
+    pub const fn population(self) -> CountPopulation {
+        self.population
+    }
+
+    pub fn count_for(
+        self,
+        pin: PrefixPin<'_>,
+        prefix: PhysicalPrefix,
+        population: CountPopulation,
+    ) -> Option<ObservedPrefixCount> {
+        (self.pin.matches(pin) && self.prefix == prefix && self.population == population)
+            .then_some(self.count)
+    }
+}
+
+/// Metered access to physical candidate ranges over a borrowed records transaction.
+pub struct PrefixReader<'pin> {
+    pin: PrefixPin<'pin>,
+    versions: VersionRead<'pin>,
+    postings: ClaimPostings,
+}
+
+impl<'pin> PrefixReader<'pin> {
+    pub fn open(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        cutoff: Option<u64>,
+    ) -> Result<Self, VersionStoreError> {
+        let versions = VersionRead::open(txn, scope, cutoff)?;
+        let selected = versions.record();
+        let applied = if cutoff.is_none() {
+            selected
+        } else {
+            VersionRead::open(txn, scope, None)?.record()
+        };
+        Ok(Self {
+            pin: PrefixPin {
+                transaction: txn,
+                scope,
+                publication: PrefixPublication { selected, applied },
+            },
+            versions,
+            postings: ClaimPostings::open(txn)?,
+        })
+    }
+
+    pub const fn pin(&self) -> PrefixPin<'pin> {
+        self.pin
+    }
+
+    pub fn observe(
+        &self,
+        key: IndexKey,
+        grant: &mut dyn ReadWork,
+    ) -> Result<PrefixObservation<'pin>, ScopedReadError> {
+        let (population, count) = match key {
+            IndexKey::Claim(_) | IndexKey::Entity(_) => (
+                CountPopulation::PointProbes,
+                observe_range(grant, Some(1), || Ok(std::iter::once(Ok(()))))?,
+            ),
+            IndexKey::Entities | IndexKey::Binding(_) => {
+                let binding = match key {
+                    IndexKey::Binding(binding) => Some(binding),
+                    _ => None,
+                };
+                (
+                    CountPopulation::RetainedCandidates,
+                    observe_range(grant, None, || {
+                        Ok(self.versions.entity_candidates(binding)?)
+                    })?,
+                )
+            }
+            _ => (
+                CountPopulation::RetainedCandidates,
+                observe_range(grant, None, || {
+                    Ok(self.postings.prefix_keys(self.pin.scope, key)?)
+                })?,
+            ),
+        };
+        Ok(PrefixObservation {
+            pin: self.pin,
+            prefix: PhysicalPrefix::Storage(key),
+            population,
+            count,
+        })
+    }
+
+    /// Materialized counts describe the current keyspace in this transaction.
+    pub fn materialized(
+        &self,
+        prefix: IndexPrefix,
+        grant: &mut dyn ReadWork,
+    ) -> Result<Option<PrefixObservation<'pin>>, ScopedReadError> {
+        let position = self.pin.publication;
+        if position.applied.is_none() || position.applied != position.selected {
+            return Ok(None);
+        }
+        grant.charge()?;
+        let counts = IndexCounts {
+            scope: self.pin.scope,
+            record: position.applied,
+            counts: self.pin.transaction.open_table(COUNTS)?,
+        };
+        Ok(Some(PrefixObservation {
+            pin: self.pin,
+            prefix: PhysicalPrefix::Materialized(prefix),
+            population: match prefix {
+                IndexPrefix::CitingMemory(_) => CountPopulation::CurrentCitingMembers,
+                IndexPrefix::RelationEvidence(_) => CountPopulation::CurrentRelationEvidence,
+                IndexPrefix::Time(_) => CountPopulation::CurrentTimeStarts,
+                _ => CountPopulation::CurrentCandidates,
+            },
+            count: ObservedPrefixCount::Exact(counts.count(prefix)?),
+        }))
+    }
+}
+
+fn observe_range<Key: Eq, Rows: Iterator<Item = Result<Key, StorageError>>>(
+    grant: &mut dyn ReadWork,
+    upper: Option<u64>,
+    open: impl FnOnce() -> Result<Rows, ScopedReadError>,
+) -> Result<ObservedPrefixCount, ScopedReadError> {
+    fn charged(
+        grant: &mut dyn ReadWork,
+        lower: PrefixCount,
+        upper: Option<u64>,
+    ) -> Result<Option<ObservedPrefixCount>, ScopedReadError> {
+        match grant.charge() {
+            Ok(()) => Ok(None),
+            Err(ScopedReadError::Stopped(stop)) => {
+                Ok(Some(ObservedPrefixCount::Partial { lower, upper, stop }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    let mut count = PrefixCount::default();
+    if let Some(stopped) = charged(grant, count, upper)? {
+        return Ok(stopped);
+    }
+    let mut rows = open()?;
+    let mut previous = None;
+    loop {
+        if let Some(stopped) = charged(grant, count, upper)? {
+            return Ok(stopped);
+        }
+        let Some(row) = rows.next().transpose()? else {
+            return Ok(ObservedPrefixCount::Exact(count));
+        };
+        count.postings += 1;
+        if previous.as_ref() != Some(&row) {
+            count.nonempty_children += 1;
+        }
+        previous = Some(row);
+    }
 }
 
 /// An index count or upper bound at its own publication position.
