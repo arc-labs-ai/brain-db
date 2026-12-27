@@ -148,8 +148,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
             return self.ranked_source(memory);
         };
         let row = read
-            .scoped()
-            .source(memory, &mut read.cursor_budget(0, 2))
+            .source(memory)
             .map_err(ResidentSpaceRecordsError::from)?;
         Ok(row.ok_or(VoteRefusal::NotVisible))
     }

@@ -2262,8 +2262,7 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         }
         let row = self
             .read
-            .scoped()
-            .source(memory, &mut self.read.cursor_budget(0, 2))
+            .source(memory)
             .map_err(ResidentSpaceRecordsError::from)?;
         if let Some(row) = &row {
             self.labels.ordinals.insert(memory, row.session_ordinal());

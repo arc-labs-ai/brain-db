@@ -1347,10 +1347,14 @@ impl<'a> ResidentRecallRead<'a> {
         CursorBudget::new(rows, work, Some(self.policy.deadline.expires_at()))
     }
 
-    pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
+    /// Select one source at this pin with current custody and the recall deadline.
+    pub fn source(&self, memory: MemoryId) -> Result<Option<MemoryMetadata>, ScopedReadError> {
         self.scoped()
-            .source(row.memory_id(), &mut self.cursor_budget(0, usize::MAX))
-            .is_ok_and(|row| row.is_some())
+            .source(memory, &mut self.cursor_budget(0, usize::MAX))
+    }
+
+    pub fn admits_source(&self, row: &MemoryMetadata) -> bool {
+        self.source(row.memory_id()).is_ok_and(|row| row.is_some())
     }
 
     pub fn admits_candidate(&self, row: &MemoryMetadata, pending: bool) -> bool {
