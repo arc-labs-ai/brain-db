@@ -2,7 +2,9 @@
 
 use std::mem::size_of;
 
-use brain_core::{EntityId, PredicateId, StatementObject, StatementValue};
+use brain_core::{EntityId, PredicateId};
+#[cfg(test)]
+use brain_core::{StatementObject, StatementValue};
 use brain_metadata::query_access::{ClaimEnd, ScopedRead, ScopedReadError, VisibleClaim};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_stats::{PrefixPublication, PrefixReader};
@@ -464,10 +466,7 @@ fn project_claim(
         output.text(&label.canonical())?;
     } else {
         output.text(&label.name)?;
-        match claim.object() {
-            StatementObject::Value(StatementValue::Text(text)) => output.text(text)?,
-            _ => output.push(&Scalar::Null(ScalarType::Text))?,
-        }
+        output.claim_literal(claim.object())?;
         output.push(
             &claim
                 .row()

@@ -376,6 +376,36 @@ impl ScopedProjection<'_, '_> {
     pub fn bytes(&mut self, value: &[u8]) -> Result<(), PullError> {
         self.0.bytes(value)
     }
+
+    /// A declared literal column reads the matching scalar type from the exact claim image.
+    pub fn claim_literal(&mut self, object: &brain_core::StatementObject) -> Result<(), PullError> {
+        use crate::query::{FiniteFloat, ScalarType};
+        use brain_core::{StatementObject, StatementValue};
+
+        let ty = self.0.field()?.scalar_type();
+        let value = match (ty, object) {
+            (ScalarType::Text, StatementObject::Value(StatementValue::Text(text))) => {
+                return self.text(text);
+            }
+            (ScalarType::Bytes, StatementObject::Value(StatementValue::Blob(bytes))) => {
+                return self.bytes(bytes);
+            }
+            (ScalarType::Integer, StatementObject::Value(StatementValue::Integer(value))) => {
+                Scalar::Integer(*value)
+            }
+            (ScalarType::Float, StatementObject::Value(StatementValue::Float(value))) => {
+                Scalar::Float(FiniteFloat::new(*value)?)
+            }
+            (ScalarType::Bool, StatementObject::Value(StatementValue::Bool(value))) => {
+                Scalar::Bool(*value)
+            }
+            (ScalarType::Unsigned, StatementObject::Value(StatementValue::UnixNanos(value))) => {
+                Scalar::Unsigned(*value)
+            }
+            _ => Scalar::Null(ty),
+        };
+        self.push(&value)
+    }
 }
 
 /// A checked bridge from the catalog's physical keys to one admitted metadata pin.
@@ -620,30 +650,43 @@ pub fn validate_scoped_witness(
         return Err(QueryFault::ScopeMismatch.into());
     }
     let mut grant = ReadGrant::new(budget)?;
-    if let Some(source) = witness.source() {
-        if row.kind != IdentityType::Claim || source.kind != IdentityType::Memory {
-            return Err(QueryFault::InvalidVersion.into());
-        }
-        let memory = MemoryId::from_be_bytes(source.id);
-        if source_at_version(read, source, &mut grant)?.is_none() {
-            return Err(QueryFault::InvalidVersion.into());
-        }
-        let claim = claim_at_version(read, row, Some(memory), &mut grant)?;
-        if let Some(span) = witness.span() {
-            for citation in claim.row().listed_citations() {
-                grant.work.charge(1)?;
-                if citation.memory_id() == memory
-                    && citation.start() == span.start()
-                    && citation.end() == span.end()
-                {
-                    return Ok(());
-                }
-            }
-            return Err(QueryFault::InvalidVersion.into());
-        }
+    if witness.source().is_some() {
+        reopen_cited_witness(read, witness, &mut grant)?;
         return Ok(());
     }
     validate_version(read, scope, row, &mut grant)
+}
+
+pub fn reopen_cited_witness(
+    read: &ScopedRead<'_>,
+    witness: Witness,
+    grant: &mut ReadGrant<'_>,
+) -> Result<(VisibleClaim, brain_metadata::tables::memory::MemoryMetadata), PullError> {
+    let row = witness.row();
+    let source = witness.source().ok_or(QueryFault::InvalidVersion)?;
+    if row.kind != IdentityType::Claim || source.kind != IdentityType::Memory {
+        return Err(QueryFault::InvalidVersion.into());
+    }
+    let memory = MemoryId::from_be_bytes(source.id);
+    let source = source_at_version(read, source, grant)?.ok_or(QueryFault::InvalidVersion)?;
+    let claim = claim_at_version(read, row, Some(memory), grant)?;
+    if let Some(span) = witness.span() {
+        let mut matched = false;
+        for citation in claim.row().listed_citations() {
+            grant.work.charge(1)?;
+            if citation.memory_id() == memory
+                && citation.start() == span.start()
+                && citation.end() == span.end()
+            {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(QueryFault::InvalidVersion.into());
+        }
+    }
+    Ok((claim, source))
 }
 
 fn validate_version(
@@ -855,6 +898,10 @@ impl<'a> ReadGrant<'a> {
     pub fn new(work: &'a mut WorkBudget) -> Result<Self, QueryStop> {
         let retained = work.reserve(0)?;
         Ok(Self { work, retained })
+    }
+
+    pub fn into_reservation(self) -> FrontierReservation {
+        self.retained
     }
 }
 

@@ -137,6 +137,7 @@ pub struct ReadDeclaration {
     domain: ReadDomain,
     branches: Box<[RequiredBranch]>,
     approximate: Option<ApproximateCoverage>,
+    answer: Option<(Rc<()>, FrontierReservation)>,
 }
 
 impl ReadDeclaration {
@@ -145,6 +146,7 @@ impl ReadDeclaration {
             domain,
             branches,
             approximate: None,
+            answer: None,
         }
     }
 
@@ -153,16 +155,25 @@ impl ReadDeclaration {
         self
     }
 
+    pub fn with_answer(mut self, identity: Rc<()>, memory: FrontierReservation) -> Self {
+        self.answer = Some((identity, memory));
+        self
+    }
+
     fn enroll(&self, budget: &mut WorkBudget) -> Result<FrontierReservation, ReadFailure> {
         budget.check()?;
         let mut reservation = budget.reserve(size_of::<ReadOutcome>())?;
-        reservation.grow(size_of::<ReadDeclaration>() + 2 * size_of::<usize>())?;
-        reservation.grow(size_of_val(self.branches.as_ref()))?;
+        if self.answer.is_none() {
+            reservation.grow(size_of::<ReadDeclaration>() + 2 * size_of::<usize>())?;
+            reservation.grow(size_of_val(self.branches.as_ref()))?;
+        }
         let mut previous = None;
         for branch in &self.branches {
             budget.charge(1)?;
             budget.charge(branch.occurrences.len())?;
-            reservation.grow(size_of_val(branch.occurrences()))?;
+            if self.answer.is_none() {
+                reservation.grow(size_of_val(branch.occurrences()))?;
+            }
             if previous.is_some_and(|id| id >= branch.id)
                 || branch
                     .occurrences
@@ -311,6 +322,13 @@ impl ReadOutcome {
         (!branches.is_empty()).then_some((self.current, branches))
     }
 
+    pub fn matches_answer(&self, identity: &Rc<()>) -> bool {
+        self.declaration
+            .answer
+            .as_ref()
+            .is_some_and(|(enrolled, _)| Rc::ptr_eq(enrolled, identity))
+    }
+
     pub fn proof_display(&self) -> ProofDisplay {
         self.proof_display
     }
@@ -357,7 +375,13 @@ impl CompletionCollector {
             if plan.contract().occurrences() != branch.occurrences() {
                 return Err(QueryFault::BranchContract.into());
             }
-            let cursor = execute_required_branch(plan, &source, &declaration.domain, budget)?;
+            let cursor = execute_required_branch(
+                plan,
+                &source,
+                &declaration.domain,
+                declaration.answer.is_some(),
+                budget,
+            )?;
             self.current = BranchFrontier::Pulling;
             super::runner::consume_branch(cursor, |row, budget| {
                 self.rows = self.rows.checked_add(1).ok_or(QueryFault::CountOverflow)?;

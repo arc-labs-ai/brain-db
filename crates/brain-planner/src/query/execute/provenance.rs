@@ -4,7 +4,7 @@ use std::fmt;
 use std::mem::{self, size_of};
 use std::rc::{Rc, Weak};
 
-use crate::query::{ProvenanceHandle, RelationOccurrence, Witness};
+use crate::query::{ProvenanceHandle, RelationOccurrence, Scalar, Var, Witness};
 
 use super::scratch::{sort_by, Scratch};
 use super::{FrontierReservation, PhysicalRow, PullError, PulledRow, QueryStop, WorkBudget};
@@ -26,6 +26,12 @@ enum Kind {
     Empty,
     Edge(Witness),
     Coordinates(Scratch<Witness>),
+    Binding {
+        occurrence: RelationOccurrence,
+        fields: Scratch<(Var, Scalar)>,
+        _payload: FrontierReservation,
+        coordinates: Proof,
+    },
     Pair(Proof, Proof),
     Reduction(Scratch<Contribution>),
     Sample {
@@ -43,6 +49,12 @@ pub enum RequiredProofEvent<'a> {
     Witness(&'a Witness),
     EndContribution,
     EndReduction,
+}
+
+pub enum BoundProofEvent<'a> {
+    Proof(RequiredProofEvent<'a>),
+    BeginOccurrence(RelationOccurrence, &'a [(Var, Scalar)]),
+    EndOccurrence,
 }
 
 pub struct Contribution {
@@ -154,6 +166,7 @@ impl Proof {
         match self.root.as_deref().map(|node| &node.kind) {
             Some(Kind::Edge(witness)) => std::slice::from_ref(witness),
             Some(Kind::Coordinates(witnesses)) => witnesses,
+            Some(Kind::Binding { coordinates, .. }) => coordinates.coordinates(),
             _ => &[],
         }
     }
@@ -188,6 +201,35 @@ impl Proof {
         )?)
     }
 
+    pub fn bind_occurrence(
+        self,
+        occurrence: RelationOccurrence,
+        row: &PhysicalRow,
+        budget: &mut WorkBudget,
+    ) -> Result<Self, QueryStop> {
+        let mut fields = Scratch::default();
+        let mut payload = budget.reserve(0)?;
+        fields.ensure(row.values().len(), budget)?;
+        for (field, value) in row.shape().fields().iter().zip(row.values()) {
+            let bytes = super::runner::payload_bytes(value);
+            budget.charge(bytes.saturating_add(1))?;
+            payload.grow(bytes)?;
+            fields.push((field.var(), value.clone()), budget)?;
+        }
+        let omitted = self.omitted;
+        Self::node(
+            Kind::Binding {
+                occurrence,
+                fields,
+                _payload: payload,
+                coordinates: self,
+            },
+            omitted,
+            budget.reserve(Self::node_bytes())?,
+            budget,
+        )
+    }
+
     /// Validate required evidence before an operator can discard or reduce its binding.
     pub fn validate_required(
         &self,
@@ -205,6 +247,20 @@ impl Proof {
         &self,
         budget: &mut WorkBudget,
         mut visitor: impl FnMut(RequiredProofEvent<'_>, &mut WorkBudget) -> Result<(), PullError>,
+    ) -> Result<(), PullError> {
+        let mut traversal = RequiredWitnesses::new(self, budget)?;
+        while let Some(event) = traversal.next_event(budget)? {
+            if let BoundProofEvent::Proof(event) = event {
+                visitor(event, budget)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visit_bound_groups(
+        &self,
+        budget: &mut WorkBudget,
+        mut visitor: impl FnMut(BoundProofEvent<'_>, &mut WorkBudget) -> Result<(), PullError>,
     ) -> Result<(), PullError> {
         let mut traversal = RequiredWitnesses::new(self, budget)?;
         while let Some(event) = traversal.next_event(budget)? {
@@ -260,6 +316,7 @@ impl Proof {
             proof = match &proof.root.as_deref()?.kind {
                 Kind::Edge(witness) => return Some(*witness),
                 Kind::Coordinates(witnesses) => return witnesses.first().copied(),
+                Kind::Binding { coordinates, .. } => coordinates,
                 Kind::Pair(first, _) | Kind::Sample { first, .. } => first,
                 Kind::Reduction(_) => {
                     let mut first = None;
@@ -374,7 +431,7 @@ impl Proof {
             };
             match &node.kind {
                 Kind::Empty => {}
-                Kind::Edge(_) | Kind::Coordinates(_) => {
+                Kind::Edge(_) | Kind::Coordinates(_) | Kind::Binding { .. } => {
                     for &edge in proof.coordinates() {
                         let coordinates = usize::from(matches!(node.kind, Kind::Coordinates(_)));
                         if !budget.sample_work(occurrences.map_or(0, <[_]>::len) + coordinates) {
@@ -455,6 +512,7 @@ enum RequiredFrame<'a> {
     Proof(&'a Proof),
     Contributions(&'a [Contribution]),
     EndContribution,
+    EndOccurrence,
 }
 
 struct RequiredWitnesses<'a> {
@@ -481,7 +539,7 @@ impl<'a> RequiredWitnesses<'a> {
 
     fn next(&mut self, budget: &mut WorkBudget) -> Result<Option<Witness>, QueryStop> {
         while let Some(event) = self.next_event(budget)? {
-            if let RequiredProofEvent::Witness(witness) = event {
+            if let BoundProofEvent::Proof(RequiredProofEvent::Witness(witness)) = event {
                 return Ok(Some(*witness));
             }
         }
@@ -491,12 +549,14 @@ impl<'a> RequiredWitnesses<'a> {
     fn next_event(
         &mut self,
         budget: &mut WorkBudget,
-    ) -> Result<Option<RequiredProofEvent<'a>>, QueryStop> {
+    ) -> Result<Option<BoundProofEvent<'a>>, QueryStop> {
         loop {
             if let Some((witness, rest)) = self.coordinates.split_first() {
                 budget.charge(1)?;
                 self.coordinates = rest;
-                return Ok(Some(RequiredProofEvent::Witness(witness)));
+                return Ok(Some(BoundProofEvent::Proof(RequiredProofEvent::Witness(
+                    witness,
+                ))));
             }
             let Some(frame) = self.pending.pop() else {
                 return Ok(None);
@@ -506,22 +566,36 @@ impl<'a> RequiredWitnesses<'a> {
                 RequiredFrame::Proof(proof) => proof,
                 RequiredFrame::Contributions(groups) => {
                     let Some((group, rest)) = groups.split_first() else {
-                        return Ok(Some(RequiredProofEvent::EndReduction));
+                        return Ok(Some(BoundProofEvent::Proof(
+                            RequiredProofEvent::EndReduction,
+                        )));
                     };
                     self.pending
                         .push(RequiredFrame::Contributions(rest), budget)?;
                     self.pending.push(RequiredFrame::EndContribution, budget)?;
                     self.push(&group.proof, budget)?;
-                    return Ok(Some(RequiredProofEvent::BeginContribution(&group.binding)));
+                    return Ok(Some(BoundProofEvent::Proof(
+                        RequiredProofEvent::BeginContribution(&group.binding),
+                    )));
                 }
+                RequiredFrame::EndOccurrence => return Ok(Some(BoundProofEvent::EndOccurrence)),
                 RequiredFrame::EndContribution => {
-                    return Ok(Some(RequiredProofEvent::EndContribution));
+                    return Ok(Some(BoundProofEvent::Proof(
+                        RequiredProofEvent::EndContribution,
+                    )));
                 }
             };
             let node = proof.root.as_deref().expect("required proof node");
             match &node.kind {
                 Kind::Empty => {}
                 Kind::Edge(_) | Kind::Coordinates(_) => self.coordinates = proof.coordinates(),
+                Kind::Binding {
+                    occurrence, fields, ..
+                } => {
+                    self.pending.push(RequiredFrame::EndOccurrence, budget)?;
+                    self.coordinates = proof.coordinates();
+                    return Ok(Some(BoundProofEvent::BeginOccurrence(*occurrence, fields)));
+                }
                 Kind::Pair(left, right) => {
                     self.push(right, budget)?;
                     self.push(left, budget)?;
@@ -529,7 +603,9 @@ impl<'a> RequiredWitnesses<'a> {
                 Kind::Reduction(groups) => {
                     self.pending
                         .push(RequiredFrame::Contributions(groups), budget)?;
-                    return Ok(Some(RequiredProofEvent::BeginReduction));
+                    return Ok(Some(BoundProofEvent::Proof(
+                        RequiredProofEvent::BeginReduction,
+                    )));
                 }
                 Kind::Sample { first, .. } => self.push(first, budget)?,
             }

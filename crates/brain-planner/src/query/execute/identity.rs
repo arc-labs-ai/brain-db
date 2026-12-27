@@ -123,7 +123,7 @@ fn axis(axis: TimeAxis) -> u8 {
     }
 }
 
-fn type_tag(kind_type: ScalarType) -> [u8; 2] {
+pub fn type_tag(kind_type: ScalarType) -> [u8; 2] {
     match kind_type {
         ScalarType::Bool => [0, 0],
         ScalarType::Integer => [1, 0],

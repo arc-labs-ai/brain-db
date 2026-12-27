@@ -12,6 +12,7 @@ use super::{
 };
 
 mod adjacency;
+mod answer_proof;
 mod completion;
 mod expand;
 mod identity;
@@ -25,6 +26,13 @@ mod scratch;
 mod seek;
 
 pub use adjacency::{entity_occurrences, EventAdjacency};
+pub use answer_proof::{
+    AnswerAmbiguity, AnswerAtom, AnswerDelivery, AnswerDeliveryFailure, AnswerDerivation,
+    AnswerDisposition, AnswerInsufficiency, AnswerNegativeRule, AnswerOccurrence, AnswerProjector,
+    AnswerProof, AnswerProofSource, AnswerRecords, AnswerReductionGroup, AnswerResolution,
+    AnswerWitness, AnswerWitnessImage, ClaimProofCoordinates, CompleteAnswer, CompleteAnswerProof,
+    InterpretationId, ProofValidity, ResolutionFault, ScopedAnswerProofSource, SupportedAbstention,
+};
 pub use completion::{
     execute_required_rows, refuse_required_rows, ApproximateCoverage, Approximation,
     BranchFrontier, BranchId, ExhaustionCertificate, IncompleteCause, ProofDisplay,
@@ -67,6 +75,8 @@ pub enum QueryFault {
     Lowering(#[from] super::RowPlanError),
     #[error("required relation occurrence has no covering read")]
     UncoveredDomain,
+    #[error("required occurrence {0:?} has no eligible citing source or excerpt")]
+    AnswerSource(RelationOccurrence),
     #[error("required storage input could not be read")]
     SourceRead,
     #[error("aggregate count exceeds the unsigned result type")]

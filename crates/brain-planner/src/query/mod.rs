@@ -29,6 +29,13 @@ pub use execute::{
     ReadDeclaration, ReadDomain, ReadFailure, ReadOutcome, ReadPinIdentity, ReadStatus,
     RequiredBranch, RequiredProofEvent, RequiredRowSource, RowConsumption,
 };
+pub use execute::{
+    AnswerAmbiguity, AnswerAtom, AnswerDelivery, AnswerDeliveryFailure, AnswerDerivation,
+    AnswerDisposition, AnswerInsufficiency, AnswerNegativeRule, AnswerOccurrence, AnswerProjector,
+    AnswerProof, AnswerProofSource, AnswerRecords, AnswerReductionGroup, AnswerResolution,
+    AnswerWitness, AnswerWitnessImage, ClaimProofCoordinates, CompleteAnswer, CompleteAnswerProof,
+    InterpretationId, ProofValidity, ResolutionFault, ScopedAnswerProofSource, SupportedAbstention,
+};
 pub use logical::*;
 pub use physical::{lower_required_rows, GrantedRowPlan, UnsupportedShape};
 pub use physical::{

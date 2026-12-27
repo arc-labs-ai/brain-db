@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 use super::{FrontierReservation, QueryStop, WorkBudget};
 
+#[derive(Debug)]
 pub struct Scratch<T> {
     items: Vec<T>,
     memory: Option<FrontierReservation>,

@@ -176,6 +176,7 @@ pub fn execute_required_branch<'a>(
     plan: &'a PhysicalRowPlan,
     source: &'a dyn RequiredRowSource,
     domain: &'a ReadDomain,
+    retain_bindings: bool,
     budget: &'a mut WorkBudget,
 ) -> Result<RowCursor<'a, impl RowPull + 'a>, PullError> {
     let mut pending = Scratch::default();
@@ -194,7 +195,15 @@ pub fn execute_required_branch<'a>(
     }
     drop(pending);
     execute_cursor(
-        Engine::new(plan, source, Some(RequiredAdmission { source, domain })),
+        Engine::new(
+            plan,
+            source,
+            Some(RequiredAdmission {
+                source,
+                domain,
+                retain_bindings,
+            }),
+        ),
         plan,
         budget,
     )
@@ -242,6 +251,7 @@ pub struct Engine<'a> {
 struct RequiredAdmission<'a> {
     source: &'a dyn RequiredRowSource,
     domain: &'a ReadDomain,
+    retain_bindings: bool,
 }
 
 impl RequiredAdmission<'_> {
@@ -292,6 +302,9 @@ impl RequiredAdmission<'_> {
         row.proof = row.proof.normalize(budget)?;
         if has_proof {
             row.proof.validate_required(budget, validate)?;
+        }
+        if self.retain_bindings {
+            row.proof = row.proof.bind_occurrence(occurrence, &row.row, budget)?;
         }
         row.row = row.row.with_provenance(row.proof.handle());
         Ok(row)
