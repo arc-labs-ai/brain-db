@@ -107,6 +107,13 @@ impl PulledRow {
 
     /// Reports whether citation evidence was omitted independently of row completeness.
     pub fn visit_witnesses(&self, budget: &mut WorkBudget, visitor: impl FnMut(Witness)) -> bool {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(selected, _)| selected.is_empty())
+        {
+            return false;
+        }
         self.proof.visit(
             self.selected
                 .as_ref()
@@ -114,6 +121,15 @@ impl PulledRow {
             budget,
             visitor,
         )
+    }
+
+    /// Read the full admitted proof independently of the row's evidence projection.
+    pub fn visit_required_proof(
+        &self,
+        budget: &mut WorkBudget,
+        visitor: impl FnMut(Witness, &mut WorkBudget) -> Result<(), PullError>,
+    ) -> Result<(), PullError> {
+        self.proof.validate_required(budget, visitor)
     }
 }
 

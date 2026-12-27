@@ -8,7 +8,9 @@ use crate::query::{
 };
 
 use super::completion::ReadDomain;
-use super::scratch::Scratch;
+use super::identity::{Identity, IdentityDomain};
+use super::provenance::Proof;
+use super::scratch::{Scratch, Table};
 use super::{
     expand, join, order, rank, reduce, seek, BindingError, CandidateCoverage, ExecutionSummary,
     Expr, FrontierReservation, IncompleteReason, PhysicalRow, PhysicalRowPlan, ProjectedRow,
@@ -167,12 +169,12 @@ impl RequiredAdmission<'_> {
         Ok(())
     }
 
-    fn validate(
+    fn admit(
         self,
-        row: &super::PulledRow,
+        mut row: super::PulledRow,
         occurrence: crate::query::RelationOccurrence,
         budget: &mut WorkBudget,
-    ) -> Result<(), PullError> {
+    ) -> Result<super::PulledRow, PullError> {
         let validate = |witness: Witness, budget: &mut WorkBudget| {
             budget.charge(1)?;
             if witness.occurrence() != occurrence {
@@ -184,16 +186,70 @@ impl RequiredAdmission<'_> {
             }
             self.source.validate_witness(witness, budget)
         };
+        let has_proof = row.proof.handle().is_some();
         match row.row().identity() {
             RowIdentity::Stored(version) => {
-                validate(Witness::stored(occurrence, *version), budget)?
+                let witness = Witness::stored(occurrence, *version);
+                validate(witness, budget)?;
+                if !has_proof {
+                    let proof = Proof::witness(witness, budget)?;
+                    row.proof = std::mem::take(&mut row.proof).then(proof, budget)?;
+                }
             }
-            RowIdentity::Derived(_) if row.proof.handle().is_none() => {
+            RowIdentity::Derived(_) if !has_proof => {
                 return Err(QueryFault::SourceContract.into());
             }
             RowIdentity::Derived(_) => {}
         }
-        row.proof.validate_required(budget, validate)
+        row.proof = row.proof.normalize(budget)?;
+        if has_proof {
+            row.proof.validate_required(budget, validate)?;
+        }
+        row.row = row.row.with_provenance(row.proof.handle());
+        Ok(row)
+    }
+}
+
+struct AdmittedBinding {
+    values: Identity,
+    proof: Proof,
+}
+
+impl AdmittedBinding {
+    fn enroll(
+        seen: &mut Table<Self>,
+        row: &super::PulledRow,
+        budget: &mut WorkBudget,
+    ) -> Result<bool, PullError> {
+        let mut values = Identity::new(IdentityDomain::Binding, budget)?;
+        for value in row.row().values() {
+            budget.charge(payload_bytes(value).saturating_add(1))?;
+            values.scalar(value, budget)?;
+        }
+        let coordinates = row.proof.coordinates();
+        budget.charge(coordinates.len())?;
+        let hash = seen.hash([(values.bytes(), coordinates)]);
+        let mut next = seen.head(hash);
+        while let Some(index) = seen.next(&mut next, hash, budget)? {
+            let candidate = seen.get(index);
+            budget.charge(values.bytes().len().min(candidate.values.bytes().len()))?;
+            if values.bytes() == candidate.values.bytes() {
+                let existing = candidate.proof.coordinates();
+                budget.charge(coordinates.len().min(existing.len()))?;
+                if coordinates == existing {
+                    return Ok(false);
+                }
+            }
+        }
+        seen.insert(
+            hash,
+            Self {
+                values,
+                proof: row.proof.clone(),
+            },
+            budget,
+        )?;
+        Ok(true)
     }
 }
 
@@ -444,6 +500,10 @@ pub fn payload_bytes(value: &Scalar) -> usize {
 }
 
 impl<'a> Engine<'a> {
+    pub fn requires_proof(self) -> bool {
+        self.required.is_some()
+    }
+
     fn new(
         plan: &'a PhysicalRowPlan,
         source: &'a dyn RowSource,
@@ -566,7 +626,9 @@ impl<'a> Engine<'a> {
                                 let RowStep::Row(row) = step else {
                                     return Ok(step);
                                 };
-                                let proof = if projection.evidence == EvidenceProjection::None {
+                                let proof = if !self.requires_proof()
+                                    && projection.evidence == EvidenceProjection::None
+                                {
                                     Default::default()
                                 } else {
                                     row.proof.clone()
@@ -580,12 +642,17 @@ impl<'a> Engine<'a> {
                                 let mut projected =
                                     projected.copy_identity(row.row().identity())?;
                                 projected.rank_score = row.rank_score();
-                                if let EvidenceProjection::Occurrences(occurrences) =
-                                    &projection.evidence
-                                {
-                                    let memory =
-                                        budget.reserve(size_of_val(occurrences.as_ref()))?;
-                                    projected.selected = Some((occurrences.clone(), memory));
+                                match &projection.evidence {
+                                    EvidenceProjection::Occurrences(occurrences) => {
+                                        let memory =
+                                            budget.reserve(size_of_val(occurrences.as_ref()))?;
+                                        projected.selected = Some((occurrences.clone(), memory));
+                                    }
+                                    EvidenceProjection::None if self.requires_proof() => {
+                                        projected.selected =
+                                            Some((Box::new([]), budget.reserve(0)?));
+                                    }
+                                    _ => {}
                                 }
                                 Ok(RowStep::Row(projected))
                             },
@@ -628,6 +695,7 @@ impl<'a> Engine<'a> {
             budget,
         )?;
         let memory = budget.reserve(size_of_val(&*input))?;
+        let mut admitted = self.required.map(|_| Table::default());
         Pull::new(
             move |budget: &mut WorkBudget| {
                 let _keep = &memory;
@@ -660,11 +728,15 @@ impl<'a> Engine<'a> {
                             continue;
                         }
                     }
-                    if let Some(required) = self.required {
+                    let mut row = row;
+                    if let (Some(required), Some(seen)) = (self.required, &mut admitted) {
                         let [occurrence] = contract.occurrences() else {
                             return Err(QueryFault::SourceContract.into());
                         };
-                        required.validate(&row, *occurrence, budget)?;
+                        row = required.admit(row, *occurrence, budget)?;
+                        if !AdmittedBinding::enroll(seen, &row, budget)? {
+                            continue;
+                        }
                     }
                     return Ok(RowStep::Row(row));
                 }

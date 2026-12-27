@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::query::AggregateExpr;
 
 use super::identity::{Identity, IdentityDomain};
-use super::provenance::Samples;
+use super::provenance::{Proof, Samples};
 use super::runner::{payload_bytes, value, Engine, Pull};
 use super::scratch::{Scratch, Table};
 use super::{
@@ -26,9 +26,9 @@ pub fn distinct<'a>(
             .iter()
             .all(|key| keys.contains(&key.var))
     {
-        return reduction.sorted(input, plan.contract(), budget);
+        return reduction.sorted(input, plan.contract(), engine.requires_proof(), budget);
     }
-    let reduced = reduction.hash(input, plan.contract(), budget)?;
+    let reduced = reduction.hash(input, plan.contract(), engine.requires_proof(), budget)?;
     if plan.contract().order().is_empty() {
         Ok(reduced)
     } else {
@@ -44,7 +44,12 @@ pub fn aggregate<'a>(
     budget: &mut WorkBudget,
 ) -> Result<Pull<'a>, PullError> {
     let input = engine.open(&plan.inputs()[0], budget)?;
-    Reduction::Aggregate { group, values }.hash(input, plan.contract(), budget)
+    Reduction::Aggregate { group, values }.hash(
+        input,
+        plan.contract(),
+        engine.requires_proof(),
+        budget,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +90,7 @@ impl<'a> Reduction<'a> {
         self,
         mut input: Pull<'a>,
         contract: &'a RowContract,
+        required: bool,
         budget: &WorkBudget,
     ) -> Result<Pull<'a>, PullError> {
         let mut table = Table::default();
@@ -111,7 +117,7 @@ impl<'a> Reduction<'a> {
                         let index = if let Some(index) = found {
                             index
                         } else {
-                            let group = Group::new(self, Some(row.row()), budget)?;
+                            let group = Group::new(self, Some(row.row()), required, budget)?;
                             table.insert(hash, group, budget)?
                         };
                         table.get_mut(index).add(self, &row, budget)?;
@@ -122,7 +128,11 @@ impl<'a> Reduction<'a> {
                         }
                         if self.keys().is_empty() && table.is_empty() {
                             let hash = self.hash_key(&table, None, budget)?;
-                            table.insert(hash, Group::new(self, None, budget)?, budget)?;
+                            table.insert(
+                                hash,
+                                Group::new(self, None, required, budget)?,
+                                budget,
+                            )?;
                         }
                     }
                     output = Some(table.drain());
@@ -140,6 +150,7 @@ impl<'a> Reduction<'a> {
         self,
         mut input: Pull<'a>,
         contract: &'a RowContract,
+        required: bool,
         budget: &WorkBudget,
     ) -> Result<Pull<'a>, PullError> {
         let mut current: Option<Group> = None;
@@ -162,7 +173,7 @@ impl<'a> Reduction<'a> {
                         continue;
                     }
                 }
-                let mut group = Group::new(self, Some(row.row()), budget)?;
+                let mut group = Group::new(self, Some(row.row()), required, budget)?;
                 group.add(self, &row, budget)?;
                 if let Some(completed) = current.replace(group) {
                     return completed.finish(self, contract, budget);
@@ -177,7 +188,40 @@ struct Group {
     key: Scratch<Scalar>,
     _key_payload: FrontierReservation,
     values: Scratch<Accumulator>,
-    evidence: Samples,
+    evidence: GroupProof,
+}
+
+enum GroupProof {
+    Required(Scratch<Proof>),
+    Display(Samples),
+}
+
+impl GroupProof {
+    fn new(required: bool, budget: &WorkBudget) -> Result<Self, PullError> {
+        if required {
+            Ok(Self::Required(Scratch::default()))
+        } else {
+            Ok(Self::Display(Samples::new(budget)?))
+        }
+    }
+
+    fn add(&mut self, proof: &Proof, budget: &mut WorkBudget) -> Result<(), PullError> {
+        match self {
+            Self::Required(groups) => {
+                budget.charge(1)?;
+                groups.push(proof.clone(), budget)?;
+            }
+            Self::Display(samples) => samples.add(proof, budget),
+        }
+        Ok(())
+    }
+
+    fn finish(self, grouped: bool, budget: &mut WorkBudget) -> Result<Proof, PullError> {
+        Ok(match self {
+            Self::Required(groups) => Proof::ordered_groups(groups, budget)?,
+            Self::Display(samples) => samples.finish(grouped, budget)?,
+        })
+    }
 }
 
 enum Accumulator {
@@ -194,6 +238,7 @@ impl Group {
     fn new(
         reduction: Reduction<'_>,
         row: Option<&PhysicalRow>,
+        required: bool,
         budget: &mut WorkBudget,
     ) -> Result<Self, PullError> {
         let mut key = Scratch::default();
@@ -221,7 +266,7 @@ impl Group {
             key,
             _key_payload: payload,
             values,
-            evidence: Samples::new(budget)?,
+            evidence: GroupProof::new(required, budget)?,
         })
     }
 
@@ -288,7 +333,7 @@ impl Group {
                 _ => return Err(QueryFault::InvalidStrategy.into()),
             }
         }
-        self.evidence.add(&row.proof, budget);
+        self.evidence.add(&row.proof, budget)?;
         Ok(())
     }
 

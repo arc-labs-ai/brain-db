@@ -8,10 +8,12 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 
 use crate::executor::QueryDeadline;
 use crate::query::{
-    execute_rows, AggregateExpr, CandidateCoverage, Completion, Depth, Direction, Expansion, Expr,
-    Field, IncompleteReason, JoinKey, JoinKind, NullOrder, PathSemantics, ProjectedRow, PullError,
-    QueryStop, ReadRequest, RowPull, RowSource, RowStep, ScalarType, SortDirection, SortKey,
-    TimeAxis, TimeRange, TopKScope, WorkBudget,
+    execute_required_rows, execute_rows, AggregateExpr, BranchId, CandidateCoverage, Completion,
+    Depth, Direction, EvidenceProjection, Expansion, Expr, Field, IncompleteReason, JoinKey,
+    JoinKind, NullOrder, PathSemantics, ProjectedRow, Projection, PullError, QueryFault, QueryStop,
+    ReadDeclaration, ReadDomain, ReadOutcome, ReadPinIdentity, ReadRequest, ReadStatus,
+    RequiredBranch, RequiredRowSource, RowConsumption, RowPull, RowSource, RowStep, ScalarType,
+    SortDirection, SortKey, TimeAxis, TimeRange, TopKScope, WorkBudget,
 };
 
 use super::*;
@@ -31,6 +33,8 @@ const ENTITY: ScalarType = ScalarType::Identity(IdentityType::Entity);
 struct FixtureRow {
     id: u8,
     values: Vec<Scalar>,
+    representative: IdentityType,
+    coordinates: Option<Vec<(u8, u64, u8)>>,
 }
 
 struct Fixture {
@@ -38,6 +42,8 @@ struct Fixture {
     relations: Vec<Vec<FixtureRow>>,
     indexed: Cell<usize>,
     incomplete: bool,
+    withheld: Option<u8>,
+    missing: Option<u8>,
 }
 
 impl Fixture {
@@ -53,6 +59,8 @@ impl Fixture {
             relations,
             indexed: Cell::new(0),
             incomplete: false,
+            withheld: None,
+            missing: None,
         }
     }
 
@@ -138,7 +146,7 @@ impl RowSource for Fixture {
         } else {
             Box::new(relation.iter())
         };
-        Ok(Box::new(move |budget: &mut WorkBudget| {
+        Ok(Box::new(move |budget: &mut WorkBudget| loop {
             budget.charge(1)?;
             let Some(fixture) = rows.next() else {
                 if self.incomplete {
@@ -147,17 +155,44 @@ impl RowSource for Fixture {
                 return Ok(RowStep::Exhausted);
             };
             budget.candidate()?;
-            let stored = self.stored(fixture.id, IdentityType::Claim);
+            let stored = self.stored(fixture.id, fixture.representative);
             let memory = self.stored(fixture.id, IdentityType::Memory);
             let mut row = ProjectedRow::new(contract, budget)?;
             for value in &fixture.values {
                 row.push(value)?;
             }
-            row.witness(
-                Witness::new(occurrence, stored, memory, Span::new(0, 1).unwrap()).unwrap(),
-                budget,
-            )?;
-            Ok(RowStep::Row(row.finish(RowIdentity::Stored(stored))?))
+            if let Some(coordinates) = &fixture.coordinates {
+                let mut admitted = false;
+                for &(claim, record, source) in coordinates {
+                    budget.charge(1)?;
+                    if self.withheld == Some(source) {
+                        continue;
+                    }
+                    let claim = VersionedRow {
+                        recorded_from: RecordStamp::new(record, 1, 0),
+                        ..self.stored(claim, IdentityType::Claim)
+                    };
+                    row.witness(
+                        Witness::reference(
+                            occurrence,
+                            claim,
+                            self.stored(source, IdentityType::Memory),
+                        )
+                        .unwrap(),
+                        budget,
+                    )?;
+                    admitted = true;
+                }
+                if !admitted {
+                    continue;
+                }
+            } else {
+                row.witness(
+                    Witness::new(occurrence, stored, memory, Span::new(0, 1).unwrap()).unwrap(),
+                    budget,
+                )?;
+            }
+            return Ok(RowStep::Row(row.finish(RowIdentity::Stored(stored))?));
         }))
     }
 }
@@ -170,6 +205,8 @@ fn row(id: u8, values: impl Into<Vec<Scalar>>) -> FixtureRow {
     FixtureRow {
         id,
         values: values.into(),
+        representative: IdentityType::Claim,
+        coordinates: None,
     }
 }
 
@@ -751,4 +788,423 @@ fn fusion_preserves_admitted_rank_and_provenance() {
     assert_eq!(witnesses, [11, 13]);
     assert!(matches!(cursor.next().unwrap(), RowStep::Exhausted));
     assert_eq!(cursor.completion(), Completion::Complete);
+}
+
+struct RequiredFixture<'a>(&'a Fixture);
+
+impl RowSource for RequiredFixture<'_> {
+    fn scope(&self) -> QueryScope {
+        self.0.scope()
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: ReadRequest<'a, '_>,
+        budget: &mut WorkBudget,
+    ) -> Result<Box<dyn RowPull + 'a>, PullError> {
+        self.0.open(request, budget)
+    }
+}
+
+impl RequiredRowSource for RequiredFixture<'_> {
+    fn read_domain(&self) -> ReadDomain {
+        ReadDomain::new(
+            self.scope(),
+            ReadPinIdentity::new(1),
+            Some(RecordStamp::new(u64::MAX, 1, 0)),
+            None,
+        )
+    }
+
+    fn validate_witness(&self, witness: Witness, _: &mut WorkBudget) -> Result<(), PullError> {
+        if witness
+            .source()
+            .is_some_and(|source| self.0.missing == Some(source.id[0]))
+        {
+            return Err(QueryFault::SourceRead.into());
+        }
+        Ok(())
+    }
+}
+
+type Coordinates = (u32, u8, u64, Option<u8>);
+
+#[derive(Debug, Eq, PartialEq)]
+struct ExactRow {
+    values: Vec<Scalar>,
+    proof: Vec<Coordinates>,
+}
+
+fn exact_rows(
+    fixture: &Fixture,
+    plan: &PhysicalRowPlan,
+    grant: &mut WorkBudget,
+) -> (ReadOutcome, Vec<ExactRow>) {
+    let declaration = ReadDeclaration::new(
+        RequiredFixture(fixture).read_domain(),
+        Box::new([RequiredBranch::new(
+            BranchId(0),
+            plan.contract().occurrences().into(),
+        )]),
+    );
+    let mut rows = Vec::new();
+    let outcome = execute_required_rows(
+        declaration,
+        grant,
+        |_| Ok(RequiredFixture(fixture)),
+        |_, _| Ok(plan),
+        |_, row, budget| {
+            let mut proof = Vec::new();
+            row.visit_required_proof(budget, |witness, _| {
+                proof.push((
+                    witness.occurrence().0,
+                    witness.row().id[0],
+                    witness.row().recorded_from.recorded_at(),
+                    witness.source().map(|source| source.id[0]),
+                ));
+                Ok(())
+            })?;
+            rows.push(ExactRow {
+                values: row.row().values().to_vec(),
+                proof,
+            });
+            Ok(RowConsumption::Continue)
+        },
+    );
+    (outcome, rows)
+}
+
+fn one_unit_short_cannot_traverse_required_proof(fixture: &Fixture, plan: &PhysicalRowPlan) {
+    let declaration = ReadDeclaration::new(
+        RequiredFixture(fixture).read_domain(),
+        Box::new([RequiredBranch::new(
+            BranchId(0),
+            plan.contract().occurrences().into(),
+        )]),
+    );
+    let mut grant = budget(1_000, 40_000, 1 << 20);
+    let mut stopped = false;
+    let outcome = execute_required_rows(
+        declaration,
+        &mut grant,
+        |_| Ok(RequiredFixture(fixture)),
+        |_, _| Ok(plan),
+        |_, row, _| {
+            let mut proof_grant = budget(0, 1_000, 1 << 20);
+            row.visit_required_proof(&mut proof_grant, |_, _| Ok(()))?;
+            let used = 1_000 - proof_grant.remaining_work();
+            let mut short = budget(0, used - 1, 1 << 20);
+            let result = row.visit_required_proof(&mut short, |_, _| Ok(()));
+            stopped = matches!(result, Err(PullError::Stopped(QueryStop::Work)));
+            result?;
+            Ok(RowConsumption::Continue)
+        },
+    );
+    assert!(stopped);
+    assert!(matches!(outcome.status(), ReadStatus::Incomplete(_)));
+}
+
+#[test]
+fn canonical_joins_preserve_ordered_versioned_proof_multisets() {
+    for (fanout, irrelevant, permutations, withheld, stamp) in [
+        (0, 0, false, None, 1),
+        (1, 0, false, None, 1),
+        (3, 0, false, None, 1),
+        (3, 12, false, None, 1),
+        (3, 12, true, None, 8),
+        (3, 12, true, Some(92), 8),
+    ] {
+        let mut right = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..fanout {
+            let claim = 30 + i;
+            let mut coordinates = vec![(claim, stamp, 91), (claim, stamp, 92)];
+            for (version, sources) in [
+                (stamp, vec![91, 92]),
+                (stamp + 1, vec![92]),
+                (stamp, vec![93]),
+            ] {
+                let mut proof = vec![(2, 10, 10, Some(10))];
+                proof.extend(
+                    sources
+                        .into_iter()
+                        .filter(|source| Some(*source) != withheld)
+                        .map(|source| (0, claim, version, Some(source))),
+                );
+                if proof.len() > 1 {
+                    expected.push(proof);
+                }
+            }
+            right.push(FixtureRow {
+                coordinates: Some(coordinates.clone()),
+                ..row(claim, [entity(1)])
+            });
+            coordinates.reverse();
+            coordinates.push(coordinates[0]);
+            right.push(FixtureRow {
+                representative: IdentityType::Relation,
+                coordinates: Some(coordinates),
+                ..row(60 + i, [entity(1)])
+            });
+            right.push(FixtureRow {
+                coordinates: Some(vec![(claim, stamp + 1, 92)]),
+                ..row(claim, [entity(1)])
+            });
+            right.push(FixtureRow {
+                coordinates: Some(vec![(claim, stamp, 93)]),
+                ..row(claim, [entity(1)])
+            });
+        }
+        if permutations {
+            right.reverse();
+        }
+        right.extend((0..irrelevant).map(|i| row(100 + i, [entity(3)])));
+        let spelling = if permutations { "e\u{301}" } else { "é" };
+        let mut fixture = Fixture::new(vec![
+            right,
+            vec![],
+            vec![row(10, [entity(1), Scalar::Text(spelling.into())])],
+        ]);
+        fixture.withheld = withheld;
+        let fields = vec![Field::required(OTHER, ENTITY)];
+        let lookup = || {
+            RowLookup::new(
+                source(
+                    "versions-by-canonical-id",
+                    0,
+                    fields.clone(),
+                    vec![ascending(OTHER)],
+                ),
+                Box::new([]),
+                Box::new([OTHER]),
+            )
+        };
+        let plan = |strategy| {
+            fixture.node(
+                RowOperator::Project(Projection {
+                    values: Box::new([SEED, OTHER]),
+                    evidence: EvidenceProjection::None,
+                    premise: Box::new([]),
+                }),
+                vec![fixture
+                    .node(
+                        RowOperator::Join {
+                            kind: JoinKind::Inner,
+                            keys: Box::new([JoinKey {
+                                left: SEED,
+                                right: OTHER,
+                            }]),
+                            residual: None,
+                        },
+                        vec![
+                            fixture.scan(
+                                "canonical-seeds",
+                                2,
+                                vec![
+                                    Field::required(SEED, ENTITY),
+                                    Field::required(PRESENT, ScalarType::Text),
+                                ],
+                                vec![ascending(SEED)],
+                            ),
+                            fixture.scan(
+                                "assertion-versions",
+                                0,
+                                fields.clone(),
+                                vec![ascending(OTHER)],
+                            ),
+                        ],
+                    )
+                    .with_choice(RowStrategy::Join(strategy), None, None)],
+            )
+        };
+        expected.sort();
+        for strategy in [
+            JoinAccess::NestedLoop {
+                outer: InputSide::Left,
+            },
+            JoinAccess::NestedLoop {
+                outer: InputSide::Right,
+            },
+            JoinAccess::Indexed {
+                outer: InputSide::Left,
+                lookup: lookup(),
+            },
+            JoinAccess::Hash {
+                build: InputSide::Left,
+            },
+            JoinAccess::Hash {
+                build: InputSide::Right,
+            },
+            JoinAccess::Merge,
+        ] {
+            let mut grant = budget(1_000, 40_000, 1 << 20);
+            let plan = plan(strategy);
+            let (status, rows) = exact_rows(&fixture, &plan, &mut grant);
+            assert!(
+                matches!(status.status(), ReadStatus::ExhaustedExact(_)),
+                "{status:?}"
+            );
+            assert!(rows.iter().all(|row| row.values == [entity(1), entity(1)]));
+            let mut actual: Vec<_> = rows.into_iter().map(|row| row.proof).collect();
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+
+        let plan = plan(JoinAccess::Hash {
+            build: InputSide::Right,
+        });
+        if fanout != 0 {
+            one_unit_short_cannot_traverse_required_proof(&fixture, &plan);
+            fixture.missing = Some(91);
+            let mut grant = budget(1_000, 40_000, 1 << 20);
+            let (status, _) = exact_rows(&fixture, &plan, &mut grant);
+            assert!(
+                matches!(status.status(), ReadStatus::Faulted(_)),
+                "{status:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn simple_paths_preserve_parallel_prefixes_and_typed_terminals() {
+    for (fanout, extra, flip) in [
+        (0, 0, false),
+        (1, 0, false),
+        (3, 0, false),
+        (3, 15, false),
+        (3, 15, true),
+    ] {
+        let direction = if flip {
+            Direction::Reverse
+        } else {
+            Direction::Forward
+        };
+        let (entry, exit) = if flip { (TO, FROM) } else { (FROM, TO) };
+        let edge = |id, from, to| {
+            row(
+                id,
+                if flip {
+                    [entity(to), entity(from)]
+                } else {
+                    [entity(from), entity(to)]
+                },
+            )
+        };
+        let mut links: Vec<_> = (0..fanout).map(|i| edge(20 + i, 1, 2)).collect();
+        links.extend((0..fanout).map(|i| edge(30 + i, 2, 4)));
+        links.extend([edge(41, 2, 1), edge(42, 1, 4), edge(43, 2, 2)]);
+        links.extend((0..extra).map(|i| edge(60 + i, 5, 4)));
+        if flip {
+            links.reverse();
+        }
+        let fixture = Fixture::new(vec![vec![row(10, [entity(1)])], links]);
+        let mut expected = Vec::new();
+        for first in 0..fanout {
+            for second in 0..fanout {
+                expected.push(vec![10, 20 + first, 30 + second]);
+            }
+        }
+        for access in [
+            ExpansionAccess::FromSeed { lookup: None },
+            ExpansionAccess::FromSeed {
+                lookup: Some(edge_lookup(entry)),
+            },
+            ExpansionAccess::FromTerminal {
+                terminal: entity(4),
+                lookup: edge_lookup(exit),
+            },
+            ExpansionAccess::Split {
+                terminal: entity(4),
+                seed: edge_lookup(entry),
+                reverse: edge_lookup(exit),
+                seed_depth: 1,
+            },
+        ] {
+            let plan = path_plan(&fixture, direction, PathSemantics::Simple, access);
+            let mut grant = budget(2_000, 80_000, 1 << 20);
+            let (status, rows) = exact_rows(&fixture, &plan, &mut grant);
+            assert!(
+                matches!(status.status(), ReadStatus::ExhaustedExact(_)),
+                "{status:?}"
+            );
+            let mut actual: Vec<Vec<_>> = rows
+                .into_iter()
+                .filter(|row| row.values[1] == entity(4))
+                .map(|row| {
+                    assert_eq!(
+                        row.proof.iter().map(|part| part.0).collect::<Vec<_>>(),
+                        [0, 1, 1]
+                    );
+                    row.proof.into_iter().map(|part| part.1).collect()
+                })
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    for terminal in [
+        Scalar::Text("ϕ".into()),
+        Scalar::Integer(-7),
+        Scalar::Unsigned(7),
+        Scalar::Bool(false),
+        Scalar::Null(ScalarType::Text),
+        Scalar::said_at(-5),
+    ] {
+        let fixture = Fixture::new(vec![
+            vec![row(10, [entity(1)])],
+            vec![
+                row(20, [entity(1), terminal.clone()]),
+                row(21, [entity(1), terminal.clone()]),
+            ],
+        ]);
+        let fields = vec![
+            Field::required(FROM, ENTITY),
+            Field::optional(TO, terminal.scalar_type()),
+        ];
+        let lookup = RowLookup::new(
+            source("terminal-values", 1, fields.clone(), vec![ascending(TO)]),
+            Box::new([]),
+            Box::new([TO]),
+        );
+        for access in [
+            ExpansionAccess::FromSeed { lookup: None },
+            ExpansionAccess::FromTerminal {
+                terminal: terminal.clone(),
+                lookup,
+            },
+        ] {
+            let plan = fixture
+                .node(
+                    RowOperator::Expand(Expansion {
+                        seed: SEED,
+                        from: FROM,
+                        to: TO,
+                        endpoint: END,
+                        direction: Direction::Forward,
+                        depth: Depth::new(1, 1, NonZeroUsize::MIN).unwrap(),
+                        paths: PathSemantics::Simple,
+                    }),
+                    vec![
+                        fixture.scan("seeds", 0, vec![Field::required(SEED, ENTITY)], vec![]),
+                        fixture.scan("values", 1, fields.clone(), vec![]),
+                    ],
+                )
+                .with_choice(RowStrategy::Expand(access), None, None);
+            let mut grant = budget(100, 10_000, 1 << 20);
+            let (status, rows) = exact_rows(&fixture, &plan, &mut grant);
+            assert!(
+                matches!(status.status(), ReadStatus::ExhaustedExact(_)),
+                "{status:?}"
+            );
+            assert_eq!(
+                rows,
+                [20, 21].map(|id| ExactRow {
+                    values: vec![entity(1), terminal.clone()],
+                    proof: vec![(0, 10, 10, Some(10)), (1, id, u64::from(id), Some(id))],
+                })
+            );
+        }
+    }
 }

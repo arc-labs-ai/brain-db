@@ -25,6 +25,7 @@ pub enum IdentityDomain {
     Distinct = 2,
     Aggregate = 3,
     Rank = 4,
+    Binding = 5,
 }
 
 /// A length-delimited identity within the execution's pinned scope.

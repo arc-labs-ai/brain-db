@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::fmt;
 use std::mem::{self, size_of};
 use std::rc::{Rc, Weak};
 
 use crate::query::{ProvenanceHandle, RelationOccurrence, Witness};
 
-use super::scratch::Scratch;
-use super::{FrontierReservation, QueryStop, WorkBudget};
+use super::scratch::{sort_by, Scratch};
+use super::{FrontierReservation, PullError, QueryStop, WorkBudget};
 
 /// A retained row pins its proof and every shared parent until its consumer releases it.
 #[derive(Clone, Default)]
@@ -24,6 +25,7 @@ struct Node {
 enum Kind {
     Empty,
     Edge(Witness),
+    Coordinates(Scratch<Witness>),
     Pair(Proof, Proof),
     Sample {
         first: Proof,
@@ -115,33 +117,98 @@ impl Proof {
         self.omitted = true;
     }
 
+    pub fn coordinates(&self) -> &[Witness] {
+        match self.root.as_deref().map(|node| &node.kind) {
+            Some(Kind::Edge(witness)) => std::slice::from_ref(witness),
+            Some(Kind::Coordinates(witnesses)) => witnesses,
+            _ => &[],
+        }
+    }
+
+    /// Canonicalize one occurrence's coordinates before comparing physical projections.
+    pub fn normalize(self, budget: &mut WorkBudget) -> Result<Self, PullError> {
+        if self.root.is_none() || !self.coordinates().is_empty() {
+            return Ok(self);
+        }
+        let mut coordinates = Scratch::default();
+        self.validate_required(budget, |witness, budget| {
+            Ok(coordinates.push(witness, budget)?)
+        })?;
+        sort_by(&mut coordinates, |left, right| {
+            budget.charge(1)?;
+            Ok::<_, QueryStop>(left.compare_at_pin(*right))
+        })?;
+        let mut unique = 0;
+        for index in 0..coordinates.len() {
+            budget.charge(1)?;
+            if unique == 0 || coordinates[index] != coordinates[unique - 1] {
+                coordinates[unique] = coordinates[index];
+                unique += 1;
+            }
+        }
+        coordinates.truncate(unique);
+        Ok(Self::node(
+            Kind::Coordinates(coordinates),
+            self.omitted,
+            budget.reserve(Self::node_bytes())?,
+            budget,
+        )?)
+    }
+
     /// Validate required evidence before an operator can discard or reduce its binding.
     pub fn validate_required(
         &self,
         budget: &mut WorkBudget,
-        mut validate: impl FnMut(Witness, &mut WorkBudget) -> Result<(), super::PullError>,
-    ) -> Result<(), super::PullError> {
-        if self.root.is_none() {
-            return Ok(());
-        }
-        let mut pending = Scratch::default();
-        pending.push(self, budget)?;
-        while let Some(proof) = pending.pop() {
-            budget.charge(1)?;
-            let Some(node) = proof.root.as_deref() else {
-                continue;
-            };
-            match &node.kind {
-                Kind::Empty => {}
-                Kind::Edge(edge) => validate(*edge, budget)?,
-                Kind::Pair(left, right) => {
-                    pending.push(right, budget)?;
-                    pending.push(left, budget)?;
-                }
-                Kind::Sample { first, .. } => pending.push(first, budget)?,
-            }
+        mut validate: impl FnMut(Witness, &mut WorkBudget) -> Result<(), PullError>,
+    ) -> Result<(), PullError> {
+        let mut witnesses = RequiredWitnesses::new(self, budget)?;
+        while let Some(witness) = witnesses.next(budget)? {
+            validate(witness, budget)?;
         }
         Ok(())
+    }
+
+    pub fn compare_required(
+        &self,
+        other: &Self,
+        budget: &mut WorkBudget,
+    ) -> Result<Ordering, QueryStop> {
+        let mut left = RequiredWitnesses::new(self, budget)?;
+        let mut right = RequiredWitnesses::new(other, budget)?;
+        loop {
+            let order = match (left.next(budget)?, right.next(budget)?) {
+                (Some(left), Some(right)) => left.compare_at_pin(right),
+                (None, None) => return Ok(Ordering::Equal),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+            };
+            if order != Ordering::Equal {
+                return Ok(order);
+            }
+        }
+    }
+
+    pub fn ordered_groups(
+        mut groups: Scratch<Self>,
+        budget: &mut WorkBudget,
+    ) -> Result<Self, QueryStop> {
+        sort_by(&mut groups, |left, right| {
+            left.compare_required(right, budget)
+        })?;
+        while groups.len() > 1 {
+            let len = groups.len();
+            for first in (0..len).step_by(2) {
+                let left = mem::take(&mut groups[first]);
+                groups[first / 2] = if first + 1 < len {
+                    let right = mem::take(&mut groups[first + 1]);
+                    left.then(right, budget)?
+                } else {
+                    left
+                };
+            }
+            groups.truncate(len.div_ceil(2));
+        }
+        Ok(groups.pop().unwrap_or_default())
     }
 
     fn first_witness(&self, budget: &mut WorkBudget) -> Option<Witness> {
@@ -152,6 +219,7 @@ impl Proof {
             }
             proof = match &proof.root.as_deref()?.kind {
                 Kind::Edge(witness) => return Some(*witness),
+                Kind::Coordinates(witnesses) => return witnesses.first().copied(),
                 Kind::Pair(first, _) | Kind::Sample { first, .. } => first,
                 Kind::Empty => return None,
             };
@@ -220,6 +288,14 @@ impl Proof {
             match &node.kind {
                 Kind::Empty => {}
                 Kind::Edge(edge) => visitor(*edge),
+                Kind::Coordinates(witnesses) => {
+                    for &witness in witnesses.iter() {
+                        if !budget.sample_work(1) {
+                            return;
+                        }
+                        visitor(witness);
+                    }
+                }
                 Kind::Pair(left, right) => {
                     if !pending.sample(right.clone(), budget)
                         || !pending.sample(left.clone(), budget)
@@ -260,14 +336,16 @@ impl Proof {
             };
             match &node.kind {
                 Kind::Empty => {}
-                Kind::Edge(edge) => {
-                    if let Some(occurrences) = occurrences {
-                        if !budget.sample_work(occurrences.len()) {
+                Kind::Edge(_) | Kind::Coordinates(_) => {
+                    for &edge in proof.coordinates() {
+                        let coordinates = usize::from(matches!(node.kind, Kind::Coordinates(_)));
+                        if !budget.sample_work(occurrences.map_or(0, <[_]>::len) + coordinates) {
                             return true;
                         }
-                    }
-                    if occurrences.is_none_or(|selected| selected.contains(&edge.occurrence())) {
-                        visitor(*edge);
+                        if occurrences.is_none_or(|selected| selected.contains(&edge.occurrence()))
+                        {
+                            visitor(edge);
+                        }
                     }
                 }
                 Kind::Pair(first, second) => {
@@ -300,6 +378,53 @@ impl Proof {
             }
         }
         omitted
+    }
+}
+
+struct RequiredWitnesses<'a> {
+    pending: Scratch<&'a Proof>,
+    coordinates: &'a [Witness],
+}
+
+impl<'a> RequiredWitnesses<'a> {
+    fn new(proof: &'a Proof, budget: &WorkBudget) -> Result<Self, QueryStop> {
+        let mut traversal = Self {
+            pending: Scratch::default(),
+            coordinates: &[],
+        };
+        traversal.push(proof, budget)?;
+        Ok(traversal)
+    }
+
+    fn push(&mut self, proof: &'a Proof, budget: &WorkBudget) -> Result<(), QueryStop> {
+        if proof.root.is_some() {
+            self.pending.push(proof, budget)?;
+        }
+        Ok(())
+    }
+
+    fn next(&mut self, budget: &mut WorkBudget) -> Result<Option<Witness>, QueryStop> {
+        loop {
+            if let Some((&witness, rest)) = self.coordinates.split_first() {
+                budget.charge(1)?;
+                self.coordinates = rest;
+                return Ok(Some(witness));
+            }
+            let Some(proof) = self.pending.pop() else {
+                return Ok(None);
+            };
+            budget.charge(1)?;
+            let node = proof.root.as_deref().expect("required proof node");
+            match &node.kind {
+                Kind::Empty => {}
+                Kind::Edge(_) | Kind::Coordinates(_) => self.coordinates = proof.coordinates(),
+                Kind::Pair(left, right) => {
+                    self.push(right, budget)?;
+                    self.push(left, budget)?;
+                }
+                Kind::Sample { first, .. } => self.push(first, budget)?,
+            }
+        }
     }
 }
 

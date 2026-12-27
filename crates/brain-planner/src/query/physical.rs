@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
@@ -320,6 +322,16 @@ pub struct VersionedRow {
     pub recorded_from: RecordStamp,
 }
 
+impl Hash for VersionedRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.scope.hash(state);
+        self.kind.hash(state);
+        self.id.hash(state);
+        self.recorded_from.recorded_at().hash(state);
+        self.recorded_from.wal_order().hash(state);
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RowIdentity {
     Stored(VersionedRow),
@@ -331,7 +343,7 @@ pub enum RowIdentity {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ProvenanceHandle(pub u32);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Witness {
     occurrence: RelationOccurrence,
     row: VersionedRow,
@@ -398,6 +410,22 @@ impl Witness {
     pub fn span(self) -> Option<Span> {
         self.citation.and_then(|(_, span)| span)
     }
+
+    /// Coordinate order within a pin, independent of source enumeration order.
+    pub fn compare_at_pin(self, other: Self) -> Ordering {
+        let version = |row: VersionedRow| (row.kind as u8, row.id, row.recorded_from);
+        let citation = |(row, span): (VersionedRow, Option<Span>)| {
+            (version(row), span.map(|span| (span.start(), span.end())))
+        };
+        self.occurrence
+            .cmp(&other.occurrence)
+            .then_with(|| version(self.row).cmp(&version(other.row)))
+            .then_with(|| {
+                self.citation
+                    .map(citation)
+                    .cmp(&other.citation.map(citation))
+            })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -459,6 +487,11 @@ impl PhysicalRow {
 
     pub fn provenance(&self) -> Option<ProvenanceHandle> {
         self.provenance
+    }
+
+    pub fn with_provenance(mut self, handle: Option<ProvenanceHandle>) -> Self {
+        self.provenance = handle;
+        self
     }
 }
 

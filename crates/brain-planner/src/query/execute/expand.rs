@@ -3,10 +3,11 @@ use std::rc::Rc;
 
 use crate::query::{
     Direction, Expansion, ExpansionAccess, IdentityType, PathSemantics, RowLookup, RowStrategy,
+    ScalarType,
 };
 
 use super::identity::{Identity, IdentityDomain};
-use super::runner::{value, Engine, Pull, ScalarRef};
+use super::runner::{payload_bytes, value, Engine, Pull, ScalarRef};
 use super::scratch::{Scratch, Table};
 use super::{
     FrontierReservation, PhysicalRowPlan, ProjectedRow, PullError, PulledRow, QueryFault,
@@ -30,20 +31,14 @@ pub fn open<'a>(
             expand.forward(lookup.as_ref(), budget)
         }
         RowStrategy::Expand(ExpansionAccess::FromTerminal { terminal, lookup }) => {
-            expand.reverse(Endpoint::terminal(terminal)?, lookup, budget)
+            expand.reverse(terminal, lookup, budget)
         }
         RowStrategy::Expand(ExpansionAccess::Split {
             terminal,
             seed,
             reverse,
             seed_depth,
-        }) => expand.split(
-            Endpoint::terminal(terminal)?,
-            seed,
-            reverse,
-            *seed_depth,
-            budget,
-        ),
+        }) => expand.split((terminal, seed, reverse, *seed_depth), budget),
         _ => Err(QueryFault::InvalidStrategy.into()),
     }
 }
@@ -59,18 +54,43 @@ impl Endpoint {
         }
     }
 
-    fn terminal(value: &Scalar) -> Result<Self, QueryFault> {
-        Self::read(value).ok_or(QueryFault::InvalidStrategy)
-    }
-
     fn scalar(self) -> Scalar {
         Scalar::Identity(self.0, self.1)
     }
 }
 
+#[derive(Clone, Copy)]
+enum Point<'a> {
+    Identity(Endpoint),
+    BoundLiteral(&'a Scalar),
+    EdgeLiteral,
+}
+
+impl<'a> Point<'a> {
+    fn bound(value: &'a Scalar) -> Result<Self, PullError> {
+        value.require_derived()?;
+        Ok(Endpoint::read(value).map_or(Self::BoundLiteral(value), Self::Identity))
+    }
+
+    fn identity(self) -> Option<Endpoint> {
+        match self {
+            Self::Identity(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn probe(self) -> ScalarRef<'a> {
+        match self {
+            Self::Identity(id) => ScalarRef::Inline(id.scalar()),
+            Self::BoundLiteral(value) => ScalarRef::Borrowed(value),
+            Self::EdgeLiteral => unreachable!("literal expansion endpoints are terminal"),
+        }
+    }
+}
+
 struct Link {
     previous: Option<Rc<Link>>,
-    prior_point: Endpoint,
+    prior_point: Option<Endpoint>,
     edge: PulledRow,
     _memory: FrontierReservation,
 }
@@ -88,18 +108,18 @@ impl Drop for Link {
 }
 
 struct Frame<'a> {
-    point: Endpoint,
+    point: Point<'a>,
     tail: Option<Rc<Link>>,
     edges: Option<Pull<'a>>,
     emitted: bool,
 }
 
-struct Path {
-    meeting: Endpoint,
+struct Path<'a> {
+    point: Point<'a>,
     tail: Option<Rc<Link>>,
 }
 
-impl Path {
+impl Path<'_> {
     fn links(&self) -> impl Iterator<Item = &Link> {
         std::iter::successors(self.tail.as_deref(), |link| link.previous.as_deref())
     }
@@ -108,7 +128,7 @@ impl Path {
         for left in self.links() {
             for right in other.links() {
                 budget.charge(1)?;
-                if left.prior_point == right.prior_point {
+                if left.prior_point.is_some() && left.prior_point == right.prior_point {
                     return Ok(false);
                 }
             }
@@ -117,8 +137,8 @@ impl Path {
     }
 }
 
-enum WalkStep {
-    Path(Path),
+enum WalkStep<'a> {
+    Path(Path<'a>),
     Exhausted,
     Stopped(QueryStop),
 }
@@ -136,7 +156,7 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn start(&mut self, point: Endpoint, budget: &WorkBudget) -> Result<(), QueryStop> {
+    fn start(&mut self, point: Point<'a>, budget: &WorkBudget) -> Result<(), QueryStop> {
         self.frames.push(
             Frame {
                 point,
@@ -148,7 +168,7 @@ impl<'a> Walk<'a> {
         )
     }
 
-    fn next(&mut self, budget: &mut WorkBudget) -> Result<WalkStep, PullError> {
+    fn next(&mut self, budget: &mut WorkBudget) -> Result<WalkStep<'a>, PullError> {
         while let Some(depth) = self.frames.len().checked_sub(1) {
             let frame = &mut self.frames[depth];
             if !frame.emitted {
@@ -156,12 +176,12 @@ impl<'a> Walk<'a> {
                 if depth >= self.min {
                     budget.charge(1)?;
                     return Ok(WalkStep::Path(Path {
-                        meeting: frame.point,
+                        point: frame.point,
                         tail: frame.tail.clone(),
                     }));
                 }
             }
-            if depth == self.max {
+            if depth == self.max || matches!(frame.point, Point::EdgeLiteral) {
                 self.frames.pop();
                 continue;
             }
@@ -171,7 +191,7 @@ impl<'a> Walk<'a> {
                     self.engine.lookup(
                         self.relation,
                         lookup,
-                        |var| (var == self.entry).then(|| ScalarRef::Inline(point.scalar())),
+                        |var| (var == self.entry).then(|| point.probe()),
                         budget,
                     )?
                 } else {
@@ -181,16 +201,29 @@ impl<'a> Walk<'a> {
             let edges = frame.edges.as_mut().expect("expansion adjacency is open");
             match edges.pull(budget)? {
                 RowStep::Row(edge) => {
-                    budget.charge(1)?;
-                    if Endpoint::read(value(edge.row(), self.entry)?) != Some(point) {
+                    let entry = value(edge.row(), self.entry)?;
+                    let current = point.probe();
+                    budget.charge(
+                        payload_bytes(entry)
+                            .min(payload_bytes(current.as_ref()))
+                            .saturating_add(1),
+                    )?;
+                    if entry != current.as_ref() {
                         continue;
                     }
-                    let Some(exit) = Endpoint::read(value(edge.row(), self.exit)?) else {
+                    let exit = value(edge.row(), self.exit)?;
+                    if exit.is_null() && matches!(exit.scalar_type(), ScalarType::Identity(_)) {
                         continue;
-                    };
-                    if self.semantics == PathSemantics::Simple {
+                    }
+                    exit.require_derived()?;
+                    let exit = Endpoint::read(exit).map_or(Point::EdgeLiteral, Point::Identity);
+                    if self.semantics == PathSemantics::Simple && exit.identity().is_some() {
                         budget.charge(self.frames.len())?;
-                        if self.frames.iter().any(|frame| frame.point == exit) {
+                        if self
+                            .frames
+                            .iter()
+                            .any(|frame| frame.point.identity() == exit.identity())
+                        {
                             continue;
                         }
                     }
@@ -201,7 +234,7 @@ impl<'a> Walk<'a> {
                             point: exit,
                             tail: Some(Rc::new(Link {
                                 previous,
-                                prior_point: point,
+                                prior_point: point.identity(),
                                 edge,
                                 _memory: memory,
                             })),
@@ -262,9 +295,9 @@ impl<'a> Expand<'a> {
     fn result(
         self,
         seed: &PulledRow,
-        endpoint: Endpoint,
-        forward: Option<&Path>,
-        reverse: Option<&Path>,
+        endpoint: &Scalar,
+        forward: Option<&Path<'_>>,
+        reverse: Option<&Path<'_>>,
         budget: &mut WorkBudget,
     ) -> Result<RowStep, PullError> {
         let mut proof = seed.proof.clone();
@@ -291,7 +324,7 @@ impl<'a> Expand<'a> {
         for field in self.plan.contract().shape().fields() {
             budget.charge(1)?;
             if field.var() == self.expansion.endpoint {
-                output.push(&endpoint.scalar())?;
+                output.push(endpoint)?;
             } else {
                 output.push(value(seed.row(), field.var())?)?;
             }
@@ -312,7 +345,18 @@ impl<'a> Expand<'a> {
                 if let Some(seed) = &current {
                     match walk.next(budget)? {
                         WalkStep::Path(path) => {
-                            return self.result(seed, path.meeting, Some(&path), None, budget)
+                            let endpoint = match path.point {
+                                Point::EdgeLiteral => ScalarRef::Borrowed(value(
+                                    path.tail
+                                        .as_ref()
+                                        .expect("literal edge is retained")
+                                        .edge
+                                        .row(),
+                                    walk.exit,
+                                )?),
+                                point => point.probe(),
+                            };
+                            return self.result(seed, endpoint.as_ref(), Some(&path), None, budget);
                         }
                         WalkStep::Stopped(stop) => return Ok(RowStep::Stopped(stop)),
                         WalkStep::Exhausted => current = None,
@@ -323,7 +367,7 @@ impl<'a> Expand<'a> {
                     return Ok(step);
                 };
                 if let Some(point) = Endpoint::read(value(seed.row(), self.expansion.seed)?) {
-                    walk.start(point, budget)?;
+                    walk.start(Point::Identity(point), budget)?;
                     current = Some(seed);
                 }
             },
@@ -333,12 +377,12 @@ impl<'a> Expand<'a> {
 
     fn reverse(
         self,
-        terminal: Endpoint,
+        terminal: &'a Scalar,
         lookup: &'a RowLookup,
         budget: &mut WorkBudget,
     ) -> Result<Pull<'a>, PullError> {
         let mut walk = self.walk(Some(lookup), true, self.expansion.depth.bounds());
-        walk.start(terminal, budget)?;
+        walk.start(Point::bound(terminal)?, budget)?;
         let mut probe = None;
         Pull::new(
             move |budget: &mut WorkBudget| loop {
@@ -353,9 +397,8 @@ impl<'a> Expand<'a> {
                 match seeds.pull(budget)? {
                     RowStep::Row(seed) => {
                         budget.charge(1)?;
-                        if Endpoint::read(value(seed.row(), self.expansion.seed)?)
-                            == Some(path.meeting)
-                        {
+                        let point = Endpoint::read(value(seed.row(), self.expansion.seed)?);
+                        if point.is_some() && point == path.point.identity() {
                             return self.result(&seed, terminal, None, Some(path), budget);
                         }
                     }
@@ -369,10 +412,7 @@ impl<'a> Expand<'a> {
 
     fn split(
         self,
-        terminal: Endpoint,
-        seed: &'a RowLookup,
-        reverse: &'a RowLookup,
-        depth: usize,
+        (terminal, seed, reverse, depth): (&'a Scalar, &'a RowLookup, &'a RowLookup, usize),
         budget: &mut WorkBudget,
     ) -> Result<Pull<'a>, PullError> {
         let (min, max) = self.expansion.depth.bounds();
@@ -380,20 +420,23 @@ impl<'a> Expand<'a> {
             return Err(QueryFault::InvalidStrategy.into());
         }
         let mut reverse = self.walk(Some(reverse), true, (min - depth, max - depth));
-        reverse.start(terminal, budget)?;
+        reverse.start(
+            Point::Identity(Endpoint::read(terminal).ok_or(QueryFault::InvalidStrategy)?),
+            budget,
+        )?;
         let mut build = Some(reverse);
-        let mut table = Table::<Path>::default();
+        let mut table = Table::<Path<'a>>::default();
         let mut seeds = self.seed(budget)?;
         let mut forward = self.walk(Some(seed), false, (depth, depth));
         let mut current: Option<PulledRow> = None;
-        let mut probe: Option<(Path, u64, usize)> = None;
+        let mut probe: Option<(Path<'a>, u64, usize)> = None;
         Pull::new(
             move |budget: &mut WorkBudget| {
                 if let Some(mut reverse) = build.take() {
                     loop {
                         match reverse.next(budget)? {
                             WalkStep::Path(path) => {
-                                let hash = table.hash([path.meeting]);
+                                let hash = table.hash([path.point.identity()]);
                                 table.insert(hash, path, budget)?;
                             }
                             WalkStep::Exhausted => break,
@@ -409,7 +452,8 @@ impl<'a> Expand<'a> {
                         while let Some(index) = table.next(next, *hash, budget)? {
                             let back = table.get(index);
                             budget.charge(1)?;
-                            if front.meeting == back.meeting
+                            if front.point.identity().is_some()
+                                && front.point.identity() == back.point.identity()
                                 && (self.expansion.paths == PathSemantics::Walk
                                     || front.disjoint(back, budget)?)
                             {
@@ -428,7 +472,7 @@ impl<'a> Expand<'a> {
                     if current.is_some() {
                         match forward.next(budget)? {
                             WalkStep::Path(path) => {
-                                let hash = table.hash([path.meeting]);
+                                let hash = table.hash([path.point.identity()]);
                                 probe = Some((path, hash, table.head(hash)));
                                 continue;
                             }
@@ -441,7 +485,7 @@ impl<'a> Expand<'a> {
                         return Ok(step);
                     };
                     if let Some(point) = Endpoint::read(value(seed.row(), self.expansion.seed)?) {
-                        forward.start(point, budget)?;
+                        forward.start(Point::Identity(point), budget)?;
                         current = Some(seed);
                     }
                 }

@@ -664,9 +664,10 @@ fn expand(
     };
     let start = seed.shape.field(expansion.seed)?.scalar_type();
     let entry = relation.shape.field(entry)?.scalar_type();
-    let exit = relation.shape.field(exit)?.scalar_type();
+    let exit_field = relation.shape.field(exit)?;
+    let exit = exit_field.scalar_type();
     start.require(entry)?;
-    if !matches!(entry, ScalarType::Identity(_)) || !matches!(exit, ScalarType::Identity(_)) {
+    if !matches!(entry, ScalarType::Identity(_)) {
         return Err(RowPlanError::InvalidExpansion);
     }
     let (min, max) = expansion.depth.bounds();
@@ -675,7 +676,13 @@ fn expand(
     }
 
     let mut fields = seed.shape.fields().to_vec();
-    fields.push(Field::required(expansion.endpoint, exit));
+    fields.push(
+        if exit_field.nullable() && !matches!(exit, ScalarType::Identity(_)) {
+            Field::optional(expansion.endpoint, exit)
+        } else {
+            Field::required(expansion.endpoint, exit)
+        },
+    );
     Ok(RowContract {
         shape: Arc::new(RowShape::new(fields)?),
         order: Arc::from([]),
@@ -768,7 +775,7 @@ pub enum RowPlanError {
     InvalidIdentity(Var),
     #[error("expansion depth does not fit its declared bounds and work grant")]
     InvalidDepth,
-    #[error("expansion requires two identity endpoints and a relation occurrence")]
+    #[error("expansion requires an identity entry and a relation occurrence")]
     InvalidExpansion,
     #[error("inputs must have the same ranked shape and identity key")]
     IncompatibleRankedInputs,

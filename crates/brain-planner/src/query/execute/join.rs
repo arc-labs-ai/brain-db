@@ -4,11 +4,11 @@ use crate::query::{InputSide, JoinAccess, JoinKey, JoinKind, RowLookup, RowStrat
 
 use super::identity::{self, Identity, IdentityDomain};
 use super::order::scalar_order;
-use super::runner::{test, value, Engine, Pull, ScalarRef};
+use super::runner::{payload_bytes, test, value, Engine, Pull, ScalarRef};
 use super::scratch::{Scratch, Table};
 use super::{
     Expr, PhysicalRow, PhysicalRowPlan, ProjectedRow, PullError, PulledRow, QueryFault, RowPull,
-    RowStep, Var, WorkBudget,
+    RowStep, Scalar, Var, WorkBudget,
 };
 
 pub fn open<'a>(
@@ -24,6 +24,7 @@ pub fn open<'a>(
         kind,
         keys,
         residual,
+        required: engine.requires_proof(),
     };
     match plan.strategy() {
         RowStrategy::Direct => join.nested(engine, InputSide::Left, None, budget),
@@ -45,6 +46,7 @@ struct Join<'a> {
     kind: JoinKind,
     keys: &'a [JoinKey],
     residual: Option<&'a Expr>,
+    required: bool,
 }
 
 fn opposite(side: InputSide) -> InputSide {
@@ -59,6 +61,25 @@ fn var(key: JoinKey, side: InputSide) -> Var {
         InputSide::Left => key.left,
         InputSide::Right => key.right,
     }
+}
+
+fn key_value(row: &PhysicalRow, var: Var) -> Result<&Scalar, PullError> {
+    let key = value(row, var)?;
+    key.require_derived()?;
+    Ok(key)
+}
+
+fn charge_comparison(
+    left: &Scalar,
+    right: &Scalar,
+    budget: &mut WorkBudget,
+) -> Result<(), PullError> {
+    budget.charge(
+        payload_bytes(left)
+            .min(payload_bytes(right))
+            .saturating_add(1),
+    )?;
+    Ok(())
 }
 
 impl<'a> Join<'a> {
@@ -77,9 +98,10 @@ impl<'a> Join<'a> {
     ) -> Result<bool, PullError> {
         budget.charge(1)?;
         for key in self.keys {
-            budget.charge(1)?;
-            let value = value(left.row(), key.left)?;
-            if value.is_null() || right.row().value(key.right) != Some(value) {
+            let left = key_value(left.row(), key.left)?;
+            let right = key_value(right.row(), key.right)?;
+            charge_comparison(left, right, budget)?;
+            if left.is_null() || left != right {
                 return Ok(false);
             }
         }
@@ -144,11 +166,16 @@ impl<'a> Join<'a> {
         budget: &mut WorkBudget,
     ) -> Result<bool, PullError> {
         budget.charge(1)?;
-        if previous.is_some_and(|previous| {
-            identity::compare(candidate.row().identity(), previous.row().identity())
-                != Ordering::Less
-        }) {
-            return Ok(false);
+        if let Some(previous) = previous {
+            let order = identity::compare(candidate.row().identity(), previous.row().identity());
+            let order = if self.required && order == Ordering::Equal {
+                candidate.proof.compare_required(&previous.proof, budget)?
+            } else {
+                order
+            };
+            if order != Ordering::Less {
+                return Ok(false);
+            }
         }
         self.matches(left, candidate, budget)
     }
@@ -161,7 +188,7 @@ impl<'a> Join<'a> {
     ) -> Result<bool, PullError> {
         for &key in self.keys {
             budget.charge(1)?;
-            if value(row, var(key, side))?.is_null() {
+            if key_value(row, var(key, side))?.is_null() {
                 return Ok(false);
             }
         }
@@ -192,6 +219,7 @@ impl<'a> Join<'a> {
                         continue;
                     }
                     let cursor = if let Some(lookup) = lookup {
+                        budget.charge(lookup.keys().len().saturating_mul(self.keys.len()))?;
                         engine.lookup(
                             inner,
                             lookup,
@@ -315,7 +343,10 @@ impl<'a> Join<'a> {
         side: InputSide,
         budget: &mut WorkBudget,
     ) -> Result<u64, PullError> {
-        budget.charge(self.keys.len())?;
+        for &key in self.keys {
+            let value = key_value(row, var(key, side))?;
+            budget.charge(payload_bytes(value).saturating_add(1))?;
+        }
         Ok(table.hash(self.keys.iter().map(|&key| row.value(var(key, side)))))
     }
 
@@ -329,12 +360,10 @@ impl<'a> Join<'a> {
         let left_order = self.input(left_side).contract().order();
         let right_order = self.input(InputSide::Right).contract().order();
         for (&left_key, &right_key) in left_order.iter().zip(right_order).take(self.keys.len()) {
-            budget.charge(1)?;
-            let order = scalar_order(
-                value(left, left_key.var)?,
-                value(right, right_key.var)?,
-                left_key,
-            )?;
+            let left = key_value(left, left_key.var)?;
+            let right = key_value(right, right_key.var)?;
+            charge_comparison(left, right, budget)?;
+            let order = scalar_order(left, right, left_key)?;
             if order != Ordering::Equal {
                 return Ok(order);
             }
