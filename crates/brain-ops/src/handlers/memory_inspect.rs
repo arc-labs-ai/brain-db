@@ -2157,7 +2157,7 @@ mod tests {
         assert!(relations.truncated);
         assert_eq!(relations.rows.len(), 1);
         assert_eq!(relations.rows[0].id, [1; 16]);
-        assert_eq!(relations.rows[0].valid_from, 18);
+        assert_eq!(relations.rows[0].valid_from, Some(18));
     }
 
     /// `edge_kind_to_wire` must agree with the two enums' discriminants.

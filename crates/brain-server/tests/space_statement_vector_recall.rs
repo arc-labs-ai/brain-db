@@ -845,12 +845,19 @@ async fn extracted_event(server: &Server, client: &mut Client) -> (u128, [u8; 16
     let ResponseBody::StatementList(list) = response else {
         panic!("STATEMENT_LIST failed: {response:?}");
     };
-    let event = list
-        .items
-        .iter()
-        .find(|row| row.event_at_unix_nanos.to_string() == EVENT_AT && row.evidence == evidence)
-        .expect("the composed dated fact is a statement citing the memory")
-        .statement_id;
+    let event =
+        list.items
+            .iter()
+            .find(|row| {
+                row.evidence == evidence && row.assertion_times.iter().any(|citation| matches!(
+                citation.time, brain_core::nodes::ProjectedAssertionTime::Stated { bounds, .. }
+                if matches!(bounds.start(), brain_core::nodes::AssertionTimeBound::Known(
+                    brain_core::time::TimePoint::Instant(start)
+                ) if start.to_string() == EVENT_AT)
+            ))
+            })
+            .expect("the composed dated fact is a statement citing the memory")
+            .statement_id;
     (memory, event)
 }
 

@@ -357,7 +357,7 @@ mod tests {
                 ambiguous: false,
             },
             edges: vec![PathEdge {
-                statement,
+                row: PathEvidence::Claim(statement),
                 predicate: PredicateId::from(1),
                 end: StepEnd::Subject,
                 from: anchor,

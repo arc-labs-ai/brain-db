@@ -622,7 +622,14 @@ async fn event_evidence(client: &mut Client, memory: u128) -> ([u8; 16], [u8; 16
                 inspected.assertion_inspect,
             )
         });
-    assert_eq!(fact.event_at_unix_nanos, EVENT_TIME);
+    assert_eq!(fact.event_at_unix_nanos, None);
+    assert!(fact.assertion_times.iter().any(|citation| matches!(
+        citation.time,
+        brain_core::nodes::ProjectedAssertionTime::Stated { bounds, .. }
+        if bounds.start() == brain_core::nodes::AssertionTimeBound::Known(
+            brain_core::time::TimePoint::Instant(i128::from(EVENT_TIME)),
+        )
+    )));
     let occurrences = inspected
         .diagnostics
         .expect("inspection diagnostics")
