@@ -7,7 +7,9 @@ use redb::StorageError;
 use smallvec::SmallVec;
 
 use super::cursor::{Candidate, CandidateRefusal};
-use super::{ClaimEnd, CursorItem, IndexKey, ReadBudget, ScopedRead, ScopedReadError};
+use super::{
+    ClaimEnd, CursorItem, IndexKey, ReadBudget, ScopedRead, ScopedReadError, SourceAdmission,
+};
 use crate::tables::entity_mention::MentionKeyError;
 use crate::tables::statement::{
     decode_object, statement_from_metadata, subject_from_bytes, StatementMetadata,
@@ -189,7 +191,11 @@ impl ScopedRead<'_> {
                         break;
                     }
                 }
-                cited && self.admits_source(memory, budget)?
+                cited
+                    && matches!(
+                        self.source_admission(memory, budget)?,
+                        SourceAdmission::Admitted
+                    )
             }
             IndexKey::Predicate(sense) => sense == predicate,
             IndexKey::Endpoint {
@@ -212,8 +218,9 @@ impl ScopedRead<'_> {
         if !(self.admission.contributor)(contributor, row.session()) {
             return Ok(CursorItem::Refused(NotAdmitted));
         }
-        let Some(evidence) = self.claim_evidence(&version, budget)? else {
-            return Ok(CursorItem::Refused(NotAdmitted));
+        let evidence = match self.claim_evidence(&version, budget)? {
+            Ok(evidence) => evidence,
+            Err(refusal) => return Ok(CursorItem::Refused(refusal)),
         };
         Ok(CursorItem::Claim(VisibleClaim {
             id: image.header().id(),
@@ -228,7 +235,7 @@ impl ScopedRead<'_> {
         &self,
         version: &StatementVersion,
         budget: &mut impl ReadBudget,
-    ) -> Result<Option<ClaimEvidence>, ScopedReadError> {
+    ) -> Result<Result<ClaimEvidence, CandidateRefusal>, ScopedReadError> {
         let mut evidence = ClaimEvidence {
             count: 0,
             sample: SmallVec::new(),
@@ -265,15 +272,27 @@ impl ScopedRead<'_> {
             budget.charge_many(sort_work)?;
             cited.sort_unstable_by_key(|entry| entry.1);
         }
+        let (mut denied, mut excluded) = (false, false);
         for (memory, _) in cited {
-            budget.charge()?;
-            if self.admits_source(memory, budget)? {
-                evidence.count = evidence.count.saturating_add(1);
-                if evidence.sample.len() < self.admission.evidence_limit {
-                    evidence.sample.push(memory);
+            budget.evidence_candidate()?;
+            match self.source_admission(memory, budget)? {
+                SourceAdmission::Admitted => {
+                    evidence.count = evidence.count.saturating_add(1);
+                    if evidence.sample.len() < self.admission.evidence_limit {
+                        evidence.sample.push(memory);
+                    }
                 }
+                SourceAdmission::Unavailable => {}
+                SourceAdmission::Excluded => excluded = true,
+                SourceAdmission::Denied => denied = true,
             }
         }
-        Ok((count == 0 || evidence.count > 0).then_some(evidence))
+        Ok(if count == 0 || evidence.count > 0 {
+            Ok(evidence)
+        } else if excluded || !denied {
+            Err(CandidateRefusal::UnavailableSources)
+        } else {
+            Err(CandidateRefusal::NotAdmitted)
+        })
     }
 }

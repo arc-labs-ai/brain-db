@@ -272,23 +272,29 @@ impl<'pin> ScopedRead<'pin> {
         self
     }
 
-    fn admits_source(
+    fn source_admission(
         &self,
         id: MemoryId,
         budget: &mut impl ReadBudget,
-    ) -> Result<bool, ScopedReadError> {
-        let Some(cache) = &self.source_cache else {
-            return Ok(self.source(id, budget)?.is_some());
+    ) -> Result<SourceAdmission, ScopedReadError> {
+        if let Some(admission) = self
+            .source_cache
+            .as_ref()
+            .and_then(|cache| cache.entries.borrow().get(&id).copied())
+        {
+            return Ok(admission);
+        }
+        let admission = match self.select_source(id, budget)? {
+            Ok(_) => SourceAdmission::Admitted,
+            Err(refusal) => refusal,
         };
-        if let Some(admits) = cache.entries.borrow().get(&id) {
-            return Ok(*admits);
+        if let Some(cache) = &self.source_cache {
+            let mut entries = cache.entries.borrow_mut();
+            if entries.len() < cache.capacity {
+                entries.insert(id, admission);
+            }
         }
-        let admits = self.source(id, budget)?.is_some();
-        let mut entries = cache.entries.borrow_mut();
-        if entries.len() < cache.capacity {
-            entries.insert(id, admits);
-        }
-        Ok(admits)
+        Ok(admission)
     }
 
     #[must_use]
@@ -378,16 +384,28 @@ impl<'pin> ScopedRead<'pin> {
         id: MemoryId,
         budget: &mut impl ReadBudget,
     ) -> Result<Option<MemoryMetadata>, ScopedReadError> {
-        Ok(self
-            .memory
-            .source_with_budget(id, false, budget)?
-            .filter(|row| {
-                let subject = row.subject();
-                !self.admission.excluded.is_some_and(|ids| ids.contains(&id))
-                    && self.admission.holds_key(subject)
-                    && (self.admission.contributor)(subject, SessionId::from(row.session_id))
-                    && (self.admission.source)(row)
-            }))
+        Ok(self.select_source(id, budget)?.ok())
+    }
+
+    fn select_source(
+        &self,
+        id: MemoryId,
+        budget: &mut impl ReadBudget,
+    ) -> Result<Result<MemoryMetadata, SourceAdmission>, ScopedReadError> {
+        let Some(row) = self.memory.source_with_budget(id, false, budget)? else {
+            return Ok(Err(SourceAdmission::Unavailable));
+        };
+        let subject = row.subject();
+        if !self.admission.holds_key(subject)
+            || !(self.admission.contributor)(subject, row.session())
+            || !(self.admission.source)(&row)
+        {
+            return Ok(Err(SourceAdmission::Denied));
+        }
+        if self.admission.excluded.is_some_and(|ids| ids.contains(&id)) {
+            return Ok(Err(SourceAdmission::Excluded));
+        }
+        Ok(Ok(row))
     }
 }
 
@@ -504,9 +522,17 @@ impl<'pin> MemoryRead<'pin> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SourceAdmission {
+    Admitted,
+    Unavailable,
+    Excluded,
+    Denied,
+}
+
 struct SourceCache {
     capacity: usize,
-    entries: RefCell<HashMap<MemoryId, bool>>,
+    entries: RefCell<HashMap<MemoryId, SourceAdmission>>,
 }
 
 fn archive_table<'a, K: redb::Key + 'static, V: redb::Value + 'static>(

@@ -3,9 +3,12 @@ use std::time::Duration;
 
 use brain_core::{MemoryId, RequestId, SessionId, TrustTier};
 use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{MetadataDb, SpacePlacement, SpacePlacements, SubjectDataKeys};
+use brain_metadata::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
+use brain_metadata::{
+    MetadataDb, RowScope, SpacePlacement, SpacePlacements, SubjectDataKeys, VersionRead,
+};
 use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+use brain_storage::wal::Lsn;
 use brain_storage::NamespacePaths;
 use tempfile::TempDir;
 
@@ -31,11 +34,16 @@ pub fn resident_with_facets(
         .lookup(identity.space())
         .unwrap()
         .unwrap();
+    if memories.is_empty() {
+        return (records, dir, placement);
+    }
+    let scope = RowScope::new(NAMESPACE, identity.space());
     let writer = records.try_write(identity).unwrap();
     writer
         .resident()
-        .commit_usage(placement, std::convert::identity, |txn| {
-            {
+        .commit_with_records(placement, std::convert::identity, |db, txn| {
+            let (lsn, at) = next_fixture_publication(db, scope);
+            txn.with_graph_versions(scope, std::convert::identity, |txn| {
                 let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
                 for (memory, kind) in memories {
                     let key = id(memory.slot);
@@ -54,16 +62,19 @@ pub fn resident_with_facets(
                         u32::try_from(text.len()).unwrap(),
                         memory.at,
                     );
-                    table.insert(key.to_be_bytes(), &row).unwrap();
+                    MemoryVersion::write_head(txn, &mut table, &row)?;
                     record_transition(
-                        &txn,
+                        txn,
                         &StatsBudget::PER_SPACE,
                         None,
                         Some(StatsImage::of(&row)),
                     )
                     .unwrap();
                 }
-            }
+                Ok(())
+            })
+            .unwrap();
+            txn.stage_record_publication(scope, lsn, 0, at).unwrap();
             txn.commit().unwrap();
             Ok(())
         })
@@ -72,35 +83,53 @@ pub fn resident_with_facets(
     (records, dir, placement)
 }
 
+fn next_fixture_publication(db: &MetadataDb, scope: RowScope) -> (Lsn, u64) {
+    let read = db.read_txn().unwrap();
+    let previous = VersionRead::open(&read, scope, None)
+        .unwrap()
+        .record()
+        .expect("fixture memory versions have already been published");
+    (Lsn(previous.wal_order().0 + 1), previous.recorded_at())
+}
+
 pub fn soft_forget(
     records: &ResidentSpaceRecords,
     placement: SpacePlacement,
     memory_id: MemoryId,
     at: u64,
-) {
+) -> Lsn {
     let identity = records.identity();
+    let scope = RowScope::new(NAMESPACE, identity.space());
     let writer = records.try_write(identity).unwrap();
     writer
         .resident()
         .commit_with_records(placement, std::convert::identity, |db, txn| {
-            db.forget_memory_in_txn(
-                &txn,
-                2,
-                at,
-                &ForgetPayload {
-                    memory_id,
-                    request_id: RequestId::from([1; 16]),
-                    space_id: identity.space(),
-                    namespace_id: NAMESPACE,
-                    mode: ForgetMode::Soft,
-                    reason: ForgetReason::ClientRequest,
+            let (lsn, _) = next_fixture_publication(db, scope);
+            txn.with_graph_versions(
+                scope,
+                |error| panic!("fixture graph version edit: {error}"),
+                |txn| {
+                    db.forget_memory_in_txn(
+                        txn,
+                        lsn.raw(),
+                        at,
+                        &ForgetPayload {
+                            memory_id,
+                            request_id: RequestId::from([1; 16]),
+                            space_id: identity.space(),
+                            namespace_id: NAMESPACE,
+                            mode: ForgetMode::Soft,
+                            reason: ForgetReason::ClientRequest,
+                        },
+                    )
                 },
             )
             .unwrap();
+            txn.stage_record_publication(scope, lsn, 0, at).unwrap();
             txn.commit().unwrap();
-            Ok(())
+            Ok(lsn)
         })
-        .unwrap();
+        .unwrap()
 }
 
 #[test]
@@ -364,7 +393,7 @@ fn a_restore_discards_and_rebuilds_the_facet_counts() {
     build_facets(&records);
     let read = records.try_read(records.identity()).unwrap();
     let speaker = read.speaker_match_facet(" speaker ").unwrap();
-    soft_forget(&records, placement, id(1), first.at + 1);
+    let forgotten = soft_forget(&records, placement, id(1), first.at + 1);
     assert_eq!(
         read.predicate_matches(speaker.into()),
         PredicateMatches::exactly(1)
@@ -388,7 +417,7 @@ fn a_restore_discards_and_rebuilds_the_facet_counts() {
         .try_write(records.identity())
         .unwrap()
         .resident()
-        .commit_transaction(placement, Lsn(3), &group, Some(&keys()))
+        .commit_transaction(placement, Lsn(forgotten.raw() + 1), &group, Some(&keys()))
         .unwrap();
     assert_eq!(
         read.predicate_matches(speaker.into()),

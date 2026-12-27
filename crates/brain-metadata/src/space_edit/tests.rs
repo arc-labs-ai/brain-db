@@ -22,6 +22,7 @@ use crate::tables::contradiction::{
 use crate::tables::entity_mention::{fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT};
 use crate::tables::relation::RelationAttribution;
 use crate::tables::scope::DeclScope;
+use crate::test_support::FixtureGraphWrite;
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = 86_400_000_000_000;
@@ -49,7 +50,7 @@ fn fixture() -> Fixture {
     let evidence = MemoryId::pack(namespace.raw(), 1, 1);
     let subject = EntityId::new();
     let keys = fixture_entity_keys();
-    let wtxn = db.write_txn().unwrap();
+    let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
     crate::test_support::write_memory(&wtxn, scope, evidence).unwrap();
     crate::test_support::write_memory_text(&wtxn, evidence, "Ada lives in Berlin.");
     entity_put_named(
@@ -71,7 +72,8 @@ fn fixture() -> Fixture {
         T0,
     )
     .unwrap();
-    wtxn.commit().unwrap();
+    wtxn.track_memory(evidence);
+    wtxn.publish();
     Fixture {
         _dir: dir,
         db,
@@ -814,7 +816,7 @@ impl Fixture {
     /// Stores a live entity of the fixture's type named `name`.
     fn entity(&self, name: &str) -> EntityId {
         let id = EntityId::new();
-        let wtxn = self.db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, T0);
         entity_put_named(
             &wtxn,
             &self.keys,
@@ -826,7 +828,7 @@ impl Fixture {
             T0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 

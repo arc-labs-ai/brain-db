@@ -2344,7 +2344,7 @@ mod tests {
             };
             let apply_vectors = |lsn, vectors: &crate::SealedSpaceMemoryVectors| {
                 let applied = crate::commit_space_memory_vectors(
-                    db.write_txn().unwrap(),
+                    db.statement_write_txn().unwrap(),
                     vectors,
                     &keys,
                     &frames,

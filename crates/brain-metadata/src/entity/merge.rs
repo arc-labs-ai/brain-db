@@ -1772,6 +1772,7 @@ mod tests {
     use crate::tables::entity_mention::{InMemoryEntityKeys, SubjectId};
     use crate::tables::relation::RelationAttribution;
     use crate::tables::statement::{object_index_bounds, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
+    use crate::test_support::FixtureGraphWrite;
     use crate::MetadataDb;
     use brain_core::{
         Entity, EntityType, EvidenceRef, ExtractorId, PredicateId, Relation, RelationId,
@@ -1824,7 +1825,7 @@ mod tests {
     }
 
     fn put(db: &mut MetadataDb, e: &Entity) {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         entity_put_named(
             &wtxn,
             &keys(),
@@ -1836,7 +1837,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     #[test]
@@ -1877,7 +1878,7 @@ mod tests {
 
         // Merge Alyss → Alice.
         let merge_id = {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), LATER);
             let mid = merge_entity(
                 &wtxn,
                 alice.id,
@@ -1889,7 +1890,7 @@ mod tests {
                 LATER,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             mid
         };
 
@@ -2031,7 +2032,7 @@ mod tests {
 
         let merge_at = LATER;
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), merge_at);
             merge_entity(
                 &wtxn,
                 alice.id,
@@ -2043,12 +2044,12 @@ mod tests {
                 merge_at,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         // Unmerge inside the grace period.
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), merge_at + 60_000_000_000);
             let restored = unmerge_entity(
                 &wtxn,
                 alyss.id,
@@ -2057,7 +2058,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(restored, alice.id);
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         // Both entities are independently queryable again.
@@ -2208,10 +2209,10 @@ mod tests {
             NOW,
             1,
         );
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         let id =
             statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -2256,7 +2257,7 @@ mod tests {
     }
 
     fn put_relation(db: &MetadataDb, relation: &Relation) -> RelationId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         let id = relation_create(
             &wtxn,
             test_scope(),
@@ -2266,7 +2267,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -2536,7 +2537,7 @@ mod tests {
     }
 
     fn do_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> MergeOutcome {
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), LATER);
         let out = merge_entity(
             &wtxn,
             survivor,
@@ -2548,7 +2549,7 @@ mod tests {
             LATER,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         out
     }
 
@@ -3093,9 +3094,9 @@ mod tests {
         do_merge(&db, newer.from_entity, older.from_entity);
         assert_current_employment(&db, newer.from_entity, &newer);
 
-        let txn = db.statement_write_txn().unwrap();
+        let txn = FixtureGraphWrite::begin(&db, test_scope(), LATER + 1);
         unmerge_entity(&txn, older.from_entity, MergeActor::System, LATER + 1).unwrap();
-        txn.commit().unwrap();
+        txn.publish();
 
         let txn = db.read_txn().unwrap();
         let restored = relation_get(&txn, older.id).unwrap().unwrap();
@@ -3127,7 +3128,7 @@ mod tests {
             LATER + 1,
             false,
         );
-        let txn = db.write_txn().unwrap();
+        let txn = FixtureGraphWrite::begin(&db, test_scope(), LATER + 1);
         let replacement_id = relation_create(
             &txn,
             test_scope(),
@@ -3138,11 +3139,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replacement_id, replacement.id);
-        txn.commit().unwrap();
+        txn.publish();
 
-        let txn = db.statement_write_txn().unwrap();
+        let txn = FixtureGraphWrite::begin(&db, test_scope(), LATER + 2);
         unmerge_entity(&txn, newer.from_entity, MergeActor::System, LATER + 2).unwrap();
-        txn.commit().unwrap();
+        txn.publish();
 
         assert_current_employment(&db, older.from_entity, &replacement);
         let txn = db.read_txn().unwrap();
@@ -3353,7 +3354,7 @@ mod tests {
     /// by every other memory in `memories`.
     fn cited_person(db: &MetadataDb, canonical: &str, memories: &[u128]) -> EntityId {
         let e = person(canonical);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         entity_put_named(
             &wtxn,
             &keys(),
@@ -3380,7 +3381,7 @@ mod tests {
             )
             .unwrap();
         }
-        wtxn.commit().unwrap();
+        wtxn.publish();
         e.id
     }
 
@@ -3581,9 +3582,9 @@ mod tests {
     }
 
     fn unmerge(db: &MetadataDb, merged: EntityId) {
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), LATER + 1);
         unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), LATER + 1).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     /// A single-valued Fact predicate over text values.
@@ -3627,10 +3628,10 @@ mod tests {
             NOW,
             1,
         );
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         let id =
             statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 

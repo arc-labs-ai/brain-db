@@ -1,5 +1,6 @@
 use brain_core::nodes::{statement::EvidenceSpan, EventId};
 use brain_core::{RelationId, StatementObject};
+use brain_metadata::query_access::CandidateRefusal;
 use brain_metadata::relation::types::relation_type_of_predicate;
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::statement::StatementCitation;
@@ -209,8 +210,12 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
             .scoped()
             .claim(IndexKey::Claim(id), id, None, &mut budget)
             .map_err(ResidentSpaceRecordsError::from)?;
-        let CursorItem::Claim(claim) = item else {
-            return Ok(Err(VoteRefusal::NotLive));
+        let claim = match item {
+            CursorItem::Claim(claim) => claim,
+            CursorItem::Refused(
+                CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+            ) => return Ok(Err(VoteRefusal::NotVisible)),
+            _ => return Ok(Err(VoteRefusal::NotLive)),
         };
         let Some(from) = claim.subject().as_entity() else {
             return Ok(Err(VoteRefusal::MissingEvidence));

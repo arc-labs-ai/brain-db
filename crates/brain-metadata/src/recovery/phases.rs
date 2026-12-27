@@ -1525,6 +1525,7 @@ impl super::PhaseReplay for MetadataDb {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use crate::tables::scope::DeclScope;
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::{Entity, EntityId, EntityType};
     use redb::ReadableTable;
     use tempfile::TempDir;
@@ -4958,10 +4959,11 @@ define predicate admires {
 
         let source_text = "Session Replay Subject likes blue.";
         let source = brain_core::MemoryId::pack(scope.namespace_id, 41, 1);
-        let txn = db.write_txn().unwrap();
+        let txn = FixtureGraphWrite::begin(&db, scope, NOW);
         crate::test_support::write_memory(&txn, scope, source).unwrap();
         crate::test_support::write_memory_text(&txn, source, source_text);
-        txn.commit().unwrap();
+        txn.track_memory(source);
+        txn.publish();
 
         let mut s = schemaless_statement(subject_id);
         s.evidence =

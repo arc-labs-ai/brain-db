@@ -444,11 +444,12 @@ fn memories_source_native_fill() {
     use brain_metadata::recovery::memory::decode_sealed_payload;
     use brain_metadata::space_stats::initialize_empty_derived_stats;
     use brain_metadata::tables::entity_mention::fixture_entity_keys;
-    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
     use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
     use brain_metadata::tables::memory_source::{seal_encode_source, MEMORY_SOURCE_TABLE};
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::MetadataDb;
+    use brain_metadata::{RecordStamp, VersionWriter};
     use brain_protocol::ops::memory::MemorySourceWire;
     use brain_storage::NamespaceUuid;
 
@@ -490,6 +491,8 @@ fn memories_source_native_fill() {
     initialize_empty_derived_stats(&txn, scope, generation).unwrap();
     brain_metadata::initialize_settlement(&txn).unwrap();
     {
+        let stamp = RecordStamp::new(11, 1, 0);
+        let mut writer = VersionWriter::open(&txn, scope).unwrap();
         let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
         for slot in 1..=10 {
             let id = MemoryId::pack(scope.namespace_id, slot, 1);
@@ -512,6 +515,7 @@ fn memories_source_native_fill() {
             let keying = MemoryKeying::of_row(scope, &row).unwrap();
             put_text_keyed(&txn, Some(&keys), &keying, id, text).unwrap();
             rows.insert(id.to_be_bytes(), &row).unwrap();
+            MemoryVersion::publish(&mut writer, stamp, &row).unwrap();
         }
     }
     txn.open_table(MEMORY_SOURCE_TABLE)

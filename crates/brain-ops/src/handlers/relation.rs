@@ -1365,70 +1365,71 @@ mod traverse_tests {
         );
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let keys = fixture_entity_keys();
-        let wtxn = db.write_txn().unwrap();
-        let relation_type = relation_type_intern(
-            &wtxn,
-            DeclScope::base("brain"),
-            "plans_for",
-            None,
-            None,
-            Cardinality::ManyToMany,
-            false,
-            1,
-            "",
-            1,
-        )
-        .unwrap();
-        let entity = |name: &str| {
-            let id = EntityId::new();
-            put_assertion_entity(
-                &wtxn,
-                &keys,
-                scope,
-                id,
-                OPEN_ASSERTION_ENTITY_TYPE,
+        let ids = crate::test_support::publish_graph_fixture(&db, scope, 1, |txn| {
+            let relation_type = relation_type_intern(
+                txn,
+                DeclScope::base("brain"),
+                "plans_for",
                 None,
-                &MentionWrite::named(
-                    FIXTURE_SUBJECT,
-                    SessionId::NONE,
-                    MemoryId::from_raw(1),
-                    1,
-                    name,
-                ),
+                None,
+                Cardinality::ManyToMany,
+                false,
+                1,
+                "",
+                1,
             )
             .unwrap();
-            id
-        };
-        let mut ids = Vec::new();
-        for (from, to, undated, modality) in domains {
-            let (from, to, undated) = (entity(from), entity(to), entity(undated));
-            for (target, starts) in [(to, Some(STARTS)), (undated, None)] {
-                let mut plan = Relation::new_root(
-                    RelationId::new(),
-                    relation_type,
-                    from,
-                    target,
-                    1.0,
-                    Vec::new(),
-                    ExtractorId::from(0u32),
-                    1,
-                    false,
-                );
-                plan.modality = *modality;
-                plan.valid_from_unix_nanos = starts;
-                relation_create(
-                    &wtxn,
+            let entity = |name: &str| {
+                let id = EntityId::new();
+                put_assertion_entity(
+                    txn,
+                    &keys,
                     scope,
-                    &RelationAttribution::Unattributed,
-                    SessionId::NONE,
-                    &plan,
-                    0,
+                    id,
+                    OPEN_ASSERTION_ENTITY_TYPE,
+                    None,
+                    &MentionWrite::named(
+                        FIXTURE_SUBJECT,
+                        SessionId::NONE,
+                        MemoryId::from_raw(1),
+                        1,
+                        name,
+                    ),
                 )
                 .unwrap();
+                id
+            };
+            let mut ids = Vec::new();
+            for (from, to, undated, modality) in domains {
+                let (from, to, undated) = (entity(from), entity(to), entity(undated));
+                for (target, starts) in [(to, Some(STARTS)), (undated, None)] {
+                    let mut plan = Relation::new_root(
+                        RelationId::new(),
+                        relation_type,
+                        from,
+                        target,
+                        1.0,
+                        Vec::new(),
+                        ExtractorId::from(0u32),
+                        1,
+                        false,
+                    );
+                    plan.modality = *modality;
+                    plan.valid_from_unix_nanos = starts;
+                    relation_create(
+                        txn,
+                        scope,
+                        &RelationAttribution::Unattributed,
+                        SessionId::NONE,
+                        &plan,
+                        0,
+                    )
+                    .unwrap();
+                }
+                ids.push((from, to, undated));
             }
-            ids.push((from, to, undated));
-        }
-        wtxn.commit().unwrap();
+            ids
+        });
         (db, scope, ids)
     }
 

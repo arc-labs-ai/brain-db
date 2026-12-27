@@ -351,7 +351,9 @@ impl<'t> StepRead<'t> {
             let reason = match cursor.next(&mut budget)? {
                 CursorItem::Claim(claim) => project(&claim),
                 CursorItem::Refused(CandidateRefusal::Invisible) => Some(Refusal::Superseded),
-                CursorItem::Refused(CandidateRefusal::NotAdmitted) => Some(Refusal::NotAdmitted),
+                CursorItem::Refused(
+                    CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+                ) => Some(Refusal::NotAdmitted),
                 CursorItem::Refused(CandidateRefusal::DifferentVersion) => None,
                 CursorItem::Exhausted => break false,
                 CursorItem::Stopped(_) => break true,

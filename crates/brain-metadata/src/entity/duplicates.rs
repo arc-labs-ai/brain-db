@@ -883,6 +883,7 @@ mod tests {
     use crate::entity::ops::entity_put_named;
     use crate::entity::trigram::index_entity_trigrams;
     use crate::tables::entity_mention::InMemoryEntityKeys;
+    use crate::test_support::FixtureGraphWrite;
     use crate::MetadataDb;
     use brain_core::{Entity, EntityType, MemoryId, SessionId};
     use tempfile::TempDir;
@@ -921,7 +922,7 @@ mod tests {
             normalize_name(name),
             NOW,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, scope(), NOW);
         entity_put_named(
             &wtxn,
             &keys(),
@@ -933,7 +934,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         entity.id
     }
 

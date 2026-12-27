@@ -767,6 +767,7 @@ mod tests {
     use crate::entity::types::entity_type_lookup;
     use crate::system_schema::system_declarations;
     use crate::tables::scope::TypeScope;
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::EntityTypeId;
 
     use super::*;
@@ -845,13 +846,14 @@ mod tests {
                 Lsn(1),
             );
         }
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope, 1);
         crate::test_support::write_memory(&wtxn, scope, evidence).unwrap();
         seed_citation(&wtxn, evidence);
         crate::test_support::fixture_entity_type(&wtxn, scope.namespace_id, "Person");
         put_entity(&wtxn, scope, SUBJECT, "priya");
         put_entity(&wtxn, scope, OBJECT, "acme");
-        wtxn.commit().unwrap();
+        wtxn.track_memory(evidence);
+        wtxn.publish();
         (dir, db, identity, namespace, scope, evidence)
     }
 
@@ -1078,16 +1080,14 @@ mod tests {
             let claim = claim_with(identity, namespace, evidence, object, writer());
             let sid = claim.statement_id;
             let wtxn = db.statement_write_txn().unwrap();
-            let receipt = apply_space_claim_in_txn(
-                &wtxn,
+            let receipt = commit_space_claim(
+                wtxn,
                 &claim,
                 Lsn(2),
                 &crate::tables::entity_mention::fixture_entity_keys(),
             )
             .unwrap()
-            .receipt()
-            .to_owned();
-            wtxn.commit().unwrap();
+            .into_receipt();
             let rtxn = db.read_txn().unwrap();
             assert_eq!(
                 crate::space_stats::statement_snapshot(&rtxn)

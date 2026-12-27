@@ -2854,6 +2854,7 @@ mod tests {
     use crate::statement::{pack_evidence_ids, read_evidence_ids, statement_create};
     use crate::tables::memory::{flags, memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::statement::{confidence_bucket, STATEMENTS_BY_PREDICATE_TABLE};
+    use crate::test_support::FixtureGraphWrite;
     use crate::{DeclScope, MetadataDb};
     use brain_core::{
         aggregate_confidence, ConfidenceConfig, ExtractorId, MemoryKind, NamespaceId, Polarity,
@@ -2890,7 +2891,7 @@ mod tests {
                 panic!("expected an entity claim");
             };
             let predicate = existing.predicate;
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, scope, NOW + 1);
             let other = Statement::new_root(
                 StatementId::new(),
                 StatementKind::Fact,
@@ -2932,7 +2933,7 @@ mod tests {
             )
             .unwrap();
             assert!(contest_names(&wtxn, scope, subject, predicate, forgotten).unwrap());
-            wtxn.commit().unwrap();
+            wtxn.publish();
 
             let row = statement_row(&db, forgotten);
             assert!(row.is_tombstoned());
@@ -2958,7 +2959,7 @@ mod tests {
         }
 
         fn forget_other(&self) {
-            let wtxn = self.db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, NOW + 2);
             cascade_forget_to_statements(
                 &wtxn,
                 self.other_memory,
@@ -2969,13 +2970,13 @@ mod tests {
                 }),
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         fn restore(&self, currency: brain_core::Currency, current: &[StatementId]) {
-            let wtxn = self.db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&self.db, self.scope, NOW + 3);
             cascade_revert_forget(&wtxn, self.scope, self.memory, NOW + 3, 100).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             self.assert_restored(self.forgotten, currency, current, NOW + 4);
         }
 
@@ -3029,7 +3030,7 @@ mod tests {
         drop(wtxn);
 
         contest.restore(Currency::Current, &[contest.forgotten]);
-        let wtxn = contest.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&contest.db, contest.scope, NOW + 4);
         assert!(!contest_names(
             &wtxn,
             contest.scope,
@@ -3039,7 +3040,7 @@ mod tests {
         )
         .unwrap());
         cascade_revert_forget(&wtxn, contest.scope, contest.other_memory, NOW + 4, 100).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         contest.assert_restored(
             contest.other,
             Currency::Superseded,
@@ -3085,7 +3086,7 @@ mod tests {
     fn restored_contestant_becomes_current_after_the_other_is_withdrawn() {
         use crate::statement::{contest_names, statement_tombstone};
         let contest = ForgottenContest::new();
-        let wtxn = contest.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&contest.db, contest.scope, NOW + 2);
         statement_tombstone(
             &wtxn,
             contest.other,
@@ -3101,14 +3102,14 @@ mod tests {
             contest.forgotten
         )
         .unwrap());
-        wtxn.commit().unwrap();
+        wtxn.publish();
         contest.restore(brain_core::Currency::Current, &[contest.forgotten]);
     }
 
     #[test]
     fn restored_contestant_stays_non_current_after_the_other_wins() {
         let contest = ForgottenContest::new();
-        let wtxn = contest.db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&contest.db, contest.scope, NOW + 2);
         crate::statement::contest_resolve(
             &wtxn,
             contest.scope,
@@ -3118,7 +3119,7 @@ mod tests {
             NOW + 2,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         contest.restore(brain_core::Currency::Superseded, &[contest.other]);
     }
 

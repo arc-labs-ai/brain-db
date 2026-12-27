@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::publish_graph_fixture;
 use brain_core::{
     Cardinality, Entity, EntityId, EntityType, ExtractorId, MemoryId, NamespaceId, Relation,
     RelationId, SessionId, SpaceId,
@@ -183,9 +184,10 @@ fn write_owner(db: &MetadataDb, owner: SpaceIdentity) {
 fn memory_get_reads_at_the_bound_clock() {
     use brain_core::{MemoryKind, TrustTier};
     use brain_metadata::space_stats::initialize_empty_derived_stats;
-    use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory::{flags, MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
     use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::{RecordStamp, VersionWriter};
     use brain_protocol::ops::memory::MemoryLifecycleWire;
     use std::time::Duration;
 
@@ -208,6 +210,8 @@ fn memory_get_reads_at_the_bound_clock() {
     initialize_empty_derived_stats(&txn, scope, owner).unwrap();
     brain_metadata::initialize_settlement(&txn).unwrap();
     {
+        let stamp = RecordStamp::new(20, 1, 0);
+        let mut writer = VersionWriter::open(&txn, scope).unwrap();
         let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
         let text = b"fixture memory";
         for slot in 1..=10 {
@@ -234,6 +238,7 @@ fn memory_get_reads_at_the_bound_clock() {
             let keying = MemoryKeying::of_row(scope, &row).unwrap();
             put_text_keyed(&txn, Some(&keys), &keying, id, text).unwrap();
             rows.insert(id.to_be_bytes(), &row).unwrap();
+            MemoryVersion::publish(&mut writer, stamp, &row).unwrap();
         }
     }
     txn.commit().unwrap();
@@ -326,12 +331,7 @@ fn graph_fixture() -> GraphFixture {
     let alice = EntityId::from_bytes([0xa1; 16]);
     let bob = EntityId::from_bytes([0xb0; 16]);
     let foreign = EntityId::from_bytes([0xf0; 16]);
-    let wtxn = db.write_txn().unwrap();
-    for (id, name, scope) in [
-        (alice, "Alice Johnson", own_scope()),
-        (bob, "Bob Smith", own_scope()),
-        (foreign, "Carol Jones", sibling),
-    ] {
+    let put = |txn: &redb::WriteTransaction, id, name: &str, scope| {
         let entity = Entity::new_active(
             id,
             EntityType::PERSON_ID,
@@ -340,7 +340,7 @@ fn graph_fixture() -> GraphFixture {
             1,
         );
         entity_put_named(
-            &wtxn,
+            txn,
             &keys,
             scope,
             &entity,
@@ -350,40 +350,47 @@ fn graph_fixture() -> GraphFixture {
             1,
         )
         .unwrap();
-    }
-    let relation_type = relation_type_intern(
-        &wtxn,
-        DeclScope::base("test"),
-        "knows",
-        None,
-        None,
-        Cardinality::ManyToMany,
-        false,
-        1,
-        "",
-        0,
-    )
-    .unwrap();
-    let relation = relation_create(
-        &wtxn,
-        own_scope(),
-        &RelationAttribution::Unattributed,
-        SessionId::NONE,
-        &Relation::new_root(
-            RelationId::new(),
-            relation_type,
-            alice,
-            bob,
-            0.9,
-            vec![],
-            ExtractorId::from(0),
-            1,
+    };
+    publish_graph_fixture(&db, sibling, 1, |txn| {
+        put(txn, foreign, "Carol Jones", sibling);
+    });
+    let scope = own_scope();
+    let relation = publish_graph_fixture(&db, scope, 1, |txn| {
+        put(txn, alice, "Alice Johnson", scope);
+        put(txn, bob, "Bob Smith", scope);
+        let relation_type = relation_type_intern(
+            txn,
+            DeclScope::base("test"),
+            "knows",
+            None,
+            None,
+            Cardinality::ManyToMany,
             false,
-        ),
-        1,
-    )
-    .unwrap();
-    wtxn.commit().unwrap();
+            1,
+            "",
+            0,
+        )
+        .unwrap();
+        relation_create(
+            txn,
+            scope,
+            &RelationAttribution::Unattributed,
+            SessionId::NONE,
+            &Relation::new_root(
+                RelationId::new(),
+                relation_type,
+                alice,
+                bob,
+                0.9,
+                vec![],
+                ExtractorId::from(0),
+                1,
+                false,
+            ),
+            1,
+        )
+        .unwrap()
+    });
     GraphFixture {
         db,
         alice,
@@ -833,26 +840,26 @@ fn materialize_procedural_refuses_what_the_namespace_path_refuses() {
     );
 }
 fn put_person(db: &MetadataDb, id: EntityId, name: &str, scope: RowScope) {
-    let wtxn = db.write_txn().unwrap();
-    let entity = Entity::new_active(
-        id,
-        EntityType::PERSON_ID,
-        name.to_owned(),
-        normalize_name(name),
-        1,
-    );
-    entity_put_named(
-        &wtxn,
-        &fixture_entity_keys(),
-        scope,
-        &entity,
-        Some(FIXTURE_SUBJECT),
-        SessionId::NONE,
-        MemoryId::from_raw(2),
-        1,
-    )
-    .unwrap();
-    wtxn.commit().unwrap();
+    publish_graph_fixture(db, scope, 2, |txn| {
+        let entity = Entity::new_active(
+            id,
+            EntityType::PERSON_ID,
+            name.to_owned(),
+            normalize_name(name),
+            1,
+        );
+        entity_put_named(
+            txn,
+            &fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(FIXTURE_SUBJECT),
+            SessionId::NONE,
+            MemoryId::from_raw(2),
+            1,
+        )
+        .unwrap();
+    });
 }
 
 fn lexical(

@@ -1035,6 +1035,7 @@ mod tests {
     use crate::tables::memory::{flags, MemorySubject};
     use crate::tables::memory_payload::put_text_self_scoped;
     use crate::tables::statement::{metadata_from_statement, OpenStatementRows};
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::nodes::statement::EvidenceSpan;
     use brain_core::{
         Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, LiteralId, LiteralSubject,
@@ -1065,7 +1066,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db =
             crate::test_support::open_fixture_store(dir.path().join("md.redb"), scope.namespace_id);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, scope, T0);
         let row = MemoryMetadata::new_active(
             source,
             scope.namespace(),
@@ -1086,7 +1087,8 @@ mod tests {
             .insert(source.to_be_bytes(), row)
             .unwrap();
         put_text_self_scoped(&wtxn, Some(&fixture_entity_keys()), source, text.as_bytes()).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.track_memory(source);
+        wtxn.publish();
         (dir, db)
     }
 
@@ -1403,12 +1405,12 @@ mod tests {
     }
 
     fn create_in_session(db: &crate::MetadataDb, session: SessionId, s: &Statement) -> StatementId {
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), T0);
         let id = wtxn
             .create_authored_fact(test_scope(), session, s, &fixture_entity_keys(), T0)
             .unwrap()
             .stored_id(s.id);
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -1477,11 +1479,11 @@ mod tests {
         let mut latest = root;
         for i in 1..5u64 {
             let next = fact(subj, pred, make_entity(&db, &format!("obj{i}")), 0.9);
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0 + i);
             latest =
                 statement_supersede(&wtxn, test_scope(), SessionId::NONE, latest, &next, T0 + i)
                     .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         // Page at limit 2, following the last statement id to exhaustion.
@@ -1576,7 +1578,7 @@ mod tests {
         let replacement_obj = make_entity(&db, "replacement");
         let replacement = fact(subj, pred, replacement_obj, 0.9);
         let replacement_id = {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0 + 1);
             let id = statement_supersede(
                 &wtxn,
                 test_scope(),
@@ -1595,7 +1597,7 @@ mod tests {
                 ]);
                 rows.put_graph_row(&id_bytes, &row).unwrap();
             }
-            wtxn.commit().unwrap();
+            wtxn.publish();
             id
         };
 
@@ -1659,7 +1661,7 @@ mod tests {
         // as the confidence sweep does (primary row + predicate index).
         let victim = page1.rows[0].id;
         {
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0 + 1);
             let old_conf = {
                 let mut t = wtxn.open_statement_rows_mut().unwrap();
                 let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
@@ -1678,7 +1680,7 @@ mod tests {
                 &victim.to_bytes(),
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         drain_pages(&db, &filter, page1.last, 2, &mut seen);

@@ -102,7 +102,7 @@ fn candidates_attach_to_the_spaces_own_entity() {
 }
 
 #[test]
-fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
+fn retraction_preserves_historical_evidence_and_withdraws_it_at_its_recorded_boundary() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let space = fixture.first.space();
@@ -264,10 +264,10 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
             .iter()
             .find(|hit| hit.memory_id == fixture.memory(1).raw())
             .expect("historical statement recall finds the source memory");
-        assert!(!hit
+        assert!(hit
             .contributing_retrievers
             .contains(&RetrieverNameWire::Statement));
-        assert!(hit.claims.is_empty());
+        assert!(!hit.claims.is_empty());
 
         request.as_of_record_time_unix_nanos = Some(invalidated_at);
         let current = Box::pin(owner.clone().recall(

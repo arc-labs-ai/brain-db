@@ -923,6 +923,7 @@ pub fn entity_type_list_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::publish_graph_fixture;
     use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
     use brain_metadata::tables::entity_mention::{
@@ -1009,8 +1010,7 @@ mod tests {
             ("the blue folder", None),
         ];
         let mut ids = Vec::new();
-        {
-            let wtxn = store.write_txn().unwrap();
+        publish_graph_fixture(&store, scope, 1, |txn| {
             for (name, kind) in seeded {
                 let id = EntityId::new();
                 let mention = MentionWrite {
@@ -1022,7 +1022,7 @@ mod tests {
                 };
                 let kind = kind.and_then(brain_core::EntityKind::new);
                 brain_metadata::entity::ops::put_assertion_entity(
-                    &wtxn,
+                    txn,
                     &keys,
                     scope,
                     id,
@@ -1033,8 +1033,7 @@ mod tests {
                 .unwrap();
                 ids.push(id.to_bytes());
             }
-            wtxn.commit().unwrap();
-        }
+        });
         let rtxn = store.read_txn().unwrap();
         let list = |kind: &str| {
             entity_list_in(
@@ -1080,8 +1079,7 @@ mod tests {
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let entity_type = EntityType::PERSON_ID;
         let mut expected = Vec::new();
-        {
-            let wtxn = store.write_txn().unwrap();
+        publish_graph_fixture(&store, scope, 1, |txn| {
             for n in 0..140 {
                 let id = EntityId::new();
                 let mention = MentionWrite {
@@ -1094,11 +1092,10 @@ mod tests {
                         AttributeIntent::Set(vec![u8::MAX; EntityAttributes::MAX_BYTES]),
                     ),
                 };
-                entity_put(&wtxn, &keys, scope, id, entity_type, &mention).unwrap();
+                entity_put(txn, &keys, scope, id, entity_type, &mention).unwrap();
                 expected.push(id.to_bytes());
             }
-            wtxn.commit().unwrap();
-        }
+        });
         expected.sort_unstable();
         let rtxn = store.read_txn().unwrap();
 
@@ -1164,13 +1161,12 @@ mod tests {
             ("pump P-7 housing", None),
         ];
         let mut expected = Vec::new();
-        {
-            let wtxn = store.write_txn().unwrap();
+        publish_graph_fixture(&store, scope, 1, |txn| {
             for (spelling, kind) in open {
                 let id = EntityId::new();
                 let kind = kind.and_then(brain_core::EntityKind::new);
                 brain_metadata::entity::ops::put_assertion_entity(
-                    &wtxn,
+                    txn,
                     &keys,
                     scope,
                     id,
@@ -1183,7 +1179,7 @@ mod tests {
             }
             let declared = EntityId::new();
             entity_put(
-                &wtxn,
+                txn,
                 &keys,
                 scope,
                 declared,
@@ -1192,8 +1188,10 @@ mod tests {
             )
             .unwrap();
             expected.push((EntityType::PERSON_ID.raw(), declared.to_bytes(), None));
+        });
+        publish_graph_fixture(&store, other, 1, |txn| {
             entity_put(
-                &wtxn,
+                txn,
                 &keys,
                 other,
                 EntityId::new(),
@@ -1201,8 +1199,7 @@ mod tests {
                 &named("Foreign"),
             )
             .unwrap();
-            wtxn.commit().unwrap();
-        }
+        });
         expected.sort_unstable();
         let rtxn = store.read_txn().unwrap();
 
@@ -1391,11 +1388,10 @@ mod tests {
         let keys = fixture_entity_keys();
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
         let other_space = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
-        let wtxn = db.write_txn().unwrap();
-        let put = |scope, name: &str| {
+        let put = |txn: &redb::WriteTransaction, scope, name: &str| {
             let id = EntityId::new();
             entity_put(
-                &wtxn,
+                txn,
                 &keys,
                 scope,
                 id,
@@ -1411,32 +1407,35 @@ mod tests {
             .unwrap();
             id
         };
-        let propose = |new_entity, candidate| {
-            let proposal = MergeProposal {
-                candidate,
-                score: 6_000,
-                rule: ProposalRule::Extraction,
-                at_unix_nanos: 1,
+        let foreign =
+            publish_graph_fixture(&db, other_space, 1, |txn| put(txn, other_space, "Priya N."));
+        let (nair, priya, solo, proposers) = publish_graph_fixture(&db, scope, 1, |txn| {
+            let propose = |new_entity, candidate| {
+                let proposal = MergeProposal {
+                    candidate,
+                    score: 6_000,
+                    rule: ProposalRule::Extraction,
+                    at_unix_nanos: 1,
+                };
+                merge_proposal_put(txn, new_entity, proposal).unwrap();
             };
-            merge_proposal_put(&wtxn, new_entity, proposal).unwrap();
-        };
-        let nair = put(scope, "Priya Nair");
-        let priya = put(scope, "Priya");
-        let gone = put(scope, "P. Nair");
-        let foreign = put(other_space, "Priya N.");
-        let solo = put(scope, "Priya S.");
-        propose(priya, nair);
-        propose(priya, solo);
-        propose(priya, gone);
-        propose(priya, foreign);
-        entity_tombstone(&wtxn, &keys, gone).unwrap();
-        let proposers: Vec<EntityId> = (0..MAX_DUPLICATE_CANDIDATES)
-            .map(|i| put(scope, &format!("Nair {i}")))
-            .collect();
-        for proposer in &proposers {
-            propose(*proposer, nair);
-        }
-        wtxn.commit().unwrap();
+            let nair = put(txn, scope, "Priya Nair");
+            let priya = put(txn, scope, "Priya");
+            let gone = put(txn, scope, "P. Nair");
+            let solo = put(txn, scope, "Priya S.");
+            propose(priya, nair);
+            propose(priya, solo);
+            propose(priya, gone);
+            propose(priya, foreign);
+            entity_tombstone(txn, &keys, gone).unwrap();
+            let proposers: Vec<EntityId> = (0..MAX_DUPLICATE_CANDIDATES)
+                .map(|i| put(txn, scope, &format!("Nair {i}")))
+                .collect();
+            for proposer in &proposers {
+                propose(*proposer, nair);
+            }
+            (nair, priya, solo, proposers)
+        });
 
         let rtxn = db.read_txn().unwrap();
         let get = |id: EntityId| {
@@ -1478,50 +1477,42 @@ mod tests {
     ) -> Vec<EntityId> {
         use brain_metadata::entity::ops::{entity_mention_record, put_assertion_entity};
         let keys = fixture_entity_keys();
-        let wtxn = db.write_txn().unwrap();
-        let mention = |spelling: &str| {
-            MentionWrite::named(
-                FIXTURE_SUBJECT,
-                SessionId::NONE,
-                MemoryId::from_raw(1),
-                1,
-                spelling,
-            )
-        };
-        let ids = entities
-            .iter()
-            .map(|(spellings, entity_type)| {
-                let id = EntityId::new();
-                if entity_type.raw() == 0 {
-                    put_assertion_entity(
-                        &wtxn,
-                        &keys,
-                        scope,
-                        id,
-                        *entity_type,
-                        None,
-                        &mention(spellings[0]),
-                    )
-                    .unwrap();
-                } else {
-                    entity_put(
-                        &wtxn,
-                        &keys,
-                        scope,
-                        id,
-                        *entity_type,
-                        &mention(spellings[0]),
-                    )
-                    .unwrap();
-                }
-                for alias in &spellings[1..] {
-                    entity_mention_record(&wtxn, &keys, id, &mention(alias)).unwrap();
-                }
-                id
-            })
-            .collect();
-        wtxn.commit().unwrap();
-        ids
+        publish_graph_fixture(db, scope, 1, |txn| {
+            let mention = |spelling: &str| {
+                MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    SessionId::NONE,
+                    MemoryId::from_raw(1),
+                    1,
+                    spelling,
+                )
+            };
+            entities
+                .iter()
+                .map(|(spellings, entity_type)| {
+                    let id = EntityId::new();
+                    if entity_type.raw() == 0 {
+                        put_assertion_entity(
+                            txn,
+                            &keys,
+                            scope,
+                            id,
+                            *entity_type,
+                            None,
+                            &mention(spellings[0]),
+                        )
+                        .unwrap();
+                    } else {
+                        entity_put(txn, &keys, scope, id, *entity_type, &mention(spellings[0]))
+                            .unwrap();
+                    }
+                    for alias in &spellings[1..] {
+                        entity_mention_record(txn, &keys, id, &mention(alias)).unwrap();
+                    }
+                    id
+                })
+                .collect()
+        })
     }
 
     fn resolve(
@@ -1682,19 +1673,19 @@ mod tests {
                             else {
                                 unreachable!("two entities written");
                             };
-                            let txn = db.statement_write_txn().unwrap();
-                            merge_entity(
-                                &txn,
-                                long_id,
-                                short_id,
-                                1.0,
-                                "approved".into(),
-                                MergeActor::System,
-                                0,
-                                1,
-                            )
-                            .unwrap();
-                            txn.commit().unwrap();
+                            publish_graph_fixture(&db, scope, 2, |txn| {
+                                merge_entity(
+                                    txn,
+                                    long_id,
+                                    short_id,
+                                    1.0,
+                                    "approved".into(),
+                                    MergeActor::System,
+                                    0,
+                                    1,
+                                )
+                                .unwrap();
+                            });
                             long_id
                         }
                     };

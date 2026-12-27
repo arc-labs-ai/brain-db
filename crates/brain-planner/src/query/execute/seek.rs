@@ -2,8 +2,8 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 
 use brain_metadata::query_access::{
-    CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork, ScopedRead, ScopedReadError,
-    VisibleClaim, VisibleEntity,
+    CandidateRefusal, CursorItem, IndexKey, ReadAdmission, ReadBudget, ReadWork, ScopedRead,
+    ScopedReadError, VisibleClaim, VisibleEntity,
 };
 use brain_metadata::{VersionId, VersionRow};
 
@@ -126,6 +126,7 @@ impl<'pin> ScopedSeek<'pin> {
             visibility: SeekVisibility::Effective,
             key,
             project,
+            refused: &|_| {},
         }
     }
 
@@ -142,7 +143,7 @@ impl<'pin> ScopedSeek<'pin> {
             + 'a,
     ) -> impl RowPull + 'a {
         pull_source(
-            (&self.read, self.scope, SeekVisibility::Effective),
+            (&self.read, self.scope, SeekVisibility::Effective, &|_| {}),
             key,
             contract,
             constraint,
@@ -156,6 +157,7 @@ impl<'pin> ScopedSeek<'pin> {
         key: impl for<'plan, 'probe> Fn(ReadRequest<'plan, 'probe>) -> Result<IndexKey, PullError> + 'a,
         project: impl Fn(AdmittedRow<'_>, &mut ProjectedRow<'_>, &mut WorkBudget) -> Result<bool, PullError>
             + 'a,
+        refused: &'a dyn Fn(CandidateRefusal),
     ) -> impl RowSource + 'a {
         ScopedSource {
             read,
@@ -163,6 +165,7 @@ impl<'pin> ScopedSeek<'pin> {
             visibility: SeekVisibility::Recorded,
             key,
             project,
+            refused,
         }
     }
 }
@@ -174,7 +177,12 @@ enum SeekVisibility {
 }
 
 fn pull_source<'a>(
-    (read, scope, visibility): (&'a ScopedRead<'_>, QueryScope, SeekVisibility),
+    (read, scope, visibility, refused): (
+        &'a ScopedRead<'_>,
+        QueryScope,
+        SeekVisibility,
+        &'a dyn Fn(CandidateRefusal),
+    ),
     key: IndexKey,
     contract: &'a RowContract,
     constraint: Option<&'a SeekConstraint>,
@@ -202,7 +210,10 @@ fn pull_source<'a>(
             let admitted = match &item {
                 CursorItem::Claim(row) => AdmittedRow::Claim(row),
                 CursorItem::Entity(row) => AdmittedRow::Entity(row),
-                CursorItem::Refused(_) => continue,
+                CursorItem::Refused(reason) => {
+                    refused(*reason);
+                    continue;
+                }
                 CursorItem::Exhausted => return Ok(RowStep::Exhausted),
                 CursorItem::Stopped(stop) => return Ok(RowStep::Stopped(*stop)),
             };
@@ -228,6 +239,7 @@ struct ScopedSource<'a, 'pin, K, P> {
     visibility: SeekVisibility,
     key: K,
     project: P,
+    refused: &'a dyn Fn(CandidateRefusal),
 }
 
 impl<K, P> RowSource for ScopedSource<'_, '_, K, P>
@@ -247,7 +259,7 @@ where
         let contract = request.contract();
         let key = (self.key)(request)?;
         Ok(Box::new(pull_source(
-            (self.read, self.scope, self.visibility),
+            (self.read, self.scope, self.visibility, self.refused),
             key,
             contract,
             None,

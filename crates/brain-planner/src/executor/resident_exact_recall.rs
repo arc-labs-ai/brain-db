@@ -4349,7 +4349,7 @@ impl ResidentSpaceUse {
                     .map_err(ResidentSpaceRecordsError::from)?;
                 &scoped
             };
-            let reading = read_scoped_cell(
+            let (reading, dropped_forgotten) = read_scoped_cell(
                 read,
                 DeclaredCell::new(lane.subject, predicate),
                 lane.rows,
@@ -4374,7 +4374,7 @@ impl ResidentSpaceUse {
                 qname: lane.qname.clone(),
                 predicate: Some(predicate),
                 reading,
-                dropped_forgotten: 0,
+                dropped_forgotten,
             })
         })?;
         if let Some(metrics) = metrics {
@@ -6485,6 +6485,7 @@ mod weight_tests {
             );
             let mut row = metadata_from_statement(&statement, self.scope);
             row.currency = currency;
+            row.is_current = u8::from(currency == currency_byte::CURRENT);
             row.valid_to_unix_nanos = valid_to;
             let wtxn = self.db.statement_write_txn().unwrap();
             wtxn.open_statement_rows_mut()
@@ -6519,6 +6520,7 @@ mod weight_tests {
                     if let Some(end) = row.record_invalidated_at_unix_nanos {
                         let mut prior = row.clone();
                         prior.currency = currency_byte::CURRENT;
+                        prior.is_current = 1;
                         prior.superseded_by_bytes = None;
                         prior.record_invalidated_at_unix_nanos = None;
                         prior.valid_to_unix_nanos = None;

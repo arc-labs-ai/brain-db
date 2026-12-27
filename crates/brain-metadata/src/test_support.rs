@@ -8,6 +8,53 @@ use crate::RowScope;
 use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier};
 use redb::{ReadableTable, WriteTransaction};
 
+/// Publishes graph fixture mutations at an ordinal on the current WAL position.
+#[cfg(test)]
+pub struct FixtureGraphWrite<'db> {
+    db: &'db crate::MetadataDb,
+    txn: crate::space_stats::StatementWriteTransaction,
+    scope: RowScope,
+    at: u64,
+}
+
+#[cfg(test)]
+impl<'db> FixtureGraphWrite<'db> {
+    pub fn begin(db: &'db crate::MetadataDb, scope: RowScope, at: u64) -> Self {
+        let txn = db.statement_write_txn().expect("begin fixture graph write");
+        txn.begin_fixture_graph(scope);
+        Self { db, txn, scope, at }
+    }
+
+    pub fn publish(self) {
+        let fallback = crate::tables::entity_mention::fixture_entity_keys();
+        let keys = self
+            .db
+            .entity_keys()
+            .map_or(&fallback as &dyn crate::SubjectDataKeys, |keys| {
+                keys as &dyn crate::SubjectDataKeys
+            });
+        self.txn.commit_fixture_graph(self.scope, self.at, keys);
+    }
+
+    pub fn track_memory(&self, id: MemoryId) {
+        crate::snapshot::GraphVersionEdits::track(
+            &self.txn,
+            self.scope,
+            crate::VersionRow::Memory(id),
+        )
+        .expect("track fixture source memory");
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for FixtureGraphWrite<'_> {
+    type Target = crate::space_stats::StatementWriteTransaction;
+
+    fn deref(&self) -> &Self::Target {
+        &self.txn
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentMemoryError {
     #[error(transparent)]

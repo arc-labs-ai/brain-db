@@ -178,9 +178,10 @@ fn list_fixture(
         initialize_empty_derived_stats, record_transition, StatsBudget, StatsImage,
     };
     use brain_metadata::tables::memory::{
-        flags, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+        flags, MemoryMetadata, MemoryVersion, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+    use brain_metadata::{RecordStamp, VersionWriter};
     use std::num::{NonZeroU32, NonZeroU64};
 
     let db = redb::Database::builder()
@@ -274,6 +275,8 @@ fn list_fixture(
             assert!(original.link_replacement(replacement));
         }
     }
+    let stamp = RecordStamp::new(forgotten_at.unwrap_or(1), 1, 0);
+    let mut writer = VersionWriter::open(&txn, SCOPE_A).unwrap();
     for row in rows {
         let key = space_timeline_key(
             SCOPE_A.namespace_id,
@@ -293,7 +296,9 @@ fn list_fixture(
                 .unwrap();
         }
         record_transition(&txn, &budget, None, Some(StatsImage::of(&row))).unwrap();
+        MemoryVersion::publish(&mut writer, stamp, &row).unwrap();
     }
+    drop(writer);
     txn.commit().unwrap();
     (db, generation)
 }

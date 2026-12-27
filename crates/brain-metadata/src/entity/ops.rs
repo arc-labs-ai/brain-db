@@ -2056,9 +2056,6 @@ pub fn entity_list_page(
         let Some(m) = versions.read_entity(EntityId::from(k_id), visibility)? else {
             continue;
         };
-        if m.entity_type_id != k_type {
-            continue;
-        }
         if !filter.include_merged && m.merged_into_bytes.is_some() {
             continue;
         }
@@ -3625,6 +3622,7 @@ mod canonical_name_tests;
 mod tests {
     use super::*;
     use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+    use crate::test_support::FixtureGraphWrite;
     use crate::MetadataDb;
     use brain_core::EntityType;
     use tempfile::TempDir;
@@ -3665,7 +3663,7 @@ mod tests {
 
     fn put(db: &MetadataDb, spelling: &str) -> EntityId {
         let id = EntityId::new();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), NOW);
         entity_put(
             &wtxn,
             db.entity_keys().unwrap(),
@@ -3675,7 +3673,7 @@ mod tests {
             &mention(1, NOW, spelling),
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -4558,9 +4556,9 @@ mod tests {
         let keys = fixture_entity_keys();
         let id = put(&db, "Priya Patel");
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), NOW);
             entity_mention_record(&wtxn, &keys, id, &mention(2, NOW + 1, "P. Patel")).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let rtxn = db.read_txn().unwrap();
@@ -4784,7 +4782,7 @@ mod tests {
         let keys = fixture_entity_keys();
         let id = put(&db, "Acme Corp");
         let org = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), NOW);
             let t = crate::entity::types::entity_type_intern(
                 &wtxn,
                 crate::tables::scope::TypeScope::base(brain_core::NamespaceId::SYSTEM.raw()),
@@ -4794,13 +4792,13 @@ mod tests {
             )
             .unwrap();
             entity_mention_record(&wtxn, &keys, id, &mention(2, NOW + 1, "ACME")).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             t
         };
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), NOW);
             entity_retype(&wtxn, &keys, id, org).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let rtxn = db.read_txn().unwrap();

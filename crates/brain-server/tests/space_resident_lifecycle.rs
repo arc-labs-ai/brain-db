@@ -451,12 +451,12 @@ fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> Memor
     )
 }
 
-fn next_fixture_record(db: &MetadataDb, scope: RowScope, at: u64) -> RecordStamp {
+fn next_fixture_record(db: &MetadataDb, scope: RowScope) -> RecordStamp {
     let txn = db.read_txn().unwrap();
     let read = VersionRead::open(&txn, scope, None).unwrap();
-    read.record().map_or(RecordStamp::new(at, 1, 0), |current| {
+    read.record().map_or(RecordStamp::new(0, 0, 0), |current| {
         let (lsn, ordinal) = current.wal_order();
-        RecordStamp::new(at.max(current.recorded_at()), lsn, ordinal + 1)
+        RecordStamp::new(current.recorded_at(), lsn, ordinal + 1)
     })
 }
 
@@ -470,12 +470,7 @@ fn populate_resident_memories(
         NamespaceId::from(LOCAL_NAMESPACE),
         published.paths.identity().space(),
     );
-    let at = rows
-        .iter()
-        .map(|(_, row)| row.ingested_at)
-        .max()
-        .unwrap_or_default();
-    let record = next_fixture_record(&db, scope, at);
+    let record = next_fixture_record(&db, scope);
     let txn = db.write_txn().unwrap();
     {
         let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
@@ -1041,7 +1036,7 @@ fn put_generation_content(
     let mut row = resident_memory_row(published, id, 20);
     row.text_size = text.map_or(0, |value| u32::try_from(value.len()).unwrap());
     row.subject_bytes = subject.map(|value| value.to_bytes());
-    let record = next_fixture_record(&db, scope, row.ingested_at);
+    let record = next_fixture_record(&db, scope);
     let txn = db.write_txn().unwrap();
     txn.open_table(MEMORIES_TABLE)
         .unwrap()
@@ -1324,7 +1319,7 @@ fn seed_authored_claims(
         next_lsn::NEXT_LSN_TABLE,
         scope::TypeScope,
     };
-    use brain_metadata::{apply_space_claim_in_txn, SpaceClaim};
+    use brain_metadata::{apply_space_claim_in_txn, SpaceClaim, SpaceClaimError};
 
     let (namespace, name) = predicate.split_once(':').unwrap();
     let db = fixture.pin(published).open_clean(cache()).unwrap();
@@ -1397,17 +1392,7 @@ fn seed_authored_claims(
         brain_metadata::normalize_name("priya"),
         1,
     );
-    brain_metadata::entity::ops::entity_put_named(
-        &txn,
-        &keys,
-        scope,
-        &entity,
-        None,
-        SessionId::NONE,
-        evidence[0][0],
-        0,
-    )
-    .unwrap();
+    let claim_at = 11;
     let mut receipts = Vec::new();
     for (offset, cited) in evidence.iter().enumerate() {
         let claim = SpaceClaim::new(
@@ -1427,17 +1412,33 @@ fn seed_authored_claims(
             None,
             ExtractorId::default(),
             SessionId(4),
-            11,
+            claim_at,
             1,
             brain_storage::wal::payload::ClaimWriter::new(1, 0, 0, None, None).unwrap(),
         )
         .unwrap();
         let lsn = Lsn(schema_lsn + offset as u64 + 1);
-        receipts.push(
-            apply_space_claim_in_txn(&txn, &claim, lsn, &keys)
-                .unwrap()
-                .into_receipt(),
-        );
+        let outcome = txn
+            .with_graph_versions(scope, SpaceClaimError::from, |txn| {
+                if offset == 0 {
+                    brain_metadata::entity::ops::entity_put_named(
+                        txn,
+                        &keys,
+                        scope,
+                        &entity,
+                        None,
+                        SessionId::NONE,
+                        cited[0],
+                        0,
+                    )
+                    .unwrap();
+                }
+                apply_space_claim_in_txn(txn, &claim, lsn, &keys)
+            })
+            .unwrap();
+        txn.stage_statement_publication(scope, lsn, 0, claim_at, Some(&keys))
+            .unwrap();
+        receipts.push(outcome.into_receipt());
     }
     txn.open_table(NEXT_LSN_TABLE)
         .unwrap()
@@ -2109,10 +2110,19 @@ fn assert_symbolic_speaker_recall(fixture: &Fixture, published: &Published) {
         {
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
             let id = authored.to_be_bytes();
-            let row = memories.get(id).unwrap().unwrap().value();
-            memories
-                .insert(id, row.with_sealed_source_context(sealed))
-                .unwrap();
+            let row = memories
+                .get(id)
+                .unwrap()
+                .unwrap()
+                .value()
+                .with_sealed_source_context(sealed);
+            memories.insert(id, &row).unwrap();
+            MemoryVersion::publish(
+                &mut VersionWriter::open(&txn, scope).unwrap(),
+                next_fixture_record(&db, scope),
+                &row,
+            )
+            .unwrap();
         }
         let indexing = brain_metadata::LexicalIndexing::new(&ProcessLexicalAnalyzer, &keys);
         for _ in 0..2 {
@@ -2293,8 +2303,7 @@ fn seed_recall_document_rows<'a>(
             let subject = subject_for(slot);
             row.subject_bytes = subject.map(|value| value.to_bytes());
             memories.insert(id.to_be_bytes(), &row).unwrap();
-            let stamp =
-                *record.get_or_insert_with(|| next_fixture_record(&db, scope, row.ingested_at));
+            let stamp = *record.get_or_insert_with(|| next_fixture_record(&db, scope));
             MemoryVersion::publish(&mut versions, stamp, &row).unwrap();
             if !text.is_empty() {
                 let keys = postings_fixture_keys(subject).unwrap();
@@ -3090,6 +3099,7 @@ fn exact_recall_graph_interrupts_without_partial_results() {
     seed_recall_event(&fixture, &published, 1);
     let peer = recall_id(2);
     let vector = recall_unit_vector();
+    let inventory_keys = recall_keys(None).unwrap();
     let resident = fixture.open(&published);
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
@@ -3098,7 +3108,7 @@ fn exact_recall_graph_interrupts_without_partial_results() {
     let result = operation.execute_exact_recall(
         &query.plan(identity),
         QueryDeadline::new(recall_fixture_deadline(), Arc::clone(&cancelled)),
-        event_graph_inputs(query),
+        event_graph_inputs(query, &inventory_keys),
         |row| {
             if row.memory_id() == peer {
                 cancelled.store(true, Ordering::Relaxed);
@@ -3204,6 +3214,13 @@ fn overlay_recall_matches_post_commit_ranking() {
         dead.set_flag(memory_flags::ACTIVE, false);
         dead.tombstoned_at_unix_nanos = Some(2000);
         memories.insert(recall_id(3).to_be_bytes(), &dead).unwrap();
+        let scope = RowScope::new(dead.namespace(), dead.space_id());
+        MemoryVersion::publish(
+            &mut VersionWriter::open(&txn, scope).unwrap(),
+            next_fixture_record(&db, scope),
+            &dead,
+        )
+        .unwrap();
     }
     // A committed forget takes the memory's postings out of the corpus, as the
     // overlay's tombstone does for the pending read.
@@ -7210,10 +7227,20 @@ fn event_graph_query(vector: &RecallVector) -> RecallFixtureQuery<'_> {
     }
 }
 
-fn event_graph_inputs(query: RecallFixtureQuery<'_>) -> ExactRecallInputs<'_> {
+fn event_graph_inputs<'a>(
+    query: RecallFixtureQuery<'a>,
+    keys: &'a dyn brain_metadata::EntityKeys,
+) -> ExactRecallInputs<'a> {
     // The semantic lane surfaces the event anchor. Its peers match the graph
     // cue through stored event witnesses and have no vector or lexical lane.
-    ExactRecallInputs::new("orchard", query.vector, query.threshold)
+    ExactRecallInputs::new("orchard", query.vector, query.threshold).with_passage_search(
+        Some(keys),
+        &|_, _| true,
+        None,
+        &[],
+        None,
+        true,
+    )
 }
 
 #[test]
@@ -7228,6 +7255,7 @@ fn exact_recall_event_walk_uses_the_lower_plan_and_caller_entry_bound() {
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
     let vector = recall_unit_vector();
+    let inventory_keys = recall_keys(None).unwrap();
     let query = event_graph_query(&vector);
     for (plan_limit, caller_limit, visited_limit, hits_expected) in
         [(64, 64, 64, 4), (2, 64, 2, 1), (64, 2, 2, 1)]
@@ -7238,7 +7266,8 @@ fn exact_recall_event_walk_uses_the_lower_plan_and_caller_entry_bound() {
                 .execute_exact_recall(
                     &plan,
                     QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
-                    event_graph_inputs(query).with_graph_edge_entries(caller_limit),
+                    event_graph_inputs(query, &inventory_keys)
+                        .with_graph_edge_entries(caller_limit),
                     |_| true,
                     recall_keys,
                     capture_trace,
@@ -7286,6 +7315,7 @@ fn exact_recall_event_walk_uses_plan_fanout() {
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
     let vector = recall_unit_vector();
+    let inventory_keys = recall_keys(None).unwrap();
     for (graph_fanout, peers, cap) in [
         (1, 0, Some(RecallTraceOccurrenceCap::Peers)),
         (2, 1, Some(RecallTraceOccurrenceCap::Peers)),
@@ -7296,7 +7326,11 @@ fn exact_recall_event_walk_uses_plan_fanout() {
             ..event_graph_query(&vector)
         };
         let (hits, metrics) = query
-            .execute_with_inputs(operation, &query.plan(identity), event_graph_inputs(query))
+            .execute_with_inputs(
+                operation,
+                &query.plan(identity),
+                event_graph_inputs(query, &inventory_keys),
+            )
             .expect("bounded event walk returns a page")
             .into_parts();
         assert_eq!(hits.len(), 1 + peers);
@@ -7551,20 +7585,23 @@ fn put_recall_vector_frames(
     )
     .unwrap();
     let txn = db.write_txn().unwrap();
+    let record = next_fixture_record(&db, scope);
     let mut placements = Vec::new();
-    for group in groups {
-        for (id, vector) in group {
-            let mut row = resident_memory_row(published, *id, FRAME_RECALL_MODEL);
-            row.text_size = 3;
-            txn.open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(id.to_be_bytes(), &row)
-                .unwrap();
-            let keying = MemoryKeying::of_row(scope, &row).unwrap();
-            put_text_keyed(&txn, Some(keys), &keying, *id, b"row").unwrap();
-            placements.extend(appender.push(&crypto, key, id.raw(), *vector).unwrap());
+    {
+        let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+        let mut versions = VersionWriter::open(&txn, scope).unwrap();
+        for group in groups {
+            for (id, vector) in group {
+                let mut row = resident_memory_row(published, *id, FRAME_RECALL_MODEL);
+                row.text_size = 3;
+                memories.insert(id.to_be_bytes(), &row).unwrap();
+                MemoryVersion::publish(&mut versions, record, &row).unwrap();
+                let keying = MemoryKeying::of_row(scope, &row).unwrap();
+                put_text_keyed(&txn, Some(keys), &keying, *id, b"row").unwrap();
+                placements.extend(appender.push(&crypto, key, id.raw(), *vector).unwrap());
+            }
+            placements.extend(appender.flush(&crypto).unwrap());
         }
-        placements.extend(appender.flush(&crypto).unwrap());
     }
     for placement in placements {
         let pointer = VectorPointer::new(

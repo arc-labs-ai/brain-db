@@ -26,7 +26,9 @@ use crate::query::{
     Witness, WorkBudget, EXACT_RECALL_BUDGET,
 };
 use brain_core::{EntityId, KindCardinality, MemoryId, PredicateId, Statement, StatementKind};
-use brain_metadata::query_access::{ClaimEnd, IndexKey, ScopedRead, ScopedReadError};
+use brain_metadata::query_access::{
+    CandidateRefusal, ClaimEnd, IndexKey, ScopedRead, ScopedReadError,
+};
 use brain_metadata::statement::statements_contesting;
 use brain_metadata::{
     kind_behavior, read_evidence_ids, statement_cell_read, CellReadout, RowScope,
@@ -185,8 +187,8 @@ pub fn read_scoped_cell(
     logical: &RowPlan,
     qname: &str,
     deadline: &QueryDeadline,
-) -> Result<CellReading, CellReadError> {
-    use std::cell::RefCell;
+) -> Result<(CellReading, u64), CellReadError> {
+    use std::cell::{Cell, RefCell};
     let scope = logical.contract().scope();
     let PhysicalPlan::Rows(plan) =
         PhysicalPlan::lower_rows(logical, None, EXACT_RECALL_BUDGET, deadline.expires_at())
@@ -207,6 +209,12 @@ pub fn read_scoped_cell(
         predicate: Some(cell.predicate),
     };
     let admitted = RefCell::new(None);
+    let dropped = Cell::new(0);
+    let refused = |reason| {
+        if reason == CandidateRefusal::UnavailableSources {
+            dropped.set(dropped.get() + 1);
+        }
+    };
     let source = ScopedSeek::recorded_source(
         read,
         scope,
@@ -246,6 +254,7 @@ pub fn read_scoped_cell(
             admitted.replace(Some(CellClaim { statement, cites }));
             Ok(true)
         },
+        &refused,
     );
     let mut reading = CellReading::absent(cell);
     let mut rows = match execute_rows(&plan, &source, &mut budget) {
@@ -286,7 +295,7 @@ pub fn read_scoped_cell(
         read.transaction(),
         reading.claims.iter().map(|claim| claim.statement.kind),
     );
-    Ok(reading)
+    Ok((reading, dropped.get()))
 }
 
 fn versioned(

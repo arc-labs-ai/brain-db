@@ -458,6 +458,7 @@ pub fn update_proposal_recheck(
 mod tests {
     use super::*;
     use crate::tables::merge_review_queue::proposal_tier;
+    use crate::test_support::FixtureGraphWrite;
     use crate::MetadataDb;
     use tempfile::TempDir;
 
@@ -615,7 +616,7 @@ mod tests {
         let memory = brain_core::MemoryId::pack(scope.namespace_id, memory, 1);
         {
             use crate::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(db, scope, NOW);
             let row = MemoryMetadata::new_active(
                 memory,
                 brain_core::NamespaceId::from(scope.namespace_id),
@@ -635,7 +636,8 @@ mod tests {
                 .unwrap()
                 .insert(memory.to_be_bytes(), row)
                 .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.track_memory(memory);
+            wtxn.publish();
         }
         let statement = Statement::new_root(
             StatementId::new(),
@@ -658,7 +660,7 @@ mod tests {
             NOW,
             1,
         );
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, scope, NOW);
         crate::statement::crud::statement_create(
             &wtxn,
             scope,
@@ -667,7 +669,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
     }
 
     #[test]

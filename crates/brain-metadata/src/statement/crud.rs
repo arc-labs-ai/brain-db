@@ -1095,6 +1095,7 @@ mod tests {
     use crate::schema::predicate::predicate_set_volatile;
     use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
     use crate::test_support as resident_memory;
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::{Entity, EntityType, StatementValue, TombstoneReason, INLINE_EVIDENCE_CAP};
     use brain_core::{MemoryId, SessionId};
     use smallvec::SmallVec;
@@ -1990,18 +1991,18 @@ mod tests {
         let pred = intern_fact_entity_pred(&mut db, "role_dup");
 
         let s1 = fresh_fact(subj, pred, obj);
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         let id1 =
             statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s1, 0).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         // The retry: identical content, fresh StatementId.
         let s2 = fresh_fact(subj, pred, obj);
         assert_ne!(s1.id, s2.id);
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         let id2 =
             statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s2, 1).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         assert_eq!(id2, id1, "identical re-apply must return the existing id");
         let rtxn = db.read_txn().unwrap();
@@ -2032,9 +2033,9 @@ mod tests {
 
         for obj in [obj_a, obj_b] {
             let s = fresh_fact(subj, pred, obj);
-            let wtxn = db.statement_write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
             statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let rtxn = db.read_txn().unwrap();
@@ -2060,14 +2061,14 @@ mod tests {
 
         let e1 = fresh_event(subj, pred, 1_700_000_100_000_000_000);
         let e2 = fresh_event(subj, pred, 1_700_000_200_000_000_000);
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e1, 0).unwrap();
         statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e2, 1).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         // Retry of e1: same object, same event_at, fresh id → no-op.
         let e1_retry = fresh_event(subj, pred, 1_700_000_100_000_000_000);
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         let dup_id = statement_create(
             &wtxn,
             test_scope(),
@@ -2076,7 +2077,7 @@ mod tests {
             2,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         assert_eq!(dup_id, e1.id, "identical-time event retry is a no-op");
         let rtxn = db.read_txn().unwrap();
@@ -2920,7 +2921,7 @@ mod tests {
         let mut p2 = fresh_pref(subj, pred, "v2");
         p2.valid_from_unix_nanos = Some(T0 + 1_000);
 
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &p1, T0).unwrap();
         statement_create(
             &wtxn,
@@ -2930,7 +2931,7 @@ mod tests {
             T0 + 1_000,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let filter = StatementListFilter {
@@ -2954,9 +2955,9 @@ mod tests {
         let mut s = fresh_fact(subj, pred, obj);
         s.confidence = 0.3;
 
-        let wtxn = db.statement_write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), T0);
         statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let filter = StatementListFilter {

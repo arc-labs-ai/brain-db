@@ -22,7 +22,8 @@ use crate::space_settlement::{
     apply_transition, obligation_is_open, OperationKey, OperationKind, ProgressChange,
     SettlementError, Stage, Transition,
 };
-use crate::tables::memory::MEMORIES_TABLE;
+use crate::tables::memory::{MemoryVersion, MEMORIES_TABLE};
+use crate::StatementWriteTransaction;
 use brain_core::MemoryId;
 use zeroize::Zeroizing;
 
@@ -487,13 +488,20 @@ pub fn check_space_memory_vectors(
 
 /// Apply the record at its synced `lsn` and commit.
 pub fn commit_space_memory_vectors(
-    txn: WriteTransaction,
-    record: &SealedSpaceMemoryVectors,
+    txn: StatementWriteTransaction,
+    sealed: &SealedSpaceMemoryVectors,
     keys: &dyn SubjectDataKeys,
     frames: &MemoryFrameSink,
     lsn: Lsn,
 ) -> Result<SpaceMemoryVectorsApplied, SpaceEntityVectorsError> {
-    let applied = apply(&txn, record, Some((keys, frames)), lsn)?;
+    let record = sealed.record();
+    let scope = RowScope::new(record.namespace(), record.identity().space());
+    let applied = txn.with_graph_versions(scope, SpaceEntityVectorsError::from, |txn| {
+        apply(txn, sealed, Some((keys, frames)), lsn)
+    })?;
+    if matches!(applied.outcome(), SpaceEntityVectorsOutcome::Applied(_)) {
+        txn.stage_record_publication(scope, lsn, 0, record.derived_at_unix_nanos())?;
+    }
     advance_next_lsn(&txn, lsn)?;
     txn.commit()?;
     Ok(applied)
@@ -602,8 +610,8 @@ fn settle_memory(
             if store.is_some() {
                 if row.embedding_model_fp != entry.model() {
                     row.embedding_model_fp = entry.model();
-                    txn.open_table(MEMORIES_TABLE)?
-                        .insert(memory.to_be_bytes(), row)?;
+                    let mut memories = txn.open_table(MEMORIES_TABLE)?;
+                    MemoryVersion::write_head(txn, &mut memories, &row)?;
                 }
                 crate::link_queue_enqueue(txn, memory, at)
                     .map_err(|error| SpaceEntityVectorsError::LinkQueue(Box::new(error)))?;

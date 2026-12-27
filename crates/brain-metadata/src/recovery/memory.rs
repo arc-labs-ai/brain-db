@@ -5116,7 +5116,7 @@ mod tests {
                 pin.identity().space(),
             );
             let applied = commit_space_memory_vectors(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 &sealed,
                 &keys,
                 &frames,
@@ -5143,7 +5143,7 @@ mod tests {
 
             // Replaying the same record changes nothing.
             let repeat = commit_space_memory_vectors(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 &sealed,
                 &keys,
                 &frames,
@@ -5174,7 +5174,7 @@ mod tests {
             .seal(&keys)
             .unwrap();
             let late = commit_space_memory_vectors(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 &late,
                 &keys,
                 &frames,
@@ -5248,7 +5248,7 @@ mod tests {
                 pin.identity().space(),
             );
             let applied = commit_space_memory_vectors(
-                db.write_txn().unwrap(),
+                db.statement_write_txn().unwrap(),
                 &record,
                 &keys,
                 &frames,

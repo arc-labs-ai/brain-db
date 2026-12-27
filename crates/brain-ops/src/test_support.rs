@@ -46,6 +46,24 @@ pub fn single_body(outcome: DispatchOutcome) -> ResponseBody {
     }
 }
 
+/// Commit a fixture's graph rows and their retained images at one scoped position.
+#[cfg(test)]
+pub fn publish_graph_fixture<T>(
+    db: &MetadataDb,
+    scope: brain_metadata::RowScope,
+    position: u64,
+    apply: impl FnOnce(&brain_metadata::StatementWriteTransaction) -> T,
+) -> T {
+    let txn = db.statement_write_txn().expect("fixture graph transaction");
+    let result = txn
+        .with_graph_versions(scope, std::convert::identity, |txn| Ok(apply(txn)))
+        .expect("fixture graph edits");
+    txn.stage_record_publication(scope, brain_storage::wal::Lsn(position), 0, position)
+        .expect("fixture graph publication");
+    txn.commit().expect("commit fixture graph");
+    result
+}
+
 /// Open a fixture's lexical indexes through its admitted generation keys.
 #[must_use]
 pub fn tantivy_for_tests(dirs: Arc<ShardLexicalDirs>) -> Arc<dyn LexicalRetriever> {

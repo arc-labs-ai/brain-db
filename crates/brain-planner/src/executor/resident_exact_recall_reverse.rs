@@ -5,7 +5,8 @@ use brain_core::{
     RelationTypeId, StatementId, StatementObject,
 };
 use brain_metadata::query_access::{
-    Candidate, ClaimEnd, CursorBudget, CursorItem, IndexKey, ScopedReadError,
+    Candidate, CandidateRefusal, ClaimEnd, CursorBudget, CursorItem, CursorStop, IndexKey,
+    ScopedReadError,
 };
 use brain_metadata::relation::types::relation_type_of_predicate;
 use brain_metadata::schema::predicate::predicate_get;
@@ -190,9 +191,18 @@ impl ReverseLane<'_, '_, '_> {
             else {
                 break;
             };
-            let CursorItem::Claim(claim) = item else {
-                self.refuse(RecallTraceRefusal::NotLive);
-                continue;
+            let claim = match item {
+                CursorItem::Claim(claim) => claim,
+                CursorItem::Refused(
+                    CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+                ) => {
+                    self.refuse(RecallTraceRefusal::NotVisible);
+                    continue;
+                }
+                _ => {
+                    self.refuse(RecallTraceRefusal::NotLive);
+                    continue;
+                }
             };
             let Some(from) = claim.subject().as_entity() else {
                 continue;
@@ -220,10 +230,14 @@ impl ReverseLane<'_, '_, '_> {
             let mut citations = claim.row().canonical_citations();
             while let Some(citation) = self.work.next(ReverseReadStage::Evidence, &mut citations) {
                 let memory = citation.memory_id();
+                if !claim.cites(memory) {
+                    self.refuse(RecallTraceRefusal::MissingEvidence);
+                    continue;
+                }
                 let Some(source) = self.source(memory)? else {
                     continue;
                 };
-                if citation.end() > source.text_size || !claim.cites(memory) {
+                if citation.end() > source.text_size {
                     self.refuse(RecallTraceRefusal::MissingEvidence);
                     continue;
                 }
@@ -382,6 +396,9 @@ impl ReverseLane<'_, '_, '_> {
                 continue;
             }
             for &memory_bytes in &row.evidence_inline {
+                if !self.work.candidate() {
+                    break;
+                }
                 let memory = MemoryId::from_be_bytes(memory_bytes);
                 let Some(source) = self.source(memory)? else {
                     if self.work.first_stop().is_some() {
@@ -501,9 +518,19 @@ impl ReverseLane<'_, '_, '_> {
         stage: ReverseReadStage,
         read: impl FnOnce(&mut CursorBudget) -> Result<T, ScopedReadError>,
     ) -> RecordsResult<Option<T>> {
-        let remaining = usize::try_from(self.work.remaining().probes()).unwrap_or(usize::MAX);
-        let mut budget = self.read.cursor_budget(0, remaining);
+        let remaining = self.work.remaining();
+        let probes = usize::try_from(remaining.probes()).unwrap_or(usize::MAX);
+        let candidates = usize::try_from(remaining.candidates()).unwrap_or(usize::MAX);
+        let mut budget = self
+            .read
+            .cursor_budget(candidates, probes)
+            .with_evidence_candidates();
         let result = read(&mut budget);
+        for _ in 0..budget.evidence_visited() {
+            if !self.work.candidate() {
+                return Ok(None);
+            }
+        }
         for _ in 0..budget.spent() {
             if !self.work.probe(stage) {
                 return Ok(None);
@@ -511,6 +538,10 @@ impl ReverseLane<'_, '_, '_> {
         }
         match result {
             Ok(value) => Ok(Some(value)),
+            Err(ScopedReadError::Stopped(CursorStop::Rows)) => {
+                self.work.candidate();
+                Ok(None)
+            }
             Err(ScopedReadError::Stopped(_)) => {
                 self.work.probe(stage);
                 Ok(None)
@@ -520,9 +551,6 @@ impl ReverseLane<'_, '_, '_> {
     }
 
     fn source(&mut self, memory: MemoryId) -> RecordsResult<Option<MemoryMetadata>> {
-        if !self.work.candidate() {
-            return Ok(None);
-        }
         if memory == MemoryId::NULL || memory.namespace() != self.read.scope().namespace() {
             self.refuse(RecallTraceRefusal::NotVisible);
             return Ok(None);

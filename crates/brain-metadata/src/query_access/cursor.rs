@@ -42,6 +42,10 @@ pub trait ReadBudget: ReadWork {
     fn lookup(&mut self) -> Result<(), ScopedReadError> {
         self.charge()
     }
+
+    fn evidence_candidate(&mut self) -> Result<(), ScopedReadError> {
+        self.charge()
+    }
 }
 
 /// Grants cover the seek, physical entries (including lookahead) and row probes.
@@ -52,6 +56,7 @@ pub struct CursorBudget {
     visited: usize,
     spent: usize,
     lookups: usize,
+    evidence_candidates: Option<usize>,
 }
 
 impl CursorBudget {
@@ -64,7 +69,20 @@ impl CursorBudget {
             visited: 0,
             spent: 0,
             lookups: 0,
+            evidence_candidates: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_evidence_candidates(mut self) -> Self {
+        self.evidence_candidates = Some(self.rows);
+        self
+    }
+
+    #[must_use]
+    pub fn evidence_visited(&self) -> usize {
+        self.evidence_candidates
+            .map_or(0, |limit| limit - self.rows)
     }
 
     #[must_use]
@@ -115,6 +133,14 @@ impl ReadBudget for CursorBudget {
         Ok(())
     }
 
+    fn evidence_candidate(&mut self) -> Result<(), ScopedReadError> {
+        self.charge()?;
+        if self.evidence_candidates.is_some() {
+            self.candidate()?;
+        }
+        Ok(())
+    }
+
     fn reserve_scratch(&mut self, _bytes: usize) -> Result<Self::Scratch, ScopedReadError> {
         Ok(())
     }
@@ -129,6 +155,7 @@ pub enum CandidateRefusal {
     DifferentVersion,
     Invisible,
     NotAdmitted,
+    UnavailableSources,
 }
 
 // Returned rows own their decoded data; the cursor does not allocate a box per row.

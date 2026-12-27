@@ -345,6 +345,7 @@ mod tests {
     use crate::relation::ops::relation_create;
     use crate::relation::types::relation_type_intern;
     use crate::tables::relation::RelationAttribution;
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::{Cardinality, ExtractorId};
     use brain_core::{Entity, EntityType, Relation};
     fn test_scope() -> RowScope {
@@ -354,33 +355,19 @@ mod tests {
     #[test]
     fn scoped_lists_and_history_share_the_visibility_predicate() {
         use crate::relation::ops::{relation_list_from_page, relation_tombstone};
-        use crate::tables::relation::{RelationVersion, RELATION_METADATA_TABLE};
-        use crate::{HistoryRetention, HistorySnapshot, RecordStamp, RowVisibility, VersionWriter};
+        use crate::{HistoryRetention, HistorySnapshot, RowVisibility};
         use brain_core::nodes::relation::ValidityFilter;
         use brain_core::MemoryId;
-        use redb::ReadableTable;
 
         let (_dir, mut db) = open_db();
         let scope = test_scope();
         let from = make_entity(&mut db, "source");
         let to = make_entity(&mut db, "target");
         let kind = intern_type(&mut db, "connects", Cardinality::ManyToMany, false);
-        let id = link(&mut db, kind, from, to, false);
-        let publish = |write: &redb::WriteTransaction, at| {
-            let row = write
-                .open_table(RELATION_METADATA_TABLE)
-                .unwrap()
-                .get(id.to_bytes())
-                .unwrap()
-                .unwrap()
-                .value();
-            let mut writer = VersionWriter::open(write, scope).unwrap();
-            RelationVersion::publish(&mut writer, RecordStamp::new(at, at, 0), id, row).unwrap();
-        };
         let write = db.write_txn().unwrap();
         crate::space_history::initialize_history(&write).unwrap();
-        publish(&write, 10);
         write.commit().unwrap();
+        let id = link_at(&db, kind, from, to, false, 10);
 
         let filter = RelationListFilter {
             relation_type: Some(kind),
@@ -416,10 +403,9 @@ mod tests {
         );
         drop(read);
 
-        let write = db.write_txn().unwrap();
+        let write = FixtureGraphWrite::begin(&db, scope, 20);
         relation_tombstone(&write, id, 20).unwrap();
-        publish(&write, 20);
-        write.commit().unwrap();
+        write.publish();
 
         let read = db.read_txn().unwrap();
         let history = HistorySnapshot::open(&read, HistoryRetention::default(), 20).unwrap();
@@ -533,6 +519,17 @@ mod tests {
         to: EntityId,
         symmetric: bool,
     ) -> RelationId {
+        link_at(db, t, from, to, symmetric, 1_700_000_000_000_000_000)
+    }
+
+    fn link_at(
+        db: &crate::MetadataDb,
+        t: RelationTypeId,
+        from: EntityId,
+        to: EntityId,
+        symmetric: bool,
+        at: u64,
+    ) -> RelationId {
         let r = Relation::new_root(
             RelationId::new(),
             t,
@@ -544,7 +541,7 @@ mod tests {
             1_700_000_000_000_000_000,
             symmetric,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), at);
         let id = relation_create(
             &wtxn,
             test_scope(),
@@ -554,7 +551,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -578,7 +575,7 @@ mod tests {
         );
         r.modality = modality;
         r.valid_from_unix_nanos = starts;
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), 1_700_000_000_000_000_000);
         let id = relation_create(
             &wtxn,
             test_scope(),
@@ -588,7 +585,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -900,9 +897,9 @@ mod tests {
         let rel_id = link(&mut db, t, a, b, false);
 
         // Tombstone.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         crate::relation::ops::relation_tombstone(&wtxn, rel_id, 1).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let cfg = TraversalConfig {
@@ -1058,7 +1055,7 @@ mod tests {
             labelled("split from", None, Some(100), b),
             labelled("ships to", Some(100), None, c),
         ] {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
             relation_create(
                 &wtxn,
                 test_scope(),
@@ -1068,7 +1065,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
         let rtxn = db.read_txn().unwrap();
         let walk = |filter| {

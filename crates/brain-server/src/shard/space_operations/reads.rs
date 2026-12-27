@@ -918,11 +918,12 @@ mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
     use brain_core::{MemoryId, MemoryKind, SessionId, TrustTier};
-    use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::memory::{MemoryMetadata, MemoryVersion, MEMORIES_TABLE};
     use brain_metadata::{
         append_history, set_related_membership, HistoryChange, HistoryEvent, HistoryRetention,
         InMemoryEntityKeys, RelatedAnchor, RowScope,
     };
+    use brain_metadata::{RecordStamp, VersionWriter};
     use brain_ops::handlers::memory_inspect::MemoryLifecycleRead;
     use brain_protocol::ops::memory::{
         MemoryHistoryKind, MemoryHistoryRequest, MemoryRelatedGroupKind, MemoryRelatedRequest,
@@ -968,6 +969,8 @@ mod tests {
         }
 
         {
+            let stamp = RecordStamp::new(10, 1, 0);
+            let mut writer = VersionWriter::open(&txn, scope).unwrap();
             let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
             for id in ids {
                 let row = MemoryMetadata::new_active(
@@ -986,6 +989,7 @@ mod tests {
                     10,
                 );
                 memories.insert(id.to_be_bytes(), &row).unwrap();
+                MemoryVersion::publish(&mut writer, stamp, &row).unwrap();
             }
         }
         let append = |txn: &redb::WriteTransaction, at, change| {

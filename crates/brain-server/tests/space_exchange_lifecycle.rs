@@ -5,7 +5,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use brain_core::nodes::source_context::SourceIdentity;
-use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{
+    MemoryMetadata, MemorySubject, MemoryVersion, MEMORIES_TABLE,
+};
+use brain_metadata::{RecordStamp, RowScope, VersionRead, VersionWriter};
 use brain_protocol::ops::memory::MAX_EXCHANGE_TEXT_BYTES;
 use brain_protocol::{EncodeRequest, MemoryKindWire, RequestBody, ResponseBody};
 use brain_server::config;
@@ -455,9 +458,23 @@ fn set_neighbour_filter_fixture(data: &std::path::Path, neighbour: u128) {
         .with_encoded_at_lsn(source.encoded_at_lsn);
         replacement.set_session_ordinal(source.session_ordinal().expect("numbered turn"));
         replacement.set_exchange(source.exchange());
+        let scope = RowScope::new(source.namespace(), source.space_id());
+        let read = db.read_txn().expect("read fixture publication");
+        let current = VersionRead::open(&read, scope, None)
+            .unwrap()
+            .record()
+            .expect("encoded fixture publication");
+        let (lsn, ordinal) = current.wal_order();
+        let record = RecordStamp::new(current.recorded_at(), lsn, ordinal + 1);
         table
-            .insert(key, replacement)
+            .insert(key, &replacement)
             .expect("write filter fixture");
+        MemoryVersion::publish(
+            &mut VersionWriter::open(&txn, scope).unwrap(),
+            record,
+            &replacement,
+        )
+        .expect("publish filter fixture");
     }
     txn.commit().expect("commit filter fixture");
 }

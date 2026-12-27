@@ -384,7 +384,11 @@ pub fn relation_list_from(
         filter,
         /* outgoing */ true,
         filter.row_cap(),
-        (&super::filter::RelationFilter::default(), |_| true),
+        (
+            relation_visibility(filter.current_only, true),
+            &super::filter::RelationFilter::default(),
+            |_| true,
+        ),
     )
 }
 
@@ -402,7 +406,11 @@ pub fn relation_list_to(
         filter,
         /* outgoing */ false,
         filter.row_cap(),
-        (&super::filter::RelationFilter::default(), |_| true),
+        (
+            relation_visibility(filter.current_only, true),
+            &super::filter::RelationFilter::default(),
+            |_| true,
+        ),
     )
 }
 
@@ -480,10 +488,14 @@ pub fn relation_list_for_expansion(
         filter,
         outgoing,
         filter.row_cap() + 1,
-        (edge_filter, |row: &RelationMetadata| {
-            type_filter(RelationTypeId::from(row.relation_type_id))
-                && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
-        }),
+        (
+            relation_visibility(filter.current_only, false),
+            edge_filter,
+            |row: &RelationMetadata| {
+                type_filter(RelationTypeId::from(row.relation_type_id))
+                    && qualified.follows(row.polarity(), row.modality(), row.valid_from_unix_nanos)
+            },
+        ),
     )
 }
 
@@ -494,7 +506,8 @@ fn list_directional(
     filter: &RelationListFilter,
     outgoing: bool,
     cap: usize,
-    (edge_filter, include): (
+    (visibility, edge_filter, include): (
+        RowVisibility,
         &super::filter::RelationFilter,
         impl Fn(&RelationMetadata) -> bool,
     ),
@@ -508,7 +521,6 @@ fn list_directional(
         rtxn.open_table(EDGES_REVERSE_TABLE)?
     };
 
-    let visibility = relation_visibility(filter.current_only, false);
     let mut out = Vec::new();
     for entry in table.range(lo.as_slice()..=hi.as_slice())? {
         let (key, _) = entry?;
@@ -1918,6 +1930,7 @@ mod tests {
     use super::*;
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::relation::types::relation_type_intern;
+    use crate::test_support::FixtureGraphWrite;
     use brain_core::ExtractorId;
     use brain_core::{Entity, EntityType};
     fn test_scope() -> RowScope {
@@ -2127,7 +2140,7 @@ mod tests {
         session: brain_core::SessionId,
         relation: &Relation,
     ) -> RelationId {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), 1_700_000_000_000_000_000);
         let id = relation_create(
             &wtxn,
             test_scope(),
@@ -2137,7 +2150,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         id
     }
 
@@ -2253,7 +2266,7 @@ mod tests {
     }
 
     #[test]
-    fn get_properties_keeps_shape_after_subject_key_destruction() {
+    fn retained_relation_properties_require_current_subject_custody() {
         use crate::tables::entity_mention::{
             fixture_entity_keys, InMemoryEntityKeys, FIXTURE_SUBJECT,
         };
@@ -2267,7 +2280,7 @@ mod tests {
         relation.properties_blob = b"since=2024-03-01".to_vec();
         let mut keys = fixture_entity_keys();
         let scope = test_scope();
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         let id = relation_create(
             &wtxn,
             scope,
@@ -2280,7 +2293,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
@@ -2308,7 +2321,7 @@ mod tests {
         assert!(shape.properties_blob.is_empty());
         assert_eq!(
             relation_get_with_properties(&rtxn, scope, id, &keys).unwrap(),
-            Some(shape),
+            None,
         );
     }
 
@@ -3041,7 +3054,7 @@ mod tests {
             modality: brain_core::nodes::assertion::Modality::Permitted,
             ..fresh_rel(t, org, person, false)
         };
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         let id = relation_create(
             &wtxn,
             test_scope(),
@@ -3051,7 +3064,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         assert_eq!(id, r.id, "the swap keeps the caller's relation id");
 
         let rtxn = db.read_txn().unwrap();
@@ -3451,7 +3464,7 @@ mod tests {
     }
 
     fn create_all(db: &mut crate::MetadataDb, relations: &[&Relation]) -> Vec<RelationId> {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(db, test_scope(), 1_700_000_000_000_000_000);
         let ids = relations
             .iter()
             .map(|relation| {
@@ -3466,7 +3479,7 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        wtxn.commit().unwrap();
+        wtxn.publish();
         ids
     }
 
@@ -3748,7 +3761,7 @@ mod tests {
         let t = intern_type(&mut db, "knows_dup", Cardinality::ManyToMany, false);
 
         let r1 = fresh_rel(t, a, b, false);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         let id1 = relation_create(
             &wtxn,
             test_scope(),
@@ -3758,12 +3771,12 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         // The retry: same tuple, different minted id.
         let r2 = fresh_rel(t, a, b, false);
         assert_ne!(r1.id, r2.id);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         let id2 = relation_create(
             &wtxn,
             test_scope(),
@@ -3773,7 +3786,7 @@ mod tests {
             1,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         // No-op: the create returns the pre-existing id and never files r2.
         assert_eq!(id2, id1);
@@ -3806,7 +3819,7 @@ mod tests {
 
         for (lsn, to) in [x, y, z].into_iter().enumerate() {
             let r = fresh_rel(t, subj, to, false);
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
             relation_create(
                 &wtxn,
                 test_scope(),
@@ -3816,7 +3829,7 @@ mod tests {
                 lsn as u64,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let rtxn = db.read_txn().unwrap();
@@ -3842,7 +3855,7 @@ mod tests {
         let p3 = make_entity(&mut db, "valley");
 
         let t = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
             let t = crate::relation::types::relation_type_intern_or_get(
                 &wtxn,
                 crate::tables::scope::DeclScope::base("brain"),
@@ -3851,13 +3864,13 @@ mod tests {
                 1,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
             t
         };
 
         for (lsn, place) in [p1, p2, p3].into_iter().enumerate() {
             let r = fresh_rel(t, subj, place, false);
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
             relation_create(
                 &wtxn,
                 test_scope(),
@@ -3867,7 +3880,7 @@ mod tests {
                 lsn as u64,
             )
             .unwrap();
-            wtxn.commit().unwrap();
+            wtxn.publish();
         }
 
         let rtxn = db.read_txn().unwrap();
@@ -3892,7 +3905,7 @@ mod tests {
         let t = intern_type(&mut db, "knows_t", Cardinality::ManyToMany, false);
         let r = fresh_rel(t, a, b, false);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         relation_create(
             &wtxn,
             test_scope(),
@@ -3902,11 +3915,11 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         relation_tombstone(&wtxn, r.id, 999).unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let filter = RelationListFilter {
@@ -4032,7 +4045,7 @@ mod tests {
 
         let r1 = fresh_rel(t1, a, b, false);
         let r2 = fresh_rel(t2, a, b, false);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         relation_create(
             &wtxn,
             test_scope(),
@@ -4051,7 +4064,7 @@ mod tests {
             1,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let filter = RelationListFilter {
@@ -4299,7 +4312,7 @@ mod tests {
         let t = intern_type(&mut db, "lt_type", Cardinality::ManyToMany, false);
 
         let r = fresh_rel(t, a, b, false);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = FixtureGraphWrite::begin(&db, test_scope(), 1_700_000_000_000_000_000);
         relation_create(
             &wtxn,
             test_scope(),
@@ -4309,7 +4322,7 @@ mod tests {
             0,
         )
         .unwrap();
-        wtxn.commit().unwrap();
+        wtxn.publish();
 
         let rtxn = db.read_txn().unwrap();
         let filter = RelationListFilter::default();

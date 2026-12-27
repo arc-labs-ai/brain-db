@@ -98,18 +98,18 @@ impl PendingMemoryVectors {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space memory vectors", request_id, error),
         };
-        let committed = ctx
-            .records()
-            .commit_usage(ctx.placement(), unavailable, |txn| {
-                commit_space_memory_vectors(
-                    txn,
-                    &self.record,
-                    ctx.keys(),
-                    ctx.records().memory_frames(),
-                    lsn,
-                )
-                .map_err(memory_vectors_error)
-            });
+        let committed =
+            ctx.records()
+                .commit_with_records(ctx.placement(), unavailable, |_, txn| {
+                    commit_space_memory_vectors(
+                        txn,
+                        &self.record,
+                        ctx.keys(),
+                        ctx.records().memory_frames(),
+                        lsn,
+                    )
+                    .map_err(memory_vectors_error)
+                });
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();

@@ -139,6 +139,8 @@ pub enum RecallSetsError {
     Fault(Rc<QueryFault>),
     #[error(transparent)]
     Stopped(#[from] QueryStop),
+    #[error("member binding input is incomplete")]
+    IncompleteBinding,
 }
 
 impl From<PullError> for RecallSetsError {
@@ -677,8 +679,9 @@ impl MemberRead<'_> {
                 let Members::Count(count) = self.execute(&subset, true, budget)? else {
                     unreachable!("count plan produces a scalar");
                 };
-                if count >= u64::from(SET_SHAPE_MEMBERS)
-                    && best.as_ref().is_none_or(|(least, _)| count < *least)
+                if best.as_ref().is_none_or(|(least, _)| count < *least)
+                    && (count >= u64::from(SET_SHAPE_MEMBERS)
+                        || (count == 1 && self.has_repeated_member(&subset, budget)?))
                 {
                     best = Some((count, subset.clone()));
                 }
@@ -692,6 +695,45 @@ impl MemberRead<'_> {
         }
         Ok(all)
     }
+
+    fn has_repeated_member(
+        &self,
+        spans: &[usize],
+        budget: &mut WorkBudget,
+    ) -> Result<bool, RecallSetsError> {
+        let Members::Rows(mut rows, stopped, _memory) = self.execute(spans, false, budget)? else {
+            unreachable!("member plan produces rows");
+        };
+        if stopped {
+            return Err(RecallSetsError::IncompleteBinding);
+        }
+        if rows.len() != 1 {
+            return Ok(false);
+        }
+        let mut retained = budget.reserve(0)?;
+        let projection = project_member(
+            self,
+            rows.pop().expect("the plan produced one member"),
+            member_binding(self.query, spans),
+            budget,
+            &mut retained,
+        )?;
+        let repeated = projection
+            .member
+            .is_some_and(|member| member.occurrences.len() >= SET_SHAPE_MEMBERS as usize);
+        if !repeated && projection.proof_incomplete {
+            return Err(RecallSetsError::IncompleteBinding);
+        }
+        Ok(repeated)
+    }
+}
+
+fn member_binding(query: &SetQuery, spans: &[usize]) -> usize {
+    spans
+        .iter()
+        .copied()
+        .find(|&index| !query.spans()[index].classes_only())
+        .unwrap_or(spans[0])
 }
 
 fn next_subset(subset: &mut [usize], len: usize) -> bool {
@@ -731,7 +773,9 @@ fn read_sets(
         let kept = match reader.relaxation(&mut budget) {
             Ok(kept) => kept,
             Err(
-                RecallSetsError::Stopped(_) | RecallSetsError::Lower(RowLoweringError::Deadline),
+                RecallSetsError::Stopped(_)
+                | RecallSetsError::IncompleteBinding
+                | RecallSetsError::Lower(RowLoweringError::Deadline),
             ) => break,
             Err(error) => return Err(error),
         };
@@ -747,18 +791,14 @@ fn read_sets(
         if total == 0 {
             continue;
         }
-        let binding = kept
-            .iter()
-            .copied()
-            .find(|&index| !query.spans()[index].classes_only())
-            .unwrap_or(kept[0]);
+        let binding = member_binding(&query, &kept);
         let mut members = Vec::new();
         let mut refused = reader.refused.get();
         for row in rows {
             match project_member(&reader, row, binding, &mut budget, &mut response_memory) {
-                Ok((member, withheld)) => {
-                    refused |= withheld;
-                    if let Some(member) = member {
+                Ok(projection) => {
+                    refused |= projection.withheld || projection.proof_incomplete;
+                    if let Some(member) = projection.member {
                         members.push(member);
                     }
                 }
@@ -859,13 +899,19 @@ fn span_counts(
     Ok((!counts.is_empty()).then_some(counts))
 }
 
+struct MemberProjection {
+    member: Option<ListedMember>,
+    withheld: bool,
+    proof_incomplete: bool,
+}
+
 fn project_member(
     reader: &MemberRead<'_>,
     row: PulledRow,
     binding: usize,
     budget: &mut WorkBudget,
     retained: &mut FrontierReservation,
-) -> Result<(Option<ListedMember>, bool), PullError> {
+) -> Result<MemberProjection, PullError> {
     let Some(Scalar::Bytes(key)) = row.row().value(member_field(binding)) else {
         return Err(QueryFault::SourceContract.into());
     };
@@ -884,7 +930,7 @@ fn project_member(
     });
     let mut listed: Option<ListedMember> = None;
     let mut occurrences = BTreeMap::<MemoryId, Occurrence>::new();
-    let mut withheld = omitted || scratch_exhausted;
+    let mut withheld = false;
     for id in claims {
         let Some(claim) = reader.sources.claim(id, budget)? else {
             withheld = true;
@@ -999,7 +1045,11 @@ fn project_member(
             )
         });
     }
-    Ok((listed, withheld))
+    Ok(MemberProjection {
+        member: listed,
+        withheld,
+        proof_incomplete: omitted || scratch_exhausted,
+    })
 }
 
 fn with_holds(planned: &SetQuery, holds: Option<HoldsPredicate>) -> SetQuery {

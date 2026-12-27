@@ -184,7 +184,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
         trace: true,
         ..request(CUE, 3)
     };
-    for (as_of, omission) in [(None, TrimmedForBudget), (Some(cutoff), NotVisible)] {
+    for as_of in [None, Some(cutoff)] {
         for (limit, last_decision) in [(3, RepeatedWindow), (4, FillsRemainingSlot)] {
             let answer = recall_final(
                 &mut client,
@@ -255,12 +255,18 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_evidence(multihop, repeat, &[]);
             let hydration = multihop.hydration.as_ref().expect("hydration decisions");
             assert!(!hydration.truncated);
-            assert!(hydration
-                .rows
-                .iter()
-                .any(|row| row.window_anchor_id == repeat
-                    && row.outcome == omission
-                    && row.tokens_used == 0));
+            if as_of.is_some() {
+                assert!(!hydration.rows.iter().any(|row| {
+                    row.window_anchor_id == repeat
+                        && matches!(row.outcome, NotVisible | TrimmedForBudget)
+                }));
+            } else {
+                assert!(hydration.rows.iter().any(|row| {
+                    row.window_anchor_id == repeat
+                        && row.outcome == TrimmedForBudget
+                        && row.tokens_used == 0
+                }));
+            }
             if limit == 3 {
                 assert!(hydration
                     .rows

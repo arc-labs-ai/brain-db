@@ -399,6 +399,24 @@ impl StatementWriteTransaction {
         result.inspect_err(|_| self.failed.set(true))
     }
 
+    #[cfg(test)]
+    pub fn begin_fixture_graph(&self, scope: RowScope) {
+        GraphVersionEdits::begin(&self.txn, scope).expect("begin fixture graph edits");
+        self.graph_enrolled.set(true);
+        self.purpose.set(WritePurpose::StatementVersion);
+    }
+
+    #[cfg(test)]
+    pub fn commit_fixture_graph(self, scope: RowScope, at: u64, keys: &dyn SubjectDataKeys) {
+        GraphVersionEdits::end(&self.txn).expect("end fixture graph edits");
+        let (lsn, ordinal) = frontier_stamp(self.stored_record_frontier(scope).unwrap())
+            .map_or((0, 0), RecordStamp::wal_order);
+        let ordinal = ordinal.checked_add(1).expect("fixture publication ordinal");
+        self.stage_statement_publication(scope, Lsn(lsn), ordinal, at, Some(keys))
+            .expect("publish fixture graph edits");
+        self.commit().expect("commit fixture graph edits");
+    }
+
     fn pending_graph_versions(&self) -> Result<bool, StorageError> {
         if !self.graph_enrolled.get() {
             return Ok(false);

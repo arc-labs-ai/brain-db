@@ -5709,36 +5709,45 @@ async fn drain_batch_in_store(
                 decisions[idx] = StageDecision::Deferred;
                 continue;
             }
-            let decision =
-                match apply_outcome_in_store(worker, ctx, store, memory, namespace, &outcome).await
-                {
-                    Ok(applied) => StageDecision::Applied {
-                        counts: applied.counts,
-                        status_byte: applied.status_byte,
-                        retry_pending: applied.retry_pending,
-                        reason: applied.reason,
-                    },
-                    Err(ApplyError::Deferred) => StageDecision::Deferred,
-                    Err(e) => {
-                        // A per-item data-shape problem is handled inside
-                        // `apply_outcome`; a returned Err is an infra failure that
-                        // is either deterministic and terminal immediately or
-                        // transient with bounded retries and widening backoff.
-                        // Retry attempts write no audit row so the idempotency gate
-                        // does not mistake an incomplete apply for grounding.
-                        let deterministic = apply_failure_is_deterministic(&e);
-                        warn!(
-                            memory_id = ?memory_id,
-                            error = %e,
-                            deterministic,
-                            "extractor apply failed; classifying for bounded retry",
-                        );
-                        StageDecision::AppliedFailed {
-                            reason: format!("extractor apply failed: {e}"),
-                            deterministic,
-                        }
+            let decision = match apply_outcome_in_store(
+                worker,
+                ctx,
+                store,
+                memory,
+                namespace,
+                &outcome,
+                #[cfg(test)]
+                None,
+            )
+            .await
+            {
+                Ok(applied) => StageDecision::Applied {
+                    counts: applied.counts,
+                    status_byte: applied.status_byte,
+                    retry_pending: applied.retry_pending,
+                    reason: applied.reason,
+                },
+                Err(ApplyError::Deferred) => StageDecision::Deferred,
+                Err(e) => {
+                    // A per-item data-shape problem is handled inside
+                    // `apply_outcome`; a returned Err is an infra failure that
+                    // is either deterministic and terminal immediately or
+                    // transient with bounded retries and widening backoff.
+                    // Retry attempts write no audit row so the idempotency gate
+                    // does not mistake an incomplete apply for grounding.
+                    let deterministic = apply_failure_is_deterministic(&e);
+                    warn!(
+                        memory_id = ?memory_id,
+                        error = %e,
+                        deterministic,
+                        "extractor apply failed; classifying for bounded retry",
+                    );
+                    StageDecision::AppliedFailed {
+                        reason: format!("extractor apply failed: {e}"),
+                        deterministic,
                     }
-                };
+                }
+            };
             decisions[idx] = decision;
         }
         crate::derivation_probe::record(
@@ -7256,6 +7265,7 @@ async fn apply_outcome_in_store(
     memory: &CoreMemory,
     namespace: &str,
     outcome: &PipelineOutcome,
+    #[cfg(test)] fixture_scope: Option<brain_metadata::RowScope>,
 ) -> Result<ApplyOutcome, ApplyError> {
     let memory_id = memory.id;
     // One clock for every pass, so a plan pass and its apply pass write
@@ -7287,6 +7297,8 @@ async fn apply_outcome_in_store(
         outcome,
         tenant_embed_deps: tenant_embed_deps.as_ref(),
         now,
+        #[cfg(test)]
+        fixture_scope,
     };
     let db_guard = store;
 
@@ -7596,6 +7608,8 @@ struct MemoryApply<'a> {
     outcome: &'a PipelineOutcome,
     tenant_embed_deps: Option<&'a EmbeddingDeps>,
     now: u64,
+    #[cfg(test)]
+    fixture_scope: Option<brain_metadata::RowScope>,
 }
 
 fn run_apply_body(
@@ -7603,6 +7617,31 @@ fn run_apply_body(
     wtxn: StatementWriteTransaction,
     disambiguation: &mut Disambiguation<'_>,
 ) -> Result<(StatementWriteTransaction, ApplyBody), ApplyError> {
+    #[cfg(test)]
+    if let Some(scope) = apply.fixture_scope {
+        let read = apply.store.read_txn().unwrap();
+        let prior = brain_metadata::VersionRead::open(&read, scope, None)
+            .unwrap()
+            .record();
+        let lsn = brain_storage::wal::Lsn(prior.map_or(1, |prior| prior.wal_order().0 + 1));
+        let body = wtxn.with_graph_versions(
+            scope,
+            |error| ApplyError::storage("enroll fixture graph writes", &error),
+            |wtxn| apply_body(apply, wtxn, disambiguation),
+        )?;
+        wtxn.stage_statement_publication(scope, lsn, 0, apply.now, apply.store.subject_keys())
+            .map_err(|error| ApplyError::storage("publish fixture graph writes", &error))?;
+        return Ok((wtxn, body));
+    }
+    let body = apply_body(apply, &wtxn, disambiguation)?;
+    Ok((wtxn, body))
+}
+
+fn apply_body(
+    apply: MemoryApply<'_>,
+    wtxn: &StatementWriteTransaction,
+    disambiguation: &mut Disambiguation<'_>,
+) -> Result<ApplyBody, ApplyError> {
     let MemoryApply {
         worker,
         store,
@@ -7612,6 +7651,7 @@ fn run_apply_body(
         outcome,
         tenant_embed_deps,
         now,
+        ..
     } = apply;
     let mut counts = ExtractorItemCounts::zero();
     let mut entity_map: HashMap<String, EntityId> = HashMap::new();
@@ -7697,7 +7737,7 @@ fn run_apply_body(
     // and edges this pass writes there name none either, and seal under the
     // space-level payload key — so the typed-graph half runs, and a later
     // erasure of any one end user leaves it standing.
-    let mention_subject = memory_mention_subject(&wtxn, memory_id);
+    let mention_subject = memory_mention_subject(wtxn, memory_id);
     if mention_subject.is_none() && !source_scope.is_knowledge_space() {
         worker.metrics.inc_apply_dropped("no_mention_subject");
         warn!(
@@ -7705,20 +7745,17 @@ fn run_apply_body(
             reason = NO_MENTION_SUBJECT,
             "extractor apply skipped: no subject to attribute entity names to",
         );
-        return Ok((
-            wtxn,
-            ApplyBody {
-                counts,
-                status_byte: pipeline_status::SKIPPED,
-                retry_pending: false,
-                reason: NO_MENTION_SUBJECT.to_string(),
-                causal_enqueues: Vec::new(),
-                created_statement_ids: Vec::new(),
-                lexical_owner: None,
-                retracted_statement_ids: Vec::new(),
-                staged_entity_vectors: staged,
-            },
-        ));
+        return Ok(ApplyBody {
+            counts,
+            status_byte: pipeline_status::SKIPPED,
+            retry_pending: false,
+            reason: NO_MENTION_SUBJECT.to_string(),
+            causal_enqueues: Vec::new(),
+            created_statement_ids: Vec::new(),
+            lexical_owner: None,
+            retracted_statement_ids: Vec::new(),
+            staged_entity_vectors: staged,
+        });
     }
     let entity_keys = store
         .entity_keys()
@@ -7749,7 +7786,7 @@ fn run_apply_body(
     // resolver coins and interns such a type rather than discarding the
     // candidate, so nothing else in this pass counts it.
     let declared_entity_types: std::collections::HashSet<String> =
-        brain_metadata::declared_entity_type_names_wtxn(&wtxn, mem_ns).unwrap_or_default();
+        brain_metadata::declared_entity_type_names_wtxn(wtxn, mem_ns).unwrap_or_default();
     // The vocabulary is read in the MEMORY's own scope: a memory written into
     // a space that declares its own document resolves onto that document's
     // vocabulary, and one written at the namespace base resolves the
@@ -7757,7 +7794,7 @@ fn run_apply_body(
     // invisible to its own extractions.
     let mem_scope = brain_metadata::DeclScope::space(mem_ns, source_scope.space_id_bytes);
     let declared_vocab: Option<brain_metadata::DeclaredVocabulary> =
-        match brain_metadata::declared_vocabulary_wtxn(&wtxn, mem_scope) {
+        match brain_metadata::declared_vocabulary_wtxn(wtxn, mem_scope) {
             Ok(v) => v,
             Err(e) => {
                 warn!(
@@ -7805,8 +7842,7 @@ fn run_apply_body(
     let mut surface_order: Vec<String> = Vec::new();
     let mut classifier_sources = HashMap::new();
     let system_entity_types =
-        brain_metadata::declared_entity_type_names_wtxn(&wtxn, SYSTEM_NAMESPACE)
-            .unwrap_or_default();
+        brain_metadata::declared_entity_type_names_wtxn(wtxn, SYSTEM_NAMESPACE).unwrap_or_default();
     for item in &outcome.items {
         let ExtractedItem::EntityMention(em) = item else {
             continue;
@@ -7816,7 +7852,7 @@ fn run_apply_body(
                 || declared_vocab.is_some_and(|v| v.entity_types.iter().any(|ty| ty.name == name))
         });
         if !declared_type
-            || !is_classifier_source(&wtxn, em.extractor_id, &mut classifier_sources)
+            || !is_classifier_source(wtxn, em.extractor_id, &mut classifier_sources)
             || !classifier_mention_is_cited(em, source_text)
         {
             worker
@@ -7840,7 +7876,7 @@ fn run_apply_body(
     for key in &surface_order {
         let em = best_by_surface[key];
         let resolved = resolve_or_create_with_deps(
-            &wtxn,
+            wtxn,
             &mention,
             source_scope,
             &em.text,
@@ -7861,12 +7897,12 @@ fn run_apply_body(
         // referent's actual type (cross-type resolution can differ from the
         // mention's hinted type). Best-effort, append-only; see
         // `emit_resolution_audit`.
-        let resolved_type_id = entity_get_inside_wtxn(&wtxn, mention.keys, entity_id)
+        let resolved_type_id = entity_get_inside_wtxn(wtxn, mention.keys, entity_id)
             .ok()
             .flatten()
             .map_or(0, |e| e.entity_type.raw());
         emit_resolution_audit(
-            &wtxn,
+            wtxn,
             &mention,
             source_scope,
             &em.text,
@@ -7893,13 +7929,13 @@ fn run_apply_body(
             .metrics
             .inc_resolver_outcome(resolution_tier_to_metric(tier));
         entity_map.insert(em.text.clone(), entity_id);
-        write_mention_edge(&wtxn, memory_id, entity_id, em.confidence, now)?;
+        write_mention_edge(wtxn, memory_id, entity_id, em.confidence, now)?;
         counts.mention_edges = counts.mention_edges.saturating_add(1);
         worker
             .metrics
             .add_items_written(ExtractorItemKind::Mention, 1);
         counts.entities = counts.entities.saturating_add(1);
-        if !entity_type_is_declared(&wtxn, resolved_type_id, &declared_entity_types) {
+        if !entity_type_is_declared(wtxn, resolved_type_id, &declared_entity_types) {
             counts.entities_undeclared = counts.entities_undeclared.saturating_add(1);
         }
         if matches!(tier, ResolutionTier::Created) {
@@ -8040,7 +8076,7 @@ fn run_apply_body(
                     // declares wins over the emitted `brain:` prefix and over
                     // embedding consolidation onto a `brain:` synonym.
                     let declared_pid = declared_predicate_in_namespace(
-                        &wtxn,
+                        wtxn,
                         declared_vocab,
                         source_scope.space_id_bytes,
                         name,
@@ -8049,7 +8085,7 @@ fn run_apply_body(
                     // before the predicate so we can tell whether a predicate is
                     // needed at all.
                     let declared_rt =
-                        declared_relation_type_in_namespace(&wtxn, declared_vocab, name)?;
+                        declared_relation_type_in_namespace(wtxn, declared_vocab, name)?;
                     // A name the namespace declares ONLY as a relation type,
                     // carrying an entity object, is headed for the relations
                     // table — the routing decision below turns it into a
@@ -8075,7 +8111,7 @@ fn run_apply_body(
                     } else {
                         Some(
                             match resolve_extracted_predicate(
-                                &wtxn,
+                                wtxn,
                                 embed_deps,
                                 &worker.metrics,
                                 declared_pid,
@@ -8101,7 +8137,7 @@ fn run_apply_body(
                     };
 
                     let Some(object) = resolve_statement_object(
-                        &wtxn,
+                        wtxn,
                         sm,
                         resolved_predicate.map(|(pid, _)| pid),
                         &entity_map,
@@ -8136,7 +8172,7 @@ fn run_apply_body(
                             (brain_core::PredicateId::from(0), mem_ns)
                         }
                         None => match resolve_extracted_predicate(
-                            &wtxn,
+                            wtxn,
                             embed_deps,
                             &worker.metrics,
                             declared_pid,
@@ -8201,7 +8237,7 @@ fn run_apply_body(
                         // The retracting memory's provenance; an unreadable
                         // tier retires nothing.
                         let retracting = brain_metadata::tables::memory::derived_tier_over_evidence(
-                            &wtxn,
+                            wtxn,
                             &[memory_id],
                         );
                         if let (Ok(retracting), Ok(snap)) = (retracting, db_guard.read_txn()) {
@@ -8224,7 +8260,7 @@ fn run_apply_body(
                                         )
                                 }) {
                                     if brain_metadata::statement_tombstone(
-                                        &wtxn,
+                                        wtxn,
                                         s.id,
                                         brain_core::TombstoneReason::ExtractorRetraction,
                                         now,
@@ -8243,7 +8279,7 @@ fn run_apply_body(
                             // there's simply nothing to retire.
                             if let StatementObject::Entity(to_id) = &object {
                                 if let Ok((rt, _)) = resolve_extracted_relation_type(
-                                    &wtxn,
+                                    wtxn,
                                     declared_rt,
                                     mem_ns,
                                     ns,
@@ -8266,7 +8302,7 @@ fn run_apply_body(
                                                     r.polarity, r.modality,
                                                 )
                                         }) {
-                                            if brain_metadata::relation_tombstone(&wtxn, r.id, now)
+                                            if brain_metadata::relation_tombstone(wtxn, r.id, now)
                                                 .is_ok()
                                             {
                                                 retired += 1;
@@ -8307,7 +8343,7 @@ fn run_apply_body(
                     // Kind: a seeded/declared predicate's kind_constraint still
                     // wins (e.g. `brain:prefers` is always Preference); else the
                     // LLM's per-statement kind, defaulting to Fact (the catch-all).
-                    let declared_kind = predicate_declared_kind_in_write_txn(&wtxn, pid)?;
+                    let declared_kind = predicate_declared_kind_in_write_txn(wtxn, pid)?;
                     let mut kind =
                         declared_kind.unwrap_or_else(|| statement_kind_from_byte(sm.kind));
                     // Reified time slot: when a tier resolved an event date for THIS
@@ -8412,7 +8448,7 @@ fn run_apply_body(
                             continue;
                         }
                         let rt = match resolve_extracted_relation_type(
-                            &wtxn,
+                            wtxn,
                             declared_rt,
                             mem_ns,
                             ns,
@@ -8432,7 +8468,7 @@ fn run_apply_body(
                                 continue;
                             }
                         };
-                        embed_relation_type_if_absent(&wtxn, embed_deps, rt, name);
+                        embed_relation_type_if_absent(wtxn, embed_deps, rt, name);
                         let payload = RelationCreatePayload {
                             relation_type: rt,
                             from_entity: subject,
@@ -8451,7 +8487,7 @@ fn run_apply_body(
                             subject: mention.subject,
                         };
                         match relation_create_internal(
-                            &wtxn,
+                            wtxn,
                             source_scope,
                             &payload,
                             Some(mention.keys),
@@ -8465,7 +8501,7 @@ fn run_apply_body(
                             Err(e) => {
                                 worker.metrics.inc_apply_dropped("create_rejected");
                                 counts.dropped = counts.dropped.saturating_add(1);
-                                let rule = describe_endpoint_violation(&wtxn, &e);
+                                let rule = describe_endpoint_violation(wtxn, &e);
                                 warn!(
                                     memory_id = ?memory_id,
                                     predicate = %sm.predicate_qname,
@@ -8504,7 +8540,7 @@ fn run_apply_body(
                     let evidence_memory_ids = vec![memory_id];
                     let derived_tier =
                         match brain_metadata::tables::memory::derived_tier_over_evidence(
-                            &wtxn,
+                            wtxn,
                             &evidence_memory_ids,
                         ) {
                             Ok(t) => t,
@@ -8550,7 +8586,7 @@ fn run_apply_body(
                         tier: derived_tier,
                         writer: brain_core::WriterChannel::first_party(0),
                     };
-                    match statement_create_internal(&wtxn, source_scope, &payload) {
+                    match statement_create_internal(wtxn, source_scope, &payload) {
                         Ok(sid) => {
                             counts.statements = counts.statements.saturating_add(1);
                             created_statement_ids.push(sid);
@@ -8561,7 +8597,7 @@ fn run_apply_body(
                             // contradiction would be charged to every later
                             // write on the same subject and predicate.
                             match brain_metadata::statement::contest_names(
-                                &wtxn,
+                                wtxn,
                                 source_scope,
                                 subject,
                                 payload.predicate,
@@ -8606,7 +8642,7 @@ fn run_apply_body(
                         Err(e) => {
                             worker.metrics.inc_apply_dropped("create_rejected");
                             counts.dropped = counts.dropped.saturating_add(1);
-                            let rule = describe_statement_violation(&wtxn, &e);
+                            let rule = describe_statement_violation(wtxn, &e);
                             warn!(
                                 memory_id = ?memory_id,
                                 // The predicate was missing entirely, so the
@@ -8670,29 +8706,24 @@ fn run_apply_body(
                 // Namespace-aware, like statement predicates: a relation type
                 // the memory's OWN namespace declares wins over the emitted
                 // prefix; a foreign namespace is never written into.
-                let declared_rt = declared_relation_type_in_namespace(&wtxn, declared_vocab, name)?;
-                let rt = match resolve_extracted_relation_type(
-                    &wtxn,
-                    declared_rt,
-                    mem_ns,
-                    ns,
-                    name,
-                    now,
-                ) {
-                    Ok((rt, _)) => rt,
-                    Err(e) => {
-                        worker.metrics.inc_apply_dropped("relation_type_invalid");
-                        counts.dropped = counts.dropped.saturating_add(1);
-                        warn!(
-                            memory_id = ?memory_id,
-                            relation_type = %rm.relation_type_qname,
-                            error = %e,
-                            "relation: relation_type intern failed; skipping relation",
-                        );
-                        continue;
-                    }
-                };
-                embed_relation_type_if_absent(&wtxn, embed_deps, rt, name);
+                let declared_rt = declared_relation_type_in_namespace(wtxn, declared_vocab, name)?;
+                let rt =
+                    match resolve_extracted_relation_type(wtxn, declared_rt, mem_ns, ns, name, now)
+                    {
+                        Ok((rt, _)) => rt,
+                        Err(e) => {
+                            worker.metrics.inc_apply_dropped("relation_type_invalid");
+                            counts.dropped = counts.dropped.saturating_add(1);
+                            warn!(
+                                memory_id = ?memory_id,
+                                relation_type = %rm.relation_type_qname,
+                                error = %e,
+                                "relation: relation_type intern failed; skipping relation",
+                            );
+                            continue;
+                        }
+                    };
+                embed_relation_type_if_absent(wtxn, embed_deps, rt, name);
                 let payload = RelationCreatePayload {
                     relation_type: rt,
                     from_entity: from,
@@ -8707,7 +8738,7 @@ fn run_apply_body(
                     extracted_at_unix_nanos: now,
                     session_id: source_session,
                 };
-                match relation_create_internal(&wtxn, source_scope, &payload, Some(mention.keys)) {
+                match relation_create_internal(wtxn, source_scope, &payload, Some(mention.keys)) {
                     Ok(_) => {
                         counts.relations = counts.relations.saturating_add(1);
                         worker
@@ -8837,7 +8868,7 @@ fn run_apply_body(
     .with_attempts(attempts)
     .with_failure_class(failure_class_byte)
     .with_item_attributable_failures(item_attributable_failures);
-    record_extracted(&wtxn, &audit)
+    record_extracted(wtxn, &audit)
         .map_err(|e| ApplyError::Audit(format!("record_extracted: {e}")))?;
 
     // Per-call historical audit: one `ExtractionAudit` row per tier that
@@ -8846,35 +8877,26 @@ fn run_apply_body(
     // each row mints a fresh UUIDv7 id, so a re-extraction adds rows rather
     // than overwriting. Best-effort inside the helper: a write error is
     // logged, never propagated, so the audit log can't fail the extraction.
-    let input_hash = memory_text_hash(&wtxn, Some(entity_keys), memory_id);
-    emit_per_call_extraction_audit(&wtxn, memory_id, namespace, outcome, now, input_hash);
+    let input_hash = memory_text_hash(wtxn, Some(entity_keys), memory_id);
+    emit_per_call_extraction_audit(wtxn, memory_id, namespace, outcome, now, input_hash);
 
     let lexical_owner = if created_statement_ids.is_empty() && retracted_statement_ids.is_empty() {
         None
     } else {
-        brain_ops::index::text_indexer::LexicalUpdates::generation_owner(
-            &wtxn,
-            source_scope.space(),
-        )
+        brain_ops::index::text_indexer::LexicalUpdates::generation_owner(wtxn, source_scope.space())
     };
 
-    // Hand the uncommitted txn back to the orchestrator, which commits
-    // (or, for a plan pass that discovered ambiguity, rolls back) and then
-    // fans out the causal-edge + statement-text work post-commit.
-    Ok((
-        wtxn,
-        ApplyBody {
-            counts,
-            status_byte,
-            retry_pending,
-            reason,
-            causal_enqueues,
-            created_statement_ids,
-            lexical_owner,
-            retracted_statement_ids,
-            staged_entity_vectors: staged,
-        },
-    ))
+    Ok(ApplyBody {
+        counts,
+        status_byte,
+        retry_pending,
+        reason,
+        causal_enqueues,
+        created_statement_ids,
+        lexical_owner,
+        retracted_statement_ids,
+        staged_entity_vectors: staged,
+    })
 }
 
 /// Whether `type_id` names an entity type some schema declares.
@@ -11079,7 +11101,16 @@ mod tests {
         .flatten()
         .expect("memory's owning namespace must carry a registry row");
         let memories = build_extraction_core_memories(&live, &row_facts);
-        apply_outcome_in_store(worker, ctx, &store, &memories[0], &namespace, outcome).await
+        apply_outcome_in_store(
+            worker,
+            ctx,
+            &store,
+            &memories[0],
+            &namespace,
+            outcome,
+            Some(row_facts[&memory_id].scope),
+        )
+        .await
     }
 
     async fn build_candidate_predicate_map(

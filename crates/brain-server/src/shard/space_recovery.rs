@@ -2308,7 +2308,7 @@ impl ReplayGeneration {
                 let Some(frames) = self.memory_frames.as_ref() else {
                     return Err(scope("generation memory frames are not open"));
                 };
-                let txn = self.db.write_txn().map_err(unavailable)?;
+                let txn = self.db.statement_write_txn().map_err(unavailable)?;
                 self.pin
                     .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
                 commit_space_memory_vectors(txn, &sealed, keys, frames, lsn).map_err(refused)?;
