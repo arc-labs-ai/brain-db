@@ -1,5 +1,8 @@
 //! Independent evaluator over the scenario's input operations.
 
+#[path = "reference/proofs.rs"]
+pub mod proofs;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Key = [u8; 16];
@@ -107,6 +110,11 @@ pub type Id = u32;
 pub enum Value {
     Entity(Id),
     Integer(i64),
+    WideInteger(i128),
+    Float(proofs::Finite),
+    Boolean(bool),
+    SignedTime(i64),
+    Bytes(Vec<u8>),
     Text(String),
     Null,
 }
@@ -126,7 +134,7 @@ pub struct TimeFilter {
     pub end: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Times {
     pub asserted: Option<i64>,
     pub said: Option<i64>,
@@ -169,17 +177,38 @@ pub struct Fact {
 #[derive(Clone, Debug)]
 pub enum Write {
     Entity(Id),
-    Alias { entity: Id, spelling: String },
-    Redirect { from: Id, to: Id },
-    Memory { id: Id, said: Option<i64> },
-    Custody { memory: Id, admitted: bool },
+    Alias {
+        entity: Id,
+        spelling: String,
+    },
+    Redirect {
+        from: Id,
+        to: Id,
+    },
+    Memory {
+        id: Id,
+        said: Option<i64>,
+    },
+    Custody {
+        memory: Id,
+        admitted: bool,
+    },
     Fact(Fact),
-    Source { fact: Id, memory: Id },
+    Source {
+        fact: Id,
+        memory: Id,
+    },
+    Evidence {
+        id: Id,
+        said: Option<i64>,
+        bytes: usize,
+    },
+    Cite(proofs::Citation),
     Retract(Id),
     Floor(u64),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Publication {
     Committed(u64),
     Pending(Id),
@@ -194,7 +223,7 @@ pub struct Entry {
     pub write: Write,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Pin {
     pub scope: Id,
     pub record: u64,
@@ -284,6 +313,9 @@ pub struct View<'a> {
     sources: BTreeMap<Id, BTreeSet<Id>>,
     memories: BTreeMap<Id, (u64, Option<i64>)>,
     revoked: BTreeSet<Id>,
+    evidence: BTreeMap<proofs::Image, (Option<i64>, usize)>,
+    citations: BTreeMap<proofs::Image, BTreeSet<&'a proofs::Citation>>,
+    publications: BTreeMap<u64, Publication>,
 }
 
 impl Log {
@@ -315,6 +347,7 @@ impl Log {
             if !pin.includes(entry) {
                 continue;
             }
+            view.publications.insert(entry.version, entry.publication);
             match &entry.write {
                 Write::Entity(entity) => {
                     view.entities.insert(*entity);
@@ -328,6 +361,25 @@ impl Log {
                 Write::Memory { id, said } => {
                     view.memories.insert(*id, (entry.version, *said));
                 }
+                Write::Evidence { id, said, bytes } => {
+                    view.evidence.insert(
+                        proofs::Image {
+                            scope: entry.scope,
+                            id: *id,
+                            version: entry.version,
+                        },
+                        (*said, *bytes),
+                    );
+                }
+                Write::Cite(citation)
+                    if citation.fact.scope == pin.scope && citation.source.scope == pin.scope =>
+                {
+                    view.citations
+                        .entry(citation.fact)
+                        .or_default()
+                        .insert(citation);
+                }
+                Write::Cite(_) => {}
                 Write::Fact(fact) => {
                     view.facts.insert(fact.id, (entry.version, fact));
                 }
@@ -476,4 +528,17 @@ impl View<'_> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[path = "reference/hand_checks.rs"]
+mod hand_checks;
+
+#[test]
+fn reference_folds_answer_proofs_at_the_pinned_coordinates() {
+    hand_checks::typed_paths_keep_roles_sources_and_rank_independent();
+    hand_checks::alternative_proofs_pack_atomically_and_resume_in_key_order();
+    hand_checks::incompatible_bindings_and_unopened_arms_are_distinct();
+    hand_checks::corrections_and_rivals_follow_pinned_time_and_attribution();
+    hand_checks::typed_reductions_and_binding_preserve_dispositions();
 }
