@@ -629,7 +629,7 @@ fn qualified_catalog_prices_physical_work_without_changing_coverage() {
 
     for width in [0u8, 1, 3, 8, 21, 34] {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(&dir.path().join("records.redb")).unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
         let write = db.write_txn().unwrap();
         let record = RecordStamp::new(10, 1, 0);
         let keys = fixture_entity_keys();
