@@ -1136,29 +1136,30 @@ async fn generated_read_paths_reject_incomplete_or_unsound_proofs() {
                     let mut work = open_budget(grant)?;
                     Ok::<_, QueryStop>(run(&mut work, Failure::None, false, false).0)
                 };
-                // Optional evidence retention can vary with the grant. Find the
-                // transition under this resource while keeping the others funded.
+                // Keep the exact and stopped observations at the ends of the
+                // bracket. A fresh read can visit different hash chains.
                 let (mut low, mut high) = (0, cap);
                 while low < high {
                     let mid = low + (high - low) / 2;
-                    if run_at(mid)
-                        .is_ok_and(|run| matches!(run.status(), ReadStatus::ExhaustedExact(_)))
-                    {
-                        high = mid;
-                    } else {
-                        low = mid + 1;
-                    }
-                }
-                exact(&run_at(low).unwrap(), rows.len());
-                if let Some(short) = low.checked_sub(1) {
-                    match run_at(short) {
-                        Err(stop) => assert_eq!(stop, resource),
-                        Ok(outcome) => assert!(
-                            matches!(outcome.status(),
-                            ReadStatus::Incomplete(IncompleteCause::Ledger(reasons))
-                                if reasons.contains(IncompleteReason::Stopped(resource))),
-                            "access: one unit short of {resource:?} returned {outcome:?}"
-                        ),
+                    match run_at(mid) {
+                        Ok(outcome)
+                            if matches!(outcome.status(), ReadStatus::ExhaustedExact(_)) =>
+                        {
+                            exact(&outcome, rows.len());
+                            high = mid;
+                        }
+                        result => {
+                            match result {
+                                Err(stop) => assert_eq!(stop, resource),
+                                Ok(outcome) => assert!(
+                                    matches!(outcome.status(),
+                                        ReadStatus::Incomplete(IncompleteCause::Ledger(reasons))
+                                            if reasons.contains(IncompleteReason::Stopped(resource))),
+                                    "access: {resource:?} grant of {mid} returned {outcome:?}"
+                                ),
+                            }
+                            low = mid + 1;
+                        }
                     }
                 }
             }
