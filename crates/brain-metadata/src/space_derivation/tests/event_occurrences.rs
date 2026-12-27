@@ -219,6 +219,230 @@ fn witnesses(db: &crate::MetadataDb, id: MemoryId) -> Vec<(EventId, PredicateId,
         .collect()
 }
 
+#[test]
+fn event_publication_preserves_the_supported_time_interval() {
+    use crate::space_assertion::SpaceAssertionTable;
+    use crate::space_occurrence::event_time_postings;
+    use crate::statement::statement_get;
+    use crate::tables::memory_payload::TextReader;
+    use brain_core::nodes::{AssertionTimeBound, EventInterval};
+    use brain_core::time::{CivilDateTime, TimePoint};
+    use AssertionTimeBound::{Known, Uncertain, Unresolved};
+    use TimePrecision::{Day, Month, UnknownWithinRange};
+
+    let date = |month, day| {
+        TimePoint::Instant(
+            CivilDateTime::new(2034, month, day, 0, 0, 0, 0)
+                .unwrap()
+                .utc_nanos(),
+        )
+    };
+    let cases = [
+        (
+            "seventh cycle",
+            Some("2034-11-07"),
+            Day,
+            (Known(date(11, 7)), Known(date(11, 8))),
+            1,
+            "inspects",
+            Modality::Actual,
+        ),
+        (
+            "the copper phase",
+            Some("2034-10"),
+            Month,
+            (Known(date(10, 1)), Known(date(11, 1))),
+            2,
+            "balances",
+            Modality::Actual,
+        ),
+        (
+            "from cobalt through rust",
+            Some("2034-07/2034-09"),
+            UnknownWithinRange,
+            (Known(date(7, 1)), Known(date(10, 1))),
+            5,
+            "calibrates",
+            Modality::Actual,
+        ),
+        (
+            "near the silver marker",
+            Some("2034-05-11?"),
+            Day,
+            (Uncertain(date(5, 11)), Uncertain(date(5, 12))),
+            3,
+            "archives",
+            Modality::Actual,
+        ),
+        (
+            "14:20 UTC",
+            Some("T14:20Z"),
+            TimePrecision::Minute,
+            (Unresolved, Unresolved),
+            4,
+            "scans",
+            Modality::Actual,
+        ),
+        (
+            "after the amber signal",
+            None,
+            TimePrecision::Unknown,
+            (Unresolved, Unresolved),
+            2,
+            "resets",
+            Modality::Actual,
+        ),
+        (
+            "reserved yellow phase",
+            Some("2034-03"),
+            Month,
+            (Known(date(3, 1)), Known(date(4, 1))),
+            1,
+            "allocates",
+            Modality::Possible,
+        ),
+    ];
+    for (case, (quote, value, precision, (start, end), fanout, verb, modality)) in
+        cases.into_iter().enumerate()
+    {
+        let (dir, db, _) = fixture();
+        let canonical = format!("Révok-{case}");
+        let mut sources = Vec::new();
+        for ordinal in 1..=fanout {
+            let memory = turn(&db, ordinal + 1, 4, ordinal);
+            let subject = if ordinal == 1 {
+                canonical.clone()
+            } else {
+                canonical.to_uppercase()
+            };
+            let object = format!("TJ-{case}-{ordinal}");
+            let padding = "·".repeat(ordinal as usize);
+            let text = format!("{padding} {subject} {verb} {object}: {quote}.");
+            let vocab = vocabulary(&db);
+            let mut input =
+                FixtureExtraction::new(&vocab, &text, &[(&subject, "person"), (&object, "thing")])
+                    .with_modality(modality);
+            if ordinal > 1 {
+                input = input.with_resolved_subject(&canonical);
+            }
+            let span = citation(&text, quote);
+            let proposed = AssertionTime::new(
+                Some(quote.into()),
+                Some(span),
+                value.map(Into::into),
+                precision,
+                Zone::Offset(ZoneOffset::UTC),
+                false,
+                None,
+            )
+            .unwrap();
+            let roles = vec![
+                input.slot_role(StructuralSlot::Subject, &subject),
+                input.slot_role(StructuralSlot::Object, &object),
+            ];
+            let time = CandidateRole::Slot {
+                slot: StructuralSlot::Time,
+                value: CandidateSlot::Time(Box::new(
+                    ProposedTime::new(
+                        proposed,
+                        ProposedTimeUse::Standalone,
+                        Some(CitationRef::Text(span)),
+                    )
+                    .unwrap(),
+                )),
+            };
+            input.push(AssertionKind::Event, verb, roles, vec![time], None);
+            input.publish(&db, memory, 10 + ordinal);
+            sources.push((memory, text));
+        }
+        drop(db);
+        let db = crate::MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let read = db.read_txn().unwrap();
+        let keys = keys();
+        let texts = TextReader::open(&read, Some(&keys), scope()).unwrap();
+        let assertions = SpaceAssertionTable::for_generation(identity(), NAMESPACE, &keys);
+        let memories = read.open_table(MEMORIES_TABLE).unwrap();
+        let mut actors = HashSet::new();
+        for (memory, text) in &sources {
+            let source = memories.get(memory.to_be_bytes()).unwrap().unwrap().value();
+            let body = texts.get_string_of_row(&source).unwrap().unwrap();
+            assert_eq!(&body, text);
+            let page = event_postings(
+                &read,
+                &EventLookup::Source(*memory),
+                EventProjection::Event,
+                None,
+                EventPostingStart::First,
+                fanout as usize + 1,
+            )
+            .unwrap();
+            assert_eq!(
+                page.postings.len(),
+                usize::from(modality.is_asserted()),
+                "{quote}"
+            );
+            for posting in page.postings {
+                let packed = posting.assertion_time().unwrap();
+                let projected = packed.event_time().unwrap().unwrap();
+                let claim = statement_get(&read, posting.fact_id()).unwrap().unwrap();
+                assert_eq!(
+                    claim
+                        .event_time
+                        .as_ref()
+                        .map(brain_core::StatedTime::as_str),
+                    value,
+                    "{quote}"
+                );
+                assert_eq!(posting.witness().memory(), *memory);
+                assert_eq!(projected.bounds.start(), start, "{quote}");
+                assert_eq!(projected.bounds.end(), end, "{quote}");
+                assert_eq!(projected.precision, precision, "{quote}");
+                let id = packed.assertion_id(*memory).unwrap();
+                let (assertion, source_time, _) = assertions
+                    .read_for_occurrence(&read, &source, id, &body)
+                    .unwrap()
+                    .unwrap();
+                let stated = assertion.time().unwrap();
+                assert_eq!(source_time, packed);
+                assert_eq!(stated.text(), Some(quote));
+                assert_eq!(stated.span(), projected.span);
+                assert_eq!(projected.span.unwrap().slice(&body).unwrap(), quote);
+                assert_eq!(assertion.modality(), modality);
+                if start == Unresolved {
+                    assert_eq!(claim.event_at_unix_nanos, None);
+                }
+                actors.extend(
+                    posting
+                        .participants()
+                        .iter()
+                        .filter_map(|&(id, role)| (role == EventRole::Actor).then_some(id)),
+                );
+            }
+        }
+        assert_eq!(actors.len(), usize::from(modality.is_asserted()), "{quote}");
+        let nanos = |month| match date(month, 1) {
+            TimePoint::Instant(value) => u64::try_from(value).unwrap(),
+            TimePoint::Civil(_) => unreachable!(),
+        };
+        let window = EventInterval::new(nanos(1), nanos(12)).unwrap();
+        let range = event_time_postings(
+            &read,
+            EventProjection::Event,
+            window,
+            None,
+            fanout as usize + 1,
+        )
+        .unwrap();
+        let expected = if modality.is_asserted() && matches!((start, end), (Known(_), Known(_))) {
+            fanout as usize
+        } else {
+            0
+        };
+        assert!(range.complete, "{quote}");
+        assert_eq!(range.postings.len(), expected, "{quote}");
+    }
+}
+
 /// The holder and sense of the first witness memory `id` posted.
 fn holder_and_sense(db: &crate::MetadataDb, id: MemoryId) -> (EntityId, PredicateId) {
     let (_, sense, actors) = witnesses(db, id)
