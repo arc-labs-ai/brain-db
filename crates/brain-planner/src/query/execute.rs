@@ -22,6 +22,7 @@ mod provenance;
 mod rank;
 mod reduce;
 mod runner;
+pub use scratch::{sort_by, Scratch, Table};
 mod scratch;
 mod seek;
 

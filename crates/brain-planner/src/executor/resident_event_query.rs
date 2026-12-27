@@ -29,13 +29,6 @@ use crate::query::{
 use brain_metadata::query_access::ReadWork;
 use brain_metadata::space_stats::{ObservedPrefixCount, PrefixPublication};
 
-#[path = "resident_read_page.rs"]
-mod read_page;
-pub use read_page::{
-    execute_bound_read_page, execute_read_page, PageAccessError, PageAccessPhase, PageBinding,
-    PageFault, PageIncomplete, PageOutcome, PageRequest, ReadContinuation, ReadPage,
-};
-
 #[derive(Debug, Eq, PartialEq)]
 pub struct EventPageValue {
     key: EventDistinctKey,

@@ -12,6 +12,8 @@ use crate::query::{
     RowLoweringError, RowPlan, WorkBudget,
 };
 
+pub mod coverage_assembly;
+
 /// Current effective authorization and transaction generation for one retained view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageBinding {
@@ -43,6 +45,11 @@ impl PageBinding {
     pub fn with_expiry(mut self, expires_at: Instant) -> Self {
         self.expires_at = Some(expires_at);
         self
+    }
+
+    fn cutoff(self, expires_at: Instant) -> Instant {
+        self.expires_at
+            .map_or(expires_at, |admitted| expires_at.min(admitted))
     }
 
     pub const fn domain(self) -> ReadDomain {
@@ -255,10 +262,7 @@ pub fn execute_bound_read_page<P>(
     ) -> Result<ExactSetRows, RowLoweringError>,
     mut current_access: impl FnMut(&P, PageAccessPhase<'_>) -> Result<PageBinding, PageAccessError>,
 ) -> PageOutcome<P> {
-    let expires_at = request
-        .binding
-        .expires_at
-        .map_or(expires_at, |admitted| expires_at.min(admitted));
+    let expires_at = request.binding.cutoff(expires_at);
     if let Some(failure) = check(&request, expires_at, || {
         current_access(&pin, PageAccessPhase::Resume)
     }) {
@@ -342,34 +346,51 @@ fn check<P>(
     expires_at: Instant,
     access: impl FnOnce() -> Result<PageBinding, PageAccessError>,
 ) -> Option<PageOutcome<P>> {
+    check_access(request.binding, request.deadline, expires_at, access)
+        .err()
+        .map(|failure| match failure {
+            AccessFailure::Incomplete(reason) => PageOutcome::Incomplete(reason),
+            AccessFailure::Cancelled => PageOutcome::Cancelled,
+            AccessFailure::Fault(fault) => PageOutcome::Faulted(PageFault::Query(fault)),
+        })
+}
+
+#[derive(Debug)]
+enum AccessFailure {
+    Incomplete(PageIncomplete),
+    Cancelled,
+    Fault(Rc<QueryFault>),
+}
+
+fn check_lifetime(deadline: &QueryDeadline, expires_at: Instant) -> Result<(), AccessFailure> {
     if Instant::now() >= expires_at {
-        return Some(PageOutcome::Incomplete(PageIncomplete::Expired));
+        return Err(AccessFailure::Incomplete(PageIncomplete::Expired));
     }
-    match request.deadline.check() {
-        Ok(()) => {}
-        Err(QueryInterrupted::Cancelled) => return Some(PageOutcome::Cancelled),
-        Err(QueryInterrupted::Deadline(_)) => return Some(stopped(QueryStop::Deadline)),
-    }
+    deadline.check().map_err(|stop| match stop {
+        QueryInterrupted::Cancelled => AccessFailure::Cancelled,
+        QueryInterrupted::Deadline(_) => {
+            AccessFailure::Incomplete(PageIncomplete::Stopped(QueryStop::Deadline))
+        }
+    })
+}
+
+fn check_access(
+    expected: PageBinding,
+    deadline: &QueryDeadline,
+    expires_at: Instant,
+    access: impl FnOnce() -> Result<PageBinding, PageAccessError>,
+) -> Result<(), AccessFailure> {
+    check_lifetime(deadline, expires_at)?;
     match access() {
-        Ok(binding) if binding == request.binding => {
-            if Instant::now() >= expires_at {
-                Some(PageOutcome::Incomplete(PageIncomplete::Expired))
-            } else {
-                match request.deadline.check() {
-                    Ok(()) => None,
-                    Err(QueryInterrupted::Cancelled) => Some(PageOutcome::Cancelled),
-                    Err(QueryInterrupted::Deadline(_)) => Some(stopped(QueryStop::Deadline)),
-                }
-            }
-        }
-        Ok(_) => Some(PageOutcome::Incomplete(PageIncomplete::BindingChanged)),
+        Ok(binding) if binding == expected => check_lifetime(deadline, expires_at),
+        Ok(_) => Err(AccessFailure::Incomplete(PageIncomplete::BindingChanged)),
         Err(PageAccessError::Revoked) => {
-            Some(PageOutcome::Incomplete(PageIncomplete::AccessRevoked))
+            Err(AccessFailure::Incomplete(PageIncomplete::AccessRevoked))
         }
-        Err(PageAccessError::Aborted) => {
-            Some(PageOutcome::Incomplete(PageIncomplete::TransactionAborted))
-        }
-        Err(PageAccessError::Fault(fault)) => Some(PageOutcome::Faulted(PageFault::Query(fault))),
+        Err(PageAccessError::Aborted) => Err(AccessFailure::Incomplete(
+            PageIncomplete::TransactionAborted,
+        )),
+        Err(PageAccessError::Fault(fault)) => Err(AccessFailure::Fault(fault)),
     }
 }
 

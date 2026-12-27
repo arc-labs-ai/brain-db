@@ -78,7 +78,7 @@ impl ReadDomain {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BranchId(pub u32);
 
 /// The occurrences required by one alternative, in increasing occurrence order.

@@ -21,6 +21,7 @@ mod resident_event_query;
 mod resident_exact_recall_sets;
 mod resident_hype_scorer;
 mod resident_question_subject_scorer;
+mod resident_read_page;
 mod resident_space_links;
 mod resident_space_records;
 mod resident_space_vectors;
@@ -49,10 +50,6 @@ pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, rea
 pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
 pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
 pub use resident_event_query::{
-    execute_bound_read_page, execute_read_page, PageAccessError, PageAccessPhase, PageBinding,
-    PageFault, PageIncomplete, PageOutcome, PageRequest, ReadContinuation, ReadPage,
-};
-pub use resident_event_query::{
     execute_event_query, EventIncompleteReason, EventOperatorError, EventOperatorOutcome,
     EventPageValue,
 };
@@ -61,6 +58,11 @@ pub use resident_exact_recall_sets::{
 };
 pub use resident_hype_scorer::ResidentHypeScorer;
 pub use resident_question_subject_scorer::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};
+pub use resident_read_page::{
+    coverage_assembly, execute_bound_read_page, execute_read_page, PageAccessError,
+    PageAccessPhase, PageBinding, PageFault, PageIncomplete, PageOutcome, PageRequest,
+    ReadContinuation, ReadPage,
+};
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };

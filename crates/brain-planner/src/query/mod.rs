@@ -36,6 +36,7 @@ pub use execute::{
     AnswerWitness, AnswerWitnessImage, ClaimProofCoordinates, CompleteAnswer, CompleteAnswerProof,
     InterpretationId, ProofValidity, ResolutionFault, ScopedAnswerProofSource, SupportedAbstention,
 };
+pub use execute::{sort_by, Scratch, Table};
 pub use logical::*;
 pub use physical::{lower_required_rows, GrantedRowPlan, UnsupportedShape};
 pub use physical::{

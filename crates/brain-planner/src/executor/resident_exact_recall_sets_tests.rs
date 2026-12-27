@@ -673,6 +673,17 @@ mod exact_projection {
     use crate::plan::recall::{SetIntent, SetProjection};
     use crate::query::*;
 
+    use crate::executor::coverage_assembly::{
+        execute_coverage, AssembleCoverage, CoverageAccess, CoverageError, CoverageInsufficiency,
+        CoverageKey, CoverageLease, CoverageOrderKey, CoverageOutcome, CoverageRequest, Envelope,
+        ObligationState, OmissionCount, PageCost, ProofBundle, RankedDelivery, RankedPool,
+        RankedPopulation, SourceImage,
+    };
+    use crate::plan::recall::{
+        AnswerCardinality, AnswerDeclaration, RequiredIntent, RequiredProjection,
+        SourceRequirement, WitnessMultiplicity,
+    };
+
     const GROUP: Var = Var(0);
     const MEMBER: Var = Var(1);
     const ELIGIBLE: Var = Var(2);
@@ -1119,6 +1130,396 @@ mod exact_projection {
                     .map(|(_, _, proof)| proof.len())
                     .sum::<usize>(),
                 usize::from(size + size / 2) + 2
+            );
+        }
+    }
+
+    #[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
+    struct MemberKey(Option<u64>);
+
+    impl CoverageOrderKey for MemberKey {
+        fn key_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    struct CurrentCoverage {
+        binding: PageBinding,
+        revoked: bool,
+    }
+
+    impl CoverageAccess<()> for CurrentCoverage {
+        fn binding(&mut self, _: &()) -> Result<PageBinding, PageAccessError> {
+            Ok(self.binding)
+        }
+
+        fn witness(
+            &mut self,
+            _: &(),
+            _: Witness,
+            budget: &mut WorkBudget,
+        ) -> Result<(), CoverageError> {
+            if self.revoked {
+                return Err(CoverageError::Access(PageIncomplete::AccessRevoked));
+            }
+            Ok(budget.charge(1)?)
+        }
+
+        fn optional_source(
+            &mut self,
+            _: &(),
+            _: VersionedRow,
+            budget: &mut WorkBudget,
+        ) -> Result<(), CoverageError> {
+            Ok(budget.charge(1)?)
+        }
+    }
+
+    fn ranked_context(
+        _: &(),
+        _: PageCost,
+        budget: &mut WorkBudget,
+    ) -> Result<RankedPool<i64>, QueryStop> {
+        let mut ranked = RankedPool::new(RankedPopulation::Windowed, 2);
+        for value in [8, 9] {
+            ranked.push(Envelope::new(2, 0, budget, || value)?, None, budget)?;
+        }
+        Ok(ranked)
+    }
+
+    type FixtureRanker = fn(&(), PageCost, &mut WorkBudget) -> Result<RankedPool<i64>, QueryStop>;
+    type FixtureCoverage = CoverageOutcome<(), MemberKey, (), u8, i64, FixtureRanker>;
+
+    fn projected_proof(
+        branch: BranchId,
+        row: PulledRow,
+        collector: &mut AssembleCoverage<MemberKey, (), u8>,
+        budget: &mut WorkBudget,
+    ) -> Result<RowConsumption, ReadFailure> {
+        let member = match row.row().value(GROUP).unwrap() {
+            Scalar::Null(_) => None,
+            Scalar::Unsigned(value) => Some(*value),
+            _ => panic!("fixture contains an unsigned member or typed null"),
+        };
+        let mut incidences = Vec::new();
+        let mut sources = Vec::new();
+        row.visit_required_proof(budget, |witness, budget| {
+            let source = witness.source().unwrap();
+            incidences.push(witness);
+            sources.push(SourceImage::encode(source, 5, budget, || {
+                vec![source.id[0]; 5].into_boxed_slice()
+            })?);
+            Ok(())
+        })?;
+        let payload = sources[0].version().id[0];
+        collector.observe(
+            ProofBundle::checked(
+                CoverageKey::new(branch, MemberKey(member)),
+                (),
+                incidences.into_boxed_slice(),
+                sources.into_boxed_slice(),
+                Envelope::new(3, 0, budget, || payload)?,
+                budget,
+            )?,
+            budget,
+        )?;
+        Ok(RowConsumption::Continue)
+    }
+
+    fn coverage_intent(
+        domain: ReadDomain,
+        multiplicity: WitnessMultiplicity,
+    ) -> Arc<RequiredIntent> {
+        Arc::new(
+            RequiredIntent::checked(
+                RequiredProjection::Claims,
+                AnswerCardinality::Set,
+                (0..3)
+                    .map(|occurrence| {
+                        let mut declaration = AnswerDeclaration::rows([GROUP], multiplicity);
+                        declaration.sources.push((
+                            RelationOccurrence(occurrence),
+                            SourceRequirement::CitingSource,
+                        ));
+                        let plan = RowPlan::new(
+                            domain.scope(),
+                            RowOperator::Project(Projection {
+                                values: Box::new([GROUP]),
+                                premise: Box::new([]),
+                                evidence: EvidenceProjection::All,
+                            }),
+                            vec![scan(domain.scope(), occurrence, false)],
+                        )
+                        .unwrap();
+                        (plan, declaration)
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn coverage_page(
+        intent: &Arc<RequiredIntent>,
+        binding: PageBinding,
+        deadline: &QueryDeadline,
+        caps: PageCost,
+        rows: Readings,
+    ) -> FixtureCoverage {
+        let domain = binding.domain();
+        execute_coverage(
+            (),
+            CoverageLease::new(deadline.expires_at(), GRANT, 2),
+            CoverageRequest::new(intent, binding, caps, deadline),
+            CurrentCoverage {
+                binding,
+                revoked: false,
+            },
+            |_, intent, collector, budget| {
+                let branches = intent
+                    .alternatives()
+                    .iter()
+                    .enumerate()
+                    .map(|(branch, plan)| {
+                        RequiredBranch::new(
+                            BranchId(branch as u32),
+                            plan.contract().occurrences().into(),
+                        )
+                    })
+                    .collect();
+                execute_required_rows(
+                    ReadDeclaration::new(domain, branches),
+                    budget,
+                    |_| Ok(rows),
+                    |branch, budget| {
+                        let plan = PhysicalPlan::lower_rows(
+                            &intent.alternatives()[branch.0 as usize],
+                            None,
+                            QueryBudget::new(GRANT),
+                            budget.expires_at(),
+                        )
+                        .expect("fixture arms lower without an access catalog");
+                        let PhysicalPlan::Rows(plan) = plan else {
+                            unreachable!()
+                        };
+                        Ok(plan)
+                    },
+                    |branch, row, budget| projected_proof(branch, row, collector, budget),
+                )
+            },
+            Some(ranked_context as FixtureRanker),
+        )
+    }
+
+    fn coverage_rows(domain: ReadDomain, shared: bool, reverse: bool) -> Readings {
+        let first = Entry::new(None, Some(4), 1, 2);
+        let mut arm = vec![Entry::new(None, Some(4), 2, 6), first.clone(), first];
+        if reverse {
+            arm.reverse();
+        }
+        Readings {
+            domain,
+            rows: vec![
+                arm,
+                vec![Entry::new(
+                    if shared { None } else { Some(2) },
+                    Some(4),
+                    if shared { 1 } else { 2 },
+                    2,
+                )],
+                vec![],
+            ],
+            interrupt: None,
+        }
+    }
+
+    #[test]
+    fn proof_pages_cover_required_branches_before_ranked_context() {
+        let domain = domain();
+        let binding = PageBinding::new(domain, [7; 32], Some([3; 32]), 1);
+        let intent = coverage_intent(domain, WitnessMultiplicity::Canonical);
+        let time = deadline();
+        for (caps, shared, reverse, paged, ranked) in [
+            (PageCost::new(4, 1, 17), true, false, false, 2),
+            (PageCost::new(3, 1, 15), true, true, false, 1),
+            (PageCost::new(2, 1, 13), true, false, false, 0),
+            (PageCost::new(4, 2, 22), false, true, false, 2),
+            (PageCost::new(2, 1, 12), false, false, true, 1),
+            (PageCost::new(1, 1, 10), true, true, true, 0),
+        ] {
+            let page = coverage_page(
+                &intent,
+                binding,
+                &time,
+                caps,
+                coverage_rows(domain, shared, reverse),
+            );
+            let final_page = if paged {
+                let CoverageOutcome::Pending { page, next } = page else {
+                    panic!("mandatory delivery should be pending")
+                };
+                assert_eq!(page.pending().bundles(), 1);
+                assert_eq!(page.pending().incidences(), 1);
+                assert_eq!(page.ranked_delivery(), RankedDelivery::Deferred);
+                assert_eq!(next.position().key().branch(), BranchId(0));
+                assert_eq!(
+                    page.required()
+                        .map(|proof| *proof.payload())
+                        .collect::<Vec<_>>(),
+                    [2]
+                );
+                next.resume(
+                    CoverageRequest::new(&intent, binding, caps, &time),
+                    CurrentCoverage {
+                        binding,
+                        revoked: false,
+                    },
+                )
+            } else {
+                page
+            };
+            let CoverageOutcome::Final(page) = final_page else {
+                panic!("expected final mandatory delivery")
+            };
+            assert_eq!(page.pending().bundles(), 0);
+            assert_eq!(page.total().bundles(), 2);
+            assert_eq!(page.total().incidences(), 2);
+            assert_eq!(page.sources().count(), if shared || paged { 1 } else { 2 });
+            assert_eq!(
+                page.branch(BranchId(2)),
+                Some(ObligationState::ExhaustedEmpty)
+            );
+            assert_eq!(
+                page.branch(BranchId(0)),
+                Some(ObligationState::Witnessed {
+                    emitted: 1,
+                    pending: 0,
+                    unmet: 0
+                })
+            );
+            assert_eq!(page.ranked().copied().collect::<Vec<_>>(), [8, 9][..ranked]);
+            assert_eq!(
+                page.ranked_delivery(),
+                RankedDelivery::Delivered {
+                    population: RankedPopulation::Windowed,
+                    omitted: OmissionCount::Exact(2 - ranked),
+                }
+            );
+        }
+
+        let caps = PageCost::new(4, 2, 9);
+        let page = coverage_page(
+            &intent,
+            binding,
+            &time,
+            caps,
+            coverage_rows(domain, false, false),
+        );
+        let CoverageOutcome::Insufficient { page, reason } = page else {
+            panic!("a short byte cap must stop")
+        };
+        assert_eq!(
+            reason,
+            CoverageInsufficiency::ProofTooWide {
+                needed: PageCost::new(1, 1, 10)
+            }
+        );
+        assert_eq!(page.pending().bundles(), 2);
+        assert_eq!(page.required().count(), 0);
+
+        let caps = PageCost::new(1, 2, 20);
+        let page = coverage_page(
+            &intent,
+            binding,
+            &time,
+            caps,
+            coverage_rows(domain, true, false),
+        );
+        let CoverageOutcome::Pending { next, .. } = page else {
+            panic!("expected continuation")
+        };
+        assert!(matches!(
+            next.resume(
+                CoverageRequest::new(&intent, binding, caps, &time),
+                CurrentCoverage {
+                    binding,
+                    revoked: true
+                }
+            ),
+            CoverageOutcome::Incomplete(CoverageError::Access(PageIncomplete::AccessRevoked)),
+        ));
+
+        let mut interrupted = coverage_rows(domain, true, false);
+        interrupted.interrupt = Some(RelationOccurrence(0));
+        let page = coverage_page(&intent, binding, &time, caps, interrupted);
+        let CoverageOutcome::Incomplete(CoverageError::RequiredRead {
+            outcome,
+            omitted: OmissionCount::Unknown,
+        }) = page
+        else {
+            panic!("an interrupted arm cannot finalize coverage")
+        };
+        assert_eq!(outcome.outstanding().unwrap().1.len(), 3);
+
+        let intent = coverage_intent(
+            domain,
+            WitnessMultiplicity::Corroborating(NonZeroUsize::new(2).unwrap()),
+        );
+        let caps = PageCost::new(4, 4, 40);
+        let page = coverage_page(
+            &intent,
+            binding,
+            &time,
+            caps,
+            coverage_rows(domain, false, true),
+        );
+        let CoverageOutcome::Insufficient {
+            page,
+            reason: CoverageInsufficiency::UnmetWitnessRequirement,
+        } = page
+        else {
+            panic!("one distinct witness cannot discharge corroboration")
+        };
+        assert_eq!(page.total().bundles(), 3);
+        assert_eq!(page.unmet(), 1);
+        assert_eq!(
+            page.branch(BranchId(1)),
+            Some(ObligationState::Witnessed {
+                emitted: 1,
+                pending: 0,
+                unmet: 1
+            })
+        );
+        assert_eq!(page.ranked_delivery(), RankedDelivery::Deferred);
+
+        let quota = WitnessMultiplicity::Corroborating(NonZeroUsize::new(5).unwrap());
+        let intent = coverage_intent(domain, quota);
+        let caps = PageCost::new(10, 10, 80);
+        for records in [
+            vec![19, 24, 14, 17, 11, 16, 15, 13, 12, 14],
+            vec![14, 12, 13, 15, 16, 11, 17, 14, 24, 19],
+        ] {
+            let rows = Readings {
+                domain,
+                rows: vec![
+                    records
+                        .into_iter()
+                        .map(|record| Entry::new(Some(1), None, u64::from(record), record))
+                        .collect(),
+                    vec![],
+                    vec![],
+                ],
+                interrupt: None,
+            };
+            let CoverageOutcome::Final(page) = coverage_page(&intent, binding, &time, caps, rows)
+            else {
+                panic!("bounded corroboration must use the distinct canonical prefix")
+            };
+            assert_eq!(
+                page.required()
+                    .map(|proof| *proof.payload())
+                    .collect::<Vec<_>>(),
+                [11, 12, 13, 14, 15]
             );
         }
     }
