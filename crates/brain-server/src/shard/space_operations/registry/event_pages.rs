@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use brain_core::{nodes::EventDistinctKey, MemoryId, StatementId, SubjectId};
 use brain_crypto::{GenerationBindingId, KeystoreError, KEK_LEN};
+use brain_metadata::query_access::{ReadAdmission, RetainedReadPin, ScopedRead};
 use brain_metadata::space_stats::statement_snapshot;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::statement::StatementMetadata;
@@ -13,7 +14,10 @@ use brain_metadata::{
 };
 use brain_ops::handlers::txn::{TxnAuthority, TxnId, TxnStore};
 use brain_ops::RequestCaller;
-use brain_planner::executor::{PinnedRecordsSnapshot, QueryDeadline, ResidentSpaceRead};
+use brain_planner::executor::{
+    PageBinding, PinnedRecordsSnapshot, QueryDeadline, RecallReadPolicy, ResidentRecallRead,
+};
+use brain_planner::query::{QueryScope, ReadDomain};
 use zeroize::Zeroizing;
 
 use super::{
@@ -168,6 +172,21 @@ impl EventCursorBinding {
             }
     }
 
+    fn page_binding(&self, domain: ReadDomain, lease: LeaseId) -> PageBinding {
+        let transaction = self.transaction.as_ref().map(|transaction| {
+            let mut identity = [0; 32];
+            identity[..16].copy_from_slice(&transaction.id);
+            identity[16..].copy_from_slice(&transaction.authority.connection_id());
+            identity
+        });
+        PageBinding::new(
+            domain,
+            self.authorization_generation,
+            transaction,
+            u128::from_be_bytes(lease),
+        )
+    }
+
     fn require_current(&self) -> Result<(), OpError> {
         if self
             .auth_store
@@ -225,6 +244,9 @@ impl PageGeneration {
 
 struct Page {
     snapshot: PinnedRecordsSnapshot,
+    pin: RetainedReadPin,
+    read_at: u64,
+    page_binding: PageBinding,
     read: SlotRead,
     generation: PageGeneration,
     binding: EventCursorBinding,
@@ -245,8 +267,8 @@ pub struct ExecutedEventPage(EventPageLease);
 
 /// A page reads candidates in pinned order and verifies them in current scope.
 pub struct EventPageRead<'a> {
-    pinned: &'a PinnedRecordsSnapshot,
-    records: &'a ResidentSpaceRead,
+    pinned: ResidentRecallRead<'a>,
+    binding: PageBinding,
     current: &'a redb::ReadTransaction,
     memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
     facts: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
@@ -258,16 +280,12 @@ pub struct EventPageRead<'a> {
 }
 
 impl<'a> EventPageRead<'a> {
-    pub fn pinned(&self) -> &'a PinnedRecordsSnapshot {
-        self.pinned
+    pub fn pinned(&self) -> &ResidentRecallRead<'a> {
+        &self.pinned
     }
 
-    pub fn records(&self) -> &'a ResidentSpaceRead {
-        self.records
-    }
-
-    pub fn keys(&self) -> &'a GenerationReadKeys {
-        self.keys
+    pub fn binding(&self) -> PageBinding {
+        self.binding
     }
 
     pub fn after(&self) -> Option<&'a EventDistinctKey> {
@@ -338,6 +356,7 @@ impl EventPageLease {
     /// Blocking pool only. Validate every candidate against current records and keys.
     pub fn with_view<T>(
         self,
+        deadline: &QueryDeadline,
         execute: impl FnOnce(EventPageRead<'_>) -> Result<T, OpError>,
     ) -> Result<(ExecutedEventPage, T), OpError> {
         let page = &self.page;
@@ -358,9 +377,21 @@ impl EventPageLease {
         let result = page.read.records().with_scoped_snapshot(
             OpError::RecallRecords,
             |current, scope| {
+                let phase = page.snapshot.phase();
+                let policy =
+                    RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, deadline, page.read_at);
+                let pinned = ResidentRecallRead::resume(&phase, &page.pin, policy, &page.overlay)
+                    .map_err(OpError::RecallRecords)?;
+                let domain = ReadDomain::scoped(
+                    QueryScope::from_authorized(phase.identity()),
+                    pinned.scoped(),
+                );
+                if domain != page.page_binding.domain() {
+                    return Err(invalid_cursor());
+                }
                 execute(EventPageRead {
-                    pinned: &page.snapshot,
-                    records: page.read.records(),
+                    pinned,
+                    binding: page.page_binding,
                     current,
                     memories: current.open_table(MEMORIES_TABLE).map_err(unavailable)?,
                     facts: statement_snapshot(current).map_err(unavailable)?,
@@ -373,6 +404,10 @@ impl EventPageLease {
             },
         )?;
         page.binding.require_current()?;
+        if page.binding.overlay(page.generation.identity)? != overlay {
+            return Err(invalid_cursor());
+        }
+        self.seat.require_running()?;
         Ok((ExecutedEventPage(self), result))
     }
 }
@@ -616,9 +651,32 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     .records()
                     .pin_snapshot()
                     .map_err(OpError::RecallRecords)?;
+                let read_at = super::super::now_unix_nanos()?;
+                let (pin, domain) = {
+                    let phase = snapshot.phase();
+                    let admission = ReadAdmission::new(read.keys(), &|_, _| true, &|_| true)
+                        .excluding(Some(&overlay));
+                    let scoped = ScopedRead::open(
+                        phase.transaction(),
+                        phase.scope(),
+                        None,
+                        Some(read_at),
+                        admission,
+                    )
+                    .map_err(|error| OpError::RecallRecords(error.into()))?;
+                    let domain =
+                        ReadDomain::scoped(QueryScope::from_authorized(phase.identity()), &scoped);
+                    (scoped.retain_pin(), domain)
+                };
+                let page_binding = binding
+                    .page_binding(domain, seat.id)
+                    .with_expiry(Instant::now() + seat.owner.idle_lease);
                 Ok::<_, OpError>(EventPageLease {
                     page: Box::new(Page {
                         snapshot,
+                        pin,
+                        read_at,
+                        page_binding,
                         read,
                         generation,
                         binding,

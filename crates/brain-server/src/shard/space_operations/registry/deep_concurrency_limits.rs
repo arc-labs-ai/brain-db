@@ -314,7 +314,7 @@ mod event_cursors {
                 &query_deadline(),
             )
             .await?;
-        let (executed, ()) = lease.with_view(|_view| Ok(())).unwrap();
+        let (executed, ()) = lease.with_view(&query_deadline(), |_view| Ok(())).unwrap();
         let cursor = registry
             .release_event_page(
                 executed,

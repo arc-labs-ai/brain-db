@@ -24,8 +24,8 @@ use brain_ops::handlers::cursor::event_cursor;
 use brain_ops::handlers::recall::{EventRecall, EventRecallOutcome, MemoryVectorAccess};
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_planner::executor::{
-    HypeAdmission, IvfCalibration, IvfOffer, QueryDeadline, QueryInterrupted, RecallReadPolicy,
-    RecallSnapshot, ResidentSpaceRead, StatementVectorAdmission,
+    HypeAdmission, IvfCalibration, IvfOffer, QueryDeadline, QueryInterrupted, RecallSnapshot,
+    ResidentSpaceRead, StatementVectorAdmission,
 };
 use brain_planner::query::IndexRequest;
 use brain_protocol::ops::memory::{
@@ -44,7 +44,7 @@ use zeroize::Zeroizing;
 
 use super::errors::unavailable;
 use super::registry::{EventCursor, JobClass, PublishedRead};
-use super::{now_unix_nanos, require_scope, RecallCredential, SlotRead, SpaceOperations};
+use super::{require_scope, RecallCredential, SlotRead, SpaceOperations};
 
 /// Execute `planned` on `snapshot`, with the disk probe's `lane` when its plan chose one,
 /// and stamp the answer with the snapshot's write watermarks.
@@ -696,23 +696,10 @@ impl SpaceOperations {
             let worker_deadline = deadline.clone();
             let (page, outcome) = brain_blocking::spawn(move || {
                 span.in_scope(|| {
-                    lease.with_view(|view| {
-                        let policy = RecallReadPolicy::new(
-                            view.keys(),
-                            &|_, _| true,
-                            &|_| true,
-                            &worker_deadline,
-                            now_unix_nanos()?,
-                        );
-                        let pinned = view
-                            .records()
-                            .recall_read(&view.pinned().phase(), policy)
-                            .map_err(OpError::RecallRecords)?;
+                    lease.with_view(&worker_deadline, |view| {
                         event.execute(
-                            &pinned,
-                            brain_planner::query::QueryScope::from_authorized(
-                                view.pinned().phase().identity(),
-                            ),
+                            view.pinned(),
+                            view.binding().domain().scope(),
                             view.after(),
                             |posting, time_source| view.posting_visible(posting, time_source),
                         )

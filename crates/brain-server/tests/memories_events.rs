@@ -23,13 +23,19 @@ use brain_protocol::{
     SubscriptionJournalEvent,
 };
 use brain_server::config;
+use redb::ReadableTable;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+mod support_compose;
 mod support_derived;
+mod support_exchange;
+#[allow(dead_code, unused_imports)]
+mod support_extraction_provider;
 mod support_harness;
+mod support_occurrence;
 
 use support_derived::{active_records, read_one_frame, Client, Space, Subscription, FLAG_EOS};
 use support_harness::{
@@ -544,4 +550,357 @@ async fn memories_events_unfiltered_unknown_memory() {
     })
     .await
     .expect("unfiltered pipeline scenario deadline");
+}
+
+async fn event_page(
+    client: &mut Client,
+    request: RequestBody,
+) -> (
+    Vec<brain_protocol::ops::memory::EventPageValueWire>,
+    Option<serde_bytes::ByteBuf>,
+) {
+    use brain_protocol::ops::memory::EventResultWire;
+
+    let (opcode, body) = client.call(request).await;
+    let ResponseBody::Recall(response) = body else {
+        panic!("expected native event reply: {body:?}");
+    };
+    assert_eq!(opcode, Opcode::RecallResp.as_u16());
+    assert!(response.is_final);
+    assert!(response.memories.is_empty() && response.claims.is_empty());
+    assert!(response.cell.is_none() && response.claims_next_cursor.is_empty());
+    let Some(EventResultWire::CompletePage {
+        values,
+        next_cursor,
+    }) = response.event_result
+    else {
+        panic!(
+            "expected a complete event page: {:?}",
+            response.event_result
+        );
+    };
+    (values, next_cursor)
+}
+
+async fn event_refusal(
+    client: &mut Client,
+    request: RequestBody,
+    code: brain_protocol::ErrorCodeWire,
+) {
+    let (opcode, body) = client.call(request).await;
+    let ResponseBody::Error(error) = body else {
+        panic!("expected native event refusal {code:?}, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert_eq!(error.code, code, "{error:?}");
+    assert!(error.details.is_none(), "{error:?}");
+}
+
+fn seed_event_fanout(
+    data: &std::path::Path,
+    space: Space,
+    memory: MemoryId,
+    text: &str,
+    actor: brain_core::EntityId,
+) {
+    use brain_core::nodes::{
+        EventContribution, EventId, EventIdentity, EventParticipant, EventRecord, EventRole,
+        EventSourceKey, EventTime, EventTimes, UnresolvedEventTimeReason,
+    };
+    use brain_core::truth::claim::WriterChannel;
+    use brain_metadata::space_stats::OpenStatementRows;
+    use brain_metadata::{
+        event_postings, publish_event, EventLookup, EventPostingStart, EventProjection,
+    };
+
+    let (identity, records) = active_records(data, space, None);
+    let db = MetadataDb::open(records).expect("stopped generation");
+    let seed = {
+        let read = db.read_txn().expect("read seed event");
+        let page = event_postings(
+            &read,
+            &EventLookup::Source(memory),
+            EventProjection::Event,
+            None,
+            EventPostingStart::First,
+            2,
+        )
+        .expect("seed posting");
+        assert_eq!(page.postings.len(), 1);
+        page.postings.into_iter().next().expect("seed event")
+    };
+    let span = seed.witness().check(text).expect("source span");
+    let txn = db.write_txn().expect("event fixture transaction");
+    let scope = txn
+        .open_statement_rows()
+        .expect("facts")
+        .get(seed.fact_id().to_bytes())
+        .expect("read fact")
+        .expect("seed fact")
+        .value()
+        .scope();
+    // Each posting needs a current fact, posting and source check in addition to its pull work.
+    // This fan-out exceeds the native scan grant without requiring thousands of encoded memories.
+    for candidate in 0..1_024 {
+        let source = EventSourceKey::new(span, 2, candidate);
+        let event = EventRecord::new(
+            EventIdentity::Canonical(EventId::from_source(identity.generation(), source)),
+            None,
+            seed.predicate(),
+            EventTimes::new(
+                EventTime::Unresolved {
+                    reason: UnresolvedEventTimeReason::Absent,
+                },
+                None,
+                seed.recorded_at_unix_nanos(),
+            ),
+            vec![EventParticipant::new(actor, EventRole::Actor)],
+            vec![EventContribution::new(
+                source,
+                WriterChannel::first_party(0).source_group(),
+                seed.fact_id(),
+            )],
+        )
+        .expect("fixture event");
+        publish_event(&txn, scope, &event).expect("event posting");
+    }
+    txn.commit().expect("seal event fan-out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_event_continuations_keep_existing_scope_and_errors() {
+    use brain_protocol::ops::memory::{
+        EventIncompleteReasonWire, EventOperandWire, EventOperatorWire, EventProjectionWire,
+        EventResultWire,
+    };
+    use brain_protocol::{ErrorCodeWire, SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest};
+
+    let data = tempfile::tempdir().expect("isolated event storage");
+    let (provider, script) = support_occurrence::provider().await;
+    support_harness::install_multi_namespace_bounds();
+    // Leave time for a local publish and transaction round trips before an idle expiry.
+    let idle = Duration::from_secs(5);
+    let space = support_occurrence::SPACE;
+    let sibling = support_occurrence::SIBLING;
+    let subject = support_occurrence::SUBJECT;
+    let (seed_server, mut seed_writer) = support_occurrence::boot(data.path(), &provider).await;
+    support_occurrence::create(&seed_server, &mut seed_writer, sibling).await;
+    let mut notices = Subscription::open(&seed_server, sibling).await;
+    let seed_actor = "T. Tan";
+    let seed_text = "T. Tan recorded a sample.";
+    let seed = support_occurrence::write(
+        &mut seed_writer,
+        &mut notices,
+        &script,
+        sibling,
+        seed_text,
+        vec![support_occurrence::fact(seed_text, seed_actor, "a sample")],
+    )
+    .await;
+    let seed_actor = support_occurrence::entity(&mut seed_writer, sibling, seed_actor).await;
+    drop(notices);
+    drop(seed_writer);
+    seed_server.stop().await;
+    seed_event_fanout(data.path(), sibling, seed, seed_text, seed_actor);
+
+    let embed =
+        support_harness::KeywordDispatcher::new(&[("unmatched-embedding-token", 0)], [0x34; 16]);
+    let server = support_compose::start(data.path(), space.namespace, &provider, embed, |spawn| {
+        spawn.with_event_cursor_idle(idle)
+    })
+    .await;
+    let mut writer = Client::connect(&server, &[space.namespace]).await;
+    support_occurrence::create(&server, &mut writer, space).await;
+    let mut subscription = Subscription::open(&server, space).await;
+    let actor = "L. Lin";
+    let write = |sequence| {
+        let value = format!("entry {sequence}");
+        let text = format!("{actor} recorded {value}.");
+        let fact = support_occurrence::fact(&text, actor, &value);
+        (text, vec![fact])
+    };
+    for sequence in 0..3 {
+        let (text, facts) = write(sequence);
+        support_occurrence::write(&mut writer, &mut subscription, &script, space, &text, facts)
+            .await;
+    }
+    let actor_id = support_occurrence::entity(&mut writer, space, actor).await;
+    let operand = EventOperandWire::new([actor_id], []).expect("participant filter");
+    let projection = EventProjectionWire::EventId {};
+    let request = |target: Space, operator, txn_id| {
+        RequestBody::Recall(brain_protocol::RecallRequest {
+            act_as: target.act_as(subject),
+            event_operator: Some(operator),
+            txn_id,
+            ..support_exchange::request("", 1)
+        })
+    };
+    let list = |target, page_size, cursor, txn_id| {
+        request(
+            target,
+            EventOperatorWire::List {
+                operand: operand.clone(),
+                projection,
+                page_size: Some(page_size),
+                cursor,
+            },
+            txn_id,
+        )
+    };
+
+    let (baseline, cursor) = event_page(&mut writer, list(space, 4, None, None)).await;
+    assert_eq!(baseline.len(), 3);
+    assert!(cursor.is_none());
+    let (empty, cursor) = event_page(&mut writer, list(sibling, 1, None, None)).await;
+    assert!(empty.is_empty() && cursor.is_none());
+
+    let budget_operand = EventOperandWire::new([seed_actor], []).expect("fan-out operand");
+    let budget_count = request(
+        sibling,
+        EventOperatorWire::CountDistinct {
+            operand: budget_operand,
+            projection,
+        },
+        None,
+    );
+    let (_, ResponseBody::Recall(stopped)) = writer.call(budget_count).await else {
+        panic!("expected native incomplete count frame");
+    };
+    assert_eq!(
+        stopped.event_result,
+        Some(EventResultWire::Incomplete {
+            reason: EventIncompleteReasonWire::WorkBudgetExhausted,
+        })
+    );
+    let (first, cursor) = event_page(&mut writer, list(space, 1, None, None)).await;
+    let cursor = cursor.expect("first position");
+    event_refusal(
+        &mut writer,
+        list(sibling, 4, Some(cursor.clone()), None),
+        ErrorCodeWire::InvalidArgument,
+    )
+    .await;
+    let (text, facts) = write(3);
+    support_occurrence::write(&mut writer, &mut subscription, &script, space, &text, facts).await;
+    let (tail, done) = event_page(&mut writer, list(space, 4, Some(cursor.clone()), None)).await;
+    assert!(done.is_none());
+    assert_eq!([first, tail].concat(), baseline);
+    event_refusal(
+        &mut writer,
+        list(space, 4, Some(cursor), None),
+        ErrorCodeWire::InvalidArgument,
+    )
+    .await;
+
+    let count = request(
+        space,
+        EventOperatorWire::CountDistinct {
+            operand: operand.clone(),
+            projection,
+        },
+        None,
+    );
+    let (_, ResponseBody::Recall(answer)) = writer.call(count).await else {
+        panic!("expected complete count");
+    };
+    assert!(matches!(
+        answer.event_result,
+        Some(EventResultWire::CompleteCount { total: 4, .. })
+    ));
+
+    let (_, cursor) = event_page(&mut writer, list(space, 1, None, None)).await;
+    let changed = request(
+        space,
+        EventOperatorWire::List {
+            operand: EventOperandWire::new([], []).expect("unfiltered events"),
+            projection,
+            page_size: Some(4),
+            cursor,
+        },
+        None,
+    );
+    event_refusal(&mut writer, changed, ErrorCodeWire::InvalidArgument).await;
+
+    let (_, cursor) = event_page(&mut writer, list(space, 1, None, None)).await;
+    let expired = cursor.expect("idle cursor");
+    let expires_at = tokio::time::Instant::now() + idle;
+
+    let txn = *uuid::Uuid::new_v4().as_bytes();
+    let (_, begun) = writer
+        .call_admitted(RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: txn,
+            timeout_seconds: 30,
+            act_as: space.act_as(subject),
+        }))
+        .await;
+    assert!(matches!(begun, ResponseBody::TxnBegin(_)), "{begun:?}");
+    let (_, cursor) = event_page(&mut writer, list(space, 1, None, Some(txn))).await;
+    let cursor = cursor.expect("transaction continuation");
+    let (_, aborted) = writer
+        .call_admitted(RequestBody::TxnAbort(TxnAbortRequest {
+            txn_id: txn,
+            act_as: space.act_as(subject),
+        }))
+        .await;
+    assert!(matches!(aborted, ResponseBody::TxnAbort(_)), "{aborted:?}");
+    event_refusal(
+        &mut writer,
+        list(space, 4, Some(cursor), Some(txn)),
+        ErrorCodeWire::TransactionTimeout,
+    )
+    .await;
+
+    let credential = server
+        .auth_store
+        .mint(
+            [0; 16],
+            [3; 16],
+            "event cursor reader".into(),
+            [4; 16],
+            bits::ACT_AS | bits::STANDARD_SPACE,
+            vec![space.namespace.into()],
+            1,
+        )
+        .expect("mint reader");
+    let mut revoked = Client::connect_with_token(&server, &credential.secret_bytes).await;
+    let (_, cursor) = event_page(&mut revoked, list(space, 1, None, None)).await;
+    let cursor = cursor.expect("revoked credential continuation");
+    assert!(server
+        .auth_store
+        .revoke(&credential.key_hash)
+        .expect("revoke credential"));
+    event_refusal(
+        &mut revoked,
+        list(space, 4, Some(cursor), None),
+        ErrorCodeWire::PermissionDenied,
+    )
+    .await;
+
+    tokio::time::sleep_until(expires_at).await;
+    event_refusal(
+        &mut writer,
+        list(space, 4, Some(expired), None),
+        ErrorCodeWire::InvalidArgument,
+    )
+    .await;
+
+    let (_, cursor) = event_page(&mut writer, list(space, 1, None, None)).await;
+    drop(subscription);
+    let (_, deleted) = writer
+        .call_admitted(RequestBody::SpaceDelete(SpaceDeleteRequest {
+            act_as: space.act_as(subject),
+        }))
+        .await;
+    assert!(
+        matches!(deleted, ResponseBody::SpaceDelete(_)),
+        "{deleted:?}"
+    );
+    writer.create_space(space, subject).await;
+    event_refusal(
+        &mut writer,
+        list(space, 4, cursor, None),
+        ErrorCodeWire::InvalidArgument,
+    )
+    .await;
+    server.stop().await;
 }

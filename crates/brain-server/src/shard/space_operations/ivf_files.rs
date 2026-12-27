@@ -142,7 +142,6 @@ pub async fn release_ivf_files(identity: SpaceIdentity, before: u64) {
 /// one records snapshot every step of the recall reads.
 struct RecallRun {
     reader: ResidentSpaceRead,
-    keys: Arc<GenerationReadKeys>,
     vectors: Arc<ResidentSpaceVectors>,
     costs: Arc<VectorAccessCosts>,
     budget: Arc<VectorBudget>,
@@ -199,7 +198,6 @@ pub async fn run_recall(
     let share_ends_after_lists = lane.share_ends_after_lists;
     let run = Arc::new(RecallRun {
         reader: lane.reader,
-        keys: lane.keys,
         vectors: lane.vectors,
         costs: lane.costs,
         budget: lane.budget,
@@ -212,7 +210,7 @@ pub async fn run_recall(
         move || {
             span.in_scope(|| {
                 let mut stages = ResidentRecallStages::default();
-                let step = plan_step(&run, query, txn_context, &mut stages);
+                let step = plan_step(&run, lane.keys, query, txn_context, &mut stages);
                 (step, stages)
             })
         }
@@ -252,15 +250,14 @@ pub async fn run_recall(
 /// probe's first round.
 fn plan_step(
     run: &RecallRun,
+    keys: Arc<GenerationReadKeys>,
     query: ResidentRecall,
     txn_context: Option<RecallTxnContext>,
     stages: &mut ResidentRecallStages,
 ) -> Result<PlanStep, OpError> {
+    run.deadline.check().map_err(OpError::RecallInterrupted)?;
     let pin = run.vectors.disk_ivf().pin();
-    let snapshot = run
-        .reader
-        .open_recall_snapshot(Arc::clone(&run.keys))
-        .map_err(unavailable)?;
+    let snapshot = run.reader.open_recall_snapshot(keys).map_err(unavailable)?;
     let offer = match pin {
         Some(pin) => {
             let backlog = pin
@@ -270,7 +267,7 @@ fn plan_step(
         }
         None => None,
     };
-    let query = query.with_occurrence_names(Arc::clone(&run.keys));
+    let query = query.with_occurrence_names(Arc::clone(snapshot.keys()));
     let query = match &offer {
         Some(offer) => query.with_ivf_offer(offer.clone()),
         None => query,
@@ -520,21 +517,21 @@ fn read_lists(
     bound: Option<BacklogBound>,
     timing: RoundTiming,
 ) -> LaneStep {
-    let identity = run.reader.identity();
-    let keys = SpaceIvfKeys::new(run.keys.as_ref(), identity);
+    let keys = SpaceIvfKeys::new(snapshot.keys().as_ref(), snapshot.identity());
     let phase = snapshot.records().phase();
-    let stepped = with_vector_snapshot_on(&run.reader, &phase, run.keys.as_ref(), |vectors| {
-        let query = probe.query();
-        let tier = {
-            let pending = vectors.pending_rows();
-            PendingTier::read(pin.tails(), &pending, bound, query).map_err(|error| {
-                StepError::Op(unavailable(format!("disk probe backlog: {error}")))
-            })?
-        };
-        let rows = vectors.rerank_rows();
-        let pages = pages.pages();
-        Ok::<_, StepError>(probe.read_lists(&pages, tier, &keys, &rows, &run.budget, timing))
-    });
+    let stepped =
+        with_vector_snapshot_on(&run.reader, &phase, snapshot.keys().as_ref(), |vectors| {
+            let query = probe.query();
+            let tier = {
+                let pending = vectors.pending_rows();
+                PendingTier::read(pin.tails(), &pending, bound, query).map_err(|error| {
+                    StepError::Op(unavailable(format!("disk probe backlog: {error}")))
+                })?
+            };
+            let rows = vectors.rerank_rows();
+            let pages = pages.pages();
+            Ok::<_, StepError>(probe.read_lists(&pages, tier, &keys, &rows, &run.budget, timing))
+        });
     match stepped {
         Ok(Ok(ListStep::Done(done))) => LaneStep::Done(Box::new(done)),
         Ok(Ok(ListStep::ListsRead(lists))) => LaneStep::Rows(Box::new(lists)),
@@ -648,15 +645,16 @@ async fn rerank(
             let started = Instant::now();
             let run = worker;
             let phase = snapshot.records().phase();
-            let done = with_vector_snapshot_on(&run.reader, &phase, run.keys.as_ref(), |vectors| {
-                let rows = vectors.rerank_rows();
-                let row_pages = buffer.row_pages();
-                Ok::<_, StepError>(
-                    lists
-                        .read_rows(&row_pages, &admitted, records_elapsed, &rows, timing)
-                        .map(RowsRead::finish),
-                )
-            });
+            let done =
+                with_vector_snapshot_on(&run.reader, &phase, snapshot.keys().as_ref(), |vectors| {
+                    let rows = vectors.rerank_rows();
+                    let row_pages = buffer.row_pages();
+                    Ok::<_, StepError>(
+                        lists
+                            .read_rows(&row_pages, &admitted, records_elapsed, &rows, timing)
+                            .map(RowsRead::finish),
+                    )
+                });
             (done, buffer, started.elapsed())
         })
     })

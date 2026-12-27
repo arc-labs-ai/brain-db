@@ -18,7 +18,8 @@ pub struct PageBinding {
     domain: ReadDomain,
     authorization: [u8; 32],
     transaction: Option<[u8; 32]>,
-    lease_generation: u64,
+    lease_generation: u128,
+    expires_at: Option<Instant>,
 }
 
 impl PageBinding {
@@ -26,14 +27,26 @@ impl PageBinding {
         domain: ReadDomain,
         authorization: [u8; 32],
         transaction: Option<[u8; 32]>,
-        lease_generation: u64,
+        lease_generation: u128,
     ) -> Self {
         Self {
             domain,
             authorization,
             transaction,
             lease_generation,
+            expires_at: None,
         }
+    }
+
+    /// Bound the lifetime of a continuation by the admission that holds its pin.
+    #[must_use]
+    pub fn with_expiry(mut self, expires_at: Instant) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    pub const fn domain(self) -> ReadDomain {
+        self.domain
     }
 }
 
@@ -242,6 +255,10 @@ pub fn execute_bound_read_page<P>(
     ) -> Result<ExactSetRows, RowLoweringError>,
     mut current_access: impl FnMut(&P, PageAccessPhase<'_>) -> Result<PageBinding, PageAccessError>,
 ) -> PageOutcome<P> {
+    let expires_at = request
+        .binding
+        .expires_at
+        .map_or(expires_at, |admitted| expires_at.min(admitted));
     if let Some(failure) = check(&request, expires_at, || {
         current_access(&pin, PageAccessPhase::Resume)
     }) {

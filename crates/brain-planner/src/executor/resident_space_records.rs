@@ -1104,10 +1104,8 @@ impl<'a> ResidentRecallRead<'a> {
         scope: RowScope,
         policy: RecallReadPolicy<'a>,
     ) -> Result<Self, ResidentSpaceRecordsError> {
-        let admission =
-            ReadAdmission::new(policy.keys, policy.admits_mention, policy.admits_source)
-                .excluding(policy.overlay.map(RecallTxnOverlay::forgotten_memories))
-                .with_evidence_limit(brain_core::INLINE_EVIDENCE_CAP);
+        let admission = Self::admission(&policy)
+            .excluding(policy.overlay.map(RecallTxnOverlay::forgotten_memories));
         let scoped = ScopedRead::open(
             txn,
             scope,
@@ -1123,6 +1121,32 @@ impl<'a> ResidentRecallRead<'a> {
             policy,
             pin: RecallPin::Owned(Box::new(scoped)),
         })
+    }
+
+    pub fn resume(
+        phase: &'a RecordsPhaseSnapshot<'a>,
+        retained: &brain_metadata::query_access::RetainedReadPin,
+        policy: RecallReadPolicy<'a>,
+        excluded: &'a std::collections::HashSet<MemoryId>,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        let admission = Self::admission(&policy).excluding(Some(excluded));
+        let scoped = ScopedRead::resume(phase.transaction(), retained, admission)?;
+        if scoped.scope() != phase.scope()
+            || scoped
+                .generation()
+                .is_some_and(|owner| owner != phase.identity())
+        {
+            return Err(ResidentSpaceRecordsError::RecallSnapshotMismatch);
+        }
+        Ok(Self {
+            policy,
+            pin: RecallPin::Owned(Box::new(scoped)),
+        })
+    }
+
+    fn admission(policy: &RecallReadPolicy<'a>) -> ReadAdmission<'a> {
+        ReadAdmission::new(policy.keys, policy.admits_mention, policy.admits_source)
+            .with_evidence_limit(brain_core::INLINE_EVIDENCE_CAP)
     }
 
     /// Adapt the caller's admission without resolving another record or valid selector.

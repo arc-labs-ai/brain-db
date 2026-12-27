@@ -155,11 +155,7 @@ async fn round_trip_admitted(
 }
 
 async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, ResponseBody) {
-    let stream_id = request.header.stream_id_u32();
-    send_frame(client, request).await;
-    let resp = read_one_frame(client).await;
-    assert_eq!(resp.header.stream_id_u32(), stream_id);
-    assert_eq!(resp.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+    let resp = exchange_frame(client, request).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
@@ -167,6 +163,15 @@ async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, Respo
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+async fn exchange_frame(client: &mut TcpStream, request: Frame) -> Frame {
+    let stream_id = request.header.stream_id_u32();
+    send_frame(client, request).await;
+    let resp = read_one_frame(client).await;
+    assert_eq!(resp.header.stream_id_u32(), stream_id);
+    assert_eq!(resp.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +323,7 @@ fn snapshot_file_changes(root: &Path, before: &mut FileContents) -> Vec<(&'stati
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn query_explain_returns_plan_text_without_execution() {
+async fn internal_row_diagnostics_do_not_change_native_explain() {
     let data = tempfile::tempdir().expect("test data directory");
     prepare_namespace(data.path());
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -382,6 +387,31 @@ async fn query_explain_returns_plan_text_without_execution() {
     let root = generation.root();
     let mut snapshot = file_contents(root);
 
+    use brain_planner::plan::recall::{
+        EventDistinctProjection, EventOperand, EventOperation, EventOperator,
+    };
+    use brain_planner::query::{OperatorBudget, PhysicalPlan, QueryBudget, QueryScope};
+    let exact = EventOperator::new(
+        EventOperation::CountDistinct(EventOperand::default()),
+        EventDistinctProjection::EventId,
+    )
+    .expect("exact row operator");
+    let plan = exact
+        .bind(QueryScope::from_authorized(identity), None)
+        .expect("bound row operator");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let PhysicalPlan::Rows(internal) = PhysicalPlan::lower_rows(
+        &plan,
+        None,
+        QueryBudget::new(OperatorBudget::new(128, 128, 4096, 16)),
+        deadline,
+    )
+    .expect("physical row plan") else {
+        panic!("expected a physical row plan");
+    };
+    let row_diagnostics = internal.explain_row_plan();
+    assert!(row_diagnostics.contains("Aggregate"), "{row_diagnostics}");
+
     let server = start_with_real_keystore_drain_disabled(data.path()).await;
     let token = server.mint("test", space.0.into_bytes(), bits::RECALL);
     let mut client = connect(&server, &token).await;
@@ -420,24 +450,37 @@ async fn query_explain_returns_plan_text_without_execution() {
     let mut query = text_only_query("private-cue-explain-sentinel");
     query.limit = 0;
     query.session_filter = Some(vec![73]);
-    let mut stream_ids = (5..).step_by(2);
     let mut explained = Vec::new();
     let mut first_changes = Vec::new();
-    for attempt in 1..=2 {
+    for stream in [5, 7] {
         let request = explain(query.clone(), None);
-        let (opcode, body) = round_trip_admitted(
+        let frame = exchange_frame(
             &mut client,
-            &mut stream_ids,
-            request.opcode(),
-            request.encode(),
+            Frame::new(
+                request.opcode().as_u16(),
+                FLAG_EOS,
+                stream,
+                request.encode(),
+            ),
         )
         .await;
-        assert_eq!(opcode, Opcode::QueryExplainResp.as_u16(), "{body:?}");
-        let ResponseBody::QueryExplain(response) = body else {
-            panic!("expected plan text, got {body:?}");
+        assert_eq!(frame.header.opcode_u16(), Opcode::QueryExplainResp.as_u16());
+        let payload = support_harness::operation_frame_body(&frame);
+        let map: ciborium::Value = ciborium::from_reader(payload).expect("native explain CBOR");
+        let fields = map
+            .as_map()
+            .expect("explain map")
+            .iter()
+            .map(|(field, _)| field.as_text().expect("field name"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(fields, ["estimated_cost_ms", "plan_text"].into());
+        let ResponseBody::QueryExplain(response) =
+            ResponseBody::decode(Opcode::QueryExplainResp, payload).expect("native explain")
+        else {
+            panic!("expected plan text");
         };
         explained.push(response);
-        if attempt == 1 {
+        if stream == 5 {
             first_changes = snapshot_file_changes(root, &mut snapshot);
         }
     }
@@ -480,6 +523,8 @@ async fn query_explain_returns_plan_text_without_execution() {
     );
     assert!(!plan.contains("private-cue-explain-sentinel"));
     assert!(!plan.contains("EXECUTION:"));
+    assert!(!plan.contains("Aggregate"), "{plan}");
+    assert!(!plan.contains("RowPlan"), "{plan}");
     let second_changes = snapshot_file_changes(root, &mut snapshot);
     assert!(
         first_changes.is_empty() && second_changes.is_empty(),
@@ -490,6 +535,18 @@ async fn query_explain_returns_plan_text_without_execution() {
          first QUERY_EXPLAIN: {first_changes:?}\n\
          second QUERY_EXPLAIN: {second_changes:?}"
     );
+    let denied = server.mint("test", space.0.into_bytes(), bits::FORGET);
+    let mut denied = connect(&server, &denied).await;
+    expect_error(
+        round_trip(&mut denied, 1, explain(query.clone(), None)).await,
+        ErrorCodeWire::PermissionDenied,
+    );
+    query.include_superseded = true;
+    expect_error(
+        round_trip(&mut client, 9, explain(query, None)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    drop(denied);
     drop(client);
     server.stop().await;
 }

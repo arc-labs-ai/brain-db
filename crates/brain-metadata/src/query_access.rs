@@ -219,6 +219,13 @@ impl ReadPinId {
     }
 }
 
+/// Identifies the selected images of a leased transaction while custody is refreshed.
+pub struct RetainedReadPin {
+    generation: Option<SpaceIdentity>,
+    identity: ReadPinId,
+    coordinates: ReadCoordinates,
+}
+
 /// A synchronous read pin. The owner opens and consumes it on the blocking lane.
 pub struct ScopedRead<'pin> {
     txn: &'pin ReadTransaction,
@@ -254,6 +261,22 @@ impl<'pin> ScopedRead<'pin> {
         valid: ValidSelection,
         admission: ReadAdmission<'pin>,
     ) -> Result<Self, ScopedReadError> {
+        Self::open_with_identity(
+            txn,
+            scope,
+            (recorded, valid),
+            admission,
+            ReadPinId(uuid::Uuid::new_v4()),
+        )
+    }
+
+    fn open_with_identity(
+        txn: &'pin ReadTransaction,
+        scope: RowScope,
+        (recorded, valid): (RecordedSelection, ValidSelection),
+        admission: ReadAdmission<'pin>,
+        identity: ReadPinId,
+    ) -> Result<Self, ScopedReadError> {
         #[cfg(target_os = "linux")]
         let generation = crate::PublishedSpaceRecords::read_snapshot_owner(txn)
             .map_err(|error| ScopedReadError::Generation(Box::new(error)))?;
@@ -265,12 +288,40 @@ impl<'pin> ScopedRead<'pin> {
         Ok(Self {
             txn,
             generation,
-            identity: ReadPinId(uuid::Uuid::new_v4()),
+            identity,
             memory: MemoryRead::open_at(txn, scope, recorded, valid)?,
             admission,
             claim_postings: ClaimPostings::open(txn)?,
             entities: txn.open_table(archive_table(&ENTITIES_TABLE))?,
         })
+    }
+
+    pub fn retain_pin(&self) -> RetainedReadPin {
+        RetainedReadPin {
+            generation: self.generation,
+            identity: self.identity.clone(),
+            coordinates: self.coordinates(),
+        }
+    }
+
+    /// Reattach current admission to the same scoped records transaction.
+    pub fn resume(
+        txn: &'pin ReadTransaction,
+        retained: &RetainedReadPin,
+        admission: ReadAdmission<'pin>,
+    ) -> Result<Self, ScopedReadError> {
+        let coordinates = retained.coordinates;
+        let read = Self::open_with_identity(
+            txn,
+            coordinates.scope(),
+            (coordinates.recorded(), coordinates.validity()),
+            admission,
+            retained.identity.clone(),
+        )?;
+        if read.generation != retained.generation || read.coordinates() != coordinates {
+            return Err(ScopedReadError::WrongGeneration);
+        }
+        Ok(read)
     }
 
     #[must_use]

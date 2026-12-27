@@ -749,6 +749,7 @@ pub struct PlannedResidentRecall {
     recall: ResidentRecall,
     planned: PlannedSpaceRecall,
     plan_end: Instant,
+    read_at: u64,
     fusion_k: Option<std::num::NonZeroU32>,
     facet: Option<FacetPredicate>,
     txn_context: Option<RecallTxnContext>,
@@ -1316,6 +1317,7 @@ impl ResidentRecall {
         identity: brain_storage::SpaceIdentity,
         deadline: &QueryDeadline,
         stats: SpaceStats,
+        read_at: u64,
     ) -> Result<PlannedRecall, OpError> {
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
@@ -1328,7 +1330,7 @@ impl ResidentRecall {
             config: &self.planner_config,
             slots: self.occurrence_names.as_ref().map(|_| {
                 (
-                    ReadInstant::at_unix_nanos(crate::clock::now_unix_nanos()),
+                    ReadInstant::at_unix_nanos(read_at),
                     self.memory_access
                         .as_ref()
                         .and_then(|(_, costs)| costs.bind_estimate()),
@@ -1409,6 +1411,7 @@ impl ResidentRecall {
                 QueryExecutionError::ScopeMismatch,
             ));
         }
+        let read_at = crate::clock::now_unix_nanos();
         let mut fusion_k = None;
         let facet = vector_match_facet(&self.request, resident, txn_context.is_some());
         let planned = resident.plan_recall(
@@ -1416,7 +1419,7 @@ impl ResidentRecall {
             &self.recall_inputs(facet),
             (
                 |stats| {
-                    let plan = self.lower_plan(identity, deadline, stats)?;
+                    let plan = self.lower_plan(identity, deadline, stats, read_at)?;
                     fusion_k = plan.plan().pipeline().and_then(PhysicalPlan::fusion_k);
                     Ok(plan)
                 },
@@ -1427,6 +1430,7 @@ impl ResidentRecall {
             recall: self,
             planned,
             plan_end: Instant::now(),
+            read_at,
             fusion_k,
             facet,
             txn_context,
@@ -1545,6 +1549,7 @@ impl PlannedResidentRecall {
             mut recall,
             planned,
             plan_end,
+            read_at: now,
             fusion_k,
             facet,
             txn_context,
@@ -1555,7 +1560,6 @@ impl PlannedResidentRecall {
         let statement_lanes = std::mem::take(&mut recall.statement_lanes);
         let req = &recall.request;
         let limit = req.max_results as usize;
-        let now = crate::clock::now_unix_nanos();
         let sessions = req.session_filter.as_deref().unwrap_or_default();
         let admits_mention = |_, session: brain_core::SessionId| {
             sessions.is_empty() || sessions.contains(&session.raw())
@@ -5057,7 +5061,12 @@ pub mod tests {
         let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(30), Arc::default());
         let recall = passage_recall("needle");
         let planned = recall
-            .lower_plan(permit.identity(), &deadline, stats)
+            .lower_plan(
+                permit.identity(),
+                &deadline,
+                stats,
+                crate::clock::now_unix_nanos(),
+            )
             .unwrap();
         let explained = explain_resident_recall_with_stats(
             recall.request,
@@ -5151,7 +5160,12 @@ pub mod tests {
 
         let stats = resident_recall_stats(&permit, "needle").unwrap();
         let needle = passage_recall("needle")
-            .lower_plan(permit.identity(), &deadline, stats)
+            .lower_plan(
+                permit.identity(),
+                &deadline,
+                stats,
+                crate::clock::now_unix_nanos(),
+            )
             .unwrap();
         let (_, unfiltered) = exact_resident_recall_plan(
             &passage_recall("needle").request,
