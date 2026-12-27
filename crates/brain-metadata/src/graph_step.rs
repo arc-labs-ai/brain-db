@@ -350,7 +350,9 @@ impl<'t> StepRead<'t> {
                 CursorItem::Claim(claim) => project(&claim),
                 CursorItem::Refused(CandidateRefusal::Invisible) => Some(Refusal::Superseded),
                 CursorItem::Refused(
-                    CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+                    CandidateRefusal::NotAdmitted
+                    | CandidateRefusal::ExcludedSources
+                    | CandidateRefusal::UnavailableSources,
                 ) => Some(Refusal::NotAdmitted),
                 CursorItem::Refused(CandidateRefusal::DifferentVersion) => None,
                 CursorItem::Exhausted => break false,

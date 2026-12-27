@@ -206,7 +206,10 @@ pub fn read_scoped_cell(
     };
     let dropped = Cell::new(0);
     let refused = |reason| {
-        if reason == CandidateRefusal::UnavailableSources {
+        if matches!(
+            reason,
+            CandidateRefusal::ExcludedSources | CandidateRefusal::UnavailableSources
+        ) {
             dropped.set(dropped.get() + 1);
         }
     };

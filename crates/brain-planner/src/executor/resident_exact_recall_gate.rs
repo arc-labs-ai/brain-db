@@ -212,7 +212,9 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         let claim = match item {
             CursorItem::Claim(claim) => claim,
             CursorItem::Refused(
-                CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+                CandidateRefusal::NotAdmitted
+                | CandidateRefusal::ExcludedSources
+                | CandidateRefusal::UnavailableSources,
             ) => return Ok(Err(VoteRefusal::NotVisible)),
             _ => return Ok(Err(VoteRefusal::NotLive)),
         };

@@ -535,11 +535,11 @@ impl<'pin> ScopedRead<'pin> {
         let Some((current, _current_grant)) = self.memory.current(id, budget)? else {
             return Ok(Err(SourceRefusal::Unavailable));
         };
-        if !self.memory.owns(id, &current)
-            || current.is_hard_forgotten()
-            || !self.admission.holds_key(current.subject())
-        {
+        if !self.memory.owns(id, &current) || !self.admission.holds_key(current.subject()) {
             return Ok(Err(SourceRefusal::Denied));
+        }
+        if current.is_hard_forgotten() {
+            return Ok(Err(SourceRefusal::Excluded));
         }
         match self.memory.selected(id, &current, false, budget)? {
             Ok(source) => Ok(self.source_policy(&source.row).map(|()| source)),
@@ -672,7 +672,7 @@ impl<'pin> MemoryRead<'pin> {
         if !include_restorable
             && !RowVisibility::Visible.admits_header(image.header(), ValidityFilter::Any)
         {
-            return Ok(Err(SourceRefusal::Denied));
+            return Ok(Err(SourceRefusal::Excluded));
         }
         let _version_grant = budget.reserve_scratch(image.payload().len().saturating_mul(2))?;
         let memory = MemoryVersion::decode(&image)?;
@@ -680,7 +680,7 @@ impl<'pin> MemoryRead<'pin> {
             return Err(VersionStoreError::Corrupt("source image contributor changed").into());
         }
         Ok(if memory.is_hard_forgotten() {
-            Err(SourceRefusal::Denied)
+            Err(SourceRefusal::Excluded)
         } else {
             Ok(SelectedSource {
                 version: image.header().id(),

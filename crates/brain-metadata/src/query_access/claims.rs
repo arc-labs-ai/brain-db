@@ -347,6 +347,7 @@ impl ScopedRead<'_> {
         }
 
         let mut unavailable = false;
+        let mut excluded = false;
         let count = visit_distinct_sources(version, budget, |memory, budget| {
             match self.select_source(memory, budget)? {
                 Ok(_) => {
@@ -356,7 +357,8 @@ impl ScopedRead<'_> {
                     }
                 }
                 Err(SourceRefusal::Unavailable) => unavailable = true,
-                Err(SourceRefusal::Denied | SourceRefusal::Excluded) => {}
+                Err(SourceRefusal::Excluded) => excluded = true,
+                Err(SourceRefusal::Denied) => {}
             }
             Ok(())
         })?;
@@ -364,6 +366,8 @@ impl ScopedRead<'_> {
             Ok(evidence)
         } else if unavailable {
             Err(CandidateRefusal::UnavailableSources)
+        } else if excluded {
+            Err(CandidateRefusal::ExcludedSources)
         } else {
             Err(CandidateRefusal::NotAdmitted)
         })

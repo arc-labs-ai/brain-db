@@ -201,7 +201,9 @@ impl ReverseLane<'_, '_, '_> {
             let claim = match item {
                 CursorItem::Claim(claim) => claim,
                 CursorItem::Refused(
-                    CandidateRefusal::NotAdmitted | CandidateRefusal::UnavailableSources,
+                    CandidateRefusal::NotAdmitted
+                    | CandidateRefusal::ExcludedSources
+                    | CandidateRefusal::UnavailableSources,
                 ) => {
                     self.refuse(RecallTraceRefusal::NotVisible);
                     continue;

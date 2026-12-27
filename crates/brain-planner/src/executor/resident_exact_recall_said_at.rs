@@ -111,7 +111,11 @@ impl ResidentRecallRead<'_> {
         let fact = posting.fact_id();
         match pin.claim(IndexKey::Source(source), fact, None, budget)? {
             CursorItem::Claim(claim) if claim.row().predicate_id == posting.predicate().raw() => {}
-            CursorItem::Refused(CandidateRefusal::NotAdmitted | CandidateRefusal::Invisible) => {
+            CursorItem::Refused(
+                CandidateRefusal::NotAdmitted
+                | CandidateRefusal::ExcludedSources
+                | CandidateRefusal::Invisible,
+            ) => {
                 return Ok(None);
             }
             CursorItem::Refused(CandidateRefusal::UnavailableSources) => {

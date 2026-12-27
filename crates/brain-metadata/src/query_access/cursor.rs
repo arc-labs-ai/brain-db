@@ -155,6 +155,7 @@ pub enum CandidateRefusal {
     DifferentVersion,
     Invisible,
     NotAdmitted,
+    ExcludedSources,
     UnavailableSources,
 }
 

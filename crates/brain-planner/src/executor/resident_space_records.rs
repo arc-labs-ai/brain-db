@@ -1287,7 +1287,9 @@ impl<'a> ResidentRecallRead<'a> {
         let pin = self.required_pin(ResidentReadFamily::Claims)?;
         match pin.claim(key, id, Some(expected.recorded_from()), budget)? {
             CursorItem::Claim(claim) if claim.id() == expected => Ok(Some(claim)),
-            CursorItem::Refused(CandidateRefusal::NotAdmitted) => Ok(None),
+            CursorItem::Refused(
+                CandidateRefusal::NotAdmitted | CandidateRefusal::ExcludedSources,
+            ) => Ok(None),
             CursorItem::Refused(CandidateRefusal::UnavailableSources) => {
                 Err(RequiredResidentReadError::Publication)
             }
