@@ -115,31 +115,35 @@ fn space(claims: &[Generated]) -> Space {
         T0,
     )
     .unwrap();
-    let entities: Vec<EntityId> = (0..ENTITIES)
-        .map(|n| {
-            let id = EntityId::new();
-            let name = format!("party {n}");
-            let entity = Entity::new_active(
-                id,
-                party,
-                name.clone(),
-                crate::entity::ops::normalize_name(&name),
-                T0,
-            );
-            crate::entity::ops::entity_put_named(
-                &wtxn,
-                &fixture_entity_keys(),
-                scope,
-                &entity,
-                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId(1),
-                MemoryId::from_raw(0),
-                T0,
-            )
-            .unwrap();
-            id
+    let keys = fixture_entity_keys();
+    let entities = wtxn
+        .with_graph_versions(scope, crate::entity::ops::EntityOpError::from, |txn| {
+            (0..ENTITIES)
+                .map(|n| {
+                    let id = EntityId::new();
+                    let name = format!("party {n}");
+                    let entity = Entity::new_active(
+                        id,
+                        party,
+                        name.clone(),
+                        crate::entity::ops::normalize_name(&name),
+                        T0,
+                    );
+                    crate::entity::ops::entity_put_named(
+                        txn,
+                        &keys,
+                        scope,
+                        &entity,
+                        Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+                        brain_core::SessionId(1),
+                        MemoryId::from_raw(0),
+                        T0,
+                    )?;
+                    Ok(id)
+                })
+                .collect::<Result<Vec<_>, _>>()
         })
-        .collect();
+        .unwrap();
     let senses: Vec<PredicateId> = (0..SENSES)
         .map(|n| predicate_intern_open(&wtxn, SPACE, &format!("act{n}"), "act", 7, T0).unwrap())
         .collect();
@@ -300,9 +304,17 @@ proptest! {
             prop_assert_eq!(actual, &expected);
         }
 
-        // One index range per sense, one point read per claim it lists, and
-        // at most one entity read per claim that joins.
+        // One range per sense, one claim lookup per posting, and at most
+        // one admitted entity lookup per claim. The point read opens both
+        // the retained entity and its citation.
+        let pin = inventory.scoped_read(None).unwrap();
+        let class_probes = space.entities.iter().map(|&entity| {
+            let mut point = InventoryBudget::new(256, probes, 128);
+            assert!(pin.canonical_entity(entity, &mut point).unwrap().is_some());
+            probes - point.probes_left()
+        }).max().unwrap_or_default();
         let spent = probes - budget.probes_left();
-        prop_assert!(spent <= SENSES + 2 * claims.len(), "{spent} probes for {} claims", claims.len());
+        let limit = SENSES + (1 + class_probes) * claims.len();
+        prop_assert!(spent <= limit, "{spent} probes over limit {limit} for {} claims", claims.len());
     }
 }
