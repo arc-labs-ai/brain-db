@@ -615,14 +615,18 @@ impl<'a> ScopedRecallInventory<'a> {
         budget: &mut InventoryBudget,
         cutoff: Option<u64>,
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
-        let read = ScopedRead::open(
+        let read = self.scoped_read(cutoff)?;
+        self.lookup_subjects_on(&read, span, budget)
+    }
+
+    fn scoped_read(&self, cutoff: Option<u64>) -> Result<ScopedRead<'_>, ScopedReadError> {
+        ScopedRead::open(
             self.txn,
             self.scope,
             cutoff,
             None,
             ReadAdmission::new(self.keys, self.admits_mention, self.admits_source),
-        )?;
-        self.lookup_subjects_on(&read, span, budget)
+        )
     }
 
     /// Resolve the spelling using the already-admitted read.
@@ -1050,11 +1054,11 @@ impl<'a> ScopedRecallInventory<'a> {
         {
             return Ok(Vec::new());
         }
-        let entities = self.txn.open_table(ENTITIES_TABLE)?;
-        let Some(class) = self.entity_class(entity, &entities, budget)? else {
+        let read = self.scoped_read(None)?;
+        let Some(entity) = read.canonical_entity(entity, budget)? else {
             return Ok(Vec::new());
         };
-        let kind = class.entity_type.raw();
+        let kind = entity.row().entity_type().raw();
         let subject =
             definition.subject_entity_type_id == 0 || definition.subject_entity_type_id == kind;
         let object_variant = definition.object_type_constraint_byte;
