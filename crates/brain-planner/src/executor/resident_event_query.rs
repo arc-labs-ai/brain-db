@@ -17,10 +17,7 @@ use super::{
     QueryInterrupted, RequiredCoverage, RequiredResidentReadError, ResidentReadFamily,
     ResidentRecallRead,
 };
-use crate::plan::recall::{
-    event_fields, EventDistinctProjection, EventOperator, RequiredIntent, RequiredProjection,
-    EVENT_COUNT,
-};
+use crate::plan::recall::{event_fields, EventDistinctProjection, EventOperator, EVENT_COUNT};
 use crate::query::{
     present_row_plan, read_error, validate_scoped_witness, FrontierReservation, IdentityType,
     IncompleteCause, OperatorBudget, ProjectedRow, PullError, QueryBudget, QueryFault, QueryScope,
@@ -412,7 +409,7 @@ impl ResidentRecallRead<'_> {
         budget: &mut WorkBudget,
         visible: impl FnMut(&EventPosting, Option<EventTimeSource>) -> Result<bool, E>,
     ) -> Result<super::ExactSetRows, EventOperatorError<E>> {
-        let intent = RequiredIntent::one(RequiredProjection::Event, operator.bind_exact(scope)?)?;
+        let intent = operator.bind_required(scope)?;
         let pin = self.scoped();
         let catalog = EventCatalog {
             scope,

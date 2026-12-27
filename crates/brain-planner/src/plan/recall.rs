@@ -18,10 +18,13 @@ mod said_at_window;
 mod slots;
 pub use aggregate::{AggregateOperator, SetIntent, SetProjection};
 pub use bind::{
-    bind_cell, bind_members, event_fields, member_field, BindingOutcome, BoundRecall,
-    CueProjection, DeclaredHop, DeclaredOccurrence, EventDistinctProjection, EventOperand,
-    EventOperation, EventOperator, IntentError, RequiredIntent, RequiredProjection, EVENT_COUNT,
-    MEMBER_TOTAL,
+    bind_cell, bind_cell_intent, bind_members, event_fields, member_field, AnswerBranch,
+    AnswerCardinality, AnswerDeclaration, AnswerNulls, AnswerRequirements, AnswerRole, AnswerType,
+    AnswerValue, AnswerValueSource, BindingOutcome, BoundRecall, CueProjection, DeclaredHop,
+    DeclaredOccurrence, DeclaredPath, DerivationRequirement, EventDistinctProjection, EventOperand,
+    EventOperation, EventOperator, IntentError, OccurrenceRequirement, PremiseModality,
+    PremiseOperand, PremiseRequirement, ReductionRequirement, RequiredIntent, RequiredProjection,
+    RoleBinding, SourceRequirement, WitnessMultiplicity, EVENT_COUNT, MEMBER_TOTAL,
 };
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{

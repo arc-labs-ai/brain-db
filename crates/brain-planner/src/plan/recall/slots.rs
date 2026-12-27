@@ -427,6 +427,7 @@ impl SlotStop {
 pub enum BindingCandidates {
     Entity(Vec<EntityId>),
     Class(Vec<AnswerTypeCandidate>),
+    Predicate(Vec<PredicateId>),
     Endpoints(Vec<EndpointBindings>),
 }
 
@@ -451,7 +452,7 @@ pub struct GroundedCell {
     scope: QueryScope,
     occurrence: usize,
     endpoints: EndpointBindings,
-    senses: Vec<PredicateId>,
+    sense: PredicateId,
     class: Option<EntityTypeId>,
 }
 
@@ -468,8 +469,8 @@ impl GroundedCell {
         self.endpoints
     }
 
-    pub fn senses(&self) -> &[PredicateId] {
-        &self.senses
+    pub fn sense(&self) -> PredicateId {
+        self.sense
     }
 
     pub fn class(&self) -> Option<EntityTypeId> {
@@ -1191,7 +1192,8 @@ impl Binding<'_, '_> {
                 SlotResolution::Ambiguous(ids) => {
                     return Ok(SlotIntent::Ambiguous(BindingCandidates::Entity(ids)))
                 }
-                SlotResolution::Resolved(id) => entities.push(id),
+                SlotResolution::Resolved(id) if !entities.contains(&id) => entities.push(id),
+                SlotResolution::Resolved(_) => {}
                 SlotResolution::Unknown => {}
             }
         }
@@ -1255,11 +1257,16 @@ impl Binding<'_, '_> {
                 interpretations.into_iter().collect(),
             )));
         }
+        let &[sense] = senses else {
+            return Ok(SlotIntent::Ambiguous(BindingCandidates::Predicate(
+                senses.to_vec(),
+            )));
+        };
         Ok(SlotIntent::Grounded(GroundedCell {
             scope: self.input.scope,
             occurrence: tokens.start,
             endpoints: interpretations.pop_first().expect("one interpretation"),
-            senses: senses.to_vec(),
+            sense,
             class,
         }))
     }

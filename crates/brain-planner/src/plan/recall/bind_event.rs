@@ -182,6 +182,40 @@ impl EventOperator {
         self.bind_projection(scope, None, true)
     }
 
+    pub fn bind_required(&self, scope: QueryScope) -> Result<RequiredIntent, RowPlanError> {
+        let key = event_fields(0).0;
+        let (cardinality, value) = if self.is_count() {
+            (
+                AnswerCardinality::Aggregate,
+                AnswerValueSource::Row(EVENT_COUNT),
+            )
+        } else {
+            (
+                AnswerCardinality::Set,
+                AnswerValueSource::EventKey {
+                    field: key,
+                    projection: self.projection,
+                },
+            )
+        };
+        let mut declaration = AnswerDeclaration::rows([], WitnessMultiplicity::All);
+        declaration.values.push(value);
+        for index in 0..self.operands().len() {
+            let occurrence = RelationOccurrence(index as u32);
+            declaration
+                .roles
+                .push((occurrence, AnswerRole::Member, event_fields(index).0));
+            declaration
+                .sources
+                .push((occurrence, SourceRequirement::CitingSource));
+        }
+        Ok(RequiredIntent::checked(
+            RequiredProjection::Event,
+            cardinality,
+            vec![(self.bind_exact(scope)?, declaration)],
+        )?)
+    }
+
     fn bind_projection(
         &self,
         scope: QueryScope,
@@ -198,7 +232,12 @@ impl EventOperator {
                 RowShape::new(vec![
                     Field::required(value, ScalarType::Bytes),
                     Field::required(qualifies, ScalarType::Bool),
-                    Field::optional(interval, ScalarType::Interval(TimeAxis::Event)),
+                    Field::time(
+                        interval,
+                        RelationOccurrence(index as u32),
+                        TimeAxis::Event,
+                        TimeForm::Interval,
+                    ),
                 ])?,
                 vec![order(value)],
             )?;
@@ -228,7 +267,14 @@ impl EventOperator {
                 )?;
                 eligible = Expr::And(Box::new([
                     eligible,
-                    Expr::Overlaps(range, Operand::Field(interval)),
+                    Expr::OccurrenceTime(
+                        OccurrenceTimePredicate::new(
+                            RelationOccurrence(index as u32),
+                            range,
+                            TimeForm::Interval,
+                        )?,
+                        interval,
+                    ),
                 ]));
             }
             let filtered = filter(scope, eligible, scan)?;

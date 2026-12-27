@@ -24,7 +24,10 @@
 use brain_core::EntityId;
 use brain_metadata::sets::{RelationSenses, SetQuery, SetReading, SetSpan};
 
-use super::{AnswerTypeCandidate, RecallSlots, SlotResolution, TraversalDirection};
+use super::{
+    AnswerCardinality, AnswerDeclaration, AnswerTypeCandidate, IntentError, RecallSlots,
+    RequiredIntent, RequiredProjection, SlotResolution, TraversalDirection, WitnessMultiplicity,
+};
 use crate::query::{
     AggregateExpr, EvidenceProjection, Projection, RowOperator, RowPlan, RowPlanError,
     RowPredicateSummary, SortKey, Var,
@@ -105,13 +108,49 @@ impl SetIntent {
             .iter()
             .map(|field| field.var())
             .collect();
+        Self::project(self.plan, scope, values, order)
+    }
+
+    /// Declared readings remain OR arms under a single exact set reduction.
+    pub fn into_required(self, order: Vec<SortKey>) -> Result<RequiredIntent, IntentError> {
+        let scope = self.plan.contract().scope();
+        let (projection, cardinality, values) = match self.plan.operator() {
+            RowOperator::Aggregate { .. } => (
+                RequiredProjection::Aggregate,
+                AnswerCardinality::Aggregate,
+                self.plan
+                    .contract()
+                    .shape()
+                    .fields()
+                    .iter()
+                    .map(|field| field.var())
+                    .collect(),
+            ),
+            RowOperator::Distinct(keys) => (
+                RequiredProjection::Set,
+                AnswerCardinality::Set,
+                keys.clone(),
+            ),
+            _ => unreachable!("a checked set has a reduction"),
+        };
+        let declaration = AnswerDeclaration::rows(values.iter().copied(), WitnessMultiplicity::All);
+        let plan = Self::project(self.plan, scope, values, order)?;
+        RequiredIntent::reduced(projection, cardinality, plan, declaration)
+    }
+
+    fn project(
+        plan: RowPlan,
+        scope: crate::query::QueryScope,
+        values: Box<[Var]>,
+        order: Vec<SortKey>,
+    ) -> Result<RowPlan, RowPlanError> {
         let rows = if order.is_empty() {
-            self.plan
+            plan
         } else {
             RowPlan::new(
                 scope,
                 RowOperator::Order(order.into_boxed_slice()),
-                vec![self.plan],
+                vec![plan],
             )?
         };
         RowPlan::new(

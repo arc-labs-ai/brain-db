@@ -628,21 +628,25 @@ fn capitalized(word: &str) -> String {
     })
 }
 
-#[test]
 fn declared_empty_cells_bind_without_a_membership_probe() {
-    use super::{BindingOutcome, RequiredProjection};
-    use crate::plan::recall::SlotIntent;
+    use super::{AnswerCardinality, AnswerRole, AnswerType, BindingOutcome, RequiredProjection};
+    use crate::plan::recall::{BindingCandidates, SlotIntent};
 
     for (size, senses, direction, name, cutoff) in [
         (0, 1, LinkEnd::Subject, "林", None),
-        (0, 3, LinkEnd::Object, "ánu", Some(0)),
+        (0, 1, LinkEnd::Object, "ánu", Some(0)),
         (1, 2, LinkEnd::Object, "rün", Some(12)),
         (4, 1, LinkEnd::Subject, "koro", Some(19)),
         (12, 3, LinkEnd::Subject, "sava", Some(u64::MAX)),
     ] {
-        let cue = format!("{name} clasifica");
+        let alias = "söl";
+        let cue = if size == 4 {
+            format!("{name} {alias} clasifica")
+        } else {
+            format!("{name} clasifica")
+        };
         let mut inventory = Space {
-            names: vec![(name, entity(1), PERSON)],
+            names: vec![(name, entity(1), PERSON), (alias, entity(1), PERSON)],
             relations: Vec::new(),
             claims: Vec::new(),
             stated_literal: None,
@@ -676,11 +680,21 @@ fn declared_empty_cells_bind_without_a_membership_probe() {
             brain_metadata::ReadInstant::at_unix_nanos(1),
         )
         .with_subject_hint("[]");
-        let SlotIntent::Grounded(cell) = slots.resolve_intent(&bound, deadline) else {
-            panic!("declared roles ground an empty cell");
-        };
+        let intent = slots.resolve_intent(&bound, deadline);
         assert_eq!(inventory.membership_probes.get(), 0);
-        assert_eq!(cell.senses().len(), senses as usize);
+        let SlotIntent::Grounded(cell) = intent else {
+            let SlotIntent::Ambiguous(BindingCandidates::Predicate(ids)) = intent else {
+                panic!("expected competing senses");
+            };
+            assert_eq!(ids.len(), senses as usize);
+            assert!(matches!(
+                slots.bind_required(&bound, 10, deadline).unwrap().outcome(),
+                BindingOutcome::Ambiguous(BindingCandidates::Predicate(_))
+            ));
+            continue;
+        };
+        assert_eq!(senses, 1);
+        assert_eq!(cell.sense(), PredicateId::from(1));
         assert_eq!(
             cell.endpoints().subject(),
             (direction == LinkEnd::Subject).then(|| entity(1)),
@@ -695,6 +709,17 @@ fn declared_empty_cells_bind_without_a_membership_probe() {
             panic!("expected a checked required cell");
         };
         assert_eq!(required.projection(), RequiredProjection::Claims);
+        let requirements = required.answer_requirements();
+        assert_eq!(requirements.cardinality(), AnswerCardinality::Single);
+        let [branch] = requirements.branches() else {
+            panic!("expected a single interpretation");
+        };
+        let (kind, anchor) = match direction {
+            LinkEnd::Subject => (AnswerType::ClaimObject, AnswerRole::Subject),
+            LinkEnd::Object => (AnswerType::Scalar(super::ENTITY), AnswerRole::Object),
+        };
+        assert_eq!(branch.values()[0].kind(), kind);
+        assert_eq!(branch.premise().unwrap().anchor(), anchor);
         assert_eq!(required.alternatives().len(), 1);
         assert!(!required.alternatives()[0]
             .contract()
@@ -714,7 +739,6 @@ fn declared_empty_cells_bind_without_a_membership_probe() {
     }
 }
 
-#[test]
 fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
     use super::{BindingOutcome, RecallInputs};
     use crate::plan::recall::{BindingCandidates, BindingStop, BindingUnavailable, SlotStop};
@@ -741,7 +765,12 @@ fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
     };
     assert_eq!(choices.len(), 2);
     inventory.declarations[1].2 = LinkEnd::Subject;
-    let stopped = bind_with(&inventory, cue, RecallTimeConstraint::default(), None, 1);
+    let coincident_roles = bind(&inventory, cue);
+    assert!(
+        matches!(coincident_roles.outcome(), BindingOutcome::Ambiguous(BindingCandidates::Predicate(ids)) if ids.len() == 2)
+    );
+    inventory.relations.truncate(1);
+    let stopped = bind_with(&inventory, cue, RecallTimeConstraint::default(), None, 0);
     assert_eq!(
         stopped.outcome(),
         &BindingOutcome::Stopped(BindingStop::Plan(SlotStop::WorkLimit))
@@ -807,9 +836,8 @@ fn ambiguous_or_interrupted_binding_keeps_its_outcome() {
     ));
 }
 
-#[test]
 fn hard_time_predicates_keep_axis_boundaries_and_unknowns() {
-    use super::{DeclaredHop, DeclaredOccurrence, RequiredIntent, RequiredProjection};
+    use super::{AnswerRole, DeclaredHop, DeclaredOccurrence, RequiredIntent, WitnessMultiplicity};
     use crate::query::{
         BindingError, EvidenceProjection, Field, IdentityType, OccurrenceTimePredicate,
         PathSemantics, ReadSource, RelationOccurrence, RowShape, TimeForm, TimeRange, UnknownTime,
@@ -954,12 +982,42 @@ fn hard_time_predicates_keep_axis_boundaries_and_unknowns() {
     let branches = [1, 3, 11]
         .into_iter()
         .map(|sense| {
-            DeclaredHop::path(head(), [next(sense)], PathSemantics::Simple, vec![terminal]).unwrap()
+            DeclaredHop::declared_path(head(), [next(sense)], PathSemantics::Simple, vec![terminal])
+                .unwrap()
         })
-        .collect();
-    let required = RequiredIntent::new(RequiredProjection::Path, branches).unwrap();
+        .collect::<Vec<_>>();
+    let required = RequiredIntent::paths(branches, WitnessMultiplicity::Canonical).unwrap();
     assert_eq!(required.alternatives().len(), 3);
-    for alternative in required.alternatives() {
+    for (id, alternative) in required.alternatives().iter().enumerate() {
+        let branch = required
+            .answer_requirements()
+            .branch(crate::query::BranchId(id as u32))
+            .unwrap();
+        assert_eq!(
+            branch
+                .occurrences()
+                .iter()
+                .map(|item| item.occurrence())
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(branch.occurrences()[0].time(), &[(said_at, predicate)]);
+        assert_eq!(branch.occurrences()[1].time()[0].1.axis(), TimeAxis::Valid);
+        for (occurrence, endpoints) in branch
+            .occurrences()
+            .iter()
+            .zip([[start, intermediate], [entry, terminal]])
+        {
+            for (role, var) in [AnswerRole::Entry, AnswerRole::Exit]
+                .into_iter()
+                .zip(endpoints)
+            {
+                assert!(occurrence
+                    .roles()
+                    .iter()
+                    .any(|binding| binding.role() == role && binding.field().var() == var));
+            }
+        }
         let RowOperator::Project(projection) = alternative.operator() else {
             panic!("the path projects its own proof order");
         };
@@ -973,5 +1031,146 @@ fn hard_time_predicates_keep_axis_boundaries_and_unknowns() {
         let all = nodes(alternative);
         assert!(all.iter().any(|node| matches!(node.operator(), RowOperator::Filter(Expr::OccurrenceTime(value, _)) if value.axis() == TimeAxis::SaidAt && value.occurrence() == first)));
         assert!(all.iter().any(|node| matches!(node.operator(), RowOperator::Filter(Expr::OccurrenceTime(value, _)) if value.axis() == TimeAxis::Valid && value.occurrence() == second)));
+    }
+}
+
+#[test]
+fn required_answer_plans_preserve_declared_roles_and_alternatives() {
+    use super::{
+        AnswerCardinality, AnswerDeclaration, AnswerNulls, AnswerType, DerivationRequirement,
+        EventDistinctProjection, EventOperand, EventOperation, EventOperator, IntentError,
+        RequiredIntent, RequiredProjection, WitnessMultiplicity,
+    };
+    use crate::plan::recall::{SetIntent, SetProjection};
+    use crate::query::{Field, ReadSource, RelationOccurrence, RowShape};
+
+    declared_empty_cells_bind_without_a_membership_probe();
+    ambiguous_or_interrupted_binding_keeps_its_outcome();
+    hard_time_predicates_keep_axis_boundaries_and_unknowns();
+
+    let key = Var(3);
+    let scan = |id, kind| {
+        let source = ReadSource::new(
+            "measurements",
+            RelationOccurrence(id),
+            RowShape::new(vec![Field::optional(key, kind)]).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        RowPlan::new(scope(), RowOperator::Scan(source), vec![]).unwrap()
+    };
+    let readings = || {
+        [3, 8, 5]
+            .into_iter()
+            .map(|id| scan(id, ScalarType::Integer))
+            .collect()
+    };
+    let list = || SetIntent::new(readings(), vec![], vec![key], SetProjection::List).unwrap();
+    let raw_union = list().into_plan(vec![]).unwrap();
+    assert!(matches!(
+        RequiredIntent::new(RequiredProjection::Set, vec![raw_union]),
+        Err(IntentError::UndeclaredUnion)
+    ));
+    let exact = list().into_required(vec![]).unwrap();
+    let [branch] = exact.answer_requirements().branches() else {
+        panic!("expected one reduced root");
+    };
+    assert_eq!(
+        branch.derivation(),
+        &DerivationRequirement::Any(
+            [3, 8, 5]
+                .into_iter()
+                .map(|id| DerivationRequirement::Occurrence(RelationOccurrence(id)))
+                .collect()
+        )
+    );
+    assert_eq!(branch.values()[0].nulls(), AnswerNulls::Equal);
+    assert_eq!(branch.reduction().distinct()[0].var(), key);
+    assert_eq!(branch.witnesses(), WitnessMultiplicity::All);
+
+    let point = |kind| super::project(scope(), scan(3, kind), vec![key]).unwrap();
+    let checked = |roles, output, plan| {
+        let mut declaration = AnswerDeclaration::rows([output], WitnessMultiplicity::Canonical);
+        declaration.roles = roles;
+        RequiredIntent::checked(
+            RequiredProjection::Claims,
+            AnswerCardinality::Single,
+            vec![(plan, declaration)],
+        )
+    };
+    assert!(matches!(
+        checked(vec![], Var(30), point(ScalarType::Integer)),
+        Err(IntentError::Value(_))
+    ));
+    assert!(matches!(
+        checked(
+            vec![(RelationOccurrence(4), super::AnswerRole::Entry, key)],
+            key,
+            point(ScalarType::Integer)
+        ),
+        Err(IntentError::Rows(
+            crate::query::RowPlanError::UnboundOccurrence(RelationOccurrence(4))
+        ))
+    ));
+    assert!(matches!(
+        RequiredIntent::new(
+            RequiredProjection::Claims,
+            vec![point(ScalarType::Integer), point(ScalarType::Text)]
+        ),
+        Err(IntentError::AlternativeContract)
+    ));
+    let limited = RowPlan::new(
+        scope(),
+        RowOperator::TopK {
+            keys: Box::new([super::order(key)]),
+            limit: std::num::NonZeroUsize::MIN,
+            scope: crate::query::TopKScope::Display,
+        },
+        vec![scan(3, ScalarType::Integer)],
+    )
+    .unwrap();
+    let limited = super::project(scope(), limited, vec![key]).unwrap();
+    assert!(matches!(
+        checked(vec![], key, limited),
+        Err(IntentError::AlternativeContract)
+    ));
+
+    let projection = EventDistinctProjection::Value {
+        schema_type: Some(THING),
+    };
+    let operand = EventOperand::default;
+    let cases = [
+        (
+            EventOperation::List(operand()),
+            AnswerCardinality::Set,
+            AnswerType::EventKey(projection),
+        ),
+        (
+            EventOperation::TimeWindow {
+                operand: operand(),
+                interval: brain_core::nodes::EventInterval::new(1, 2).unwrap(),
+            },
+            AnswerCardinality::Set,
+            AnswerType::EventKey(projection),
+        ),
+        (
+            EventOperation::Intersect(vec![operand(), operand()]),
+            AnswerCardinality::Set,
+            AnswerType::EventKey(projection),
+        ),
+        (
+            EventOperation::CountDistinct(operand()),
+            AnswerCardinality::Aggregate,
+            AnswerType::Scalar(ScalarType::Unsigned),
+        ),
+    ];
+    for (operation, cardinality, kind) in cases {
+        let event = EventOperator::new(operation, projection)
+            .unwrap()
+            .bind_required(scope())
+            .unwrap();
+        let requirements = event.answer_requirements();
+        assert_eq!(requirements.cardinality(), cardinality);
+        assert_eq!(requirements.branches()[0].values()[0].kind(), kind);
     }
 }

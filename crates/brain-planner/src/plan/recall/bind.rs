@@ -7,7 +7,11 @@ use std::time::Instant;
 #[path = "bind_intent.rs"]
 mod intent;
 pub use intent::{
-    DeclaredHop, DeclaredOccurrence, IntentError, RequiredIntent, RequiredProjection,
+    AnswerBranch, AnswerCardinality, AnswerDeclaration, AnswerNulls, AnswerRequirements,
+    AnswerRole, AnswerType, AnswerValue, AnswerValueSource, DeclaredHop, DeclaredOccurrence,
+    DeclaredPath, DerivationRequirement, IntentError, OccurrenceRequirement, PremiseModality,
+    PremiseOperand, PremiseRequirement, ReductionRequirement, RequiredIntent, RequiredProjection,
+    RoleBinding, SourceRequirement, WitnessMultiplicity,
 };
 
 #[path = "bind_event.rs"]
@@ -138,10 +142,7 @@ impl BoundRecall {
         cell: &ClaimCell,
         record_as_of: Option<u64>,
     ) -> Result<Self, RowPlanError> {
-        Ok(Self::declared(
-            RequiredIntent::one(RequiredProjection::Claims, bind_cell(scope, cell)?)?,
-            record_as_of,
-        ))
+        Ok(Self::declared(bind_cell_intent(scope, cell)?, record_as_of))
     }
 
     pub fn declared(intent: RequiredIntent, record_as_of: Option<u64>) -> Self {
@@ -270,6 +271,42 @@ pub fn bind_cell(scope: QueryScope, cell: &ClaimCell) -> Result<RowPlan, RowPlan
     project(scope, seek, vec![fields.claim])
 }
 
+pub fn bind_cell_intent(
+    scope: QueryScope,
+    cell: &ClaimCell,
+) -> Result<RequiredIntent, RowPlanError> {
+    let fields = ClaimFields::at(0);
+    let mut answer = AnswerDeclaration::rows([], WitnessMultiplicity::Canonical);
+    answer.values.push(AnswerValueSource::ClaimObject {
+        occurrence: fields.occurrence,
+        claim: fields.claim,
+    });
+    answer.roles.extend([
+        (fields.occurrence, AnswerRole::Subject, fields.subject),
+        (fields.occurrence, AnswerRole::Predicate, fields.label),
+    ]);
+    answer
+        .sources
+        .push((fields.occurrence, SourceRequirement::CitingSource));
+    answer.premise = Some(PremiseRequirement::new(
+        fields.occurrence,
+        fields.subject,
+        PremiseOperand::new(fields.label, Scalar::Text(cell.predicate().into())),
+        AnswerRole::Subject,
+        Box::new([PremiseOperand::new(
+            fields.subject,
+            Scalar::Identity(IdentityType::Entity, *cell.subject()),
+        )]),
+        PremiseModality::Actual,
+        Box::new([]),
+    ));
+    Ok(RequiredIntent::checked(
+        RequiredProjection::Claims,
+        AnswerCardinality::Single,
+        vec![(bind_cell(scope, cell)?, answer)],
+    )?)
+}
+
 pub const MEMBER_TOTAL: Var = Var(u32::MAX);
 
 pub fn member_field(span: usize) -> Var {
@@ -374,7 +411,7 @@ impl Binder {
                 if cell.scope() != self.scope {
                     return Err(RowPlanError::ScopeMismatch);
                 }
-                let work = cell.senses().len();
+                let work = 1;
                 if Instant::now() >= self.until {
                     BindingOutcome::Stopped(BindingStop::Plan(SlotStop::Deadline))
                 } else if !self.spend(work) {
@@ -385,8 +422,7 @@ impl Binder {
                     };
                     BindingOutcome::Stopped(BindingStop::Plan(reason))
                 } else {
-                    let plan = self.grounded_cell(cell)?;
-                    BindingOutcome::Bound(RequiredIntent::one(RequiredProjection::Claims, plan)?)
+                    BindingOutcome::Bound(self.grounded_cell(cell)?)
                 }
             }
             SlotIntent::Discovery => BindingOutcome::RankedDiscovery,
@@ -396,7 +432,7 @@ impl Binder {
         })
     }
 
-    fn grounded_cell(&self, cell: &GroundedCell) -> Result<RowPlan, RowPlanError> {
+    fn grounded_cell(&self, cell: &GroundedCell) -> Result<RequiredIntent, RowPlanError> {
         let fields = ClaimFields::at(cell.occurrence());
         let endpoints = cell.endpoints();
         let constraints = [
@@ -405,7 +441,7 @@ impl Binder {
         ];
         let claims = filter(
             self.scope,
-            senses_predicate(fields, cell.senses().iter().copied()),
+            equal(fields.predicate, predicate_value(cell.sense())),
             fields.scan(self.scope)?,
         )?;
         let claims =
@@ -422,7 +458,55 @@ impl Binder {
             fields.subject
         };
         let claims = self.class_filter(answer, cell.class(), claims)?;
-        project(self.scope, claims, vec![fields.claim, answer])
+        let rows = project(self.scope, claims, vec![fields.claim, answer])?;
+        let both_bound = endpoints.subject().is_some() && endpoints.object().is_some();
+        let cardinality = if both_bound {
+            AnswerCardinality::Exists
+        } else {
+            AnswerCardinality::Single
+        };
+        let mut declaration = AnswerDeclaration::rows([answer], WitnessMultiplicity::Canonical);
+        if both_bound {
+            declaration.values[0] = AnswerValueSource::Exists {
+                witness: fields.claim,
+            };
+        } else if cell.class().is_none() && answer == fields.object {
+            declaration.values[0] = AnswerValueSource::ClaimObject {
+                occurrence: fields.occurrence,
+                claim: fields.claim,
+            };
+        }
+        declaration.roles.extend([
+            (fields.occurrence, AnswerRole::Subject, fields.subject),
+            (fields.occurrence, AnswerRole::Object, fields.object),
+            (fields.occurrence, AnswerRole::Predicate, fields.predicate),
+        ]);
+        declaration
+            .sources
+            .push((fields.occurrence, SourceRequirement::CitingSource));
+        declaration.premise = Some(PremiseRequirement::new(
+            fields.occurrence,
+            fields.subject,
+            PremiseOperand::new(fields.predicate, predicate_value(cell.sense())),
+            if endpoints.subject().is_some() {
+                AnswerRole::Subject
+            } else {
+                AnswerRole::Object
+            },
+            constraints
+                .into_iter()
+                .filter_map(|(field, entity)| {
+                    entity.map(|entity| PremiseOperand::new(field, entity_value(entity)))
+                })
+                .collect(),
+            PremiseModality::Actual,
+            Box::new([]),
+        ));
+        Ok(RequiredIntent::checked(
+            RequiredProjection::Claims,
+            cardinality,
+            vec![(rows, declaration)],
+        )?)
     }
 
     fn cue(&mut self, slots: &RecallSlots, paths: bool) -> Result<CueProjection, RowPlanError> {

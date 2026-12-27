@@ -213,11 +213,17 @@ impl ResidentRecallRead<'_> {
 fn declare(intent: &RequiredIntent, read: &ScopedRead<'_>) -> ReadDeclaration {
     let scope = intent.alternatives()[0].contract().scope();
     let branches = intent
-        .alternatives()
+        .answer_requirements()
+        .branches()
         .iter()
-        .enumerate()
-        .map(|(id, branch)| {
-            RequiredBranch::new(BranchId(id as u32), branch.contract().occurrences().into())
+        .map(|branch| {
+            let mut occurrences: Box<[_]> = branch
+                .occurrences()
+                .iter()
+                .map(|item| item.occurrence())
+                .collect();
+            occurrences.sort_unstable();
+            RequiredBranch::new(branch.id(), occurrences)
         })
         .collect();
     ReadDeclaration::new(ReadDomain::scoped(scope, read), branches)

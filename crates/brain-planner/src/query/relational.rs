@@ -797,6 +797,8 @@ pub enum RowPlanError {
     ExpectedRows,
     #[error("operator requires an exact set before display limits")]
     IncompleteSetInput,
+    #[error("required rows do not satisfy their answer declaration")]
+    InvalidAnswerRequirements,
     #[error("operator requires a nonempty key")]
     EmptyKey,
     #[error("join key is repeated")]

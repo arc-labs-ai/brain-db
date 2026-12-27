@@ -823,18 +823,30 @@ fn required_recall_executes_the_bound_root_before_discovery() {
         }
 
         let count = Var(100);
-        let readings = (0..2)
-            .map(|_| {
-                fixture
-                    .cell(subject, "brain:measure")
-                    .into_parts()
-                    .1
-                    .into_vec()
-                    .pop()
-                    .unwrap()
+        let readings = (1..=2)
+            .map(|id| {
+                let (_, inputs) = fixture.cell(subject, "brain:measure").into_parts();
+                let RowOperator::Seek { source, constraint } =
+                    inputs.into_vec().remove(0).into_parts().0
+                else {
+                    panic!("a declared cell binds a seek");
+                };
+                let source = ReadSource::new(
+                    source.name(),
+                    RelationOccurrence(id),
+                    source.shape().clone(),
+                    source.order().to_vec(),
+                )
+                .unwrap();
+                RowPlan::new(
+                    fixture.scope,
+                    RowOperator::Seek { source, constraint },
+                    vec![],
+                )
+                .unwrap()
             })
             .collect();
-        let aggregate = SetIntent::new(
+        let intent = SetIntent::new(
             readings,
             vec![],
             vec![ID],
@@ -844,9 +856,8 @@ fn required_recall_executes_the_bound_root_before_discovery() {
             },
         )
         .unwrap()
-        .into_plan(vec![])
+        .into_required(vec![])
         .unwrap();
-        let intent = RequiredIntent::one(RequiredProjection::Aggregate, aggregate).unwrap();
         let bound = BoundRecall::declared(intent, cutoff);
         let mut grant =
             WorkBudget::new(grant_rows * 2, 131_072, 1 << 22, deadline.clone()).unwrap();
