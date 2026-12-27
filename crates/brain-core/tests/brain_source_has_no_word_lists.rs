@@ -540,13 +540,14 @@ fn production(source: &str) -> String {
                 .map_or("", |end| after[end + 1..].trim_start());
         }
         let rest = after;
-        let Some(open) = rest.find(['{', ';']) else {
+        let start = source.len() - rest.len();
+        let Some((open, '{')) = rest
+            .char_indices()
+            .find(|(offset, ch)| matches!(ch, '{' | ';' | '}') && !quoted(start + offset))
+        else {
             continue;
         };
-        if !rest[open..].starts_with('{') {
-            continue;
-        }
-        let open = source.len() - rest.len() + open;
+        let open = start + open;
         let mut depth = 0usize;
         let mut end = source.len();
         let mut at = open;
@@ -1296,6 +1297,7 @@ fn the_scan_finds_every_shape_of_word_list_and_ignores_comments_and_tests() {
         "fn f() -> &'static str { \"you\" }",
         "// [\"the\", \"a\"]\nfn f() {}",
         "fn f() {}\n#[cfg(test)]\nmod tests { const W: [&str; 2] = [\"我\", \"你\"]; }",
+        "enum Failure { #[cfg(test)] Fixture, #[error(\"row {0}\")] Row(u32), }",
         "fn f() {}\n#[cfg(test)]\n#[allow(unused)]\nmod tests { const W: &[&str] = &[\"he\", \"she\"]; }",
         "const FIELDS: &[&str] = &[\"subject_id\", \"object_id\", \"space_id\"];",
         "fn f(s: &str) -> u8 {\n    // protocol-token: Brain's own index names\n    match s { \"memory\" => 1, \"entity\" => 2, _ => 0 }\n}",

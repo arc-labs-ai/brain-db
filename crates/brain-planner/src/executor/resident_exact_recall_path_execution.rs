@@ -24,7 +24,10 @@ use crate::query::{
     Witness, WorkBudget,
 };
 
-const CLAIMS: &str = "claims";
+// protocol-token: the query engine's claim scan source name
+const PATH_CLAIM_SOURCE: &str = "claims";
+// protocol-token: the query engine's entity lookup source name
+const PATH_ENTITY_SOURCE: &str = "entities";
 const BY_SUBJECT: &str = "claims_by_subject";
 const BY_OBJECT: &str = "claims_by_object";
 const CLASSES: &str = "entity_classes";
@@ -215,7 +218,7 @@ impl AccessCatalog<'_> {
         shape: &mut PathShape,
     ) -> Result<(), crate::query::RowPlanError> {
         match plan.operator() {
-            RowOperator::Scan(source) if source.name() == CLAIMS => {
+            RowOperator::Scan(source) if source.name() == PATH_CLAIM_SOURCE => {
                 let fields = source.shape().fields();
                 let indexes = [(BY_SUBJECT, fields[1].var()), (BY_OBJECT, fields[2].var())]
                     .into_iter()
@@ -241,7 +244,7 @@ impl AccessCatalog<'_> {
             RowOperator::Seek {
                 source,
                 constraint: SeekConstraint::Prefix(prefix),
-            } if source.name() == "entities" => {
+            } if source.name() == PATH_ENTITY_SOURCE => {
                 shape.anchor = prefix.first().and_then(|(_, value)| entity(value));
             }
             _ => {}
@@ -274,7 +277,7 @@ impl RowStatistics for AccessCatalog<'_> {
             _ => None,
         };
         match source.name() {
-            "entities" if key().is_some() => Some(PrefixCount {
+            PATH_ENTITY_SOURCE if key().is_some() => Some(PrefixCount {
                 postings: 1,
                 nonempty_children: 1,
             }),
@@ -284,7 +287,7 @@ impl RowStatistics for AccessCatalog<'_> {
                     nonempty_children: 1,
                 })
             }
-            CLAIMS => self.counts?.count(IndexPrefix::Predicate(None)).ok(),
+            PATH_CLAIM_SOURCE => self.counts?.count(IndexPrefix::Predicate(None)).ok(),
             BY_SUBJECT | BY_OBJECT => {
                 let end = if source.name() == BY_SUBJECT {
                     PostingEnd::Forward
@@ -355,7 +358,7 @@ impl RowSource for PathRead<'_, '_> {
             .position(|occurrence| *occurrence == request.source().occurrence());
         let mut class = None;
         let key = match request.source().name() {
-            CLAIMS => IndexKey::Claims,
+            PATH_CLAIM_SOURCE => IndexKey::Claims,
             BY_SUBJECT | BY_OBJECT => {
                 let (end, field) = if request.source().name() == BY_SUBJECT {
                     (ClaimEnd::Subject, fields[1])
@@ -371,7 +374,7 @@ impl RowSource for PathRead<'_, '_> {
                     None => return Err(QueryFault::InvalidStrategy.into()),
                 }
             }
-            "entities" => IndexKey::Entity(
+            PATH_ENTITY_SOURCE => IndexKey::Entity(
                 get(fields[0].var())
                     .and_then(entity)
                     .ok_or(QueryFault::SourceContract)?,
