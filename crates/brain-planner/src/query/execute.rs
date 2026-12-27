@@ -119,7 +119,20 @@ impl PulledRow {
     }
 
     /// Reports whether citation evidence was omitted independently of row completeness.
-    pub fn visit_witnesses(&self, budget: &mut WorkBudget, visitor: impl FnMut(Witness)) -> bool {
+    pub fn visit_witnesses(
+        &self,
+        budget: &mut WorkBudget,
+        mut visitor: impl FnMut(Witness),
+    ) -> bool {
+        self.visit_display_proof(budget, |witness, _| visitor(witness))
+    }
+
+    /// Visit selected witnesses with the grant that pays for their presentation.
+    pub fn visit_display_proof(
+        &self,
+        budget: &mut WorkBudget,
+        visitor: impl FnMut(Witness, &mut WorkBudget),
+    ) -> bool {
         if self
             .selected
             .as_ref()

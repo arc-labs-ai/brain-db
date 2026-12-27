@@ -568,3 +568,411 @@ fn probe_bruteforce_latency() {
         println!("  M={:>6}  p50={:>8.2} µs  p99={:>8.2} µs", m, p50, p99);
     }
 }
+
+mod projection_contract {
+    #[allow(dead_code)]
+    mod published_space {
+        include!("support/published_space.rs");
+    }
+
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use brain_core::{
+        EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryKind, Polarity,
+        SessionId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
+        StatementValue, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
+    use brain_metadata::tables::memory::{MemoryVersion, MEMORIES_TABLE};
+    use brain_metadata::{DeclScope, MentionWrite, RecordStamp, RowScope, VersionWriter};
+    use brain_ops::error::ErrorCode;
+    use brain_ops::handlers::recall::{project_required_evidence, EventRecall, ResidentRecall};
+    use brain_planner::executor::{QueryDeadline, RecallReadPolicy, RequiredCoverage};
+    use brain_planner::plan::recall::{bind_cell, RequiredIntent, RequiredProjection};
+    use brain_planner::query::{
+        ClaimCell, ProofDisplay, QueryScope, ReadStatus, RowConsumption, WorkBudget,
+    };
+    use brain_protocol::envelope::request::RecallRequest;
+    use brain_protocol::ops::memory::{
+        EventIncompleteReasonWire, EventOperandWire, EventOperatorWire, EventProjectionWire,
+        EventResultWire, RecallResponseFrame,
+    };
+    use brain_protocol::{AnswerShapeWire, Opcode, ResolvedCell, ResponseBody, WantWire};
+    use published_space::{MemorySeed, PublishedSpace};
+    use redb::ReadableTable;
+
+    struct ProviderUnavailable;
+
+    impl brain_embed::Dispatcher for ProviderUnavailable {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async {
+                Err(brain_embed::EmbedError::NumericFailure(
+                    "fixture unavailable".into(),
+                ))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async {
+                Err(brain_embed::EmbedError::NumericFailure(
+                    "fixture unavailable".into(),
+                ))
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [1; 16]
+        }
+    }
+
+    fn request() -> RecallRequest {
+        RecallRequest {
+            cue_text: String::new(),
+            subject_name: String::new(),
+            max_results: 1,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kinds: vec![],
+            speaker: None,
+            entity: None,
+            state: Default::default(),
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: false,
+            txn_id: None,
+            trace: false,
+            act_as: None,
+            scope: Default::default(),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: vec![],
+            event_operator: None,
+            time_window: None,
+        }
+    }
+
+    fn round_trip(frame: RecallResponseFrame) -> RecallResponseFrame {
+        let bytes = ResponseBody::Recall(frame.clone()).encode();
+        let ciborium::Value::Map(fields) = ciborium::from_reader(bytes.as_slice()).unwrap() else {
+            panic!("recall body is a map");
+        };
+        for omitted in [
+            "trace",
+            "paths",
+            "sets",
+            "premise",
+            "degraded",
+            "read_status",
+            "proof_display",
+        ] {
+            assert!(
+                !fields.iter().any(|(key, _)| key.as_text() == Some(omitted)),
+                "{omitted}"
+            );
+        }
+        let ResponseBody::Recall(decoded) =
+            ResponseBody::decode(Opcode::RecallResp, &bytes).unwrap()
+        else {
+            panic!("expected recall");
+        };
+        assert_eq!(decoded, frame);
+        decoded
+    }
+
+    #[test]
+    fn existing_recall_frames_keep_their_evidence_and_error_contract() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let published =
+                PublishedSpace::for_reasoning(Arc::new(ProviderUnavailable), &["projection"]);
+            let space = published.space("projection");
+            let keys = published.read_keys(space);
+            let scope = RowScope::new(published.namespace(), space);
+            let session = SessionId::from(1);
+            let texts = ["κλίμα", "stratum"];
+            let sources = texts.map(|text| {
+                published.seed_record(
+                    space,
+                    MemorySeed {
+                        text,
+                        kind: MemoryKind::Episodic,
+                        session,
+                        vector: None,
+                        subject_keyed: true,
+                        file_text: true,
+                    },
+                )
+            });
+            let subject = EntityId::new();
+            let db = published.reasoning_db(space);
+            let txn = db.statement_write_txn().unwrap();
+            let predicate = predicate_intern(
+                &txn,
+                DeclScope::space("fixture", scope.space_id_bytes),
+                "measure",
+                None,
+                ObjectConstraint::ANY,
+                1,
+                "",
+                false,
+                1,
+            )
+            .unwrap();
+            let claims = txn
+                .with_graph_versions(scope, std::convert::identity, |txn| {
+                    let source_rows = {
+                        let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+                        sources.map(|source| {
+                            memories.get(source.to_be_bytes()).unwrap().unwrap().value()
+                        })
+                    };
+                    {
+                        let mut versions = VersionWriter::open(txn, scope).unwrap();
+                        for row in &source_rows {
+                            MemoryVersion::publish(&mut versions, RecordStamp::new(1, 1, 0), row)
+                                .unwrap();
+                        }
+                    }
+                    brain_metadata::test_support::fixture_entity_types(
+                        txn,
+                        scope.namespace().raw(),
+                    );
+                    let mention = MentionWrite::named(
+                        source_rows[0].subject().unwrap(),
+                        session,
+                        sources[0],
+                        1,
+                        texts[0],
+                    );
+                    brain_metadata::entity_put(
+                        txn,
+                        keys.as_ref(),
+                        scope,
+                        subject,
+                        EntityType::PERSON_ID,
+                        &mention,
+                    )
+                    .unwrap();
+                    Ok(std::array::from_fn::<_, 2, _>(|i| {
+                        let statement = Statement::new_root(
+                            StatementId::new(),
+                            StatementKind::Fact,
+                            SubjectRef::Entity(subject),
+                            predicate,
+                            StatementObject::Value(StatementValue::Text(texts[i].into())),
+                            Polarity::Affirmed,
+                            TrustTier::Asserted,
+                            WriterChannel::first_party(1),
+                            1.0,
+                            EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                                sources[i],
+                                SourceGroup::from_group_id(1),
+                                1.0,
+                                1,
+                                ExtractorId::from(1),
+                            )]),
+                            ExtractorId::from(1),
+                            1,
+                            1,
+                        );
+                        let id = txn
+                            .create_authored_fact(scope, session, &statement, keys.as_ref(), 1)
+                            .unwrap()
+                            .stored_id(statement.id);
+                        (id.to_bytes(), sources[i], texts[i])
+                    }))
+                })
+                .unwrap();
+            txn.stage_statement_publication(
+                scope,
+                brain_storage::wal::Lsn(2),
+                0,
+                2,
+                Some(keys.as_ref()),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            drop(db);
+
+            let resident = published.read(space);
+            let caller = published.caller(space, u32::MAX);
+            let deadline =
+                QueryDeadline::new(Instant::now() + Duration::from_secs(10), Arc::default());
+            let read = async |request| {
+                ResidentRecall::prepare(request, &caller, published.context_for(space))
+                    .await?
+                    .with_occurrence_names(keys.clone())
+                    .execute(
+                        resident,
+                        deadline.clone(),
+                        None,
+                        published.payload_key_loader(space),
+                    )
+            };
+
+            let mut req = request();
+            req.want = Some(WantWire::Set);
+            req.resolved_cell = Some(ResolvedCell {
+                subject: subject.to_bytes(),
+                predicate: "fixture:measure".into(),
+            });
+            let mut ordered = claims;
+            ordered.sort_unstable_by_key(|(claim, _, _)| *claim);
+            for (index, (claim, memory, _)) in ordered.iter().enumerate() {
+                let frame = round_trip(read(req.clone()).await.unwrap());
+                assert_eq!(frame.shape, AnswerShapeWire::Set);
+                assert_eq!(frame.cell, req.resolved_cell);
+                assert_eq!(frame.claims.len(), 1);
+                assert_eq!(frame.claims[0].statement_id, *claim);
+                assert_eq!(frame.claims[0].evidence, [memory.raw()]);
+                assert_eq!(
+                    frame.claims_next_cursor.is_empty(),
+                    index + 1 == ordered.len()
+                );
+                assert_eq!(frame.cumulative_count as usize, frame.memories.len());
+                req.claims_cursor = frame.claims_next_cursor;
+            }
+
+            req.claims_cursor = vec![0];
+            let error = read(req.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::InvalidRequest);
+            assert!(error.to_string().contains("claims_cursor is malformed"));
+            req.claims_cursor.clear();
+            req.resolved_cell.as_mut().unwrap().subject = EntityId::new().to_bytes();
+            let empty = round_trip(read(req).await.unwrap());
+            assert!(empty.is_explicitly_empty());
+            assert!(empty.claims.is_empty() && empty.claims_next_cursor.is_empty());
+            assert!(empty.evidence_complete && empty.event_result.is_none());
+
+            let denied = published.caller(space, 0);
+            let error = ResidentRecall::prepare(request(), &denied, published.context_for(space))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.error_code(), ErrorCode::Unauthorized);
+
+            let snapshot = resident.pin_snapshot().unwrap();
+            let pin = resident
+                .recall_read(
+                    &snapshot.phase(),
+                    RecallReadPolicy::new(keys.as_ref(), &|_, _| true, &|_| true, &deadline, 1),
+                )
+                .unwrap();
+            let scope = QueryScope::from_authorized(resident.identity());
+            let cell = ClaimCell::new(subject.to_bytes(), "fixture:measure").unwrap();
+            let intent =
+                RequiredIntent::one(RequiredProjection::Claims, bind_cell(scope, &cell).unwrap())
+                    .unwrap();
+            let budget = |work| WorkBudget::new(64, work, 128 * 1024, deadline.clone()).unwrap();
+            let mut rows = Vec::new();
+            let mut outcome = pin.execute_required_claims(
+                &intent,
+                RequiredCoverage::Covered,
+                &mut budget(4096),
+                |_, row, _| {
+                    rows.push(row);
+                    Ok(RowConsumption::Continue)
+                },
+            );
+            assert!(
+                matches!(outcome.status(), ReadStatus::ExhaustedExact(c) if c.exhausted_rows() == 2),
+                "{outcome:?}"
+            );
+            let mut quoted = Vec::new();
+            project_required_evidence(
+                &mut outcome,
+                &pin,
+                &rows,
+                true,
+                &mut budget(4096),
+                |_, witness, quote| {
+                    let source = witness.source().unwrap();
+                    quoted.push((source.id, source.recorded_from, quote.unwrap().to_owned()));
+                },
+            )
+            .unwrap();
+            quoted.sort_by_key(|(id, _, _)| *id);
+            let mut expected = claims.map(|(_, source, text)| {
+                (
+                    source.to_be_bytes(),
+                    RecordStamp::new(1, 1, 0),
+                    text.to_owned(),
+                )
+            });
+            expected.sort_by_key(|(id, _, _)| *id);
+            assert_eq!(quoted, expected);
+            assert_eq!(outcome.proof_display(), ProofDisplay::Complete);
+            project_required_evidence(
+                &mut outcome,
+                &pin,
+                &rows,
+                true,
+                &mut budget(0),
+                |_, _, _| panic!("no display work"),
+            )
+            .unwrap();
+            assert_eq!(outcome.proof_display(), ProofDisplay::Truncated);
+            assert!(
+                matches!(outcome.status(), ReadStatus::ExhaustedExact(c) if c.exhausted_rows() == 2)
+            );
+
+            let mut event_req = request();
+            event_req.event_operator = Some(EventOperatorWire::CountDistinct {
+                operand: EventOperandWire::new([subject], []).unwrap(),
+                projection: EventProjectionWire::EventId {},
+            });
+            let (event, _) = EventRecall::prepare(&event_req).unwrap().unwrap();
+            let frame = round_trip(
+                event
+                    .execute(&pin, scope, None, |_, _| Ok(true))
+                    .unwrap()
+                    .respond(|cursor| {
+                        assert!(cursor.is_none());
+                        Ok(None)
+                    })
+                    .unwrap(),
+            );
+            assert!(matches!(
+                frame.event_result,
+                Some(EventResultWire::CompleteCount {
+                    total: 0,
+                    more_witnesses: false,
+                    ..
+                })
+            ));
+            assert!(frame.evidence_complete && frame.claims.is_empty());
+            let expired = QueryDeadline::new(Instant::now(), Arc::default());
+            let pin = resident
+                .recall_read(
+                    &snapshot.phase(),
+                    RecallReadPolicy::new(keys.as_ref(), &|_, _| true, &|_| true, &expired, 1),
+                )
+                .unwrap();
+            let (event, _) = EventRecall::prepare(&event_req).unwrap().unwrap();
+            let frame = round_trip(
+                event
+                    .execute(&pin, scope, None, |_, _| Ok(true))
+                    .unwrap()
+                    .respond(|cursor| {
+                        assert!(cursor.is_none());
+                        Ok(None)
+                    })
+                    .unwrap(),
+            );
+            assert!(matches!(
+                frame.event_result,
+                Some(EventResultWire::Incomplete {
+                    reason: EventIncompleteReasonWire::DeadlineExceeded,
+                })
+            ));
+            assert!(!frame.evidence_complete);
+        });
+    }
+}

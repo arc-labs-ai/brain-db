@@ -316,7 +316,7 @@ impl Proof {
         &self,
         occurrences: Option<&[RelationOccurrence]>,
         budget: &mut WorkBudget,
-        mut visitor: impl FnMut(Witness),
+        mut visitor: impl FnMut(Witness, &mut WorkBudget),
     ) -> bool {
         if self.root.is_none() {
             return self.omitted;
@@ -344,7 +344,7 @@ impl Proof {
                         }
                         if occurrences.is_none_or(|selected| selected.contains(&edge.occurrence()))
                         {
-                            visitor(edge);
+                            visitor(edge, budget);
                         }
                     }
                 }

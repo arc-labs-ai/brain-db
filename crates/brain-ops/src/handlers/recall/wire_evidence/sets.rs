@@ -11,7 +11,7 @@
 //! there is one, else the quote of its first occurrence. A member the
 //! deadline left unquoted ends its set's listing as `deadline`.
 
-use brain_core::{EntityId, MemoryId, StatementObject};
+use brain_core::{EntityId, StatementObject};
 use brain_metadata::sets::{ListedMember, MemberRole, SetReading};
 use brain_planner::executor::claim_text::{claim_modality, ClaimLabels};
 use brain_planner::executor::{RecallEvidence, RecalledSet};
@@ -223,11 +223,10 @@ fn member_claim(member: &ListedMember, holder: EntityId, labels: &ClaimLabels) -
         MemberRole::Subject => (member.value.as_entity()?, StatementObject::Entity(holder)),
     };
     let holder_ref = entity_ref(claim_holder, labels);
-    let sources: Vec<MemoryId> = member
+    let sources = member
         .occurrences
         .iter()
-        .map(|occurrence| occurrence.memory)
-        .collect();
+        .map(|occurrence| occurrence.memory);
     Some(HitClaim {
         subject_text: holder_ref.name.clone().unwrap_or_default(),
         holder: Some(holder_ref),
@@ -238,6 +237,6 @@ fn member_claim(member: &ListedMember, holder: EntityId, labels: &ClaimLabels) -
         kind: claim_kind(member.kind),
         event_at_unix_nanos: member.event_at_unix_nanos,
         currency: currency(member.currency),
-        sources: claim_sources(u32::try_from(sources.len()).ok()?, &sources, labels)?,
+        sources: claim_sources(u32::try_from(sources.len()).ok()?, sources, labels)?,
     })
 }

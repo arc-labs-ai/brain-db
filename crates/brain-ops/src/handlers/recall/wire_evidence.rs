@@ -16,16 +16,19 @@
 
 mod sets;
 
-pub use sets::frame_sets;
-
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
+use brain_metadata::query_access::{ReadBudget, ScopedRead};
 use brain_metadata::sets::MemberCurrency;
-use brain_metadata::{StepEnd, StepFar};
+use brain_metadata::{StepEnd, StepFar, VersionRow};
 use brain_planner::executor::claim_text::{
     claim_modality, claim_object_display, ClaimLabels, MatchedStatement, RelationClass, StatedClaim,
 };
 use brain_planner::executor::{
-    ExactRecallMetrics, RecallEvidence, RecalledWalk, WalkCompletion, WalkPath, WalkStop,
+    ExactRecallMetrics, RecallEvidence, RecalledWalk, ResidentRecallRead, WalkCompletion, WalkPath,
+    WalkStop,
+};
+use brain_planner::query::{
+    PulledRow, QueryFault, ReadDomain, ReadGrant, ReadOutcome, Witness, WorkBudget,
 };
 use brain_planner::resolution::CellReading;
 use brain_protocol::envelope::response::{RecallResponseFrame, RecallTraceStatementSource};
@@ -36,6 +39,101 @@ use brain_protocol::ops::memory::{
     Paths, PropertyCardinalityWire, RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath,
     RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire, MAX_PATHS,
 };
+
+/// Project optional evidence from rows supplied by the required read. The consumer
+/// selects the rows to display, and the proof can be visited without requesting text.
+pub fn project_required_evidence<'a>(
+    outcome: &mut ReadOutcome,
+    read: &ResidentRecallRead<'_>,
+    rows: impl IntoIterator<Item = &'a PulledRow>,
+    include_text: bool,
+    display: &mut WorkBudget,
+    mut emit: impl FnMut(&PulledRow, Witness, Option<&str>),
+) -> Result<(), QueryFault> {
+    let pin = read.scoped();
+    let scope = outcome.domain().scope();
+    if pin.scope().space() != scope.identity().space()
+        || pin
+            .generation()
+            .is_some_and(|owner| owner != scope.identity())
+        || outcome.domain() != ReadDomain::scoped(scope, pin)
+    {
+        return Err(QueryFault::ScopeMismatch);
+    }
+    for row in rows {
+        if !display.sample_work(1) {
+            outcome.mark_proof_display_truncated();
+            break;
+        }
+        if row.row().scope() != scope {
+            return Err(QueryFault::ScopeMismatch);
+        }
+        let mut quote_omitted = false;
+        let witnesses_omitted = row.visit_display_proof(display, |witness, budget| {
+            if !include_text || witness.source().is_none() {
+                emit(row, witness, None);
+                return;
+            }
+            let quote = with_source_quote(pin, witness, budget, |quote| {
+                emit(row, witness, Some(quote));
+            });
+            if quote.is_none() {
+                quote_omitted = true;
+                emit(row, witness, None);
+            }
+        });
+        if witnesses_omitted || quote_omitted {
+            outcome.mark_proof_display_truncated();
+        }
+    }
+    Ok(())
+}
+
+fn with_source_quote<T>(
+    pin: &ScopedRead<'_>,
+    witness: Witness,
+    budget: &mut WorkBudget,
+    project: impl FnOnce(&str) -> T,
+) -> Option<T> {
+    let source = witness.source()?;
+    let memory = MemoryId::from_be_bytes(source.id);
+    let mut grant = ReadGrant::new(budget).ok()?;
+    let (version, row) = pin.required_source(memory, &mut grant).ok()??;
+    if version.row() != VersionRow::Memory(memory)
+        || version.recorded_from() != source.recorded_from
+    {
+        return None;
+    }
+    grant.lookup().ok()?;
+    grant.retain_bytes(row.text_size as usize).ok()?;
+    let reader = pin.source_text_reader().ok()?;
+    let bytes = reader.get_of_row(&row).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let quote = match witness.span() {
+        Some(span) => text.get(span.start() as usize..span.end() as usize)?,
+        None => text,
+    };
+    Some(project(quote))
+}
+
+/// Attach paths and their public trace; return whether the walk reached its deadline.
+pub fn attach_paths(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) -> bool {
+    let (paths, walk, deadline) = frame_paths(evidence, frame.trace.is_some());
+    frame.paths = paths;
+    if let Some(trace) = &mut frame.trace {
+        trace.walk = walk;
+    }
+    deadline
+}
+
+/// Sets share the bytes left by all other public evidence and degradation fields.
+pub fn attach_sets(frame: &mut RecallResponseFrame, evidence: &RecallEvidence) {
+    let (sets, omitted) = sets::frame_sets(evidence, frame);
+    frame.sets = sets;
+    if let Some(trace) = &mut frame.trace {
+        trace.diagnostics.omitted_evidence = omitted;
+    }
+}
 
 /// Fills each returned claim's evidence from the memories the cell cites.
 /// Appends claim source pairs after lane pairs up to the trace bound, keeping the first occurrence.
@@ -94,7 +192,7 @@ pub fn hit_claims(evidence: &RecallEvidence, matched: Vec<MatchedStatement>) -> 
 /// The frame's graph paths, complete before partial and by descending score,
 /// the walk's trace, and whether the walk stopped at the request deadline.
 /// The trace describes only paths encoded into the response.
-pub fn frame_paths(
+fn frame_paths(
     evidence: &RecallEvidence,
     trace_requested: bool,
 ) -> (Paths, Option<RecallTraceWalk>, bool) {
@@ -263,7 +361,7 @@ fn stated_claim(
         kind: claim_kind(claim.kind),
         event_at_unix_nanos: claim.event_at_unix_nanos,
         currency: currency(claim.currency),
-        sources: claim_sources(claim.source_count, &claim.sources, labels)?,
+        sources: claim_sources(claim.source_count, claim.sources.iter().copied(), labels)?,
     })
 }
 
@@ -346,12 +444,16 @@ const fn currency(currency: MemberCurrency) -> ClaimCurrencyWire {
     }
 }
 
-fn claim_sources(count: u32, sources: &[MemoryId], labels: &ClaimLabels) -> Option<ClaimSources> {
+fn claim_sources(
+    count: u32,
+    sources: impl IntoIterator<Item = MemoryId>,
+    labels: &ClaimLabels,
+) -> Option<ClaimSources> {
     ClaimSources::new(
         count,
-        Capped::first_of(sources.iter().map(|memory| ClaimSourceWire {
+        Capped::first_of(sources.into_iter().map(|memory| ClaimSourceWire {
             memory_id: memory.raw(),
-            session_ordinal: labels.ordinal(*memory),
+            session_ordinal: labels.ordinal(memory),
         })),
     )
     .ok()

@@ -291,6 +291,22 @@ impl EventRecall {
         if let Some(error) = projection_failure {
             return Err(error);
         }
+        EventRecallOutcome::project(outcome)
+    }
+}
+
+pub struct EventRecallOutcome(EventRecallCompletion);
+
+enum EventRecallCompletion {
+    Page {
+        values: Vec<EventPageValueWire>,
+        next_after: Option<EventDistinctKey>,
+    },
+    Terminal(EventResultWire),
+}
+
+impl EventRecallOutcome {
+    fn project(outcome: EventOperatorOutcome) -> Result<Self, OpError> {
         match outcome {
             EventOperatorOutcome::CompletePage { values, next_after } => {
                 let values = values
@@ -300,16 +316,13 @@ impl EventRecall {
                         event_page_value(key, &witnesses)
                     })
                     .collect::<Result<_, _>>()?;
-                Ok(EventRecallOutcome(EventRecallCompletion::Page {
-                    values,
-                    next_after,
-                }))
+                Ok(Self(EventRecallCompletion::Page { values, next_after }))
             }
             EventOperatorOutcome::CompleteCount {
                 total,
                 witnesses,
                 more_witnesses,
-            } => Ok(EventRecallOutcome(EventRecallCompletion::Terminal(
+            } => Ok(Self(EventRecallCompletion::Terminal(
                 EventResultWire::CompleteCount {
                     total,
                     witnesses: event_witnesses(&witnesses)?,
@@ -328,23 +341,11 @@ impl EventRecall {
                         EventIncompleteReasonWire::PageBudgetExhausted
                     }
                 };
-                Ok(EventRecallOutcome::incomplete(reason))
+                Ok(Self::incomplete(reason))
             }
         }
     }
-}
 
-pub struct EventRecallOutcome(EventRecallCompletion);
-
-enum EventRecallCompletion {
-    Page {
-        values: Vec<EventPageValueWire>,
-        next_after: Option<EventDistinctKey>,
-    },
-    Terminal(EventResultWire),
-}
-
-impl EventRecallOutcome {
     pub fn incomplete(reason: EventIncompleteReasonWire) -> Self {
         Self(EventRecallCompletion::Terminal(
             EventResultWire::Incomplete { reason },
@@ -1937,26 +1938,17 @@ impl PlannedResidentRecall {
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
         frame.premise = premise;
-        let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence, req.trace);
-        frame.paths = paths;
+        let walk_deadline = wire_evidence::attach_paths(&mut frame, &evidence);
         frame.degraded = recall_degraded(
             recall.cue_embed.semantic_unavailable,
             vector.outcome,
             vector.slots_partial,
             walk_deadline,
         );
-        if let Some(trace) = frame.trace.as_mut() {
-            trace.walk = walk;
-        }
         if let Some(outcome) = &claim_outcome {
             wire_evidence::attach_claim_evidence(&mut frame, outcome.reading());
         }
-        // The sets fill what the payload has left, so they are attached last.
-        let (sets, omitted) = wire_evidence::frame_sets(&evidence, &frame);
-        frame.sets = sets;
-        if let Some(trace) = frame.trace.as_mut() {
-            trace.diagnostics.omitted_evidence = omitted;
-        }
+        wire_evidence::attach_sets(&mut frame, &evidence);
         if let Some(stages) = stages {
             stages.rank_end = Some(Instant::now());
         }
@@ -2909,6 +2901,9 @@ fn retriever_to_wire_name(r: brain_planner::retrieval::router::Retriever) -> Ret
 
 mod subject_lane;
 mod wire_evidence;
+
+#[doc(hidden)]
+pub use wire_evidence::project_required_evidence;
 
 // ---------------------------------------------------------------------------
 // Tests.
@@ -5525,6 +5520,117 @@ pub mod tests {
         assert_eq!(frame.claims.len(), 1);
         assert_eq!(frame.claims[0].evidence, [1]);
         assert!(!frame.claims_next_cursor.is_empty());
+    }
+
+    #[test]
+    fn internal_completion_keeps_public_recall_projection_semantics() {
+        use brain_planner::executor::{RecallReadPolicy, RequiredCoverage};
+        use brain_planner::plan::recall::{bind_cell, RequiredIntent, RequiredProjection};
+        use brain_planner::query::{ProofDisplay, ReadStatus, WorkBudget};
+
+        let (_root, _resident, reader) = recall_test_resident();
+        let snapshot = reader.pin_snapshot().unwrap();
+        let keys = recall_test_space_key(None).unwrap();
+        let deadline = QueryDeadline::new(Instant::now() + Duration::from_secs(5), Arc::default());
+        let pin = reader
+            .recall_read(
+                &snapshot.phase(),
+                RecallReadPolicy::new(&keys, &|_, _| true, &|_| true, &deadline, 1),
+            )
+            .unwrap();
+        let scope = QueryScope::from_authorized(reader.identity());
+        let cell = ClaimCell::new([1; 16], "fixture:measure").unwrap();
+        let intent =
+            RequiredIntent::one(RequiredProjection::Claims, bind_cell(scope, &cell).unwrap())
+                .unwrap();
+        let budget = |work| WorkBudget::new(128, work, 64 * 1024, deadline.clone()).unwrap();
+
+        let reading = two_claim_cell();
+        let candidates = [RankedItemId::Memory(MemoryId::from_raw(1))];
+        let answer = paged_answer(&reading, None, &candidates);
+        let mut frame = recall_frame(Vec::new(), &answer, None, None);
+        wire_evidence::attach_claim_evidence(&mut frame, &reading);
+        let wire = brain_protocol::ResponseBody::Recall(frame.clone()).encode();
+
+        for (coverage, work) in [
+            (RequiredCoverage::Covered, 512),
+            (RequiredCoverage::Covered, 0),
+            (RequiredCoverage::PendingOverlay, 512),
+            (RequiredCoverage::Unsettled, 512),
+            (RequiredCoverage::Uncovered, 512),
+            (RequiredCoverage::HistoryUnavailable, 512),
+        ] {
+            let mut outcome =
+                pin.execute_required_claims(&intent, coverage, &mut budget(work), |_, _, _| {
+                    panic!("the scope contains no claims")
+                });
+            match (coverage, work, outcome.status()) {
+                (RequiredCoverage::Covered, 512, ReadStatus::ExhaustedExact(certificate)) => {
+                    assert_eq!(certificate.exhausted_rows(), 0);
+                }
+                (RequiredCoverage::HistoryUnavailable, _, ReadStatus::HistoryUnavailable) => {}
+                (_, _, ReadStatus::Incomplete(_))
+                    if coverage != RequiredCoverage::HistoryUnavailable
+                        && (coverage != RequiredCoverage::Covered || work == 0) => {}
+                (_, _, status) => panic!("unexpected completion {status:?} for {coverage:?}"),
+            }
+            project_required_evidence(&mut outcome, &pin, [], true, &mut budget(0), |_, _, _| {
+                panic!("an empty projection has no witnesses")
+            })
+            .unwrap();
+            assert_eq!(outcome.proof_display(), ProofDisplay::Complete);
+            let body =
+                brain_protocol::ResponseBody::decode(brain_protocol::Opcode::RecallResp, &wire)
+                    .unwrap();
+            let brain_protocol::ResponseBody::Recall(decoded) = body else {
+                panic!("expected a recall response");
+            };
+            assert_eq!(decoded, frame);
+            assert!(decoded.evidence_complete);
+            assert_eq!(decoded.claims[0].evidence, [1]);
+            assert_eq!(
+                ClaimCursor::decode(&decoded.claims_next_cursor)
+                    .unwrap()
+                    .last,
+                decoded.claims[0].statement_id
+            );
+        }
+
+        let witness = brain_metadata::EventWitness::from_span(
+            MemoryId::from_raw(7),
+            brain_core::time::Span::new(0, 2).unwrap(),
+        );
+        for (total, witnesses, more_witnesses) in [
+            (0, vec![], false),
+            (1, vec![witness], false),
+            (3, vec![witness], true),
+        ] {
+            let result = EventRecallOutcome::project(EventOperatorOutcome::CompleteCount {
+                total,
+                witnesses,
+                more_witnesses,
+            })
+            .unwrap()
+            .respond(|after| {
+                assert!(after.is_none());
+                Ok(None)
+            })
+            .unwrap();
+            assert_eq!(result.evidence_complete, !more_witnesses);
+            let Some(EventResultWire::CompleteCount {
+                total: reported,
+                witnesses,
+                more_witnesses: more,
+            }) = result.event_result
+            else {
+                panic!("expected count");
+            };
+            assert_eq!(reported, total);
+            assert_eq!(more, more_witnesses);
+            if total != 0 {
+                assert_eq!(witnesses.as_slice()[0].memory_id, 7);
+            }
+        }
     }
 
     #[test]
